@@ -32,9 +32,13 @@ import ClaudexorKit
     }
 
     @Test func staleOrMissingProjectionNeverClaimsGitIsReady() {
-        let stale = GitReadinessPresentation.from(capability: nil, readinessFresh: false)
-        #expect(stale.title == "Workspace Git")
-        #expect(stale.status == "Unknown")
-        #expect(stale.tone == .neutral)
+        let available = WorkspaceGitCapability(status: "available", version: "git version 2.51.0",
+                                               detail: nil, remediation: nil)
+        for (capability, fresh) in [(nil, false), (available, false), (nil, true)] {
+            let stale = GitReadinessPresentation.from(capability: capability, readinessFresh: fresh)
+            #expect(stale.title == "Workspace Git")
+            #expect(stale.status == "Unknown")
+            #expect(stale.tone == .neutral)
+        }
     }
 }

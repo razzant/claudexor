@@ -32,14 +32,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  compareProcessBirth,
   compareProcessIdentity,
+  defaultProcessObservationReader,
   defaultProcessIdentityService,
   isKnownProcessIdentity,
   mintRunScopeMarker,
   spawnProcess,
   type KnownProcessIdentity,
 } from "@claudexor/core";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { z } from "zod";
+import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
 import { systemDeadlineClock, type RunDeadlineClock } from "./run-deadline-clock.js";
 import { RunDeadlines } from "./run-deadlines.js";
 import { RUN_DEADLINE_STOP_GRACE_SEC } from "./run-deadline-warden.js";
@@ -60,13 +64,28 @@ process.stdout.write(JSON.stringify({ child: process.pid, grandchild: g.pid, cle
 setInterval(() => {}, 1e6);
 `;
 
-interface Tree {
-  child: number;
-  grandchild: number;
-  clean: number | null;
+const pidSchema = z.int().gt(1);
+const readySchema = z.strictObject({ pid: pidSchema, boundary: z.string() });
+const treeSchema = z.strictObject({
+  child: pidSchema,
+  grandchild: pidSchema,
+  clean: pidSchema.nullable(),
+});
+type Tree = z.infer<typeof treeSchema>;
+
+// Validate the entire publication before registering any PID for teardown.
+function recordTree(line: string, clean: boolean): Tree {
+  const tree = treeSchema.parse(JSON.parse(line));
+  const pids = members(tree);
+  if ((tree.clean !== null) !== clean || new Set(pids).size !== pids.length)
+    throw new Error("invalid deadline fixture process tree");
+  for (const pid of pids) own(pid);
+  return tree;
 }
 
 const dirs: string[] = [];
+const released: string[] = [];
+const exits: Promise<void>[] = [];
 /** Every pid this file may signal, with the identity measured when it was recorded. */
 const owned = new Map<number, KnownProcessIdentity | null>();
 const units: string[] = [];
@@ -82,7 +101,10 @@ function alive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    throw error;
   }
 }
 
@@ -98,24 +120,29 @@ function killOwned(pid: number): void {
   }
 }
 
-afterEach(() => {
+afterEachClosed(async () => {
+  const roots = dirs.splice(0);
   // Recorded trees first, while their wardens still hold the files…
   for (const pid of owned.keys()) killOwned(pid);
   owned.clear();
   for (const unit of units.splice(0))
     spawnSync("systemctl", ["--user", "stop", unit], { stdio: "ignore" });
-  // …then release the wardens (each exits on its next poll once its file is gone).
-  // A warden may still be writing its outcome while the directory goes: retry.
-  for (const dir of dirs)
-    rmSync(join(dir, "deadlines"), {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100,
-    });
+  await Promise.all(exits.splice(0));
+  return () => {
+    released.push(...roots);
+    // …then release the wardens (each exits on its next poll once its file is gone).
+    // A warden may still be writing its outcome while the directory goes: retry.
+    for (const dir of roots)
+      rmSync(join(dir, "deadlines"), {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      });
+  };
 });
 afterAll(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of released)
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }, 0);
 
@@ -191,9 +218,13 @@ async function startDaemon(
       env: { ...process.env, ...env },
     });
     closeSync(log);
+    const daemon = child;
+    exits.push(new Promise<void>((resolve) => daemon.once("close", () => resolve())));
+    if (child.pid !== undefined) own(child.pid);
   }
   await until(() => readJson(join(dir, "ready")) !== null, Date.now() + 30_000, "daemon ready");
-  const ready = readJson<{ pid: number; boundary: string }>(join(dir, "ready"))!;
+  const ready = readySchema.parse(readJson(join(dir, "ready")));
+  if (child) expect(ready.pid).toBe(child.pid);
   own(ready.pid);
   return { ...ready, ...(child ? { process: child } : {}) };
 }
@@ -210,12 +241,10 @@ async function recordedTrees(dir: string, count = 1): Promise<Tree[]> {
     if (!existsSync(path)) return [];
     const text = readFileSync(path, "utf8");
     const complete = text.slice(0, text.lastIndexOf("\n") + 1);
-    const trees: Tree[] = [];
-    for (const line of complete.split("\n").filter(Boolean)) {
-      for (const pid of line.match(/\d+/g) ?? []) own(Number(pid));
-      trees.push(JSON.parse(line) as Tree);
-    }
-    return trees;
+    return complete
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => recordTree(line, DELEGATED));
   };
   await until(() => rows().length >= count, Date.now() + 30_000, "run launched");
   return rows();
@@ -229,8 +258,7 @@ async function launchTree(marker: string): Promise<Tree> {
       for await (const event of events) if (event.type === "stdout") resolve(event.line);
     })().catch(reject);
   });
-  for (const pid of first.match(/\d+/g) ?? []) own(Number(pid));
-  return JSON.parse(first) as Tree;
+  return recordTree(first, false);
 }
 
 /** Hold a job's record in a registry whose timers will not act (the "daemon" is gone). */
@@ -250,7 +278,13 @@ async function hold(
 
 const members = (tree: Tree) => [tree.child, tree.grandchild, ...(tree.clean ? [tree.clean] : [])];
 const anyAlive = (tree: Tree) => members(tree).some(alive);
-const allAlive = (tree: Tree) => members(tree).every(alive);
+// A zombie still has a PID. Require the original process to be running before expiry.
+const allAlive = (tree: Tree) =>
+  members(tree).every((pid) => {
+    const recorded = owned.get(pid);
+    const { identity, linuxState } = defaultProcessObservationReader.observe(pid);
+    return recorded && compareProcessBirth(recorded, identity) === "same" && linuxState !== "Z";
+  });
 
 describe.skipIf(process.platform === "win32")(
   "run-deadline/1 warden: no run process outlives deadline + stopGraceSec",

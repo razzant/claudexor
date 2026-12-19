@@ -590,8 +590,8 @@ describe("relative PATH entries resolve where the daemon runs", () => {
       linkSync(realpathSync(process.execPath), path);
     } catch {
       copyFileSync(realpathSync(process.execPath), path);
+      chmodSync(path, 0o755);
     }
-    chmodSync(path, 0o755);
     observer.allow.add(path);
     return path;
   }

@@ -17,6 +17,7 @@ import {
   ConformanceReport,
   DecisionRecord,
   HarnessManifest,
+  type ReviewFinding,
   RunFacts,
   TaskContract,
   WorkProduct,
@@ -322,12 +323,18 @@ describe("frozen ordinary Agent review policy", () => {
       const second = author("other");
       const a = reviewer("review-a", "openai"),
         b = reviewer("review-b", "anthropic");
+      const registry = new Map([
+        ["author", writer.adapter],
+        ["other", second.adapter],
+      ]);
+      // Injecting reviewers also opts in. Leave strategy defaults to the engine.
+      if (!strategy.review) {
+        registry.set("review-a", a.spec.adapter);
+        registry.set("review-b", b.spec.adapter);
+      }
       const orch = new Orchestrator({
-        registry: new Map([
-          ["author", writer.adapter],
-          ["other", second.adapter],
-        ]),
-        reviewers: [a.spec, b.spec],
+        registry,
+        ...(strategy.review ? { reviewers: [a.spec, b.spec] } : {}),
       });
       const result = await orch.run({
         repoRoot: root,
@@ -422,14 +429,27 @@ describe("frozen ordinary Agent review policy", () => {
     });
     const art = artifacts(root, result.runDir);
     expect(result.facts).toMatchObject({ review_requested: false, review: "blocked" });
-    expect(art.facts.review.blockers).toBeGreaterThan(0);
+    const { findings } = new ArtifactStore(root).readYaml<{ findings: ReviewFinding[] }>(
+      join(result.runDir, "reviews/a01.yaml"),
+    )!;
+    expect(findings.map((finding) => finding.severity).sort()).toEqual(["BLOCK", "NEEDS_HUMAN"]);
+    for (const finding of findings) {
+      expect(finding).toMatchObject({
+        status: "accepted",
+        reviewer: { harness_id: "policy" },
+        evidence: { files: [{ path: "change.txt" }] },
+      });
+    }
+    expect(findings.find((finding) => finding.severity === "BLOCK")?.claim).toContain("deny_paths");
+    expect(art.facts.review.blocker_ids).toEqual(findings.map((finding) => finding.id).sort());
+    expect(art.facts.review.blockers).toBe(2);
     expect(
       art.facts.participants.attempts.every((participant) => participant.role !== "reviewer"),
     ).toBe(true);
     expect(art.facts.apply.eligibility?.eligible).toBe(false);
   });
 
-  it("frozen off ignores later automatic panel configuration", async () => {
+  it("frozen off ignores later panel settings, while a legacy decision still cannot apply", async () => {
     const root = repo();
     const writer = author();
     const orch = new Orchestrator({
@@ -447,25 +467,17 @@ describe("frozen ordinary Agent review policy", () => {
       review_requested: false,
       review: "not_run",
     });
-  });
 
-  it("does not upgrade legacy not-run decisions to applicable", async () => {
-    const root = repo();
-    const writer = author();
-    const result = await new Orchestrator({ registry: new Map([["author", writer.adapter]]) }).run({
-      repoRoot: root,
-      prompt: "Make a change",
-      harnesses: ["author"],
-      review: false,
-    });
     const art = artifacts(root, result.runDir);
+    expect(art.decision.facts.review_requested).toBe(false);
+    expect(validateApplyGate(art.gate)).toBeNull();
+    expect(deriveApplyEligibility(art.gate).eligible).toBe(true);
     const legacyFacts = { ...art.decision.facts };
     delete legacyFacts.review_requested;
     const gate = { ...art.gate, decision: { ...art.decision, facts: legacyFacts } };
     expect(validateApplyGate(gate)).toContain("isn't ready to apply");
     expect(deriveApplyEligibility(gate).eligible).toBe(false);
   });
-
   it.each([{ n: 2 }, { untilClean: true }])(
     "refuses contradictory explicit off before work ($n/$untilClean)",
     async (strategy) => {

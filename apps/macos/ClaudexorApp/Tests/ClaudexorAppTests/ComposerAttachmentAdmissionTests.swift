@@ -11,24 +11,6 @@ import Testing
         id: "a1", kind: "file", mime: "text/plain", name: "notes.txt", sizeBytes: 12
     )
 
-    @Test func explicitMixedPoolRefusesBeforeSend() {
-        let result = ComposerAttachmentAdmission.resolve(
-            poolMode: .explicit,
-            attachments: [attachment],
-            lanes: [
-                .init(id: "claude", inputs: [textInput]),
-                .init(id: "cursor", inputs: []),
-            ]
-        )
-        #expect(result.outcome == .refused)
-        #expect(result.admittedLaneIDs.isEmpty)
-        #expect(result.rejected.map(\.laneID) == ["cursor"])
-        #expect(
-            result.message
-                == "Attachments are incompatible with cursor. Only claude accepts them: keep only it in the explicit pool, or remove them."
-        )
-    }
-
     @Test func explicitUnavailableLaneWithoutManifestTruthStaysInPoolAndFailsClosed() {
         let lanes = [
             ComposerAttachmentAdmission.projectLane(
@@ -47,7 +29,12 @@ import Testing
 
         #expect(lanes.map(\.id) == ["claude", "cursor"])
         #expect(result.outcome == .refused)
+        #expect(result.admittedLaneIDs.isEmpty)
         #expect(result.rejected.map(\.laneID) == ["cursor"])
+        #expect(
+            result.message
+                == "Attachments are incompatible with cursor. Only claude accepts them: keep only it in the explicit pool, or remove them."
+        )
     }
 
     @Test func autoPoolProjectsOnlyAvailableAttachmentLanes() {
@@ -61,6 +48,15 @@ import Testing
         ].compactMap { $0 }
 
         #expect(lanes.map(\.id) == ["claude"])
+    }
+
+    /// No lane at all is its own refusal: nothing was rejected, yet nothing can
+    /// receive the files.
+    @Test func attachmentsWithNoCandidateLanesAreRefused() {
+        let result = ComposerAttachmentAdmission.resolve(
+            poolMode: .auto, attachments: [attachment], lanes: [])
+        #expect(result.outcome == .refused && !result.canSend)
+        #expect(result.admittedLaneIDs.isEmpty)
     }
 
     @Test func autoMixedPoolDegradesAndDeduplicatesIdentity() {
@@ -195,33 +191,5 @@ import Testing
         #expect(fits.outcome == .refused)
         #expect(fits.remedy == .changePool)
         #expect(fits.message?.hasSuffix("Only openrouter accepts them: keep only it in the explicit pool, or remove them.") == true)
-    }
-
-    @Test func attachmentsWithNoCandidateLanesAreRefused() {
-        let result = ComposerAttachmentAdmission.resolve(
-            poolMode: .auto,
-            attachments: [attachment],
-            lanes: []
-        )
-        #expect(result.outcome == .refused)
-        #expect(result.admittedLaneIDs.isEmpty)
-    }
-
-    @Test func finiteSizeAndCountAreTypedRefusals() {
-        let oversized = ComposerAttachmentDescriptor(
-            id: "big", kind: "file", mime: "text/plain", name: "big.txt", sizeBytes: 21
-        )
-        let sizeResult = ComposerAttachmentAdmission.resolveLane(
-            lane: .init(id: "claude", inputs: [textInput]), attachments: [oversized]
-        )
-        #expect(sizeResult.reason == .maxBytesExceeded)
-
-        let countResult = ComposerAttachmentAdmission.resolveLane(
-            lane: .init(id: "claude", inputs: [textInput]),
-            attachments: [attachment, .init(
-                id: "a2", kind: "file", mime: "text/plain", name: "two.txt", sizeBytes: 1
-            )]
-        )
-        #expect(countResult.reason == .maxCountExceeded)
     }
 }

@@ -59,7 +59,10 @@ describe("SQL recovery uses canonical domain validators", () => {
   it("validates the imported portable domain state without writing or inventing empty coverage", async () => {
     const f = await fixture();
     const before = f.recovery.inspect();
+    const changes = f.store.prepare("SELECT total_changes() AS n");
+    const writes = changes.get();
     const result = await f.recovery.validate();
+    expect(changes.get()).toEqual(writes);
     expect(result.status).toBe("ready");
     expect(result.projectionStatus.map((p) => p.name)).toEqual([
       "sqlite.integrity",
@@ -74,7 +77,9 @@ describe("SQL recovery uses canonical domain validators", () => {
       "setup",
     ]);
     expect(result.projectionStatus.every((p) => p.status === "valid")).toBe(true);
-    expect(f.setup).toHaveBeenCalledTimes(1);
+    expect(f.setup).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ pid: f.graph.projects.global().pid, name: "global" }),
+    );
     expect(f.recovery.inspect().fingerprint).toBe(before.fingerprint);
   });
   it("detects a dangling accepted command binding and preserves its rows for recovery", async () => {

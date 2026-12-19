@@ -1,8 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { claudeAccountIdentity } from "./native-home.js";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, readFileSync: vi.fn(fs.readFileSync) };
+});
 
 // Pure, daemon-side claude identity reader (INV-067): projects ONLY the
 // allowlisted {email, plan} out of a Claudexor-owned .claude.json oauthAccount,
@@ -16,6 +21,7 @@ function writeClaudeConfig(dir: string, oauthAccount: unknown): void {
       // A realistic .claude.json also holds sessions/tokens — none of which may
       // ever surface in the projection.
       oauthAccount,
+      accessToken: "private-fixture-token",
       cachedChangelog: "irrelevant",
     }),
   );
@@ -49,24 +55,18 @@ describe("claudeAccountIdentity", () => {
   it("projects {email, plan} from a valid oauthAccount in an owned store", () => {
     const dir = join(ownedRoot, "profiles", "claude-work");
     writeClaudeConfig(dir, FULL_ACCOUNT);
-    expect(claudeAccountIdentity(dir)).toEqual({ email: "dev@example.test", plan: "claude_max" });
+    const identity = claudeAccountIdentity(dir);
+    expect(identity).toEqual({ email: "dev@example.test", plan: "claude_max" });
+    expect(Object.keys(identity ?? {}).sort()).toEqual(["email", "plan"]);
+    const serialized = JSON.stringify(identity);
+    for (const field of ["uuid-secret", "org-secret", "Organization", "private-fixture-token"])
+      expect(serialized).not.toContain(field);
   });
 
   it("returns only email when organizationType is absent", () => {
     const dir = join(ownedRoot, "native", "claude", "default");
     writeClaudeConfig(dir, { emailAddress: "solo@example.test" });
     expect(claudeAccountIdentity(dir)).toEqual({ email: "solo@example.test" });
-  });
-
-  it("never returns fields outside the allowlist (no uuids, tokens, org names)", () => {
-    const dir = join(ownedRoot, "profiles", "claude-allowlist");
-    writeClaudeConfig(dir, FULL_ACCOUNT);
-    const identity = claudeAccountIdentity(dir);
-    expect(Object.keys(identity ?? {}).sort()).toEqual(["email", "plan"]);
-    const serialized = JSON.stringify(identity);
-    expect(serialized).not.toContain("uuid-secret");
-    expect(serialized).not.toContain("org-secret");
-    expect(serialized).not.toContain("Organization");
   });
 
   it("is null when oauthAccount is missing or not an object", () => {
@@ -102,7 +102,13 @@ describe("claudeAccountIdentity", () => {
     const vendorDir = mkdtempSync(join(tmpdir(), "ordinary-dot-claude-"));
     try {
       writeClaudeConfig(vendorDir, FULL_ACCOUNT);
+      const inside = join(ownedRoot, "profiles", "inside");
+      writeClaudeConfig(inside, FULL_ACCOUNT);
+      const reads = vi.mocked(readFileSync);
+      reads.mockClear();
+      expect(claudeAccountIdentity(inside)?.plan).toBe("claude_max");
       expect(claudeAccountIdentity(vendorDir)).toBeNull();
+      expect(reads.mock.calls.map(([path]) => path)).toEqual([join(inside, ".claude.json")]);
     } finally {
       rmSync(vendorDir, { recursive: true, force: true });
     }

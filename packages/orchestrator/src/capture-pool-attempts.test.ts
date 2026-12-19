@@ -54,8 +54,9 @@ function failEditedCaptures() {
   return vi.spyOn(WorkspaceManager.prototype, "captureDiff").mockImplementation(async function (
     this: WorkspaceManager,
     env,
+    owner,
   ) {
-    if (!existsSync(join(env.worktree_path, "edited.txt"))) return actual.call(this, env);
+    if (!existsSync(join(env.worktree_path, "edited.txt"))) return actual.call(this, env, owner);
     throw Object.assign(new Error(`capture failed ${SECRET}`), {
       code: "EIO",
       cleanupError: Object.assign(new Error("scratch cleanup failed"), { code: "EACCES" }),

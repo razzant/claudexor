@@ -48,6 +48,13 @@ function holdPlan(dir: string) {
   return { ...plan, path: at("plan.json") };
 }
 
+// CI copies this file to a baseline that predates the shared PID helpers.
+function fixturePid(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 1 || value > 0x7fffffff)
+    throw new Error("Invalid fixture PID");
+  return value;
+}
+
 async function nativeCodexEvents(
   text: string,
   options: NativeCase = {},
@@ -56,19 +63,21 @@ async function nativeCodexEvents(
   const { cancel = false, wrapper = false, survivor, lateError } = options;
   const abort = new AbortController();
   const observed: HarnessEvent[] = [];
+  const reported = new Set<string>();
   const dir = options.hold ? mkdtempSync(join(tmpdir(), "cx-native-hold-")) : undefined;
   const plan = dir ? holdPlan(dir) : undefined;
   const holderPid = (): number | undefined =>
     plan && existsSync(plan.identity)
-      ? (JSON.parse(readFileSync(plan.identity, "utf8")) as { pid: number }).pid
+      ? fixturePid(JSON.parse(readFileSync(plan.identity, "utf8")).pid)
       : undefined;
   const alive = (pid: number | undefined): boolean => {
     if (pid === undefined) return false;
     try {
       process.kill(pid, 0);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      throw error;
     }
   };
   let observedLateFrame = false;
@@ -133,7 +142,7 @@ async function nativeCodexEvents(
           }),
     })) {
       if (event.type === "stderr" && event.line.startsWith("fixture-pid:"))
-        pids.add(Number(event.line.slice(12)));
+        reported.add(event.line.slice(12));
       // Before the yield: the adapter stops iterating at a malformed frame.
       if (lateError && event.type === "stdout" && event.line.includes('"systemError"')) {
         observedLateFrame = true;
@@ -176,23 +185,30 @@ async function nativeCodexEvents(
       observed.push(event);
       if (cancel && event.type === "started") abort.abort();
     }
+    for (const text of reported) {
+      const pid = fixturePid(Number(text));
+      expect(text).toBe(String(pid));
+      pids.add(pid);
+    }
     if (lateError)
       expect(observedLateFrame, "test-only late-frame synchronization reached").toBe(true);
+    const holder = holderPid();
     if (plan) {
-      expect(holderPid(), "the inheriting holder started").toBeTypeOf("number");
+      expect(holder, "the inheriting holder started").toBeTypeOf("number");
       // The partial frame reached the pipe before the forced closure dropped it.
       expect(atExit).toEqual({ drain: "truncated", written: true });
     }
     expect(pids.size).toBe(wrapper ? 2 : 1);
-    for (const pid of [...pids, ...(plan ? [holderPid()!] : [])])
-      expect(() => process.kill(pid, 0), `fixture process ${pid} must be gone`).toThrow();
+    for (const pid of [...pids, ...(holder === undefined ? [] : [holder])])
+      expect(alive(pid), `fixture process ${pid} must be gone`).toBe(false);
     return observed;
   } finally {
     // Only exact processes this fixture launched; no name matching or live daemon.
     abort.abort();
     releaseDrained();
     if (plan) writeFileSync(plan.stop, "stop only this fixture\n");
-    for (const pid of [...pids, ...(alive(holderPid()) ? [holderPid()!] : [])])
+    const holder = holderPid();
+    for (const pid of [...pids, ...(holder === undefined ? [] : [holder])])
       if (alive(pid)) await reapProcessTree({ rootPid: pid, deadlineMs: 5000 });
     if (dir) rmSync(dir, { recursive: true, force: true });
   }

@@ -491,6 +491,7 @@ describe("native login specs", () => {
           GROK_HOME: "/host/.grok",
           GROK_DISABLE_AUTOUPDATER: "0",
           GROK_CONFIG: '{"cli":{"auto_update":true}}',
+          GROK_CONFIG_PATH: "/host/grok-settings.json",
           GROK_CODE_XAI_API_KEY: "must-scrub",
           GROK_XAI_API_BASE_URL: "https://redirect.invalid",
           GROK_MODELS_BASE_URL: "https://redirect.invalid",

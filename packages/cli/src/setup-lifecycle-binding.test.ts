@@ -93,7 +93,7 @@ describe("SetupLifecycleBinding", () => {
     expect(binding.current().generation).toBe(2);
   });
 
-  it("serializes concurrent replacement and fences it once shutdown begins", async () => {
+  it("rejects replacement once shutdown begins", async () => {
     let generation = 1;
     const events: string[] = [];
     const slot = {
@@ -117,7 +117,7 @@ describe("SetupLifecycleBinding", () => {
     expect(events).toEqual(["start:1", "drain:1", "shutdown:1"]);
   });
 
-  it("drains a generation created by a replacement that races permanent shutdown", async () => {
+  it("serializes replacements and drains the one racing permanent shutdown", async () => {
     let generation = 1;
     const events: string[] = [];
     let operationStarted!: () => void;
@@ -147,10 +147,18 @@ describe("SetupLifecycleBinding", () => {
       return "receipt";
     });
     await started;
+    const queued = binding.replaceAfter(() => {
+      events.push("second quarantine");
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(events).not.toContain("second quarantine");
     binding.beginDrain();
     releaseOperation();
-
-    await expect(replacing).rejects.toMatchObject({ code: "daemon_stopping" });
+    await Promise.all(
+      [replacing, queued].map((promise) =>
+        expect(promise).rejects.toMatchObject({ code: "daemon_stopping" }),
+      ),
+    );
     await binding.shutdown();
     expect(events).toEqual([
       "start:1",

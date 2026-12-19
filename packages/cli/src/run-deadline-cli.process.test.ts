@@ -29,7 +29,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  compareProcessBirth,
   compareProcessIdentity,
+  defaultProcessObservationReader,
   defaultProcessIdentityService,
   isKnownProcessIdentity,
   type KnownProcessIdentity,
@@ -56,15 +58,25 @@ exec sleep 1000
 `;
 
 const dirs: string[] = [];
-const owned = new Map<number, KnownProcessIdentity | null>();
+const owned = new Map<number, KnownProcessIdentity>();
 const units: string[] = [];
 
 function own(pid: number): void {
+  if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("invalid fixture pid");
   if (owned.has(pid)) return;
   const identity = defaultProcessIdentityService.read(pid);
-  owned.set(pid, isKnownProcessIdentity(identity) ? identity : null);
+  if (!isKnownProcessIdentity(identity))
+    throw new Error(`could not identify fixture process ${pid}`);
+  owned.set(pid, identity);
 }
-function alive(pid: number): boolean {
+// A grandchild can be a zombie until its parent exits. Its PID still exists then.
+function running(pid: number): boolean {
+  const { identity, linuxState } = defaultProcessObservationReader.observe(pid);
+  const birth = compareProcessBirth(owned.get(pid)!, identity);
+  if (birth === "unknown") throw new Error(`cannot read fixture process ${pid}`);
+  return birth === "same" && linuxState !== "Z";
+}
+function present(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -155,6 +167,7 @@ async function startDaemon(dir: string, mode: string, env: Record<string, string
       env: { ...process.env, ...env },
     });
     closeSync(log);
+    if (child.pid !== undefined) own(child.pid);
   }
   await until(
     () => readJson(join(dir, "ready")) !== null,
@@ -163,8 +176,9 @@ async function startDaemon(dir: string, mode: string, env: Record<string, string
     dir,
   );
   const ready = readJson<{ pid: number; boundary: string }>(join(dir, "ready"))!;
+  if (child) expect(ready.pid).toBe(child.pid);
   own(ready.pid);
-  return { ...ready, child };
+  return ready;
 }
 
 async function tree(dir: string): Promise<{ child: number; grandchild: number }> {
@@ -221,20 +235,30 @@ describe.runIf(process.platform === "linux")(
           CX_REPO: mode === "delivery" ? repo(dir) : "",
         });
         const { child, grandchild } = await tree(dir);
+        if (DELEGATED) expect(daemon.boundary).toBe("cgroup");
         expect(Date.now()).toBeLessThan(deadlineAt);
-        expect(alive(child) && alive(grandchild)).toBe(true);
+        expect(running(child) && running(grandchild)).toBe(true);
         killOwned(daemon.pid);
-        await until(() => !alive(daemon.pid), Date.now() + 10_000, "daemon gone", dir);
-        const checked = (pid: number) =>
-          pid === child || mode === "delivery" || daemon.boundary === "cgroup";
+        await until(() => !present(daemon.pid), Date.now() + 10_000, "daemon gone", dir);
+        const checked =
+          mode === "delivery" || daemon.boundary === "cgroup" ? [child, grandchild] : [child];
+        // Losing the daemon must not stop one member early while the other lives to the deadline.
+        expect(checked.every(running)).toBe(true);
+        const limit = deadlineAt + GRACE_MS + 5000;
+        const firstExit = await until(
+          () => checked.some((pid) => !running(pid)),
+          limit,
+          `first exit (${daemon.boundary})`,
+          dir,
+        );
+        expect(firstExit).toBeGreaterThanOrEqual(deadlineAt);
         const goneAt = await until(
-          () => [child, grandchild].filter(checked).every((pid) => !alive(pid)),
-          deadlineAt + GRACE_MS + 5_000,
+          () => checked.every((pid) => !present(pid)),
+          limit,
           `the tree ends (${daemon.boundary})`,
           dir,
         );
         expect(goneAt).toBeLessThanOrEqual(deadlineAt + GRACE_MS);
-        expect(Date.now()).toBeGreaterThanOrEqual(deadlineAt);
       },
       90_000,
     );

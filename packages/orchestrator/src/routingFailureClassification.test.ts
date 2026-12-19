@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { RoutingPreflightError } from "@claudexor/budget";
-import { harnessFailureNextActions } from "./harnessFailure.js";
 import { routingFailureClassification } from "./orchestrator.js";
 
 /**
@@ -18,9 +17,13 @@ describe("routingFailureClassification", () => {
     expect(err.code).toBe("routing_preflight_refused");
     const result = routingFailureClassification(err);
     expect(result.category).toBe("config_error");
-    // Config remediation, never auth/harness-availability guidance.
-    expect(result.nextActions).toEqual(harnessFailureNextActions("config_error"));
-    expect(result.nextActions?.join(" ")).not.toMatch(/re-?authenticate/i);
+    expect(result.code).toBeNull();
+    expect(result.nextActions?.join(" ")).not.toMatch(/re-?authenticate|log ?in|sign ?in/i);
+    expect(result.nextActions).toEqual([
+      expect.stringMatching(/check .*settings/i),
+      "Open diagnostics",
+      expect.stringMatching(/retry .*configur/i),
+    ]);
   });
 
   it("detects the refusal by typed code (robust across duplicate package copies)", () => {
@@ -32,12 +35,14 @@ describe("routingFailureClassification", () => {
     expect(routingFailureClassification(cloned).category).toBe("config_error");
   });
 
-  it("classifies any other routing throw as harness_unavailable with no config remediation", () => {
-    const result = routingFailureClassification(
-      new Error("no harness remains eligible for 'implement' after budget and quota routing"),
-    );
+  it.each([
+    new Error("no harness remains eligible for 'implement' after budget and quota routing"),
+    Object.assign(new Error("x"), { code: "not_a_real_code" }),
+  ])("keeps unrelated errors untyped and free of config remediation (%s)", (err) => {
+    const result = routingFailureClassification(err);
     expect(result.category).toBe("harness_unavailable");
     expect(result.nextActions).toBeUndefined();
+    expect(result.code).toBeNull();
   });
 
   it("is null-safe for a non-object throw", () => {
@@ -65,14 +70,5 @@ describe("routingFailureClassification", () => {
     expect(result.category).toBe("harness_unavailable");
     expect(result.code).toBe("subscription_window_exhausted");
     expect(result.resetsAt).toBe(resetsAt);
-  });
-
-  it("never lets an unrecognized code reach the terminal as a sub-code", () => {
-    // `routing_preflight_refused` is a classification marker, not a RunFailureCode;
-    // an arbitrary string must not be smuggled into failure.yaml's `code` either.
-    expect(routingFailureClassification(new RoutingPreflightError("refused")).code).toBeNull();
-    expect(
-      routingFailureClassification(Object.assign(new Error("x"), { code: "not_a_real_code" })).code,
-    ).toBeNull();
   });
 });

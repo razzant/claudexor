@@ -45,7 +45,7 @@ describe("parseUnifiedDiff", () => {
     ].join("\n");
     const res = parseUnifiedDiff(diff);
     expect(res.files).toHaveLength(1);
-    expect(res.files[0]?.newPath).toBe("query.sql");
+    expect(res.files[0]).toMatchObject({ oldPath: "query.sql", newPath: "query.sql" });
     // The content lines counted as -/+, not as paths.
     expect(res.deletions).toBe(1);
     expect(res.additions).toBe(1);
@@ -116,6 +116,11 @@ describe("parseUnifiedDiff", () => {
     ].join("\n");
     const res = parseUnifiedDiff(diff);
     expect(res.files[0]?.newPath).toBe("my file.txt");
+    // A mode change has no ---/+++ pair that could repair a bad header split.
+    const modeOnly = parseUnifiedDiff(
+      "diff --git a/my file.txt b/my file.txt\nold mode 100644\nnew mode 100755\n",
+    );
+    expect(modeOnly.files).toMatchObject([{ oldPath: "my file.txt", newPath: "my file.txt" }]);
   });
 });
 
@@ -197,6 +202,8 @@ describe("parseUnifiedDiff — plain GNU diffs (non-git in-place fallback)", () 
     expect(res.files).toHaveLength(1);
     expect(res.files[0]?.newPath).toBe("/repo/q.sql");
     expect(res.deletions).toBe(2);
+    const noHunk = tricky + "--- /old\t2026-07-08\n+++ /new\t2026-07-08\n context\n";
+    expect(parseUnifiedDiff(noHunk).files.map((f) => f.newPath)).toEqual(["/repo/q.sql"]);
   });
 
   it("a forged mid-hunk triple (deleted '-- x' + added '++ y' + next hunk) never opens a file", () => {
@@ -270,5 +277,9 @@ describe("parseUnifiedDiff — plain GNU diffs (non-git in-place fallback)", () 
     const res = parseUnifiedDiff(gitDoc);
     expect(res.files).toHaveLength(1);
     expect(res.files[0]?.newPath).toBe("notes.md");
+    const withTimestamps = gitDoc
+      .replace("--- looks like a plain header", "--- old\t2026-07-08")
+      .replace("+++ but is content", "+++ new\t2026-07-08");
+    expect(parseUnifiedDiff(withTimestamps).files.map((f) => f.newPath)).toEqual(["notes.md"]);
   });
 });

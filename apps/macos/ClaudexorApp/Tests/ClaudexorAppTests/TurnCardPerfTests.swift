@@ -32,16 +32,19 @@ struct TurnCardPerfTests {
     /// D-13 A / GH #23 toggle path: the transcript the (now PLAIN, non-lazy)
     /// `TranscriptView` lays out is reducer-capped, so dropping the inner
     /// `LazyVStack` can never hand it an unbounded row array — the nested-lazy
-    /// layout loop is closed structurally, not by laziness. Exercised through the
-    /// exact app read path a receipt toggle uses (`transcriptBlocks`).
+    /// layout loop is closed structurally. Exercise the same location-aware read as TurnCard.
     @MainActor
-    @Test func expandedTranscriptReadPathIsAlwaysReducerCapped() {
+    @Test func expandedTranscriptReadPathIsAlwaysReducerCapped() throws {
         let model = AppModel(requestNotificationAuthorization: false)
         let box = model.ensureLiveBox("run-cap")
         for i in 1...500 { box.transcript.apply(message(i, "narration step \(i)")) }
-        let blocks = model.transcriptBlocks("run-cap")
-        #expect(blocks.count <= 200)                          // reducer cap — laziness buys nothing
-        #expect((model.transcript("run-cap", at: .local)?.trimmed ?? 0) > 0)  // and the drop is disclosed
+        let transcript = try #require(model.transcript("run-cap", at: .local))
+        let narration = transcript.blocks.compactMap { block -> String? in
+            if case .message(_, let text) = block { return text }
+            return nil
+        }
+        #expect(transcript.trimmed == 300 && transcript.blocks.count == 200)
+        #expect(narration == (301...500).map { "narration step \($0)" })
     }
 
     /// D-13 E containment: an UNRELATED AppModel write (a background sidebar
@@ -55,7 +58,8 @@ struct TurnCardPerfTests {
         let model = AppModel(requestNotificationAuthorization: false)
         let a = model.ensureLiveBox("run-A")
         for i in 1...5 { a.transcript.apply(thinking(i, "A step \(i)")) }
-        let before = model.transcriptBlocks("run-A")
+        let before = try #require(model.transcript("run-A", at: .local)?.blocks)
+        #expect(!before.isEmpty)
 
         // A "sidebar refresh" writes an unrelated stored property…
         model.threads = [try JSONDecoder().decode(ThreadSummary.self, from: Data(#"{"id":"t1","title":"T","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"}"#.utf8))]
@@ -63,14 +67,17 @@ struct TurnCardPerfTests {
         let b = model.ensureLiveBox("run-B")
         for i in 1...9 { b.transcript.apply(thinking(i, "B step \(i)")) }
 
-        let after = model.transcriptBlocks("run-A")
+        let other = try #require(model.transcript("run-B", at: .local)?.blocks)
+        #expect(!other.isEmpty && other != before)
+        let after = try #require(model.transcript("run-A", at: .local)?.blocks)
         #expect(after == before)  // run A's blocks untouched by the unrelated writes
         // Equal blocks ⇒ the EquatableView guard compares equal ⇒ body skipped.
         #expect(TranscriptView(blocks: after) == TranscriptView(blocks: before))
         // The guard never wrongly SUPPRESSES a real update: a genuine change to
         // A's own blocks compares unequal, so its transcript still re-lays-out.
-        #expect(TranscriptView(blocks: after)
-                != TranscriptView(blocks: after + [.message(id: "x", text: "new")]))
+        a.transcript.apply(message(6, "new"))
+        let updated = try #require(model.transcript("run-A", at: .local)?.blocks)
+        #expect(TranscriptView(blocks: after) != TranscriptView(blocks: updated))
     }
 
     /// The debug render-count hook records only while enabled, so normal runs and

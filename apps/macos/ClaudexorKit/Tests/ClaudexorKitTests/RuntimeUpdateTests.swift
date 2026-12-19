@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import ClaudexorKit
@@ -70,7 +71,12 @@ import Testing
     @Test func refusesAnUnknownSigningKey() throws {
         // The fixture is signed by the TEST key; verifying against the PINNED
         // production authority must refuse it (keyId mismatch).
-        #expect(RuntimeManifest.verified(try fixture("valid-manifest"), authority: .pinned) == nil)
+        let bytes = try fixture("valid-manifest")
+        #expect(RuntimeManifest.verified(bytes, authority: .pinned) == nil)
+        let key = try testAuthority()
+        let otherID = RuntimeUpdateAuthority(
+            keyId: "unknown", algorithm: key.algorithm, publicKeyPem: key.publicKeyPem)
+        #expect(RuntimeManifest.verified(bytes, authority: otherID) == nil)
     }
 
     @Test func refusesAMissingSignature() throws {
@@ -81,22 +87,40 @@ import Testing
         #expect(RuntimeManifest.verified(data, authority: try testAuthority()) == nil)
     }
 
+    // A changed field also breaks the original signature. Sign both shapes
+    // with an ephemeral key to isolate the independent name and URL guards.
+    private func checkArchiveBinding(_ field: String, _ replacement: String) throws {
+        let key = Curve25519.Signing.PrivateKey()
+        // Ed25519 SubjectPublicKeyInfo header followed by the raw public key.
+        let body = "MCowBQYDK2VwAyEA" + key.publicKey.rawRepresentation.base64EncodedString()
+        let authority = RuntimeUpdateAuthority(
+            keyId: "test", algorithm: "Ed25519",
+            publicKeyPem: "-----BEGIN PUBLIC KEY-----\n\(body)\n-----END PUBLIC KEY-----\n")
+        var object = try #require(
+            JSONSerialization.jsonObject(with: fixture("valid-manifest")) as? [String: Any])
+        var tampered = object
+        tampered[field] = replacement
+        let bytes = try JSONSerialization.data(withJSONObject: tampered)
+        #expect(RuntimeManifest.verified(bytes, authority: try testAuthority()) == nil)
+
+        object["keyId"] = authority.keyId
+        func signed() throws -> Data {
+            let manifest = try JSONDecoder().decode(
+                RuntimeManifest.self, from: JSONSerialization.data(withJSONObject: object))
+            object["signature"] = try key.signature(for: manifest.signingBytes()).base64EncodedString()
+            return try JSONSerialization.data(withJSONObject: object)
+        }
+        #expect(try RuntimeManifest.verified(signed(), authority: authority) != nil)
+        object[field] = replacement
+        #expect(try RuntimeManifest.verified(signed(), authority: authority) == nil)
+    }
+
     @Test func refusesARetargetedArchiveName() throws {
-        var obj =
-            try JSONSerialization.jsonObject(with: fixture("valid-manifest")) as! [String: Any]
-        obj["archiveName"] = "claudexor-runtime-9.9.9.tar.gz"
-        let data = try JSONSerialization.data(withJSONObject: obj)
-        #expect(RuntimeManifest.verified(data, authority: try testAuthority()) == nil)
+        try checkArchiveBinding("archiveName", "claudexor-runtime-9.9.9.tar.gz")
     }
 
     @Test func refusesARedirectedArchiveUrl() throws {
-        // D-2 name+URL binding: a manifest pointing the signed archiveUrl at a
-        // different host is refused (shape binding + broken signature).
-        var obj =
-            try JSONSerialization.jsonObject(with: fixture("valid-manifest")) as! [String: Any]
-        obj["archiveUrl"] = "https://evil.example/claudexor-runtime-3.4.0.tar.gz"
-        let data = try JSONSerialization.data(withJSONObject: obj)
-        #expect(RuntimeManifest.verified(data, authority: try testAuthority()) == nil)
+        try checkArchiveBinding("archiveUrl", "https://evil.example/claudexor-runtime-3.4.0.tar.gz")
     }
 
     @Test func pinnedAuthorityMatchesTheTrackedReleaseFile() throws {
@@ -151,7 +175,7 @@ import Testing
     @Test func semverParsesAndOrders() {
         #expect(SemanticVersion("3.1.0")! > SemanticVersion("3.0.9")!)
         #expect(SemanticVersion("3.2")! > SemanticVersion("3.1.5")!)  // 3.2 == 3.2.0
-        #expect(SemanticVersion("3.0.0")! == SemanticVersion("3.0.0")!)
+        #expect(SemanticVersion("3")! == SemanticVersion("3.0.0")!)
         #expect(SemanticVersion("3.1.0-rc.1")! == SemanticVersion("3.1.0")!)  // pre-release stripped
     }
 
@@ -224,7 +248,10 @@ import Testing
 
     @Test func currentAllowsNullEngineSha() throws {
         let json = #"{"version":"3.1.0","path":"versions/3.1.0","sha256":"\#(goodSHA)","installedAt":"2026-07-19T00:00:00Z","engineSha":null}"#
-        #expect(RuntimeCurrent.parse(Data(json.utf8))?.engineSha == nil)
+        let current = try #require(RuntimeCurrent.parse(Data(json.utf8)))
+        #expect(current.version == "3.1.0")
+        #expect(current.path == "versions/3.1.0")
+        #expect(current.engineSha == nil)
     }
 
     @Test func currentRejectsEmptyVersionOrPath() {

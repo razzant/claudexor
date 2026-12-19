@@ -1,33 +1,11 @@
 /** Historical replay/file contract against the sealed legacy reference.
  * SQL serving behavior is covered by store/thread-contract.test.ts. */
-import { mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
+import { threadJournal } from "./store/test-support/thread-journal.js";
 import { describe, expect, it, vi } from "vitest";
 import { ThreadHeadPingEmitter } from "./store/test-support/fixtures/legacy/daemon/thread-head-ping.js";
-import { rmSync as __rmSyncReap } from "node:fs";
-import { afterAll as __afterAllReap } from "vitest";
-
-// W-h: reap every temp dir this suite creates so the gate stops leaking tmpdirs.
-const __reapDirs: string[] = [];
-function reapMk(...args: Parameters<typeof mkdtempSync>): string {
-  const dir = mkdtempSync(...args);
-  __reapDirs.push(dir);
-  return dir;
-}
-__afterAllReap(() => {
-  for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
-}, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-
-function journalAt(root: string): DurableJournal {
-  return new DurableJournal({ rootDir: root, partition: "global" });
-}
-
 describe("ThreadHeadPingEmitter", () => {
   it("selects only head pings from mixed history without changing revisions", () => {
-    const root = realpathSync.native(reapMk(join(tmpdir(), "head-filter-")));
-    const journal = journalAt(root);
+    const { journal } = threadJournal();
     const first = new ThreadHeadPingEmitter(journal);
     first.ping({ threadId: "th-a", projectId: null });
     journal.append("unknown.future.history", { text: "unrelated ".repeat(2048) });
@@ -42,8 +20,7 @@ describe("ThreadHeadPingEmitter", () => {
   });
 
   it("emits monotonic per-thread revisions as content-free journal records", () => {
-    const root = realpathSync(reapMk(join(tmpdir(), "claudexor-head-ping-")));
-    const journal = journalAt(root);
+    const { journal } = threadJournal();
     const emitter = new ThreadHeadPingEmitter(journal);
 
     emitter.ping({ threadId: "th-a", projectId: "proj-1" });
@@ -62,12 +39,11 @@ describe("ThreadHeadPingEmitter", () => {
   });
 
   it("resumes the revision counter across a restart (journal-backed)", () => {
-    const root = realpathSync(reapMk(join(tmpdir(), "claudexor-head-ping-")));
-    const first = journalAt(root);
+    const { root, journal: first } = threadJournal();
     new ThreadHeadPingEmitter(first).ping({ threadId: "th-a", projectId: null });
     first.close();
 
-    const reopened = journalAt(root);
+    const { journal: reopened } = threadJournal({ root });
     const emitter = new ThreadHeadPingEmitter(reopened);
     expect(emitter.revision("th-a")).toBe(1);
     emitter.ping({ threadId: "th-a", projectId: null });

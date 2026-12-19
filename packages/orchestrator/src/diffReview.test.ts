@@ -1,13 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -29,10 +22,6 @@ function reapMk(...args: Parameters<typeof mkdtempSync>): string {
 __afterAllReap(() => {
   for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-
-// #257: a frozen review always covers the complete sealed packet.
-type FrozenDeltaScopeWasRemoved = "deltaScope" extends keyof FrozenDiffReviewInput ? false : true;
-const frozenDeltaScopeWasRemoved: FrozenDeltaScopeWasRemoved = true;
 
 function git(repo: string, args: string[]): string {
   return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
@@ -96,7 +85,8 @@ function fixture(): {
   repo: string;
   packet: string;
   artifacts: string;
-  frozen: FrozenDiffReviewInput;
+  // #257: frozen review always covers the entire sealed packet.
+  frozen: "deltaScope" extends keyof FrozenDiffReviewInput ? never : FrozenDiffReviewInput;
   baseSha: string;
   candidateSha: string;
   candidateTree: string;
@@ -162,10 +152,6 @@ function deps(): DiffReviewDeps {
 }
 
 describe("frozen diff review", () => {
-  it("has no retired delta-scope input", () => {
-    expect(frozenDeltaScopeWasRemoved).toBe(true);
-  });
-
   it("reviews the exact candidate and leaves every sealed packet byte unchanged", async () => {
     const f = fixture();
     const before = packetFiles(f.packet);
@@ -178,7 +164,12 @@ describe("frozen diff review", () => {
     expect(readFileSync(join(f.artifacts, "ignored-settings.json"), "utf8")).toContain(
       "inventory unavailable",
     );
-    expect(existsSync(join(f.artifacts, "evidence-metadata.json"))).toBe(true);
+    const metadata = JSON.parse(readFileSync(join(f.artifacts, "evidence-metadata.json"), "utf8"));
+    expect(metadata).toMatchObject({
+      candidate_sha: f.candidateSha,
+      candidate_tree: f.candidateTree,
+      packet_manifest_sha256: before["MANIFEST.sha256"],
+    });
     expect(packetFiles(f.packet)).toEqual(before);
     expect(packetFiles(join(f.artifacts, "evidence"))).toEqual(before);
     const sealedPrompt = readFileSync(join(f.artifacts, "01-sealed-reviewer", "prompt.md"), "utf8");
@@ -295,6 +286,7 @@ describe("diff review reviewer resolution (#532)", () => {
     await expect(
       runDiffReview({ repoRoot: "/repo", diff: "+ a line\n", signal: review.signal }, deps),
     ).rejects.toThrow("no eligible reviewers");
-    expect(seen).toEqual([review.signal]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(review.signal);
   });
 });

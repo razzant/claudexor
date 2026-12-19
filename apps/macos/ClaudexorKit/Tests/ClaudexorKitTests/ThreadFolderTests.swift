@@ -26,14 +26,18 @@ import Testing
             let body = FolderStubURLProtocol.body(of: request)
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             seen.append((request.httpMethod, request.url?.path, body))
-            return (FolderStubURLProtocol.response(for: request, status: 200), Data(Self.threadJSON.utf8))
+            // The folder predates both trash timestamps. Both wire shapes must decode.
+            let reply = seen.count == 1
+                ? Self.threadJSON.replacingOccurrences(of: #""trashedAt":null,"purgeAfter":null,"#, with: "")
+                : Self.threadJSON
+            return (FolderStubURLProtocol.response(for: request, status: 200), Data(reply.utf8))
         }
 
         let moved = try await client().setThreadFolder(id: "th-1", folder: "Research")
         #expect(moved.folder == "Research")
         _ = try await client().setThreadFolder(id: "th-1", folder: nil)
 
-        #expect(seen.count == 2)
+        try #require(seen.count == 2)
         #expect(seen.allSatisfy { $0.method == "PATCH" && $0.path == "/v2/threads/th-1" })
         // Exactly one wire field: a folder move never carries title/state/routing.
         #expect(seen[0].body.count == 1 && seen[0].body["folder"] as? String == "Research")

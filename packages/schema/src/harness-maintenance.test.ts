@@ -11,10 +11,14 @@ describe("vendor maintenance wire contract", () => {
       expect(
         ControlHarnessMaintenanceCreateRequest.safeParse({ harness: "codex", target }).success,
       ).toBe(true);
-    for (const target of [{ kind: "previous" }, { kind: "baseline" }])
-      expect(() =>
-        ControlHarnessMaintenanceCreateRequest.parse({ harness: "codex", target }),
-      ).toThrow("kind:");
+    for (const kind of ["previous", "baseline"]) {
+      const result = ControlHarnessMaintenanceCreateRequest.safeParse({
+        harness: "codex",
+        target: { kind },
+      });
+      expect(result.error?.issues[0]?.message).toContain('{kind:"latest"}');
+      expect(result.error?.issues[0]?.message).toContain('{kind:"version",version:"<exact>"}');
+    }
     expect(
       ControlHarnessMaintenanceCreateRequest.safeParse({
         harness: "codex",
@@ -34,13 +38,10 @@ describe("vendor maintenance wire contract", () => {
     expect(HarnessNewestObservation.parse({ status: "not_read", source: null }).status).toBe(
       "not_read",
     );
-    expect(
-      HarnessNewestObservation.safeParse({
-        status: "available",
-        source: "https://example.invalid",
-        version: "1.2.3",
-      }).success,
-    ).toBe(false);
+    const available = { status: "available", source: "https://example.invalid", version: "1.2.3" };
+    expect(HarnessNewestObservation.safeParse(available).success).toBe(false);
+    const newest = { ...available, observedAt: "2026-11-09T00:00:00.000Z" };
+    expect(HarnessNewestObservation.parse(newest)).toEqual(newest);
     expect(
       HarnessNewestObservation.safeParse({
         status: "unavailable",

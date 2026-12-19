@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ConformanceReport, HarnessManifest } from "@claudexor/schema";
 import type { HarnessAdapter } from "@claudexor/core";
 import { HarnessGateway } from "./gateway.js";
@@ -145,11 +145,9 @@ describe("HarnessGateway auth readiness projection", () => {
     ).statusAll({ cwd: "/repo" });
     const ok = rows.find((r) => r.id === "ok-lane");
     const degraded = rows.find((r) => r.id === "degraded-lane");
-    // ok: routable mirrors the doctor-enabled intents.
-    expect(ok?.routableIntents.length).toBeGreaterThan(0);
-    expect(ok?.routableIntents).toEqual(ok?.enabledIntents);
-    // degraded: intents stay enabled for explicit selection, but nothing routes
-    // automatically (incl. write intents).
+    expect(ok?.enabledIntents).toEqual(["implement", "explain"]);
+    expect(ok?.routableIntents).toEqual(["implement", "explain"]);
+    expect(degraded?.enabledIntents).toEqual(["implement", "explain"]);
     expect(degraded?.routableIntents).toEqual([]);
   });
 
@@ -209,9 +207,9 @@ describe("HarnessGateway auth readiness projection", () => {
     const seen: Array<{ source?: string; fresh?: boolean }> = [];
     const target = {
       id: "fake-targeted-auth",
-      discover: async () => {
+      discover: vi.fn(async () => {
         throw new Error("discover must not run");
-      },
+      }),
       doctor: async (spec) => {
         seen.push({ source: spec.authSource, fresh: spec.fresh });
         return ConformanceReport.parse({
@@ -253,6 +251,7 @@ describe("HarnessGateway auth readiness projection", () => {
       verification: "passed",
     });
     expect(seen).toEqual([{ source: "native_session", fresh: true }]);
+    expect(target.discover).not.toHaveBeenCalled();
     expect(unrelatedCalls).toBe(0);
   });
 });

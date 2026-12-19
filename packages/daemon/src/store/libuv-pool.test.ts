@@ -65,12 +65,12 @@ describe("upload write gate", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(order).toEqual([]);
     releaseA();
+    releaseA(); // The same holder cannot release the next writer's slot.
     const releaseB = await pendingB;
     expect(order).toEqual(["b"]);
     releaseB();
     const releaseC = await pendingC;
     expect(order).toEqual(["b", "c"]);
-    releaseC();
     releaseC();
   });
 

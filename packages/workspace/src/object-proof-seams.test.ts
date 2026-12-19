@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -149,6 +157,7 @@ describe.skipIf(process.platform === "win32")("the content proof of a checkout",
     expect(written).toMatchObject({
       ok: false,
       treeMutated: true,
+      unproven: ["a.txt"],
       refusal: { code: "git_failed", message: expect.stringContaining("EIO") },
     });
   });
@@ -158,11 +167,19 @@ describe.skipIf(process.platform === "win32")("the content proof of a checkout",
     git(repo, ["config", "core.fileMode", "false"]);
     const from = git(repo, ["rev-parse", "HEAD^{tree}"]);
     const to = treeWith(repo, { "tool.sh": "echo after\n" }, "100755");
-    afterCheckout = () => chmodSync(join(repo, "tool.sh"), 0o644);
+    const tool = join(repo, "tool.sh");
+    let executable = false;
+    afterCheckout = () => {
+      executable = !!(lstatSync(tool).mode & 0o100);
+      chmodSync(tool, 0o644);
+    };
 
     const written = await materializeTree({ worktree: repo, from, to, index: "temporary" });
 
     expect(written).toEqual({ ok: true, changed: 1, treeMutated: true });
+    expect(executable).toBe(true);
+    expect(lstatSync(tool).mode & 0o100).toBe(0);
+    expect(readFileSync(tool, "utf8")).toBe("echo after\n");
   });
 });
 
@@ -191,6 +208,7 @@ describe.skipIf(process.platform === "win32")("a checkout over paths with specia
     const written = await materializeTree({ worktree: repo, from, to, index: "temporary" });
 
     expect(written).toEqual({ ok: true, changed: NAMES.length, treeMutated: true });
+    expect(lstatSync(join(repo, removed), { throwIfNoEntry: false })).toBeUndefined();
     for (const name of replaced) expect(readFileSync(join(repo, name), "utf8")).toBe("delivered\n");
   });
 

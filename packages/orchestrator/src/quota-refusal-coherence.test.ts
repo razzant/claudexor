@@ -6,10 +6,15 @@
  * windows or from another candidate. Admission itself is unchanged.
  */
 import { describe, expect, it } from "vitest";
-import type { CredentialProfile, QuotaConstraint, QuotaSnapshot } from "@claudexor/schema";
+import type {
+  CredentialProfile,
+  QuotaConstraint,
+  QuotaRefusal,
+  QuotaSnapshot,
+} from "@claudexor/schema";
 import { resolveAccountForRun } from "./account-resolution.js";
 import { rankAccountPool } from "./account-pool.js";
-import { type CandidateRun, unanimousDeclaredFailure } from "./candidateEvidence.js";
+import { unanimousDeclaredFailure } from "./candidateEvidence.js";
 import { profileQuotaBlock } from "./credential-cooldown.js";
 import { preflightDefaultSubject } from "./credential-preflight.js";
 import type { DeclaredFailure } from "./runTerminalResults.js";
@@ -87,22 +92,19 @@ describe("one snapshot blocking on several windows", () => {
   const spentLater = window({ id: "five_hour", used_ratio: 1, resets_at: in2h });
   const coolingSooner = window({ id: "cooldown", cooldown_until: in1h });
 
+  const cooling = { blocked: true, constraint_id: "cooldown", resets_at: in1h, kind: "cooldown" };
   it.each([
-    ["spent window listed first", [spentLater, coolingSooner]],
-    ["cooldown listed first", [coolingSooner, spentLater]],
-  ])("names the window that owns the earliest recheck, with its own kind (%s)", (_, windows) => {
-    expect(profileQuotaBlock([snapshot("a", windows)], "claude", "a", "local_session")).toEqual({
-      blocked: true,
-      constraint_id: "cooldown",
-      resets_at: in1h,
-      kind: "cooldown",
-    });
-  });
-
-  it("keeps a single spent window as provider exhaustion", () => {
+    ["spent window listed first", [spentLater, coolingSooner], cooling],
+    ["cooldown listed first", [coolingSooner, spentLater], cooling],
+    [
+      "spent window only",
+      [spentLater],
+      { blocked: true, constraint_id: "five_hour", resets_at: in2h, kind: "exhausted" },
+    ],
+  ] as const)("names the earliest recheck window and its own kind (%s)", (_, windows, expected) => {
     expect(
-      profileQuotaBlock([snapshot("a", [spentLater])], "claude", "a", "local_session"),
-    ).toEqual({ blocked: true, constraint_id: "five_hour", resets_at: in2h, kind: "exhausted" });
+      profileQuotaBlock([snapshot("a", [...windows])], "claude", "a", "local_session"),
+    ).toEqual(expected);
   });
 });
 
@@ -179,13 +181,25 @@ describe("provider block and owner reserve on different windows", () => {
 });
 
 describe("a provider-spent window with an unknown reset after a softer reserve", () => {
-  const spentUnknownReset = snapshot("a", [
-    window({ id: "seven_day", used_ratio: 0.92, resets_at: in3d }),
-    window({ id: "weekly_scoped:Opus", used_ratio: 1, resets_at: null }),
-  ]);
-
-  it("is labelled provider exhaustion, never the owner's reserve", async () => {
-    const { error, event } = await pinnedRefusal([spentUnknownReset]);
+  it("uses the owner reserve only until a provider-spent window takes precedence", async () => {
+    const reserve = window({ id: "seven_day", used_ratio: 0.92, resets_at: in3d });
+    const alone = await pinnedRefusal([snapshot("a", [{ ...reserve }])]);
+    expect(alone.error).toMatchObject({
+      resetsAt: in3d,
+      quotaRefusal: { basis: "owner_reserve", constraintId: "seven_day", usedRatio: 0.92 },
+    });
+    expect(alone.event).toMatchObject({
+      basis: "owner_reserve",
+      constraint_id: "seven_day",
+      used_ratio: 0.92,
+      resets_at: in3d,
+    });
+    const { error, event } = await pinnedRefusal([
+      snapshot("a", [
+        reserve,
+        window({ id: "weekly_scoped:Opus", used_ratio: 1, resets_at: null }),
+      ]),
+    ]);
     expect(error).toMatchObject({
       code: "subscription_window_exhausted",
       resetsAt: null,
@@ -194,53 +208,55 @@ describe("a provider-spent window with an unknown reset after a softer reserve",
     expect(String((error as unknown as Error).message)).not.toContain("reserve");
     expect(event).toMatchObject({ basis: "provider_window", resets_at: null, used_ratio: 1 });
   });
-
-  it("a reserve-only account is still the owner's reserve", async () => {
-    const reserveOnly = snapshot("a", [
-      window({ id: "seven_day", used_ratio: 0.92, resets_at: in3d }),
-    ]);
-    const { error } = await pinnedRefusal([reserveOnly]);
-    expect(error).toMatchObject({
-      resetsAt: in3d,
-      quotaRefusal: { basis: "owner_reserve", constraintId: "seven_day", usedRatio: 0.92 },
-    });
-  });
 });
 
 describe("multi-candidate reduction keeps only shared refusal details", () => {
-  const limited = (constraintId: string, resetsAt: string): CandidateRun =>
-    ({
-      attemptId: constraintId,
-      harnessId: "claude",
-      errored: true,
-      declaredFailure: {
-        category: "harness_unavailable",
-        code: "subscription_window_exhausted",
-        resetsAt,
-        quotaRefusal: {
-          basis: "provider_cooldown",
-          constraintId,
-          usedRatio: null,
-          threshold: null,
-        },
-      } satisfies DeclaredFailure,
-    }) as CandidateRun;
-
-  it("drops a window the candidates do not share instead of pairing it with another's reset", () => {
-    expect(
-      unanimousDeclaredFailure([limited("five_hour", in1h), limited("weekly", in2h)]),
-    ).toMatchObject({
-      resetsAt: in2h,
-      quotaRefusal: { basis: "provider_cooldown", constraintId: null, usedRatio: null },
-    });
+  const limited = (quotaRefusal: QuotaRefusal, resetsAt: string) => ({
+    declaredFailure: {
+      category: "harness_unavailable",
+      code: "subscription_window_exhausted",
+      resetsAt,
+      quotaRefusal,
+    } satisfies DeclaredFailure,
   });
 
-  it("keeps a window every candidate shares", () => {
-    expect(
-      unanimousDeclaredFailure([limited("five_hour", in1h), limited("five_hour", in2h)]),
-    ).toMatchObject({
+  it.each([
+    ["five_hour", "five_hour"],
+    ["weekly", null],
+  ] as const)(
+    "reports the later provider reset and only a shared window (%s on the later try)",
+    (laterWindow, sharedWindow) => {
+      const shared = {
+        basis: "provider_cooldown",
+        constraintId: "five_hour",
+        usedRatio: null,
+        threshold: null,
+      } as const;
+      expect(
+        unanimousDeclaredFailure([
+          limited(shared, in1h),
+          limited({ ...shared, constraintId: laterWindow }, in2h),
+        ]),
+      ).toMatchObject({ resetsAt: in2h, quotaRefusal: { ...shared, constraintId: sharedWindow } });
+    },
+  );
+
+  it.each([
+    ["constraintId", "weekly"],
+    ["usedRatio", 0.97],
+    ["threshold", 0.85],
+  ] as const)("drops only a differing %s and keeps the later reset", (field, different) => {
+    const shared: QuotaRefusal = {
+      basis: "owner_reserve",
+      constraintId: "five_hour",
+      usedRatio: 0.95,
+      threshold: 0.9,
+    };
+    const earlier = limited(shared, in1h);
+    const later = limited({ ...shared, [field]: different }, in2h);
+    expect(unanimousDeclaredFailure([earlier, later])).toMatchObject({
       resetsAt: in2h,
-      quotaRefusal: { basis: "provider_cooldown", constraintId: "five_hour" },
+      quotaRefusal: { ...shared, [field]: null },
     });
   });
 });

@@ -51,27 +51,6 @@ const codex = {
   native_session_started: false,
 };
 
-it("reads persisted Codex window receipts while keeping legacy attempts readable", () => {
-  const known = { requested_tokens: 872_000, observed_tokens: 828_400 };
-  const noWitness = { requested_tokens: null, observed_tokens: null };
-  const result = telemetry([
-    cursor,
-    { ...codex, native_context_window: known },
-    { ...codex, attempt_id: "a03", native_context_window: noWitness },
-  ]);
-  expect(
-    JSON.parse(JSON.stringify({ telemetry: result })).telemetry.attempts.map(
-      (attempt: Record<string, unknown>) => attempt["native_context_window"],
-    ),
-  ).toEqual([undefined, known, noWitness]);
-  expect(nativeRouteLines(result).slice(-2)).toEqual([
-    "context window: attempt=a02 requested_raw=872000 observed_usable=828400",
-    "context window: attempt=a03 requested_raw=unconfirmed observed_usable=unknown",
-  ]);
-  expect(nativeRouteLines(telemetry([cursor, codex]))).toEqual(
-    accessRouteLines(telemetry([cursor, codex])),
-  );
-});
 const inherited = {
   attempt_id: "a04",
   harness_id: "claude",
@@ -88,7 +67,7 @@ const inherited = {
 
 describe("inspect route lines", () => {
   it("names each route's native access, its mechanism and the OS boundary it lacks", () => {
-    expect(accessRouteLines(telemetry([cursor, codex, { ...codex, attempt_id: "a03" }]))).toEqual([
+    expect(nativeRouteLines(telemetry([cursor, codex, { ...codex, attempt_id: "a03" }]))).toEqual([
       'access route: harness=cursor access=readonly native="--force --sandbox enabled --trust --mode ask" mechanism=tool_allowlist os_file_boundary=none_declared native_session=started home=not_scoped',
       'access route: harness=codex access=readonly native="sandbox=read-only approvalPolicy=never approvalsReviewer=auto_review" mechanism=fs_sandbox os_file_boundary=vendor_sandbox native_session=not_reported',
     ]);

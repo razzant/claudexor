@@ -123,9 +123,10 @@ describe("request delivery proof on the existing dispatcher", () => {
         res.end("ok");
       });
     });
-    const requests = Array.from({ length: 5 }, (_, i) =>
-      bodyOf(JSON.stringify({ text: "Я🦉".repeat(20_000 + i) })),
+    const originals = Array.from({ length: 5 }, (_, i) =>
+      Buffer.from(JSON.stringify({ text: "Я🦉".repeat(20000 + i) }), "utf8"),
     );
+    const requests = originals.map((bytes) => new RequestDelivery(Buffer.from(bytes)));
     try {
       await Promise.all(
         requests.map(async (request) => {
@@ -133,10 +134,15 @@ describe("request delivery proof on the existing dispatcher", () => {
           expect(await response.text()).toBe("ok");
         }),
       );
-      for (const request of requests) {
-        expect(received.some((bytes) => bytes.equals(request.bytes))).toBe(true);
+      expect(received).toHaveLength(originals.length);
+      for (const [index, request] of requests.entries()) {
+        const sent = originals[index]!;
+        const match = received.findIndex((bytes) => bytes.equals(sent));
+        expect(match).toBeGreaterThanOrEqual(0);
+        received.splice(match, 1);
         expect(request.facts()).toMatchObject({
-          handedOffBytes: request.bytes.length,
+          bodyBytes: sent.length,
+          handedOffBytes: sent.length,
           dispatches: 1,
           responseReceived: true,
         });
@@ -176,19 +182,6 @@ describe("request delivery proof on the existing dispatcher", () => {
     }
   });
 
-  it("proves a refused connection through the dispatch callback, preserving an unobserved byte count", async () => {
-    const server = await endpoint((_req, res) => res.end("unused"));
-    await server.close();
-    const delivery = bodyOf("complete body");
-    await expect(send(server.url, delivery)).rejects.toThrow();
-    expect(delivery.notDelivered()).toMatchObject({
-      basis: "connect_failure",
-      handedOffBytes: null,
-      observedChunks: 0,
-      errorCodes: ["ECONNREFUSED"],
-    });
-  });
-
   it.each([
     ["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT"],
     ["ENOTFOUND", "ENOTFOUND"],
@@ -196,7 +189,14 @@ describe("request delivery proof on the existing dispatcher", () => {
     ["EADDRNOTAVAIL", "EADDRNOTAVAIL"],
     ["EHOSTUNREACH", "EHOSTUNREACH"],
     ["ENETDOWN", "ENETDOWN"],
+    ["ECONNRESET", "ECONNRESET"],
+    ["EAI_AGAIN", "EAI_AGAIN"],
+    ["UND_ERR_CLOSED", "UND_ERR_CLOSED"],
+    ["ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION"],
     ["notes/picnic.txt", null],
+    ["ERR_PICNIC", null],
+    ["UND_ERR_PICNIC", null],
+    [7, null],
     [undefined, null],
   ] as const)("requires the pre-connect callback provenance for %s", async (code, publicCode) => {
     setGlobalDispatcher(
@@ -248,45 +248,55 @@ describe("request delivery proof on the existing dispatcher", () => {
     expect(delivery.notDelivered()).toBeNull();
   });
 
-  it("does not erase a prior response or handoff when a later same-fetch request cannot connect", async () => {
-    const delivery = bodyOf("body");
-    const observer = delivery.request().dispatcher;
-    let attempt = 0;
-    setGlobalDispatcher(
-      new Proxy(originalDispatcher, {
-        get(target, key) {
-          if (key === "dispatch")
-            return (_opts: unknown, handler: Dispatcher.DispatchHandler) => {
-              if (attempt++ === 0) {
-                handler.onConnect?.(() => {});
-                // Native implementations pass the chunk, despite the declaration
-                // in both undici-types6 and undici7 describing two numeric args.
-                (handler.onBodySent as unknown as (chunk: Buffer) => void)?.(Buffer.from("body"));
-              }
-              handler.onError?.(Object.assign(new Error("connector"), { code: "ECONNREFUSED" }));
-              return true;
-            };
-          return Reflect.get(target, key, target);
+  it.each([false, true])(
+    "keeps prior handoff evidence when the next connection fails (response %s)",
+    (response) => {
+      const delivery = bodyOf("body");
+      const observer = delivery.request().dispatcher;
+      let attempt = 0;
+      setGlobalDispatcher(
+        new Proxy(originalDispatcher, {
+          get(target, key) {
+            if (key === "dispatch")
+              return (_opts: unknown, handler: Dispatcher.DispatchHandler) => {
+                if (attempt++ === 0) {
+                  handler.onConnect?.(() => {});
+                  // Native implementations pass the chunk, despite the declaration
+                  // in both undici-types6 and undici7 describing two numeric args.
+                  (handler.onBodySent as unknown as (chunk: Buffer) => void)?.(
+                    Buffer.from(response ? "bo" : "body"),
+                  );
+                  if (response) handler.onHeaders?.(200, [], () => {}, "OK");
+                }
+                handler.onError?.(Object.assign(new Error("connector"), { code: "ECONNREFUSED" }));
+                return true;
+              };
+            return Reflect.get(target, key, target);
+          },
+        }),
+      );
+      const options = { origin: "http://localhost", path: "/", method: "POST" as const };
+      const handler = {
+        onConnect() {},
+        onError() {},
+        onHeaders() {
+          return true;
         },
-      }),
-    );
-    const options = { origin: "http://localhost", path: "/", method: "POST" as const };
-    const handler = {
-      onConnect() {},
-      onError() {},
-      onHeaders() {
-        return true;
-      },
-      onData() {
-        return true;
-      },
-      onComplete() {},
-    };
-    observer.dispatch(options, handler);
-    observer.dispatch(options, handler);
-    expect(delivery.facts().dispatches).toBe(2);
-    expect(delivery.notDelivered()).toBeNull();
-  });
+        onData() {
+          return true;
+        },
+        onComplete() {},
+      };
+      observer.dispatch(options, handler);
+      observer.dispatch(options, handler);
+      expect(delivery.facts()).toMatchObject({
+        dispatches: 2,
+        responseReceived: response,
+        handedOffBytes: response ? 2 : 4,
+      });
+      expect(delivery.notDelivered()).toBeNull();
+    },
+  );
 
   it("forwards an unfamiliar public callback shape without throwing or inventing bytes", () => {
     const observed: unknown[][] = [];
@@ -403,7 +413,7 @@ describe("request delivery proof on the existing dispatcher", () => {
         get(target, key) {
           if (key === "dispatch")
             return (options: Record<string, unknown>) => {
-              seen.push(options);
+              seen.push({ ...options });
               return true;
             };
           return Reflect.get(target, key, target);
@@ -411,10 +421,12 @@ describe("request delivery proof on the existing dispatcher", () => {
       }),
     );
     const options = { origin: "http://localhost", path: "/", method: "POST" as const };
+    const original = { ...options };
     bodyOf("body").request({ headMs: 1_000, silenceMs: 2_000 }).dispatcher.dispatch(options, {});
+    expect(options).toEqual(original);
     bodyOf("body").request().dispatcher.dispatch(options, {});
-    expect(seen[0]).toEqual({ ...options, headersTimeout: 1_000, bodyTimeout: 2_000 });
-    expect(seen[1]).toBe(options);
+    expect(seen).toEqual([{ ...original, headersTimeout: 1000, bodyTimeout: 2000 }, original]);
+    expect(options).toEqual(original);
   });
 
   it("stops waiting for a response head at its bound, and for a silent body at its bound", async () => {

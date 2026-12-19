@@ -1,17 +1,20 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   WorkspaceManager,
   envelopeBaseOf,
@@ -19,7 +22,7 @@ import {
   retainForInspection,
 } from "@claudexor/workspace";
 import { writePatchObject } from "@claudexor/util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   runRetentionPass,
   readRunTombstone,
@@ -27,19 +30,6 @@ import {
   type RetentionPolicy,
   type RetentionProject,
 } from "./retention.js";
-import { rmSync as __rmSyncReap } from "node:fs";
-import { afterAll as __afterAllReap } from "vitest";
-
-// W-h: reap every temp dir this suite creates so the gate stops leaking tmpdirs.
-const __reapDirs: string[] = [];
-function reapMk(...args: Parameters<typeof mkdtempSync>): string {
-  const dir = mkdtempSync(...args);
-  __reapDirs.push(dir);
-  return dir;
-}
-__afterAllReap(() => {
-  for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
-}, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 const roots: string[] = [];
 afterEach(() => {
@@ -55,7 +45,7 @@ const POLICY: RetentionPolicy = {
 };
 
 function sandbox(): { project: RetentionProject; root: string } {
-  const root = reapMk(join(tmpdir(), "claudexor-retention-"));
+  const root = mkdtempSync(join(tmpdir(), "claudexor-retention-"));
   roots.push(root);
   const runsDir = join(root, "runs");
   const reviewsDir = join(root, "repo", ".claudexor", "reviews");
@@ -123,32 +113,49 @@ describe("runRetentionPass", () => {
       "run-interrupted",
     ]);
   });
-  it("keeps and discloses a run whose inspection addresses cannot be read; deletes the rest", async () => {
+  it.each([
+    "attempts",
+    "final/work_product.yaml",
+    "final/delivery_state.yaml",
+    "arbitration/decision.yaml",
+  ])("keeps only the affected run until unreadable %s is repaired", async (name) => {
     const { project } = sandbox();
     const unreadable = seedRun(project.runsDir, "run-unreadable");
-    writeFileSync(join(unreadable, "attempts"), "not a directory");
+    const path = join(unreadable, name);
+    const contents = name === "attempts" ? "not a directory" : "[unterminated";
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, contents);
     seedRun(project.runsDir, "run-ordinary");
     const records = ["run-unreadable", "run-ordinary"].map((runId) => ({
       runId,
       state: "failed",
       finishedAt: daysAgo(90),
     }));
-    const receipt = await runRetentionPass(
-      { ...POLICY, keepLastRunsPerProject: 0 },
-      { dry_run: false },
-      deps(project, { records: () => records }),
-    );
+    const collect = () =>
+      runRetentionPass(
+        { ...POLICY, keepLastRunsPerProject: 0 },
+        { dry_run: false },
+        deps(project, { records: () => records }),
+      );
+    const receipt = await collect();
     expect(receipt.deleted_runs.map((row) => row.run_id)).toEqual(["run-ordinary"]);
     expect(receipt.kept.actionable).toBe(1);
+    const reason =
+      name === "attempts"
+        ? expect.stringMatching(/^runs\/run-unreadable: .*ENOTDIR/)
+        : expect.stringContaining(path);
     expect(receipt.holds).toContainEqual(
-      expect.objectContaining({
-        class: "cleanup_suppressed",
-        example: expect.stringMatching(/^runs\/run-unreadable: .*ENOTDIR/),
-      }),
+      expect.objectContaining({ class: "cleanup_suppressed", example: reason }),
     );
-    expect(receipt.errors).toEqual([expect.stringMatching(/^runs\/run-unreadable: .*ENOTDIR/)]);
-    expect(readFileSync(join(unreadable, "attempts"), "utf8")).toBe("not a directory");
+    expect(receipt.errors).toEqual([reason]);
+    expect(readFileSync(path, "utf8")).toBe(contents);
     expect(existsSync(join(project.runsDir, "run-ordinary", "final"))).toBe(false);
+    if (name === "attempts") rmSync(path);
+    else writeFileSync(path, "kind: report\n");
+    const repaired = await collect();
+    expect(repaired.errors).toEqual([]);
+    expect(repaired.deleted_runs.map((run) => run.run_id)).toEqual(["run-unreadable"]);
+    expect(existsSync(join(unreadable, "attempt.log"))).toBe(false);
   });
   // chmod 0o000 denies reads only where the platform honors the mode bits for
   // the current user (not root, not Windows where Node changes only the write
@@ -315,6 +322,7 @@ describe("runRetentionPass", () => {
       ["run-taken-young", "kind: patch\nmeta:\n  apply_state: not_applied\n"],
       ["run-files", "kind: files\nmeta:\n  apply_state: not_applied\n"],
       ["run-legacy", "kind: patch\nmeta:\n  apply_state: not_applied\n"],
+      ["run-applied", "meta:\n  result_kind: patch\n  apply_state: applied\n"],
     ] as const;
     for (const [runId, workProduct] of rows) {
       const runDir = seedRun(project.runsDir, runId, { workProduct });
@@ -337,6 +345,7 @@ describe("runRetentionPass", () => {
       }),
     );
     expect(receipt.deleted_runs.map((row) => row.run_id).sort()).toEqual([
+      "run-applied",
       "run-no-change",
       "run-taken",
     ]);
@@ -350,7 +359,7 @@ describe("runRetentionPass", () => {
   });
   it("deletes only old terminal unreferenced trees, keeps newest-N, leaves a tombstone", async () => {
     const { project } = sandbox();
-    seedRun(project.runsDir, "run-old-a");
+    const oldest = seedRun(project.runsDir, "run-old-a");
     seedRun(project.runsDir, "run-old-b");
     seedRun(project.runsDir, "run-young");
     const records = [
@@ -358,13 +367,14 @@ describe("runRetentionPass", () => {
       { runId: "run-old-b", state: "succeeded", finishedAt: daysAgo(45) },
       { runId: "run-young", state: "succeeded", finishedAt: daysAgo(2) },
     ];
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: false },
-      deps(project, {
-        records: () => records,
-      }),
-    );
+    const collect = (dry_run: boolean) =>
+      runRetentionPass(POLICY, { dry_run }, deps(project, { records: () => records }));
+    const preview = await collect(true);
+    expect(preview.dry_run).toBe(true);
+    expect(preview.deleted_runs.map((run) => run.run_id)).toEqual(["run-old-a"]);
+    expect(readFileSync(join(oldest, "attempt.log"), "utf8")).toBe("x".repeat(1024));
+    expect(readRunTombstone(oldest)).toBeNull();
+    const receipt = await collect(false);
 
     // run-young survives the age window; run-old-b is the newest aged
     // candidate and survives keepLastRunsPerProject=1; run-old-a dies.
@@ -375,43 +385,24 @@ describe("runRetentionPass", () => {
     expect(existsSync(join(project.runsDir, "run-old-b", "final", "summary.md"))).toBe(true);
     // The tree is gone; the tombstone projection remains.
     expect(existsSync(join(project.runsDir, "run-old-a", "attempt.log"))).toBe(false);
-    const tombstone = readRunTombstone(join(project.runsDir, "run-old-a"));
-    expect(tombstone).toMatchObject({ run_id: "run-old-a", reason: "retention" });
-    // A second pass skips the tombstone instead of re-deleting.
-    const second = await runRetentionPass(
-      POLICY,
-      { dry_run: false },
-      deps(project, {
-        records: () => records,
-      }),
-    );
-    expect(second.deleted_runs).toEqual([]);
-  });
-
-  it("dry_run reports the same decisions without touching disk", async () => {
-    const { project } = sandbox();
-    seedRun(project.runsDir, "run-old");
-    seedRun(project.runsDir, "run-newer");
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true },
-      deps(project, {
-        records: () => [
-          { runId: "run-old", state: "succeeded", finishedAt: daysAgo(90) },
-          { runId: "run-newer", state: "succeeded", finishedAt: daysAgo(60) },
-        ],
-      }),
-    );
-    expect(receipt.dry_run).toBe(true);
-    expect(receipt.deleted_runs.map((d) => d.run_id)).toEqual(["run-old"]);
-    expect(existsSync(join(project.runsDir, "run-old", "attempt.log"))).toBe(true);
-    expect(readRunTombstone(join(project.runsDir, "run-old"))).toBeNull();
+    const marker = join(oldest, "tombstone.yaml");
+    const raw = readFileSync(marker, "utf8");
+    expect(raw).toContain("reason: retention");
+    expect(readRunTombstone(oldest)).toEqual({
+      run_id: "run-old-a",
+      reason: "retention",
+      deleted_at: new Date(NOW).toISOString(),
+    });
+    expect((await collect(false)).deleted_runs).toEqual([]);
+    expect(readFileSync(marker, "utf8")).toBe(raw);
   });
 
   it("protects active, referenced, blocked, applyable, and unproven trees", async () => {
     const { project } = sandbox();
     seedRun(project.runsDir, "run-running");
     seedRun(project.runsDir, "run-referenced");
+    // A future lifecycle must not make an old command eligible for removal.
+    seedRun(project.runsDir, "run-future-state");
     // D8: a needs-decision run is a succeeded lifecycle whose decision.facts
     // carry review=blocked — retention keeps it actionable via the facts.
     seedRun(project.runsDir, "run-blocked", {
@@ -435,6 +426,7 @@ describe("runRetentionPass", () => {
         records: () => [
           { runId: "run-running", state: "running" },
           { runId: "run-referenced", state: "succeeded", finishedAt: daysAgo(90) },
+          { runId: "run-future-state", state: "awaiting_quorum", finishedAt: daysAgo(90) },
           { runId: "run-blocked", state: "succeeded", finishedAt: daysAgo(90) },
           { runId: "run-applyable", state: "succeeded", finishedAt: daysAgo(90) },
           { runId: "run-convergence-patch", state: "succeeded", finishedAt: daysAgo(90) },
@@ -444,46 +436,12 @@ describe("runRetentionPass", () => {
     );
     expect(receipt.deleted_runs).toEqual([]);
     expect(receipt.kept).toMatchObject({
-      active: 1,
+      active: 2,
       referenced: 1,
       actionable: 3,
       unknown_state: 1,
     });
-  });
-
-  it("fails closed on a record state it does not recognize as terminal", async () => {
-    // The terminal set is an ALLOWLIST: a state added to ControlRunState later
-    // (or a record written by a different engine version) must protect its
-    // tree, never default to deletable.
-    const { project } = sandbox();
-    seedRun(project.runsDir, "run-future-state");
-    const receipt = await runRetentionPass(
-      { ...POLICY, keepLastRunsPerProject: 0 },
-      { dry_run: false },
-      deps(project, {
-        records: () => [
-          { runId: "run-future-state", state: "awaiting_quorum", finishedAt: daysAgo(90) },
-        ],
-      }),
-    );
-    expect(receipt.deleted_runs).toEqual([]);
-    expect(receipt.kept.active).toBe(1);
     expect(existsSync(join(project.runsDir, "run-future-state", "attempt.log"))).toBe(true);
-  });
-
-  it("an APPLIED patch ages out normally (its lifecycle is complete)", async () => {
-    const { project } = sandbox();
-    seedRun(project.runsDir, "run-applied", {
-      workProduct: "meta:\n  result_kind: patch\n  apply_state: applied\n",
-    });
-    const receipt = await runRetentionPass(
-      { ...POLICY, keepLastRunsPerProject: 0 },
-      { dry_run: false },
-      deps(project, {
-        records: () => [{ runId: "run-applied", state: "succeeded", finishedAt: daysAgo(90) }],
-      }),
-    );
-    expect(receipt.deleted_runs.map((d) => d.run_id)).toEqual(["run-applied"]);
   });
 
   it("a project WITHOUT review debris is a clean no-op, never a false error", async () => {
@@ -500,11 +458,10 @@ describe("runRetentionPass", () => {
     const { project, root } = sandbox();
     // A hostile/misconfigured repo ships `.claudexor/reviews` as a symlink to
     // an out-of-repo dir holding an aged diff-* tree. The GC must NOT follow it.
-    const { mkdirSync: mkd, rmSync: rm, symlinkSync, utimesSync } = await import("node:fs");
-    rm(project.reviewsDir!, { recursive: true, force: true });
+    rmSync(project.reviewsDir!, { recursive: true, force: true });
     const outside = join(root, "outside-reviews");
     const victim = join(outside, "diff-2026-05-01T00-00-00");
-    mkd(victim, { recursive: true });
+    mkdirSync(victim, { recursive: true });
     writeFileSync(join(victim, "evidence.md"), "e");
     const past = new Date(NOW - 60 * DAY_MS);
     utimesSync(victim, past, past);
@@ -525,17 +482,24 @@ describe("runRetentionPass", () => {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "evidence.md"), "e");
     }
-    // Age the old tree on disk (mtime is the age source for review trees).
     const past = new Date(NOW - 60 * DAY_MS);
-    const { utimesSync, realpathSync } = await import("node:fs");
-    utimesSync(oldReview, past, past);
+    for (const old of [oldReview, foreign]) utimesSync(old, past, past);
+    const yesterday = new Date(NOW - DAY_MS);
+    utimesSync(freshReview, yesterday, yesterday);
     // The swept path is the CANONICAL one: the parent fence resolves symlinks
     // (on macOS /var -> /private/var) before walking, so the receipt reports
     // the real path the engine deleted. Resolve it BEFORE the sweep removes it.
     const canonicalOldReview = realpathSync(oldReview);
 
-    const receipt = await runRetentionPass(POLICY, { dry_run: false }, deps(project));
+    const first = { ...sandbox().project, reviewsDir: null };
+    const receipt = await runRetentionPass(
+      POLICY,
+      { dry_run: false },
+      deps(project, { projects: () => [first, project] }),
+    );
+    expect(receipt.errors).toEqual([]);
     expect(receipt.deleted_reviews.map((d) => d.path)).toEqual([canonicalOldReview]);
+    expect(existsSync(oldReview)).toBe(false);
     expect(existsSync(freshReview)).toBe(true);
     expect(existsSync(foreign)).toBe(true);
   });
@@ -577,151 +541,62 @@ describe("runRetentionPass", () => {
     expect(existsSync(object)).toBe(true);
   });
 
-  it("bounded batches disclose truncation instead of silently stopping", async () => {
-    const { project } = sandbox();
-    seedRun(project.runsDir, "run-a");
-    seedRun(project.runsDir, "run-b");
-    const receipt = await runRetentionPass(
-      { ...POLICY, keepLastRunsPerProject: 0 },
-      { dry_run: false },
-      deps(project, {
-        records: () => [
-          { runId: "run-a", state: "succeeded", finishedAt: daysAgo(90) },
-          { runId: "run-b", state: "succeeded", finishedAt: daysAgo(90) },
-        ],
-        maxDeletionsPerPass: 1,
-      }),
-    );
-    expect(receipt.deleted_runs).toHaveLength(1);
-    expect(receipt.errors.join("\n")).toContain("truncated at 1");
-  });
-
-  it("does not claim truncation when the cap lands exactly on the last work there was", async () => {
-    // Cap reached, but nothing remained to sweep: "run gc again to continue"
-    // would be a false disclosure (the daemon logs errors as a problem).
-    const { project } = sandbox();
-    seedRun(project.runsDir, "run-only");
-    const receipt = await runRetentionPass(
-      { ...POLICY, keepLastRunsPerProject: 0 },
-      { dry_run: false },
-      {
-        projects: () => [project],
-        records: () => [{ runId: "run-only", state: "succeeded", finishedAt: daysAgo(90) }],
-        referencedRunIds: () => new Set(),
-        now: () => NOW,
-        maxDeletionsPerPass: 1,
-      },
-    );
-    expect(receipt.deleted_runs).toHaveLength(1);
-    expect(receipt.errors).toEqual([]);
-  });
-
-  it("sweeps EVERY project's reviews — a project without a reviews dir is not a stop", async () => {
-    // The no-project root carries reviewsDir: null. Skipping it must not skip
-    // the projects after it.
-    const withReviews = sandbox();
-    const old = join(withReviews.project.reviewsDir!, "diff-2026-05-01T00-00-00");
-    mkdirSync(old, { recursive: true });
-    writeFileSync(join(old, "evidence.md"), "e");
-    const { utimesSync, realpathSync } = await import("node:fs");
-    const past = new Date(NOW - 60 * DAY_MS);
-    utimesSync(old, past, past);
-    const canonicalOld = realpathSync(old);
-    const nullReviews = { ...sandbox().project, reviewsDir: null };
-
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: false },
-      {
-        projects: () => [nullReviews, withReviews.project], // null one FIRST
-        records: () => [],
-        referencedRunIds: () => new Set(),
-        now: () => NOW,
-      },
-    );
-    expect(receipt.deleted_reviews.map((d) => d.path)).toEqual([canonicalOld]);
-  });
-
-  it("discloses truncation even when the cap falls on a project's LAST candidate", async () => {
-    // Two projects, each with one aged deletable run; cap = 1. The cap is hit
-    // as project A's last (only) candidate, so A's inner loop ends normally —
-    // the disclosure must still fire for the skipped project B.
-    const a = sandbox();
-    const b = sandbox();
-    seedRun(a.project.runsDir, "run-a");
-    seedRun(b.project.runsDir, "run-b");
-    const receipt = await runRetentionPass(
-      { ...POLICY, keepLastRunsPerProject: 0 },
-      { dry_run: false },
-      {
-        projects: () => [a.project, b.project],
-        records: () => [
-          { runId: "run-a", state: "succeeded", finishedAt: daysAgo(90) },
-          { runId: "run-b", state: "succeeded", finishedAt: daysAgo(90) },
-        ],
-        referencedRunIds: () => new Set(),
-        now: () => NOW,
-        maxDeletionsPerPass: 1,
-      },
-    );
-    expect(receipt.deleted_runs).toHaveLength(1);
-    expect(receipt.errors.join("\n")).toContain("truncated at 1");
-  });
-
-  it("reports NON-engine top-level data-root entries by name, never engine-owned ones (default mode)", async () => {
-    const { project, root } = sandbox();
-    const dataRoot = join(root, "data-root");
-    // Engine-owned (current + legacy) and dotfile entries must NOT be listed.
-    // "remote" is engine-managed (harness-installer's pinned vendor prefix).
-    for (const owned of ["v3", "node", "profiles", "runtime", "daemon", "remote"]) {
-      mkdirSync(join(dataRoot, owned), { recursive: true });
-    }
-    writeFileSync(join(dataRoot, "config.yaml"), "retention: {}\n");
-    writeFileSync(join(dataRoot, ".DS_Store"), "");
-    // Foreign operator debris (dirs and files alike) IS listed, sorted.
-    // "isolated" is operator scratch, not engine-owned — it is foreign too.
-    // In the DEFAULT root mode the engine keeps secrets.json, plugins, quota
-    // and workspaces under the v3 subtree, so top-level copies are foreign.
-    mkdirSync(join(dataRoot, "isolated"), { recursive: true });
-    mkdirSync(join(dataRoot, "reviews"), { recursive: true });
-    mkdirSync(join(dataRoot, "my-scratch"), { recursive: true });
-    writeFileSync(join(dataRoot, "notes.txt"), "n");
-    mkdirSync(join(dataRoot, "plugins"), { recursive: true });
-    mkdirSync(join(dataRoot, "quota"), { recursive: true });
-    mkdirSync(join(dataRoot, "workspaces"), { recursive: true });
-    writeFileSync(join(dataRoot, "secrets.json"), "{}\n");
-
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true, data_root_report: true },
-      {
-        ...deps(project),
-        dataRoot,
-      },
-    );
-    expect(receipt.data_root_unrecognized).toEqual([
-      "isolated",
-      "my-scratch",
-      "notes.txt",
-      "plugins",
-      "quota",
-      "reviews",
-      "secrets.json",
-      "workspaces",
-    ]);
-    expect(receipt.errors).toEqual([]);
-  });
+  it.each(["two runs", "last run", "two projects"])(
+    "discloses truncation only when a bounded batch leaves work (%s)",
+    async (layout) => {
+      const { project } = sandbox();
+      const projects = layout === "two projects" ? [project, sandbox().project] : [project];
+      const more = layout !== "last run";
+      const ids = more ? ["run-a", "run-b"] : ["run-only"];
+      const trees = ids.map((id, index) => seedRun((projects[index] ?? project).runsDir, id));
+      const onBatchTruncated = vi.fn();
+      const receipt = await runRetentionPass(
+        { ...POLICY, keepLastRunsPerProject: 0 },
+        { dry_run: false },
+        deps(project, {
+          projects: () => projects,
+          records: () =>
+            ids.map((runId) => ({ runId, state: "succeeded", finishedAt: daysAgo(90) })),
+          maxDeletionsPerPass: 1,
+          onBatchTruncated,
+        }),
+      );
+      expect(receipt.deleted_runs).toHaveLength(1);
+      expect(trees.filter((tree) => existsSync(join(tree, "attempt.log")))).toHaveLength(
+        more ? 1 : 0,
+      );
+      expect(receipt.truncated).toBe(more);
+      expect(onBatchTruncated).toHaveBeenCalledTimes(more ? 1 : 0);
+      if (more) expect(receipt.errors.join("\n")).toContain("truncated at 1");
+      else expect(receipt.errors).toEqual([]);
+    },
+  );
 
   it.each([
     {
+      label: "default",
       mode: undefined,
-      expected: ["plugins", "quota", "secrets.json", "v1", "workspaces"],
+      expected: [
+        "a-scratch",
+        "isolated",
+        "my-scratch",
+        "notes.txt",
+        "one-shot",
+        "plugins",
+        "quota",
+        "reviews",
+        "secrets.json",
+        "v1",
+        "workspaces",
+        "z-scratch",
+      ],
     },
     {
+      label: "explicit",
       mode: "override" as const,
-      expected: ["v1", "v2", "v3"],
+      expected: ["scratch", "v1", "v2", "v3"],
     },
-  ])("preserves the complete owned-name inventory in $mode mode", async ({ mode, expected }) => {
+  ])("reports the unrecognized entries for the $label data root", async ({ mode, expected }) => {
     const { project, root } = sandbox();
     const dataRoot = join(root, "data-root");
     mkdirSync(dataRoot, { recursive: true });
@@ -744,10 +619,16 @@ describe("runRetentionPass", () => {
     ];
     for (const name of commonDirectories) seedDataRootEntry(dataRoot, name, "directory");
     seedDataRootEntry(dataRoot, "config.yaml", "file");
-    for (const name of ["v1", "v2", "v3", "plugins", "quota", "workspaces"]) {
+    for (const name of ["v1", "v2", "v3", "one-shot", "plugins", "quota", "workspaces"]) {
       seedDataRootEntry(dataRoot, name, "directory");
     }
     seedDataRootEntry(dataRoot, "secrets.json", "file");
+    if (mode === "override") seedDataRootEntry(dataRoot, "scratch", "directory");
+    else {
+      for (const name of ["reviews", "my-scratch", "isolated", "z-scratch", "a-scratch"])
+        seedDataRootEntry(dataRoot, name, "directory");
+      for (const name of [".DS_Store", "notes.txt"]) seedDataRootEntry(dataRoot, name, "file");
+    }
 
     const receipt = await runRetentionPass(
       POLICY,
@@ -759,36 +640,6 @@ describe("runRetentionPass", () => {
       },
     );
     expect(receipt.data_root_unrecognized).toEqual(expected);
-    expect(receipt.errors).toEqual([]);
-  });
-
-  it("reports the default v1/v2/v3 matrix and keeps unrelated names sorted", async () => {
-    const { project, root } = sandbox();
-    const dataRoot = join(root, "data-root");
-    for (const name of ["v1", "v2", "v3", "z-scratch", "a-scratch"]) {
-      mkdirSync(join(dataRoot, name), { recursive: true });
-    }
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true, data_root_report: true },
-      { ...deps(project), dataRoot },
-    );
-    expect(receipt.data_root_unrecognized).toEqual(["a-scratch", "v1", "z-scratch"]);
-    expect(receipt.errors).toEqual([]);
-  });
-
-  it("reports v1/v2/v3 as plain unrecognized names under an explicit override", async () => {
-    const { project, root } = sandbox();
-    const dataRoot = join(root, "data-root");
-    for (const name of ["v1", "v2", "v3", "scratch"]) {
-      mkdirSync(join(dataRoot, name), { recursive: true });
-    }
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true, data_root_report: true },
-      { ...deps(project), dataRoot, dataRootMode: "override" },
-    );
-    expect(receipt.data_root_unrecognized).toEqual(["scratch", "v1", "v2", "v3"]);
     expect(receipt.errors).toEqual([]);
   });
 
@@ -825,47 +676,21 @@ describe("runRetentionPass", () => {
     writeFileSync(join(target, "sentinel.txt"), "outside\n");
     symlinkSync(target, join(dataRoot, "v2"));
     writeFileSync(join(dataRoot, "v3"), "not a directory\n");
+    symlinkSync(target, join(dataRoot, "runtime"));
+    // A healthy owned directory and owned file stay unreported.
+    mkdirSync(join(dataRoot, "node"), { recursive: true });
+    writeFileSync(join(dataRoot, "config.yaml"), "retention: {}\n");
     const receipt = await runRetentionPass(
       POLICY,
       { dry_run: true, data_root_report: true },
       { ...deps(project), dataRoot },
     );
     expect(receipt.data_root_unrecognized).toEqual([
+      "runtime (unexpected-kind)",
       "v2 (unexpected-kind)",
       "v3 (unexpected-kind)",
     ]);
     expect(readFileSync(join(target, "sentinel.txt"), "utf8")).toBe("outside\n");
-    expect(receipt.errors).toEqual([]);
-  });
-
-  it("reports an owned NAME with the wrong on-disk kind as `<name> (unexpected-kind)`", async () => {
-    const { project, root } = sandbox();
-    const dataRoot = join(root, "data-root");
-    mkdirSync(dataRoot, { recursive: true });
-    // A plain FILE where the engine expects the `v3` directory.
-    writeFileSync(join(dataRoot, "v3"), "not a directory");
-    // A SYMLINK under an owned name (even one pointing at a real directory) —
-    // the scan reads dirents WITHOUT following links and flags it.
-    const target = join(root, "elsewhere");
-    mkdirSync(target, { recursive: true });
-    const { symlinkSync } = await import("node:fs");
-    symlinkSync(target, join(dataRoot, "runtime"));
-    // A healthy owned directory and owned file stay unreported.
-    mkdirSync(join(dataRoot, "node"), { recursive: true });
-    writeFileSync(join(dataRoot, "config.yaml"), "retention: {}\n");
-
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true, data_root_report: true },
-      {
-        ...deps(project),
-        dataRoot,
-      },
-    );
-    expect(receipt.data_root_unrecognized).toEqual([
-      "runtime (unexpected-kind)",
-      "v3 (unexpected-kind)",
-    ]);
     expect(receipt.errors).toEqual([]);
   });
 
@@ -930,69 +755,68 @@ describe("runRetentionPass", () => {
     const { project, root } = sandbox();
     const dataRoot = join(root, "data-root");
     mkdirSync(join(dataRoot, "definitely-foreign"), { recursive: true });
-    // The dataRoot is injected (a current daemon), but the client did not opt
-    // in — exactly what an old CLI sends. The receipt must be byte-compatible
-    // with the pre-feature shape: no field, not an empty list.
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true },
-      {
-        ...deps(project),
-        dataRoot,
-      },
-    );
-    expect(receipt.data_root_unrecognized).toBeUndefined();
-    expect("data_root_unrecognized" in receipt).toBe(false);
-    expect(receipt.errors).toEqual([]);
+    const read = vi.spyOn(fs.promises, "readdir");
+    try {
+      syncBuiltinESMExports();
+      const receipt = await runRetentionPass(
+        POLICY,
+        { dry_run: true },
+        { ...deps(project), dataRoot },
+      );
+      expect(receipt).not.toHaveProperty("data_root_unrecognized");
+      expect(receipt.errors).toEqual([]);
+      expect(read.mock.calls.map(([path]) => path)).not.toContain(dataRoot);
+      // Check the same read observer on a request that does opt in.
+      const scanned = await runRetentionPass(
+        POLICY,
+        { dry_run: true, data_root_report: true },
+        { ...deps(project), dataRoot },
+      );
+      expect(scanned.data_root_unrecognized).toEqual(["definitely-foreign"]);
+      expect(read.mock.calls.map(([path]) => path)).toContain(dataRoot);
+    } finally {
+      read.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
-  it("a failed data-root scan leaves the field ABSENT and discloses the error", async () => {
-    const { project, root } = sandbox();
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true, data_root_report: true },
-      {
-        ...deps(project),
-        dataRoot: join(root, "does-not-exist"),
-      },
-    );
-    expect(receipt.data_root_unrecognized).toBeUndefined();
-    expect(receipt.errors.join("\n")).toContain("data root scan");
-    // The advisory scan must never fail the pass itself.
-    expect(receipt.dry_run).toBe(true);
-  });
+  it.each(["missing", "omitted"])(
+    "omits the advisory field when the data root is %s",
+    async (mode) => {
+      const { project, root } = sandbox();
+      const receipt = await runRetentionPass(
+        POLICY,
+        { dry_run: true, data_root_report: true },
+        {
+          ...deps(project),
+          ...(mode === "missing" ? { dataRoot: join(root, "does-not-exist") } : {}),
+        },
+      );
+      expect(receipt).not.toHaveProperty("data_root_unrecognized");
+      if (mode === "missing") expect(receipt.errors.join("\n")).toContain("data root scan");
+      else expect(receipt.errors).toEqual([]);
+      expect(receipt.dry_run).toBe(true);
+    },
+  );
 
-  it("no injected data root means no scan and an absent field even when requested", async () => {
-    const { project } = sandbox();
-    const receipt = await runRetentionPass(
-      POLICY,
-      { dry_run: true, data_root_report: true },
-      deps(project),
-    );
-    expect(receipt.data_root_unrecognized).toBeUndefined();
-    expect(receipt.errors).toEqual([]);
-  });
-
-  it("readRunTombstone round-trips what the pass wrote", async () => {
-    const { project } = sandbox();
-    seedRun(project.runsDir, "run-x");
-    await runRetentionPass(
-      { ...POLICY, keepLastRunsPerProject: 0 },
-      { dry_run: false },
-      deps(project, {
-        records: () => [{ runId: "run-x", state: "succeeded", finishedAt: daysAgo(90) }],
-      }),
-    );
-    const raw = readFileSync(join(project.runsDir, "run-x", "tombstone.yaml"), "utf8");
-    expect(raw).toContain("reason: retention");
-    expect(readRunTombstone(join(project.runsDir, "run-x"))).toMatchObject({
-      run_id: "run-x",
-      deleted_at: new Date(NOW).toISOString(),
+  function coldStores() {
+    return Array.from({ length: 4 }, (_, i) => {
+      const p = sandbox();
+      const gitStore = join(p.root, "git-store");
+      execFileSync("git", ["init", "--bare", "-q", gitStore]);
+      const oid = execFileSync("git", ["--git-dir", gitStore, "hash-object", "-w", "--stdin"], {
+        input: `cold-${i}\n`,
+        encoding: "utf8",
+      }).trim();
+      const loosePath = join(gitStore, "objects", oid.slice(0, 2), oid.slice(2));
+      const aged = new Date(Date.now() - 3 * 3_600_000);
+      utimesSync(loosePath, aged, aged);
+      return { project: p.project, loosePath };
     });
-  });
+  }
 
   it("skips YAML reads on young runs (E4), skips survivingAnchorIds when no old anchor exists, and caps cold git-store sweeps (E5)", async () => {
-    const { project, root } = sandbox();
+    const { project } = sandbox();
     const youngDir = seedRun(project.runsDir, "run-young-broken-yaml");
     // Malformed YAML inside a YOUNG run: because young runs are classified before YAML reads,
     // this file is never read and causes zero errors!
@@ -1003,19 +827,7 @@ describe("runRetentionPass", () => {
     const otherYoung = seedRun(other.project.runsDir, "other-young");
     writeFileSync(join(otherYoung, "final", "work_product.yaml"), "meta: [unterminated");
 
-    const coldEntries = Array.from({ length: 4 }, (_, i) => {
-      const p = sandbox();
-      const gitStore = join(p.root, "git-store");
-      execFileSync("git", ["init", "--bare", "-q", gitStore]);
-      const oid = execFileSync("git", ["--git-dir", gitStore, "hash-object", "-w", "--stdin"], {
-        input: `unreferenced-cold-${i}\n`,
-        encoding: "utf8",
-      }).trim();
-      const loosePath = join(gitStore, "objects", oid.slice(0, 2), oid.slice(2));
-      const aged = new Date(Date.now() - 3 * 3_600_000);
-      utimesSync(loosePath, aged, aged);
-      return { project: p.project, loosePath };
-    });
+    const coldEntries = coldStores();
     const coldProjects = coldEntries.map((entry) => entry.project);
     const presentCount = () => coldEntries.filter((entry) => existsSync(entry.loosePath)).length;
 
@@ -1044,77 +856,59 @@ describe("runRetentionPass", () => {
     expect(batchTriggers).toEqual([]);
     expect(presentCount()).toBe(2);
     const sweptFirstPass = coldEntries.map((entry) => !existsSync(entry.loosePath));
-    // Astra R2 Finding 4: dry-run did NOT advance coldGitStoreCursor, so Pass 1 sweeps exact pair [0, 1]!
+    // Preview must leave the first pair selected for the next actual sweep.
     expect(sweptFirstPass).toEqual([true, true, false, false]);
 
     // Pass 2 rotates round-robin onto the remaining 2 cold git-stores ([2, 3])!
     await runRetentionPass(POLICY, { dry_run: false }, passDeps);
     expect(presentCount()).toBe(0);
-    void root;
   });
 
-  it("yields every 50 cold git-store probes and stops probing once maxColdGitStoreSweepsPerPass is filled (Opus m-1 & Astra M2)", async () => {
+  it("yields every 50 cold git-store probes and stops at the sweep limit", async () => {
     const emptyProjects = Array.from({ length: 110 }, () => sandbox().project);
-    const coldEntries = Array.from({ length: 4 }, (_, i) => {
-      const p = sandbox();
-      const gitStore = join(p.root, "git-store");
-      execFileSync("git", ["init", "--bare", "-q", gitStore]);
-      const oid = execFileSync("git", ["--git-dir", gitStore, "hash-object", "-w", "--stdin"], {
-        input: `bounded-cold-${i}\n`,
-        encoding: "utf8",
-      }).trim();
-      const loosePath = join(gitStore, "objects", oid.slice(0, 2), oid.slice(2));
-      const aged = new Date(Date.now() - 3 * 3_600_000);
-      utimesSync(loosePath, aged, aged);
-      return { project: p.project, loosePath };
-    });
-    const allProjects = [...emptyProjects, ...coldEntries.map((c) => c.project)];
-
-    // Interleave a setImmediate ticker to prove the cold git-store probe loop yields across 110+ directories!
-    let interleavedTicks = 0;
-    let keepTicking = true;
-    const pump = () => {
-      if (!keepTicking) return;
-      interleavedTicks += 1;
-      setImmediate(pump);
-    };
-    setImmediate(pump);
-    try {
-      await runRetentionPass(
+    const coldEntries = coldStores();
+    const projects = [...emptyProjects, ...coldEntries.map((entry) => entry.project)];
+    const paths = projects.map((project) => join(dirname(project.runsDir), "git-store", "objects"));
+    const pass = () =>
+      runRetentionPass(
         POLICY,
         { dry_run: false },
-        {
-          projects: () => allProjects,
-          records: () => [],
-          referencedRunIds: () => new Set<string>(),
-          now: () => NOW,
-          maxColdGitStoreSweepsPerPass: 2,
-        },
+        deps(projects[0]!, { projects: () => projects, maxColdGitStoreSweepsPerPass: 2 }),
       );
+    // Count yields only between actual object-store probes, excluding earlier inventory.
+    const probes = new Map<string, number>();
+    let turn = 0;
+    let tick: ReturnType<typeof setImmediate> | undefined;
+    const exists = fs.existsSync;
+    const probe = vi.spyOn(fs, "existsSync").mockImplementation((path) => {
+      if (typeof path === "string" && paths.includes(path) && !probes.has(path)) {
+        probes.set(path, turn);
+        tick ??= setImmediate(() => {
+          turn++;
+          tick = undefined;
+        });
+      }
+      return exists(path);
+    });
+    try {
+      syncBuiltinESMExports();
+      await pass();
     } finally {
-      keepTicking = false;
+      if (tick) clearImmediate(tick);
+      probe.mockRestore();
+      syncBuiltinESMExports();
     }
-
-    expect(interleavedTicks).toBeGreaterThanOrEqual(2);
+    expect([...probes.keys()]).toEqual(paths.slice(0, 112));
+    const turns = [...probes.values()];
+    expect(turns[50]).toBeGreaterThan(turns[49]!);
+    expect(turns[100]).toBeGreaterThan(turns[99]!);
     expect(coldEntries.map((entry) => !existsSync(entry.loosePath))).toEqual([
       true,
       true,
       false,
       false,
     ]);
-
-    // Sweep the remaining 2 cold git-stores so coldGitStoreCursor wraps cleanly back to 0!
-    await runRetentionPass(
-      POLICY,
-      { dry_run: false },
-      {
-        projects: () => allProjects,
-        records: () => [],
-        referencedRunIds: () => new Set<string>(),
-        now: () => NOW,
-        maxColdGitStoreSweepsPerPass: 2,
-      },
-    );
+    await pass();
     expect(coldEntries.every((entry) => !existsSync(entry.loosePath))).toBe(true);
   });
 });

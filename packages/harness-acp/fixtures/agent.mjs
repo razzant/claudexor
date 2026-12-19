@@ -26,7 +26,10 @@ const runFake = async (params, hooks) => {
     hooks?.onEvent?.({ type: "harness.event", payload: event });
   return { status: "succeeded", output: { kind: "text", text: "Done from harness-fake." } };
 };
-if (mode === "server") {
+if (mode === "--version") {
+  // The same version reported by initialize in recorded-basic.jsonl.
+  console.log("1.0.91");
+} else if (mode === "server") {
   await new AcpServer({
     runner: runFake,
     transport: { read: process.stdin, write: process.stdout },

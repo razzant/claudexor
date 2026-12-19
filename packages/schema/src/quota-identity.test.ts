@@ -118,6 +118,10 @@ describe("quota window identity", () => {
       refreshed_at: null,
     });
     expect(response.snapshots[0]?.snapshot_id).toBe(quotaSnapshotIdentity(snapshot));
+    expect(
+      RawSnapshot.safeParse({ ...snapshot, snapshot_id: response.snapshots[0]!.snapshot_id })
+        .success,
+    ).toBe(false);
     expect(RawSnapshot.safeParse(response.snapshots[0]).success).toBe(false);
     expect(RawSnapshot.parse(snapshot)).toEqual(snapshot);
   });

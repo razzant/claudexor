@@ -27,9 +27,9 @@ import Testing
         let remote = ExecutionLocationID.remote(UUID())
         let threads = [
             try Self.local("newest", folder: nil),
+            try Self.local("s1", folder: "Shipping"),
             try Self.local("r1", folder: "research"),
             LocatedThread(locationID: remote, thread: try Self.thread("r2", folder: "research")),
-            try Self.local("s1", folder: "Shipping"),
         ]
         let sections = ThreadFolderSection.sections(for: threads)
         #expect(sections.map(\.folder) == ["research", "Shipping", nil])
@@ -40,118 +40,52 @@ import Testing
         #expect(ThreadFolderSection.sections(for: filed).map(\.folder) == ["research", "Shipping"])
     }
 
-    @Test func folderRenameAndRemoveLeaveTrashedThreadsAlone() throws {
-        let members = [
-            try Self.local("live", folder: "A"),
-            try Self.local("archived", folder: "A", state: "closed"),
-            try Self.local("binned", folder: "A", state: "trashed"),
-        ]
-        #expect(AppModel.threadsToRefile(members).map(\.thread.id) == ["live", "archived"])
-    }
-
     @MainActor
-    @Test func aSuccessfulRetryClearsTheEarlierPartialFailureBanner() async throws {
-        defer { FolderAppStubURLProtocol.handler = nil }
-        FolderAppStubURLProtocol.handler = { request in
-            let path = request.url?.path ?? ""
-            if request.httpMethod == "PATCH", path.hasPrefix("/v2/threads/") {
-                let id = String(path.dropFirst("/v2/threads/".count))
-                let body = try JSONEncoder().encode(try Self.thread(id, folder: "B"))
-                return (FolderAppStubURLProtocol.response(request, status: 200), body)
+    @Test(arguments: ["C", nil] as [String?])
+    func folderOperationsRefileOnlyActiveAndArchivedMembers(destination: String?) async throws {
+        let fixture = ResourceAppFixture()
+        let recorder = ResourceAppRecorder()
+        fixture.handler = { request in
+            if request.method == "PATCH" {
+                await recorder.record(request)
+                let patch = try JSONDecoder().decode([String: String?].self, from: request.body)
+                return (200, try JSONEncoder().encode(Self.thread(request.url.lastPathComponent, folder: patch["folder"] ?? nil)))
             }
-            let list = #"{"threads":[],"problems":[]}"#
-            return (FolderAppStubURLProtocol.response(request, status: 200), Data(list.utf8))
+            return (200, Data(#"{"threads":[],"problems":[]}"#.utf8))
         }
-        let model = AppModel(client: FolderAppStubURLProtocol.client(), requestNotificationAuthorization: false)
-        model.threads = [try Self.thread("a1", folder: "A"), try Self.thread("a2", folder: "A")]
-        model.threadStatus = "Updated 1 of 2 threads; 1 failed."
-
-        await model.renameThreadFolder("A", to: "B")
-
-        #expect(model.threadStatus == nil)
-    }
-
-    @MainActor
-    @Test func renamingAFolderRefilesOnlyLiveMembersWithoutAFailureReport() async throws {
-        defer { FolderAppStubURLProtocol.handler = nil }
-        nonisolated(unsafe) var patched: [String] = []
-        FolderAppStubURLProtocol.handler = { request in
-            let path = request.url?.path ?? ""
-            if request.httpMethod == "PATCH", path.hasPrefix("/v2/threads/") {
-                let id = String(path.dropFirst("/v2/threads/".count))
-                patched.append(id)
-                let body = try JSONEncoder().encode(try Self.thread(id, folder: "C"))
-                return (FolderAppStubURLProtocol.response(request, status: 200), body)
-            }
-            let list = #"{"threads":[],"problems":[]}"#
-            return (FolderAppStubURLProtocol.response(request, status: 200), Data(list.utf8))
-        }
-        let model = AppModel(client: FolderAppStubURLProtocol.client(), requestNotificationAuthorization: false)
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false, loadPersistedState: false)
         model.threads = [
             try Self.thread("a1", folder: "A"),
+            try Self.thread("archived", folder: "A", state: "closed"),
             try Self.thread("a2", folder: "A", state: "trashed"),
             try Self.thread("b1", folder: "B"),
         ]
 
-        await model.renameThreadFolder("A", to: "C")
+        model.threadStatus = "Updated 1 of 2 threads; 1 failed."
+        if let destination { await model.renameThreadFolder("A", to: destination) }
+        else { await model.removeThreadFolder("A") }
 
-        #expect(patched == ["a1"])
+        let patches = await recorder.requests
+        #expect(patches.map(\.url.path) == ["/v2/threads/a1", "/v2/threads/archived"])
+        for request in patches {
+            let body = try JSONDecoder().decode([String: String?].self, from: request.body)
+            #expect(body == ["folder": destination])
+        }
         #expect(model.threadStatus == nil)
     }
 
     @MainActor
     @Test func aPreFoldersEngineReadsAsAnUpdateHintAndOtherRefusalsKeepTheirReason() async throws {
-        defer { FolderAppStubURLProtocol.handler = nil }
-        nonisolated(unsafe) var answer = (status: 400, body: #"{"code":"invalid_request","message":"Request validation failed for 1 field.","retryable":false,"fieldErrors":{"/folder":["Unexpected field; not part of this request."]},"requiredActions":[],"evidenceRefs":[],"context":{"issueCount":1,"omittedIssueCount":0}}"#)
-        FolderAppStubURLProtocol.handler = { request in
-            (FolderAppStubURLProtocol.response(request, status: answer.status), Data(answer.body.utf8))
-        }
-        let model = AppModel(client: FolderAppStubURLProtocol.client(), requestNotificationAuthorization: false)
+        let fixture = ResourceAppFixture()
+        fixture.handler = { _ in (400, Data(#"{"code":"invalid_request","message":"Request validation failed for 1 field.","retryable":false,"fieldErrors":{"/folder":["Unexpected field; not part of this request."]},"requiredActions":[],"evidenceRefs":[],"context":{"issueCount":1,"omittedIssueCount":0}}"#.utf8)) }
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false, loadPersistedState: false)
         model.threads = [try Self.thread("t1", folder: nil)]
 
         await model.setThreadFolder(locationID: .local, id: "t1", folder: "Research")
         #expect(model.threadStatus == "The engine is too old for folders. Update Claudexor.")
 
-        answer = (409, #"{"code":"thread_trashed","message":"thread t1 is trashed","retryable":false}"#)
+        fixture.handler = { _ in (409, Data(#"{"code":"thread_trashed","message":"thread t1 is trashed","retryable":false}"#.utf8)) }
         await model.setThreadFolder(locationID: .local, id: "t1", folder: "Research")
         #expect(model.threadStatus == "Request failed (HTTP 409, thread_trashed): thread t1 is trashed")
     }
-}
-
-private final class FolderAppStubURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
-
-    static func client() -> GatewayClient {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [FolderAppStubURLProtocol.self]
-        return GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-            session: URLSession(configuration: config))
-    }
-
-    static func response(_ request: URLRequest, status: Int) -> HTTPURLResponse {
-        HTTPURLResponse(
-            url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Type": "application/json"])!
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        guard let handler = Self.handler else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
-        }
-        do {
-            let (response, data) = try handler(request)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
-        }
-    }
-
-    override func stopLoading() {}
 }

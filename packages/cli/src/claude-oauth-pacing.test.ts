@@ -30,25 +30,36 @@ afterEach(() => {
 
 describe("Claude production HTTP classifier", () => {
   it.each([
-    [401, "auth_revoked", 1],
-    [403, "refresh_failed", 2],
-    [429, "rate_limited", 2],
-    [500, "refresh_failed", 2],
+    [401, "auth_revoked", 1, "120", undefined],
+    [403, "refresh_failed", 2, "120", undefined],
+    [429, "rate_limited", 2, "120", 120_000],
+    [429, "rate_limited", 2, "90", 90_000],
+    [429, "rate_limited", 2, null, undefined],
+    [500, "refresh_failed", 2, "120", undefined],
   ] as const)(
-    "HTTP %s has reason %s without inventing credential-rejection memory",
-    async (status, reason, calls) => {
+    "HTTP %s has reason %s with %i requests and Retry-After %s",
+    async (status, reason, calls, header, floor) => {
       const fetcher = vi.fn(
         async () =>
           new Response('{"error":{"type":"permission_error"}}', {
             status,
-            headers: { "retry-after": "120" },
+            headers: header === null ? {} : { "retry-after": header },
           }),
       );
       vi.stubGlobal("fetch", fetcher);
       const deps = { readCredential: async () => credential("fake-http-token") };
       const first = await refreshClaudeOauthUsageQuota(deps);
-      expect(first.absences?.[0]?.reason).toBe(reason);
-      expect(first.absences?.[0]?.retry_after_ms).toBe(status === 429 ? 120_000 : undefined);
+      expect(first.snapshots).toEqual([]);
+      expect(first.absences).toMatchObject([
+        {
+          subject: { subject_id: null },
+          reason,
+          detail: expect.stringContaining(String(status)),
+        },
+      ]);
+      const absence = first.absences![0]!;
+      if (floor === undefined) expect(absence).not.toHaveProperty("retry_after_ms");
+      else expect(absence.retry_after_ms).toBe(floor);
       await refreshClaudeOauthUsageQuota(deps);
       expect(fetcher).toHaveBeenCalledTimes(calls);
     },

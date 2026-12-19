@@ -10,9 +10,11 @@ import {
   SCHEMA_VERSION,
   validateRunFactsInvariants,
 } from "@claudexor/schema";
+import { defaultClaudexorTools } from "@claudexor/mcp-server";
 import { requestInteractionAnswers } from "../../acp-server/src/interaction-answers.js";
 import { DaemonControlApiServer } from "../../control-api/src/daemon-server.js";
 import type { DaemonRunRecord } from "../../control-api/src/run-record.js";
+import { parseReviewerPanelJson } from "./reviewer-options.js";
 import { makeInteractionBridge } from "./mcp-runner.js";
 
 const addr = { baseUrl: "http://127.0.0.1:1", token: "t" } as never;
@@ -28,6 +30,23 @@ function stubLegacyDetailFetch(runId: string, detail: () => Promise<unknown>) {
     expect(url.pathname + url.search).toBe(`/v2/runs/${runId}`);
     return detail();
   });
+}
+
+function legacyAuthFailure(runDir: string) {
+  return {
+    phase: "execute",
+    category: "auth",
+    code: null,
+    harnessId: "claude",
+    attemptId: "a01",
+    safeMessage: "Authentication expired",
+    rawDetailRef: null,
+    resetsAt: null,
+    logRefs: [],
+    eventRefs: [],
+    runDir,
+    nextActions: ["Log in again"],
+  };
 }
 
 function validPlanRunFacts(runId: string) {
@@ -70,13 +89,53 @@ function validPlanRunFacts(runId: string) {
   });
 }
 
+function detailServer(initial: unknown[]) {
+  let pending = initial;
+  const reads: string[] = [];
+  const posts: Array<{ url: string; body: unknown }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === "POST") {
+        posts.push({ url, body: JSON.parse(init.body ?? "{}") });
+        return { ok: true, json: async () => ({}) } as never;
+      }
+      reads.push(url);
+      return { ok: true, json: async () => ({ pendingInteractions: pending }) } as never;
+    }),
+  );
+  return {
+    reads,
+    posts,
+    set: (next: unknown[]) => {
+      pending = next;
+    },
+  };
+}
+
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** Move only the clock read by the throttle. Prompt handling and HTTP still run normally. */
+function pollAfterThrottle(runId: string) {
+  let clock = 0;
+  return async (bridge: (info: { runId: string }) => Promise<void>) => {
+    clock = Math.max(clock, Date.now()) + 1_100;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(clock);
+      await bridge({ runId });
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+}
+
 describe("makeInteractionBridge (MCP daemon-run interaction plumbing)", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
   it("forwards each pending interaction ONCE and posts mapped answers to the typed endpoint", async () => {
-    const posts: Array<{ url: string; body: unknown }> = [];
     const pending = [
       {
         interactionId: "int-1",
@@ -92,25 +151,26 @@ describe("makeInteractionBridge (MCP daemon-run interaction plumbing)", () => {
         timeoutAt: null,
       },
     ];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
-        if (init?.method === "POST") {
-          posts.push({ url, body: JSON.parse(init.body ?? "{}") });
-          return { ok: true, json: async () => ({}) } as never;
-        }
-        return { ok: true, json: async () => ({ pendingInteractions: pending }) } as never;
-      }),
-    );
+    const { reads, posts } = detailServer(pending);
     const seenRequests: unknown[] = [];
     const bridge = makeInteractionBridge(addr, async (ctx) => {
       seenRequests.push(ctx);
       return { answers: [{ question_id: "q1", selected_labels: ["A"], free_text: null }] };
     });
 
-    await bridge({ runId: "run-1" });
-    // Second tick inside the throttle window: no new fetch, no re-ask.
-    await bridge({ runId: "run-1" });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await bridge({ runId: "run-1" });
+      await settle();
+      await bridge({ runId: "run-1" });
+      expect(reads).toEqual(["http://127.0.0.1:1/v2/runs/run-1"]);
+      vi.setSystemTime(Date.now() + 1100);
+      await bridge({ runId: "run-1" });
+      await settle();
+      expect(reads).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(seenRequests).toHaveLength(1);
     expect((seenRequests[0] as any).request.interaction_id).toBe("int-1");
     expect(Object.hasOwn(seenRequests[0] as object, "timeoutAt")).toBe(true);
@@ -122,59 +182,18 @@ describe("makeInteractionBridge (MCP daemon-run interaction plumbing)", () => {
   });
 
   it("declined interactions (null) post nothing and are not re-asked", async () => {
-    let detailCalls = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: { method?: string }) => {
-        if (init?.method === "POST") throw new Error("must not post on decline");
-        detailCalls += 1;
-        return {
-          ok: true,
-          json: async () => ({
-            pendingInteractions: [{ interactionId: "int-2", questions: [], timeoutAt: null }],
-          }),
-        } as never;
-      }),
-    );
+    const { reads, posts } = detailServer([
+      { interactionId: "int-2", questions: [], timeoutAt: null },
+    ]);
     let asks = 0;
     const bridge = makeInteractionBridge(addr, async () => {
       asks += 1;
       return null;
     });
-    await bridge({ runId: "run-2" });
-    await new Promise((r) => setTimeout(r, 1_100));
-    await bridge({ runId: "run-2" });
-    expect(detailCalls).toBe(2); // re-polled after the throttle window...
-    expect(asks).toBe(1); // ...but the same interaction is never re-asked
-  });
-
-  it("retries a cached answer after a non-2xx response without asking the user twice", async () => {
-    let posts = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: { method?: string }) => {
-        if (init?.method === "POST") {
-          posts += 1;
-          return { ok: posts > 1, json: async () => ({}) } as never;
-        }
-        return {
-          ok: true,
-          json: async () => ({
-            pendingInteractions: [{ interactionId: "int-retry", questions: [], timeoutAt: null }],
-          }),
-        } as never;
-      }),
-    );
-    let asks = 0;
-    const bridge = makeInteractionBridge(addr, async () => {
-      asks += 1;
-      return { answers: [{ question_id: "q", selected_labels: ["A"], free_text: null }] };
-    });
-    await bridge({ runId: "run-retry" });
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    await bridge({ runId: "run-retry" });
+    await ticks(bridge, 2, "run-2");
+    expect(reads).toHaveLength(2);
     expect(asks).toBe(1);
-    expect(posts).toBe(2);
+    expect(posts).toEqual([]);
   });
 
   /** Each POST answers with the next scripted outcome; the detail keeps listing the question. */
@@ -204,17 +223,15 @@ describe("makeInteractionBridge (MCP daemon-run interaction plumbing)", () => {
     return posted;
   }
 
-  async function ticks(bridge: (info: { runId: string }) => Promise<void>, count: number) {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      for (let tick = 0; tick < count; tick++) {
-        await bridge({ runId: "run-r" });
-        // The prompt and its post run beside the tick.
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        vi.setSystemTime(Date.now() + 1_100);
-      }
-    } finally {
-      vi.useRealTimers();
+  async function ticks(
+    bridge: (info: { runId: string }) => Promise<void>,
+    count: number,
+    runId = "run-r",
+  ) {
+    const poll = pollAfterThrottle(runId);
+    for (let i = 0; i < count; i++) {
+      await poll(bridge);
+      await settle();
     }
   }
 
@@ -254,6 +271,7 @@ describe("makeInteractionBridge (MCP daemon-run interaction plumbing)", () => {
           context: {},
         },
       },
+      { status: 500, body: {} },
       { status: 200, body: { accepted: true, status: "delivered" } },
     ]);
     let asks = 0;
@@ -261,11 +279,11 @@ describe("makeInteractionBridge (MCP daemon-run interaction plumbing)", () => {
       asks += 1;
       return { answers: [{ question_id: "q", selected_labels: ["A"], free_text: null }] };
     });
-    await ticks(bridge, 5);
+    await ticks(bridge, 6);
     expect(asks).toBe(1);
-    // Three attempts with the same body, then delivered: nothing more is posted.
+    // A transport error, typed and untyped refusals, then delivery. Both later polls stay quiet.
     expect(posted).toEqual(
-      Array(3).fill({ answers: [{ questionId: "q", selectedLabels: ["A"] }] }),
+      Array(4).fill({ answers: [{ questionId: "q", selectedLabels: ["A"] }] }),
     );
   });
 });
@@ -290,40 +308,7 @@ describe("makeInteractionBridge with async questions (#628)", () => {
     ...(delivery ? { delivery } : {}),
   });
 
-  function detailServer(initial: unknown[]) {
-    let pending = initial;
-    const posts: Array<{ url: string; body: unknown }> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
-        if (init?.method === "POST") {
-          posts.push({ url, body: JSON.parse(init.body ?? "{}") });
-          return { ok: true, json: async () => ({}) } as never;
-        }
-        return { ok: true, json: async () => ({ pendingInteractions: pending }) } as never;
-      }),
-    );
-    return {
-      posts,
-      set: (next: unknown[]) => {
-        pending = next;
-      },
-    };
-  }
-
-  // Monotonic across calls, so every tick passes the bridge's one-second poll
-  // throttle instead of landing inside the window of the previous one.
-  let clock = 0;
-  async function nextTick(bridge: (info: { runId: string }) => Promise<void>) {
-    clock = Math.max(clock, Date.now()) + 1_100;
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(clock);
-      await bridge({ runId: "run-a" });
-    } finally {
-      vi.useRealTimers();
-    }
-  }
+  const nextTick = pollAfterThrottle("run-a");
 
   it("never holds the poll tick on an async prompt and closes it once the question is gone", async () => {
     const server = detailServer([question("async-1", "async")]);
@@ -331,9 +316,9 @@ describe("makeInteractionBridge with async questions (#628)", () => {
     let release!: (value: unknown) => void;
     const bridge = makeInteractionBridge(addr, (ctx) => {
       seen.push(ctx);
+      // Ignore cancellation deliberately. The bridge must drop the late answer itself.
       return new Promise((resolve) => {
         release = resolve;
-        ctx.signal.addEventListener("abort", () => resolve(null), { once: true });
       });
     });
     // The tick returns while the async prompt is still open.
@@ -368,7 +353,7 @@ describe("makeInteractionBridge with async questions (#628)", () => {
     });
   });
 
-  it("asks a blocking question first and is never held back by an open async prompt", async () => {
+  it("opens a legacy blocking question before a listed async prompt", async () => {
     detailServer([question("async-1", "async"), question("blocking-1")]);
     const order: string[] = [];
     const bridge = makeInteractionBridge(addr, async (ctx) => {
@@ -439,26 +424,49 @@ describe("makeInteractionBridge with async questions (#628)", () => {
     expect(settlers).toHaveLength(2);
   });
 
-  it("closes every prompt the moment the caller cancels and asks nothing after", async () => {
-    const server = detailServer([question("async-1", "async"), question("blocking-1")]);
-    const signals: AbortSignal[] = [];
-    const caller = new AbortController();
-    const bridge = makeInteractionBridge(
-      addr,
-      (ctx) => {
-        signals.push(ctx.signal);
-        return new Promise(() => undefined);
-      },
-      caller.signal,
-    );
-    await bridge({ runId: "run-a" });
-    expect(signals).toHaveLength(1);
-    caller.abort("user_cancelled");
-    expect(signals[0]!.reason).toEqual({ kind: "bridge_closed" });
-    await nextTick(bridge);
-    expect(signals).toHaveLength(1);
-    expect(server.posts).toEqual([]);
-  });
+  it.each(["caller", "caller with async prompts", "close"])(
+    "closes every prompt and ignores later questions on %s",
+    async (cause) => {
+      const blocking = question("blocking-1");
+      const asyncQuestions = [question("async-1", "async"), question("async-2", "async")];
+      const server = detailServer(
+        cause === "caller" ? [asyncQuestions[0], blocking] : asyncQuestions,
+      );
+      const opened: Array<{ id: string; signal: AbortSignal }> = [];
+      const caller = new AbortController();
+      const bridge = makeInteractionBridge(
+        addr,
+        (ctx) => {
+          opened.push({ id: ctx.request.interaction_id, signal: ctx.signal });
+          return new Promise(() => {});
+        },
+        cause === "close" ? undefined : caller.signal,
+      );
+      await bridge({ runId: "run-a" });
+      if (cause === "caller with async prompts") {
+        server.set([...asyncQuestions, blocking]);
+        await nextTick(bridge);
+      }
+      const ids =
+        cause === "caller"
+          ? ["blocking-1"]
+          : cause === "close"
+            ? ["async-1", "async-2"]
+            : ["async-1", "async-2", "blocking-1"];
+      expect(opened.map((prompt) => prompt.id).sort()).toEqual(ids);
+      for (const { signal } of opened) expect(signal.aborted).toBe(false);
+      if (cause === "close") bridge.close();
+      else caller.abort("user_cancelled");
+      for (const { signal } of opened) {
+        expect(signal.aborted).toBe(true);
+        expect(signal.reason).toEqual({ kind: "bridge_closed" });
+      }
+      server.set([question("fresh")]);
+      await nextTick(bridge);
+      expect(opened).toHaveLength(ids.length);
+      expect(server.posts).toEqual([]);
+    },
+  );
 
   it("opens nothing for a caller that cancelled before the bridge existed", async () => {
     detailServer([question("blocking-1")]);
@@ -466,21 +474,6 @@ describe("makeInteractionBridge with async questions (#628)", () => {
     const bridge = makeInteractionBridge(addr, onInteraction, AbortSignal.abort("user_cancelled"));
     await bridge({ runId: "run-a" });
     expect(onInteraction).not.toHaveBeenCalled();
-  });
-
-  it("closes every prompt left open when the runner stops observing the run", async () => {
-    detailServer([question("async-1", "async")]);
-    let signal!: AbortSignal;
-    const bridge = makeInteractionBridge(addr, (ctx) => {
-      signal = ctx.signal;
-      return new Promise(() => undefined);
-    });
-    await bridge({ runId: "run-a" });
-    expect(signal.aborted).toBe(false);
-    bridge.close();
-    expect(signal.aborted).toBe(true);
-    // A closed bridge asks nothing more.
-    await nextTick(bridge);
   });
 
   /** The ACP client of the real ACP answer surface, failing every permission
@@ -502,8 +495,6 @@ describe("makeInteractionBridge with async questions (#628)", () => {
     return { permissionRequests, calls, client: client as never };
   }
 
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
-
   it("asks an async question whose prompt failed only once, posts nothing for it and keeps polling", async () => {
     const server = detailServer([question("async-1", "async")]);
     const acp = failingAcpClient();
@@ -520,6 +511,7 @@ describe("makeInteractionBridge with async questions (#628)", () => {
       await expect(nextTick(bridge)).resolves.toBeUndefined();
       await settle();
     }
+    expect(server.reads).toHaveLength(4);
     expect(acp.permissionRequests).toHaveLength(1);
     expect(server.posts).toEqual([]);
     // Its call was closed as failed once, never left pending.
@@ -761,18 +753,7 @@ describe("makeInteractionBridge keeps an answer only while its question is pendi
     }
   }
 
-  let clock = 0;
-  async function tick(bridge: (info: { runId: string }) => Promise<void>) {
-    clock = Math.max(clock, Date.now()) + 1_100;
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(clock);
-      await bridge({ runId: "run-c" });
-    } finally {
-      vi.useRealTimers();
-    }
-  }
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const tick = pollAfterThrottle("run-c");
 
   function gated(reply: { status: number; body: unknown }) {
     let release!: () => void;
@@ -1030,17 +1011,7 @@ describe("makeInteractionBridge over the real run detail when a pending read fai
     };
   }
 
-  let clock = 0;
-  async function tick(bridge: (info: { runId: string }) => Promise<void>) {
-    clock = Math.max(clock, Date.now()) + 1_100;
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(clock);
-      await bridge({ runId: "run-http" });
-    } finally {
-      vi.useRealTimers();
-    }
-  }
+  const tick = pollAfterThrottle("run-http");
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
   it("keeps an async prompt open through a failed read and posts its answer after the read heals", async () => {
@@ -1151,9 +1122,8 @@ describe("makeCancelBridge (host cancel -> typed daemon cancel)", () => {
     bridge({ runId: "run-9" }); // not aborted yet: no post
     expect(posts).toHaveLength(0);
     controller.abort();
-    bridge({ runId: "run-9" });
-    bridge({ runId: "run-9" }); // idempotent
-    await new Promise((r) => setTimeout(r, 20));
+    await Promise.all([bridge({ runId: "run-9" }), bridge({ runId: "run-9" })]);
+    await bridge({ runId: "run-9" }); // after the successful response
     expect(posts).toHaveLength(1);
     expect(posts[0]).toContain("/runs/run-9/control");
     expect(posts[0]).toContain('"kind":"cancel"');
@@ -1351,10 +1321,8 @@ describe("mcp daemon body mapping", () => {
       addr: { baseUrl: "http://x", token: "t" } as never,
       engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
     });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => ({ ok: true, status: 200, json: async () => body })) as never,
-    );
+    const request = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(body));
+    vi.stubGlobal("fetch", request);
     try {
       expect(await mcpSurfaceRunner()({ mode: "__apply_check", runId: "run-x" })).toMatchObject({
         summary,
@@ -1362,6 +1330,11 @@ describe("mcp daemon body mapping", () => {
         eligible: false,
         check: body,
       });
+      expect(request).toHaveBeenCalledExactlyOnceWith(
+        "http://x/v2/runs/run-x/apply/check",
+        expect.objectContaining({ method: "POST" }),
+      );
+      expect(JSON.parse(String(request.mock.calls[0]![1]?.body))).toEqual({});
     } finally {
       connectSpy.mockRestore();
       vi.unstubAllGlobals();
@@ -1510,6 +1483,7 @@ describe("mcp daemon body mapping", () => {
       status: "succeeded",
       jobId: "job-done",
     });
+    const detailSpy = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue(null);
     const summarySpy = vi.spyOn(daemonRun, "daemonOutcomeSummary").mockImplementation(() => {
       throw new Error("post-terminal projection bug");
     });
@@ -1522,6 +1496,7 @@ describe("mcp daemon body mapping", () => {
       ensureSpy.mockRestore();
       enqueueSpy.mockRestore();
       summarySpy.mockRestore();
+      detailSpy.mockRestore();
     }
   });
 
@@ -1892,20 +1867,23 @@ describe("mcp daemon body mapping", () => {
       status: "running",
       jobId: "job-best-of",
     });
+    const fetch = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetch);
     try {
-      await mcpSurfaceRunner()({
-        mode: "agent",
-        prompt: "compare",
-        race: true,
-        deferred: true,
-      });
+      const bestOf = defaultClaudexorTools(mcpSurfaceRunner()).find(
+        (tool) => tool.name === "claudexor_best_of",
+      );
+      expect(bestOf).toBeDefined();
+      await bestOf!.handler({ prompt: "compare" }, {});
       expect(enqueueSpy).toHaveBeenCalledWith(
         expect.anything(),
         expect.anything(),
         expect.objectContaining({ n: 2 }),
         expect.objectContaining({ waitForTerminal: false }),
       );
+      expect(fetch).not.toHaveBeenCalled();
     } finally {
+      vi.unstubAllGlobals();
       ensureSpy.mockRestore();
       enqueueSpy.mockRestore();
     }
@@ -1934,6 +1912,15 @@ describe("mcp daemon body mapping", () => {
         prompt: "raw",
         deferred: true,
         repoPath: "/forged/raw-project",
+        processingPreference: "standard",
+        execution: {
+          workspaceKind: "directory",
+          scopePaths: ["assets", "binary.dat"],
+          auxiliaryWritableRoots: ["/srv/cache"],
+        },
+        reviewerPanel: parseReviewerPanelJson(
+          '[{"harness":"claude","processingPreference":"economy"}]',
+        ),
         parentRunId: "forged",
         delegatedFromRunId: "forged",
       });
@@ -1941,24 +1928,46 @@ describe("mcp daemon body mapping", () => {
         requireExistingDaemon: true,
         delegationParentRunId: "run-parent",
         delegationRepoRoot: "/bound/original-project",
+        delegationProcessingPreference: "standard",
+        delegationExecution: { workspaceKind: "directory", scopePaths: ["selected"] },
       })({
         mode: "agent",
         prompt: "bound",
+        processingPreference: "fast",
+        execution: {
+          isolation: "live",
+          workspaceRoot: "/wrong",
+          scopePaths: ["."],
+          auxiliaryWritableRoots: ["/srv/cache"],
+        },
         deferred: true,
         repoPath: "/forged/parent-envelope",
         delegatedFromRunId: "forged",
       });
+      expect(calls).toHaveLength(2);
       expect(calls[0]!.body).not.toHaveProperty("parentRunId");
       expect(calls[0]!.body).not.toHaveProperty("delegatedFromRunId");
       expect(calls[0]!.options).not.toHaveProperty("internalDaemonEnqueue");
       expect(calls[0]!.body).toMatchObject({
         scope: { kind: "project", root: "/forged/raw-project" },
+        processingPreference: "standard",
+        execution: {
+          workspaceKind: "directory",
+          scopePaths: ["assets", "binary.dat"],
+          auxiliaryWritableRoots: ["/srv/cache"],
+          isolation: "envelope",
+        },
+        reviewerPanel: [{ harness: "claude", processingPreference: "economy" }],
       });
       expect(calls[1]!.body).toMatchObject({
         parentRunId: "run-parent",
         delegatedFromRunId: "run-parent",
         scope: { kind: "project", root: "/bound/original-project" },
+        processingPreference: "standard",
+        execution: { workspaceKind: "directory", scopePaths: ["selected"], isolation: "envelope" },
       });
+      expect(calls[1]!.body.execution).not.toHaveProperty("workspaceRoot");
+      expect(calls[1]!.body.execution).not.toHaveProperty("auxiliaryWritableRoots");
       expect(calls[1]!.options).toMatchObject({ internalDaemonEnqueue: true });
     } finally {
       ensureSpy.mockRestore();
@@ -2051,67 +2060,55 @@ describe("mcp daemon body mapping", () => {
     },
   );
 
-  it("projects detail when a deferred MCP start already observes a failed terminal", async () => {
-    const { mcpSurfaceRunner } = await import("./mcp-runner.js");
-    const daemonRun = await import("./daemon-run.js");
-    const failure = {
-      phase: "execute",
-      category: "auth",
-      code: null,
-      harnessId: "claude",
-      attemptId: "a01",
-      safeMessage: "Authentication expired",
-      rawDetailRef: null,
-      resetsAt: null,
-      logRefs: [],
-      eventRefs: [],
-      runDir: "/tmp/run-fast-failed",
-      nextActions: ["Log in again"],
-    };
-    const ensureSpy = vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
-      client: {} as never,
-      addr: { baseUrl: "http://x", token: "t" } as never,
-      engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
-    });
-    const enqueueSpy = vi.spyOn(daemonRun, "enqueueAndAwait").mockResolvedValue({
-      runId: "run-fast-failed",
-      runDir: "/tmp/run-fast-failed",
-      status: "failed",
-      jobId: "job-fast-failed",
-    });
-    const detailSpy = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue({ failure });
-    try {
-      const result = (await mcpSurfaceRunner()({
-        mode: "agent",
-        prompt: "go",
-        deferred: true,
-      })) as Record<string, unknown>;
-      expect(enqueueSpy).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.objectContaining({ waitForTerminal: false }),
-      );
-      expect(result).toMatchObject({
-        runId: "run-fast-failed",
-        status: "failed",
-        failure,
+  it.each([{}, { vendorFailure: null }])(
+    "projects legacy failure detail on a deferred MCP start with a failed terminal (%j)",
+    async (vendor) => {
+      const { mcpSurfaceRunner } = await import("./mcp-runner.js");
+      const daemonRun = await import("./daemon-run.js");
+      const failure = { ...legacyAuthFailure("/tmp/run-fast-failed"), ...vendor };
+      const ensureSpy = vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
+        client: {} as never,
+        addr: { baseUrl: "http://x", token: "t" } as never,
+        engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
       });
-      expect(detailSpy).toHaveBeenCalledOnce();
-      expect(detailSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ baseUrl: "http://x", token: "t" }),
-        "run-fast-failed",
-        false,
-        // The connection's handshake identity; earlier speech only beside a success.
-        { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
-        false,
-      );
-    } finally {
-      ensureSpy.mockRestore();
-      enqueueSpy.mockRestore();
-      detailSpy.mockRestore();
-    }
-  });
+      const enqueueSpy = vi.spyOn(daemonRun, "enqueueAndAwait").mockResolvedValue({
+        runId: "run-fast-failed",
+        runDir: "/tmp/run-fast-failed",
+        status: "failed",
+        jobId: "job-fast-failed",
+      });
+      const detailSpy = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue({ failure });
+      try {
+        const result = (await mcpSurfaceRunner()({
+          mode: "agent",
+          prompt: "go",
+          deferred: true,
+        })) as Record<string, unknown>;
+        expect(enqueueSpy).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.objectContaining({ waitForTerminal: false }),
+        );
+        expect(result).toMatchObject({ runId: "run-fast-failed", status: "failed" });
+        // Legacy failures predate per-try attribution.
+        expect(result["failure"]).toEqual({ ...failure, vendorFailure: null, poolAttempts: [] });
+        expect(detailSpy).toHaveBeenCalledOnce();
+        expect(detailSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ baseUrl: "http://x", token: "t" }),
+          "run-fast-failed",
+          false,
+          // The connection's handshake identity; earlier speech only beside a success.
+          { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
+          false,
+        );
+      } finally {
+        ensureSpy.mockRestore();
+        enqueueSpy.mockRestore();
+        detailSpy.mockRestore();
+      }
+    },
+  );
 
   it("projects an immediate child result lineage and terminal fields from one detail snapshot", async () => {
     const { mcpSurfaceRunner } = await import("./mcp-runner.js");
@@ -2375,10 +2372,16 @@ describe("mcp daemon body mapping", () => {
       expect(result["total"]).toBe(3);
       // The returned rows are only the FIRST page (deeper pages are counted then
       // discarded so the walk never materializes the whole retained set).
-      expect((result["runs"] as unknown[]).length).toBe(2);
+      expect(result["runs"]).toMatchObject([
+        { runId: "r1", status: "running" },
+        { runId: "r2", status: "queued" },
+      ]);
       expect(result["truncated"]).toBe(false);
       // It walked: the second request carried the page-1 nextCursor.
-      expect(urls.some((u) => u.includes("cursor=cursor-1"))).toBe(true);
+      expect(urls.map((url) => new URL(url).searchParams.get("cursor"))).toEqual([
+        null,
+        "cursor-1",
+      ]);
     } finally {
       connectSpy.mockRestore();
       vi.unstubAllGlobals();
@@ -2677,21 +2680,7 @@ describe("mcp daemon body mapping", () => {
       addr: { baseUrl: "http://x", token: "t" } as never,
       engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
     });
-    const failure = {
-      phase: "execute",
-      category: "auth",
-      code: null,
-      harnessId: "claude",
-      attemptId: "a01",
-      safeMessage: "Authentication expired",
-      rawDetailRef: null,
-      resetsAt: null,
-      vendorFailure: null,
-      logRefs: [],
-      eventRefs: [],
-      runDir: "/tmp/run-failed",
-      nextActions: ["Log in again"],
-    };
+    const failure = { ...legacyAuthFailure("/tmp/run-failed"), vendorFailure: null };
     vi.stubGlobal(
       "fetch",
       vi.fn(

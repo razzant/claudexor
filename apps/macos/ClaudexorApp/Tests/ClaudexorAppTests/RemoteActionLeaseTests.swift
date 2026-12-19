@@ -1,11 +1,12 @@
 import ClaudexorKit
 import Foundation
+import Synchronization
 import Testing
 @testable import ClaudexorApp
 
 @Suite struct RemoteActionLeaseTests {
     @MainActor
-    @Test func newestActionWinsAndDisconnectRetiresEveryLaneForThatHost() {
+    @Test func newestActionWinsAndDisconnectRetiresEveryLaneForThatHost() async throws {
         let model = AppModel(client: nil, requestNotificationAuthorization: false)
         let first = RemoteConnection(id: UUID(), sshAlias: "first-host")
         let second = RemoteConnection(id: UUID(), sshAlias: "second-host")
@@ -28,6 +29,13 @@ import Testing
 
         #expect(model.remoteActionIsCurrent(sibling!) == false)
         #expect(model.remoteActionIsCurrent(current!) == true)
+
+        let preview = try #require(model.beginRemoteAction(.preview, connectionID: first.id))
+        let registration = try #require(model.beginRemoteAction(.projectRegistration, connectionID: first.id))
+        #expect(await model.disconnectRemote(first.id) == 5)
+        #expect(model.remoteActionLeases[preview.owner] == nil)
+        #expect(model.remoteActionLeases[registration.owner] == nil)
+        #expect(model.remoteActionIsCurrent(current!))
     }
 
     @MainActor
@@ -64,16 +72,17 @@ import Testing
             baseURL: URL(string: "http://127.0.0.1:42001")!, token: "a", session: session)
         model.remoteClients[second.locationID] = GatewayClient(
             baseURL: URL(string: "http://127.0.0.1:42002")!, token: "b", session: session)
-        let firstArrived = RemoteActionCounter()
+        let arrivals = Mutex<[String]>([])
         let releaseFirst = DispatchSemaphore(value: 0)
         defer { releaseFirst.signal() }  // an early throw never leaves the loader thread waiting
         RemoteActionURLProtocol.handler = { request in
-            let body = try #require(remoteActionRequestBody(request))
-            let root = try #require(
-                (JSONSerialization.jsonObject(with: body) as? [String: String])?["root"])
-            if root == "/project-a" {
-                firstArrived.increment()
-                _ = releaseFirst.wait(timeout: .now() + 20)
+            guard let body = remoteActionRequestBody(request),
+                  let root = try (JSONSerialization.jsonObject(with: body) as? [String: String])?["root"]
+            else { throw RemoteActionTestError.badRequest }
+            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            arrivals.withLock { $0.append("\(request.httpMethod ?? "") \(request.url?.absoluteString ?? "") \(auth) \(root)") }
+            if root == "/project-a", releaseFirst.wait(timeout: .now() + 20) != .success {
+                throw RemoteActionTestError.badRequest
             }
             let id = root == "/project-a" ? "project-a" : "project-b"
             let data = Data("""
@@ -89,7 +98,7 @@ import Testing
         // Bounds a hang, not a speed: on a loaded macOS runner the first request
         // had not reached the protocol handler 5.7 s in (#671).
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-        while firstArrived.value == 0 {
+        while arrivals.withLock({ $0.isEmpty }) {
             try #require(ContinuousClock.now <= deadline, "first registration never arrived")
             await Task.yield()
         }
@@ -99,6 +108,11 @@ import Testing
         releaseFirst.signal()
         await firstTask.value
 
+        let requests = arrivals.withLock { $0 }
+        #expect(requests == [
+            "POST http://127.0.0.1:42001/v2/projects Bearer a /project-a",
+            "POST http://127.0.0.1:42002/v2/projects Bearer b /project-b",
+        ])
         #expect(model.remoteProjects[first.locationID]?.map(\.root) == ["/project-a"])
         #expect(model.remoteProjects[second.locationID]?.map(\.root) == ["/project-b"])
     }
@@ -180,15 +194,16 @@ import Testing
         let connection = RemoteConnection(id: UUID(), sshAlias: "disclosure-host")
         model.remoteConnections = [connection]
         let lease = model.beginRemoteAction(.harnessInstall, connectionID: connection.id)!
-        for harness in ["agy", "cursor", "future-vendor"] {
-            let current = RemoteHarnessInstallSection.disclosureText(
-                remoteInstallTestPrompt(lease: lease, harness: harness), model: model)
-            #expect(current.contains(HarnessFamily(rawValue: harness).label))
-            #expect(current.contains("Vendor's current version at execution"))
-            #expect(current.contains("Installation HOME: /fixture/home"))
-            let exact = RemoteHarnessInstallSection.disclosureText(
-                remoteInstallTestPrompt(lease: lease, harness: harness, version: "1.2.3"), model: model)
-            #expect(exact.contains("Exact vendor version: 1.2.3"))
+        for (harness, name) in [("agy", "Antigravity"), ("cursor", "Cursor"), ("future-vendor", "Future Vendor")] {
+            for version: String? in [nil, "1.2.3"] {
+                let text = RemoteHarnessInstallSection.disclosureText(
+                    remoteInstallTestPrompt(lease: lease, harness: harness, version: version), model: model)
+                #expect(text.contains("Install \(name) on disclosure-host"))
+                #expect(text.contains("Installation HOME: /fixture/home"))
+                #expect(text.contains("'vendor' 'install'"))
+                #expect(text.contains(version == nil
+                    ? "Vendor's current version at execution" : "Exact vendor version: 1.2.3"))
+            }
         }
     }
 
@@ -407,17 +422,9 @@ private func remoteActionRequestBody(_ request: URLRequest) -> Data? {
     return data
 }
 
-private final class RemoteActionCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    var value: Int { lock.withLock { count } }
-    func increment() { lock.withLock { count += 1 } }
-}
-
 private final class RemoteActionURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler:
-        ((URLRequest) throws -> (HTTPURLResponse, Data))?
+        (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
 
     static func response(for request: URLRequest) -> HTTPURLResponse {
         HTTPURLResponse(

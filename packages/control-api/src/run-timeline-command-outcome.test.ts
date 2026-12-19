@@ -56,9 +56,19 @@ describe("timelineEvents projects command outcomes (#450)", () => {
  * code is not a confirmed success) whose title is the engine's label.
  */
 describe("timelineEvents projects a refined command outcome (#546)", () => {
-  it("shows the reported completion as a warning row of the same command", () => {
-    const label =
-      "Completion reported; exit code unknown · handed off to background after its 30s timeout · shell 3";
+  it.each([
+    {
+      label:
+        "Completion reported; exit code unknown · handed off to background after its 30s timeout · shell 3",
+      target: "sleep 45",
+      outcome: { background_reason: "timeout", timeout_ms: 30000, completion_status: "success" },
+    },
+    {
+      label: "Completion reported (error); exit code unknown · handed off to background · shell 3",
+      target: "pnpm test",
+      outcome: { background_reason: "requested", completion_status: "error" },
+    },
+  ])("shows $target completion as a warning for the same command", ({ label, target, outcome }) => {
     const [row] = timelineEvents({}, [
       {
         type: "harness.event",
@@ -72,14 +82,8 @@ describe("timelineEvents projects a refined command outcome (#546)", () => {
             name: "shell",
             kind: "command",
             use_id: "c1",
-            target: "sleep 45",
-            command_outcome: {
-              state: "completion_reported",
-              background_reason: "timeout",
-              timeout_ms: 30000,
-              shell_id: "3",
-              completion_status: "success",
-            },
+            target,
+            command_outcome: { state: "completion_reported", shell_id: "3", ...outcome },
           },
           payload: { code: "command_outcome_refined" },
         },
@@ -89,43 +93,12 @@ describe("timelineEvents projects a refined command outcome (#546)", () => {
       type: "harness.event",
       severity: "warning",
       toolName: "shell",
-      target: "sleep 45",
+      target,
       title: label,
       harnessId: "cursor",
       attemptId: "a01",
     });
     expect(row?.outcome).toBeNull();
-  });
-
-  it("keeps a reported error a warning about the command, never a failed tool call", () => {
-    const label =
-      "Completion reported (error); exit code unknown · handed off to background · shell 3";
-    const [row] = timelineEvents({}, [
-      {
-        type: "harness.event",
-        payload: {
-          harness_id: "cursor",
-          attempt_id: "a01",
-          type: "status",
-          title: label,
-          text: label,
-          tool: {
-            name: "shell",
-            kind: "command",
-            use_id: "c1",
-            target: "pnpm test",
-            command_outcome: {
-              state: "completion_reported",
-              background_reason: "requested",
-              shell_id: "3",
-              completion_status: "error",
-            },
-          },
-          payload: { code: "command_outcome_refined" },
-        },
-      },
-    ]);
-    expect(row).toMatchObject({ severity: "warning", title: label, toolName: "shell" });
     expect(row?.errorSummary).toBeNull();
   });
 });

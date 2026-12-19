@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { shellQuote } from "../../core/src/test-support/process-fixtures.js";
 
 /**
  * `claude --help` as the OLDER installed CLI renders it — one level short of the
@@ -63,15 +64,11 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-/**
- * Put a stub `claude` where the adapter will look for it. `delaySeconds` keeps the
- * child alive long enough that a cancellation aimed at the shared capture lands
- * DURING it — otherwise a stub that exits instantly could outrun the kill and the
- * test would prove nothing on some runs.
- */
-function installStub(help: string, delaySeconds = 0): void {
-  const sleep = delaySeconds > 0 ? `sleep ${delaySeconds}\n` : "";
-  writeFileSync(bin, `#!/bin/sh\n${sleep}cat <<'CLAUDE_HELP_EOF'\n${help}\nCLAUDE_HELP_EOF\n`);
+function installStub(help: string, beforeHelp = ""): void {
+  writeFileSync(
+    bin,
+    `#!/bin/sh\n${beforeHelp}\n/bin/cat <<'CLAUDE_HELP_EOF'\n${help}\nCLAUDE_HELP_EOF\n`,
+  );
   chmodSync(bin, 0o755);
 }
 
@@ -86,42 +83,49 @@ it("refreshes help after an explicit observation of a changed version behind an 
   writeFileSync(version, "1.0.0");
   writeFileSync(help, HELP_2_1_89);
   const { probeClaudeEffortLevels } = await import("./effort-probe.js");
-  expect((await probeClaudeEffortLevels()).levels).toEqual(LADDER_2_1_89);
+  expect(await probeClaudeEffortLevels()).toEqual({ levels: LADDER_2_1_89, live: true });
   writeFileSync(version, "2.0.0");
   writeFileSync(help, HELP_2_1_89.replace("high, max", "high, xhigh, max"));
-  expect((await probeClaudeEffortLevels()).levels).toEqual(LADDER_2_1_89);
+  expect(await probeClaudeEffortLevels()).toEqual({ levels: LADDER_2_1_89, live: true });
   const { observeHarnessProgram } = await import("@claudexor/core");
   const { CLAUDE_PROGRAM } = await import("./program.js");
   await observeHarnessProgram(CLAUDE_PROGRAM, undefined, undefined, { fresh: true });
-  expect((await probeClaudeEffortLevels()).levels).toEqual([
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-  ]);
+  expect(await probeClaudeEffortLevels()).toEqual({
+    levels: ["low", "medium", "high", "xhigh", "max"],
+    live: true,
+  });
 });
 
 describe("the shared --help capture belongs to the process, not to its first caller", () => {
-  it("survives the cancellation of the run that happened to ask first", async () => {
-    installStub(HELP_2_1_89, 0.5);
-    const { CLAUDE_EFFORT_SNAPSHOT, probeClaudeEffortLevels } = await import("./effort-probe.js");
-
-    const cancelled = new AbortController();
-    cancelled.abort();
-    // The cancelled run gives up its own wait and takes the fallback. That is
-    // fine: its run is going away.
-    expect(await probeClaudeEffortLevels(cancelled.signal)).toEqual({
-      levels: CLAUDE_EFFORT_SNAPSHOT,
-      live: false,
-    });
-
-    // The regression: that run's signal used to reach the shared spawn, so the
-    // memo recorded a killed capture and every later run for the lifetime of the
-    // daemon read the snapshot — which on this 2.1.89 stub means advertising and
-    // forwarding `xhigh` to a binary that does not accept it.
-    expect(await probeClaudeEffortLevels()).toEqual({ levels: LADDER_2_1_89, live: true });
-  });
+  it.each(["before", "during"])(
+    "keeps a shared capture when the first caller cancels %s --help",
+    async (when) => {
+      const entered = join(dir, "entered"),
+        release = join(dir, "release");
+      installStub(
+        HELP_2_1_89,
+        `
+      if [ "$1" = "--version" ]; then echo 2.1.89; exit 0; fi
+      echo help >> ${shellQuote(entered)}
+      while [ ! -f ${shellQuote(release)} ] && [ -d ${shellQuote(dir)} ]; do /bin/sleep 0.02; done`,
+      );
+      const { CLAUDE_EFFORT_SNAPSHOT, probeClaudeEffortLevels } = await import("./effort-probe.js");
+      const controller = new AbortController();
+      if (when === "before") controller.abort();
+      const first = probeClaudeEffortLevels(controller.signal);
+      const other = probeClaudeEffortLevels();
+      try {
+        await vi.waitFor(() => expect(existsSync(entered)).toBe(true));
+        if (when === "during") controller.abort();
+      } finally {
+        writeFileSync(release, "released");
+      }
+      expect(await first).toEqual({ levels: CLAUDE_EFFORT_SNAPSHOT, live: false });
+      expect(await other).toEqual({ levels: LADDER_2_1_89, live: true });
+      expect(await probeClaudeEffortLevels()).toEqual({ levels: LADDER_2_1_89, live: true });
+      expect(readFileSync(entered, "utf8")).toBe("help\n");
+    },
+  );
 
   it("re-probes after a capture that never produced an answer", async () => {
     // No stub on disk yet: the spawn itself fails.
@@ -259,12 +263,19 @@ describe("the --help memo and its consumers follow a run's PATH patch", () => {
     const late = probeClaudeEffortLevels(undefined, older);
     try {
       await vi.waitFor(() => expect(existsSync(entered)).toBe(true));
-      expect((await probeClaudeEffortLevels(undefined, newer)).levels).toContain("xhigh");
+      expect(await probeClaudeEffortLevels(undefined, newer)).toEqual({
+        levels: ["low", "medium", "high", "xhigh", "max"],
+        live: true,
+      });
     } finally {
       writeFileSync(release, "released");
       await late;
     }
-    expect((await probeClaudeEffortLevels(undefined, newer)).levels).toContain("xhigh");
+    expect(await late).toEqual({ levels: LADDER_2_1_89, live: true });
+    expect(await probeClaudeEffortLevels(undefined, newer)).toEqual({
+      levels: ["low", "medium", "high", "xhigh", "max"],
+      live: true,
+    });
     expect(spawns(newer)).toBe(1);
   });
 

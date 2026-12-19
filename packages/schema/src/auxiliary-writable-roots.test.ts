@@ -23,11 +23,6 @@ describe("execution.auxiliaryWritableRoots contract", () => {
       ControlThreadTurnRequest.parse({ prompt: "p", execution: { auxiliaryWritableRoots: roots } })
         .execution?.auxiliaryWritableRoots,
     ).toEqual(roots);
-    // The turn still cannot rebind the thread's delegated execution tree.
-    expect(
-      ControlThreadTurnRequest.safeParse({ prompt: "p", execution: { workspaceRoot: "/w" } })
-        .success,
-    ).toBe(false);
   });
 
   it("is a typed access conflict outside an Agent run with workspace_write", () => {

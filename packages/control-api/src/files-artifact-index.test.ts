@@ -355,6 +355,9 @@ describe("artifact lookup across bulk projections", () => {
     } finally {
       vi.mocked(readFileSync).mockImplementation(read);
     }
+    bind(seeded, "nested/../nested/manifest.json");
+    await expect(fetchArtifact()).rejects.toThrow("Files work product manifest is unavailable");
+    bind(seeded);
     rmSync(path);
     await expect(fetchArtifact()).rejects.toThrow("Files work product manifest is unavailable");
     bind("{}", "../manifest.json");

@@ -78,55 +78,31 @@ const select = (requested: string | null | undefined, model: string | null, cata
   selectEffortVariant(requested, model, catalog);
 
 describe("family of a compound id", () => {
-  it("removes exactly one shared-order token and keeps every other token in the key", () => {
-    expect(effortVariantFamily("grok-4.7-xhigh-fast")).toEqual({
-      key: "grok-4.7-fast",
-      level: "xhigh",
-    });
-    expect(effortVariantFamily("claude-4.6-opus-high-thinking")).toEqual({
-      key: "claude-4.6-opus-thinking",
-      level: "high",
-    });
-    expect(effortVariantFamily("gpt-5.5-extra-high")).toEqual({
-      key: "gpt-5.5-extra",
-      level: "high",
-    });
-  });
-  it("treats a bare id as its own key and a two-token id as ambiguous", () => {
-    expect(effortVariantFamily("grok-4.7")).toEqual({ key: "grok-4.7", level: null });
-    expect(effortVariantFamily("composer-2.5-fast")).toEqual({
-      key: "composer-2.5-fast",
-      level: null,
-    });
-    expect(effortVariantFamily("gpt-5.1-codex-max-high")).toBeNull();
+  it.each([
+    ["grok-4.7-xhigh-fast", { key: "grok-4.7-fast", level: "xhigh" }],
+    ["claude-4.6-opus-high-thinking", { key: "claude-4.6-opus-thinking", level: "high" }],
+    ["gpt-5.5-extra-high", { key: "gpt-5.5-extra", level: "high" }],
+    ["grok-4.7", { key: "grok-4.7", level: null }],
+    ["composer-2.5-fast", { key: "composer-2.5-fast", level: null }],
+    ["gpt-5.1-codex-max-high", null],
+  ] as const)("identifies the unambiguous level and family of %s", (id, expected) => {
+    expect(effortVariantFamily(id)).toEqual(expected);
   });
 });
 
 describe("effort selects the listed variant of the same family (roast vectors)", () => {
-  it("grok-4.7-xhigh-fast: max → downward to xhigh-fast, low → exact, none → floor, ultra → downward", () => {
-    const model = "grok-4.7-xhigh-fast";
-    expect(select("max", model)).toMatchObject({
-      model: "grok-4.7-xhigh-fast",
-      effort: { requested: "max", submitted: "xhigh", resolution: "downward" },
-    });
-    expect(select("low", model)).toMatchObject({
-      model: "grok-4.7-low-fast",
-      effort: { requested: "low", submitted: "low", resolution: "exact" },
-    });
-    expect(select("none", model)).toMatchObject({
-      model: "grok-4.7-low-fast",
-      effort: { requested: "none", submitted: "low", resolution: "floor" },
-    });
-    expect(select("ultra", model)).toMatchObject({
-      model: "grok-4.7-xhigh-fast",
-      effort: { requested: "ultra", submitted: "xhigh", resolution: "downward" },
-    });
-  });
-
-  it("fast stays fast: the level never crosses the fast/standard boundary", () => {
-    for (const word of ["max", "low", "none", "ultra", "medium"]) {
-      expect(select(word, "grok-4.7-xhigh-fast").model).toMatch(/-fast$/);
-      expect(select(word, "grok-4.7-xhigh").model).not.toMatch(/-fast$/);
+  it.each([
+    ["max", "xhigh", "downward"],
+    ["low", "low", "exact"],
+    ["none", "low", "floor"],
+    ["ultra", "xhigh", "downward"],
+    ["medium", "medium", "exact"],
+  ])("keeps Fast and standard separate when selecting %s", (requested, submitted, resolution) => {
+    for (const suffix of ["-fast", ""]) {
+      expect(select(requested, `grok-4.7-xhigh${suffix}`)).toMatchObject({
+        model: `grok-4.7-${submitted}${suffix}`,
+        effort: { requested, submitted, resolution },
+      });
     }
   });
 
@@ -191,17 +167,13 @@ describe("effort selects the listed variant of the same family (roast vectors)",
     expect(select("low", "gpt-5.5-extra-high").model).toBe("gpt-5.5-extra-high");
   });
 
-  it("thinking stays on its side: claude-fable-5-high + max → claude-fable-5-max (not thinking)", () => {
-    expect(select("max", "claude-fable-5-high")).toMatchObject({
-      model: "claude-fable-5-max",
-      effort: { submitted: "max", resolution: "exact" },
-    });
-    expect(select("max", "claude-fable-5-thinking-high").model).toBe("claude-fable-5-thinking-max");
-  });
-
-  it("a level token in the middle: claude-4.6-opus-high-thinking + max → claude-4.6-opus-max-thinking", () => {
-    expect(select("max", "claude-4.6-opus-high-thinking")).toMatchObject({
-      model: "claude-4.6-opus-max-thinking",
+  it.each([
+    ["claude-fable-5-high", "claude-fable-5-max"],
+    ["claude-fable-5-thinking-high", "claude-fable-5-thinking-max"],
+    ["claude-4.6-opus-high-thinking", "claude-4.6-opus-max-thinking"],
+  ])("keeps the thinking variant of %s when selecting max", (model, selected) => {
+    expect(select("max", model)).toMatchObject({
+      model: selected,
       effort: { submitted: "max", resolution: "exact" },
     });
   });
@@ -298,6 +270,8 @@ describe("effort selects the listed variant of the same family (roast vectors)",
   it("every receipt is a valid strict EffortResolution with the --model carrier and no observation", () => {
     for (const [requested, model] of [
       ["max", "grok-4.7-xhigh-fast"],
+      ["low", "grok-4.7-xhigh-fast"],
+      ["none", "grok-4.7-xhigh-fast"],
       ["ulta", "grok-4.7"],
       [null, "auto"],
       ["low", "gpt-5.5-extra-high"],

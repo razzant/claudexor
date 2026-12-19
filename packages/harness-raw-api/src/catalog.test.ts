@@ -11,9 +11,10 @@ import { CredentialProfile, HarnessModel, HarnessRunSpec } from "@claudexor/sche
 const secrets = vi.hoisted(() => new Map<string, string>());
 vi.mock("@claudexor/secrets", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@claudexor/secrets")>()),
-  resolveSecret: (ref: string) => secrets.get(ref) ?? null,
+  resolveSecret: vi.fn((ref: string) => secrets.get(ref) ?? null),
 }));
 
+import { resolveSecret } from "@claudexor/secrets";
 import { apiKeyFingerprint } from "./catalog.js";
 import { createRawApiAdapter } from "./index.js";
 
@@ -31,8 +32,14 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-function stubFetch(answer: () => Response | Promise<Response>) {
-  const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => answer());
+function catalogOrChat(_url: string, init?: RequestInit) {
+  return init?.method === "POST"
+    ? json({ model: "vendor/a", choices: [{ message: { content: "ok" }, finish_reason: "stop" }] })
+    : json({ data: [{ id: "vendor/a" }] });
+}
+
+function stubFetch(answer: (url: string, init?: RequestInit) => Response | Promise<Response>) {
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => answer(url, init));
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
@@ -74,6 +81,13 @@ describe("raw-api typed catalog read (#393)", () => {
             top_provider: { max_completion_tokens: 32000 },
           },
           { id: "vendor/plain" },
+          {
+            id: "openai/gpt-4o",
+            name: "GPT-4o",
+            context_length: 128000,
+            architecture: { input_modalities: ["text", "image", "file"] },
+            top_provider: { context_length: 64000, max_completion_tokens: 16384 },
+          },
         ],
       }),
     );
@@ -92,6 +106,14 @@ describe("raw-api typed catalog read (#393)", () => {
         },
         // Unknown metadata is absent, never an empty or invented claim.
         { id: "vendor/plain", label: null, context_window: null, routes: null },
+        {
+          id: "openai/gpt-4o",
+          label: "GPT-4o",
+          context_window: 128000,
+          routes: null,
+          input_modalities: ["text", "image", "file"],
+          max_output_tokens: 16384,
+        },
       ],
       ...sentWith("sk-env"),
     });
@@ -109,6 +131,13 @@ describe("raw-api typed catalog read (#393)", () => {
       failSoft: false,
       sourceProgram: null,
       ...sentWith("sk-env"),
+    });
+    stubFetch(() => json({ data: [], total_count: 0, links: { next: null } }));
+    expect(await adapter.modelCatalog!()).toMatchObject({ status: "listed", models: [] });
+    stubFetch(() => json({ data: [{ id: "vendor/a" }], total_count: 1, links: { next: null } }));
+    expect(await adapter.modelCatalog!()).toMatchObject({
+      status: "listed",
+      models: [{ id: "vendor/a" }],
     });
   });
 
@@ -200,46 +229,77 @@ describe("raw-api typed catalog read (#393)", () => {
     });
   });
 
-  it("types a malformed, a partially malformed and a paginated answer as failures", async () => {
-    process.env.ROUTER_KEY = "sk-env";
-    const adapter = createRawApiAdapter(ROUTER);
-    stubFetch(() => new Response("<html>gateway</html>", { status: 200 }));
-    expect(await adapter.modelCatalog!()).toEqual({
-      status: "unavailable",
-      failure: { cause: "malformed", httpStatus: 200, detail: "the answer is not JSON" },
-      ...sentWith("sk-env"),
-    });
-    stubFetch(() => json({ data: [{ id: "vendor/a" }, { name: "no id" }] }));
-    expect(await adapter.modelCatalog!()).toEqual({
-      status: "unavailable",
-      failure: { cause: "malformed", httpStatus: 200, detail: "row 1 has no string id" },
-      ...sentWith("sk-env"),
-    });
-    // The valid row does NOT survive as an apparently complete smaller catalog.
-    expect(await adapter.models!()).toEqual([]);
-    stubFetch(() => json({ data: [{ id: "vendor/a" }], links: { next: "https://x/p2" } }));
-    expect(await adapter.modelCatalog!()).toMatchObject({
-      status: "unavailable",
-      failure: { cause: "incomplete", httpStatus: 200 },
-    });
-    stubFetch(() => json({ data: [{ id: "vendor/a" }], total_count: 2, links: { next: null } }));
-    expect(await adapter.modelCatalog!()).toMatchObject({
-      status: "unavailable",
-      failure: { cause: "incomplete", httpStatus: 200 },
-    });
-    stubFetch(() => json({ data: [{ id: "vendor/a" }, { id: "vendor/b" }], total_count: 1 }));
-    expect(await adapter.modelCatalog!()).toEqual({
-      status: "unavailable",
-      failure: {
-        cause: "malformed",
-        httpStatus: 200,
-        detail: "the answer declares 1 rows but carries 2",
-      },
-      ...sentWith("sk-env"),
-    });
-    stubFetch(() => json({ data: [{ id: "vendor/a" }], total_count: 1, links: { next: null } }));
-    expect(await adapter.modelCatalog!()).toMatchObject({ status: "listed" });
-  });
+  it.each([
+    ["invalid JSON", "<html>gateway</html>", "malformed", "the answer is not JSON"],
+    ["missing data", {}, "malformed", "the answer has no data array"],
+    ["null response", null, "malformed", "the answer has no data array"],
+    [
+      "first row missing id",
+      { data: [{ object: "model" }, { id: "ok" }] },
+      "malformed",
+      "row 0 has no string id",
+    ],
+    [
+      "second row missing id",
+      { data: [{ id: "vendor/a" }, { name: "no id" }] },
+      "malformed",
+      "row 1 has no string id",
+    ],
+    ["numeric id", { data: [{ id: "ok" }, { id: 42 }] }, "malformed", "row 1 has no string id"],
+    ["null row", { data: [{ id: "ok" }, null] }, "malformed", "row 1 has no string id"],
+    [
+      "absolute next",
+      { data: [{ id: "vendor/a" }], links: { next: "https://x/p2" } },
+      "incomplete",
+      "the answer is one page of a longer list (1 rows of more)",
+    ],
+    [
+      "relative next",
+      { data: [{ id: "a" }], links: { next: "/api/v1/models?offset=1" } },
+      "incomplete",
+      "the answer is one page of a longer list (1 rows of more)",
+    ],
+    [
+      "count exceeds rows",
+      { data: [{ id: "a" }], total_count: 2 },
+      "incomplete",
+      "the answer is one page of a longer list (1 rows of 2)",
+    ],
+    [
+      "count exceeds rows despite null next",
+      { data: [{ id: "vendor/a" }], total_count: 2, links: { next: null } },
+      "incomplete",
+      "the answer is one page of a longer list (1 rows of 2)",
+    ],
+    [
+      "count below rows",
+      { data: [{ id: "vendor/a" }, { id: "vendor/b" }], total_count: 1 },
+      "malformed",
+      "the answer declares 1 rows but carries 2",
+    ],
+    ...["1", -1, 1.5, null].map(
+      (total_count) =>
+        [
+          `count ${JSON.stringify(total_count)}`,
+          { data: [{ id: "a" }], total_count },
+          "malformed",
+          "total_count is not a non-negative integer",
+        ] as const,
+    ),
+  ] as const)(
+    "rejects an invalid catalog without publishing a partial list (%s)",
+    async (_, body, cause, detail) => {
+      process.env.ROUTER_KEY = "sk-env";
+      const adapter = createRawApiAdapter(ROUTER);
+      stubFetch(() => (typeof body === "string" ? new Response(body) : json(body)));
+      expect(await adapter.modelCatalog!()).toEqual({
+        status: "unavailable",
+        failure: { cause, httpStatus: 200, detail },
+        ...sentWith("sk-env"),
+      });
+      expect(await adapter.models!()).toEqual([]);
+    },
+  );
 
   it("types a missing credential without touching the network", async () => {
     const fetchMock = stubFetch(() => json({ data: [] }));
@@ -257,16 +317,11 @@ describe("raw-api typed catalog read (#393)", () => {
   it("reads the catalog with the SELECTED profile's key, the same one run() sends", async () => {
     process.env.ROUTER_KEY = "sk-ambient";
     secrets.set("openrouter:work", "sk-profile");
-    const fetchMock = stubFetch(() =>
-      json({
-        model: "vendor/a",
-        data: [{ id: "vendor/a" }],
-        choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
-      }),
-    );
+    const fetchMock = stubFetch(catalogOrChat);
     const adapter = createRawApiAdapter(ROUTER);
     await adapter.models!({ cwd: "/repo", credentialProfile: profile });
     expect(fetchMock.mock.calls[0]?.[0]).toBe("https://router.test/api/v1/models");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("GET");
     expect(authorizationOf(fetchMock, 0)).toBe("Bearer sk-profile");
     for await (const _event of adapter.run(
       HarnessRunSpec.parse({
@@ -281,6 +336,7 @@ describe("raw-api typed catalog read (#393)", () => {
       /* consume */
     }
     expect(fetchMock.mock.calls[1]?.[0]).toBe("https://router.test/api/v1/chat/completions");
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("POST");
     expect(authorizationOf(fetchMock, 1)).toBe("Bearer sk-profile");
     // Without a profile both use the instance's own default credential.
     await adapter.models!({ cwd: "/repo" });
@@ -291,19 +347,14 @@ describe("raw-api typed catalog read (#393)", () => {
     secrets.set("openrouter:work", "sk-profile-replaced");
     const replaced = await adapter.modelCatalog!({ cwd: "/repo", credentialProfile: profile });
     expect(replaced).toMatchObject(sentWith("sk-profile-replaced"));
+    expect(authorizationOf(fetchMock, 4)).toBe("Bearer sk-profile-replaced");
     expect(replaced.credential?.fingerprint).not.toBe(named.credential?.fingerprint);
     expect(await adapter.modelCatalog!({ cwd: "/repo" })).toMatchObject(sentWith("sk-ambient"));
   });
 
   it("run() sends the key its spawn's dispatch read checked, for that instance and profile only", async () => {
     secrets.set("openrouter:work", "sk-checked");
-    const fetchMock = stubFetch(() =>
-      json({
-        model: "vendor/a",
-        data: [{ id: "vendor/a" }],
-        choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
-      }),
-    );
+    const fetchMock = stubFetch(catalogOrChat);
     const adapter = createRawApiAdapter(ROUTER);
     const spec = (credentialProfile?: CredentialProfile) =>
       HarnessRunSpec.parse({
@@ -315,10 +366,17 @@ describe("raw-api typed catalog read (#393)", () => {
         ...(credentialProfile ? { credential_profile: credentialProfile } : {}),
       });
     const sentBy = async (runner: typeof adapter, run: HarnessRunSpec) => {
+      const before = fetchMock.mock.calls.length;
       for await (const _event of runner.run(run)) {
         /* consume */
       }
-      return authorizationOf(fetchMock, fetchMock.mock.calls.length - 1);
+      expect(fetchMock.mock.calls.slice(before)).toEqual([
+        [
+          "https://router.test/api/v1/chat/completions",
+          expect.objectContaining({ method: "POST" }),
+        ],
+      ]);
+      return authorizationOf(fetchMock, before);
     };
     const read = await adapter.modelCatalog!({ cwd: "/repo", credentialProfile: profile });
     secrets.set("openrouter:work", "sk-replaced"); // after the check, before the request
@@ -352,21 +410,24 @@ describe("raw-api typed catalog read (#393)", () => {
       expect(view).not.toContain("sk-checked");
   });
 
-  it("never reads a fenced or missing profile secret: the read fails typed instead", async () => {
+  it("skips a fenced slot and checks a missing profile secret without fetching", async () => {
     process.env.ROUTER_KEY = "sk-ambient";
+    secrets.set("raw:work", "fixture-other");
     const fetchMock = stubFetch(() => json({ data: [] }));
     const adapter = createRawApiAdapter(ROUTER);
     const fenced = CredentialProfile.parse({ ...profile, secret_ref: "raw:work" });
     expect(await adapter.modelCatalog!({ cwd: "/repo", credentialProfile: fenced })).toMatchObject({
       status: "unavailable",
-      failure: { cause: "no_credential" },
+      failure: { cause: "no_credential", detail: expect.stringContaining("instance fence") },
     });
+    expect(resolveSecret).not.toHaveBeenCalled();
     expect(await adapter.modelCatalog!({ cwd: "/repo", credentialProfile: profile })).toMatchObject(
       {
         status: "unavailable",
         failure: { cause: "no_credential", detail: expect.stringContaining("is not stored") },
       },
     );
+    expect(resolveSecret).toHaveBeenCalledExactlyOnceWith("openrouter:work");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

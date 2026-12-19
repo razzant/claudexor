@@ -85,15 +85,23 @@ async function withApi(
   }
 }
 
+function rejectedRevert(runDir: string) {
+  const rejected = readFileSync(join(runDir, "events.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> })
+    .filter((event) => event.type === "control.rejected");
+  expect(rejected).toHaveLength(1);
+  expect(rejected[0]!.payload.decision).toBe("revert_run");
+  return rejected[0]!.payload;
+}
 describe("retained results through the public control API", () => {
   it("transfers a complete retained document beyond the log-preview cap exactly", async () => {
     const runDir = directory();
     mkdirSync(join(runDir, "final"));
     const secret = `sk-ant-${"A".repeat(48)}`;
-    writeFileSync(
-      join(runDir, RETAINED_OUTPUT_PATH),
-      "x".repeat(4_800_000) + "\n" + secret + "\nEND_OF_REVIEW",
-    );
+    const expected = Buffer.from("x".repeat(4_800_000) + "\n" + secret + "\nEND_OF_REVIEW");
+    writeFileSync(join(runDir, RETAINED_OUTPUT_PATH), expected);
     writeFileSync(join(runDir, "large.log"), "x".repeat(4_800_000));
     const record: DaemonRunRecord = {
       id: "job-large",
@@ -105,10 +113,7 @@ describe("retained results through the public control API", () => {
     await withApi(record, async (get) => {
       const response = await get(`/runs/run-large/artifacts/${RETAINED_OUTPUT_PATH}`);
       expect(response.status).toBe(200);
-      const text = await response.text();
-      expect(text.length).toBeGreaterThan(4_800_000);
-      expect(text).toContain("END_OF_REVIEW");
-      expect(text).toContain(secret);
+      expect(Buffer.from(await response.arrayBuffer()).equals(expected)).toBe(true);
       expect((await get("/runs/run-large/artifacts/large.log")).status).toBe(413);
     });
   });
@@ -170,44 +175,12 @@ describe("retained results through the public control API", () => {
   it.each([false, true])(
     "Revert uses the captured execution tree, preserving later changes (conflict=%s)",
     async (conflict) => {
-      const project = initRepo(),
-        execution = initRepo(),
-        runDir = directory();
-      mkdirSync(join(runDir, "final"));
-      const before = await snapshotTree(execution);
-      writeFileSync(join(execution, "file.txt"), "cancelled edit\n");
-      const after = await snapshotTree(execution);
-      // Git reads the pair in the execution tree; the project keeps it, as the
-      // orchestrator writes it for a run whose execution root is not its project.
-      const anchor = await createRevertAnchorOrNull(execution, before, after, project);
-      expect(anchor).not.toBeNull();
-      writeFileSync(
-        join(runDir, "final/work_product.yaml"),
-        stringify({
-          id: "wp-1",
-          kind: "patch",
-          source_task_id: "task-1",
-          producer_attempt_id: "a01",
-          meta: {
-            result_kind: "patch",
-            lifecycle: "cancelled",
-            adopted: true,
-            apply_state: "applied_review_blocked",
-            pre_turn_sha: before,
-            post_turn_sha: after,
-            revert_anchor_id: anchor,
-            execution_root: execution,
-          },
-        }),
-      );
+      const {
+        execution,
+        project,
+        record: { taskId: _taskId, ...record },
+      } = await liveTurn("pair");
       if (conflict) writeFileSync(join(execution, "file.txt"), "later user edit\n");
-      const record: DaemonRunRecord = {
-        id: "job-1",
-        runId: "run-1",
-        state: "cancelled",
-        runDir,
-        params: { mode: "agent", scope: { kind: "project", root: project } },
-      };
       await withApi(record, async (get) => {
         const response = await get("/runs/run-1/decision", { action: "revert_run" });
         const body = await response.json();
@@ -224,6 +197,11 @@ describe("retained results through the public control API", () => {
         conflict ? "later user edit\n" : "before\n",
       );
       expect(readFileSync(join(project, "file.txt"), "utf8")).toBe("before\n");
+      if (conflict)
+        expect(rejectedRevert(record.runDir!)).toMatchObject({
+          reason: "postimage_diverged",
+          refusalCode: "revert_conflict",
+        });
     },
   );
 });
@@ -318,17 +296,9 @@ describe("a revert whose retained anchor is missing or unreadable", () => {
       });
       expect(readFileSync(join(f.execution, "file.txt"), "utf8")).toBe("cancelled edit\n");
       expect(readFileSync(join(f.project, "file.txt"), "utf8")).toBe("before\n");
-      const rejected = readFileSync(join(f.runDir, "events.jsonl"), "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> })
-        .filter((event) => event.type === "control.rejected");
-      expect(rejected).toHaveLength(1);
-      expect(rejected[0]!.payload).toMatchObject({
-        decision: "revert_run",
-        reason: "reverse_apply_failed",
-      });
-      expect(String(rejected[0]!.payload["detail"])).toContain(f.anchor);
+      const audit = rejectedRevert(f.runDir);
+      expect(audit.reason).toBe("reverse_apply_failed");
+      expect(String(audit.detail)).toContain(f.anchor);
     },
   );
 });
@@ -361,12 +331,7 @@ describe("a revert refused for a cause other than a later edit", () => {
       expect(problem.context.detail).toContain("file.txt");
     });
     expect(readFileSync(join(f.execution, "file.txt"), "utf8")).toBe("cancelled edit\n");
-    const rejected = readFileSync(join(f.runDir, "events.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> })
-      .filter((event) => event.type === "control.rejected");
-    expect(rejected.at(-1)!.payload).toMatchObject({
+    expect(rejectedRevert(f.runDir)).toMatchObject({
       reason: "reverse_apply_failed",
       refusalCode: "delivery_outside_sparse_checkout",
     });

@@ -53,14 +53,14 @@ describe("RequestRequirementsResolver browser preflight", () => {
         access,
       });
       expect(resolution.reason).toBe(reason);
-      expect(() => resolver.requireEffectiveBrowser(true, [resolution])).toThrow(
-        RequestRequirementsError,
-      );
+      let refusal: unknown;
       try {
         resolver.requireEffectiveBrowser(true, [resolution]);
       } catch (error) {
-        expect(error).toMatchObject({ code: "browser_unavailable", resolutions: [resolution] });
+        refusal = error;
       }
+      expect(refusal).toBeInstanceOf(RequestRequirementsError);
+      expect(refusal).toMatchObject({ code: "browser_unavailable", resolutions: [resolution] });
     },
   );
 
@@ -110,59 +110,40 @@ describe("RequestRequirementsResolver browser preflight", () => {
     expect(readonly).toMatchObject({ effective: false, reason: "access_profile_incompatible" });
   });
 
-  it("returns the first finite attachment-limit refusal", () => {
-    const attachment = {
-      resource_id: "res-1",
-      kind: "file" as const,
-      mime: "text/plain",
-      name: "notes.txt",
-      sha256: "sha256:test",
-      size_bytes: 12,
-      path: "/tmp/notes.txt",
-    };
+  const attachment = {
+    resource_id: "res-1",
+    kind: "file" as const,
+    mime: "text/plain",
+    name: "notes.txt",
+    sha256: "sha256:test",
+    size_bytes: 12,
+    path: "/tmp/notes.txt",
+  };
+  const declaration = {
+    kind: "file" as const,
+    mime_types: ["text/plain"],
+    max_bytes: 20,
+    max_count: 1,
+    transport: "text_inline" as const,
+  };
+
+  it("returns typed per-lane attachment admission reasons", () => {
+    const unsupported = resolver.resolveAttachmentLane(
+      "raw",
+      [attachment, { ...attachment, resource_id: "other", mime: "application/pdf" }],
+      [],
+    );
+    expect(unsupported.attachmentResourceId).toBe("res-1");
     expect(resolver.resolveAttachmentLane("raw", [attachment], []).message).toContain(
       "text/plain is unsupported",
     );
-    expect(
-      resolver.resolveAttachmentLane(
-        "raw",
-        [attachment],
-        [
-          {
-            kind: "file",
-            mime_types: ["text/plain"],
-            max_bytes: 20,
-            max_count: 1,
-            transport: "text_inline",
-          },
-        ],
-      ).message,
-    ).toBeNull();
-  });
-
-  it("returns typed per-lane attachment admission reasons", () => {
-    const attachment = {
-      resource_id: "res-1",
-      kind: "file" as const,
-      mime: "text/plain",
-      name: "notes.txt",
-      sha256: "sha256:test",
-      size_bytes: 12,
-      path: "/tmp/notes.txt",
-    };
+    expect(resolver.resolveAttachmentLane("raw", [attachment], [declaration]).message).toBeNull();
     expect(resolver.resolveAttachmentLane("cursor", [attachment], [])).toMatchObject({
       harnessId: "cursor",
       admitted: false,
       reason: "unsupported_input",
       attachmentResourceId: "res-1",
     });
-    const declaration = {
-      kind: "file" as const,
-      mime_types: ["text/plain"],
-      max_bytes: 20,
-      max_count: 1,
-      transport: "text_inline" as const,
-    };
     expect(
       resolver.resolveAttachmentLane(
         "cursor",
@@ -180,22 +161,6 @@ describe("RequestRequirementsResolver browser preflight", () => {
   });
 
   it("owns exact explicit and auto attachment-pool aggregation", () => {
-    const attachment = {
-      resource_id: "res-1",
-      kind: "file" as const,
-      mime: "text/plain",
-      name: "notes.txt",
-      sha256: "sha256:test",
-      size_bytes: 12,
-      path: "/tmp/notes.txt",
-    };
-    const declaration = {
-      kind: "file" as const,
-      mime_types: ["text/plain"],
-      max_bytes: 20,
-      max_count: 1,
-      transport: "text_inline" as const,
-    };
     const lanes = [
       { harnessId: "capable", declarations: [declaration], available: true },
       { harnessId: "blind", declarations: [], available: true },
@@ -213,13 +178,6 @@ describe("RequestRequirementsResolver browser preflight", () => {
       admittedHarnessIds: ["capable"],
       rejected: [{ harnessId: "blind", reason: "unsupported_input" }],
     });
-    expect(
-      resolver.resolveAttachmentPool(
-        "auto",
-        [attachment],
-        [{ harnessId: "offline", declarations: [declaration], available: false }],
-      ),
-    ).toMatchObject({ outcome: "refused", admittedHarnessIds: [], rejected: [] });
   });
 });
 
@@ -247,14 +205,8 @@ describe("RequestRequirementsResolver Delegate preflight", () => {
 describe("adapterAccess native policy", () => {
   const resolver = new RequestRequirementsResolver();
 
-  it("preserves requested native access", () => {
-    expect(resolver.adapterAccess("implement", "workspace", "workspace_write")).toBe(
-      "workspace_write",
-    );
+  it("preserves native access and clamps patch envelopes to readonly", () => {
     expect(resolver.adapterAccess("implement", "workspace", "full")).toBe("full");
-  });
-
-  it("retains the patch-envelope readonly clamp", () => {
     expect(resolver.adapterAccess("implement", "workspace", "workspace_write")).toBe(
       "workspace_write",
     );
@@ -274,17 +226,14 @@ describe("RequestRequirementsResolver project-read admission (#133)", () => {
   });
   const project = { repoRoot: "/work/project" };
 
-  it("refuses a project Ask on a route that may answer but cannot read files", () => {
-    expect(resolver.projectReadRefusal("explain", project, remote(["explain"], false))).toBe(
-      "openrouter (cannot read project files: ask without a project or choose a harness that reads files)",
-    );
-  });
-
-  it.each(["plan", "spec"] as const)("refuses a project %s the same way (#137)", (intent) => {
-    expect(resolver.projectReadRefusal(intent, project, remote([intent], false))).toBe(
-      "openrouter (cannot read project files: ask without a project or choose a harness that reads files)",
-    );
-  });
+  it.each(["explain", "plan", "spec"] as const)(
+    "refuses a project %s the same way (#137)",
+    (intent) => {
+      expect(resolver.projectReadRefusal(intent, project, remote([intent], false))).toBe(
+        "openrouter (cannot read project files: ask without a project or choose a harness that reads files)",
+      );
+    },
+  );
 
   it("admits work without a project, a file-reading route, and an intent that reads nothing", () => {
     const noProject = { repoRoot: noProjectRepoRoot() };

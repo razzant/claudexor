@@ -36,6 +36,11 @@ it("matches complete header normalization/exclusion across UTF-8 chunk boundarie
   expect(projection.end()).toBe(expected);
   const result = await capturePlainDiff(baseline, live, "owned");
   expect(result.captureIncomplete).toBe(false);
+  expect(result.diff).toContain("--- a/text\t");
+  expect(result.diff).toContain("+++ b/text\t");
+  expect(result.diff).toContain("-old\r\n+☺ new\r\n");
+  expect(result.diff).toContain("Binary files a/binary and b/binary differ");
+  expect(result.diff).not.toContain("owned/log");
   // The capture's exclusion flags appear in the structural command echo.
   expect(
     result.diff.replaceAll(
@@ -75,7 +80,7 @@ it("bounds a large single line during capture without concatenating stdout", asy
   expect(concat.mock.calls.every(([chunks]) => chunks.length === 0)).toBe(true);
 });
 
-it("skips an oversized owned record and keeps binary stubs beyond the preview", async () => {
+it("skips an oversized owned record and truncates the preview before later binary records", async () => {
   const { baseline, live } = fixture();
   writeFileSync(join(live, "owned", "log"), "x".repeat(300_000));
   writeFileSync(join(live, "text"), "y".repeat(300_000));
@@ -104,5 +109,11 @@ it("skips an oversized owned record and keeps binary stubs beyond the preview", 
     relativizePlainDiffHeaders(raw.stdout, baseline, live),
     "owned",
   );
+  expect(result.diff).not.toContain("owned/log");
+  expect(result.diff).toContain("\n+yyyyyyyyyyyyyyyy");
+  for (const name of ["z-clean", "z-secret"]) {
+    expect(raw.stdout).toContain(`/${name} differ`);
+    expect(result.diff).not.toContain(name);
+  }
   expect(result.diff).toBe(expected.slice(0, 200_000) + "\n... [diff truncated]\n");
 });

@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CredentialProfile } from "@claudexor/schema";
-import {
-  AccountObservationLedger,
-  MAX_OBSERVATIONS_PER_KIND,
-  REFUSAL_OBSERVATION_TTL_MS,
-  SERVER_OBSERVATION_TTL_MS,
-  SUBSTITUTION_OBSERVATION_TTL_MS,
-} from "./account-observation-ledger.js";
+import { AccountObservationLedger } from "./account-observation-ledger.js";
 
 const T0 = Date.parse("2026-12-10T18:00:00.000Z");
 const MINUTE = 60_000;
@@ -41,9 +35,9 @@ function serverFailure(
 ) {
   return {
     harness_id: "codex",
-    profile_id: "chatgptpro1_anton",
+    profile_id: "profile-a",
     requested_model: "gpt-6.2-sol",
-    account_fingerprint: "02dc839732aa",
+    account_fingerprint: "shared-fingerprint",
     cause: "overload" as const,
     retry_after_ms: 364_000,
     ...over,
@@ -61,22 +55,22 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
       {
         ...refused(),
         observed_at: new Date(T0).toISOString(),
-        expires_at: new Date(T0 + REFUSAL_OBSERVATION_TTL_MS).toISOString(),
+        expires_at: new Date(T0 + 60 * MINUTE).toISOString(),
       },
     ]);
     expect(ledger.liveSubstitutions()).toEqual([
       {
         ...substituted(),
         observed_at: new Date(T0).toISOString(),
-        expires_at: new Date(T0 + SUBSTITUTION_OBSERVATION_TTL_MS).toISOString(),
+        expires_at: new Date(T0 + 30 * MINUTE).toISOString(),
       },
     ]);
     expect(ledger.liveOverloads()).toEqual([
       {
         harness_id: "codex",
-        profile_id: "chatgptpro1_anton",
+        profile_id: "profile-a",
         requested_model: "gpt-6.2-sol",
-        account_fingerprint: "02dc839732aa",
+        account_fingerprint: "shared-fingerprint",
         cause: "overload",
         observed_at: new Date(T0).toISOString(),
         expires_at: new Date(T0 + 364_000).toISOString(),
@@ -123,18 +117,18 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
       {
         profile_id: "b",
         cause: "overload",
-        expires_at: new Date(T0 + SERVER_OBSERVATION_TTL_MS).toISOString(),
+        expires_at: new Date(T0 + 15 * MINUTE).toISOString(),
       },
       {
         profile_id: "c",
         cause: "server_error",
-        expires_at: new Date(T0 + SERVER_OBSERVATION_TTL_MS).toISOString(),
+        expires_at: new Date(T0 + 15 * MINUTE).toISOString(),
       },
     ]);
 
-    clock.now = T0 + SERVER_OBSERVATION_TTL_MS - 1;
+    clock.now = T0 + 15 * MINUTE - 1;
     expect(ledger.liveOverloads()).toHaveLength(2);
-    clock.now = T0 + SERVER_OBSERVATION_TTL_MS;
+    clock.now = T0 + 15 * MINUTE;
     expect(ledger.liveOverloads()).toEqual([]);
   });
 
@@ -144,7 +138,8 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
     ledger.recordRefusal(refused({ requested_model: null }));
     ledger.recordRefusal(refused({ requested_model: "" }));
     ledger.recordRefusal(refused({ profile_id: "b" }));
-    expect(ledger.liveRefusals()).toHaveLength(4);
+    const otherRefusals = ledger.liveRefusals();
+    expect(otherRefusals).toHaveLength(4);
 
     ledger.recordSubstitution(substituted({ profile_id: "a", requested_model: "gpt-6.2-sol" }));
     ledger.recordServerFailure(
@@ -163,14 +158,13 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
       }),
     );
 
+    const observed = { harness_id: "codex", profile_id: "a", requested_model: "gpt-6.2-sol" };
+    expect(ledger.liveRefusals()).toContainEqual(expect.objectContaining(observed));
+    expect(ledger.liveOverloads()).toMatchObject([observed]);
     // Matching service on an alias sharing the fingerprint clears refused + server, never substituted.
     ledger.clearServed("codex", "a_alias", "gpt-6.2-sol", "fp-shared");
     expect(ledger.liveOverloads()).toEqual([]);
-    expect(
-      ledger
-        .liveRefusals()
-        .filter((o) => o.harness_id === "codex" && o.requested_model === "gpt-6.2-sol"),
-    ).toEqual([]);
+    expect(ledger.liveRefusals()).toEqual(otherRefusals);
     expect(ledger.liveSubstitutions()).toHaveLength(1);
   });
 
@@ -208,13 +202,13 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
     const { ledger, clock } = ledgerAt();
     ledger.recordRefusal(refused({ profile_id: "keep-refusal" }));
     ledger.recordSubstitution(substituted({ profile_id: "keep-sub" }));
-    for (let i = 0; i < MAX_OBSERVATIONS_PER_KIND + 10; i += 1) {
+    for (let i = 0; i < 64 + 10; i += 1) {
       clock.now = T0 + i;
       ledger.recordServerFailure(
         serverFailure({ profile_id: `p${i}`, account_fingerprint: `fp-${i}` }),
       );
     }
-    expect(ledger.liveOverloads()).toHaveLength(MAX_OBSERVATIONS_PER_KIND);
+    expect(ledger.liveOverloads()).toHaveLength(64);
     expect(ledger.liveRefusals().map((o) => o.profile_id)).toEqual(["keep-refusal"]);
     expect(ledger.liveSubstitutions().map((o) => o.profile_id)).toEqual(["keep-sub"]);
   });
@@ -231,23 +225,24 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
         enabled,
       });
     const profiles = [
-      row("chatgptpro1_valentin"),
-      row("chatgptpro1_anton"),
-      row("gptpro8"),
+      row("profile-b"),
+      row("profile-a"),
+      row("other-profile"),
       row("disabled_alias", false),
     ];
-    ledger.noteFingerprint("codex", "chatgptpro1_anton", "02dc839732aa");
-    ledger.noteFingerprint("codex", "chatgptpro1_valentin", "02dc839732aa");
-    ledger.noteFingerprint("codex", "disabled_alias", "02dc839732aa");
-    ledger.noteFingerprint("codex", "gptpro8", "other-fp");
+    ledger.noteFingerprint("codex", "profile-a", "shared-fingerprint");
+    ledger.noteFingerprint("codex", "profile-b", "shared-fingerprint");
+    ledger.noteFingerprint("codex", "disabled_alias", "shared-fingerprint");
+    ledger.noteFingerprint("codex", "other-profile", "other-fp");
 
     expect(ledger.duplicateIdentities(profiles)).toEqual([
       {
         harness_id: "codex",
-        account_fingerprint: "02dc839732aa",
-        profile_ids: ["chatgptpro1_anton", "chatgptpro1_valentin"],
+        account_fingerprint: "shared-fingerprint",
+        profile_ids: ["profile-a", "profile-b"],
       },
     ]);
+    expect(profiles.map((p) => p.enabled)).toEqual([true, true, true, false]);
   });
 
   it("inside an open login window records nothing and returns NaN generation", () => {
@@ -311,6 +306,19 @@ describe("AccountObservationLedger (unified bounded ordering memory, INV-135)", 
       serverFailure({ profile_id: "a", account_fingerprint: "fp-shared", retry_after_ms: 90_000 }),
       aContrib,
     );
+    ledger.clearSubject("codex", "b");
+    expect(ledger.liveOverloads()).toMatchObject([
+      { profile_id: "a", account_fingerprint: "fp-shared" },
+    ]);
+
+    // Remove the latest writer too: the earlier contributor must remain.
+    ledger.recordServerFailure(
+      serverFailure({ profile_id: "b", account_fingerprint: "fp-shared" }),
+      ledger.bind("codex", "b"),
+    );
+    expect(ledger.liveOverloads()).toMatchObject([
+      { profile_id: "b", account_fingerprint: "fp-shared" },
+    ]);
     ledger.clearSubject("codex", "b");
     expect(ledger.liveOverloads()).toMatchObject([
       { profile_id: "a", account_fingerprint: "fp-shared" },

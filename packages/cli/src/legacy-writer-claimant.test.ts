@@ -28,6 +28,20 @@ function sha256(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function expectBusy(dataRoot: string, socketPath: string, step: string) {
+  const result = spawnSync(process.execPath, [claimantPath], {
+    cwd: dataRoot,
+    encoding: "utf8",
+    env: { ...process.env, CLAUDEXOR_CONFIG_DIR: dataRoot, CLAUDEXOR_DAEMON_SOCK: socketPath },
+  });
+  expect(result.status, `legacy claimant at ${step}: ${result.stderr} ${result.stdout}`).toBe(1);
+  expect(JSON.parse(result.stdout), step).toMatchObject({
+    ok: false,
+    code: "daemon_writer_busy",
+    stage: "writer_claim",
+  });
+}
+
 describe("exact-v3.3.7 legacy writer claimant fixture", () => {
   it("binds the executable fixture to the exact tag/commit/blob/source bytes and parity markers", () => {
     const provenance = JSON.parse(readFileSync(provenancePath, "utf8")) as {
@@ -78,22 +92,12 @@ describe("exact-v3.3.7 legacy writer claimant fixture", () => {
     // first migration converts. Before our first mutation a legacy claimant
     // may still win (D3's bounded limitation); after it, never.
     mkdirSync(anchor, { mode: 0o700 });
-    writeFileSync(join(anchor, "owner.json"), '{"pid":2147483646,"token":"legacy"}\n', {
-      mode: 0o600,
-    });
+    const previous = '{"pid":2147483646,"token":"legacy"}\n';
+    writeFileSync(join(anchor, "owner.json"), previous, { mode: 0o600 });
 
     const probeLegacyClaimant = (step: string): void => {
       expect(lstatSync(anchor).isDirectory(), `address absent at ${step}`).toBe(true);
-      const result = spawnSync(process.execPath, [claimantPath], {
-        cwd: dataRoot,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          CLAUDEXOR_CONFIG_DIR: dataRoot,
-          CLAUDEXOR_DAEMON_SOCK: socketPath,
-        },
-      });
-      expect(result.status, `legacy claimant won at ${step}: ${result.stdout}`).toBe(1);
+      expectBusy(dataRoot, socketPath, step);
       expect(lstatSync(anchor).isDirectory(), `claimant destroyed the address at ${step}`).toBe(
         true,
       );
@@ -130,9 +134,11 @@ describe("exact-v3.3.7 legacy writer claimant fixture", () => {
     expect(readRootAuthority(anchor)).toMatchObject({ status: "valid" });
     probeLegacyClaimant("after barrier installation");
     expect(() => readFileSync(join(anchor, "owner.json"))).toThrow();
-    expect(
-      readdirSync(anchor).some((name) => name.startsWith("owner.stale-") && name.endsWith(".json")),
-    ).toBe(true);
+    const preserved = readdirSync(anchor).filter((name) => name.startsWith("owner.stale-"));
+    expect(preserved).toEqual([
+      expect.stringMatching(/^owner\.stale-2147483646-[a-f0-9]{64}\.json$/),
+    ]);
+    expect(readFileSync(join(anchor, preserved[0]!), "utf8")).toBe(previous);
     expect(grant.lease.path).toBe(join(anchor, "active.writer"));
     grant.release();
   });
@@ -148,22 +154,7 @@ describe("exact-v3.3.7 legacy writer claimant fixture", () => {
     writeFileSync(marker, '{"schemaVersion":2,"state":"vacant"}\n', { mode: 0o600 });
     const before = readFileSync(marker);
 
-    const result = spawnSync(process.execPath, [claimantPath], {
-      cwd: dataRoot,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        CLAUDEXOR_CONFIG_DIR: dataRoot,
-        CLAUDEXOR_DAEMON_SOCK: socketPath,
-      },
-    });
-
-    expect(result.status, result.stderr).toBe(1);
-    expect(JSON.parse(result.stdout)).toMatchObject({
-      ok: false,
-      code: "daemon_writer_busy",
-      stage: "writer_claim",
-    });
+    expectBusy(dataRoot, socketPath, "opaque barrier");
     expect(readFileSync(marker)).toEqual(before);
     expect(() => readFileSync(join(daemonRoot, "journal", "events.log"))).toThrow();
   });

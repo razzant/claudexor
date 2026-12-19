@@ -164,25 +164,47 @@ it("replays a large mixed history completely and in order, resuming at every pag
   const f = await fixture();
   const ledger = f.sql.graph.globalEvents;
   const token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
-  ledger.appendBatch(
-    Array.from({ length: 600 }, (_, i) =>
-      i % 3 === 0
-        ? {
-            type: "thread.head.updated",
-            payload: { thread_id: "t", project_id: null, revision: i + 1 },
-          }
-        : { type: "fixture.small", payload: { i } },
-    ),
+  const mixed = Array.from({ length: 600 }, (_, i) =>
+    i % 3 === 0
+      ? {
+          type: "thread.head.updated",
+          payload: { thread_id: "t", project_id: null, revision: i + 1 },
+        }
+      : { type: "fixture.small", payload: { i } },
   );
-  ledger.appendBatch(inlineBatch(20));
-  ledger.append("fixture.referenced", { body: "r".repeat(3 * 1024 * 1024) });
-  ledger.append("fixture.secret", {
-    note: `copied ${token} into a prompt`,
-    body: "s".repeat(2 * 1024 * 1024),
-  });
-  ledger.appendBatch([1, 2, 3].map((tail) => ({ type: "fixture.small", payload: { tail } })));
+  const inline = inlineBatch(20);
+  const referenced = { type: "fixture.referenced", payload: { body: "r".repeat(3 * 1024 * 1024) } };
+  const secret = {
+    type: "fixture.secret",
+    payload: {
+      note: `copied ${token} into a prompt`,
+      body: "s".repeat(2 * 1024 * 1024),
+    },
+  };
+  const tail = [1, 2, 3].map((tail) => ({ type: "fixture.small", payload: { tail } }));
+  // The complete reader walks the same pages. Compare it to the original inputs:
+  // of the updates for thread t, only its final head (sequence 598) survives.
+  const input = structuredClone([...mixed, ...inline, referenced, secret, ...tail]);
+  const retained = input
+    .map((event, i) => ({ seq: i + 1, ...event }))
+    .filter((event) => event.type !== "thread.head.updated" || event.seq === 598);
+  ledger.appendBatch(mixed);
+  ledger.appendBatch(inline);
+  ledger.append(referenced.type, referenced.payload);
+  ledger.append(secret.type, secret.payload);
+  ledger.appendBatch(tail);
   const blobs = f.sql.graph.blobs;
   const expected = readJournalEvents(f.sql.store, "global", undefined, blobs);
+  expect(expected).toHaveLength(retained.length);
+  for (const [i, event] of expected.entries()) {
+    const seq = decodeJournalCursor(
+      event.cursor,
+      "global",
+      ledger.generation.epoch,
+      input.length + 1,
+    );
+    expect({ seq, type: event.type, payload: event.payload }).toEqual(retained[i]);
+  }
   const pages: JournalEventPage[] = [readJournalEventPage(f.sql.store, "global", {}, blobs)];
   while (pages.at(-1)!.more)
     pages.push(

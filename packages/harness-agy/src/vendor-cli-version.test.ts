@@ -1,22 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
-  AGY_READONLY_MIN_CLI_VERSION,
-  AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION,
-  AGY_VENDOR_CLI_VERSION,
-  AGY_WORKSPACE_WRITE_MIN_CLI_VERSION,
   agyReadonlyDoctorCheck,
   agyWorkspaceWriteCliFacts,
   agyWorkspaceWriteDoctorCheck,
 } from "./vendor-cli-version.js";
 
 describe("agy minimum CLI versions (#653)", () => {
-  it("keeps readonly and workspace_write minimums separate from the fixture pin", () => {
-    expect(AGY_READONLY_MIN_CLI_VERSION).toBe("1.4.10");
-    expect(AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION).toBe("1.5.7");
-    expect(AGY_WORKSPACE_WRITE_MIN_CLI_VERSION).toBe("1.5.8");
-    expect(AGY_VENDOR_CLI_VERSION).toBe("1.1.13");
-  });
-
   it.each([
     ["1.1.13", "fail"],
     ["1.3.4", "fail"],

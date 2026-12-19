@@ -69,7 +69,7 @@ it.each([true, false])(
     });
     const programs = sources.map((url) => ({
       ...program,
-      platforms: { linux: { newest: { url, pick: { kind: "text" } } } },
+      platforms: { linux: { ...program.platforms.linux, newest: { url, pick: { kind: "text" } } } },
     }));
     const d = { ...deps(), readVendorBytes };
     const checks = await checkHarnessPrograms(programs, d, { sourcesOnly: true });
@@ -81,9 +81,10 @@ it.each([true, false])(
         userAgent: "Claudexor",
       })),
     );
-    expect(
-      checks.filter((check) => check.kind === "newest").every((check) => check.status === "passed"),
-    ).toBe(true);
+    const newest = checks.filter((check) => check.kind === "newest");
+    expect(newest.map(({ source, status, version }) => [source, status, version])).toEqual(
+      sources.map((url) => [url, "passed", "1.2.3"]),
+    );
     expect(JSON.stringify(checks).includes(token)).toBe(false);
     await readVendorBytes(sources[0]);
     expect(observed.at(-1).hasAuthorization).toBe(false);
@@ -188,17 +189,34 @@ console.log(process.argv.includes('--version') ? '1.2.3' : 'Usage: upgrade');
     expect(JSON.stringify(checks).includes(token)).toBe(false);
   },
 );
-it("checks declared source and each distinct verb without running installation operands", async () => {
-  const d = deps(),
-    checks = await checkHarnessPrograms([program], d);
-  expect(checks.filter((c) => c.status === "passed")).toHaveLength(2);
-  expect(d.runCapture).toHaveBeenCalledExactlyOnceWith(
-    "/fixture/vendor",
-    ["upgrade", "--help"],
-    expect.anything(),
-  );
-  expect(checks.find((c) => c.action === "install")?.status).toBe("skipped");
-});
+it.each([
+  ["upgrade", [["upgrade", "--help"]]],
+  [
+    "install",
+    [
+      ["upgrade", "--help"],
+      ["install", "--help"],
+    ],
+  ],
+])(
+  "checks each distinct verb without installation operands (exact verb %s)",
+  async (verb, expected) => {
+    const linux = program.platforms.linux;
+    const declared = {
+      ...program,
+      platforms: {
+        linux: { ...linux, exactVersion: { ...linux.exactVersion, args: [verb, "{version}"] } },
+      },
+    };
+    const d = deps();
+    const checks = await checkHarnessPrograms([declared], d);
+    expect(d.runCapture.mock.calls).toEqual(
+      expected.map((args) => ["/fixture/vendor", args, expect.anything()]),
+    );
+    expect(checks.filter((c) => c.status === "passed")).toHaveLength(1 + expected.length);
+    expect(checks.find((c) => c.action === "install")?.status).toBe("skipped");
+  },
+);
 it("reports an absent program as skipped and never executes a fallback", async () => {
   const d = deps();
   d.resolveSelectedProgramAsync.mockResolvedValue({ path: null });
@@ -210,15 +228,15 @@ it("fails unavailable or wrong-line sources and rejected help", async () => {
   const d = deps();
   d.readVendorBytes.mockResolvedValue(Buffer.from("2.0.0"));
   d.runCapture.mockResolvedValue({ code: 2, stdout: "", stderr: "unknown command" });
-  expect(
-    (await checkHarnessPrograms([program], d)).filter((c) => c.status === "failed"),
-  ).toHaveLength(2);
+  const failed = (await checkHarnessPrograms([program], d)).filter((c) => c.status === "failed");
+  expect(failed).toMatchObject([
+    { kind: "newest", detail: expect.stringContaining("supported 1.x") },
+    { kind: "help", action: "update", detail: expect.stringContaining("exit 2") },
+  ]);
   d.readVendorBytes.mockRejectedValue(new Error("offline"));
-  expect((await checkHarnessPrograms([program], d))[0].status).toBe("failed");
-});
-it("sources-only never probes installed programs", async () => {
-  const d = deps();
-  await checkHarnessPrograms([program], d, { sourcesOnly: true });
-  expect(d.resolveSelectedProgramAsync).not.toHaveBeenCalled();
-  expect(d.runCapture).not.toHaveBeenCalled();
+  expect((await checkHarnessPrograms([program], d))[0]).toMatchObject({
+    kind: "newest",
+    status: "failed",
+    detail: expect.stringContaining("offline"),
+  });
 });

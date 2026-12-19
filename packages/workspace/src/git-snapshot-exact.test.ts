@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -64,18 +72,17 @@ describe("a snapshot reads the paths its caller decides on by content", () => {
     hiddenEdit(repo, "after!\n");
     expect(userStatus(repo)).toBe(""); // the user's own Git says clean
 
+    const index = join(repo, ".git", "index");
+    const before = readFileSync(index);
+    expect(await snapshotTree(repo)).toBe(git(repo, "rev-parse", "HEAD"));
+    expect(await snapshotTree(repo, ["g.txt"])).toBe(git(repo, "rev-parse", "HEAD"));
+    expect(readFileSync(index)).toEqual(before);
+
     const snapshot = await snapshotTree(repo, ["f.txt"]);
 
     expect(snapshot).not.toBe(git(repo, "rev-parse", "HEAD"));
     expect(git(repo, "show", `${snapshot}:f.txt`)).toBe("after!");
-  });
-
-  it("without such a path the shortcut stands, as the user's own status (control)", async () => {
-    const repo = repository();
-    hiddenEdit(repo, "after!\n");
-
-    expect(await snapshotTree(repo)).toBe(git(repo, "rev-parse", "HEAD"));
-    expect(await snapshotTree(repo, ["g.txt"])).toBe(git(repo, "rev-parse", "HEAD"));
+    expect(readFileSync(index)).toEqual(before);
   });
 
   it("a path that truly holds what the index says stays clean (control)", async () => {

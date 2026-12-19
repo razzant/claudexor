@@ -21,9 +21,10 @@ type Probe = {
   runNeedsAttention(record: DaemonRunRecord): boolean;
 };
 
-it.each([false, true])(
-  "thread detail stops scheduling on close and completes connected cards (disconnect=%s)",
-  async (disconnect) => {
+it.each(["connected", "list", "summary"] as const)(
+  "thread detail stops scheduling on close and completes connected cards (%s)",
+  async (stage) => {
+    const disconnect = stage !== "connected";
     const runs: DaemonRunRecord[] = Array.from({ length: 3 }, (_, i) => ({
       id: `job-${i}`,
       runId: `run-${i}`,
@@ -39,7 +40,7 @@ it.each([false, true])(
     const execute = vi.spyOn(BulkExecutor.prototype, "execute").mockImplementation(async (job) => {
       if (job.kind === "summary") {
         summaries.push(job.input.record.id);
-        if (summaries.length === 1) {
+        if (stage !== "list" && summaries.length === 1) {
           entered.resolve();
           await release.promise;
         }
@@ -49,7 +50,13 @@ it.each([false, true])(
     const server = new DaemonControlApiServer({
       token: "turn-cards",
       daemon: {
-        list: async () => runs,
+        list: async () => {
+          if (stage === "list") {
+            entered.resolve();
+            await release.promise;
+          }
+          return runs;
+        },
         status: async () => runs[0]!,
         enqueue: async () => ({ id: "unused", state: "queued" }),
         cancel: async () => ({}),
@@ -113,7 +120,7 @@ it.each([false, true])(
       release.resolve();
       await done.promise;
       if (disconnect) {
-        expect(summaries).toEqual(["job-0"]);
+        expect(summaries).toEqual(stage === "list" ? [] : ["job-0"]);
         expect(attention).not.toHaveBeenCalled();
         expect(await response).toBeNull();
       } else {

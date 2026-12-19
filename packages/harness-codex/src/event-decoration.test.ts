@@ -94,28 +94,6 @@ describe("decorateCodexEvent transcript model (#336)", () => {
     expect(decorateCodexEvent(event("usage"), ctx).observed_model).toBe("gpt-new");
   });
 
-  // Review finding: app-server goal continuations start later root turns in
-  // the same run while `started` names only the first. When codex records the
-  // next turn before the decoration reads again, the started turn's record
-  // must still supply the model, without another pass over the file.
-  it("keeps the started turn's model when a goal continuation is recorded before the next read", () => {
-    const { home, file } = rollout(resumedHistory);
-    const ctx = context(home);
-    decorateCodexEvent(event("started", { native_session_id: THREAD, native_turn_id: "t2" }), ctx);
-    const goal =
-      started("t2") + turnContext("t2", "gpt-new") + started("t3") + turnContext("t3", "gpt-goal");
-    appendFileSync(file, goal);
-    const status = decorateCodexEvent(event("status"), ctx);
-    const completed = decorateCodexEvent(
-      event("completed", { native_session_id: THREAD, native_turn_id: "t3" }),
-      ctx,
-    );
-    expect([status.observed_model, completed.observed_model]).toEqual(["gpt-new", "gpt-new"]);
-    expect(rolloutReadStatsForTests().bytes).toBe(
-      Buffer.byteLength(resumedHistory) + Buffer.byteLength(goal),
-    );
-  });
-
   it("an unreadable turn record after the started turn's leaves the model unknown", () => {
     const { home, file } = rollout(resumedHistory);
     const ctx = context(home);
@@ -193,9 +171,8 @@ describe("decorateCodexEvent transcript model (#336)", () => {
 // the decoration binds to it, and the events after codex records that turn
 // carry the transcript model and quota of the run's own CODEX_HOME.
 describe("codex adapter app-server run (wiring)", () => {
-  /** Run the real adapter over a resumed profile rollout; `recorded` is what
-   * codex writes after `started` and before `usage`. */
-  async function run(recorded: string, completedTurn: string) {
+  /** The resumed turn arrives after startup, before the next status or usage. */
+  async function run(recorded: string, completedTurn: string, next: "usage" | "status" = "usage") {
     const owned = join(process.env.CLAUDEXOR_CONFIG_DIR as string, "test-tmp");
     mkdirSync(owned, { recursive: true });
     const profileHome = mkdtempSync(join(owned, "claudexor-codex-decoration-"));
@@ -217,10 +194,11 @@ describe("codex adapter app-server run (wiring)", () => {
           ...extra,
         });
         yield at("started", { payload: { native_session_id: THREAD, native_turn_id: "t2" } });
-        yield at("status", { text: "working" });
+        if (next === "usage") yield at("status", { text: "working" });
         // Codex records the resumed turn while the stream goes on.
         appendFileSync(file, recorded);
-        yield at("usage", { usage: { input_tokens: 10, output_tokens: 2 } });
+        if (next === "status") yield at("status", { text: "continuing" });
+        else yield at("usage", { usage: { input_tokens: 10, output_tokens: 2 } });
         yield at("completed", {
           payload: { native_session_id: THREAD, native_turn_id: completedTurn },
         });
@@ -247,7 +225,11 @@ describe("codex adapter app-server run (wiring)", () => {
       }),
     ))
       events.push(ev);
-    return { file, byType: (type: string) => events.find((ev) => ev.type === type) };
+    return {
+      file,
+      byType: (type: HarnessEvent["type"], text?: string) =>
+        events.find((ev) => ev.type === type && (text === undefined || ev.text === text)),
+    };
   }
 
   it("binds the transcript model of a resumed profile rollout to the started turn", async () => {
@@ -255,8 +237,12 @@ describe("codex adapter app-server run (wiring)", () => {
       started("t2") + turnContext("t2", "gpt-new") + tokens(25),
       "t2",
     );
-    expect(byType("started")?.observed_model).toBeUndefined();
-    expect(byType("status")?.observed_model).toBeUndefined();
+    const start = byType("started");
+    expect(start?.payload).toMatchObject({ native_session_id: THREAD, native_turn_id: "t2" });
+    expect(start?.observed_model).toBeUndefined();
+    const working = byType("status", "working");
+    expect(working).toBeDefined();
+    expect(working?.observed_model).toBeUndefined();
     expect(byType("usage")).toMatchObject({
       observed_model: "gpt-new",
       quota: { source: "codex_rollout", subject_id: "acc-resumed" },
@@ -266,17 +252,24 @@ describe("codex adapter app-server run (wiring)", () => {
     expect(readFileSync(file, "utf8")).toContain("gpt-old"); // the history stays the vendor's
   });
 
-  it("keeps the started turn's model when a goal continuation is recorded before the next event", async () => {
-    const { byType } = await run(
-      started("t2") +
+  // A goal continuation can write another turn before the first turn's model is read.
+  it.each(["status", "usage"] as const)(
+    "keeps the started turn's model on %s and completion after a goal continuation",
+    async (next) => {
+      const goal =
+        started("t2") +
         turnContext("t2", "gpt-new") +
         started("t3") +
-        turnContext("t3", "gpt-goal") +
-        tokens(30),
-      "t3",
-    );
-    expect(byType("usage")?.observed_model).toBe("gpt-new");
-    expect(byType("usage")?.quota?.constraints[0]?.used_ratio).toBe(0.3);
-    expect(byType("completed")?.observed_model).toBe("gpt-new");
-  });
+        turnContext("t3", "gpt-goal");
+      const recorded = next === "usage" ? goal + tokens(30) : goal;
+      const { byType } = await run(recorded, "t3", next);
+      const first = next === "status" ? byType("status", "continuing") : byType("usage");
+      expect(first?.observed_model).toBe("gpt-new");
+      if (next === "usage") expect(first?.quota?.constraints[0]?.used_ratio).toBe(0.3);
+      expect(byType("completed")?.observed_model).toBe("gpt-new");
+      expect(rolloutReadStatsForTests().bytes).toBe(
+        Buffer.byteLength(resumedHistory) + Buffer.byteLength(recorded),
+      );
+    },
+  );
 });

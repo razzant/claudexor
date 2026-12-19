@@ -202,6 +202,7 @@ function stubDaemon(
     totalBytes: 8,
     sha256: "a".repeat(64),
   });
+  const parts = vi.fn<ThreadHistoryServices["threadPromptPart"]>(() => prompt);
   const fetch = vi.fn(async (input: string, init: RequestInit) => {
     const url = new URL(input);
     if (!current) return Response.json(page("old")); // daemon ignores the new header
@@ -212,7 +213,7 @@ function stubDaemon(
     let response: Response | undefined;
     await handleThreadHistoryRoute(
       {
-        threadHistoryReads: { threadHistory: reads, threadPromptPart: () => prompt },
+        threadHistoryReads: { threadHistory: reads, threadPromptPart: parts },
         json: (_res, status, body) => {
           response = Response.json(body, { status });
         },
@@ -228,15 +229,17 @@ function stubDaemon(
     return response!;
   });
   vi.stubGlobal("fetch", fetch);
-  return { fetch, reads, prompt };
+  return { fetch, reads, prompt, parts };
 }
 
 async function cli(...args: string[]) {
   const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   try {
     const code = await threadHistoryCommand(parseArgs(["thread", ...args, "--json"]), true);
-    expect(write).toHaveBeenCalledTimes(1);
-    return { code, data: JSON.parse(String(write.mock.calls[0]![0])) };
+    const chunks = write.mock.calls.map(([chunk]) =>
+      typeof chunk === "string" ? Buffer.from(chunk) : chunk,
+    );
+    return { code, data: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
   } finally {
     write.mockRestore();
   }
@@ -465,6 +468,7 @@ it("history receipts do not alter prompt paging, runner bounds or the belt read 
   const read = await mcp(mcpSurfaceRunner(), args, "claudexor_thread_prompt");
   expect(read.result.structuredContent).toEqual(f.prompt);
   expect((await cli("prompt", threadId, "turn-refused", "--max-bytes=4")).data).toEqual(f.prompt);
+  expect(f.parts.mock.calls).toEqual([[args], [args]]);
   const forbiddenFlag = await mcp(
     mcpSurfaceRunner(),
     { ...args, includeRouteReceipt: true },

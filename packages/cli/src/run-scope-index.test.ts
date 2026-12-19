@@ -1,4 +1,3 @@
-import { EventEmitter } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -15,9 +14,11 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   mintRunScopeMarker,
+  observeRunOwnedLaunches,
+  spawnProcess,
   type KnownProcessIdentity,
   type LiveChildProcess,
-  type ProcessGroupHandle,
+  parseProcessGroupHandle,
   type ProcessIdentity,
   type ProcessTableReader,
   type ProcessTableRow,
@@ -25,8 +26,15 @@ import {
   type ScopeReapOutcome,
 } from "@claudexor/core";
 import { DaemonRunScopeIndex, RUN_SCOPE_INDEX_FILE } from "./run-scope-index.js";
-import { spawnProcess } from "@claudexor/core";
-import { armDaemonLifecycle, runStartupCrashGc } from "./daemon-lifecycle.js";
+import {
+  allAlive,
+  allEnded,
+  identify,
+  publishedPid,
+  endIdentified,
+  type Identity,
+} from "../../core/src/test-support/process-fixtures.js";
+import { runStartupCrashGc } from "./daemon-lifecycle.js";
 import { ensureThreadWorktree } from "@claudexor/workspace";
 import { threadPreparationScope } from "./thread-preparation-scope.js";
 
@@ -103,7 +111,7 @@ function fakeRoot(pid: number, scopeMarker: string): LiveChildProcess {
     pid,
     cmd: "harness",
     scopeMarker,
-    processGroup: { schemaVersion: 1, pgid: pid, leader } as unknown as ProcessGroupHandle,
+    processGroup: parseProcessGroupHandle({ schemaVersion: 1, pgid: pid, leader }),
   };
 }
 
@@ -169,11 +177,14 @@ describe("DaemonRunScopeIndex", () => {
         roots: () => [],
         log: () => {},
       });
-      chmodSync(dir, 0o500); // the index cannot be written
+      const launch = vi.fn();
+      const unsubscribe = observeRunOwnedLaunches(launch);
+      const failure = { code: "EACCES", path: expect.stringContaining(dir) };
+      chmodSync(dir, 0o500);
       try {
         await expect(
           index.open("thread-preparation:job-1", { requireDurable: true }),
-        ).rejects.toThrow();
+        ).rejects.toMatchObject(failure);
         expect(index.list()).toEqual([]);
         // An ordinary run's scope still degrades to in-process custody (unchanged).
         await expect(index.open("run-1")).resolves.toMatchObject({ marker: expect.any(String) });
@@ -189,10 +200,12 @@ describe("DaemonRunScopeIndex", () => {
             settleScope: prep.settleScope,
             quiet: prep.quiet,
           }),
-        ).rejects.toThrow();
+        ).rejects.toMatchObject(failure);
+        expect(launch).not.toHaveBeenCalled();
         expect(existsSync(join(project, ".git"))).toBe(false);
         expect(index.list().map((entry) => entry.run_id)).toEqual(["run-1"]);
       } finally {
+        unsubscribe();
         chmodSync(dir, 0o700);
       }
     },
@@ -215,51 +228,44 @@ describe("DaemonRunScopeIndex", () => {
       roots: () => [fakeRoot(100, marker)],
     });
     const { marker } = await index.open("run-1");
-    await index.captureTick();
-    const entry = index.list()[0]!;
-    expect(entry.scope_start).toBe(T0);
-    expect(entry.captured).toEqual([
+    const captured = [
       { pid: 100, pgid: 100, birth: T0 },
       { pid: 200, pgid: 200, birth: T1 },
       { pid: 210, pgid: 200, birth: T1 },
-    ]);
-    // Idempotent: a second tick adds nothing.
-    await index.captureTick();
-    expect(index.list()[0]!.captured).toHaveLength(3);
-    expect(readIndex(root).entries[0]!["captured"]).toHaveLength(3);
+    ];
+    for (let tick = 0; tick < 2; tick++) {
+      await index.captureTick();
+      const expected = { captured, scope_start: T0 };
+      expect(index.list()[0]).toMatchObject(expected);
+      expect(readIndex(root).entries[0]).toMatchObject(expected);
+    }
   });
 
-  it("capture revalidates the root's spawn-time identity: a reused root pid captures nothing (item 7)", async () => {
-    const root = tempRoot();
-    const rows: ProcessTableRow[] = [
-      { pid: 100, ppid: 1, pgid: 100, birth: T1 }, // a stranger now owns pid 100
-      { pid: 200, ppid: 100, pgid: 200, birth: T1 },
-    ];
-    const reused = new DaemonRunScopeIndex({
-      path: join(root, RUN_SCOPE_INDEX_FILE),
-      owner: async () => known(process.pid, "7"),
-      reap: fakeReaper().reap,
-      table: fakeTable(rows),
-      // The registry handle says birth "100"; the live reading says "999".
-      identity: fakeIdentity({ 100: known(100, "999") }),
-      roots: () => [fakeRoot(100, marker)],
-    });
-    const { marker } = await reused.open("run-reused");
-    await reused.captureTick();
-    expect(reused.list()[0]!.captured).toEqual([]);
-    // Unchanged identity: walked as usual.
-    const same = new DaemonRunScopeIndex({
-      path: join(root, "same.json"),
-      owner: async () => known(process.pid, "7"),
-      reap: fakeReaper().reap,
-      table: fakeTable(rows),
-      identity: fakeIdentity({ 100: known(100, "100") }),
-      roots: () => [fakeRoot(100, marker2)],
-    });
-    const { marker: marker2 } = await same.open("run-same");
-    await same.captureTick();
-    expect(same.list()[0]!.captured.map((c) => c.pid)).toEqual([100, 200]);
-  });
+  it.each([
+    { name: "already reused", first: "999", last: "999", birth: T1, expected: [] },
+    { name: "unchanged", first: "100", last: "100", birth: T1, expected: [100, 200] },
+    { name: "reused during the walk", first: "100", last: "999", birth: T0, expected: [] },
+  ])(
+    "revalidates the root identity around the descendant walk ($name)",
+    async ({ first, last, birth, expected }) => {
+      const root = tempRoot();
+      let reads = 0;
+      const index = new DaemonRunScopeIndex({
+        path: join(root, RUN_SCOPE_INDEX_FILE),
+        owner: async () => known(process.pid, "7"),
+        reap: fakeReaper().reap,
+        table: fakeTable([
+          { pid: 100, ppid: 1, pgid: 100, birth },
+          { pid: 200, ppid: 100, pgid: 200, birth: T1 },
+        ]),
+        identity: { read: async (pid) => known(pid, reads++ === 0 ? first : last) },
+        roots: () => [fakeRoot(100, marker)],
+      });
+      const { marker } = await index.open("run-capture");
+      await index.captureTick();
+      expect(index.list()[0]!.captured.map((child) => child.pid)).toEqual(expected);
+    },
+  );
 
   it("settle hands the recorded rows to the reaper, retires a settled entry and keeps an unresolved one with its outcome", async () => {
     const root = tempRoot();
@@ -338,11 +344,22 @@ describe("DaemonRunScopeIndex", () => {
     // the full census: the reaper is handed no age.
     const legacyPath = join(root, "legacy.json");
     const legacyMarker = mintRunScopeMarker();
+    const shortMarker = mintRunScopeMarker();
     writeFileSync(
       legacyPath,
       JSON.stringify({
         schema_version: 1,
         entries: [
+          {
+            marker: shortMarker,
+            run_id: "run-short",
+            owner: known(4242, "4242"),
+            state: "open",
+            opened_at: "x",
+            scope_start: null,
+            root_groups: [],
+            captured: [],
+          },
           {
             marker: legacyMarker,
             run_id: "run-legacy",
@@ -363,8 +380,15 @@ describe("DaemonRunScopeIndex", () => {
       roots: () => [],
     });
     await legacy.settleDeadOwners();
-    expect(reaper.calls.map((c) => c.marker)).toEqual([marker, legacyMarker]);
-    expect(reaper.calls[1]?.scopeStartAt).toBeNull();
+    expect(reaper.calls.map((c) => c.marker)).toEqual([marker, shortMarker, legacyMarker]);
+    expect(reaper.calls[2]?.scopeStartAt).toBeNull();
+    expect(reaper.calls[1]).toMatchObject({
+      marker: shortMarker,
+      captured: [],
+      rootGroups: [],
+      scopeStart: null,
+    });
+    expect(JSON.parse(readFileSync(legacyPath, "utf8")).entries).toEqual([]);
   });
 
   it("start: reaps a dead generation's scopes, spares a live owner's, never touches an unindexed marker, treats a missing file as empty and an unreadable one as unknown (preserved aside)", async () => {
@@ -616,14 +640,21 @@ describe("DaemonRunScopeIndex", () => {
       roots: () => [],
     });
     const { marker } = await index.open("run-win");
+    const log = vi.fn();
     const retiring = new DaemonRunScopeIndex({
       path,
+      log,
       owner: async () => known(process.pid, "7"),
       reap: fakeReaper({ [marker]: unsupported }).reap,
       table: fakeTable([]),
       roots: () => [],
     });
     const outcome = await retiring.settle("run-win", marker);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /run-win: UNRESOLVED \(tree_only, census unsupported.*retired without proof/,
+      ),
+    );
     expect(outcome.settled).toBe(false);
     expect(readIndex(root).entries).toEqual([]);
   });
@@ -755,138 +786,73 @@ describe("DaemonRunScopeIndex", () => {
     expect(readdirSync(root).some((n) => n.startsWith("missing.json.unreadable-"))).toBe(false);
   });
 
-  it("capture re-checks the root's identity AFTER the snapshot and stores nothing when it changed (item 8)", async () => {
-    const root = tempRoot();
-    const rows: ProcessTableRow[] = [
-      { pid: 100, ppid: 1, pgid: 100, birth: T0 },
-      { pid: 200, ppid: 100, pgid: 200, birth: T1 },
-    ];
-    let reads = 0;
-    const flipping = {
-      async read(pid: number): Promise<ProcessIdentity> {
-        reads += 1;
-        // first read (before the snapshot): the spawn-time leader; second
-        // read (after): a stranger owns the pid now.
-        return reads === 1 ? known(pid, "100") : known(pid, "999");
-      },
-    };
-    const index = new DaemonRunScopeIndex({
-      path: join(root, RUN_SCOPE_INDEX_FILE),
-      owner: async () => known(process.pid, "7"),
-      reap: fakeReaper().reap,
-      table: fakeTable(rows),
-      identity: flipping,
-      roots: () => [fakeRoot(100, marker)],
-    });
-    const { marker } = await index.open("run-flip");
-    await index.captureTick();
-    expect(index.list()[0]!.captured).toEqual([]);
-  });
-
   it("scope_start keeps the EARLIEST birth when a later-born root is seeded first (NIT)", async () => {
     const root = tempRoot();
     const rows: ProcessTableRow[] = [
       { pid: 100, ppid: process.pid, pgid: 100, birth: T1 }, // born later, seeded first
       { pid: 300, ppid: process.pid, pgid: 300, birth: T0 }, // born earlier
+      { pid: 400, ppid: process.pid, pgid: 400, birth: T1 },
     ];
     const index = new DaemonRunScopeIndex({
       path: join(root, RUN_SCOPE_INDEX_FILE),
       owner: async () => known(process.pid, "7"),
       reap: fakeReaper().reap,
       table: fakeTable(rows),
-      identity: fakeIdentity({ 100: known(100, "100"), 300: known(300, "300") }),
-      roots: () => [fakeRoot(100, marker), fakeRoot(300, marker)],
+      identity: fakeIdentity({
+        100: known(100, "100"),
+        300: known(300, "300"),
+        400: known(400, "400"),
+      }),
+      roots: () => [fakeRoot(100, marker), fakeRoot(300, marker), fakeRoot(400, marker)],
     });
     const { marker } = await index.open("run-floor");
     await index.seedRoot(fakeRoot(100, marker));
     expect(index.list()[0]!.scope_start).toBe(T1);
     await index.seedRoot(fakeRoot(300, marker));
     expect(index.list()[0]!.scope_start).toBe(T0);
-    const groups = index.list()[0]!.root_groups;
-    expect(groups.map((g) => [g.pgid, g.leader_birth])).toEqual([
-      [100, T1],
-      [300, T0],
+    await index.seedRoot(fakeRoot(400, marker));
+    expect(index.list()[0]!.scope_start).toBe(T0);
+    expect(index.list()[0]!.root_groups).toEqual([
+      { pgid: 100, leader_pid: 100, leader_birth: T1, leader_identity: known(100, "100") },
+      { pgid: 300, leader_pid: 300, leader_birth: T0, leader_identity: known(300, "300") },
+      { pgid: 400, leader_pid: 400, leader_birth: T1, leader_identity: known(400, "400") },
     ]);
-    expect(groups.every((g) => g.leader_identity?.status === "known")).toBe(true);
-  });
-
-  it("start: a leader that exited before any snapshot is reaped by marker alone (empty capture, no floor)", async () => {
-    const root = tempRoot();
-    const path = join(root, RUN_SCOPE_INDEX_FILE);
-    const dead = known(4242, "4242");
-    const marker = mintRunScopeMarker();
-    writeFileSync(
-      path,
-      JSON.stringify({
-        schema_version: 1,
-        entries: [
-          {
-            marker,
-            run_id: "run-short",
-            owner: dead,
-            state: "open",
-            opened_at: "x",
-            scope_start: null,
-            root_groups: [],
-            captured: [],
-          },
-        ],
-      }),
-    );
-    const reaper = fakeReaper();
-    const index = new DaemonRunScopeIndex({
-      path,
-      identity: fakeIdentity({}),
-      reap: reaper.reap,
-      table: fakeTable([]),
-      roots: () => [],
-    });
-    await index.settleDeadOwners();
-    expect(reaper.calls).toHaveLength(1);
-    expect(reaper.calls[0]).toMatchObject({ marker, captured: [], scopeStart: null });
-    expect(existsSync(path)).toBe(true);
-    expect(readIndex(root).entries).toEqual([]);
   });
 });
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-/** Spawn a marked /bin/sh root through the engine's own spawn path; it starts a
- * background /bin/sleep (platform binary: env invisible on darwin) in ITS OWN
- * group and exits within ~100 ms — before any 2 s capture tick could run. With
- * `holdUntil` it instead waits on its stdin, closed once that resolves (which is
- * handed the sleep's pid first, so the caller's teardown has it either way). */
+/** The shell leaves a real sleep in its group. For the restart case keep the leader
+ * alive until its measured birth is durable. Track the sleep before any wait. */
 async function shortRootLeavingSleep(
   marker: string,
-  holdUntil?: (sleepPid: number) => Promise<unknown>,
-): Promise<{ sleepPid: number }> {
-  let sleepPid = 0;
-  let release = (): void => {};
-  const tail = holdUntil ? "read line" : "/bin/sleep 0.1";
-  for await (const ev of spawnProcess(
+  own: Identity[],
+  tail: "short" | "immediate" | (() => Promise<unknown>),
+) {
+  const hold = typeof tail === "function";
+  const suffix = hold ? "; read line" : tail === "short" ? "; /bin/sleep 0.1" : "";
+  let release = () => {};
+  for await (const event of spawnProcess(
     "/bin/sh",
-    ["-c", `/bin/sleep 600 & echo sleep:$!; ${tail}`],
+    ["-c", "/bin/sleep 600 & echo sleep:$!" + suffix],
     {
       env: { [marker]: "1" },
-      keepStdinOpen: Boolean(holdUntil),
-      onSpawn: (io) => (release = () => io.end()),
+      keepStdinOpen: hold,
+      onSpawn: (io) => {
+        release = () => io.end();
+      },
     },
   )) {
-    if (ev.type !== "stdout" || !ev.line.startsWith("sleep:")) continue;
-    sleepPid = Number(ev.line.slice(6));
-    if (holdUntil) {
-      await holdUntil(sleepPid);
-      release();
+    if (event.type !== "stdout" || !event.line.startsWith("sleep:")) continue;
+    try {
+      const pid = publishedPid(event.line.slice(6), "background sleep");
+      own.push(...(await identify([pid])));
+      if (hold) await tail();
+    } finally {
+      if (hold) release();
     }
   }
-  return { sleepPid };
+  expect(own).toHaveLength(1);
+  expect(await allAlive(own)).toBe(true);
+  return own[0]!.pid;
 }
 
 describe.runIf(process.platform !== "win32")(
@@ -895,56 +861,42 @@ describe.runIf(process.platform !== "win32")(
     it("a short root that exits before the first tick still leaves its group on record, and its background /bin/sleep is ended at the barrier", async () => {
       const root = tempRoot();
       const index = new DaemonRunScopeIndex({ path: join(root, RUN_SCOPE_INDEX_FILE) });
-      let sleepPid = 0;
+      const own: Identity[] = [];
       try {
         const { marker } = await index.open("run-short");
-        ({ sleepPid } = await shortRootLeavingSleep(marker));
-        expect(sleepPid).toBeGreaterThan(0);
-        expect(alive(sleepPid)).toBe(true);
+        const sleepPid = await shortRootLeavingSleep(marker, own, "short");
+        const entry = index.list()[0]!;
+        expect(entry.root_groups).toHaveLength(1);
+        expect(entry.root_groups[0]!.leader_identity?.status).toBe("known");
         // No captureTick was ever called: only the spawn-time seed exists.
         const outcome = await index.settle("run-short", marker);
         expect(outcome.ended.map((m) => m.pid)).toContain(sleepPid);
         expect(outcome.settled).toBe(true);
-        expect(alive(sleepPid)).toBe(false);
+        expect(allEnded(own)).toBe(true);
       } finally {
         index.dispose();
-        try {
-          if (sleepPid) process.kill(sleepPid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
+        await endIdentified(own);
       }
     }, 30_000);
 
     it("a root that exits within milliseconds still leaves its group on record (synchronous seed) and its background /bin/sleep is ended (item 10)", async () => {
       const root = tempRoot();
       const index = new DaemonRunScopeIndex({ path: join(root, RUN_SCOPE_INDEX_FILE) });
-      let sleepPid = 0;
+      const own: Identity[] = [];
       try {
         const { marker } = await index.open("run-ms");
         // No `/bin/sleep 0.1` tail this time: the shell exits as soon as it has
         // started the background sleep — before any table read could land.
-        for await (const ev of spawnProcess("/bin/sh", ["-c", "/bin/sleep 600 & echo sleep:$!"], {
-          env: { [marker]: "1" },
-        })) {
-          if (ev.type === "stdout" && ev.line.startsWith("sleep:"))
-            sleepPid = Number(ev.line.slice(6));
-        }
-        expect(sleepPid).toBeGreaterThan(0);
-        expect(alive(sleepPid)).toBe(true);
+        const sleepPid = await shortRootLeavingSleep(marker, own, "immediate");
         const entry = index.list()[0]!;
         expect(entry.root_groups).toHaveLength(1);
         expect(entry.root_groups[0]!.leader_identity?.status).toBe("known");
         const outcome = await index.settle("run-ms", marker);
         expect(outcome.ended.map((m) => m.pid)).toContain(sleepPid);
-        expect(alive(sleepPid)).toBe(false);
+        expect(allEnded(own)).toBe(true);
       } finally {
         index.dispose();
-        try {
-          if (sleepPid) process.kill(sleepPid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
+        await endIdentified(own);
       }
     }, 30_000);
 
@@ -952,37 +904,30 @@ describe.runIf(process.platform !== "win32")(
       const root = tempRoot();
       const path = join(root, RUN_SCOPE_INDEX_FILE);
       const dying = new DaemonRunScopeIndex({ path });
-      let sleepPid = 0;
+      const own: Identity[] = [];
       try {
         const { marker } = await dying.open("run-crashed");
         // The root lives until its spawn-time seed is on disk WITH the leader's
         // birth (only a live leader's birth can be read), then exits; the
         // daemon then "crashes" (no tick, no settle).
-        ({ sleepPid } = await shortRootLeavingSleep(marker, (pid) => {
-          sleepPid = pid; // the teardown below has it even if this wait fails
-          return vi.waitFor(
-            () => expect(readIndex(root).entries[0]?.["scope_start"]).toBeTruthy(),
-            { timeout: 10_000 },
-          );
-        }));
+        await shortRootLeavingSleep(marker, own, () =>
+          vi.waitFor(() => expect(readIndex(root).entries[0]?.["scope_start"]).toBeTruthy(), {
+            timeout: 10_000,
+          }),
+        );
         dying.dispose();
         const persisted = readIndex(root).entries[0]!;
         expect((persisted["root_groups"] as unknown[]).length).toBe(1);
         expect(persisted["scope_start"]).toBeTruthy();
-        expect(alive(sleepPid)).toBe(true);
         // Next daemon life: the previous owner's identity is gone.
         const next = new DaemonRunScopeIndex({ path, identity: fakeIdentity({}), roots: () => [] });
         const actions = await next.settleDeadOwners();
         expect(actions.join("\n")).toMatch(/run-crashed: settled/);
-        expect(alive(sleepPid)).toBe(false);
+        expect(allEnded(own)).toBe(true);
         expect(readIndex(root).entries).toEqual([]);
       } finally {
         dying.dispose();
-        try {
-          if (sleepPid) process.kill(sleepPid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
+        await endIdentified(own);
       }
     }, 30_000);
   },
@@ -1005,42 +950,18 @@ describe("daemon lifecycle wiring", () => {
         return [];
       },
       runScopes: {
-        settleDeadOwners: async () => ["scope abc of run r: settled (marker+capture, census ok)"],
+        settleDeadOwners: async () => [
+          "scope abc of run r: settled (marker+capture, census ok)",
+          "scope def of run s: UNRESOLVED (marker, census failed)",
+        ],
       },
     });
-    const scopeIndex = order.findIndex((item) => item.startsWith("crash_gc_scopes:"));
-    const sweepIndex = order.indexOf("sweep");
-    expect(scopeIndex).toBeGreaterThanOrEqual(0);
-    expect(scopeIndex).toBeLessThan(sweepIndex);
-    expect(order[scopeIndex]).toContain("scopes: scope abc of run r: settled");
-  });
-
-  it("the pids tick also runs the scope capture pass, and only once snapshots are armed", async () => {
-    vi.useFakeTimers();
-    try {
-      const root = tempRoot();
-      const signals = new EventEmitter() as EventEmitter & Pick<NodeJS.Process, "on" | "off">;
-      let ticks = 0;
-      const lifecycle = armDaemonLifecycle({
-        daemonDir: root,
-        logPath: join(root, "daemon.log"),
-        signals,
-        beginShutdown: async () => {},
-        pidsWriter: { refresh: async () => {}, settled: async () => {} },
-        scopeCapture: {
-          captureTick: async () => {
-            ticks += 1;
-          },
-        },
-      });
-      vi.advanceTimersByTime(5_000);
-      expect(ticks).toBe(0);
-      lifecycle.beginPidSnapshots();
-      vi.advanceTimersByTime(4_100);
-      expect(ticks).toBe(2);
-      await lifecycle.finalize();
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(
+      order.filter((event) => event === "sweep" || event.startsWith("crash_gc_scopes:")),
+    ).toEqual([
+      "crash_gc_scopes:scopes: scope abc of run r: settled (marker+capture, census ok)",
+      "crash_gc_scopes:scopes: scope def of run s: UNRESOLVED (marker, census failed)",
+      "sweep",
+    ]);
   });
 });

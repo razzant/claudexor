@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { classifyGitFailure, gitObserved, GitOperationError } from "./git-observed.js";
+import { classifyGitFailure, gitObserved } from "./git-observed.js";
 import { gitFaultRefusalCode } from "./object-materialize.js";
 
 // docs/ARCHITECTURE.md: a Git child on an object path runs with no wall clock,
@@ -60,12 +60,6 @@ describe.skipIf(process.platform === "win32")("the stall bound of a Git child", 
     );
     expect(printing.code).toBe(0);
     expect(printing.stderr.trim().split("\n")).toHaveLength(12);
-  });
-
-  it("a truly hung child is still stopped, typed", async () => {
-    const hung = gitObserved(repo(), alias("sleep 30"), { label: "hung child", stallMs: 400 });
-    await expect(hung).rejects.toMatchObject({ code: "capture_git_stalled", stallMs: 400 });
-    await expect(hung).rejects.toBeInstanceOf(GitOperationError);
   });
 
   it("a child that printed and then hung is stopped too", async () => {

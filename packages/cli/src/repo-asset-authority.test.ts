@@ -24,22 +24,19 @@ import {
 // idempotency.
 
 describe("asset allowlisting (the one authority)", () => {
-  it("accepts only the signed DMG/ZIP app installers", () => {
+  it("recognizes current and historical DMG/ZIP installer names", () => {
     expect(isAppInstallerAsset("Claudexor-3.0.4.dmg")).toBe(true);
     expect(isAppInstallerAsset("Claudexor-3.0.4.zip")).toBe(true);
     expect(isAppInstallerAsset("Claudexor-1.0.0-unsigned.dmg")).toBe(true);
   });
 
-  it("excludes tooling that would overcount humans", () => {
+  it("excludes tooling and wrong-case installer names", () => {
     expect(isAppInstallerAsset("Claudexor-3.0.4.spdx.json")).toBe(false);
     expect(isAppInstallerAsset("claudexor-runtime-3.0.4.tar.gz")).toBe(false);
     expect(isAppInstallerAsset("runtime-manifest.json")).toBe(false);
     expect(isAppInstallerAsset("REVIEW_ATTESTATION.json")).toBe(false);
     expect(isAppInstallerAsset("SHA256SUMS")).toBe(false);
     expect(isAppInstallerAsset("Claudexor-1.0.0-unsigned.dmg.sha256")).toBe(false);
-  });
-
-  it("is case-sensitive on the prefix so the lowercase runtime closure is excluded", () => {
     expect(isAppInstallerAsset("claudexor-3.0.4.dmg")).toBe(false);
   });
 
@@ -94,7 +91,6 @@ describe("source-failure handling (never poison the count)", () => {
       },
     ]);
     expect(totals.appInstallerDownloads).toBe(10);
-    expect(Number.isNaN(totals.rawTotalDownloads)).toBe(false);
     expect(totals.rawTotalDownloads).toBe(15);
   });
 });
@@ -158,19 +154,22 @@ describe("npm history reconciliation", () => {
   });
 
   it("refuses incomplete, duplicated or malformed responses instead of silently counting zero", async () => {
-    for (const bad of [
-      { package: "other" },
-      { start: next },
-      { end: first },
-      { downloads: [daily[1]] },
-      { downloads: [daily[0], daily[0]] },
-      { downloads: [...daily, { day: "2026-07-12", downloads: 0 }] },
-      { downloads: [daily[0], { day: next, downloads: -1 }] },
-      { downloads: [daily[0], { day: next, downloads: 1.5 }] },
-    ]) {
+    const range = "incomplete or mismatched range";
+    const point = "invalid or duplicate npm daily point";
+    for (const [bad, reason] of [
+      [{ package: "other" }, range],
+      [{ start: next }, range],
+      [{ end: first }, range],
+      [{ downloads: [daily[1]] }, "missing 2026-07-10"],
+      [{ downloads: [daily[0], daily[0]] }, point],
+      [{ downloads: [...daily, daily[0]] }, point],
+      [{ downloads: [...daily, { day: "2026-07-12", downloads: 0 }] }, point],
+      [{ downloads: [daily[0], { day: next, downloads: -1 }] }, point],
+      [{ downloads: [daily[0], { day: next, downloads: 1.5 }] }, point],
+    ] satisfies [Partial<typeof response>, string][]) {
       await expect(
         fetchNpmTotals(pkg, first, next, async () => ({ ...response, ...bad })),
-      ).rejects.toThrow();
+      ).rejects.toThrow(reason);
     }
     await expect(
       fetchNpmTotals(pkg, first, next, async () => {
@@ -233,7 +232,9 @@ describe("CSV ledger same-day idempotency", () => {
       },
     ];
     const once = serializeCsv(rows);
-    const twice = serializeCsv(parseCsv(once).rows);
+    const parsed = parseCsv(once).rows;
+    expect(parsed).toEqual(rows);
+    const twice = serializeCsv(parsed);
     expect(once).toBe(twice);
     expect(
       once.startsWith("date,npm_through,npm_total,github_release_downloads,total_downloads\n"),

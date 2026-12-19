@@ -26,7 +26,7 @@ describe("immutable artifact transfer after a finite manifest lookup", () => {
     const manifest = JSON.stringify({
       version: 1,
       sourceRoot: root,
-      executionRoot: join(root, "execution"),
+      executionRoot: join(root, "execution-β"),
       isolation: "envelope",
       scopePaths: ["output.bin"],
       complete: true,
@@ -83,30 +83,41 @@ describe("immutable artifact transfer after a finite manifest lookup", () => {
     });
     const { stream, chunks } = response();
     await streamFilesArtifact(result.transfer, stream as unknown as ServerResponse);
-    expect(Buffer.concat(chunks)).toEqual(payload);
+    expect(Buffer.concat(chunks).equals(payload)).toBe(true);
     expect(stream.writeHead).toHaveBeenCalledWith(200, {
       "Content-Type": "application/octet-stream",
       "Content-Length": payload.byteLength,
       ETag: `"${digest(payload)}"`,
     });
-  });
 
-  it("refuses bytes changed after lookup before sending any response headers", async () => {
-    const transfer = locateFilesArtifact(root, relative)!;
+    // The original lookup must not authorize a changed file, even of the same size.
     writeFileSync(join(root, relative), Buffer.alloc(payload.length, 0x52));
-    const { stream, chunks } = response();
-    await expect(
-      streamFilesArtifact(transfer, stream as unknown as ServerResponse),
-    ).rejects.toThrow("Files artifact digest mismatch");
-    expect(stream.writeHead).not.toHaveBeenCalled();
-    expect(chunks).toEqual([]);
-    stream.destroy();
+    const changed = response();
+    try {
+      await expect(
+        streamFilesArtifact(result.transfer, changed.stream as unknown as ServerResponse),
+      ).rejects.toThrow("Files artifact digest mismatch");
+      expect(changed.stream.writeHead).not.toHaveBeenCalled();
+      expect(changed.chunks).toEqual([]);
+    } finally {
+      changed.stream.destroy();
+    }
   });
 
   it("retains exact manifest hash and typed content while leaving unrelated files ordinary", () => {
-    const transfer = locateFilesArtifact(root, "final/files/manifest.json")!;
-    expect(transfer.contentType).toBe("application/json");
+    const manifest = "final/files/manifest.json";
+    const bytes = readFileSync(join(root, manifest));
+    expect(locateFilesArtifact(root, manifest)).toEqual({
+      path: realpathSync(join(root, manifest)),
+      contentType: "application/json",
+      expectedHash: digest(bytes),
+      expectedSize: bytes.byteLength,
+    });
+    writeFileSync(join(root, "other.txt"), "ordinary");
     expect(locateFilesArtifact(root, "other.txt")).toBeNull();
+    expect(
+      readArtifact({ kind: "fetch", root, relative: "other.txt", runArtifact: true }),
+    ).toMatchObject({ kind: "body", body: new Uint8Array(Buffer.from("ordinary")) });
     writeFileSync(join(root, "final/files/manifest.json"), "{}");
     expect(() => locateFilesArtifact(root, relative)).toThrow("Files manifest digest mismatch");
   });
@@ -142,6 +153,25 @@ describe("immutable artifact transfer after a finite manifest lookup", () => {
       });
       expect(() => readFilesWorkProduct(record)).toThrow();
       expect(readRawTextArtifact(record, "final/work_product.yaml")).toBe("not-a-work-product");
+      // A directory is absent to the text reader, a read failure to the delivery owner.
+      rmSync(path);
+      mkdirSync(path);
+      inRunProjection(() => {
+        const read = () => readRawTextArtifact(record, "final/work_product.yaml");
+        const workProduct = () => readFilesWorkProduct(record);
+        const fault = expect.objectContaining({ code: "artifact_read_failed", status: 503 });
+        if (rawFirst) expect(read()).toBeNull();
+        else expect(workProduct).toThrow(fault);
+        expect(read()).toBeNull();
+        expect(workProduct).toThrow(fault);
+      });
+      rmSync(path, { recursive: true });
+      const text = JSON.stringify({ id: "wp", source_task_id: "task", kind: "report", meta: {} });
+      writeFileSync(path, text);
+      inRunProjection(() => {
+        expect(readRawTextArtifact(record, "final/work_product.yaml")).toBe(text);
+        expect(readFilesWorkProduct(record)).toBeNull();
+      });
     },
   );
 });

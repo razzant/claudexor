@@ -51,7 +51,7 @@ describe("strict quota read negotiation", () => {
     const unknownField = structuredClone(projected);
     Object.assign(unknownField.snapshots[0]!.constraints[0]!, { refill: true });
     expect(() => ControlQuotaQueryResponse.parse(unknownField)).toThrow();
-    // The two opt-in views are distinct whole shapes, never combined.
+    // The combined view also requires an explicit availability_scope.
     const resources = { ...legacy, resources: [] };
     expect(ControlQuotaQueryResponse.parse(resources)).toEqual(resources);
     expect(() => ControlQuotaFreshnessResponse.parse(resources)).toThrow();

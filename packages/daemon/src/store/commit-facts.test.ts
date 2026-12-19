@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { runMutation } from "./mutation.js";
 import { StoreBusyError, StoreCorruptError } from "./errors.js";
 import { EngineStore, type EngineStoreOptions } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
@@ -188,18 +189,22 @@ describeStore("COMMIT facts of EngineStore.transaction", () => {
       ROLLBACK: 1_000,
     });
     const failure = vi.spyOn(store, "failure");
+    const notified = vi.fn();
     const thrown = thrownBy(() =>
-      store.transaction(() => {
+      runMutation(store, (tx) => {
         clock.t += 50;
-        store.prepare("INSERT INTO fixture_child(id) VALUES(9)").run();
+        tx.prepare("INSERT INTO fixture_child(id) VALUES(9)").run();
+        tx.changes.blobChanged("uncommitted");
+        tx.changes.afterCommit(notified);
       }),
     );
     // SQLite refuses the deferred constraint at COMMIT itself (SQLITE_CONSTRAINT_FOREIGNKEY).
     expect(thrown).toMatchObject({ code: "ERR_SQLITE_ERROR", errcode: 787 });
     expect((thrown as Error).message).toMatch(/FOREIGN KEY constraint failed/);
     expect(failure).toHaveBeenCalledTimes(1);
-    expect(failure).toHaveBeenCalledWith(thrown, "committing a transaction");
-    expect(failure.mock.results[0]).toEqual({ type: "return", value: thrown });
+    expect(failure.mock.calls[0]?.[0]).toBe(thrown);
+    expect(failure.mock.calls[0]?.[1]).toBe("committing a transaction");
+    expect(failure.mock.results[0]?.value).toBe(thrown);
     expect(statements).toEqual(["BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"]);
     expect(store.inTransaction).toBe(false);
     expect(store.prepare("SELECT count(*) AS n FROM fixture_child").get()).toEqual({ n: 0 });
@@ -210,6 +215,13 @@ describeStore("COMMIT facts of EngineStore.transaction", () => {
       last_ms: 4.5,
       max_ms: 4.5,
     });
+    expect(store.owners.generationOf("blob:uncommitted")).toBeUndefined();
+    expect(notified).not.toHaveBeenCalled();
+    runMutation(store, (tx) => {
+      tx.prepare("INSERT INTO fixture_parent(id) VALUES(9)").run();
+      tx.prepare("INSERT INTO fixture_child(id) VALUES(9)").run();
+    });
+    expect(store.prepare("SELECT id FROM fixture_child").get()).toEqual({ id: 9 });
   });
 
   it("times a mapped COMMIT failure without its mapping, notification or ROLLBACK", async () => {

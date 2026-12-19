@@ -149,7 +149,8 @@ describe("CLI machine output after the daemon accepted a run", () => {
       const result = await cli(["ask", "Say hello.", output, ...flags]);
 
       const message = "claudexor: run detail endpoint returned malformed JSON";
-      const lines = result.stdout.trim().split("\n");
+      expect(result.stdout.endsWith("\n")).toBe(true);
+      const lines = result.stdout.slice(0, -1).split("\n");
       const envelope: unknown = JSON.parse(
         output === "--json" ? result.stdout : lines[lines.length - 1]!,
       );

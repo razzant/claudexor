@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,7 +11,7 @@ const names = (fixture: string) =>
   readFileSync(resolve(fixtures, fixture), "utf8").trim().split("\n");
 
 describe("release asset verifier", () => {
-  it("accepts a retry-safe subset before upload and exact set after upload", () => {
+  it("requires an exact set after upload and allows only a subset before it", () => {
     expect(verifyReleaseAssetNames(expected, names("remote-subset.txt"), "before")).toEqual({
       ok: true,
       reasons: [],
@@ -21,9 +21,6 @@ describe("release asset verifier", () => {
       reasons: [],
     });
     expect(verifyReleaseAssetNames(expected, names("remote-subset.txt"), "after").ok).toBe(false);
-  });
-
-  it("fails before upload when the draft contains an unexpected asset", () => {
     expect(verifyReleaseAssetNames(expected, names("remote-extra.txt"), "before")).toEqual({
       ok: false,
       reasons: ["unexpected remote release asset: old-unsigned-build.zip"],
@@ -32,43 +29,37 @@ describe("release asset verifier", () => {
 
   it("runs as an executable fail-closed verifier", () => {
     const root = mkdtempSync(join(tmpdir(), "claudexor-release-assets-"));
-    const expectedDir = join(root, "expected");
-    mkdirSync(expectedDir);
-    for (const name of expected) writeFileSync(join(expectedDir, name), name);
-    const remoteManifest = join(root, "remote.txt");
-    writeFileSync(remoteManifest, names("remote-exact.txt").join("\n"));
     try {
-      expect(() =>
-        execFileSync(
+      const expectedDir = join(root, "expected");
+      mkdirSync(expectedDir);
+      for (const name of expected) writeFileSync(join(expectedDir, name), name);
+      const verify = (phase: string, fixture: string) =>
+        spawnSync(
           process.execPath,
           [
             resolve("scripts/verify-release-assets.mjs"),
             "--phase",
-            "after",
+            phase,
             "--expected-dir",
             expectedDir,
             "--remote-manifest",
-            remoteManifest,
+            resolve(fixtures, fixture),
           ],
-          { stdio: "pipe" },
-        ),
-      ).not.toThrow();
-      writeFileSync(remoteManifest, names("remote-extra.txt").join("\n"));
-      expect(() =>
-        execFileSync(
-          process.execPath,
-          [
-            resolve("scripts/verify-release-assets.mjs"),
-            "--phase",
-            "before",
-            "--expected-dir",
-            expectedDir,
-            "--remote-manifest",
-            remoteManifest,
-          ],
-          { stdio: "pipe" },
-        ),
-      ).toThrow();
+          { encoding: "utf8" },
+        );
+
+      expect(verify("after", "remote-exact.txt").status).toBe(0);
+      expect(verify("before", "remote-subset.txt").status).toBe(0);
+      const missing = verify("after", "remote-subset.txt");
+      expect(missing.status).toBe(1);
+      expect(missing.stderr.trim()).toBe(
+        "Release asset verification failed: missing remote release asset: Claudexor-2.0.0.zip",
+      );
+      const extra = verify("before", "remote-extra.txt");
+      expect(extra.status).toBe(1);
+      expect(extra.stderr.trim()).toBe(
+        "Release asset verification failed: unexpected remote release asset: old-unsigned-build.zip",
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

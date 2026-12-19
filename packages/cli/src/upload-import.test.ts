@@ -6,13 +6,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { DaemonControlApiServer } from "@claudexor/control-api";
-import { uploadQuery } from "./upload-query.js";
+import { parseArgs } from "./args.js";
+import { findCommand } from "./command-help.js";
+import { commandFlagScopeError, commandPositionalError } from "./command-scope.js";
+import { uploadCommand } from "./upload-command.js";
+import { captureText } from "./test-support/command-output.js";
+import * as uploads from "./upload-query.js";
 import { uploadServices } from "./upload-services.js";
 import {
   resourceFixture,
   type ResourceFixture,
 } from "../../daemon/src/store/test-support/resource-fixture.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
+
+const { uploadQuery } = uploads;
 
 const mocks = vi.hoisted(() => ({
   connect: vi.fn(),
@@ -163,10 +170,21 @@ describe("one-call keyed local import", () => {
       await failure(uploadQuery("import", { expectedStoreId: wrong, path, idempotencyKey: "k" })),
     ).toMatchObject({ code: "store_mismatch" });
     expect(mocks.opened).toEqual([]);
+    expect(
+      await failure(
+        uploadQuery("import", {
+          expectedStoreId: wrong,
+          path: join(dir, "missing.txt"),
+          idempotencyKey: "other",
+        }),
+      ),
+    ).toMatchObject({ code: "store_mismatch" });
     expect(resources(d)).toBe(0);
-    expect(await failure(uploadQuery("import", { path, idempotencyKey: "k" }))).toBeInstanceOf(
-      Error,
-    );
+    const missing = await failure(uploadQuery("import", { path, idempotencyKey: "k" }));
+    expect(missing).toBeInstanceOf(Error);
+    expect(missing).toMatchObject({
+      issues: expect.arrayContaining([expect.objectContaining({ path: ["expectedStoreId"] })]),
+    });
     expect(mocks.opened).toEqual([]);
   });
 
@@ -220,11 +238,13 @@ describe("one-call keyed local import", () => {
     });
     expect(begun).toMatchObject({ status: 200, body: { state: "open" } });
     const args = { expectedStoreId: d.storeId, path, idempotencyKey: "draft" };
-    writeFileSync(path, "changed bytes!!\n");
-    expect(await failure(uploadQuery("import", args))).toMatchObject({
-      code: "upload_import_source_changed",
-      context: { uploadId: begun.body.uploadId, state: "open", content: body.content },
-    });
+    for (const text of ["changed bytes!!\n", "replaced bytes\n"]) {
+      writeFileSync(path, text);
+      expect(await failure(uploadQuery("import", args))).toMatchObject({
+        code: "upload_import_source_changed",
+        context: { uploadId: begun.body.uploadId, state: "open", content: body.content },
+      });
+    }
     rmSync(path);
     expect(await failure(uploadQuery("import", args))).toMatchObject({
       code: "upload_import_source_unavailable",
@@ -278,5 +298,170 @@ describe("one-call keyed local import", () => {
       body: { state: "ready", storeId: d.storeId, resource: { sha256: digest(bytes) } },
     });
     expect(mocks.opened).toEqual([]);
+  });
+});
+
+describe("upload CLI controls", () => {
+  async function cli(command: string, ...tokens: string[]) {
+    const args = parseArgs([command, ...tokens, "--json"]);
+    expect(findCommand(command)?.id).toBe(command);
+    expect(commandFlagScopeError(command, Object.keys(args.flags))).toBeNull();
+    expect(commandPositionalError(command, args._.slice(1))).toBeNull();
+    const { code, text } = await captureText(() => uploadCommand(args, true));
+    expect(code, text).toBe(0);
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  it("creates, uploads, reads, finalizes and cancels through the registered CLI verbs", async () => {
+    const dir = workspace();
+    const d = await daemon(join(dir, "store"));
+    const path = join(dir, "note.txt");
+    const bytes = Buffer.from("document");
+    writeFileSync(path, bytes);
+    const metadata = { kind: "file", mime: "text/plain", name: "note.txt", sizeBytes: 8 };
+    const sent = vi.spyOn(globalThis, "fetch");
+    const create = (key: string) =>
+      cli("upload-create", "--request-json", JSON.stringify(metadata), "--idempotency-key", key);
+    const started = await create("create-key");
+    expect(started).toEqual({
+      uploadId: expect.any(String),
+      state: "open",
+      receivedBytes: 0,
+      expectedBytes: 8,
+    });
+    const id = String(started.uploadId);
+    const expectedSha256 = digest(bytes);
+    const status = { uploadId: id, state: "uploaded", receivedBytes: 8, expectedBytes: 8 };
+    expect(await cli("upload-import-local", id, path)).toEqual({ ...status, expectedSha256 });
+    expect(mocks.opened).toEqual([path]);
+    expect(await cli("upload-status", id)).toEqual(status);
+    const result = await cli(
+      "upload-finalize",
+      id,
+      "--request-json",
+      JSON.stringify({ expectedSha256 }),
+      "--idempotency-key",
+      "final-key",
+    );
+    expect(result).toMatchObject({
+      ...metadata,
+      resourceId: expect.any(String),
+      sha256: expectedSha256,
+    });
+    const unfinished = await create("other-key");
+    expect(await cli("upload-cancel", String(unfinished.uploadId))).toEqual({
+      ...unfinished,
+      state: "cancelled",
+    });
+    const url = `${d.base}/v2/uploads`;
+    expect(
+      sent.mock.calls.map(([url, init]) => [
+        url,
+        init?.method ?? "GET",
+        new Headers(init?.headers).get("Idempotency-Key"),
+      ]),
+    ).toEqual([
+      [url, "POST", "create-key"],
+      [`${url}/${id}`, "GET", null],
+      [`${url}/${id}/bytes`, "PUT", null],
+      [`${url}/${id}`, "GET", null],
+      [`${url}/${id}/finalize`, "POST", "final-key"],
+      [url, "POST", "other-key"],
+      [`${url}/${unfinished.uploadId}`, "DELETE", null],
+    ]);
+    expect(JSON.parse(String(sent.mock.calls[0]![1]?.body))).toEqual(metadata);
+    expect(JSON.parse(String(sent.mock.calls[4]![1]?.body))).toEqual({ expectedSha256 });
+  });
+
+  it("uses the store identity and imports with explicit or inferred metadata", async () => {
+    const dir = workspace();
+    const d = await daemon(join(dir, "store"));
+    const file = join(dir, "note.txt");
+    const query = vi.spyOn(uploads, "uploadQuery");
+    writeFileSync(file, "document");
+    const sent = vi.spyOn(globalThis, "fetch");
+    expect(await cli("store-identity")).toMatchObject({ storeId: d.storeId, protocolMajor: 3 });
+    expect(query).toHaveBeenCalledExactlyOnceWith("store_identity", {});
+    expect(sent.mock.calls).toHaveLength(1);
+    expect(sent.mock.calls[0]).toMatchObject([`${d.base}/v2/handshake`, { method: "POST" }]);
+    const metadata = { kind: "file", mime: "text/markdown", name: "Brief.md" };
+    for (const [key, flags, expected] of [
+      ["import-key", ["--request-json", JSON.stringify(metadata)], metadata],
+      ["plain", [], { kind: "file", mime: "text/plain", name: "note.txt" }],
+    ] as const) {
+      sent.mockClear();
+      const result = await cli(
+        "upload-import",
+        file,
+        "--expected-store-id",
+        d.storeId,
+        "--idempotency-key",
+        key,
+        ...flags,
+      );
+      // Inferred metadata belongs to the query. The CLI must leave it unspecified.
+      expect(query).toHaveBeenLastCalledWith("import", {
+        expectedStoreId: d.storeId,
+        idempotencyKey: key,
+        path: file,
+        ...(flags.length ? metadata : {}),
+      });
+      expect(result).toMatchObject({
+        storeId: d.storeId,
+        state: "ready",
+        resource: { ...expected, sha256: digest(Buffer.from("document")) },
+      });
+      const [url, init] = sent.mock.calls[0]!;
+      expect([url, init?.method, new Headers(init?.headers).get("Idempotency-Key")]).toEqual([
+        `${d.base}/v2/uploads/imports`,
+        "POST",
+        key,
+      ]);
+      expect(JSON.parse(String(init?.body))).toEqual({
+        ...expected,
+        expectedStoreId: d.storeId,
+        source: file,
+      });
+    }
+  });
+
+  it("keeps stage flags off unrelated commands", () => {
+    expect(commandFlagScopeError("ask", ["request-json"])).toContain("--request-json");
+    expect(commandFlagScopeError("upload-status", ["idempotency-key"])).toContain(
+      "--idempotency-key",
+    );
+    expect(commandPositionalError("upload-import-local", ["u"])).toBeTruthy();
+  });
+
+  const storeId = "11111111-1111-4111-8111-111111111111";
+  it.each([
+    ["path", { path: "/host/other.txt" }, true],
+    ["expectedStoreId", { expectedStoreId: "22222222-2222-4222-8222-222222222222" }, true],
+    ["idempotencyKey", { idempotencyKey: "other-key" }, true],
+    ["expectedStoreId", { expectedStoreId: storeId, idempotencyKey: "import-key" }, false],
+  ] as const)("refuses %s inside upload-import metadata %#", async (field, smuggled, explicit) => {
+    const query = vi.spyOn(uploads, "uploadQuery");
+    mocks.connect.mockResolvedValue(null);
+    const flags = explicit
+      ? ["--expected-store-id", storeId, "--idempotency-key", "import-key"]
+      : [];
+    const args = parseArgs([
+      "upload-import",
+      "/host/note.txt",
+      ...flags,
+      "--request-json",
+      JSON.stringify({ name: "note.txt", ...smuggled }),
+      "--json",
+    ]);
+    const { code, text } = await captureText(() => uploadCommand(args, true));
+    expect(query).not.toHaveBeenCalled();
+    expect(code).toBe(2);
+    const failure = JSON.parse(text);
+    expect(failure).toMatchObject({
+      ok: false,
+      code: "invalid_argument",
+      message: expect.stringContaining(`'${field}'`),
+    });
+    if (!explicit) expect(failure.message).toContain("'idempotencyKey'");
   });
 });

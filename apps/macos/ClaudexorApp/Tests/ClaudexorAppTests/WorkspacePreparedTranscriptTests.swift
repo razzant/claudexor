@@ -204,10 +204,8 @@ struct WorkspacePreparedTranscriptTests {
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(150))
         host.layoutSubtreeIfNeeded()
-        host.displayIfNeeded()
+        let bitmap = try RenderQABitmap.capture(host)
         #expect(!window.isVisible && !window.isKeyWindow)
-        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
         let png = try #require(bitmap.representation(using: .png, properties: [:]))
         return Shot(png: png, measured: [
             "requested_width_points": Double(width),
@@ -221,7 +219,9 @@ struct WorkspacePreparedTranscriptTests {
         let image = try #require(NSBitmapImageRep(data: png)?.cgImage)
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = false
+        // Read the same English labels on both the positive and the negative cards.
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = true
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     }
@@ -275,6 +275,7 @@ struct WorkspacePreparedTranscriptTests {
         let collapsed = try record("turncard-restored-missing-only-collapsed-light-req900",
             try await Self.render(model: model, runId: "qa-restored", appearance: .aqua, width: 900),
             ["case": "missing-only", "state": "succeeded restored collapsed"])
+        #expect(collapsed.contains("Create the output in the copied folder"))
         #expect(collapsed.contains("Input warning"))
         let opened = try record("turncard-restored-missing-only-expanded-light-req900",
             try await Self.render(model: model, runId: "qa-restored", appearance: .aqua, width: 900, expanded: true),
@@ -285,6 +286,7 @@ struct WorkspacePreparedTranscriptTests {
         let none = try record("turncard-restored-without-receipt-collapsed-light-req900",
             try await Self.render(model: bare, runId: "qa-bare", appearance: .aqua, width: 900),
             ["case": "none", "state": "succeeded, no receipt (negative control)"])
+        #expect(none.contains("Create the output in the copied folder"))
         #expect(!none.contains("Input warning") && !none.contains("copy prepared"))
         let data = try JSONSerialization.data(withJSONObject: [
             "capture": "NSHostingView.cacheDisplay of TurnCard; borderless window never ordered front;"
@@ -328,12 +330,17 @@ struct WorkspacePreparedTranscriptTests {
                 let name = "turncard-\(phaseName)-\(variant)-light-req900"
                 try shot.png.write(to: out.appendingPathComponent(name + ".png"))
                 try text.write(to: out.appendingPathComponent(name + ".ocr.txt"), atomically: true, encoding: .utf8)
-                let card = text.contains("not signed in") && text.contains("Open run")
+                let expected = variant != "notice-and-output"
+                let message = text.contains(reason)
+                let button = text.contains("Open run")
+                #expect(text.contains("Create the output in the copied folder"), "\(name)")
+                #expect(message == expected, "\(name): OCR:\n\(text)")
+                #expect(button == expected, "\(name)")
+                #expect(text.contains("Input warning") == (variant != "no-notice"), "\(name)")
                 var row = shot.measured
                 row["png"] = name + ".png"
-                row["failure_card_drawn"] = card
+                row["failure_card_drawn"] = message && button
                 shots.append(row)
-                #expect(card == (variant != "notice-and-output"), "\(phaseName) \(variant)")
             }
         }
         let data = try JSONSerialization.data(withJSONObject: ["shots": shots], options: [.prettyPrinted, .sortedKeys])

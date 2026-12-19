@@ -43,9 +43,16 @@ describe("delegated thread binding in the thread store", () => {
       workspace_root: "/caller/copy",
       worktree_path: null,
     });
+    expect(() => store.setThreadWorktree(thread.id, "/runtime/tree", "sha")).toThrow(
+      expect.objectContaining({ code: "thread_workspace_caller_owned" }),
+    );
     journal.close();
     const reloaded = new ThreadStore(journalAt(root));
     expect(reloaded.getThread(thread.id)?.workspace.workspace_root).toBe("/caller/copy");
+    reloaded.trashThread(thread.id);
+    const purged = reloaded.purgeThread(thread.id);
+    expect(purged.state).toBe("purged");
+    expect(purged.workspace).toMatchObject({ mode: "delegated", workspace_root: "/caller/copy" });
   });
 
   it("never degrades an incoherent delegated create into an in-place thread", () => {
@@ -61,22 +68,6 @@ describe("delegated thread binding in the thread store", () => {
       );
     }
     expect(store.listThreads()).toEqual([]);
-  });
-
-  it("refuses managed worktree mutation and keeps the binding through trash and purge", () => {
-    const store = new ThreadStore(journalAt(tempRoot()));
-    const thread = store.createThread({
-      repoRoot: "/author/project",
-      workspace: "delegated",
-      workspaceRoot: "/caller/copy",
-    });
-    expect(() => store.setThreadWorktree(thread.id, "/runtime/tree", "sha")).toThrow(
-      expect.objectContaining({ code: "thread_workspace_caller_owned" }),
-    );
-    store.trashThread(thread.id);
-    const purged = store.purgeThread(thread.id);
-    expect(purged.state).toBe("purged");
-    expect(purged.workspace).toMatchObject({ mode: "delegated", workspace_root: "/caller/copy" });
   });
 
   it("keeps legacy creation digests, conflicts on a changed root, and replays without path checks", () => {
@@ -149,32 +140,24 @@ describe("restart before a turn's run starts (R1)", () => {
     return { turnId: turn.id, boundId: bound.id };
   }
 
-  function restart(root: string, recover: boolean) {
+  function restart(root: string) {
     const journal = journalAt(root);
     const commands = new CommandStore(journal);
     const threads = new ThreadStore(journal);
     commands.validateProjection();
     threads.validateProjection();
     commands.recoverAfterStartup();
-    if (recover) recordInterruptedRunlessTurns(threads, commands.records());
     return { commands, threads, journal };
   }
-
-  it("reproduces the lost refusal without the recovery composition", () => {
-    const root = tempRoot();
-    const { turnId } = seedAcceptedRunlessTurn(root);
-    const { commands, threads } = restart(root, false);
-    expect(commands.get("job-runless")).toMatchObject({ state: "interrupted" });
-    expect(commands.get("job-runless")?.runId).toBeUndefined();
-    // The bug: an accepted, now-terminal command whose turn shows nothing —
-    // Turn Retry answers "no recorded refusal; its job may still be queued".
-    expect(threads.getTurn(turnId)?.enqueue_error ?? null).toBeNull();
-  });
 
   it("records a retryable typed refusal on exactly the runless turn, idempotently", () => {
     const root = tempRoot();
     const { turnId, boundId } = seedAcceptedRunlessTurn(root);
-    const first = restart(root, true);
+    const first = restart(root);
+    expect(first.commands.get("job-runless")).toMatchObject({ state: "interrupted" });
+    expect(first.commands.get("job-runless")?.runId).toBeUndefined();
+    expect(first.threads.getTurn(turnId)?.enqueue_error).toBeNull();
+    expect(recordInterruptedRunlessTurns(first.threads, first.commands.records())).toBe(1);
     const refusal = first.threads.getTurn(turnId)?.enqueue_error;
     expect(refusal).toMatchObject({
       code: RESTARTED_BEFORE_START,
@@ -182,7 +165,10 @@ describe("restart before a turn's run starts (R1)", () => {
       message: expect.stringContaining("daemon restarted"),
     });
     // A bound turn's honesty lives on its run; it is never given a refusal.
-    expect(first.threads.getTurn(boundId)?.enqueue_error ?? null).toBeNull();
+    expect(first.threads.getTurn(boundId)).toMatchObject({
+      run_id: "run-bound",
+      enqueue_error: null,
+    });
     // No duplicate command is created; the accepted params stay the replay source.
     expect(
       first.commands
@@ -191,7 +177,8 @@ describe("restart before a turn's run starts (R1)", () => {
         .sort(),
     ).toEqual(["job-bound", "job-runless"]);
     first.journal.close();
-    const second = restart(root, true);
-    expect(second.threads.getTurn(turnId)?.enqueue_error?.failed_at).toBe(refusal?.failed_at);
+    const second = restart(root);
+    expect(recordInterruptedRunlessTurns(second.threads, second.commands.records())).toBe(0);
+    expect(second.threads.getTurn(turnId)?.enqueue_error).toEqual(refusal);
   });
 });

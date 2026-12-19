@@ -15,7 +15,6 @@ import { projectRuntimeDir } from "@claudexor/util";
 import { WorkspaceManager } from "./manager.js";
 import {
   ensureLaneHomeEnv,
-  laneHomeDir,
   purgeProfileLanes,
   purgeThreadLanes,
   readThreadSummary,
@@ -79,8 +78,7 @@ describe("lane home paths", () => {
     expect(existsSync(a1.env["COPILOT_HOME"] as string)).toBe(true);
     // Confinement (INV-063): the lane home lives under the project runtime
     // namespace's `lanes/` dir, outside every worktree.
-    expect(a1.homeDir).toBe(laneHomeDir(projectRuntimeDir(repo), "th-1", "codex", "work"));
-    expect(a1.homeDir.startsWith(join(projectRuntimeDir(repo), "lanes") + "/")).toBe(true);
+    expect(a1.homeDir).toBe(join(projectRuntimeDir(repo), "lanes", "th-1", "codex-work", "home"));
     expect(existsSync(a1.env["CODEX_HOME"] as string)).toBe(true);
   });
 
@@ -211,17 +209,12 @@ describe("lane lifecycle owners", () => {
 });
 
 describe("thread continuation-summary cache (INV-137, V9c)", () => {
-  it("round-trips a summary and misses on an unknown key", () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-lanes-repo-"));
-    expect(readThreadSummary(repo, "th-1", "t5")).toBeNull(); // cold miss
-    writeThreadSummary(repo, "th-1", "t5", "cached summary body");
-    expect(readThreadSummary(repo, "th-1", "t5")).toBe("cached summary body"); // hit
-    expect(readThreadSummary(repo, "th-1", "t6")).toBeNull(); // different key => miss
-  });
-
   it("expires by NEW HEAD: a new collapse boundary is a new key (old entry harmless)", () => {
     const repo = reapMk(join(tmpdir(), "claudexor-lanes-repo-"));
+    expect(readThreadSummary(repo, "th-1", "t5")).toBeNull(); // cold miss
     writeThreadSummary(repo, "th-1", "t5", "summary up to t5");
+    expect(readThreadSummary(repo, "th-1", "t5")).toBe("summary up to t5");
+    expect(readThreadSummary(repo, "th-1", "t6")).toBeNull(); // different key => miss
     // Head advances → the collapse boundary moves to t7 → a fresh key misses,
     // so the engine recomputes; the t5 entry stays but is never read again.
     expect(readThreadSummary(repo, "th-1", "t7")).toBeNull();
@@ -243,6 +236,11 @@ describe("thread continuation-summary cache (INV-137, V9c)", () => {
 
   it("returns null (never throws) for an unsafe key", () => {
     const repo = reapMk(join(tmpdir(), "claudexor-lanes-repo-"));
+    writeThreadSummary(repo, "th-1", "t5", "body");
+    expect(readThreadSummary(repo, "th-1", "t5")).toBe("body");
+    // These aliases normalize to the real entry without strict segment checks.
+    expect(readThreadSummary(repo, "other/../th-1", "t5")).toBeNull();
+    expect(readThreadSummary(repo, "th-1", "other/../t5")).toBeNull();
     expect(readThreadSummary(repo, "../escape", "t5")).toBeNull();
     expect(readThreadSummary(repo, "th-1", "../escape")).toBeNull();
   });

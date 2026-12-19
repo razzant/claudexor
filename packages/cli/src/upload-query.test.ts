@@ -104,6 +104,9 @@ afterEachClosed(async () => {
     expect(leakedHandleFds, "file handles left open").toEqual([]);
   };
 });
+function requests() {
+  return mocks.fetch.mock.calls.map(([, path, init]) => [path, init?.method ?? "GET"]);
+}
 function connect() {
   mocks.connect.mockResolvedValue({ addr: { baseUrl: "http://fixture", token: "t" } });
 }
@@ -130,7 +133,12 @@ describe("thin upload translation and recovery", () => {
       .mockRejectedValueOnce(new Error("lost finalize"))
       .mockResolvedValueOnce(
         Response.json(
-          { code: "upload_not_found", message: "gone", retryable: false },
+          {
+            code: "upload_not_found",
+            message: "gone",
+            retryable: false,
+            context: { uploadId: "u" },
+          },
           { status: 404 },
         ),
       )
@@ -138,8 +146,10 @@ describe("thin upload translation and recovery", () => {
     await expect(uploadQuery("finalize", input)).rejects.toThrow("lost finalize");
     await expect(uploadQuery("status", { uploadId: "u" })).rejects.toMatchObject({
       code: "upload_not_found",
+      context: { uploadId: "u" },
     });
     expect(await uploadQuery("finalize", input)).toEqual(resource);
+    expect(mocks.fetch.mock.calls[1]?.[1]).toBe("/uploads/u");
     expect(mocks.fetch.mock.calls[0]).toEqual(mocks.fetch.mock.calls[2]);
     expect(mocks.fetch.mock.calls.map((c) => c[2]?.method)).toEqual(["POST", "GET", "POST"]);
   });
@@ -159,7 +169,7 @@ describe("thin upload translation and recovery", () => {
       code: "sensitive_resource_rejected",
       context: { uploadId: "u" },
     });
-    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect(requests()).toEqual([["/uploads/u", "GET"]]);
   });
   it("forwards exact create/finalize keys and request bodies, including replay after lost responses", async () => {
     connect();
@@ -232,9 +242,15 @@ describe("thin upload translation and recovery", () => {
         throw new Error("lost PUT response");
       });
     await expect(uploadQuery("import_local", { uploadId: "u", path })).rejects.toMatchObject({
-      context: { uploadId: "u", expectedSha256: expect.stringMatching(/^sha256:/) },
+      context: {
+        uploadId: "u",
+        expectedSha256: `sha256:${createHash("sha256").update("document").digest("hex")}`,
+      },
     });
-    expect(mocks.fetch.mock.calls).toHaveLength(2);
+    expect(requests()).toEqual([
+      ["/uploads/u", "GET"],
+      ["/uploads/u/bytes", "PUT"],
+    ]);
   });
   it("closes an unconsumed source after an early typed PUT rejection", async () => {
     connect();
@@ -260,17 +276,19 @@ describe("thin upload translation and recovery", () => {
     connect();
     const path = file();
     const abort = new AbortController();
-    mocks.fetch
-      .mockResolvedValueOnce(Response.json(status()))
-      .mockImplementationOnce(async (_addr, _path, init) => {
-        expect(init.signal).toBe(abort.signal);
-        abort.abort();
-        throw abort.signal.reason;
-      });
+    mocks.fetch.mockResolvedValueOnce(Response.json(status())).mockImplementationOnce(async () => {
+      abort.abort(new Error("host stopped"));
+      throw abort.signal.reason;
+    });
     await expect(
       uploadQuery("import_local", { uploadId: "u", path }, false, abort.signal),
-    ).rejects.toMatchObject({ context: { uploadId: "u" } });
-    expect(mocks.fetch.mock.calls.map((c) => c[2]?.method)).toEqual([undefined, "PUT"]);
+    ).rejects.toMatchObject({ message: "host stopped", context: { uploadId: "u" } });
+    expect(mocks.fetch.mock.calls[1]?.[2].signal).toBe(abort.signal);
+    expect(abort.signal.aborted).toBe(true);
+    expect(requests()).toEqual([
+      ["/uploads/u", "GET"],
+      ["/uploads/u/bytes", "PUT"],
+    ]);
   });
   it("preserves a changed-source refusal through a wrapped fetch failure", async () => {
     connect();
@@ -323,20 +341,6 @@ describe("thin upload translation and recovery", () => {
       expect(mocks.fetch).toHaveBeenCalledTimes(1);
     },
   );
-  it("preserves typed protocol refusals and does not treat a status 404 as finalization failure", async () => {
-    connect();
-    mocks.fetch.mockResolvedValue(
-      Response.json(
-        { code: "upload_not_found", message: "gone", retryable: false, context: { uploadId: "u" } },
-        { status: 404 },
-      ),
-    );
-    await expect(uploadQuery("status", { uploadId: "u" })).rejects.toMatchObject({
-      code: "upload_not_found",
-      context: { uploadId: "u" },
-    });
-    expect(mocks.fetch).toHaveBeenCalledTimes(1);
-  });
   it("rejects model-purpose input, non-absolute paths and belt access before connection", async () => {
     await expect(
       uploadQuery("create", {

@@ -24,25 +24,8 @@ const profile = (id: string, enabled = true) =>
     enabled,
   });
 describe("Cursor dashboard resource-only refresh", () => {
-  it("labels remaining separately from spending, including zero, unknown and team scope", () => {
-    const out = parseCursorResources(team.data, "fixture", at);
-    expect(out.balances!.value!.map((r) => r.label)).toEqual([
-      "Personal included remaining",
-      "Personal on-demand remaining",
-      "Team pool on-demand remaining",
-    ]);
-    expect(out.spending!.value!.slice(0, 3).map((r) => r.label)).toEqual([
-      "Personal included usage",
-      "Personal on-demand spending",
-      "Team pool on-demand spending",
-    ]);
-    expect(out.balances!.value!.map((r) => r.amount)).toEqual([
-      "0",
-      null,
-      String(team.data.teamUsage.onDemand.remaining),
-    ]);
-  });
   it("anchors a slow 429 Retry-After floor to the response, not request start", async () => {
+    const old = mergeResources(undefined, parseCursorResources(team.data, "slow", at));
     let clock = at.getTime();
     const noteRateLimited = vi.fn();
     const result = await refreshCursorQuota(
@@ -64,7 +47,14 @@ describe("Cursor dashboard resource-only refresh", () => {
       at.getTime() + 7000,
       30000,
     );
-    expect(result.resources![0]!.balances!.last_attempt_at).toBe(new Date(clock).toISOString());
+    expect(result.snapshots).toEqual([]);
+    expect(result.absences).toBeUndefined();
+    const update = result.resources![0]!;
+    expect(update.target).toEqual({ harness: "cursor", profile_id: "slow" });
+    expect(update.balances!.last_attempt_at).toBe(new Date(clock).toISOString());
+    const merged = mergeResources(old, update);
+    expect(merged.balances.value).toEqual(old.balances.value);
+    expect(merged.balances.last_error).toBe("cursor_dashboard_http_refused_429");
   });
   it("reports bounded usage_http start/success/failure without provider bodies or changing results", async () => {
     const diagnostics: QuotaRefreshDiagnostic[] = [];
@@ -103,15 +93,15 @@ describe("Cursor dashboard resource-only refresh", () => {
     expect(JSON.stringify(diagnostics)).not.toMatch(
       /Cookie|accessToken|individualUsage|isolation_locator/,
     );
-    await expect(
-      refreshCursorQuota({
-        profiles: [profile("a")],
-        request: async () => team.data,
-        diagnostic: () => {
-          throw new Error("sink failed");
-        },
-      }),
-    ).resolves.toMatchObject({ snapshots: [] });
+    const ignoredSinkFailure = await refreshCursorQuota({
+      profiles: [profile("a")],
+      request: async () => team.data,
+      now: () => at,
+      diagnostic: () => {
+        throw new Error("sink failed");
+      },
+    });
+    expect(ignoredSinkFailure).toEqual(good);
   });
   it.each(["oops", -1, Number.NaN, Number.POSITIVE_INFINITY, { value: 1 }])(
     "malformed present amount does not replace known values with fresh null (%j)",
@@ -145,6 +135,16 @@ describe("Cursor dashboard resource-only refresh", () => {
     });
     expect(result.snapshots).toEqual([]);
     const [t, p] = result.resources!;
+    expect(t!.balances!.value!.map(({ label, amount }) => [label, amount])).toEqual([
+      ["Personal included remaining", "0"],
+      ["Personal on-demand remaining", null],
+      ["Team pool on-demand remaining", "65433"],
+    ]);
+    expect(t!.spending!.value!.slice(0, 3).map((r) => r.label)).toEqual([
+      "Personal included usage",
+      "Personal on-demand spending",
+      "Team pool on-demand spending",
+    ]);
     expect(t!.balances!.value!.find((row) => row.id === "cursor_personal_included")).toMatchObject({
       amount: "0",
       scope: "personal",
@@ -202,6 +202,19 @@ describe("Cursor dashboard resource-only refresh", () => {
     );
     expect(request).not.toHaveBeenCalled();
     await refreshCursorQuota(
+      { profiles, request, now: () => at },
+      {
+        foreground: false,
+        shouldRefresh: () => true,
+        pacing: {
+          bindCredentials: () => {},
+          cooldownUntil: (subject, now) => (subject.subject_id === "a" ? now + 60_000 : null),
+          noteRateLimited: () => {},
+        },
+      },
+    );
+    expect(request).not.toHaveBeenCalled();
+    await refreshCursorQuota(
       { profiles, request },
       { foreground: true, target: { harness: "cursor", profile_id: "b" } },
     );
@@ -211,32 +224,5 @@ describe("Cursor dashboard resource-only refresh", () => {
     await refreshCursorQuota({ profiles, request });
     expect(request).toHaveBeenCalledOnce();
     expect(request.mock.calls[0]![0]).toMatchObject({ profile_id: "a" });
-  });
-  it("keeps safe failure cause, preserves last good and reports poll429 only to pacing", async () => {
-    const noteRateLimited = vi.fn();
-    const old = mergeResources(undefined, parseCursorResources(team.data, "a", at));
-    const result = await refreshCursorQuota(
-      {
-        profiles: [profile("a")],
-        request: async () => {
-          throw new CursorDashboardError("http_refused", 429, 30000);
-        },
-        now: () => new Date(at.getTime() + 1000),
-      },
-      {
-        foreground: false,
-        pacing: { noteRateLimited, cooldownUntil: () => null, bindCredentials: () => {} },
-      },
-    );
-    expect(result.snapshots).toEqual([]);
-    expect(result.absences).toBeUndefined();
-    expect(noteRateLimited).toHaveBeenCalledWith(
-      expect.objectContaining({ subject_id: "a" }),
-      at.getTime() + 1000,
-      30000,
-    );
-    const merged = mergeResources(old, result.resources![0]!);
-    expect(merged.balances.value).toEqual(old.balances.value);
-    expect(merged.balances.last_error).toBe("cursor_dashboard_http_refused_429");
   });
 });

@@ -43,7 +43,11 @@ describe("retained output evidence", () => {
       event(7, "Hello world"),
     ]);
     expect(text?.match(/Hello world/g)).toHaveLength(2);
-    expect(text).toContain("different");
+    expect(blocks(text)).toEqual([
+      "### Observed final message · events 1–5\n\nHello world",
+      "### Assistant message · events 6–6\n\ndifferent",
+      "### Assistant message · events 7–7\n\nHello world",
+    ]);
   });
 
   it("does not duplicate a final-only success but preserves it on failure", () => {
@@ -79,11 +83,14 @@ describe("retained output evidence", () => {
       event(2, "sibling", { attempt_id: "a02", session_id: "try-2" }),
       event(3, "retry", { session_id: "try-3", final: true }),
     ]);
-    for (const expected of ["first", "sibling", "retry", "try-1", "try-2", "try-3"])
-      expect(text).toContain(expected);
+    expect(text?.split("\n\n## Attempt ").slice(1)).toEqual([
+      "a01 · cursor\n\nSession: `try-1`\n\n### Assistant message · events 1–1\n\nfirst\n\n---",
+      "a02 · cursor\n\nSession: `try-2`\n\n### Assistant message · events 2–2\n\nsibling\n\n---",
+      "a01 · cursor\n\nSession: `try-3`\n\n### Observed final message · events 3–3\n\nretry\n",
+    ]);
   });
 
-  it("does not retain reasoning, tool output, status, prompt echo or auth disclosures as an answer", () => {
+  it("does not retain reasoning, tool output, status or auth disclosures as an answer", () => {
     expect(
       retainedOutput([
         event(1, "thinking secret", { type: "thinking" }),
@@ -466,7 +473,9 @@ describe("retained output identity (#568): speech keys and native turns, never w
         event(10, "wor \nld", { final: true }),
       ];
       // The final adds no block; every run keeps its exact bytes, the separator too.
-      expect(blocks(retainedOutput(events))).toEqual([
+      const full = retainedOutput(events);
+      expect(full).toContain("events 7–7\n\n \n\n\n### Streamed text · events 9–9");
+      expect(blocks(full)).toEqual([
         "### Assistant message · events 1–3\n\nHello",
         "### Streamed text · events 5–5\n\nwor",
         "### Streamed text · events 7–7",
@@ -489,14 +498,18 @@ describe("retained output identity (#568): speech keys and native turns, never w
         event(6, "\n", delta),
         event(7, "OK\n", { final: true }),
       ];
-      expect(blocks(retainedOutput(events))).toEqual([
+      const full = retainedOutput(events);
+      expect(blocks(full)).toEqual([
         "### Observed final message · events 1–3\n\nOK",
         "### Streamed text · events 4–4\n\nThinking",
         "### Observed final message · events 5–7\n\nOK",
       ]);
-      expect(retainedOutput(events)).toContain("events 1–3\n\nOK\n\n\n### Streamed");
+      expect(full).toContain("events 1–3\n\nOK\n\n\n### Streamed");
+      expect(full?.endsWith("events 5–7\n\nOK\n\n")).toBe(true);
       // Carrying the last final leaves the earlier turn's equal answer in place.
-      expect(blocks(retainedOutput(events, 0, false, represented))).toEqual([
+      const carried = retainedOutput(events, 0, false, represented);
+      expect(carried).toContain("events 1–3\n\nOK\n\n\n### Streamed");
+      expect(blocks(carried)).toEqual([
         "### Observed final message · events 1–3\n\nOK",
         "### Streamed text · events 4–4\n\nThinking",
       ]);

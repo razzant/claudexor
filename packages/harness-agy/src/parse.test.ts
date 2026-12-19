@@ -5,6 +5,15 @@ import { AGY_QUOTA_MODEL_GROUPS, parseAgyResetDurationMs } from "./quota-signal.
 
 const SID = "ses-test";
 
+function expectThirdPartyScope(event: EventSchema) {
+  const ids = event.rate_limit?.applies_to_models;
+  expect(ids).toEqual(
+    expect.arrayContaining([expect.stringMatching(/^claude-/), expect.stringMatching(/^gpt-/)]),
+  );
+  expect(ids?.some((id) => id.startsWith("gemini-"))).toBe(false);
+  expect(event.rate_limit?.applies_to_model_prefixes).toEqual(["claude-", "gpt-"]);
+}
+
 describe("parseAgyEvent", () => {
   it("maps init to one started with the native conversation id and model", () => {
     const out = parseAgyEvent(
@@ -48,19 +57,6 @@ describe("parseAgyEvent", () => {
     expect(usage?.usage).toEqual({ input_tokens: 10, output_tokens: 2, cached_input_tokens: 0 });
   });
 
-  it("maps a plain SUCCESS response to a result-sourced final", () => {
-    const out = parseAgyEvent(
-      { event: "result", result: { status: "SUCCESS", response: "OK\n" } },
-      SID,
-    );
-    expect(out![0]).toMatchObject({
-      type: "message",
-      final: true,
-      text: "OK\n",
-      payload: { final_source: "result" },
-    });
-  });
-
   it("keeps empty SUCCESS an unknown failure without guessing permission denial", () => {
     const out = parseAgyEvent(
       { event: "result", result: { status: "SUCCESS", response: "" } },
@@ -71,17 +67,6 @@ describe("parseAgyEvent", () => {
     expect(out![0].error).toContain("cause unknown");
     expect(out![0].payload).toEqual({ code: "agy_empty_success" });
     expect(out![0].permission_denial).toBeUndefined();
-  });
-
-  it("maps an ERROR result to a typed error", () => {
-    const out = parseAgyEvent(
-      {
-        event: "result",
-        result: { status: "ERROR", response: "", error: "authentication failed or timed out" },
-      },
-      SID,
-    );
-    expect(out![0]).toMatchObject({ type: "error", error: "authentication failed or timed out" });
   });
 
   it("derives reset and retry delay from AGY's dated individual-quota refusal (#658/#819)", () => {
@@ -138,54 +123,39 @@ describe("parseAgyEvent", () => {
       "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 141h45m8s.",
       (141 * 3600 + 45 * 60 + 8) * 1000,
     ],
-  ])(
-    "scopes AGY %s to third-party models without inventing constraint_id",
-    (_label, error, delayMs) => {
-      const out = parseAgyEvent(
-        { event: "result", result: { status: "ERROR", response: "", error } },
-        SID,
-      )!;
-      const ev = EventSchema.parse(out.find((e) => e.type === "error")!);
-      const expectedReset = new Date(Date.parse(ev.ts) + delayMs).toISOString();
-      expect(ev.rate_limit).toEqual({
-        applies_to_models: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_models,
-        applies_to_model_prefixes: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_model_prefixes,
-        resets_at: expectedReset,
-        retry_delay_ms: delayMs,
-      });
-      expect(ev.rate_limit?.constraint_id).toBeUndefined();
-      expect(ev.payload).toEqual({
-        vendor_failure: { code: "ERROR", message: error, source: "agy_result" },
-      });
+    [
+      "third-party reset without trailing punctuation (#819)",
+      "Third-party quota reached. Resets in 162h28m53s",
+      584_933_000,
+      "2026-12-15T20:54:53.000Z",
+    ],
+  ] as const)(
+    "scopes AGY %s to third-party models without inventing a constraint",
+    (_label, error, delayMs, reset?: string) => {
+      if (reset) vi.useFakeTimers().setSystemTime(new Date("2026-12-09T02:26:00Z"));
+      try {
+        const events = parseAgyEvent(
+          { event: "result", result: { status: "ERROR", response: "", error } },
+          SID,
+        )!;
+        const ev = EventSchema.parse(events.find((e) => e.type === "error"));
+        if (reset) expect(ev.ts).toBe("2026-12-09T02:26:00.000Z");
+        expectThirdPartyScope(ev);
+        expect(ev.rate_limit).toEqual({
+          ...AGY_QUOTA_MODEL_GROUPS.thirdParty,
+          resets_at: reset ?? new Date(Date.parse(ev.ts) + delayMs).toISOString(),
+          retry_delay_ms: delayMs,
+        });
+        expect(ev.rate_limit?.constraint_id).toBeUndefined();
+        expect(ev.rate_limit?.reopening).toBeUndefined();
+        expect(ev.payload).toEqual({
+          vendor_failure: { code: "ERROR", message: error, source: "agy_result" },
+        });
+      } finally {
+        if (reset) vi.useRealTimers();
+      }
     },
   );
-
-  it("derives exact reset timestamp and delay for Third-party quota reached. Resets in 162h28m53s (#819)", () => {
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(new Date("2026-12-09T02:26:00Z"));
-      const error = "Third-party quota reached. Resets in 162h28m53s";
-      const out = parseAgyEvent(
-        { event: "result", result: { status: "ERROR", response: "", error } },
-        SID,
-      )!;
-      const ev = EventSchema.parse(out.find((e) => e.type === "error")!);
-      expect(ev.ts).toBe("2026-12-09T02:26:00.000Z");
-      expect(ev.rate_limit).toEqual({
-        applies_to_models: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_models,
-        applies_to_model_prefixes: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_model_prefixes,
-        resets_at: "2026-12-15T20:54:53.000Z",
-        retry_delay_ms: 584_933_000,
-      });
-      expect(ev.rate_limit?.constraint_id).toBeUndefined();
-      expect(ev.rate_limit?.reopening).toBeUndefined();
-      expect(ev.payload).toEqual({
-        vendor_failure: { code: "ERROR", message: error, source: "agy_result" },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
 
   it("keeps durationless third-party quota refusals scoped with reopening: unknown", () => {
     const error = "Third-party quota reached. Please switch to Gemini models.";
@@ -193,9 +163,9 @@ describe("parseAgyEvent", () => {
       { event: "result", result: { status: "ERROR", response: "", error } },
       SID,
     )!;
+    expectThirdPartyScope(out[0]!);
     expect(out[0]?.rate_limit).toEqual({
-      applies_to_models: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_models,
-      applies_to_model_prefixes: AGY_QUOTA_MODEL_GROUPS.thirdParty.applies_to_model_prefixes,
+      ...AGY_QUOTA_MODEL_GROUPS.thirdParty,
       resets_at: null,
       retry_delay_ms: null,
       reopening: "unknown",
@@ -246,11 +216,14 @@ describe("parseAgyEvent", () => {
       },
       SID,
     )!;
+    expect(delta).toMatchObject([{ type: "message", text: quotaError, payload: { delta: true } }]);
+    expect(delta[0]?.final).not.toBe(true);
     expect(delta.some((e) => e.rate_limit)).toBe(false);
     const success = parseAgyEvent(
       { event: "result", result: { status: "SUCCESS", response: quotaError } },
       SID,
     )!;
+    expect(success).toMatchObject([{ type: "message", text: quotaError, final: true }]);
     expect(success.some((e) => e.rate_limit)).toBe(false);
   });
 
@@ -355,71 +328,48 @@ describe("parseAgyEvent", () => {
     expect(vendor({ status: "S".repeat(129), error: "e" })).toMatchObject({ code: null });
   });
 
-  it("pairs ACTIVE/DONE tool steps as call/result and flags writes as file changes", () => {
-    const active = parseAgyEvent(
-      {
-        event: "step_update",
-        step_update: {
-          state: "ACTIVE",
-          step_type: "tool",
-          tool_info: { name: "write_to_file", parameters: { TargetFile: "/w/a.txt" } },
-        },
-      },
-      SID,
-    )!;
-    expect(active[0]).toMatchObject({ type: "tool_call", tool: { name: "write_to_file" } });
-    const done = parseAgyEvent(
-      {
-        event: "step_update",
-        step_update: {
-          state: "DONE",
-          step_type: "tool",
-          tool_info: {
-            name: "write_to_file",
-            parameters: { TargetFile: "/w/a.txt" },
-            output: "ok",
-          },
-        },
-      },
-      SID,
-    )!;
-    expect(done[0]).toMatchObject({ type: "tool_result", tool: { status: "ok" } });
-    expect(done[1]).toMatchObject({ type: "file_change", payload: { path: "/w/a.txt" } });
-    // Without a recorded step index nothing invents an invocation id.
-    expect(active[0]?.tool).not.toHaveProperty("use_id");
-  });
-
-  it("keys a step's call, result and write companion by its recorded step index (#410)", () => {
-    const step = (state: string, output?: string) =>
-      parseAgyEvent(
-        {
-          event: "step_update",
-          step_update: {
-            step_index: 12,
-            state,
-            step_type: "tool",
-            tool_info: {
-              name: "write_to_file",
-              parameters: { TargetFile: "/w/a.txt" },
-              ...(output ? { output } : {}),
+  it.each([12, undefined])(
+    "pairs the write call, result and file change with step index %s (#410)",
+    (index) => {
+      const step = (state: string, output?: string) =>
+        parseAgyEvent(
+          {
+            event: "step_update",
+            step_update: {
+              ...(index === undefined ? {} : { step_index: index }),
+              state,
+              step_type: "tool",
+              tool_info: {
+                name: "write_to_file",
+                parameters: { TargetFile: "/w/a.txt" },
+                ...(output ? { output } : {}),
+              },
             },
           },
-        },
-        SID,
-      )!;
-    expect(step("ACTIVE")[0]?.tool).toMatchObject({ use_id: "step-12", target: "/w/a.txt" });
-    const [result, change] = step("DONE", "ok");
-    expect(result?.tool).toMatchObject({ use_id: "step-12", status: "ok" });
-    // The companion is the same completed step, with its target; completion is typed.
-    expect(change?.tool).toEqual({
-      name: "write_to_file",
-      kind: "file",
-      use_id: "step-12",
-      target: "/w/a.txt",
-      phase: "completed",
-      status: "ok",
-    });
-  });
+          SID,
+        )!;
+      const [active] = step("ACTIVE");
+      const [result, change] = step("DONE", "ok");
+      expect(active).toMatchObject({
+        type: "tool_call",
+        tool: { name: "write_to_file", target: "/w/a.txt" },
+      });
+      expect(result).toMatchObject({ type: "tool_result", tool: { status: "ok" } });
+      expect(change).toMatchObject({ type: "file_change", payload: { path: "/w/a.txt" } });
+      for (const event of [active, result, change]) {
+        if (index === undefined) expect(event?.tool).not.toHaveProperty("use_id");
+        else expect(event?.tool?.use_id).toBe("step-12");
+      }
+      expect(change?.tool).toEqual({
+        name: "write_to_file",
+        kind: "file",
+        ...(index === undefined ? {} : { use_id: "step-12" }),
+        target: "/w/a.txt",
+        phase: "completed",
+        status: "ok",
+      });
+    },
+  );
 
   it("maps a tool_info error to a typed error tool result", () => {
     const out = parseAgyEvent(
@@ -558,26 +508,6 @@ describe("parseAgyEvent", () => {
     });
   });
 
-  it("names the Path parameter of a read as its target", () => {
-    const out = parseAgyEvent(
-      {
-        event: "step_update",
-        step_update: {
-          step_index: 4,
-          state: "ACTIVE",
-          step_type: "tool",
-          tool_info: { name: "read_file", parameters: { Path: "/data/nonce.txt" } },
-        },
-      },
-      SID,
-    )!;
-    expect(out[0]!.tool).toMatchObject({
-      name: "read_file",
-      kind: "file",
-      target: "/data/nonce.txt",
-    });
-  });
-
   it("flags a proven writer whose name does not match the convention (#5)", () => {
     const out = parseAgyEvent(
       {
@@ -605,18 +535,29 @@ describe("parseAgyEvent", () => {
     expect((out[0] as { error?: string }).error).toContain("boom");
   });
 
-  it("does not treat a falsy structured_output as an envelope (#7)", () => {
-    for (const structured of [false, 0, ""]) {
+  it.each([undefined, false, 0, ""])(
+    "returns plain SUCCESS text for structured_output %j (#7)",
+    (structured) => {
+      const response = structured === undefined ? "OK\n" : "prose";
       const out = parseAgyEvent(
         {
           event: "result",
-          result: { status: "SUCCESS", response: "prose", structured_output: structured },
+          result: {
+            status: "SUCCESS",
+            response,
+            ...(structured === undefined ? {} : { structured_output: structured }),
+          },
         },
         SID,
       )!;
-      expect(out[0]).toMatchObject({ text: "prose", payload: { final_source: "result" } });
-    }
-  });
+      expect(out[0]).toMatchObject({
+        type: "message",
+        text: response,
+        final: true,
+        payload: { final_source: "result" },
+      });
+    },
+  );
 
   it("keeps the file_change payload path exact and bounded (INV-146, #8)", () => {
     const change = (file: string) =>

@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
 import type { QuotaAbsence, QuotaSnapshot, QuotaSource, QuotaSubject } from "@claudexor/schema";
 import { QuotaRegistry } from "./quota-registry.js";
-import type { QuotaRefreshCycle, QuotaRefreshResult } from "./quota-poll-lanes.js";
 
 const subjectOf = (harness: string, subjectId: string | null): QuotaSubject => ({
   harness,
@@ -375,31 +374,7 @@ describe("QuotaRegistry poll sweep: renewal is never postponed by a sibling's re
       await driveTicks(registry, clock, 40, () => calls, "healthy");
       healthyAlive = false;
       const after = await driveTicks(registry, clock, 40, () => calls, "healthy");
-      // No renewal is due any more, so the ladder alone paces the lane: the
-      // first retry waits out the earned rung (<= 15 minutes), the lane is
-      // never tight-polled, and it is never abandoned either.
-      const gaps = after.cadence.slice(1).map((tick, index) => tick - after.cadence[index]!);
-      expect(after.cadence.length).toBeGreaterThanOrEqual(2);
-      expect(gaps.every((gap) => gap >= 6 && gap <= 16)).toBe(true);
-    }));
-
-  it("tells every refresher whether the cycle is a foreground refresh or a background poll", async () =>
-    withJournal("claudexor-quota-263-cycle-", async (journal) => {
-      const clock = { nowMs: Date.parse("2026-09-03T17:00:00.000Z") };
-      const seen: Array<QuotaRefreshCycle | undefined> = [];
-      const healthy = subjectOf("codex", "healthy");
-      const refresh = async (cycle?: QuotaRefreshCycle): Promise<QuotaRefreshResult> => {
-        seen.push(cycle);
-        return { snapshots: [primarySnapshot(healthy, "codex_app_server", clock.nowMs)] };
-      };
-      const registry = new QuotaRegistry(
-        journal,
-        [{ vendor: "codex", refresh }],
-        () => new Date(clock.nowMs),
-        () => [healthy],
-      );
-      await expect(registry.pollStale()).resolves.toBe(true);
-      await registry.refresh();
-      expect(seen.map((cycle) => cycle?.foreground)).toEqual([false, true]);
+      // After the last scheduled renewal, both retries keep the 15-minute ceiling.
+      expect(after.cadence).toEqual([3, 18, 33]);
     }));
 });

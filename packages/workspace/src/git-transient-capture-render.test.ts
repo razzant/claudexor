@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { objectStorePath } from "./object-store.js";
 import { captureWorkingTreeTransient } from "./git-transient-capture.js";
 
 // A patch is only a view: any failure to render one leaves the exact objects kept,
@@ -82,6 +83,14 @@ describe("a patch view that fails to render", () => {
     expect(captured.patchViewUnavailable!.estimatedBytes).toBeLessThan(1024 * 1024);
     expect(captured.changedPaths?.sort()).toEqual(["a.txt", "new.txt"]);
     expect(captured.inventory?.changedFiles).toBe(2);
+    const show = (file: string) =>
+      execFileSync(
+        "git",
+        ["--git-dir", objectStorePath(repo), "show", `${captured.result!.candidate_tree}:${file}`],
+        { env: ENV, encoding: "utf8" },
+      );
+    expect(show("a.txt")).toBe("candidate\n");
+    expect(show("new.txt")).toBe("new\n");
   });
 
   it("a clean render stays a rendered view", async () => {

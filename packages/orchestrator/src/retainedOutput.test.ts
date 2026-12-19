@@ -96,9 +96,11 @@ describe("retained output through real mode and terminal owners", () => {
         event.payload["text"] === "UNIQUE_DELTA",
     );
     expect(synthesized).toHaveLength(1);
-    expect(readFileSync(join(result.runDir, RETAINED_OUTPUT_PATH), "utf8")).not.toContain(
-      "UNIQUE_DELTAUNIQUE_DELTA",
-    );
+    const retained = readFileSync(join(result.runDir, RETAINED_OUTPUT_PATH), "utf8");
+    const sections = retained.split("## Attempt ").filter((s) => s.startsWith("synth · "));
+    expect(sections).toHaveLength(1);
+    expect(sections[0]!.match(/^UNIQUE_DELTA$/gm)).toEqual(["UNIQUE_DELTA"]);
+    expect(retained).not.toContain("UNIQUE_DELTAUNIQUE_DELTA");
   });
 
   it.each([false, true])(
@@ -353,7 +355,7 @@ describe("retained output through real mode and terminal owners", () => {
 describe("the retained output's own lines are best-effort, made aside (#704)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
-  });
+  }, 0);
 
   /** A queued run log whose durable sink refuses the lines `refuse` picks. */
   async function queuedRun(refuse: (event: RunEvent) => boolean) {

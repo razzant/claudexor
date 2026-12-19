@@ -523,26 +523,32 @@ describe("ordinary Auto Browser eligibility through normalization, preflight and
     expect(f.specs).toEqual([]);
   });
 
-  it("preserves ordinary access refusal precedence when no lane survives admission", async () => {
-    const f = await fixture();
-    for (const [id, adapter] of f.registry) {
-      f.registry.set(id, {
-        ...adapter,
-        discover: async () =>
-          HarnessManifest.parse({
-            ...(await adapter.discover()),
-            access_profiles_supported: ["readonly"],
-          }),
-      });
-    }
-    const { result } = await f.run();
-    expect(result.lifecycle).toBe("failed");
-    expect(result.summary).toContain("no harness can enforce the requested access profile");
-    expect(
-      new ArtifactStore(f.repoRoot).readYaml(join(result.runDir, "final/failure.yaml")),
-    ).toMatchObject({ code: "access_profile_incompatible" });
-    expect(f.specs).toEqual([]);
-  });
+  it.each(["codex", "both"])(
+    "keeps ordinary access refusal ahead of Browser with %s excluded",
+    async (choice) => {
+      const f = await fixture();
+      if (choice === "codex") f.registry.delete("claude");
+      for (const [id, adapter] of f.registry) {
+        f.registry.set(id, {
+          ...adapter,
+          discover: async () =>
+            HarnessManifest.parse({
+              ...(await adapter.discover()),
+              access_profiles_supported: ["readonly"],
+            }),
+        });
+      }
+      const { result } = await f.run(
+        choice === "codex" ? f.request({ models: { codex: "gpt-6.1-sol" } }) : undefined,
+      );
+      expect(result.lifecycle).toBe("failed");
+      expect(result.summary).toContain("no harness can enforce the requested access profile");
+      expect(
+        new ArtifactStore(f.repoRoot).readYaml(join(result.runDir, "final/failure.yaml")),
+      ).toMatchObject({ code: "access_profile_incompatible" });
+      expect(f.specs).toEqual([]);
+    },
+  );
 
   it.each(["auto", "pool", "primary", "pin"])(
     "uses the real thread-turn inheritance boundary: %s",
@@ -599,10 +605,20 @@ describe("ordinary Auto Browser eligibility through normalization, preflight and
       );
       if (selection === "pool" || selection === "pin") {
         expect(accepted).toBeUndefined();
-        expect(refusals).toHaveLength(1);
+        expect(refusals).toMatchObject([
+          {
+            code: "browser_unavailable",
+            message: expect.stringContaining("codex: access_profile_incompatible"),
+          },
+        ]);
       } else {
+        expect(refusals).toEqual([]);
         expect(accepted).toBeDefined();
         const { result } = await f.run(accepted!);
+        if (selection === "primary") {
+          expect(accepted?.primaryHarness).toBe("codex");
+          expect(result.summary).toContain("codex: access_profile_incompatible");
+        }
         expect(result.lifecycle, result.summary).toBe(
           selection === "auto" ? "succeeded" : "failed",
         );

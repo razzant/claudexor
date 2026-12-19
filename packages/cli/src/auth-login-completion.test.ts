@@ -123,13 +123,13 @@ describe("managed login completion at CLI consumers", () => {
         );
       });
       expect(await authCommand(parseArgs(["auth", "login", harness]), false)).toBe(0);
-      expect(posts.filter((p) => p.path === "/setup/jobs")).toEqual([
+      expect(posts).toEqual([
         { path: "/setup/jobs", body: { harness, action: "login", authRequest: "subscription" } },
+        ...(harness === "claude"
+          ? [{ path: "/setup/jobs/setup-login-1/input", body: { value: "one-time-input" } }]
+          : []),
       ]);
       expect(prompt).toHaveBeenCalledTimes(harness === "claude" ? 1 : 0);
-      expect(posts.filter((p) => p.path.endsWith("/input"))).toHaveLength(
-        harness === "claude" ? 1 : 0,
-      );
       const text = output.join("");
       expect(text).toContain("https://example.invalid/oauth");
       expect(text).toContain(`${harness}/`);
@@ -141,56 +141,60 @@ describe("managed login completion at CLI consumers", () => {
     },
   );
 
-  it("first login waits through launching before opening the real input prompt", async () => {
-    const input = new PassThrough();
-    const promptOutput = new PassThrough();
-    let promptText = "";
-    promptOutput.on("data", (chunk) => {
-      promptText += String(chunk);
-    });
-    let reads = 0;
-    const submissions: unknown[] = [];
-    try {
-      const exit = await streamDurableLogin(addr, "setup-login-1", {
-        label: "claude",
-        isTTY: true,
-        sleep: async () => {
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        },
-        fetchImpl: async (_path, init) => {
-          if (init?.method === "POST") {
-            submissions.push(JSON.parse(String(init.body)));
-            return response(job("claude"));
-          }
-          reads += 1;
-          if (reads === 1)
-            return response({
-              ...snapshot("claude", "running"),
-              job: { ...job("claude", "running"), phase: "launching" },
-            });
-          return response(
-            snapshot("claude", submissions.length ? "succeeded" : "waiting_for_input"),
-          );
-        },
-        promptInput: (question, signal) => {
-          expect(signal.aborted).toBe(false);
-          const pending = inputPrompt.promptLoginInput(question, signal, {
-            input,
-            output: promptOutput,
-          });
-          input.write("first-login-fixture\n");
-          return pending;
-        },
+  it.each(["running", "waiting_for_input"])(
+    "first login waits through launching (%s) before opening the real input prompt",
+    async (state) => {
+      const input = new PassThrough();
+      const promptOutput = new PassThrough();
+      let promptText = "";
+      promptOutput.on("data", (chunk) => {
+        promptText += String(chunk);
       });
-      expect(exit).toBe(0);
-      expect(promptText).toContain("Paste the sign-in code");
-      expect(submissions).toEqual([{ value: "first-login-fixture" }]);
-      expect(output.join("")).not.toContain("first-login-fixture");
-    } finally {
-      input.destroy();
-      promptOutput.destroy();
-    }
-  });
+      let reads = 0;
+      const submissions: unknown[] = [];
+      try {
+        const exit = await streamDurableLogin(addr, "setup-login-1", {
+          label: "claude",
+          isTTY: true,
+          sleep: async () => {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          },
+          fetchImpl: async (_path, init) => {
+            if (init?.method === "POST") {
+              submissions.push(JSON.parse(String(init.body)));
+              return response(job("claude"));
+            }
+            reads += 1;
+            if (reads === 1)
+              return response({
+                ...snapshot("claude", "running"),
+                job: { ...job("claude", state), phase: "launching" },
+              });
+            return response(
+              snapshot("claude", submissions.length ? "succeeded" : "waiting_for_input"),
+            );
+          },
+          promptInput: (question, signal) => {
+            expect(signal.aborted).toBe(false);
+            expect(reads).toBeGreaterThan(1);
+            const pending = inputPrompt.promptLoginInput(question, signal, {
+              input,
+              output: promptOutput,
+            });
+            input.write("first-login-fixture\n");
+            return pending;
+          },
+        });
+        expect(exit).toBe(0);
+        expect(promptText).toContain("Paste the sign-in code");
+        expect(submissions).toEqual([{ value: "first-login-fixture" }]);
+        expect(output.join("")).not.toContain("first-login-fixture");
+      } finally {
+        input.destroy();
+        promptOutput.destroy();
+      }
+    },
+  );
 
   it("leaving the input phase cancels its reader without reporting a user refusal", async () => {
     const input = new PassThrough();
@@ -207,6 +211,8 @@ describe("managed login completion at CLI consumers", () => {
         fetchImpl: async (_path, init) => {
           if (init?.method === "POST") posts += 1;
           reads += 1;
+          if (reads === 2) expect(input.listenerCount("data")).toBeGreaterThan(0);
+          if (reads === 3) expect(input.listenerCount("data")).toBe(0);
           if (reads === 2)
             return response({
               ...snapshot("claude", "running"),
@@ -262,6 +268,8 @@ describe("managed login completion at CLI consumers", () => {
       }),
     ).toBe(1);
     expect(output.join("")).toContain("claudexor auth login claude");
+    expect(output.join("")).toContain("/v2/setup/jobs/setup-login-1/input");
+    expect(output.join("")).toContain("The same login is still running");
     expect(prompt).not.toHaveBeenCalled();
   });
 

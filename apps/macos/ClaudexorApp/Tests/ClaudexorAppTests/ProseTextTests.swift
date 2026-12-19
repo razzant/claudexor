@@ -45,8 +45,19 @@ struct ProseTextTests {
     }
 
     @Test func tablesSplitProseAtTheirBoundaries() {
-        let table = ProseBuilder.segments("Before\n\n| A | B |\n|---|---|\n| x | y |\n\nAfter", style: .init())
-        #expect(table.count == 3)
+        let source = "| A | B |\n|---|---|\n| x | y |"
+        let segments = ProseBuilder.segments("Before\n\n\(source)\n\nAfter", style: .init())
+        guard segments.count == 3,
+              case .prose(let before) = segments[0].content,
+              case .table(let table, let markdown) = segments[1].content,
+              case .prose(let after) = segments[2].content else {
+            Issue.record("Expected prose, table and prose")
+            return
+        }
+        #expect(before.text.string == "Before")
+        #expect(table.header == ["A", "B"] && table.rows == [["x", "y"]])
+        #expect(markdown == source)
+        #expect(after.text.string == "After")
     }
 
     @Test func wrappedCodeKeepsWordsWholeAndPreviewEndsOnALine() throws {
@@ -64,6 +75,7 @@ struct ProseTextTests {
             }
             for word in ["ConversationHistoryWindow", "verified"] {
                 let range = (doc.text.string as NSString).range(of: word)
+                try #require(range.location != NSNotFound, "Missing word: \(word)")
                 #expect(lines.contains { NSIntersectionRange($0, range).length == range.length })
             }
             let prompt = ProseBuilder.plain(HistoryMockupFixtures.prompt(0))
@@ -108,6 +120,10 @@ struct ProseTextTests {
         #expect(NSFontManager.shared.traits(of: font).contains(.boldFontMask))
         let link = (first.text.string as NSString).range(of: "a link").location
         #expect(first.text.attribute(.link, at: link, effectiveRange: nil) as? URL == URL(string: "https://example.org"))
+        let path = try document("see [the doc](https://example.com/spec)")
+        let offset = (path.text.string as NSString).range(of: "the doc").location
+        try #require(offset != NSNotFound)
+        #expect(path.text.attribute(.link, at: offset, effectiveRange: nil) as? URL == URL(string: "https://example.com/spec"))
         let view = ProseTextView.make()
         #expect(view.textLayoutManager == nil && view.layoutManager != nil)
         #expect(!view.isEditable && view.isSelectable && !view.canBecomeKeyView)
@@ -135,7 +151,10 @@ struct ProseTextTests {
         #expect(PromptBubble.preview(prompt) == prompt)
         let large = String(repeating: "🙂я", count: 10_000)
         let bounded = PromptBubble.preview(large)
-        #expect(bounded.utf8.count <= 32 * 1024 && large.hasPrefix(bounded))
+        // 5,461 complete six-byte pairs fit. Two bytes cannot hold the next emoji.
+        #expect(bounded.utf8.count == 5_461 * 6)
+        let isPrefix = large.hasPrefix(bounded)
+        #expect(isPrefix)
     }
 
     @Test func historyWindowIsAnchoredBoundedAndIgnoresArrivalsWhileReading() async throws {
@@ -282,15 +301,21 @@ struct ProseTextTests {
         let window = NSWindow(contentRect: scroll.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = scroll
-        nonisolated(unsafe) let resized = text
+        var requested = false
+        let requestReveal: @MainActor () -> Void = {
+            requested = true
+            text.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        }
         let reveal = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
             object: text, queue: nil) { _ in
-            MainActor.assumeIsolated { resized.scrollRangeToVisible(NSRange(location: 0, length: 0)) }
+            MainActor.assumeIsolated { requestReveal() }
         }
         defer { NotificationCenter.default.removeObserver(reveal); window.close(); app.setActivationPolicy(previousPolicy) }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 1400))
         scroll.reflectScrolledClipView(scroll.contentView)
+        requested = false
         text.setFrameSize(NSSize(width: 400, height: 1800))
+        #expect(requested)
         #expect(text.frame.height == 1800)
         #expect(scroll.contentView.bounds.minY == 1400)
         text.scrollRangeToVisible(NSRange(location: 0, length: 0))

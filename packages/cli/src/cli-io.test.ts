@@ -12,20 +12,26 @@ const cliIo = new URL("./cli-io.ts", import.meta.url).href;
 const tempRoots: string[] = [];
 
 describe("cli-io NDJSON contract (W13/G2)", () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it("printJsonLine emits exactly one line of COMPACT JSON (valid NDJSON)", () => {
+  function stdout(print: () => void): string {
     const chunks: string[] = [];
-    vi.spyOn(process.stdout, "write").mockImplementation((s: unknown) => {
-      chunks.push(String(s));
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
+      chunks.push(String(chunk));
       return true;
     });
-    printJsonLine({ frame: "run.started", runId: "run-1", nested: { a: 1, b: [2, 3] } });
-    expect(chunks).toHaveLength(1);
-    const line = chunks[0] as string;
-    // Exactly one trailing newline, no interior newlines (a single NDJSON line).
+    try {
+      print();
+      return chunks.join("");
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("printJsonLine emits exactly one line of COMPACT JSON (valid NDJSON)", () => {
+    const line = stdout(() =>
+      printJsonLine({ frame: "run.started", runId: "run-1", nested: { a: 1, b: [2, 3] } }),
+    );
     expect(line.endsWith("\n")).toBe(true);
-    expect(line.slice(0, -1).includes("\n")).toBe(false);
+    expect(line.slice(0, -1)).not.toContain("\n");
     expect(JSON.parse(line)).toEqual({
       frame: "run.started",
       runId: "run-1",
@@ -34,14 +40,9 @@ describe("cli-io NDJSON contract (W13/G2)", () => {
   });
 
   it("printJson stays PRETTY (multi-line) — the exactly-one-object --json surface", () => {
-    const chunks: string[] = [];
-    vi.spyOn(process.stdout, "write").mockImplementation((s: unknown) => {
-      chunks.push(String(s));
-      return true;
-    });
-    printJson({ a: 1, b: 2 });
-    // Pretty output has interior newlines; the two surfaces are distinct.
-    expect((chunks[0] as string).slice(0, -1).includes("\n")).toBe(true);
+    const output = stdout(() => printJson({ a: 1, b: 2 }));
+    expect(output.trimEnd()).toContain("\n");
+    expect(JSON.parse(output)).toEqual({ a: 1, b: 2 });
   });
 });
 

@@ -43,14 +43,20 @@ function sseStream(eventType: string, payload: unknown): Response {
 }
 
 describe("Codex production failure fixtures", () => {
-  it("matches the checked-in cross-repo contract fixture byte-for-byte on every case", async () => {
+  it("matches every case in the shared failure contract", async () => {
     const fixture = JSON.parse(
       readFileSync(new URL("../fixtures/model-failure-problems.json", import.meta.url), "utf8"),
     ) as {
       cases: Record<string, { dispatchState: string; problem: unknown }>;
     };
 
+    const outstanding = new Set(Object.keys(fixture.cases));
+    function expected(name: string) {
+      expect(outstanding.delete(name), name).toBe(true);
+      return fixture.cases[name]!.problem;
+    }
     for (const [name, entry] of Object.entries(fixture.cases)) {
+      expect(entry.dispatchState, name).toBe("response_received");
       const problem = ControlProblem.parse(entry.problem);
       expect(ModelFailureFact.safeParse(problem.context.failure).success, name).toBe(true);
     }
@@ -72,9 +78,7 @@ describe("Codex production failure fixtures", () => {
       { typedRefusals: true },
       () => FIXED_NOW_MS,
     );
-    expect(stableProblem(sseOverload.problem)).toEqual(
-      fixture.cases.sse_error_server_is_overloaded!.problem,
-    );
+    expect(stableProblem(sseOverload.problem)).toEqual(expected("sse_error_server_is_overloaded"));
 
     const sseServerError = await readResponsesStream(
       sseStream("response.failed", {
@@ -91,7 +95,7 @@ describe("Codex production failure fixtures", () => {
       () => FIXED_NOW_MS,
     );
     expect(stableProblem(sseServerError.problem)).toEqual(
-      fixture.cases.sse_response_failed_server_error!.problem,
+      expected("sse_response_failed_server_error"),
     );
 
     const sseServerErrorStarted = await readResponsesStream(
@@ -109,7 +113,7 @@ describe("Codex production failure fixtures", () => {
       () => FIXED_NOW_MS,
     );
     expect(stableProblem(sseServerErrorStarted.problem)).toEqual(
-      fixture.cases.sse_response_failed_server_error_started!.problem,
+      expected("sse_response_failed_server_error_started"),
     );
 
     expect(
@@ -122,7 +126,7 @@ describe("Codex production failure fixtures", () => {
         }),
         FIXED_NOW_MS,
       ),
-    ).toEqual(fixture.cases.http_503_overload_retry_after!.problem);
+    ).toEqual(expected("http_503_overload_retry_after"));
 
     expect(
       providerProblem(
@@ -134,7 +138,7 @@ describe("Codex production failure fixtures", () => {
         }),
         FIXED_NOW_MS,
       ),
-    ).toEqual(fixture.cases.http_429_rate_limit!.problem);
+    ).toEqual(expected("http_429_rate_limit"));
 
     expect(
       providerProblem(
@@ -146,7 +150,7 @@ describe("Codex production failure fixtures", () => {
         }),
         FIXED_NOW_MS,
       ),
-    ).toEqual(fixture.cases.http_429_quota_exhausted!.problem);
+    ).toEqual(expected("http_429_quota_exhausted"));
 
     const sseContentRefusal = await readResponsesStream(
       sseStream("response.failed", {
@@ -162,7 +166,7 @@ describe("Codex production failure fixtures", () => {
       () => FIXED_NOW_MS,
     );
     expect(stableProblem(sseContentRefusal.problem)).toEqual(
-      fixture.cases.sse_content_refusal_cyber_policy!.problem,
+      expected("sse_content_refusal_cyber_policy"),
     );
 
     expect(
@@ -172,7 +176,7 @@ describe("Codex production failure fixtures", () => {
         undefined,
         FIXED_NOW_MS,
       ),
-    ).toEqual(fixture.cases.http_400_context_length_exceeded!.problem);
+    ).toEqual(expected("http_400_context_length_exceeded"));
 
     const capBody = {
       error: {
@@ -188,6 +192,7 @@ describe("Codex production failure fixtures", () => {
         capBody,
         "gpt-6.2-sol",
       ),
-    ).toEqual(fixture.cases.http_400_capability_refusal!.problem);
+    ).toEqual(expected("http_400_capability_refusal"));
+    expect([...outstanding]).toEqual([]);
   });
 });

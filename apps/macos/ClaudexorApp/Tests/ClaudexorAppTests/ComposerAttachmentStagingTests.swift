@@ -319,63 +319,44 @@ import Testing
         #expect(result.notice?.contains("changed while it was being read") == true)
     }
 
-    @Test func sizeChangeDuringReadIsSkipped() {
-        var metadataCall = 0
-        let result = ComposerAttachmentStager.stage(
-            sources: [.init(
-                url: URL(fileURLWithPath: "/tmp/changing.txt"),
-                name: "changing.txt",
-                kind: "file",
-                mime: "text/plain"
-            )],
-            existing: [],
-            poolMode: .explicit,
-            lanes: [textLane],
-            metadata: { _ in
-                metadataCall += 1
-                return .init(sizeBytes: metadataCall == 1 ? 12 : 13)
-            },
-            load: { _, expectedSize in Data(repeating: 0x61, count: expectedSize) }
-        )
+    @Test func sizeChangeDuringReadIsSkipped() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("growing-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data(repeating: 0x61, count: 12)
+        func openGrowingFile(_ source: URL) throws -> ComposerAttachmentOpenedFile {
+            try bytes.write(to: source)
+            let opened = try ComposerAttachmentStager.openFile(source)
+            let writer = try FileHandle(forWritingTo: source)
+            defer { try? writer.close() }
+            try writer.truncate(atOffset: 13)
+            return opened
+        }
 
+        // Test the bounded read separately: the later fingerprint check
+        // would also refuse the file if the reader silently took a prefix.
+        let opened = try openGrowingFile(url)
+        defer { opened.close() }
+        #expect(throws: (any Error).self) { try opened.read(12) }
+        let result = ComposerAttachmentStager.stage(
+            sources: [.pickedFile(url)], existing: [], poolMode: .explicit,
+            lanes: [textLane], open: openGrowingFile)
         #expect(result.attachments.isEmpty)
         #expect(result.notice?.contains("changed while it was being read") == true)
     }
 
-    @Test func delayedFileCompletionCannotPublishAfterSelectionSwitch() async {
+    @Test func lateCompletionsCannotFollowASelectionSwitchOrReturn() {
         let a = ComposerSelectionContext(locationID: "local", threadID: "A", repoRoot: "/repo")
         let b = ComposerSelectionContext(locationID: "local", threadID: "B", repoRoot: "/repo")
         var coordinator = ComposerAttachmentOperationCoordinator()
         let lease = coordinator.begin(from: a)
-
-        await Task.yield()
-        coordinator.invalidateSelection()
-
+        #expect(coordinator.owned("file completion", for: lease, current: a) == "file completion")
         #expect(coordinator.owned("file completion", for: lease, current: b) == nil)
-    }
 
-    @Test func delayedCaptureCompletionCannotPublishAfterABASwitch() async {
-        let a = ComposerSelectionContext(locationID: "local", threadID: "A", repoRoot: "/repo")
-        var coordinator = ComposerAttachmentOperationCoordinator()
-        let lease = coordinator.begin(from: a)
-
-        await Task.yield()
-        coordinator.invalidateSelection() // A -> B
-        coordinator.invalidateSelection() // B -> A
-
+        coordinator.invalidateSelection() // A → B
+        #expect(coordinator.owned("file completion", for: lease, current: b) == nil)
+        coordinator.invalidateSelection() // B → A
         #expect(coordinator.owned("capture completion", for: lease, current: a) == nil)
-    }
-
-    @Test func parallelOperationsInOneGenerationRemainOwned() {
-        let context = ComposerSelectionContext(
-            locationID: "local", threadID: "A", repoRoot: "/repo"
-        )
-        var coordinator = ComposerAttachmentOperationCoordinator()
-        let picker = coordinator.begin(from: context)
-        let capture = coordinator.begin(from: context)
-
-        #expect(coordinator.owns(picker, current: context))
-        #expect(coordinator.owns(capture, current: context))
     }
 
     @Test func stagingOwnershipBlocksUntilFinishedAndCancellationRetiresEveryCompletion() {
@@ -386,6 +367,8 @@ import Testing
         let picker = coordinator.begin(from: context)
         let capture = coordinator.begin(from: context)
         #expect(coordinator.inFlightCount == 2)
+        #expect(coordinator.owns(picker, current: context))
+        #expect(coordinator.owns(capture, current: context))
 
         coordinator.finish(picker)
         #expect(coordinator.inFlightCount == 1)

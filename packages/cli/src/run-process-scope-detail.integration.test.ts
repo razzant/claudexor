@@ -39,6 +39,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { observeScopeWrites } from "./test-support/scope-writes.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import {
   DaemonControlApiServer,
@@ -260,6 +261,8 @@ interface Produced {
 async function produce(verdict: Verdict, scenario: Scenario): Promise<Produced> {
   const trace: string[] = [];
   let atTerminal: ScopeArtifact | undefined;
+  const writes = scenario === WRITE_FAILS ? observeScopeWrites() : undefined;
+  let writesAtTerminal: unknown;
   const custodian: RunScopeCustodian = {
     async open() {
       trace.push("open");
@@ -285,8 +288,13 @@ async function produce(verdict: Verdict, scenario: Scenario): Promise<Produced> 
       if (!TERMINAL_EVENTS.has(event.type)) return;
       trace.push("terminal");
       atTerminal = scopeArtifact(runDirOf(event.run_id));
+      writesAtTerminal = writes?.(join(runDirOf(event.run_id), "final", "process_scope.yaml"));
     },
   });
+  if (writes) {
+    expect(writesAtTerminal).toEqual(["rejected"]);
+    expect(writes(join(result.runDir, "final", "process_scope.yaml"))).toEqual(["rejected"]);
+  }
   return { result, trace, atTerminal };
 }
 
@@ -410,51 +418,24 @@ describe("GET /v2/runs/:id summary.processScope (INV-144)", () => {
   describe.each(["PASS", "FAIL"] as const)("a run answering %s", (verdict) => {
     const name = verdict.toLowerCase();
 
-    it("serves the compact record the barrier wrote before the terminal, beside the unchanged answer", async () => {
-      const produced = await produce(verdict, RECORDED);
-      expect(produced.trace).toEqual(["open", "launch", "settle", "terminal"]);
-      expect(produced.atTerminal).toBe("valid");
-      await withApi([daemonRecord(produced.result)], async (get) => {
-        const fetched = await get(`/runs/${produced.result.runId}`, `${name}.recorded`);
-        expectUnchangedVerdict(fetched, produced, verdict);
-        expectProcessScope(fetched, COMPACT_SETTLED);
-      });
-    });
-
-    it("counts survivors in an object, never as null, and still leaves the verdict and the answer alone", async () => {
-      const produced = await produce(verdict, SURVIVORS);
-      expect(produced.trace).toEqual(["open", "launch", "settle", "terminal"]);
-      expect(produced.atTerminal).toBe("valid");
-      await withApi([daemonRecord(produced.result)], async (get) => {
-        const fetched = await get(`/runs/${produced.result.runId}`, `${name}.survivors`);
-        expectUnchangedVerdict(fetched, produced, verdict);
-        expectProcessScope(fetched, COMPACT_SURVIVORS);
-      });
-    });
-
-    it("keeps the verdict and the answer when the record's YAML write fails, and reports null", async () => {
-      const produced = await produce(verdict, WRITE_FAILS);
-      // The settlement ran, the real write hit the directory and failed, and
-      // the terminal was published all the same.
-      expect(produced.trace).toEqual(["open", "launch", "settle", "terminal"]);
-      expect(produced.atTerminal).toBe("directory");
-      await withApi([daemonRecord(produced.result)], async (get) => {
-        const fetched = await get(`/runs/${produced.result.runId}`, `${name}.write-failed`);
-        expectUnchangedVerdict(fetched, produced, verdict);
-        expectProcessScope(fetched, null);
-      });
-    });
-
-    it("keeps the verdict and the answer when the outcome fails the schema, and reports null", async () => {
-      const produced = await produce(verdict, SCHEMA_FAILS);
-      expect(produced.trace).toEqual(["open", "launch", "settle", "terminal"]);
-      expect(produced.atTerminal).toBe("absent");
-      await withApi([daemonRecord(produced.result)], async (get) => {
-        const fetched = await get(`/runs/${produced.result.runId}`, `${name}.schema-failed`);
-        expectUnchangedVerdict(fetched, produced, verdict);
-        expectProcessScope(fetched, null);
-      });
-    });
+    it.each([
+      { kind: "recorded", scenario: RECORDED, artifact: "valid", expected: COMPACT_SETTLED },
+      { kind: "survivors", scenario: SURVIVORS, artifact: "valid", expected: COMPACT_SURVIVORS },
+      { kind: "write-failed", scenario: WRITE_FAILS, artifact: "directory", expected: null },
+      { kind: "schema-failed", scenario: SCHEMA_FAILS, artifact: "absent", expected: null },
+    ])(
+      "publishes the $kind scope outcome without changing the answer",
+      async ({ kind, scenario, artifact, expected }) => {
+        const produced = await produce(verdict, scenario);
+        expect(produced.trace).toEqual(["open", "launch", "settle", "terminal"]);
+        expect(produced.atTerminal).toBe(artifact);
+        await withApi([daemonRecord(produced.result)], async (get) => {
+          const fetched = await get(`/runs/${produced.result.runId}`, `${name}.${kind}`);
+          expectUnchangedVerdict(fetched, produced, verdict);
+          expectProcessScope(fetched, expected);
+        });
+      },
+    );
   });
 
   it("reads a truncated or invalid record as null, never as a guess", async () => {

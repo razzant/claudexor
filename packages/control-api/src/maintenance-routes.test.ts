@@ -97,15 +97,23 @@ describe("harness maintenance routes", () => {
     expect(h.errors).toHaveLength(1);
   });
 
-  it("status and cancel address one operation; other verbs fall through", async () => {
+  it("status and cancel address one operation and other verbs fall through", async () => {
     const getMaintenanceOperation = vi.fn(async () => OPERATION);
     const cancelMaintenanceOperation = vi.fn(async () => ({ ...OPERATION, state: "cancelled" }));
     const h = harness({ getMaintenanceOperation, cancelMaintenanceOperation });
     await h.call("GET", "/v2/maintenance/operations/job-1");
+    expect(getMaintenanceOperation).toHaveBeenCalledExactlyOnceWith("job-1");
+    expect(cancelMaintenanceOperation).not.toHaveBeenCalled();
+    expect(h.sent).toEqual([{ status: 200, body: OPERATION }]);
     await h.call("POST", "/v2/maintenance/operations/job-1/cancel");
-    expect(getMaintenanceOperation).toHaveBeenCalledWith("job-1");
-    expect(cancelMaintenanceOperation).toHaveBeenCalledWith("job-1");
     expect(await h.call("DELETE", "/v2/maintenance/operations/job-1")).toBe(false);
     expect(await h.call("GET", "/v2/maintenance/operations/job-1/cancel")).toBe(false);
+    expect(getMaintenanceOperation).toHaveBeenCalledOnce();
+    expect(cancelMaintenanceOperation).toHaveBeenCalledExactlyOnceWith("job-1");
+    expect(h.sent).toEqual([
+      { status: 200, body: OPERATION },
+      { status: 200, body: { ...OPERATION, state: "cancelled" } },
+    ]);
+    expect(h.errors).toEqual([]);
   });
 });

@@ -125,9 +125,6 @@ describe("decideCarrier (pure truth table)", () => {
     expect(decideCarrier(facts({ preference: "packet" })).ladder).toEqual(["packet"]);
     expect(decideCarrier(facts({ preference: "packet", acted: false })).ladder).toEqual(["fresh"]);
   });
-  it("keeps the attested model so a null hint cannot re-resolve on a new session", () => {
-    expect(decideCarrier(facts({ effectiveModel: "attested" })).effectiveModel).toBe("attested");
-  });
 });
 
 function io(f: CarrierFacts, runDir: string): CarrierIo {

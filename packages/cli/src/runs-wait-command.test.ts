@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RunWaitManyInput, RunWaitManyResult } from "@claudexor/schema";
 import { parseArgs } from "./args.js";
+import { cliOutputMode, outputModeIsMachine } from "./output-mode.js";
+import { dispatchRetainedCommand } from "./retained-command-dispatch.js";
 import { runsWaitCommand } from "./runs-wait-command.js";
 import { CLI_COMMANDS, CLI_FLAGS, VALUE_FLAGS } from "./command-registry.js";
 import { RUN_FLAGS, RUN_FLAGS_BY_MODE } from "./command-flags.js";
@@ -63,25 +65,33 @@ describe("runs-wait CLI consumer", () => {
     vi.unstubAllGlobals();
   });
 
-  it("prints only the compact contract in --json mode after one observer request", async () => {
-    expect(
-      await runsWaitCommand(
-        parseArgs(["runs-wait", "--targets-json", JSON.stringify(targets), "--json"]),
-        true,
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout)).toEqual(body);
-    expect(stderr).toBe("");
-    expect(RunWaitManyResult.parse(JSON.parse(stdout))).toEqual(body);
-    expect(daemon.connectDaemonIfRunning).toHaveBeenCalledOnce();
-    expect(fetch).toHaveBeenCalledOnce();
-    const [url, init] = fetch.mock.calls[0]!;
-    expect(url).toBe("http://wait-many.invalid/v2/runs/wait-many");
-    expect(init?.method).toBe("POST");
-    expect(JSON.parse(String(init?.body))).toEqual({
-      targets: [{ runId: "job-a" }, { runId: "run-a", seen: TOKEN }, { runId: "job-a" }],
-    });
-  });
+  it.each(["json", "json-stream"])(
+    "prints only the observation in --%s after one request",
+    async (format) => {
+      const args = parseArgs([
+        "runs-wait",
+        "--targets-json",
+        JSON.stringify(targets),
+        `--${format}`,
+      ]);
+      expect(
+        await dispatchRetainedCommand(args._[0]!, args, outputModeIsMachine(cliOutputMode(args))),
+      ).toBe(0);
+      const parsed = JSON.parse(stdout);
+      expect(parsed).toEqual(body);
+      expect(RunWaitManyResult.parse(parsed)).toEqual(body);
+      if (format === "json-stream") expect(stdout).toBe(`${JSON.stringify(body)}\n`);
+      expect(stderr).toBe("");
+      expect(daemon.connectDaemonIfRunning).toHaveBeenCalledOnce();
+      expect(fetch).toHaveBeenCalledOnce();
+      const [url, init] = fetch.mock.calls[0]!;
+      expect(url).toBe("http://wait-many.invalid/v2/runs/wait-many");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        targets: [{ runId: "job-a" }, { runId: "run-a", seen: TOKEN }, { runId: "job-a" }],
+      });
+    },
+  );
 
   it.each(["json", "json-stream"])(
     "admits exactly 1MiB without --wait-ms in --%s and rejects the next byte before discovery",
@@ -109,11 +119,18 @@ describe("runs-wait CLI consumer", () => {
       expect(
         await runsWaitCommand(
           parseArgs(["runs-wait", "--targets-json", JSON.stringify(targets), `--${format}`]),
-          format === "json",
+          true,
         ),
       ).toBe(0);
-      expect(JSON.parse(stdout)).toEqual(result);
-      if (format === "json-stream") expect(stdout).toBe(`${JSON.stringify(result)}\n`);
+      const parsed = JSON.parse(stdout);
+      expect(parsed).toEqual(result);
+      if (format === "json-stream") {
+        expect(RunWaitManyResult.parse(parsed)).toEqual(result);
+        const bytes = Buffer.byteLength(stdout.trimEnd(), "utf8");
+        expect(bytes).toBeLessThanOrEqual(131_072);
+        expect(bytes).toBe(113_944);
+        expect(stdout).toBe(`${JSON.stringify(result)}\n`);
+      }
       expect(stderr).toBe("");
       expect(daemon.connectDaemonIfRunning).toHaveBeenCalledOnce();
       expect(fetch).toHaveBeenCalledOnce();
@@ -137,7 +154,7 @@ describe("runs-wait CLI consumer", () => {
       expect(
         await runsWaitCommand(
           parseArgs(["runs-wait", "--targets-json", JSON.stringify(overTargets), `--${format}`]),
-          format === "json",
+          true,
         ),
       ).toBe(2);
       const failure = JSON.parse(stdout);
@@ -171,27 +188,6 @@ describe("runs-wait CLI consumer", () => {
     expect(JSON.parse(stdout)).toEqual(body);
   });
 
-  it.each([false, true])(
-    "emits one compact JSON-stream line (also --json=%s), without another wait",
-    async (alsoJson) => {
-      expect(
-        await runsWaitCommand(
-          parseArgs([
-            "runs-wait",
-            "--targets-json",
-            JSON.stringify(targets),
-            "--json-stream",
-            ...(alsoJson ? ["--json"] : []),
-          ]),
-          alsoJson,
-        ),
-      ).toBe(0);
-      expect(stdout).toBe(`${JSON.stringify(body)}\n`);
-      expect(stderr).toBe("");
-      expect(fetch).toHaveBeenCalledOnce();
-    },
-  );
-
   it("returns the current timeout snapshot once without starting another wait", async () => {
     const timeout: RunWaitManyResult = {
       wakeReason: "timeout",
@@ -209,15 +205,15 @@ describe("runs-wait CLI consumer", () => {
           "0",
           "--json-stream",
         ]),
-        false,
+        true,
       ),
     ).toBe(0);
     expect(stdout).toBe(`${JSON.stringify(timeout)}\n`);
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it.each(
-    [
+  it.each<{ flags: string[]; stream?: boolean; overflow?: "count" | "bytes" }>([
+    ...[
       [],
       ["--targets-json"],
       ["--targets-json", "not JSON"],
@@ -237,44 +233,34 @@ describe("runs-wait CLI consumer", () => {
       ]),
       ["--targets-json", '[{"runId":"r"}]', "--wait-ms"],
     ].map((flags) => ({ flags })),
-  )("rejects invalid CLI input case %# before discovery", async ({ flags }) => {
-    expect(await runsWaitCommand(parseArgs(["runs-wait", ...flags, "--json"]), true)).toBe(2);
-    expect(JSON.parse(stdout)).toMatchObject({ ok: false, exitCode: 2, code: "invalid_argument" });
+    {
+      flags: [
+        "--targets-json",
+        JSON.stringify(Array.from({ length: 1001 }, () => ({ runId: "r" }))),
+      ],
+      overflow: "count",
+    },
+    {
+      flags: [
+        "--targets-json",
+        JSON.stringify(Array.from({ length: 1000 }, () => ({ runId: "\u0001".repeat(256) }))),
+      ],
+      overflow: "bytes",
+    },
+    { flags: ["--targets-json", "[]"], stream: true },
+  ])("rejects invalid CLI input case %# before discovery", async ({ flags, stream, overflow }) => {
+    const args = parseArgs(["runs-wait", ...flags, stream ? "--json-stream" : "--json"]);
+    expect(await runsWaitCommand(args, true)).toBe(2);
+    const failure = JSON.parse(stdout);
+    expect(failure).toMatchObject({ ok: false, exitCode: 2, code: "invalid_argument" });
+    if (overflow === "count")
+      expect(failure.fieldErrors?.targets).toEqual([expect.stringContaining("1000")]);
+    if (overflow === "bytes")
+      expect(failure.fieldErrors?._).toEqual(["wait-many request exceeds 1048576 bytes"]);
+    if (stream) expect(stdout).toBe(`${JSON.stringify(failure)}\n`);
     expect(stderr).toBe("");
     expect(daemon.connectDaemonIfRunning).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    { targets: Array.from({ length: 1001 }, () => ({ runId: "r" })) },
-    { targets: Array.from({ length: 1000 }, () => ({ runId: "\u0001".repeat(256) })) },
-  ])(
-    "rejects count/aggregate-byte overflow case %# before discovery",
-    async ({ targets: tooManyTargets }) => {
-      expect(
-        await runsWaitCommand(
-          parseArgs(["runs-wait", "--targets-json", JSON.stringify(tooManyTargets), "--json"]),
-          true,
-        ),
-      ).toBe(2);
-      expect(JSON.parse(stdout)).toMatchObject({ ok: false, exitCode: 2 });
-      expect(daemon.connectDaemonIfRunning).not.toHaveBeenCalled();
-      expect(fetch).not.toHaveBeenCalled();
-    },
-  );
-
-  it("keeps a JSON-stream validation refusal on one line", async () => {
-    expect(
-      await runsWaitCommand(
-        parseArgs(["runs-wait", "--targets-json", "[]", "--json-stream"]),
-        false,
-      ),
-    ).toBe(2);
-    const envelope = JSON.parse(stdout);
-    expect(envelope).toMatchObject({ ok: false, code: "invalid_argument", exitCode: 2 });
-    expect(stdout).toBe(`${JSON.stringify(envelope)}\n`);
-    expect(stderr).toBe("");
-    expect(daemon.connectDaemonIfRunning).not.toHaveBeenCalled();
   });
 
   it.each(["json", "json-stream"])(
@@ -284,7 +270,7 @@ describe("runs-wait CLI consumer", () => {
       expect(
         await runsWaitCommand(
           parseArgs(["runs-wait", "--targets-json", '[{"runId":"r"}]', `--${format}`]),
-          format === "json",
+          true,
         ),
       ).toBe(1);
       const envelope = JSON.parse(stdout);
@@ -318,7 +304,7 @@ describe("runs-wait CLI consumer", () => {
     expect(
       await runsWaitCommand(
         parseArgs(["runs-wait", "--targets-json", '[{"runId":"r"}]', "--json-stream"]),
-        false,
+        true,
       ),
     ).toBe(1);
     const envelope = JSON.parse(stdout);
@@ -340,7 +326,7 @@ describe("runs-wait CLI consumer", () => {
       expect(
         await runsWaitCommand(
           parseArgs(["runs-wait", "--targets-json", '[{"runId":"r"}]', `--${format}`]),
-          format === "json",
+          true,
         ),
       ).toBe(1);
       const envelope = JSON.parse(stdout);
@@ -350,36 +336,6 @@ describe("runs-wait CLI consumer", () => {
       expect(fetch).toHaveBeenCalledOnce();
     },
   );
-
-  it("keeps the logical 1000-row response within 128 KiB in one output line", async () => {
-    const large: RunWaitManyResult = {
-      wakeReason: "attention",
-      attention: Array.from({ length: 1000 }, (_, i) => i),
-      summaries: Array.from({ length: 1000 }, () => ({
-        status: "interrupted",
-        pending: false,
-        token: TOKEN,
-        problem: null,
-      })),
-    };
-    fetch.mockResolvedValue(Response.json(large));
-    expect(
-      await runsWaitCommand(
-        parseArgs([
-          "runs-wait",
-          "--targets-json",
-          JSON.stringify(Array.from({ length: 1000 }, () => ({ runId: "x".repeat(256) }))),
-          "--json-stream",
-        ]),
-        false,
-      ),
-    ).toBe(0);
-    expect(stdout).toBe(`${JSON.stringify(large)}\n`);
-    expect(RunWaitManyResult.parse(JSON.parse(stdout))).toEqual(large);
-    expect(Buffer.byteLength(stdout.trimEnd(), "utf8")).toBe(113_944);
-    expect(Buffer.byteLength(stdout.trimEnd(), "utf8")).toBeLessThanOrEqual(131_072);
-    expect(fetch).toHaveBeenCalledOnce();
-  });
 });
 
 describe("runs-wait registry and flag ownership", () => {

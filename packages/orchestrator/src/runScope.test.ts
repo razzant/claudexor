@@ -1,8 +1,16 @@
-import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { basename, dirname, join } from "node:path";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import {
+  allAlive,
+  allEnded,
+  endIdentified,
+  identify,
+  publishedPid,
+  until,
+  type Identity,
+} from "../../core/src/test-support/process-fixtures.js";
 import {
   HOME_SCOPED_ENV,
   isRunScopeMarkerName,
@@ -16,14 +24,17 @@ import {
 import {
   ConformanceReport,
   HarnessManifest,
-  RunProcessScopeOutcome,
+  type RunProcessScopeOutcome,
+  RuntimeConcurrencyCaps,
   type HarnessRunSpec,
   type ProviderFamily,
 } from "@claudexor/schema";
 import type { ReviewerSpec } from "@claudexor/review";
-import { ArtifactStore } from "@claudexor/artifact-store";
+import { scopeFacts } from "../test-support/process-scope.js";
 import { projectRuntimeDir } from "@claudexor/util";
 import { Orchestrator } from "./orchestrator.js";
+import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
+
 import {
   type RunScopeCustodian,
   createInProcessRunScopeCustodian,
@@ -139,20 +150,39 @@ function markerOf(env: HarnessRunSpec["env"] | undefined): string | undefined {
   return Object.keys(env ?? {}).find((key) => isRunScopeMarkerName(key) && env?.[key] === "1");
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+// The #449 orphan shape: no pipes or group tying it to the harness or gate.
+// If publication fails it still leaves when the fixture goes away.
+const helper =
+  "const fs=require('node:fs');const root=process.argv[1];" +
+  "setInterval(()=>{if(!fs.existsSync(root))process.exit(0)},250);setTimeout(()=>process.exit(0),180000).unref();";
+const detach =
+  "const c=require('node:child_process').spawn(process.execPath,['-e'," +
+  JSON.stringify(helper) +
+  ",process.argv[1]],{detached:true,stdio:'ignore'});c.unref();";
+
+async function leave(spec: HarnessRunSpec, root: string, own: Identity[]) {
+  const script = detach + "console.log('orphan:'+c.pid);";
+  for await (const ev of spawnProcess(process.execPath, ["-e", script, root], {
+    env: spec.env,
+    cwd: spec.cwd,
+  })) {
+    if (ev.type === "stdout" && ev.line.startsWith("orphan:"))
+      own.push(...(await identify([publishedPid(ev.line.slice(7), "harness")])));
   }
+}
+
+function recordAtTerminal(repo: string, runId: string) {
+  const runDir = join(projectRuntimeDir(repo), "runs", runId);
+  return existsSync(join(runDir, "final", "process_scope.yaml")) ? scopeFacts(repo, runDir) : null;
 }
 
 describe("scopedSpecEnv", () => {
   const source = { HOME: "/Users/op", PATH: "/usr/bin" };
   it("adds the marker last and the host facts only for a scoped HOME, never rewriting the patch", () => {
     const marker = mintRunScopeMarker();
-    const scoped = scopedSpecEnv(marker, { HOME: "/tmp/scoped", CODEX_HOME: "/x" }, { source });
+    const base = { HOME: "/tmp/scoped", CODEX_HOME: "/x", [marker]: "overridden" };
+    const scoped = scopedSpecEnv(marker, base, { source });
+    expect(base[marker]).toBe("overridden");
     expect(scoped).toMatchObject({ HOME: "/tmp/scoped", CODEX_HOME: "/x", [marker]: "1" });
     expect(scoped?.[HOME_SCOPED_ENV]).toBe("1");
     const inPlace = scopedSpecEnv(marker, undefined, { source });
@@ -169,14 +199,18 @@ describe("Orchestrator run scope (item 1-2)", () => {
     const seen: HarnessRunSpec["env"][] = [];
     const reviewerSeen: HarnessRunSpec["env"][] = [];
     const calls: string[] = [];
+    let opened: string | undefined;
+    let settled: string | undefined;
     const custodian: RunScopeCustodian = {
       async open(runId) {
         calls.push(`open:${runId}`);
         const { marker } = await inProcessRunScopeCustodian.open(runId);
+        opened = marker;
         return { marker };
       },
       async settle(runId, marker) {
         calls.push(`settle:${runId}`);
+        settled = marker;
         return inProcessRunScopeCustodian.settle(runId, marker);
       },
     };
@@ -195,23 +229,20 @@ describe("Orchestrator run scope (item 1-2)", () => {
     }).run({ repoRoot: repo, prompt: "do it", mode: "agent", harnesses: ["impl"], n: 2 });
     expect(res.lifecycle).toBe("succeeded");
     // Order: open, then every launch, then exactly one settle.
-    expect(calls[0]).toMatch(/^open:/);
-    expect(calls.filter((c) => c === "launch")).toHaveLength(2);
-    expect(calls.filter((c) => c.startsWith("settle:"))).toHaveLength(1);
-    expect(calls.at(-1)).toMatch(/^settle:/);
+    expect(calls).toEqual([`open:${res.runId}`, "launch", "launch", `settle:${res.runId}`]);
     const markers = new Set(seen.map(markerOf));
     expect(markers.size).toBe(1);
     const [marker] = [...markers];
     expect(marker).toBeDefined();
+    expect(marker).toBe(opened);
+    expect(settled).toBe(opened);
     expect(reviewerSeen.length).toBeGreaterThan(0);
     for (const env of reviewerSeen) {
       expect(markerOf(env)).toBe(marker);
       // The reviewer runs under a scoped scratch HOME: it is told so.
       expect(env?.[HOME_SCOPED_ENV]).toBe("1");
     }
-    const factsPath = join(res.runDir, "final", "process_scope.yaml");
-    expect(existsSync(factsPath)).toBe(true);
-    const facts = RunProcessScopeOutcome.parse(new ArtifactStore(repo).readYaml(factsPath));
+    const facts = scopeFacts(repo, res.runDir);
     expect(facts.marker).toBe(marker);
     expect(facts.coverage).toBe("marker");
   }, 60_000);
@@ -233,6 +264,7 @@ describe("Orchestrator run scope (item 1-2)", () => {
       ...recordingImplementer("boom", []),
       // eslint-disable-next-line require-yield
       async *run() {
+        calls.push("boom");
         throw new Error("vendor exploded");
       },
     };
@@ -240,15 +272,16 @@ describe("Orchestrator run scope (item 1-2)", () => {
       registry: new Map([["boom", failing]]),
       runScopes: custodian,
     }).run({ repoRoot: repo, prompt: "do it", mode: "agent", harnesses: ["boom"], n: 1 });
-    expect(res.lifecycle).not.toBe("succeeded");
-    expect(calls).toEqual(["open", "settle"]);
+    expect(res.lifecycle).toBe("failed");
+    expect(res.summary).toContain("vendor exploded");
+    expect(calls).toEqual(["open", "boom", "settle"]);
   }, 60_000);
 
   it.runIf(process.platform !== "win32")(
     "ends a reparented grandchild the harness left behind at the whole-run barrier and records it as ended",
     async () => {
       const repo = await initRepo();
-      let orphan = 0;
+      const own: Identity[] = [];
       const outcomes: ScopeReapOutcome[] = [];
       const custodian: RunScopeCustodian = {
         open: (runId) => inProcessRunScopeCustodian.open(runId),
@@ -258,22 +291,8 @@ describe("Orchestrator run scope (item 1-2)", () => {
           return outcome;
         },
       };
-      // A real harness process (node) that starts a detached node grandchild
-      // carrying the inherited env and exits — the #449 orphan shape with an
-      // env-visible leftover; the platform-binary shape is covered in core by
-      // the capture path, which the daemon index provides.
-      const script =
-        "const {spawn}=require('node:child_process');" +
-        "const c=spawn(process.execPath,['-e','setTimeout(()=>{},600000)'],{detached:true,stdio:'ignore',env:process.env});" +
-        "c.unref();console.log('orphan:'+c.pid);";
       const impl = recordingImplementer("impl", [], async function* (spec) {
-        for await (const ev of spawnProcess(process.execPath, ["-e", script], {
-          env: spec.env,
-          cwd: spec.cwd,
-        })) {
-          if (ev.type === "stdout" && ev.line.startsWith("orphan:"))
-            orphan = Number(ev.line.slice(7));
-        }
+        await leave(spec, repo, own);
         yield;
       });
       try {
@@ -282,23 +301,16 @@ describe("Orchestrator run scope (item 1-2)", () => {
           runScopes: custodian,
         }).run({ repoRoot: repo, prompt: "do it", mode: "agent", harnesses: ["impl"], n: 1 });
         expect(res.lifecycle).toBe("succeeded");
-        expect(orphan).toBeGreaterThan(0);
-        expect(alive(orphan)).toBe(false);
+        expect(own).toHaveLength(1);
+        const orphan = own[0]!.pid;
+        expect(allEnded(own)).toBe(true);
         expect(outcomes).toHaveLength(1);
         expect(outcomes[0]!.ended.map((m) => m.pid)).toContain(orphan);
         expect(outcomes[0]!.settled).toBe(true);
-        const facts = RunProcessScopeOutcome.parse(
-          new ArtifactStore(repo).readYaml(join(res.runDir, "final", "process_scope.yaml")),
-        );
+        const facts = scopeFacts(repo, res.runDir);
         expect(facts.ended.map((m) => m.pid)).toContain(orphan);
       } finally {
-        if (orphan) {
-          try {
-            process.kill(orphan, "SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }
+        await endIdentified(own);
       }
     },
     60_000,
@@ -315,28 +327,28 @@ describe("Orchestrator run scope: deterministic gates", () => {
       const ledger = join(dir, "leftovers.txt");
       // An ordinary configured gate that starts a background server and passes.
       const gate =
-        "const {spawn}=require('node:child_process');" +
-        "const c=spawn(process.execPath,['-e','setTimeout(()=>{},600000)'],{detached:true,stdio:'ignore',env:process.env});" +
-        "c.unref();require('node:fs').appendFileSync(process.argv[1],c.pid+' '+process.cwd()+'\\n');";
+        detach +
+        "require('node:fs').appendFileSync(process.argv[2],JSON.stringify([String(c.pid),process.cwd()])+'\\n');";
+      const own: Identity[] = [];
+      const directories: string[] = [];
       const outcomes: ScopeReapOutcome[] = [];
       const custodian: RunScopeCustodian = {
         open: (runId) => inProcessRunScopeCustodian.open(runId),
         async settle(runId, marker) {
+          const pids = readFileSync(ledger, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => {
+              const [pid, cwd] = JSON.parse(line) as [string, string];
+              directories.push(cwd);
+              return publishedPid(pid, ledger);
+            });
+          own.push(...(await identify(pids)));
           const outcome = await inProcessRunScopeCustodian.settle(runId, marker);
           outcomes.push(outcome);
           return outcome;
         },
       };
-      const leftovers = (): Array<{ pid: number; cwd: string }> =>
-        existsSync(ledger)
-          ? readFileSync(ledger, "utf8")
-              .trim()
-              .split("\n")
-              .map((line) => {
-                const [pid, ...cwd] = line.split(" ");
-                return { pid: Number(pid), cwd: cwd.join(" ") };
-              })
-          : [];
       try {
         const res = await new Orchestrator({
           registry: new Map([["impl", recordingImplementer("impl", [])]]),
@@ -348,27 +360,23 @@ describe("Orchestrator run scope: deterministic gates", () => {
           mode: "agent",
           harnesses: ["impl"],
           n: 2,
-          tests: [{ program: process.execPath, args: ["-e", gate, ledger], envAllowlist: [] }],
+          tests: [{ program: process.execPath, args: ["-e", gate, dir, ledger], envAllowlist: [] }],
         });
         expect(res.lifecycle).toBe("succeeded");
         expect(res.facts.checks).toBe("passed");
-        const left = leftovers();
-        // Two candidate envelopes plus the winner's fresh verify tree.
-        expect(left.length).toBeGreaterThanOrEqual(3);
-        expect(left.some((entry) => entry.cwd.includes("claudexor-verify-"))).toBe(true);
+        // Two distinct candidate envelopes plus the winner's fresh verify tree.
+        const slots = directories.map((path) => basename(dirname(path)));
+        expect(slots).toEqual(
+          expect.arrayContaining(["a01", "a02", expect.stringMatching(/^claudexor-verify-/)]),
+        );
+        expect(new Set(own.map((id) => id.pid)).size).toBe(directories.length);
         expect(outcomes).toHaveLength(1);
-        for (const { pid } of left) {
-          expect(alive(pid)).toBe(false);
+        expect(allEnded(own)).toBe(true);
+        for (const { pid } of own) {
           expect(outcomes[0]!.ended.map((m) => m.pid)).toContain(pid);
         }
       } finally {
-        for (const { pid } of leftovers()) {
-          try {
-            process.kill(pid, "SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }
+        await endIdentified(own);
       }
     },
     60_000,
@@ -433,9 +441,7 @@ describe("Orchestrator run scope: cancel, Windows coverage, concurrency (item 8)
       runScopes: custodian,
     }).run({ repoRoot: repo, prompt: "do it", mode: "agent", harnesses: ["impl"], n: 1 });
     expect(res.lifecycle).toBe("succeeded");
-    const facts = RunProcessScopeOutcome.parse(
-      new ArtifactStore(repo).readYaml(join(res.runDir, "final", "process_scope.yaml")),
-    );
+    const facts = scopeFacts(repo, res.runDir);
     expect(facts).toMatchObject({ coverage: "tree_only", census: "unsupported", settled: false });
   }, 60_000);
 
@@ -444,76 +450,51 @@ describe("Orchestrator run scope: cancel, Windows coverage, concurrency (item 8)
     async () => {
       const repoA = await initRepo();
       const repoB = await initRepo();
-      const script =
-        "const {spawn}=require('node:child_process');" +
-        "const c=spawn(process.execPath,['-e','setTimeout(()=>{},600000)'],{detached:true,stdio:'ignore',env:process.env});" +
-        "c.unref();console.log('orphan:'+c.pid);";
-      let orphanA = 0;
-      let orphanB = 0;
+      const ownA: Identity[] = [];
+      const ownB: Identity[] = [];
       let releaseB!: () => void;
       const aFinished = new Promise<void>((resolve) => (releaseB = resolve));
-      const leave = async (spec: HarnessRunSpec): Promise<number> => {
-        let pid = 0;
-        for await (const ev of spawnProcess(process.execPath, ["-e", script], {
-          env: spec.env,
-          cwd: spec.cwd,
-        })) {
-          if (ev.type === "stdout" && ev.line.startsWith("orphan:")) pid = Number(ev.line.slice(7));
-        }
-        return pid;
-      };
       const implA = recordingImplementer("impl-a", [], async function* (spec) {
-        orphanA = await leave(spec);
+        await leave(spec, repoA, ownA);
+        await until("the second run's helper", () => ownB.length > 0, 30_000);
         yield;
       });
       const implB = recordingImplementer("impl-b", [], async function* (spec) {
-        orphanB = await leave(spec);
+        await leave(spec, repoB, ownB);
         await aFinished; // B outlives A on purpose
         yield;
       });
+      const runA = new Orchestrator({ registry: new Map([["impl-a", implA]]) }).run({
+        repoRoot: repoA,
+        prompt: "a",
+        mode: "agent",
+        harnesses: ["impl-a"],
+        n: 1,
+      });
+      const runB = new Orchestrator({ registry: new Map([["impl-b", implB]]) }).run({
+        repoRoot: repoB,
+        prompt: "b",
+        mode: "agent",
+        harnesses: ["impl-b"],
+        n: 1,
+      });
       try {
-        const runA = new Orchestrator({ registry: new Map([["impl-a", implA]]) }).run({
-          repoRoot: repoA,
-          prompt: "a",
-          mode: "agent",
-          harnesses: ["impl-a"],
-          n: 1,
-        });
-        const runB = new Orchestrator({ registry: new Map([["impl-b", implB]]) }).run({
-          repoRoot: repoB,
-          prompt: "b",
-          mode: "agent",
-          harnesses: ["impl-b"],
-          n: 1,
-        });
         const resA = await runA;
         expect(resA.lifecycle).toBe("succeeded");
-        expect(orphanA).toBeGreaterThan(0);
-        expect(orphanB).toBeGreaterThan(0);
-        // A ended ONLY its own leftover; B's is still the live run's.
-        expect(alive(orphanA)).toBe(false);
-        expect(alive(orphanB)).toBe(true);
+        expect(ownA).toHaveLength(1);
+        expect(ownB).toHaveLength(1);
+        expect(allEnded(ownA)).toBe(true);
+        expect(await allAlive(ownB)).toBe(true);
         releaseB();
         const resB = await runB;
         expect(resB.lifecycle).toBe("succeeded");
-        expect(alive(orphanB)).toBe(false);
-        const factsA = RunProcessScopeOutcome.parse(
-          new ArtifactStore(repoA).readYaml(join(resA.runDir, "final", "process_scope.yaml")),
-        );
-        const factsB = RunProcessScopeOutcome.parse(
-          new ArtifactStore(repoB).readYaml(join(resB.runDir, "final", "process_scope.yaml")),
-        );
-        expect(factsA.ended.map((m) => m.pid)).toEqual([orphanA]);
-        expect(factsB.ended.map((m) => m.pid)).toEqual([orphanB]);
+        expect(allEnded(ownB)).toBe(true);
+        expect(scopeFacts(repoA, resA.runDir).ended.map((m) => m.pid)).toEqual([ownA[0]!.pid]);
+        expect(scopeFacts(repoB, resB.runDir).ended.map((m) => m.pid)).toEqual([ownB[0]!.pid]);
       } finally {
         releaseB();
-        for (const pid of [orphanA, orphanB]) {
-          try {
-            if (pid) process.kill(pid, "SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }
+        await Promise.allSettled([runA, runB]);
+        await endIdentified([...ownA, ...ownB]);
       }
     },
     120_000,
@@ -521,9 +502,17 @@ describe("Orchestrator run scope: cancel, Windows coverage, concurrency (item 8)
 });
 
 describe("Orchestrator run scope: terminal after cleanup (fix round 1 item 3)", () => {
-  it("publishes the run terminal only after the scope is settled and its outcome recorded; survivors never change the verdict", async () => {
+  it("publishes the run terminal only after the scope is settled and its outcome recorded; survivors never change the verdict", async ({
+    onTestFinished,
+  }) => {
+    const authority = new DelegationBudgetAuthority();
+    const wait = vi.spyOn(authority, "waitForChildren");
+    onTestFinished(() => {
+      wait.mockRestore();
+    });
     const repo = await initRepo();
     const observed: { terminalAtSettle: boolean; factsAtSettle: boolean }[] = [];
+    const atTerminal: Array<RunProcessScopeOutcome | null> = [];
     const custodian: RunScopeCustodian = {
       open: (runId) => inProcessRunScopeCustodian.open(runId),
       async settle(runId, marker) {
@@ -543,14 +532,24 @@ describe("Orchestrator run scope: terminal after cleanup (fix round 1 item 3)", 
     const res = await new Orchestrator({
       registry: new Map([["impl", recordingImplementer("impl", [])]]),
       runScopes: custodian,
-    }).run({ repoRoot: repo, prompt: "do it", mode: "agent", harnesses: ["impl"], n: 1 });
+      delegationBudgetAuthority: authority,
+    }).run({
+      onEventPersist(event) {
+        if (event.type === "run.completed") atTerminal.push(recordAtTerminal(repo, event.run_id));
+      },
+      repoRoot: repo,
+      prompt: "do it",
+      mode: "agent",
+      harnesses: ["impl"],
+      n: 1,
+    });
     expect(res.lifecycle).toBe("succeeded");
+    expect(wait).not.toHaveBeenCalled();
     expect(observed).toEqual([{ terminalAtSettle: false, factsAtSettle: false }]);
     const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
     expect(events).toContain('"type":"run.completed"');
-    const facts = RunProcessScopeOutcome.parse(
-      new ArtifactStore(repo).readYaml(join(res.runDir, "final", "process_scope.yaml")),
-    );
+    const facts = scopeFacts(repo, res.runDir);
+    expect(atTerminal).toEqual([facts]);
     expect(facts.settled).toBe(false);
     expect(facts.survivors.map((m) => m.pid)).toEqual([424242]);
   }, 60_000);
@@ -585,33 +584,26 @@ describe("Orchestrator run scope: terminal after cleanup (fix round 1 item 3)", 
   }, 60_000);
 
   it.runIf(process.platform !== "win32")(
-    "a continuation inside one run keeps its helper: attempt 1's leftover is alive during attempt 2 and ended only at the run's end",
+    "keeps the first candidate's helper alive through the next serial candidate and ends it at the barrier",
     async () => {
       const repo = await initRepo();
-      const script =
-        "const {spawn}=require('node:child_process');" +
-        "const c=spawn(process.execPath,['-e','setTimeout(()=>{},600000)'],{detached:true,stdio:'ignore',env:process.env});" +
-        "c.unref();console.log('orphan:'+c.pid);";
-      let orphan = 0;
+      const own: Identity[] = [];
       let aliveDuringSecond: boolean | null = null;
       let attempts = 0;
       const impl = recordingImplementer("impl", [], async function* (spec) {
         attempts += 1;
         if (attempts === 1) {
-          for await (const ev of spawnProcess(process.execPath, ["-e", script], {
-            env: spec.env,
-            cwd: spec.cwd,
-          })) {
-            if (ev.type === "stdout" && ev.line.startsWith("orphan:"))
-              orphan = Number(ev.line.slice(7));
-          }
+          await leave(spec, repo, own);
         } else {
-          aliveDuringSecond = alive(orphan);
+          aliveDuringSecond = own.length === 1 && (await allAlive(own));
         }
         yield;
       });
       try {
-        const res = await new Orchestrator({ registry: new Map([["impl", impl]]) }).run({
+        const res = await new Orchestrator({
+          registry: new Map([["impl", impl]]),
+          runtimeConcurrencyCaps: RuntimeConcurrencyCaps.parse({ max_parallel_candidates: 1 }),
+        }).run({
           repoRoot: repo,
           prompt: "do it",
           mode: "agent",
@@ -620,17 +612,12 @@ describe("Orchestrator run scope: terminal after cleanup (fix round 1 item 3)", 
         });
         expect(res.lifecycle).toBe("succeeded");
         expect(attempts).toBe(2);
-        expect(orphan).toBeGreaterThan(0);
+        expect(own).toHaveLength(1);
         expect(aliveDuringSecond).toBe(true);
-        expect(alive(orphan)).toBe(false);
+        expect(allEnded(own)).toBe(true);
+        expect(scopeFacts(repo, res.runDir).ended.map((m) => m.pid)).toContain(own[0]!.pid);
       } finally {
-        if (orphan) {
-          try {
-            process.kill(orphan, "SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }
+        await endIdentified(own);
       }
     },
     90_000,
@@ -641,6 +628,7 @@ describe("fix round 2: barrier finally and frozen cancellation", () => {
   it("records the scope before the typed failure a delegated child-drain rejection becomes (item 4)", async () => {
     const repo = await initRepo();
     const trace: string[] = [];
+    const failures: Array<{ payload: unknown; record: RunProcessScopeOutcome | null }> = [];
     const custodian: RunScopeCustodian = {
       open: (runId) => inProcessRunScopeCustodian.open(runId),
       async settle(runId, marker) {
@@ -671,13 +659,34 @@ describe("fix round 2: barrier finally and frozen cancellation", () => {
       registry: new Map([["impl", recordingImplementer("impl", [])]]),
       runScopes: custodian,
       delegationBudgetAuthority: authority,
-    }).run({ repoRoot: repo, prompt: "do it", mode: "agent", harnesses: ["impl"], n: 1 });
+    }).run({
+      onEventPersist(event) {
+        if (event.type === "run.failed") {
+          trace.push(event.type);
+          failures.push({ payload: event.payload, record: recordAtTerminal(repo, event.run_id) });
+        }
+      },
+      repoRoot: repo,
+      prompt: "do it",
+      mode: "agent",
+      harnesses: ["impl"],
+      n: 1,
+    });
     // The drain failure keeps its typed verdict; custody settled BEFORE it was published.
     expect(res.lifecycle).toBe("failed");
-    expect(trace.indexOf("drain-reject")).toBeLessThan(trace.indexOf("settle:terminal=false"));
-    expect(trace.filter((t) => t.startsWith("settle:"))).toEqual(["settle:terminal=false"]);
-    expect(trace.indexOf("released")).toBeGreaterThan(trace.indexOf("settle:terminal=false"));
-    expect(existsSync(join(res.runDir, "final", "process_scope.yaml"))).toBe(true);
+    expect(trace).toEqual([
+      "drain-begin",
+      "drain-reject",
+      "settle:terminal=false",
+      "run.failed",
+      "released",
+    ]);
+    expect(failures).toMatchObject([
+      {
+        payload: { phase: "delegation_drain", error: drainError.message },
+        record: scopeFacts(repo, res.runDir),
+      },
+    ]);
     const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
     expect(events).toContain('"type":"run.failed"');
     expect(events).toContain("delegation_drain");
@@ -689,17 +698,20 @@ describe("fix round 2: barrier finally and frozen cancellation", () => {
       calls.push(opts);
       return failedScopeOutcome("fake");
     });
-    const before = Date.now();
-    const { marker } = await custodian.open("run-1");
-    await custodian.settle("run-1", marker);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.marker).toBe(marker);
-    const openedAt = Date.parse(calls[0]?.scopeStartAt ?? "");
-    expect(openedAt).toBeGreaterThanOrEqual(before - 1);
-    expect(openedAt).toBeLessThanOrEqual(Date.now());
-    // A marker this custodian never opened has no opening time: full census.
-    await custodian.settle("run-x", mintRunScopeMarker());
-    expect(calls[1]?.scopeStartAt).toBeNull();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const opened = "2026-08-01T01:02:03.000Z";
+      vi.setSystemTime(new Date(opened));
+      const { marker } = await custodian.open("run-1");
+      vi.setSystemTime(new Date("2026-08-01T02:02:03.000Z"));
+      await custodian.settle("run-1", marker);
+      expect(calls).toMatchObject([{ marker, scopeStartAt: opened }]);
+      // A marker this custodian never opened has no opening time: full census.
+      await custodian.settle("run-x", mintRunScopeMarker());
+      expect(calls[1]?.scopeStartAt).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("an abort that arrives DURING the settlement barrier does not turn a completed run into cancelled (item 9)", async () => {
@@ -723,6 +735,8 @@ describe("fix round 2: barrier finally and frozen cancellation", () => {
       n: 1,
       signal: controller.signal,
     });
+    expect(controller.signal.aborted).toBe(true);
+    expect(controller.signal.reason).toBe("host_cancelled");
     expect(res.lifecycle).toBe("succeeded");
     const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
     expect(events).toContain('"type":"run.completed"');
@@ -747,6 +761,3 @@ describe("fix round 2: barrier finally and frozen cancellation", () => {
     expect(cancelled.lifecycle).toBe("cancelled");
   }, 90_000);
 });
-
-// Keep `spawn` referenced for the platform-binary shape documented above.
-void spawn;

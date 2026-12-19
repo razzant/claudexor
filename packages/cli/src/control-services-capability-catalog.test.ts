@@ -3,11 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { globalConfigPath } from "@claudexor/config";
-import {
-  CATALOG_HOLD_MS,
-  STATUS_PROJECTION_TTL_MS,
-  invalidateStatusProjections,
-} from "./status-projection-cache.js";
+import { CATALOG_HOLD_MS, STATUS_PROJECTION_TTL_MS } from "./status-projection-cache.js";
 
 /** Counts catalog sweeps; each one names itself in `generatedAt`. */
 const catalog = vi.hoisted(() => {
@@ -119,8 +115,8 @@ describe("GET /v2/agent-capabilities rides the status-projection cache", () => {
     expect(await generated(svc.agentCapabilities())).toBe("sweep-2");
     expect(await generated(svc.agentCapabilities())).toBe("sweep-2");
 
-    // Login, logout and profile/secret mutations invalidate every projection.
-    invalidateStatusProjections();
+    // A real credential write must invalidate the catalog even if the config is unchanged.
+    await svc.setSecret({ name: "openai:solo", value: "test value" });
     expect(await generated(svc.agentCapabilities())).toBe("sweep-3");
     expect(catalog.build).toHaveBeenCalledTimes(3);
 
@@ -130,7 +126,7 @@ describe("GET /v2/agent-capabilities rides the status-projection cache", () => {
     writeFileSync(globalConfigPath(), "harnesses: {}\n# changed\n");
     expect(await generated(svc.agentCapabilities())).toBe("sweep-4");
     now += STATUS_PROJECTION_TTL_MS;
-    invalidateStatusProjections();
+    await svc.deleteSecret("openai:solo");
     expect(await generated(svc.agentCapabilities())).toBe("sweep-5");
   });
 });

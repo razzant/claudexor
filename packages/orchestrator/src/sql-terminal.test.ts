@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { appendLine } from "@claudexor/util";
 import {
+  RunFacts,
   RunTelemetry,
   SCHEMA_VERSION,
   TaskContract,
@@ -108,7 +109,20 @@ describe("orchestrator terminal persistence port", () => {
       });
       expect(result.lifecycle).toBe("failed");
       expect(seen).toHaveLength(1);
-      expect(seen[0]!.telemetry?.run_facts).toBeNull();
+      const { event, telemetry } = seen[0]!;
+      expect(event.type).toBe("run.failed");
+      expect(RunFacts.parse(event.payload.run_facts)).toMatchObject({
+        run_id: "run",
+        task_id: "task",
+        mode: "agent",
+        outcome,
+      });
+      expect(telemetry).toMatchObject({
+        run_id: "run",
+        task_id: "task",
+        mode: "agent",
+        run_facts: null,
+      });
       const events = readFileSync(paths.eventsPath, "utf8")
         .trim()
         .split("\n")

@@ -44,8 +44,12 @@ describe("the delivery-state overlay", () => {
     markRunTaken(record, "captured_result");
     const takenAt = state().takenAt;
     expect(takenAt).toEqual(expect.any(String));
-    markRunApplyState(record, "applied_review_blocked");
-    expect(state()).toMatchObject({ takenAt, takenReason: "captured_result" });
+    markRunApplyState(record, "reverted");
+    expect(state()).toMatchObject({
+      applyState: "reverted",
+      takenAt,
+      takenReason: "captured_result",
+    });
   });
 
   it("a first write with nothing to say carries the work product's anchor", () => {
@@ -81,9 +85,16 @@ describe("the delivery-state overlay", () => {
   it("a later write with nothing to say keeps the explicit null", () => {
     const record = run();
     markRunApplyState(record, "applied_review_blocked", undefined, false, null);
-    markRunApplyState(record, "applied_review_blocked");
-    expect(stateOf({ runDir: dirOf(record) }).revertAnchorId).toBeNull();
-    expect(controlRunResult(record).revertAnchorId).toBeNull();
+    markRunApplyState(record, "applied");
+    expect(stateOf({ runDir: dirOf(record) })).toMatchObject({
+      applyState: "applied",
+      revertAnchorId: null,
+    });
+    expect(controlRunResult(record)).toMatchObject({
+      applyState: "applied",
+      revertAnchorId: null,
+      revertable: false,
+    });
   });
 
   it("a state file that never named an anchor still reads the work product's", () => {

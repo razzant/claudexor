@@ -30,6 +30,7 @@ describe("pending interaction projection", () => {
       pendingInteractions: [pending],
     };
     const result = projectRunInteractions("job-1", detail);
+    expect(() => projectRunInteractions("run-1", {})).toThrow(/identity does not match/);
     expect(result).toMatchObject({
       runId: "run-1",
       summary: "1 pending interaction(s) for run run-1",

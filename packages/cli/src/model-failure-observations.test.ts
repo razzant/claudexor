@@ -3,10 +3,15 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ReadableStream } from "node:stream/web";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { afterEachClosed } from "./test-support/after-each-closed.js";
+import { updateGlobalConfig } from "@claudexor/config";
+import { noProjectRepoRoot } from "@claudexor/util";
+import { accountPoolsProjection } from "./accounts-projection.js";
 import type { ModelAdapter } from "@claudexor/core";
 import {
   AccountObservationLedger,
+  createAccountEvidence,
   CredentialUnusableLedger,
   DaemonClient,
   DaemonServer,
@@ -32,9 +37,12 @@ import { createModelServices } from "./model-services.js";
 const cleanups: Array<() => Promise<void>> = [];
 const removals: string[] = [];
 
-afterEach(async () => {
+afterEachClosed(async () => {
+  const owned = removals.splice(0);
   for (const close of cleanups.splice(0).reverse()) await close();
-  for (const dir of removals.splice(0)) rmSync(dir, { recursive: true, force: true });
+  return () => {
+    for (const dir of owned) rmSync(dir, { recursive: true, force: true });
+  };
 });
 
 function sseResponse(payload: unknown): Response {
@@ -215,6 +223,8 @@ async function setup(args: {
   };
 
   return {
+    cfg,
+    probe,
     root,
     quota,
     observations,
@@ -277,11 +287,11 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
         headers: { "retry-after": "364", "retry-after-ms": "364000" },
       },
     };
-    const overloadIds = new Set(["chatgptpro1_anton", "chatgptpro1_valentin"]);
+    const overloadIds = new Set(["alias-a", "alias-b"]);
     const f = await setup({
       profiles: [
-        { id: "chatgptpro1_anton", fingerprint: "02dc839732aa" },
-        { id: "chatgptpro1_valentin", fingerprint: "02dc839732aa" },
+        { id: "alias-a", fingerprint: "0123456789ab" },
+        { id: "alias-b", fingerprint: "0123456789ab" },
         { id: "gptpro8", fingerprint: "fp-gptpro8" },
       ],
       onInvoke: async (profileId, fingerprint) => {
@@ -303,10 +313,10 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
       },
     });
     // Pre-seed known alias fingerprint as local store seeding does on real installs.
-    f.observations.noteFingerprint("codex", "chatgptpro1_anton", "02dc839732aa");
-    f.observations.noteFingerprint("codex", "chatgptpro1_valentin", "02dc839732aa");
+    f.observations.noteFingerprint("codex", "alias-a", "0123456789ab");
+    f.observations.noteFingerprint("codex", "alias-b", "0123456789ab");
 
-    // 1. First Auto call picks lexical-first chatgptpro1_anton and hits SSE overload.
+    // 1. First Auto call picks lexical-first alias-a and hits SSE overload.
     const first = await f.run();
     expect(first.state).toBe("failed");
     expect(first.problem?.code).toBe("provider_failed");
@@ -324,18 +334,40 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
     expect(f.quota.read().snapshots).toEqual([]);
     expect(f.observations.liveOverloads()).toMatchObject([
       {
-        profile_id: "chatgptpro1_anton",
-        account_fingerprint: "02dc839732aa",
+        profile_id: "alias-a",
+        account_fingerprint: "0123456789ab",
         cause: "overload",
         expires_at: new Date(f.clock.now + 364_000).toISOString(),
       },
     ]);
+    updateGlobalConfig((cfg) => ({ ...cfg, credential_profiles: f.profiles }));
+    const evidence = ControlAccountRoutingEvidenceResponse.parse(
+      await f.routingEvidence({ observations: true }),
+    );
+    expect(evidence.overloads).toMatchObject([
+      {
+        harness_id: "codex",
+        profile_id: "alias-a",
+        requested_model: "gpt-6.2-sol",
+        account_fingerprint: "0123456789ab",
+        cause: "overload",
+        observed_at: new Date(f.clock.now).toISOString(),
+        expires_at: new Date(f.clock.now + 364_000).toISOString(),
+      },
+    ]);
+    expect(evidence.duplicateIdentities).toEqual([
+      {
+        harness_id: "codex",
+        account_fingerprint: "0123456789ab",
+        profile_ids: ["alias-a", "alias-b"],
+      },
+    ]);
 
-    // 2. Second Auto call skips BOTH chatgptpro1_anton AND its alias chatgptpro1_valentin,
+    // 2. Second Auto call skips BOTH alias-a AND its alias alias-b,
     //    landing directly on clean sibling gptpro8!
     const second = await f.run();
     expect(second.state).toBe("succeeded");
-    expect(f.dispatchedProfiles).toEqual(["chatgptpro1_anton", "gptpro8"]);
+    expect(f.dispatchedProfiles).toEqual(["alias-a", "gptpro8"]);
 
     // 3. When gptpro8 also overloads, otherCleanAccountsAvailable becomes false,
     //    and the pool STILL never exhausts (ordering-only!).
@@ -353,8 +385,8 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
     overloadIds.clear();
     const fourth = await f.run();
     expect(fourth.state).toBe("succeeded");
-    expect(fourth.dispatch.route?.credentialProfileId).toBe("chatgptpro1_anton");
-    // Service on chatgptpro1_anton immediately clears its overload mark.
+    expect(fourth.dispatch.route?.credentialProfileId).toBe("alias-a");
+    // Service on alias-a immediately clears its overload mark.
     expect(f.observations.liveOverloads().map((o) => o.profile_id)).toEqual(["gptpro8"]);
   });
 
@@ -502,131 +534,92 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
     expect(f.quota.read().snapshots).toHaveLength(1);
   });
 
-  it("validates ControlAccountRoutingEvidenceResponse with overloads and duplicateIdentities", () => {
-    const parsed = ControlAccountRoutingEvidenceResponse.parse({
-      refusals: [],
-      lastService: [],
-      overloads: [
-        {
-          harness_id: "codex",
-          profile_id: "chatgptpro1_anton",
-          requested_model: "gpt-6.2-sol",
-          account_fingerprint: "02dc839732aa",
-          cause: "overload",
-          observed_at: "2026-12-10T18:00:00.000Z",
-          expires_at: "2026-12-10T18:06:04.000Z",
-        },
-      ],
-      duplicateIdentities: [
-        {
-          harness_id: "codex",
-          account_fingerprint: "02dc839732aa",
-          profile_ids: ["chatgptpro1_anton", "chatgptpro1_valentin"],
-        },
-      ],
-    });
-    expect(parsed.overloads).toHaveLength(1);
-    expect(parsed.duplicateIdentities).toHaveLength(1);
-  });
-
-  it("omits otherCleanAccountsAvailable when sibling probe fails and does not demote string_above_max_length", async () => {
-    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-mfo-edge-")));
-    const sql = await sqlFixture(root);
-    const quota = new QuotaRegistry(sql.graph.globalEvents);
-    const unusable = new CredentialUnusableLedger();
-    const clock = { now: Date.now() };
-    const observations = new AccountObservationLedger(
-      () => new Date(clock.now),
-      () => false,
-      unusable.credentials,
-    );
-    const capabilities = new ModelCapabilityLedger(unusable.credentials, () => clock.now);
-    const profiles = ["a", "b"].map((id) =>
-      CredentialProfile.parse({
-        profile_id: id,
-        harness_id: "codex",
-        display_name: id,
-        credential_kind: "config_dir_login",
-        isolation_locator: join(root, id),
-      }),
-    );
-    const cfg = GlobalConfig.parse({ credential_profiles: profiles });
-    const { otherCleanAccountsAvailable } = await import("./model-clean-sibling.js");
-    const indeterminate = await otherCleanAccountsAvailable({
-      harnessId: "codex",
-      model: "gpt-6.2-sol",
-      currentProfileId: "a",
-      currentFingerprint: "fp-a",
-      config: () => cfg,
-      probe: async () => {
-        throw new Error("transient login CLI timeout");
-      },
-      readQuota: () => ({ ...quota.read(), honored: unusable.honored() }),
-      readUnusable: () => unusable.live(),
-      capabilities,
-      observations,
-      signal: new AbortController().signal,
-    });
-    expect(indeterminate).toBeUndefined();
-    await sql.close();
-    rmSync(root, { recursive: true, force: true });
-
-    // HTTP 400 string_above_max_length (no param) must NOT demote account or offer retryOnOtherAccount.
+  it("omits sibling availability if the overload probe cannot establish readiness", async () => {
     const f = await setup({
       profiles: [
         { id: "a", fingerprint: "fp-a" },
         { id: "b", fingerprint: "fp-b" },
       ],
-      onInvoke: async (profileId, fingerprint) => ({
-        ...okResult(profileId, fingerprint),
-        outcome: "failed",
-        message: null,
-        route: {
-          source: "codex",
-          credentialProfileId: profileId,
-          accountFingerprint: fingerprint,
-          model: null,
-        },
-        problem: providerProblem(
-          400,
-          { error: { code: "string_above_max_length", headers: { "retry-after-ms": "60000" } } },
-          undefined,
-          f.clock.now,
-        ),
-      }),
+      onInvoke: async (id, fp) => {
+        f.probe.mockClear().mockRejectedValue(new Error("transient login CLI timeout"));
+        return {
+          ...okResult(id, fp),
+          outcome: "failed",
+          message: null,
+          problem: providerProblem(503, { error: { code: "server_is_overloaded" } }),
+        };
+      },
+    });
+    const result = await f.run({ mode: "auto", preferredProfileId: "a" });
+    expect(f.dispatchedProfiles).toEqual(["a"]);
+    expect(f.probe.mock.calls.map(([p]) => p.profile_id)).toEqual(["b"]);
+    const failure = result.problem?.context.failure;
+    expect(failure).toMatchObject({ cause: "overload" });
+    expect(failure).not.toHaveProperty("otherCleanAccountsAvailable");
+  });
+
+  it("keeps string_above_max_length distinct from another 400 before generation", async () => {
+    let code = "string_above_max_length";
+    const f = await setup({
+      profiles: [
+        { id: "a", fingerprint: "fp-a" },
+        { id: "b", fingerprint: "fp-b" },
+      ],
+      onInvoke: async (id, fp) => {
+        const base = okResult(id, fp);
+        return {
+          ...base,
+          outcome: "failed",
+          message: null,
+          usage: { ...base.usage, output_tokens: 0, reasoning_tokens: 0 },
+          route: { ...base.route, model: null },
+          problem: providerProblem(
+            400,
+            { error: { code, headers: { "retry-after-ms": "60000" } } },
+            undefined,
+            f.clock.now,
+          ),
+        };
+      },
     });
     const failed = await f.run();
     expect(failed.problem?.context.failure).toMatchObject({
       cause: "context_overflow",
       scope: "request",
+      generation: "not_started",
     });
-    expect(failed.problem?.context.retryOnOtherAccount).toBeUndefined();
+    expect(failed.problem?.context).not.toHaveProperty("retryOnOtherAccount");
     expect(f.observations.liveRefusals()).toEqual([]);
     expect(f.quota.read().snapshots).toEqual([]);
+    code = "invalid_request";
+    const refused = await f.run();
+    expect(refused.problem?.context).toMatchObject({ httpStatus: 400, retryOnOtherAccount: true });
+    expect(f.observations.liveRefusals()).toMatchObject([{ profile_id: "a" }]);
   });
 
   it("keeps Orchestrator preProgressPoolEvidence aligned with next_up under server overload and alias marks", async () => {
     const { preProgressPoolEvidence } =
       await import("../../orchestrator/src/pre-progress-refusal.js");
     const { selectFromAccountPool } = await import("@claudexor/orchestrator");
-    const observations = new AccountObservationLedger();
-    const profiles = ["chatgptpro1_anton", "chatgptpro1_valentin", "gptpro8"].map((id) =>
+    const accounts = createAccountEvidence();
+    const { observations } = accounts;
+    const profiles = ["alias-a", "alias-b", "gptpro8"].map((id) =>
       CredentialProfile.parse({
         profile_id: id,
         harness_id: "codex",
         display_name: id,
         credential_kind: "config_dir_login",
-        isolation_locator: `/tmp/cx-parity-${id}`,
+        isolation_locator: join(process.env.CLAUDEXOR_CONFIG_DIR!, id),
       }),
     );
-    observations.noteFingerprint("codex", "chatgptpro1_anton", "02dc839732aa");
-    observations.noteFingerprint("codex", "chatgptpro1_valentin", "02dc839732aa");
+    observations.noteFingerprint("codex", "alias-a", "0123456789ab");
+    observations.noteFingerprint("codex", "alias-b", "0123456789ab");
     observations.noteFingerprint("codex", "gptpro8", "fp-8");
     observations.recordServerFailure({
       harness_id: "codex",
-      profile_id: "chatgptpro1_anton",
+      profile_id: "alias-a",
       requested_model: "gpt-6.2-sol",
-      account_fingerprint: "02dc839732aa",
+      account_fingerprint: "0123456789ab",
       cause: "overload",
       retry_after_ms: 364_000,
     });
@@ -649,6 +642,33 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
     });
     expect(pool.outcome).toBe("selected");
     if (pool.outcome === "selected") expect(pool.candidate.profile.profile_id).toBe("gptpro8");
+    updateGlobalConfig((cfg) => ({
+      ...cfg,
+      credential_profiles: profiles,
+      harnesses: {
+        ...cfg.harnesses,
+        codex: { ...cfg.harnesses.codex, default_model: "gpt-6.2-sol" },
+      },
+    }));
+    const pools = await accountPoolsProjection(noProjectRepoRoot(), accounts, [], {
+      statuses: [],
+      profiles: profiles.map((profile) => ({
+        profile,
+        status: {
+          harness_id: "codex",
+          profile_id: profile.profile_id,
+          availability: "available",
+          verification: "passed",
+          verification_source: "local_store",
+          detail: "fixture",
+          last_verified_at: null,
+        },
+      })),
+    });
+    expect(pools.find((p) => p.harness_id === "codex")?.next_up).toEqual({
+      kind: "profile",
+      profileId: "gptpro8",
+    });
   });
 
   it("retains a marked bound account outside rotation_eligible and prefers the exact bound alias when no distinct clean sibling exists", async () => {
@@ -698,19 +718,29 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
     expect(bound.dispatch.route?.credentialProfileId).toBe("z");
 
     // 2. Restricted rotation_eligible=[b] where b is logged out and a is ready+marked: a still serves.
-    const { resolveWithBoundFallback } = await import("./model-clean-sibling.js");
-    const fallback = await resolveWithBoundFallback({
-      account: { mode: "auto", preferredProfileId: "a" },
-      boundId: null,
-      excluded: new Set(),
-      signal: new AbortController().signal,
-      isPoolExhausted: (err) => (err as { code?: string }).code === "credential_pool_exhausted",
-      run: async (id) => {
-        if (id === null)
-          throw Object.assign(new Error("exhausted"), { code: "credential_pool_exhausted" });
-        return f.profiles[0]!;
-      },
+    const restricted = await setup({
+      profiles: [
+        { id: "a", fingerprint: "fp-a" },
+        { id: "b", fingerprint: "fp-b", ready: false },
+      ],
+      onInvoke: async (id, fp) => okResult(id, fp),
     });
-    expect(fallback?.profile_id).toBe("a");
+    restricted.cfg.harnesses.codex = GlobalConfig.parse({
+      harnesses: { codex: { profile_policy: { rotation_eligible: ["b"] } } },
+    }).harnesses.codex!;
+    restricted.observations.recordServerFailure({
+      harness_id: "codex",
+      profile_id: "a",
+      requested_model: "gpt-6.2-sol",
+      account_fingerprint: "fp-a",
+      cause: "overload",
+      retry_after_ms: 120_000,
+    });
+    const exhausted = await restricted.run();
+    expect(exhausted.problem?.code).toBe("credential_pool_exhausted");
+    expect(restricted.dispatchedProfiles).toEqual([]);
+    const fallback = await restricted.run({ mode: "auto", preferredProfileId: "a" });
+    expect(fallback.state).toBe("succeeded");
+    expect(restricted.dispatchedProfiles).toEqual(["a"]);
   });
 });

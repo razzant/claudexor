@@ -24,8 +24,7 @@ function baseline() {
 }
 it("refuses the lifecycle owner's available line-capture drain fact at exact Git and plain consumers", async () => {
   const root = baseline();
-  // This is runCapture's real additive result shape. Raw does not produce drain
-  // on this base; the consumer must still refuse if its capture supplies it.
+  // Even a successful exit cannot make a truncated stream complete.
   vi.mocked(runCaptureRaw).mockResolvedValue({
     code: 0,
     signal: null,
@@ -51,6 +50,7 @@ it("retains typed stderr overflow and its independent cleanup cause through the 
   });
   vi.mocked(runCaptureRaw).mockRejectedValue(error);
   const result = await capturePlainDiff(join(root, "base"), root, null);
+  expect(result).toMatchObject({ captureIncomplete: true, diff: "" });
   expect(captureFailureEvidence(result.captureFailure)).toMatchObject({
     code: "capture_output_exceeded",
     stream: "stderr",
@@ -63,16 +63,22 @@ it("retains spawn errors and failed diff stderr instead of reporting an empty cl
   vi.mocked(runCaptureRaw).mockRejectedValueOnce(
     Object.assign(new Error("spawn diff ENOENT"), { code: "ENOENT" }),
   );
-  expect(
-    captureFailureEvidence((await capturePlainDiff(join(root, "base"), root, null)).captureFailure),
-  ).toMatchObject({ code: "capture_failed", causeCode: "ENOENT" });
+  const missing = await capturePlainDiff(join(root, "base"), root, null);
+  expect(missing).toMatchObject({ captureIncomplete: true, diff: "" });
+  expect(captureFailureEvidence(missing.captureFailure)).toMatchObject({
+    code: "capture_failed",
+    causeCode: "ENOENT",
+  });
   vi.mocked(runCaptureRaw).mockResolvedValue({
     code: 2,
     signal: null,
     stdout: "",
     stderr: "unreadable file",
   });
-  expect(
-    captureFailureEvidence((await capturePlainDiff(join(root, "base"), root, null)).captureFailure),
-  ).toMatchObject({ code: "capture_failed", message: expect.stringContaining("unreadable file") });
+  const unreadable = await capturePlainDiff(join(root, "base"), root, null);
+  expect(unreadable).toMatchObject({ captureIncomplete: true, diff: "" });
+  expect(captureFailureEvidence(unreadable.captureFailure)).toMatchObject({
+    code: "capture_failed",
+    message: expect.stringContaining("unreadable file"),
+  });
 });

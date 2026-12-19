@@ -13,6 +13,7 @@ import {
 // The release-tooling mirror. A test may import scripts/lib (excluded from the
 // production build); production src never does.
 import {
+  canonicalJson as releaseJson,
   runtimeManifestSigningBytes as mjsSigningBytes,
   signRuntimeManifest as mjsSign,
   verifyRuntimeManifest as mjsVerify,
@@ -65,30 +66,35 @@ describe("runtime-update manifest verify (fail-closed)", () => {
     expect(v.reasons.join(" ")).toContain("pinned runtime-update authority");
   });
 
-  it("refuses a retargeted archiveName", () => {
-    const bad = { ...VALID, archiveName: "claudexor-runtime-9.9.9.tar.gz" };
-    expect(verifyRuntimeManifest(bad, TEST_AUTHORITY).ok).toBe(false);
-  });
-
-  it("refuses a redirected archiveUrl (D-2 URL binding)", () => {
-    const bad = { ...VALID, archiveUrl: "https://evil.example/x.tar.gz" };
-    const v = verifyRuntimeManifest(bad, TEST_AUTHORITY);
-    expect(v.ok).toBe(false);
-    // Either the URL-binding shape check OR the broken signature refuses it.
-    expect(v.reasons.length).toBeGreaterThan(0);
-  });
-
   it("refuses unsigned extension fields across both verifier implementations", () => {
     const widened = { ...VALID, mirrorUrl: "https://evil.example/runtime.tar.gz" };
     expect(verifyRuntimeManifest(widened, TEST_AUTHORITY).ok).toBe(false);
     expect(mjsVerify(widened, TEST_AUTHORITY).ok).toBe(false);
   });
 
-  it("refuses a wrong schemaVersion / bad buildSha / missing signature", () => {
-    expect(verifyRuntimeManifest({ ...VALID, schemaVersion: 2 }, TEST_AUTHORITY).ok).toBe(false);
-    expect(verifyRuntimeManifest({ ...VALID, buildSha: "unknown" }, TEST_AUTHORITY).ok).toBe(false);
-    expect(verifyRuntimeManifest({ ...VALID, signature: "" }, TEST_AUTHORITY).ok).toBe(false);
-    expect(verifyRuntimeManifest(null, TEST_AUTHORITY).ok).toBe(false);
+  const { signature: _signature, ...unsigned } = VALID;
+  it.each([
+    [
+      "archiveName",
+      { ...VALID, archiveName: "claudexor-runtime-9.9.9.tar.gz" },
+      `archiveName must be ${VALID.archiveName}`,
+    ],
+    [
+      "archiveUrl",
+      { ...VALID, archiveUrl: "https://evil.example/x.tar.gz" },
+      `archiveUrl must be ${VALID.archiveUrl}`,
+    ],
+    ["schemaVersion", { ...VALID, schemaVersion: 2 }, "schemaVersion must be"],
+    ["buildSha", { ...VALID, buildSha: "unknown" }, "buildSha must be"],
+    ["empty signature", { ...VALID, signature: "" }, "signature is invalid"],
+    ["missing signature", unsigned, "signature is missing"],
+    ["non-object", null, "manifest is not an object"],
+  ] as const)("rejects the malformed %s for its own reason", (_field, input, reason) => {
+    for (const verify of [verifyRuntimeManifest, mjsVerify]) {
+      const result = verify(input, TEST_AUTHORITY);
+      expect(result.ok).toBe(false);
+      expect(result.reasons).toContainEqual(expect.stringContaining(reason));
+    }
   });
 });
 
@@ -97,6 +103,10 @@ describe("monotonic anti-replay", () => {
     expect(isMonotonicRuntimeUpgrade("3.4.0", ["3.0.0", "3.1.0"])).toBe(true);
     expect(isMonotonicRuntimeUpgrade("3.4.0", ["3.4.0"])).toBe(false);
     expect(isMonotonicRuntimeUpgrade("3.4.0", ["3.9.0"])).toBe(false);
+    for (const floor of ["3.4.0", "3.9.0"]) {
+      expect(isMonotonicRuntimeUpgrade("3.4.0", ["3.0.0", floor])).toBe(false);
+      expect(isMonotonicRuntimeUpgrade("3.4.0", [floor, "3.0.0"])).toBe(false);
+    }
   });
 });
 
@@ -133,7 +143,9 @@ describe("TS ↔ release-tooling (mjs) parity", () => {
 
   it("canonicalJson matches across a nested value", () => {
     const v = { b: 1, a: [3, { z: 1, y: 2 }], c: null };
-    expect(canonicalJson(v)).toBe('{"a":[3,{"y":2,"z":1}],"b":1,"c":null}');
+    const expected = '{"a":[3,{"y":2,"z":1}],"b":1,"c":null}';
+    expect(canonicalJson(v)).toBe(expected);
+    expect(releaseJson(v)).toBe(expected);
   });
 });
 

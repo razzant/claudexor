@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { isolatedCloneAdd, stashCreate } from "./git.js";
+import { holdsObject } from "../test-support/git.js";
 
 // #501: `git clone --shared` lists the source's objects as an alternate only for
 // a full source. From a shallow one Git silently makes a transport clone of what
@@ -37,8 +38,6 @@ const git = (repo: string, args: string[]) =>
   execFileSync("git", ["-C", repo, ...args], { env: ENV })
     .toString("utf8")
     .trim();
-const holds = (args: string[], oid: string) =>
-  spawnSync("git", [...args, "cat-file", "-e", oid], { env: ENV }).status === 0;
 const same = (a: string, b: string) => realpathSync(a) === realpathSync(b);
 const digest = (path: string) =>
   existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : null;
@@ -133,8 +132,9 @@ describe("isolatedCloneAdd keeps its source as an object alternate (#501)", () =
     git(clone, ["add", "-A"]);
     git(clone, ["commit", "-qm", "private"]);
     for (const oid of [probe, git(clone, ["rev-parse", "HEAD"])]) {
-      expect(holds(["-C", source], oid)).toBe(false);
-      expect(holds(["--git-dir", join(w.root, "store.git")], oid)).toBe(false);
+      expect(holdsObject(clone, oid)).toBe(true);
+      expect(holdsObject(source, oid)).toBe(false);
+      expect(holdsObject(join(w.root, "store.git"), oid)).toBe(false);
     }
     expect(sourceState(source)).toEqual(before);
   });
@@ -151,37 +151,25 @@ describe("isolatedCloneAdd keeps its source as an object alternate (#501)", () =
     expect(alternatesOf(clone).map((line) => same(line, join(gitDir, "objects")))).toEqual([true]);
   });
 
-  it("a full source keeps the one alternate Git itself writes", async () => {
-    const w = world();
-    const source = join(w.root, "full");
-    git(w.root, ["clone", "-q", w.upstream, source]);
-    const snapshot = await dirtySnapshot(source);
-    const before = sourceState(source);
-    const clone = await cloneOf(source, snapshot, w.store);
+  it.each(["main", "linked"])(
+    "a full %s worktree lends the common object directory as the first alternate",
+    async (kind) => {
+      const w = world();
+      const main = join(w.root, kind === "main" ? "full" : "main");
+      git(w.root, ["clone", "-q", w.upstream, main]);
+      const source = kind === "main" ? main : join(w.root, "linked ü");
+      if (kind === "linked") git(main, ["worktree", "add", "-q", "-b", "side", source]);
+      const snapshot = await dirtySnapshot(source);
+      const before = sourceState(source);
+      const clone = await cloneOf(source, snapshot, w.store);
 
-    const [first, second, ...rest] = alternatesOf(clone);
-    expect(same(first!, join(source, ".git", "objects"))).toBe(true);
-    expect(second).toBe(w.store);
-    expect(rest).toEqual([]);
-    expect(sourceState(source)).toEqual(before);
-  });
-
-  it("a linked worktree source lends its repository's common object directory", async () => {
-    const w = world();
-    const main = join(w.root, "main");
-    git(w.root, ["clone", "-q", w.upstream, main]);
-    const source = join(w.root, "linked ü");
-    git(main, ["worktree", "add", "-q", "-b", "side", source]);
-    const snapshot = await dirtySnapshot(source);
-    const before = sourceState(source);
-    const clone = await cloneOf(source, snapshot, w.store);
-
-    const [first, second, ...rest] = alternatesOf(clone);
-    expect(same(first!, join(main, ".git", "objects"))).toBe(true);
-    expect(second).toBe(w.store);
-    expect(rest).toEqual([]);
-    expect(sourceState(source)).toEqual(before);
-  });
+      const [first, second, ...rest] = alternatesOf(clone);
+      expect(same(first!, join(main, ".git", "objects"))).toBe(true);
+      expect(second).toBe(w.store);
+      expect(rest).toEqual([]);
+      expect(sourceState(source)).toEqual(before);
+    },
+  );
 
   it("a linked worktree of a shallow repository keeps that repository's history boundary", async () => {
     const w = world();

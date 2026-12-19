@@ -19,6 +19,8 @@ describe("problem safety projection", () => {
     ]);
     expect(actions).toHaveLength(16);
     expect(JSON.stringify(actions)).not.toContain(token);
+    expect(actions[0]).toBe("replace [redacted]");
+    expect(actions.at(-1)).toBe("action-14");
 
     const context = safeProblemContext({
       turnId: "tn-1",
@@ -27,6 +29,7 @@ describe("problem safety projection", () => {
       nested: { one: { two: { three: { four: "never unbounded" } } } },
     });
     expect(context.turnId).toBe("tn-1");
+    expect(context.secret).toBe("[redacted]");
     expect(JSON.stringify(context)).not.toContain(token);
     expect(String(context.detail)).toContain("truncated");
     expect(JSON.stringify(context)).toContain("[bounded]");
@@ -44,7 +47,8 @@ describe("problem safety projection", () => {
         ),
       ]),
     );
-    const encoded = JSON.stringify(safeProblemContext(branch));
-    expect(encoded.length).toBeLessThan(12_000);
+    const safe = safeProblemContext(branch);
+    expect(safe).toHaveProperty(["outer-0", "inner-0", 0], "x".repeat(2000));
+    expect(JSON.stringify(safe).length).toBeLessThan(12000);
   });
 });

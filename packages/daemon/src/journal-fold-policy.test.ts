@@ -526,6 +526,14 @@ describe("journal fold policy verdicts", () => {
     expect(removed.retire).toHaveLength(
       1 + 2 * CredentialRoute.options.length * QuotaSource.options.length,
     );
+    const retired = new Set(removed.retire);
+    expect(retired.size).toBe(removed.retire!.length);
+    for (const route of CredentialRoute.options)
+      for (const source of QuotaSource.options) {
+        const prefix = `q:claude\0${route}\0\0${source}`;
+        expect(retired.has(`${prefix}:p`)).toBe(true);
+        expect(retired.has(`${prefix}:u`)).toBe(true);
+      }
     const nullKey = `q:${["claude", "vendor_native", "", "claude_oauth_usage"].join("\0")}`;
     expect(removed.retire).toContain(`${nullKey}:p`);
     expect(removed.retire).toContain(`${nullKey}:u`);
@@ -576,6 +584,84 @@ describe("journal fold policy verdicts", () => {
   });
 });
 
+function expectRetainedFrames(
+  retained: readonly JournalRecord[],
+  fullBySeq: ReadonlyMap<number, JournalRecord>,
+  projectRoot: string,
+) {
+  const types = (type: string) => ofType(retained, type);
+  const accepted = new Set(
+    types("command.accepted").map((r) => (r.payload as { record: { id: string } }).record.id),
+  );
+  for (const update of types("command.updated")) {
+    expect(accepted.has((update.payload as { record: { id: string } }).record.id)).toBe(true);
+  }
+  expect([...accepted].sort()).toEqual(["job-a", "job-c", "job-e", "job-m"]);
+  // The prune tombstone survives with the pruned commands' roots (crash-GC)
+  // and run ids (the runs' journaled events go with the commands).
+  expect(types("command.pruned").map((r) => r.payload)).toEqual([
+    { ids: ["job-b", "job-d"], roots: [projectRoot], run_ids: ["run-b", "run-d"] },
+  ]);
+  const terminals = types("run.event")
+    .map((r) => r.payload as { run_id: string; type: string })
+    .filter((e) => ["run.completed", "run.failed", "run.blocked"].includes(e.type));
+  expect(new Set(terminals.map((e) => e.run_id)).size).toBe(terminals.length);
+  // A finished run keeps exactly its terminal; a live run keeps its
+  // progress; a pruned command's run keeps nothing.
+  const eventsOf = (run: string) =>
+    types("run.event")
+      .map((r) => r.payload as { run_id: string; type: string })
+      .filter((e) => e.run_id === run)
+      .map((e) => e.type);
+  expect(eventsOf("run-a")).toEqual(["run.completed"]);
+  expect(eventsOf("run-e")).toEqual(["run.completed"]);
+  expect(eventsOf("run-c")).toEqual(["run.created", "interaction.requested", "output.ready"]);
+  expect(eventsOf("run-b")).toEqual([]);
+  expect(eventsOf("run-d")).toEqual([]);
+  // Interaction pairs: no resolution survives, and every surviving request is
+  // one the full history still had pending.
+  expect(types("interaction.resolved")).toEqual([]);
+  expect(
+    types("interaction.requested").map(
+      (r) => (r.payload as { interactionId: string }).interactionId,
+    ),
+  ).toEqual(["int-3"]);
+  // Quota: per subject the latest prepare and the latest upsert survive. A
+  // retained upsert whose disk predecessor was a prepare keeps that prepare
+  // (the pair replays adjacent); a prepare whose commit a later plain upsert
+  // superseded is the one stale frame per subject the scheme tolerates.
+  const retainedSeqs = new Set(retained.map((record) => record.seq));
+  const prepares = types("quota.snapshot.scoped_prepared");
+  const upserts = types("quota.snapshot.upserted");
+  const preparedSnapshot = (r: JournalRecord) => (r.payload as { snapshot: Snapshot }).snapshot;
+  expect(prepares.map((r) => describeSnapshot(preparedSnapshot(r)))).toEqual([
+    "claude/null@0.8",
+    "cursor/cur@0.2",
+    "claude/work@0.75",
+  ]);
+  expect(upserts.map((r) => describeSnapshot(r.payload as Snapshot))).toEqual([
+    "claude/null@0.8",
+    "cursor/cur@0.2",
+    "claude/work@0.9",
+    "codex/x@0.3",
+  ]);
+  for (const upsert of upserts) {
+    if (fullBySeq.get(upsert.seq - 1)?.type === "quota.snapshot.scoped_prepared") {
+      expect(retainedSeqs.has(upsert.seq - 1)).toBe(true);
+    }
+  }
+  const stale = prepares.filter((prepare) => !retainedSeqs.has(prepare.seq + 1));
+  expect(stale.map((r) => describeSnapshot(preparedSnapshot(r)))).toEqual(["claude/work@0.75"]);
+  for (const prepare of stale) {
+    expect(fullBySeq.get(prepare.seq + 1)?.type).toBe("quota.snapshot.upserted");
+  }
+  expect(types("quota.subject.removed")).toHaveLength(1);
+  expect(types("quota.projection.updated")).toHaveLength(1);
+  expect(types("thread.head.updated")).toHaveLength(1);
+  expect(types("future.unknown")).toHaveLength(1);
+  expect(types("journal.partition_quarantined")).toHaveLength(1);
+}
+
 describe("journal fold policy replay equivalence", () => {
   it("replays the folded partition to the same validated state as the full history", () => {
     const f = buildFixture();
@@ -593,6 +679,8 @@ describe("journal fold policy replay equivalence", () => {
     expect(retained.map((record) => record.seq)).toEqual(
       [...retained.map((record) => record.seq)].sort((a, b) => a - b),
     );
+
+    expectRetainedFrames(retained, bySeq, f.projectRoot);
 
     const seqAtOpen = plain.currentSequence();
     const fullState = replay(plain);
@@ -678,82 +766,5 @@ describe("journal fold policy replay equivalence", () => {
       });
       expect(failure(replayCommands(folded))).toEqual(expected);
     }
-  });
-
-  it("never leaves a partial pair, a headless update, two terminals or a pruned run behind", () => {
-    const f = buildFixture();
-    const { full, retained } = openPair(f.root);
-    const types = (type: string) => ofType(retained, type);
-    const accepted = new Set(
-      types("command.accepted").map((r) => (r.payload as { record: { id: string } }).record.id),
-    );
-    for (const update of types("command.updated")) {
-      expect(accepted.has((update.payload as { record: { id: string } }).record.id)).toBe(true);
-    }
-    expect([...accepted].sort()).toEqual(["job-a", "job-c", "job-e", "job-m"]);
-    // The prune tombstone survives with the pruned commands' roots (crash-GC)
-    // and run ids (the runs' journaled events go with the commands).
-    expect(types("command.pruned").map((r) => r.payload)).toEqual([
-      { ids: ["job-b", "job-d"], roots: [f.projectRoot], run_ids: ["run-b", "run-d"] },
-    ]);
-    const terminals = types("run.event")
-      .map((r) => r.payload as { run_id: string; type: string })
-      .filter((e) => ["run.completed", "run.failed", "run.blocked"].includes(e.type));
-    expect(new Set(terminals.map((e) => e.run_id)).size).toBe(terminals.length);
-    // A finished run keeps exactly its terminal; a live run keeps its
-    // progress; a pruned command's run keeps nothing.
-    const eventsOf = (run: string) =>
-      types("run.event")
-        .map((r) => r.payload as { run_id: string; type: string })
-        .filter((e) => e.run_id === run)
-        .map((e) => e.type);
-    expect(eventsOf("run-a")).toEqual(["run.completed"]);
-    expect(eventsOf("run-e")).toEqual(["run.completed"]);
-    expect(eventsOf("run-c")).toEqual(["run.created", "interaction.requested", "output.ready"]);
-    expect(eventsOf("run-b")).toEqual([]);
-    expect(eventsOf("run-d")).toEqual([]);
-    // Interaction pairs: no resolution survives, and every surviving request is
-    // one the full history still had pending.
-    expect(types("interaction.resolved")).toEqual([]);
-    expect(
-      types("interaction.requested").map(
-        (r) => (r.payload as { interactionId: string }).interactionId,
-      ),
-    ).toEqual(["int-3"]);
-    // Quota: per subject the latest prepare and the latest upsert survive. A
-    // retained upsert whose disk predecessor was a prepare keeps that prepare
-    // (the pair replays adjacent); a prepare whose commit a later plain upsert
-    // superseded is the one stale frame per subject the scheme tolerates.
-    const fullBySeq = new Map(full.map((record) => [record.seq, record]));
-    const retainedSeqs = new Set(retained.map((record) => record.seq));
-    const prepares = types("quota.snapshot.scoped_prepared");
-    const upserts = types("quota.snapshot.upserted");
-    const preparedSnapshot = (r: JournalRecord) => (r.payload as { snapshot: Snapshot }).snapshot;
-    expect(prepares.map((r) => describeSnapshot(preparedSnapshot(r)))).toEqual([
-      "claude/null@0.8",
-      "cursor/cur@0.2",
-      "claude/work@0.75",
-    ]);
-    expect(upserts.map((r) => describeSnapshot(r.payload as Snapshot))).toEqual([
-      "claude/null@0.8",
-      "cursor/cur@0.2",
-      "claude/work@0.9",
-      "codex/x@0.3",
-    ]);
-    for (const upsert of upserts) {
-      if (fullBySeq.get(upsert.seq - 1)?.type === "quota.snapshot.scoped_prepared") {
-        expect(retainedSeqs.has(upsert.seq - 1)).toBe(true);
-      }
-    }
-    const stale = prepares.filter((prepare) => !retainedSeqs.has(prepare.seq + 1));
-    expect(stale.map((r) => describeSnapshot(preparedSnapshot(r)))).toEqual(["claude/work@0.75"]);
-    for (const prepare of stale) {
-      expect(fullBySeq.get(prepare.seq + 1)?.type).toBe("quota.snapshot.upserted");
-    }
-    expect(types("quota.subject.removed")).toHaveLength(1);
-    expect(types("quota.projection.updated")).toHaveLength(1);
-    expect(types("thread.head.updated")).toHaveLength(1);
-    expect(types("future.unknown")).toHaveLength(1);
-    expect(types("journal.partition_quarantined")).toHaveLength(1);
   });
 });

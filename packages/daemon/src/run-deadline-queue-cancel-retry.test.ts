@@ -1,9 +1,7 @@
 /**
- * run-deadline/1: a cancel whose SQL terminal committed but whose post-commit
- * notification failed leaves the job queued with a durable terminal. The next
- * admission must finish that cancel's cleanup - the job leaves the queue and its
- * hold goes before the queue is offered again - instead of cancelling the same
- * terminal on every pass, which never ends and keeps the job behind it queued.
+ * run-deadline/1: a durable cancel leaves the queue even when a post-commit
+ * observer throws. Its cleanup must not wait for the next admission or try
+ * the same terminal on every pass, which keeps the job behind it queued.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { sqlDaemon, until } from "./test-support/run-deadline-daemon.js";
@@ -59,8 +57,8 @@ describe("run-deadline/1: a cancel retry whose terminal is already durable", () 
       const stop = await outcome(d.client.cancel(job.id));
       expect(stop.ok, "the Stop's notification failed after its terminal committed").toBe(false);
       expect(failures, "the notification failed once").toBe(1);
-      // The terminal is durable while the job is still in the daemon's queue.
       expect(await d.client.status(job.id)).toMatchObject({ state: "cancelled" });
+      expect(d.server.admission(job.id), "removed before the next drain").toBeNull();
       release();
       await until(
         () => d.client.status(blocker.id),

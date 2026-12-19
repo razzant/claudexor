@@ -192,23 +192,28 @@ describe("POST /v2/runs/:id/messages transport facts (HTTP)", () => {
     });
   });
 
-  it("requires the Idempotency-Key (400 idempotency_key_required) before reading the body", async () => {
+  it("reports a missing Idempotency-Key before even a malformed body", async () => {
     const send = sendStub({ outcome: "accepted" });
     await withServer([runRecord()], { ...ledger(), sendRunMessage: send }, async (base) => {
-      const response = await post(base, "run-m1", { text: TEXT }, {});
-      expect(response.status).toBe(400);
-      expect(((await response.json()) as { code: string }).code).toBe("idempotency_key_required");
+      for (const body of [{ text: TEXT }, "not json"]) {
+        const response = await post(base, "run-m1", body, {});
+        expect(response.status).toBe(400);
+        expect(((await response.json()) as { code: string }).code).toBe("idempotency_key_required");
+      }
       expect(send).not.toHaveBeenCalled();
     });
   });
 
-  it("answers 400 for an empty, over-long (65,537 UTF-16 units) or unknown-key body and never dispatches", async () => {
+  it("accepts up to 65,536 UTF-16 units and dispatches only valid messages", async () => {
     const send = sendStub({ outcome: "accepted" });
     const record = runRecord();
+    const ascii = "y".repeat(65_536),
+      text = "🦉".repeat(32_768);
     await withServer([record], { ...ledger(), sendRunMessage: send }, async (base) => {
       const cases: unknown[] = [
         { text: "" },
         { text: "x".repeat(65_537) },
+        { text: text + "x" },
         { text: TEXT, attemptId: "a01" },
         "not json",
       ];
@@ -216,13 +221,19 @@ describe("POST /v2/runs/:id/messages transport facts (HTTP)", () => {
         const response = await post(base, "run-m1", body);
         expect(response.status, JSON.stringify(body).slice(0, 40)).toBe(400);
       }
-      // The 65,536th unit is still accepted: the bound is inclusive.
-      const atBound = await post(base, "run-m1", { text: "y".repeat(65_536) });
-      expect(atBound.status).toBe(200);
-      expect(send).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      for (const accepted of [ascii, text]) {
+        send.mockClear();
+        const response = await post(base, "run-m1", { text: accepted });
+        expect(response.status).toBe(200);
+        expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: accepted }));
+      }
     });
-    // No malformed request left a journal row; the one accepted message left two.
-    expect(rows(record).map((r) => r.type)).toEqual(["run.created", "message.accepted"]);
+    expect(rows(record).map((r) => [r.type, r.payload.text])).toEqual([
+      ["run.created", undefined],
+      ["message.accepted", ascii],
+      ["message.accepted", text],
+    ]);
   });
 });
 
@@ -447,45 +458,6 @@ describe("POST /v2/runs/:id/messages for an accepted job that has no run yet", (
     params: { prompt: "p", mode: "agent", scope: { kind: "none" } },
   });
 
-  it("answers a typed not_active receipt instead of a false 404 and sends nothing", async () => {
-    const send = sendStub({ outcome: "delivered" });
-    await withServer([unbound("queued")], { ...ledger(), sendRunMessage: send }, async (base) => {
-      const headers = { "Idempotency-Key": "msg-queued" };
-      const first = await post(base, "job-queued", { text: TEXT }, headers);
-      expect(first.status).toBe(200);
-      const receipt = ControlRunMessageResponse.parse(await first.json());
-      expect(receipt).toMatchObject({
-        accepted: false,
-        outcome: "not_active",
-        reason: "no_live_session",
-        runId: "job-queued",
-        messageId: "msg-queued",
-      });
-      const replay = await post(base, "job-queued", { text: TEXT }, headers);
-      expect(await replay.json()).toEqual(receipt);
-      expect(send).not.toHaveBeenCalled();
-    });
-  });
-
-  it("replays that receipt after the job binds its run, by either id, and still sends nothing", async () => {
-    const send = sendStub({ outcome: "delivered" });
-    const record = unbound("queued");
-    await withServer([record], { ...ledger(), sendRunMessage: send }, async (base) => {
-      const headers = { "Idempotency-Key": "msg-queued" };
-      const receipt = await (await post(base, "job-queued", { text: TEXT }, headers)).json();
-      // The daemon binding gives the same job its run (onRunStart).
-      Object.assign(record, runRecord(), { id: "job-queued" });
-      for (const id of ["job-queued", "run-m1"]) {
-        const replay = await post(base, id, { text: TEXT }, headers);
-        expect(replay.status).toBe(200);
-        expect(await replay.json()).toEqual(receipt);
-      }
-      const changed = await post(base, "run-m1", { text: `${TEXT}!` }, headers);
-      expect(changed.status).toBe(409);
-      expect(send).not.toHaveBeenCalled();
-    });
-  });
-
   it("answers run_terminal for a job that failed before binding a run", async () => {
     const send = sendStub({ outcome: "delivered" });
     await withServer([unbound("failed")], { ...ledger(), sendRunMessage: send }, async (base) => {
@@ -650,18 +622,15 @@ describe("a live message that lands while the run's terminal commits (#704)", ()
       spy.mockRestore();
       const lines = rows(record).map((row) => [row.seq, row.type] as const);
       const label = `turns=${turns}: ${JSON.stringify(lines)}`;
-      // Direction 1: file order is seq order, each seq once, so no row of the
-      // run lands after the terminal and no later append reuses a seq.
-      const seqs = lines.map(([seq]) => seq);
-      expect(seqs, label).toEqual([...seqs].sort((a, b) => a - b));
-      expect(new Set(seqs).size, label).toBe(seqs.length);
-      // Direction 2: the message is answered and both its rows are journaled,
-      // the closing one before the terminal or after it with the next seq.
       expect(answered, label).toBe(200);
       expect(
-        lines.map(([, type]) => type).filter((type) => type.startsWith("message.")),
+        lines.map(([seq]) => seq),
         label,
-      ).toEqual(["message.accepted", "message.refused"]);
+      ).toEqual([1, 2, 3, 4]);
+      // The refusal can land on either side of the terminal, always after admission.
+      const types = lines.map(([, type]) => type);
+      expect(types.slice(0, 2), label).toEqual(["run.created", "message.accepted"]);
+      expect(types.slice(2).sort(), label).toEqual(["message.refused", "run.completed"]);
     }
   });
 });

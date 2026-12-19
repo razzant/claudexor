@@ -21,17 +21,6 @@ function stat(existing: string[]) {
 }
 
 describe("harnessHostFactsEnv (CX item 6)", () => {
-  it("states the scoped home and the operator home when the spec HOME is rebased", () => {
-    const probe = stat([]);
-    const env = harnessHostFactsEnv(
-      { HOME: "/tmp/scoped/home" },
-      { source: operator, platform: "darwin", directoryExists: probe.exists },
-    );
-    expect(env[HOME_SCOPED_ENV]).toBe("1");
-    expect(env[OPERATOR_HOME_ENV]).toBe("/Users/op");
-    expect(PLAYWRIGHT_BROWSERS_PATH_ENV in env).toBe(false);
-  });
-
   it("says nothing about scoping when the harness inherits the operator HOME", () => {
     const probe = stat([]);
     for (const specEnv of [undefined, {}, { HOME: "/Users/op" }]) {
@@ -60,6 +49,10 @@ describe("harnessHostFactsEnv (CX item 6)", () => {
       { HOME: "/tmp/scoped/home" },
       { source: operator, platform: "darwin", directoryExists: absent.exists },
     );
+    expect(none).toMatchObject({
+      CLAUDEXOR_HOME_SCOPED: "1",
+      CLAUDEXOR_OPERATOR_HOME: "/Users/op",
+    });
     expect(PLAYWRIGHT_BROWSERS_PATH_ENV in none).toBe(false);
     expect(absent.calls).toEqual([cache]);
   });

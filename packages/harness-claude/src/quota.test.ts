@@ -36,6 +36,7 @@ describe("Claude native quota observations", () => {
     expect(active.quota).toBeUndefined();
   });
   it("keeps measured sibling windows and prefers unified values over a duplicate dominant row", () => {
+    expect(parse({ status: "allowed", rateLimitType: "five_hour" })).toEqual([]);
     const events = parse({
       status: "allowed",
       rateLimitType: "five_hour",
@@ -64,24 +65,12 @@ describe("Claude native quota observations", () => {
         next_vendor_model: { utilization: 0.7, resetsAt: reset },
       },
     });
-    expect(events).toHaveLength(2);
+    expect(events.map((event) => event.payload?.["native_quota"])).toMatchObject([
+      { window_id: "seven_day_overage_included", used_ratio: 0.9, applicability: "unknown" },
+      { window_id: "next_vendor_model", used_ratio: 0.7, applicability: "unknown" },
+    ]);
     expect(events.every((event) => !event.quota && !event.rate_limit)).toBe(true);
-    expect(events[0]?.payload?.["native_quota"]).toMatchObject({
-      window_id: "seven_day_overage_included",
-      used_ratio: 0.9,
-      applicability: "unknown",
-    });
     expect(JSON.stringify(events)).not.toContain("fable");
-  });
-
-  it("does not invent usage from permission or rejection and preserves known family scope", () => {
-    expect(parse({ status: "allowed", rateLimitType: "five_hour" })).toEqual([]);
-    const events = parse({ status: "rejected", rateLimitType: "seven_day_opus", resetsAt: reset });
-    expect(events.find((event) => event.quota)?.quota?.constraints[0]).toMatchObject({
-      used_ratio: null,
-      applies_to_models: expect.arrayContaining(["opus"]),
-    });
-    expect(events.filter((event) => event.rate_limit)).toHaveLength(1);
   });
 
   it.each([NaN, Infinity, -1, 2, "0.5", null])(

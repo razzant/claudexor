@@ -35,8 +35,11 @@ struct AppModelRefreshTests {
         model.draftPrimaryHarness = "claude"
         model.draftEligiblePool = ["claude"]
         model.draftIsolatedWorkspace = true
-        let preservedProjectRoot = model.projectRoot
-        let preservedAppearance = model.appearance
+        model.gitCapability = WorkspaceGitCapability(
+            status: "available", version: "2.50.0", detail: nil, remediation: nil)
+        model.secretBackend = "file"
+        model.projectRoot = "/draft/project"
+        model.appearance = .light
 
         model.enterHardOffline()
 
@@ -63,8 +66,8 @@ struct AppModelRefreshTests {
         #expect(model.draftPrimaryHarness == "claude")
         #expect(model.draftEligiblePool == ["claude"])
         #expect(model.draftIsolatedWorkspace)
-        #expect(model.projectRoot == preservedProjectRoot)
-        #expect(model.appearance == preservedAppearance)
+        #expect(model.projectRoot == "/draft/project")
+        #expect(model.appearance == .light)
     }
 
     @MainActor
@@ -179,18 +182,17 @@ struct AppModelRefreshTests {
             return (appResponse(for: request), Data(#"{"snapshots":[],"refreshed_at":null}"#.utf8))
         }
 
-        await model.handleGlobalEvent(JournalEvent(
-            cursor: "epoch:2",
-            partition: "global",
-            type: "quota.snapshot.upserted",
-            observedAt: "2026-07-15T00:00:00Z",
-            payload: .object([:])
-        ))
-
-        #expect(quotaCalls.count == 0)
-        #expect(model.quotaResponse == nil)
-        #expect(model.quotaStatus == nil)
-        #expect(model.accountsQuotaDisplayMarkerCursors[.local] == nil)
+        for type in ["quota.snapshot.upserted", "quota.projection.updated"] {
+            await model.handleGlobalEvent(JournalEvent(
+                cursor: "epoch:2", partition: "global", type: type,
+                observedAt: "2026-07-15T00:00:00Z", payload: .object([:])))
+            #expect(quotaCalls.count == 0)
+            #expect(model.quotaResponse == nil)
+            #expect(model.quotaStatus == nil)
+            #expect(model.accountsQuotaDisplayMarkerCursors[.local] == nil)
+            #expect(model.accountsQuotaDisplayTasks[.local] == nil)
+            #expect(model.activeAccountsQuotaDisplayState == .idle)
+        }
     }
 
     @MainActor
@@ -584,6 +586,9 @@ struct AppModelRefreshTests {
         model.noteQuotaProjectionMarker(
             at: locationID, invalidateNextUp: true, cursor: "quota:newer")
         #expect(quotaCalls.count == 2)
+        #expect(model.accountsQuotaDisplayTasks[locationID] == nil)
+        #expect(model.accountsQuotaDisplayStates[locationID]
+            == .current(observedAt: "2026-08-09T00:00:03Z"))
         #expect(model.quotaResponse(at: locationID)?.refreshedAt
             == "2026-08-09T00:00:03Z")
         #expect(model.accountsNextUpAuthorityFresh[locationID] == false)
@@ -654,6 +659,7 @@ struct AppModelRefreshTests {
         let firstArrived = AppRefreshCallCounter()
         let secondArrived = AppRefreshCallCounter()
         let patchArrived = AppRefreshCallCounter()
+        let patch = CreateBodyBox()
         let releaseFirst = DispatchSemaphore(value: 0)
         let releaseSecond = DispatchSemaphore(value: 0)
         defer { releaseFirst.signal(); releaseSecond.signal() }
@@ -679,6 +685,7 @@ struct AppModelRefreshTests {
             if request.httpMethod == "PATCH",
                request.url?.path == "/v2/credential-profiles/claude/work"
             {
+                patch.data = appTestRequestBody(request)
                 patchArrived.increment()
                 let json = #"{"profile":{"profile_id":"work","harness_id":"claude","display_name":"Work","credential_kind":"config_dir_login","enabled":false},"status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}}"#
                 return (appResponse(for: request), Data(json.utf8))
@@ -710,6 +717,10 @@ struct AppModelRefreshTests {
         #expect(await oldHydration.value == nil)
         #expect(await mutation.value == nil)
         #expect(registryCalls.count == 2)
+        #expect(patchArrived.count == 1)
+        let data = try #require(patch.data)
+        let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        #expect(body?["enabled"] as? Bool == false)
         let profilesAfterPostMutationRead = locationID == .local
             ? model.credentialProfiles
             : (model.remoteCredentialProfiles[locationID] ?? [])
@@ -823,23 +834,30 @@ struct AppModelRefreshTests {
             baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
             session: URLSession(configuration: config)
         ), requestNotificationAuthorization: false)
+        let arrived = AppRefreshCallCounter()
+        let expired = AppRefreshCallCounter()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
         AppRequestStubURLProtocol.handler = { request in
             guard request.url?.path == "/v2/runs" else { throw AppRefreshTestError.badRequest }
-            Thread.sleep(forTimeInterval: 0.05)
+            arrived.increment()
+            if release.wait(timeout: .now() + 5) == .timedOut { expired.increment() }
             return (appResponse(for: request), Data(#"{"runs":[]}"#.utf8))
         }
 
         let refresh = Task { await model.refreshRuns() }
-        try await Task.sleep(for: .milliseconds(10))     // lead pass now in flight
+        try await waitForAppTest(arrived, message: "lead GET never started")
         // Reconnect fence fires mid-flight, then a fresh connect installs a NEW task.
         model.cancelAllStreams()
         let sentinel = Task<Void, Never> {}
         model.runsRefreshTask = sentinel
+        release.signal()
         await refresh.value
 
         // The completing lead pass no longer owned runsRefreshTask, so it left the
         // reconnect's sentinel intact (an unconditional nil would have dropped it).
         #expect(model.runsRefreshTask == sentinel)
+        #expect(expired.count == 0)
         await sentinel.value
     }
 
@@ -1173,6 +1191,9 @@ struct AppModelRefreshTests {
             SecretInfo.self, from: Data(#"{"name":"stale","backend":"file","present":true}"#.utf8)
         )]
         #expect(model.needsOnboarding(userDismissed: false))
+        model.health = .offline
+        #expect(!model.needsOnboarding(userDismissed: false))
+        model.health = .connected
 
         // The user's explicit dismissal wins and never auto-resets.
         #expect(!model.needsOnboarding(userDismissed: true))
@@ -1215,6 +1236,11 @@ struct AppModelRefreshTests {
             intents: ["implement"], routableIntents: []
         )]
         #expect(model.needsOnboarding(userDismissed: false))
+        model.health = .offline
+        #expect(model.needsOnboarding(userDismissed: false))
+        model.health = .connected
+        model.remoteClients[remote] = nil
+        #expect(!model.needsOnboarding(userDismissed: false))
     }
 
     @MainActor
@@ -1313,8 +1339,9 @@ struct AppModelRefreshTests {
     @Test func quotaDatesParseFractionalIsoBeforePlainIso() {
         let fractional = "2026-07-15T10:00:01.123Z"
         let plain = "2026-07-15T10:00:01Z"
-        #expect(formattedDate(fractional) != fractional)
-        #expect(formattedDate(plain) != plain)
+        let displayed = formattedDate(fractional)
+        #expect(displayed?.contains("Jul") == true && displayed?.contains("2026") == true)
+        #expect(formattedDate(plain) == displayed)
         #expect(formattedDate("not-a-date") == "not-a-date")
     }
 
@@ -1622,6 +1649,7 @@ struct AppModelRefreshTests {
         model.remoteClients[remote] = remoteClient
         let remoteArrived = AppRefreshCallCounter()
         let localArrived = AppRefreshCallCounter()
+        let expiredRemote = AppRefreshCallCounter()
         let releaseRemote = DispatchSemaphore(value: 0)
         defer { releaseRemote.signal() }
         AppRequestStubURLProtocol.handler = { request in
@@ -1630,7 +1658,7 @@ struct AppModelRefreshTests {
                 return (appResponse(for: request), appSettingsSnapshotData)
             case ("GET", "/v2/harnesses", 41105):
                 remoteArrived.increment()
-                _ = releaseRemote.wait(timeout: .now() + 5)
+                if releaseRemote.wait(timeout: .now() + 5) == .timedOut { expiredRemote.increment() }
                 return (appResponse(for: request), appHarnessSnapshot(
                     version: "remote", status: "ok"))
             case ("GET", "/v2/harnesses", 41104):
@@ -1655,6 +1683,7 @@ struct AppModelRefreshTests {
         let localWasIndependent = await appTestEventually { localArrived.count == 1 }
         #expect(localWasIndependent)
         releaseRemote.signal()
+        #expect(expiredRemote.count == 0)
         try await waitForAppTest(
             { model.liveHarnesses.first?.version == "local" },
             message: "local harness snapshot never projected")
@@ -2246,14 +2275,17 @@ struct AppModelRefreshTests {
             baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
             session: URLSession(configuration: config)
         ), requestNotificationAuthorization: false)
-        model.credentialProfiles = try JSONDecoder().decode(
-            [CredentialProfileEntry].self,
-            from: Data(#"[{"profile":{"profile_id":"stale","harness_id":"codex","display_name":"Stale","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}}]"#.utf8))
+        try seedAppAccounts(model, profileID: "stale", observedAt: "2026-07-29T00:00:00Z")
 
         let exactArrived = AppRefreshCallCounter()
         let newerArrived = AppRefreshCallCounter()
         let releaseExact = DispatchSemaphore(value: 0)
         let releaseNewer = DispatchSemaphore(value: 0)
+        defer {
+            releaseExact.signal()
+            releaseNewer.signal()
+            model.suspendAccountsQuotaObserver(at: .local, discardCursor: true)
+        }
         AppRequestStubURLProtocol.handler = { request in
             guard request.url?.path == "/v2/credential-profiles" else {
                 if request.url?.path == "/v2/global/events" {
@@ -2262,8 +2294,7 @@ struct AppModelRefreshTests {
                 throw AppRefreshTestError.badRequest
             }
             if request.url?.query == "snapshot=true" {
-                exactArrived.increment()
-                _ = releaseExact.wait(timeout: .now() + 5)
+                if exactArrived.incrementAndGet() == 1 { _ = releaseExact.wait(timeout: .now() + 5) }
                 return (appResponse(for: request), appAccountsSnapshot(
                     profileID: "stale", displayName: "Retired stale",
                     observedAt: "2026-07-29T00:00:01Z"))
@@ -2278,7 +2309,7 @@ struct AppModelRefreshTests {
 
         let exact = Task {
             await model.refreshExactCredentialProfile(
-                harnessID: "codex", profileID: "stale")
+                harnessID: "claude", profileID: "stale")
         }
         try await waitForAppTest(exactArrived, message: "exact refresh never started")
         let newer = Task { await model.refreshCredentialProfiles() }
@@ -2289,6 +2320,9 @@ struct AppModelRefreshTests {
         releaseNewer.signal()
         await newer.value
         #expect(model.credentialProfiles.map(\.profile.profileId) == ["fresh"])
+        let current = await model.refreshExactCredentialProfile(
+            harnessID: "claude", profileID: "stale")
+        #expect(current?.profile.profileId == "stale")
     }
 
     @MainActor
@@ -2319,9 +2353,10 @@ struct AppModelRefreshTests {
             guard request.url?.path == "/v2/credential-profiles",
                   request.url?.query == "snapshot=true"
             else { throw AppRefreshTestError.badRequest }
-            calls.increment()
-            oldArrived.increment()
-            _ = releaseOld.wait(timeout: .now() + 5)
+            if calls.incrementAndGet() == 1 {
+                oldArrived.increment()
+                _ = releaseOld.wait(timeout: .now() + 5)
+            }
             return (appResponse(for: request), appAccountsSnapshot(
                 profileID: "shared", displayName: "Shared", observedAt: "2026-07-28T00:00:02Z"))
         }
@@ -2332,13 +2367,18 @@ struct AppModelRefreshTests {
             try #require(ContinuousClock.now <= deadline, "older Accounts load never reached the stub")
             await Task.yield()
         }
-        let newer = Task { await model.refreshAccounts() }
-        for _ in 0..<100 { await Task.yield() }
+        let joined = AppRefreshCallCounter()
+        let newer = Task {
+            joined.increment()
+            return await model.refreshAccounts()
+        }
+        try await waitForAppTest(joined, message: "second refresh never started")
         #expect(calls.count == 1)
         releaseOld.signal()
         #expect(await newer.value == nil)
         try await waitForAppTest(observerArrived, message: "quota observer never started")
         #expect(await older.value == nil)
+        #expect(calls.count == 1)
 
         #expect(model.credentialProfiles.map(\.profile.profileId) == ["shared"])
         #expect(model.accountPools.first?.nextUp.isProfile("shared") == true)
@@ -2367,9 +2407,10 @@ struct AppModelRefreshTests {
             guard request.url?.path == "/v2/credential-profiles",
                   request.url?.query == "snapshot=true"
             else { throw AppRefreshTestError.badRequest }
-            calls.increment()
-            oldArrived.increment()
-            _ = releaseOld.wait(timeout: .now() + 5)
+            if calls.incrementAndGet() == 1 {
+                oldArrived.increment()
+                _ = releaseOld.wait(timeout: .now() + 5)
+            }
             return (
                 HTTPURLResponse(
                     url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1",
@@ -2384,43 +2425,23 @@ struct AppModelRefreshTests {
             try #require(ContinuousClock.now <= deadline, "older Accounts load never reached the stub")
             await Task.yield()
         }
-        let newer = Task { await model.refreshAccounts() }
-        for _ in 0..<100 { await Task.yield() }
+        let joined = AppRefreshCallCounter()
+        let newer = Task {
+            joined.increment()
+            return await model.refreshAccounts()
+        }
+        try await waitForAppTest(joined, message: "second refresh never started")
         #expect(calls.count == 1)
         releaseOld.signal()
         let newerError = await newer.value
         let olderError = await older.value
+        #expect(calls.count == 1)
 
         #expect(newerError == olderError)
         #expect(newerError?.contains("shared failure") == true)
         #expect(model.accountsNextUpAuthorityFresh[.local] == false)
         if case .failed = model.activeAccountsLoadState {} else {
             Issue.record("shared full failure must settle the foreground state")
-        }
-    }
-
-    @MainActor
-    @Test func quotaProjectionExpiryKeepsAccountIdentityButDropsDerivedAuthority() throws {
-        let model = AppModel(client: nil, requestNotificationAuthorization: false)
-        model.credentialProfiles = try JSONDecoder().decode(
-            [CredentialProfileEntry].self,
-            from: Data(#"[{"profile":{"profile_id":"work","harness_id":"claude","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null},"identity":{"email":"work@example.test","plan":"max"}}]"#.utf8))
-        model.accountPools = try JSONDecoder().decode(
-            [HarnessAccountPool].self,
-            from: Data(#"[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"work"}}]"#.utf8))
-        model.quotaResponse = try JSONDecoder().decode(
-            ControlQuotaResponse.self,
-            from: appQuotaResponse(subjectID: "work", observedAt: "2026-07-28T00:00:04Z"))
-        model.accountsNextUpAuthorityFresh[.local] = true
-
-        model.expireAccountsQuotaProjection(at: .local)
-
-        #expect(model.quotaResponse?.refreshedAt == "2026-07-28T00:00:04Z")
-        #expect(model.accountsNextUpAuthorityFresh[.local] == false)
-        #expect(model.credentialProfiles.first?.identity?.email == "work@example.test")
-        #expect(model.credentialProfiles.first?.status.verification == "passed")
-        if case .stale = model.activeAccountsQuotaDisplayState {} else {
-            Issue.record("quota invalidation must retain last-known values as stale")
         }
     }
 
@@ -2434,9 +2455,14 @@ struct AppModelRefreshTests {
             session: URLSession(configuration: config))
         let model = AppModel(client: requestClient, requestNotificationAuthorization: false)
         let snapshotCalls = AppRefreshCallCounter()
+        let streams = AppRefreshCallCounter()
         AppRequestStubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v2/global/events":
+                if request.httpMethod == "GET",
+                   request.value(forHTTPHeaderField: "Last-Event-ID") == "stale-cursor" {
+                    streams.increment()
+                }
                 return (
                     HTTPURLResponse(
                         url: request.url!, statusCode: 409, httpVersion: "HTTP/1.1",
@@ -2452,10 +2478,7 @@ struct AppModelRefreshTests {
             }
         }
 
-        model.accountsNextUpAuthorityFresh[.local] = true
-        model.quotaResponse = try JSONDecoder().decode(
-            ControlQuotaResponse.self,
-            from: appQuotaResponse(subjectID: "old", observedAt: "2026-07-28T00:00:01Z"))
+        try seedAppAccounts(model, profileID: "work", observedAt: "2026-07-28T00:00:01Z")
         model.startAccountsQuotaObserver(
             at: .local, client: requestClient, after: "stale-cursor")
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -2465,6 +2488,10 @@ struct AppModelRefreshTests {
         }
 
         #expect(snapshotCalls.count == 0)
+        #expect(streams.count == 1)
+        #expect(model.credentialProfiles.first?.identity?.email == "work@example.test")
+        #expect(model.credentialProfiles.first?.status.verification == "passed")
+        #expect(model.accountPools.first?.nextUp.isProfile("work") == true)
         #expect(model.accountsNextUpAuthorityFresh[.local] == false)
         #expect(model.quotaResponse?.refreshedAt == "2026-07-28T00:00:01Z")
         if case .stale = model.activeAccountsQuotaDisplayState {} else {
@@ -2473,23 +2500,38 @@ struct AppModelRefreshTests {
     }
 
     @MainActor
-    @Test func imageSupportComesFromFiniteAttachmentInputManifest() async throws {
+    @Test func attachmentClassesSurviveHarnessRefreshAndRejectMalformedDeclarations() async throws {
         defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!,
-            token: "test",
-            session: URLSession(configuration: config)
-        )
-        let model = AppModel(client: client, requestNotificationAuthorization: false)
+        let model = AppModel(client: appTestGateway(port: 1234), requestNotificationAuthorization: false)
         AppRequestStubURLProtocol.handler = { request in
             guard request.url?.path == "/v2/harnesses" else { throw AppRefreshTestError.badRequest }
-            return (appResponse(for: request), Data(#"{"harnesses":[{"id":"claude","status":"ok","manifest":{"capability_profile":{"attachment_inputs":[{"kind":"image","mime_types":["image/png"],"max_bytes":1048576,"max_count":2,"transport":"file_path"}]}}}]}"#.utf8))
+            return (appResponse(for: request), Data(#"""
+            {"harnesses":[
+              {"id":"claude","status":"ok","manifest":{"capability_profile":{"attachment_inputs":[
+                {"kind":"image","mime_types":["image/png"],"max_bytes":1048576,"max_count":2,"transport":"file_path"}
+              ]}}},
+              {"id":"codex","status":"ok","manifest":{"capability_profile":{"attachment_inputs":[
+                {"kind":"image","mime_types":["image/png","image/jpeg"],"max_bytes":1048576,"max_count":2,"transport":"file_path"},
+                {"kind":"file","mime_types":["text/plain"],"max_bytes":4096,"max_count":4,"transport":"text_inline"}
+              ]}}},
+              {"id":"cursor","status":"ok","manifest":{"capability_profile":{"attachment_inputs":[
+                {"kind":"image","mime_types":["image/png"],"max_bytes":12.5,"max_count":1,"transport":"file_path"},
+                {"kind":"audio","mime_types":["audio/mpeg"],"max_bytes":100,"max_count":1,"transport":"file_path"}
+              ]}}}
+            ]}
+            """#.utf8))
         }
 
         #expect(await model.refreshHarnesses())
         #expect(model.harnessInfo(for: .claude)?.attachmentInputs.map(\.kind) == ["image"])
+        #expect(model.harnessInfo(for: .codex)?.attachmentInputs == [
+            HarnessAttachmentInput(kind: "image", mimeTypes: ["image/png", "image/jpeg"],
+                                   maxBytes: 1_048_576, maxCount: 2, transport: "file_path"),
+            HarnessAttachmentInput(kind: "file", mimeTypes: ["text/plain"],
+                                   maxBytes: 4_096, maxCount: 4, transport: "text_inline"),
+        ])
+        let malformed = try #require(model.harnessInfo(for: .cursor))
+        #expect(malformed.attachmentInputs.isEmpty)
     }
 
     @MainActor
@@ -2746,7 +2788,10 @@ struct AppModelRefreshTests {
         let model = AppModel(
             client: appTestGateway(port: 41118), requestNotificationAuthorization: false)
         let calls = AppRefreshCallCounter()
+        let defaultProbes = AppRefreshCallCounter()
+        defer { model.suspendAccountsQuotaObserver(at: .local, discardCursor: true) }
         AppRequestStubURLProtocol.handler = { request in
+            if request.url?.path.hasSuffix("/auth-readiness") == true { defaultProbes.increment() }
             guard request.httpMethod == "GET",
                   request.url?.path == "/v2/credential-profiles",
                   request.url?.query == "snapshot=true"
@@ -2761,6 +2806,10 @@ struct AppModelRefreshTests {
         #expect(calls.count == 1)
         #expect(model.credentialProfiles.first?.status.verification == "passed")
         #expect(model.exactAuthSources[.claude] == nil)
+        #expect(!(await model.refreshCredentialReadiness(
+            for: .claude, profileId: "absent", after: nil)))
+        #expect(calls.count == 2)
+        #expect(defaultProbes.count == 0)
     }
 
     /// A terminal profile-less job is the BOOTSTRAP login (claude/codex):
@@ -2803,15 +2852,6 @@ struct AppModelRefreshTests {
             == ["claude-default"])
     }
 
-    @MainActor
-    @Test func rawAPISetupAndAPIKeyReadinessNeverUseRetiredRawHarnessId() async throws {
-        #expect(HarnessFamily.raw.setupHarnessId == "raw-api")
-        #expect(HarnessFamily.raw.apiKeyAuthReadinessRequest == AuthReadinessRefreshRequest(
-            authRequest: .apiKey,
-            source: .apiKeyEnvironment
-        ))
-    }
-
     /// #132: the openrouter sheet's readiness mappings exist and target the
     /// `openrouter` harness id. Without BOTH requests the sheet's Recheck and
     /// the post-store verify always reported "refresh failed" without probing.
@@ -2839,6 +2879,8 @@ struct AppModelRefreshTests {
             session: URLSession(configuration: config)
         )
         let model = AppModel(client: client, requestNotificationAuthorization: false)
+        #expect(HarnessFamily.raw.setupHarnessId == "raw-api")
+        let probes = AppRefreshCallCounter()
 
         AppRequestStubURLProtocol.handler = { request in
             switch (request.httpMethod, request.url?.path) {
@@ -2847,6 +2889,11 @@ struct AppModelRefreshTests {
             case ("GET", "/v2/secrets"):
                 return (appResponse(for: request), Data(#"{"backend":"file","secrets":[]}"#.utf8))
             case ("POST", "/v2/harnesses/raw-api/auth-readiness"):
+                guard let body = appTestRequestBody(request),
+                      let object = try JSONSerialization.jsonObject(with: body) as? [String: String],
+                      object == ["authRequest": "api_key", "source": "api_key_env"]
+                else { throw AppRefreshTestError.badRequest }
+                probes.increment()
                 let response = HTTPURLResponse(
                     url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1",
                     headerFields: ["Content-Type":"application/problem+json"]
@@ -2868,6 +2915,7 @@ struct AppModelRefreshTests {
         #expect(outcome.stored)
         #expect(!outcome.readinessRefreshed)
         #expect(model.secretBackend == "file")
+        #expect(probes.count == 1)
     }
 
     /// #132 end-to-end: storing the OpenRouter key reaches the daemon with the
@@ -2963,9 +3011,9 @@ struct AppModelRefreshTests {
          "fieldErrors":{},"requiredActions":["retry_auth_readiness_refresh"],"evidenceRefs":[]}
         """)
         let message = model.userMessage(for: error)
-        #expect(message.contains("auth_readiness_probe_failed"))
+        #expect(message.contains("HTTP 503, auth_readiness_probe_failed"))
         #expect(message.contains("probe unavailable"))
-        #expect(message.contains("retry_auth_readiness_refresh"))
+        #expect(message.contains("Required action: retry_auth_readiness_refresh."))
     }
 
     @MainActor
@@ -3083,69 +3131,6 @@ struct AppModelRefreshTests {
     }
 
     @MainActor
-    @Test func delayedThreadAResponseCannotReplaceSelectedThreadB() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        AppRequestStubURLProtocol.handler = { request in
-            let id = request.url!.lastPathComponent
-            if id == "A" { Thread.sleep(forTimeInterval: 0.15) }
-            let json = #"{"thread":{"id":"\#(id)","title":"\#(id)","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"},"sessions":[],"turns":[]}"#
-            return (appResponse(for: request), Data(json.utf8))
-        }
-        let first = Task { await model.openThread("A") }
-        try await Task.sleep(for: .milliseconds(20))
-        await model.openThread("B")
-        await first.value
-        #expect(model.selectedThreadId == "B")
-        #expect(model.selectedHistory?.header?.thread.id == "B")
-    }
-
-    @MainActor
-    @Test func remoteStreamRefreshKeepsVisibleConversationUntilReplacementArrives() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let requestClient = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        )
-        let model = AppModel(client: nil, requestNotificationAuthorization: false)
-        let locationID = ExecutionLocationID.remote(UUID())
-        model.remoteClients[locationID] = requestClient
-
-        let oldThread = try JSONDecoder().decode(
-            ThreadSummary.self,
-            from: Data(#"{"id":"remote-thread","title":"Visible","repoRoot":"/tmp/project","mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"}"#.utf8))
-        model.selectedExecutionLocation = locationID
-        model.selectedThreadId = oldThread.id
-        let oldDetail = ThreadDetailResponse(thread: oldThread, sessions: [], turns: [])
-        let oldPage = try JSONDecoder().decode(ThreadHistoryPage.self,
-            from: LegacyHistoryFixture.response(JSONEncoder().encode(oldDetail), sequence: 1))
-        let history = model.makeHistoryStore(locationID: locationID, id: oldThread.id)
-        model.selectedHistory = history
-        history.install([oldPage], ids: [], reset: true, serial: 0)
-
-        AppRequestStubURLProtocol.handler = { request in
-            Thread.sleep(forTimeInterval: 0.15)
-            let json = #"{"thread":{"id":"remote-thread","title":"Refreshed","repoRoot":"/tmp/project","mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:01Z"},"sessions":[],"turns":[]}"#
-            return (appResponse(for: request), Data(json.utf8))
-        }
-
-        let refresh = Task {
-            await model.refreshOpenThread(locationID: locationID, id: oldThread.id)
-        }
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(model.selectedHistory?.header?.thread.title == "Visible")
-        await refresh.value
-        #expect(model.selectedHistory?.header?.thread.title == "Refreshed")
-    }
-
-    @MainActor
     @Test func detailRefreshesDelegateLineageAndTerminalFacts() async throws {
         defer { AppRequestStubURLProtocol.handler = nil }
         let config = URLSessionConfiguration.ephemeral
@@ -3226,37 +3211,6 @@ struct AppModelRefreshTests {
     }
 
     @MainActor
-    @Test func parentDetailRestoresHistoricalDelegateChildOutsideRunList() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        nonisolated(unsafe) var detailCalls = 0
-        AppRequestStubURLProtocol.handler = { request in
-            switch request.url?.path {
-            case "/v2/threads/thread-old":
-                let json = #"{"thread":{"id":"thread-old","title":"Old","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":["run-parent"],"headRunId":"run-parent","needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"},"sessions":[],"turns":[{"id":"turn-old","threadId":"thread-old","runId":"run-parent","parentRunId":null,"kind":"agent","prompt":"Old Delegate turn","run":{"state":"succeeded","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"},"delegatedChildRunIds":["run-historical-child"]},"createdAt":"2026-07-15T00:00:00Z"}]}"#
-                return (appResponse(for: request), Data(json.utf8))
-            case "/v2/runs/run-parent":
-                detailCalls += 1
-                let json = #"{"summary":{"runId":"run-parent","state":"succeeded","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"}},"children":[{"runId":"run-historical-child","state":"succeeded","mode":"ask","parentRunId":"run-parent","delegatedFromRunId":"run-parent"}],"lastSeq":9}"#
-                return (appResponse(for: request), Data(json.utf8))
-            default:
-                throw AppRefreshTestError.badRequest
-            }
-        }
-
-        await model.openThread("thread-old")
-
-        #expect(model.liveTasks.map(\.id) == ["run-parent", "run-historical-child"])
-        #expect(model.delegatedChildren(of: "run-parent").map(\.id) == ["run-historical-child"])
-        #expect(detailCalls == 1)
-    }
-
-    @MainActor
     @Test func coldDelegateHydrationRejectsWrongSummaryIdentity() async {
         defer { AppRequestStubURLProtocol.handler = nil }
         let config = URLSessionConfiguration.ephemeral
@@ -3265,12 +3219,14 @@ struct AppModelRefreshTests {
             baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
             session: URLSession(configuration: config)
         ), requestNotificationAuthorization: false)
+        let parentReads = AppRefreshCallCounter()
         AppRequestStubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v2/threads/thread-wrong":
                 let json = #"{"thread":{"id":"thread-wrong","title":"Wrong","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":["run-parent"],"headRunId":"run-parent","needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"},"sessions":[],"turns":[{"id":"turn-wrong","threadId":"thread-wrong","runId":"run-parent","parentRunId":null,"kind":"agent","prompt":"Delegate","run":{"state":"succeeded","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"}},"createdAt":"2026-07-15T00:00:00Z"}]}"#
                 return (appResponse(for: request), Data(json.utf8))
             case "/v2/runs/run-parent":
+                parentReads.increment()
                 let json = #"{"summary":{"runId":"run-foreign","state":"succeeded","mode":"agent"},"children":[{"runId":"run-child","state":"succeeded","delegatedFromRunId":"run-parent"}],"lastSeq":1}"#
                 return (appResponse(for: request), Data(json.utf8))
             default:
@@ -3282,6 +3238,8 @@ struct AppModelRefreshTests {
         model.workspaceHistoryVisible = true
         await model.loadWorkspaceHistory()
         await model.ensureRunDetail("run-parent", insertingIfMissing: true)
+        #expect(model.selectedHistory?.rows.first?.runId == "run-parent")
+        #expect(parentReads.count == 1)
 
         #expect(model.liveTasks.isEmpty)
         #expect(!model.hydratedRunDetails.contains("run-parent"))
@@ -3323,7 +3281,8 @@ struct AppModelRefreshTests {
     }
 
     @MainActor
-    @Test func lateColdDetailFromPreviousThreadCannotRestoreRowsOrStreams() async throws {
+    @Test(arguments: [false, true])
+    func lateColdDetailFromPreviousThreadCannotRestoreRowsOrStreams(activeHead: Bool) async throws {
         let releaseParent = DispatchSemaphore(value: 0)
         defer {
             releaseParent.signal()
@@ -3336,17 +3295,20 @@ struct AppModelRefreshTests {
             session: URLSession(configuration: config)
         ), requestNotificationAuthorization: false)
         let parentStarted = AppRefreshCallCounter()
+        let expired = AppRefreshCallCounter()
         AppRequestStubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v2/threads/A":
-                let json = #"{"thread":{"id":"A","title":"A","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":["run-parent"],"headRunId":"run-parent","needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"},"sessions":[],"turns":[{"id":"turn-A","threadId":"A","runId":"run-parent","parentRunId":null,"kind":"agent","prompt":"Delegate","run":{"state":"running","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"}},"createdAt":"2026-07-15T00:00:00Z"}]}"#
+                let state = activeHead ? "running" : "succeeded"
+                let children = activeHead ? "" : #","delegatedChildRunIds":["run-child"]"#
+                let json = #"{"thread":{"id":"A","title":"A","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":["run-parent"],"headRunId":"run-parent","needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"},"sessions":[],"turns":[{"id":"turn-A","threadId":"A","runId":"run-parent","parentRunId":null,"kind":"agent","prompt":"Delegate","run":{"state":"\#(state)","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"}\#(children)},"createdAt":"2026-07-15T00:00:00Z"}]}"#
                 return (appResponse(for: request), Data(json.utf8))
             case "/v2/threads/B":
                 let json = #"{"thread":{"id":"B","title":"B","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"},"sessions":[],"turns":[]}"#
                 return (appResponse(for: request), Data(json.utf8))
             case "/v2/runs/run-parent":
                 parentStarted.increment()
-                _ = releaseParent.wait(timeout: .now() + 5)
+                if releaseParent.wait(timeout: .now() + 5) == .timedOut { expired.increment() }
                 let json = #"{"summary":{"runId":"run-parent","state":"running","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"}},"children":[{"runId":"run-child","state":"running","mode":"ask","delegatedFromRunId":"run-parent"}],"lastSeq":9}"#
                 return (appResponse(for: request), Data(json.utf8))
             case "/v2/runs":
@@ -3362,10 +3324,15 @@ struct AppModelRefreshTests {
             try #require(ContinuousClock.now <= deadline, "parent detail never reached the stub")
             await Task.yield()
         }
+        let detail = try #require(model.runDetailLoads["run-parent"])
+        #expect(model.liveTasks.isEmpty == !activeHead)
         model.runListReconciliationNeeded = true
         await model.openThread("B")
         releaseParent.signal()
         await openA.value
+        await detail.value
+        #expect(expired.count == 0)
+        #expect(parentStarted.count == 1)
 
         #expect(model.selectedThreadId == "B")
         #expect(model.liveTasks.isEmpty)
@@ -3382,8 +3349,8 @@ struct AppModelRefreshTests {
             baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
             session: URLSession(configuration: config)
         ), requestNotificationAuthorization: false)
-        nonisolated(unsafe) var parentDetailCalls = 0
-        nonisolated(unsafe) var listCalls = 0
+        let parentDetailCalls = AppRefreshCallCounter()
+        let listCalls = AppRefreshCallCounter()
         AppRequestStubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v2/threads/A":
@@ -3393,12 +3360,11 @@ struct AppModelRefreshTests {
                 let json = #"{"thread":{"id":"B","title":"B","repoRoot":null,"mode":null,"workspaceMode":"in_place","authPreference":null,"primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"2026-07-15T00:00:00Z","updatedAt":"2026-07-15T00:00:00Z"},"sessions":[],"turns":[]}"#
                 return (appResponse(for: request), Data(json.utf8))
             case "/v2/runs/run-parent":
-                parentDetailCalls += 1
-                let json = #"{"summary":{"runId":"run-parent","state":"succeeded","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"}},"children":[{"runId":"run-child","state":"succeeded","mode":"ask","delegatedFromRunId":"run-parent"}],"lastSeq":9}"#
+                let parent = parentDetailCalls.incrementAndGet() == 1 ? #","parentRunId":"run-parent""# : ""
+                let json = #"{"summary":{"runId":"run-parent","state":"succeeded","mode":"agent","delegation":{"requested":true,"effective":true,"used":true,"reason":"used"}},"children":[{"runId":"run-child","state":"succeeded","mode":"ask","delegatedFromRunId":"run-parent"\#(parent)}],"lastSeq":9}"#
                 return (appResponse(for: request), Data(json.utf8))
             case "/v2/runs":
-                listCalls += 1
-                if listCalls == 1 { throw AppRefreshTestError.badRequest }
+                if listCalls.incrementAndGet() == 1 { throw AppRefreshTestError.badRequest }
                 return (appResponse(for: request), Data(#"{"runs":[]}"#.utf8))
             default:
                 throw AppRefreshTestError.badRequest
@@ -3407,6 +3373,8 @@ struct AppModelRefreshTests {
 
         await model.openThread("A")
         #expect(model.liveTasks.map(\.id) == ["run-parent", "run-child"])
+        #expect(parentDetailCalls.count == 1)
+        #expect(model.delegatedChildren(of: "run-parent").map(\.id) == ["run-child"])
         await model.openThread("B")
         #expect(model.liveTasks.map(\.id) == ["run-parent", "run-child"])
         #expect(model.runListReconciliationNeeded)
@@ -3419,7 +3387,8 @@ struct AppModelRefreshTests {
 
         await model.openThread("A")
         #expect(model.liveTasks.map(\.id) == ["run-parent", "run-child"])
-        #expect(parentDetailCalls == 2)
+        #expect(parentDetailCalls.count == 2)
+        #expect(model.delegatedChildren(of: "run-parent").map(\.id) == ["run-child"])
     }
 
     @MainActor
@@ -3568,157 +3537,100 @@ struct AppModelRefreshTests {
 
     @MainActor
     @Test func overlappingViewHydrationUsesOneRunDetailRequest() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        model.liveTasks = [TaskRun(
-            id: "run-static", title: "Run", prompt: "", mode: .agent, phase: .succeeded,
-            project: "Project", harnesses: [], n: 1,
-            createdAt: .now, updatedAt: .now,
-            spendUsd: 0, capUsd: 0, spendKnown: false, capKnown: false,
-            routeProof: .unverified, attentionNote: nil, plan: [], activity: [],
-            candidates: [], findings: [], diff: []
-        )]
-        nonisolated(unsafe) var calls = 0
-        AppRequestStubURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-static" else {
-                throw AppRefreshTestError.badRequest
-            }
-            calls += 1
-            Thread.sleep(forTimeInterval: 0.06)
-            return (appResponse(for: request), Data(
-                #"{"summary":{"runId":"run-static","state":"succeeded","mode":"agent"},"lastSeq":2}"#.utf8))
+        let fixture = ResourceAppFixture()
+        let lead = HistoryTestGate()
+        defer { lead.release(); fixture.handler = nil }
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false)
+        var row = liveRunInAnotherThread("run-static")
+        row.phase = .succeeded
+        model.liveTasks = [row]
+        let calls = AppRefreshCallCounter()
+        fixture.handler = { request in
+            guard request.url.path == "/v2/runs/run-static" else { throw AppRefreshTestError.badRequest }
+            if calls.incrementAndGet() == 1 { await lead.wait() }
+            return (200, Data(#"{"summary":{"runId":"run-static","state":"succeeded","mode":"agent"},"lastSeq":2}"#.utf8))
         }
-
         let first = Task { await model.ensureRunDetail("run-static") }
-        try await Task.sleep(for: .milliseconds(10))
-        await model.ensureRunDetail("run-static")
+        try await lead.entered()
+        var joined = false
+        let second = Task {
+            joined = true
+            await model.ensureRunDetail("run-static")
+        }
+        try await waitForAppTest({ joined }, message: "second view never requested the run")
+        lead.release()
         await first.value
+        await second.value
+        #expect(model.hydratedRunDetails.contains("run-static"))
         await model.ensureRunDetail("run-static")
-
-        #expect(calls == 1)
+        #expect(calls.count == 1)
     }
 
     @MainActor
-    @Test func delayedOldClientDetailCannotRepopulateAfterReconnectFence() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        model.liveTasks = [TaskRun(
-            id: "run-stale-detail", title: "Run", prompt: "", mode: .agent, phase: .running,
-            project: "Project", harnesses: [], n: 1,
-            createdAt: .now, updatedAt: .now,
-            spendUsd: 0, capUsd: 0, spendKnown: false, capKnown: false,
-            routeProof: .unverified, attentionNote: nil, plan: [], activity: [],
-            candidates: [], findings: [], diff: []
-        )]
-        AppRequestStubURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-stale-detail" else {
-                throw AppRefreshTestError.badRequest
-            }
-            Thread.sleep(forTimeInterval: 0.12)
-            return (appResponse(for: request), Data(
-                #"{"summary":{"runId":"run-stale-detail","state":"succeeded","mode":"agent"},"lastSeq":4}"#.utf8))
-        }
-
-        let load = Task { await model.loadRunDetail("run-stale-detail") }
-        try await Task.sleep(for: .milliseconds(20))
-        model.enterHardOffline()
-        await load.value
-
-        #expect(model.liveTasks.isEmpty)
-    }
-
-    @MainActor
-    @Test func delayedOldArtifactFallbackCannotPoisonReconnectHydration() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        model.liveTasks = [TaskRun(
-            id: "run-stale-artifact", title: "Run", prompt: "", mode: .agent, phase: .running,
-            project: "Project", harnesses: [], n: 1,
-            createdAt: .now, updatedAt: .now,
-            spendUsd: 0, capUsd: 0, spendKnown: false, capKnown: false,
-            routeProof: .unverified, attentionNote: nil, plan: [], activity: [],
-            candidates: [], findings: [], diff: []
-        )]
-        let artifactStarted = AppRefreshCallCounter()
-        AppRequestStubURLProtocol.handler = { request in
-            switch request.url?.path {
-            case "/v2/runs/run-stale-artifact":
-                return (appResponse(for: request), Data(
-                    #"{"summary":{"runId":"run-stale-artifact","state":"succeeded","mode":"agent"},"lastSeq":4}"#.utf8))
-            case "/v2/runs/run-stale-artifact/artifacts/final/answer.md":
-                artifactStarted.increment()
-                Thread.sleep(forTimeInterval: 0.15)
-                return (appResponse(for: request), Data("stale answer".utf8))
-            default:
-                throw AppRefreshTestError.badRequest
+    @Test(arguments: [false, true], [false, true])
+    func delayedOldClientDetailCannotRepopulateAfterReconnectFence(artifact: Bool, offline: Bool) async throws {
+        let fixture = ResourceAppFixture()
+        let gate = HistoryTestGate()
+        defer { gate.release(); fixture.handler = nil }
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false)
+        let id = artifact ? "run-stale-artifact" : "run-stale-detail"
+        model.liveTasks = [liveRunInAnotherThread(id)]
+        let calls = AppRefreshCallCounter()
+        fixture.handler = { request in
+            switch request.url.path {
+            case "/v2/runs/\(id)":
+                if !artifact, calls.incrementAndGet() == 1 { await gate.wait() }
+                return (200, Data(#"{"summary":{"runId":"\#(id)","state":"succeeded","mode":"agent"},"lastSeq":4}"#.utf8))
+            case "/v2/runs/\(id)/artifacts/final/answer.md":
+                if artifact, calls.incrementAndGet() == 1 { await gate.wait() }
+                return (200, Data("stale answer".utf8))
+            default: throw AppRefreshTestError.badRequest
             }
         }
-
-        let load = Task { await model.loadRunDetail("run-stale-artifact") }
-        for _ in 0..<100 where artifactStarted.count == 0 {
-            try await Task.sleep(for: .milliseconds(5))
+        let load = Task { await model.loadRunDetail(id) }
+        try await gate.entered()
+        if offline {
+            model.enterHardOffline()
+        } else {
+            // Same run id, another client. Let the old response arrive without cancellation.
+            model.adoptClientForReconnect(fixture.gateway())
+            model.liveTasks[0].answerText = "replacement"
         }
-        #expect(artifactStarted.count == 1)
-        model.enterHardOffline()
+        gate.release()
         await load.value
-
-        #expect(model.liveTasks.isEmpty)
-        #expect(!model.hydratedRunDetails.contains("run-stale-artifact"))
+        #expect(calls.count == 1)
+        if offline {
+            #expect(model.liveTasks.isEmpty)
+        } else {
+            #expect(model.liveTasks.first?.phase == .running)
+            #expect(model.liveTasks.first?.answerText == "replacement")
+        }
+        #expect(!model.hydratedRunDetails.contains(id))
     }
 
     @MainActor
     @Test func detailRemovedDuringArtifactFallbackIsNotMarkedHydrated() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        model.liveTasks = [TaskRun(
-            id: "run-removed", title: "Run", prompt: "", mode: .agent, phase: .running,
-            project: "Project", harnesses: [], n: 1,
-            createdAt: .now, updatedAt: .now,
-            spendUsd: 0, capUsd: 0, spendKnown: false, capKnown: false,
-            routeProof: .unverified, attentionNote: nil, plan: [], activity: [],
-            candidates: [], findings: [], diff: []
-        )]
+        let fixture = ResourceAppFixture()
+        let gate = HistoryTestGate()
+        defer { gate.release(); fixture.handler = nil }
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false)
+        model.liveTasks = [liveRunInAnotherThread("run-removed")]
         let artifactStarted = AppRefreshCallCounter()
-        AppRequestStubURLProtocol.handler = { request in
-            switch request.url?.path {
+        fixture.handler = { request in
+            switch request.url.path {
             case "/v2/runs/run-removed":
-                return (appResponse(for: request), Data(
-                    #"{"summary":{"runId":"run-removed","state":"succeeded","mode":"agent"},"lastSeq":4}"#.utf8))
+                return (200, Data(#"{"summary":{"runId":"run-removed","state":"succeeded","mode":"agent"},"lastSeq":4}"#.utf8))
             case "/v2/runs/run-removed/artifacts/final/answer.md":
-                artifactStarted.increment()
-                Thread.sleep(forTimeInterval: 0.15)
-                return (appResponse(for: request), Data("answer".utf8))
-            default:
-                throw AppRefreshTestError.badRequest
+                if artifactStarted.incrementAndGet() == 1 { await gate.wait() }
+                return (200, Data("answer".utf8))
+            default: throw AppRefreshTestError.badRequest
             }
         }
-
         let load = Task { await model.loadRunDetail("run-removed") }
-        for _ in 0..<100 where artifactStarted.count == 0 {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await gate.entered()
         #expect(artifactStarted.count == 1)
         model.liveTasks.removeAll()
+        gate.release()
         await load.value
 
         #expect(model.liveTasks.isEmpty)
@@ -3726,7 +3638,8 @@ struct AppModelRefreshTests {
     }
 
     @MainActor
-    @Test func lateOldClientCannotClearNewSameRunDetailState() async throws {
+    @Test(arguments: [5, 25])
+    func lateOldClientCannotClearNewSameRunDetailState(oldSeq: Int) async throws {
         let releaseOld = DispatchSemaphore(value: 0)
         defer {
             releaseOld.signal()
@@ -3757,7 +3670,7 @@ struct AppModelRefreshTests {
             if request.url?.port == 1111 {
                 oldStarted.increment()
                 _ = releaseOld.wait(timeout: .now() + 5)
-                let json = #"{"summary":{"runId":"run-overlap","state":"failed","mode":"agent","error":"old failure"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"old answer","truncated":false},"lastSeq":5}"#
+                let json = #"{"summary":{"runId":"run-overlap","state":"failed","mode":"agent","error":"old failure"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"old answer","truncated":false},"lastSeq":\#(oldSeq)}"#
                 return (appResponse(for: request), Data(json.utf8))
             }
             let json = #"{"summary":{"runId":"run-overlap","state":"succeeded","mode":"agent"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"new answer","truncated":false},"lastSeq":20}"#
@@ -3946,47 +3859,41 @@ struct AppModelRefreshTests {
     }
 
     @MainActor
-    @Test func milestoneBurstSharesOneDetailLoadAndAtMostOneTrailingRefresh() async {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        model.liveTasks = [TaskRun(
-            id: "run-burst", title: "Run", prompt: "", mode: .agent, phase: .running,
-            project: "Project", harnesses: [], n: 1,
-            createdAt: .now, updatedAt: .now,
-            spendUsd: 0, capUsd: 0, spendKnown: false, capKnown: false,
-            routeProof: .unverified, attentionNote: nil, plan: [], activity: [],
-            candidates: [], findings: [], diff: []
-        )]
+    @Test func milestoneBurstSharesOneDetailLoadAndAtMostOneTrailingRefresh() async throws {
+        let fixture = ResourceAppFixture()
+        let lead = HistoryTestGate(), trailing = HistoryTestGate()
+        defer { lead.release(); trailing.release(); fixture.handler = nil }
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false)
+        model.liveTasks = [liveRunInAnotherThread("run-burst")]
         let calls = AppRefreshCallCounter()
-        AppRequestStubURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-burst" else {
-                throw AppRefreshTestError.badRequest
+        fixture.handler = { request in
+            guard request.url.path == "/v2/runs/run-burst" else { throw AppRefreshTestError.badRequest }
+            switch calls.incrementAndGet() {
+            case 1: await lead.wait()
+            case 2: await trailing.wait()
+            default: break
             }
-            calls.increment()
-            Thread.sleep(forTimeInterval: 0.08)
-            let json = #"{"summary":{"runId":"run-burst","state":"running","mode":"agent"},"lastSeq":10}"#
-            return (appResponse(for: request), Data(json.utf8))
+            return (200, Data(#"{"summary":{"runId":"run-burst","state":"running","mode":"agent"},"lastSeq":10}"#.utf8))
         }
-
-        let first = Task { await model.loadRunDetail("run-burst") }
-        let duringTrailing = Task {
-            try? await Task.sleep(for: .milliseconds(110))
-            await model.loadRunDetail("run-burst")
-        }
-        try? await Task.sleep(for: .milliseconds(20))
-        await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<5 {
-                group.addTask { await model.loadRunDetail("run-burst") }
+        var arrivals = 0
+        func trigger() -> Task<Void, Never> {
+            Task { @MainActor in
+                arrivals += 1
+                await model.loadRunDetail("run-burst")
             }
         }
-        await first.value
-        await duringTrailing.value
-
+        let first = trigger()
+        try await lead.entered()
+        let burst = (0..<5).map { _ in trigger() }
+        try await waitForAppTest({ arrivals == 6 }, message: "lead burst did not enter")
+        #expect(calls.count == 1)
+        lead.release()
+        try await trailing.entered()
+        let last = trigger()
+        try await waitForAppTest({ arrivals == 7 }, message: "trailing trigger did not enter")
+        #expect(!model.runDetailTrailing.contains("run-burst"))
+        trailing.release()
+        for task in [first, last] + burst { await task.value }
         #expect(calls.count == 2)
     }
 
@@ -4189,12 +4096,13 @@ struct AppModelRefreshTests {
 
         AppRequestStubURLProtocol.handler = { request in
             guard request.url?.path == "/v2/runs" else { throw AppRefreshTestError.badRequest }
-            return (appResponse(for: request), Data(#"{"runs":[{"runId":"run-live","state":"running"}]}"#.utf8))
+            return (appResponse(for: request), Data(#"{"runs":[{"runId":"run-live","state":"running","prompt":"Refreshed request"}]}"#.utf8))
         }
 
         await model.refreshRuns()
 
         let merged = try #require(model.liveTasks.first)
+        #expect(merged.prompt == "Refreshed request")
         #expect(merged.retryStatus?.attempt == 3)
         #expect(merged.retryStatus?.errorCategory == "overloaded")
         #expect(merged.attentionNote == "Waiting on Anthropic — retrying")
@@ -4204,81 +4112,39 @@ struct AppModelRefreshTests {
     /// (`enterHardOffline` nils the client) must not repopulate the wiped snapshot
     /// from the OLD client — the post-await generation/identity re-check drops it.
     @MainActor
-    @Test func delayedOldClientRunsResponseCannotRepopulateAfterReconnectFence() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
+    @Test(arguments: [false, true])
+    func delayedOldClientRunsResponseCannotRepopulateAfterReconnectFence(offline: Bool) async throws {
+        let fixture = ResourceAppFixture()
+        let gate = HistoryTestGate()
+        defer { gate.release(); fixture.handler = nil }
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false)
         model.health = .connected
-        AppRequestStubURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs" else { throw AppRefreshTestError.badRequest }
-            Thread.sleep(forTimeInterval: 0.12)   // still in flight when the fence fires
-            return (appResponse(for: request), Data(#"{"runs":[{"runId":"stale-r1","state":"succeeded"}]}"#.utf8))
+        fixture.handler = { request in
+            guard request.url.path == "/v2/runs" else { throw AppRefreshTestError.badRequest }
+            await gate.wait()
+            return (200, Data(#"{"runs":[{"runId":"stale-r1","state":"succeeded"}]}"#.utf8))
         }
-
         let refresh = Task { await model.refreshRuns() }
-        try await Task.sleep(for: .milliseconds(20))   // lead pass now awaiting listRuns
-        model.enterHardOffline()                        // reconnect fence: client → nil
+        try await gate.entered()
+        if offline { model.enterHardOffline() }
+        else { model.adoptClientForReconnect(fixture.gateway()) }
+        gate.release()
         await refresh.value
-
-        // The OLD client's response never resurrected a run into the wiped snapshot.
         #expect(model.liveTasks.isEmpty)
     }
 
-    /// Round-3 crit #3: a produced text file with malformed UTF-8 is REFUSED as
-    /// not-renderable (naming its path), never silently U+FFFD-replaced and painted
-    /// as if it were real text.
-    @MainActor
-    @Test func producedTextOutcomeRefusesMalformedUtf8() async {
+    @Test func gatewayRefusesMalformedArtifactText() async throws {
         defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
         AppRequestStubURLProtocol.handler = { request in
-            // A lone 0xFF byte is never valid UTF-8.
-            return (appResponse(for: request), Data([0xFF, 0xFE, 0x41]))
+            (appResponse(for: request), Data([0xFF, 0xFE, 0x41]))
         }
-
-        let outcome = await model.producedTextOutcome(runId: "r", path: "artifacts/report.txt")
-        guard case .failure(.notRenderable(let message)) = outcome else {
-            Issue.record("malformed UTF-8 should map to .notRenderable, got \(outcome)")
-            return
+        do {
+            _ = try await appTestGateway(port: 1234).artifactText(runId: "r", path: "final/report.md")
+            Issue.record("Malformed bytes must not be presented as an answer")
+        } catch GatewayError.decoding(let message) {
+            #expect(message.contains("not valid UTF-8"))
+            #expect(message.contains("final/report.md"))
         }
-        #expect(message.contains("not valid UTF-8"))
-        #expect(message.contains("artifacts/report.txt"))
-    }
-
-    /// Round-4 advisory #2: the run-tree artifact-text surface is symmetric with
-    /// producedTextOutcome — a malformed-UTF-8 body is REFUSED as not-renderable
-    /// (naming its path), never silently U+FFFD-replaced. `artifactText` now decodes
-    /// strictly in the client and the outcome layer maps `.decoding` → `.notRenderable`.
-    @MainActor
-    @Test func artifactTextOutcomeRefusesMalformedUtf8() async {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-        AppRequestStubURLProtocol.handler = { request in
-            // A lone 0xFF byte is never valid UTF-8.
-            return (appResponse(for: request), Data([0xFF, 0xFE, 0x41]))
-        }
-
-        let outcome = await model.artifactTextOutcome(runId: "r", path: "final/report.md")
-        guard case .failure(.notRenderable(let message)) = outcome else {
-            Issue.record("malformed UTF-8 should map to .notRenderable, got \(outcome)")
-            return
-        }
-        #expect(message.contains("not valid UTF-8"))
-        #expect(message.contains("final/report.md"))
     }
 
     /// Round-4 advisory #4: a FAILED project-registry refresh must not keep
@@ -4387,9 +4253,11 @@ struct AppModelRefreshTests {
                 "payload": .object(["usd": .number(2), "kind": .string("spend")])
             ])
         ), to: "run-cash")
-        try await Task.sleep(for: .milliseconds(150)) // past the coalesced flush
-        // A subscription run's vendor valuation ticked $2 — cash stays put.
-        #expect((model.liveBoxes["run-cash"]?.spendUsd ?? 0) == 0)
+        let flush = try #require(model.flushTasks["run-cash"])
+        await flush.value
+        let box = try #require(model.liveBoxes["run-cash"])
+        #expect(box.spendUsd == 0)
+        #expect(!box.spendKnown && !box.cashDisclosed)
         model.ingestStreamEnvelope(BusEnvelope(
             seq: 2, kind: "budget",
             event: .object([
@@ -4484,44 +4352,6 @@ struct AppModelRefreshTests {
     }
 
     // MARK: - V11b accounts binding (toggle → PATCH mapping)
-
-    @MainActor
-    @Test func setProfileEnabledPatchesTheCredentialProfileRoute() async throws {
-        defer { AppRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [AppRequestStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
-
-        let patched = AppRefreshCallCounter()
-        // The handler runs off the main actor (CFNetwork queue); keep body
-        // decoding inline (no nested closure literal that would inherit the
-        // test's @MainActor isolation and trap).
-        AppRequestStubURLProtocol.handler = { request in
-            if request.httpMethod == "PATCH",
-               request.url?.path == "/v2/credential-profiles/claude/work" {
-                guard let body = appTestRequestBody(request),
-                      let object = try JSONSerialization.jsonObject(with: body) as? [String: Any],
-                      object["enabled"] as? Bool == false else {
-                    throw AppRefreshTestError.badRequest
-                }
-                patched.increment()
-                let json = #"{"profile":{"profile_id":"work","harness_id":"claude","display_name":"Work","credential_kind":"config_dir_login","enabled":false},"status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}}"#
-                return (appResponse(for: request), Data(json.utf8))
-            }
-            // The reload-after-PATCH re-reads the projection.
-            if request.url?.path == "/v2/credential-profiles" {
-                return (appResponse(for: request), Data(#"{"profiles":[],"harnessAccounts":[]}"#.utf8))
-            }
-            throw AppRefreshTestError.badRequest
-        }
-
-        let error = await model.setProfileEnabled(harnessId: "claude", profileId: "work", enabled: false)
-        #expect(error == nil)
-        #expect(patched.count == 1)
-    }
 
     @MainActor
     @Test func profileToggleRefusalReturnsInlineReasonAndKeepsWireState() async throws {

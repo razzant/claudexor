@@ -19,18 +19,21 @@ const packageName = "@claudexor/core";
 const version = "2.0.0";
 const candidateSha = "a".repeat(40);
 const sha512Hex = "b".repeat(128);
-const integrity = `sha512-${Buffer.from("tarball").toString("base64")}`;
+const publishedHex = "e".repeat(128);
+const sri = (hex: string) => `sha512-${Buffer.from(hex, "hex").toString("base64")}`;
+const integrity = sri(sha512Hex);
 const repository = "razzant/claudexor";
 const workflowPath = ".github/workflows/release.yml";
 const ref = "refs/tags/v2.0.0";
 
-function fixture() {
+// A later build of the same source can differ from the tarball the registry already holds.
+function fixture(published = sha512Hex) {
   const statement = {
     _type: "https://in-toto.io/Statement/v1",
     subject: [
       {
         name: "pkg:npm/%40claudexor/core@2.0.0",
-        digest: { sha512: sha512Hex },
+        digest: { sha512: published },
       },
     ],
     predicateType: SLSA,
@@ -56,7 +59,7 @@ function fixture() {
     metadata: {
       "dist-tags": { latest: version },
       dist: {
-        integrity,
+        integrity: sri(published),
         attestations: {
           url: "https://registry.npmjs.org/-/npm/v1/attestations/%40claudexor%2fcore@2.0.0",
           provenance: { predicateType: SLSA },
@@ -98,54 +101,69 @@ function replaceStatement(input: ReturnType<typeof fixture>, next: unknown): voi
 }
 
 describe("npm release provenance", () => {
-  it("rejects a branch ref before creating release output or invoking package tools", () => {
-    const runnerTemp = mkdtempSync(join(tmpdir(), "claudexor-npm-ref-"));
-    try {
-      const result = spawnSync(process.execPath, [publisher, "--provenance"], {
-        encoding: "utf8",
-        env: {
+  it.each([true, false])(
+    "rejects a branch before creating release output (stored token: %s)",
+    (withToken) => {
+      const runnerTemp = mkdtempSync(join(tmpdir(), "claudexor-npm-ref-"));
+      try {
+        const env: NodeJS.ProcessEnv = {
           ...process.env,
           RUNNER_TEMP: runnerTemp,
-          NODE_AUTH_TOKEN: "test-only-token",
           GITHUB_SHA: candidateSha,
           GITHUB_REPOSITORY: repository,
           GITHUB_REF: "refs/heads/main",
           PATH: "",
-        },
-      });
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("GITHUB_REF must be the exact release tag");
-      expect(existsSync(join(runnerTemp, "claudexor-npm-release"))).toBe(false);
-    } finally {
-      rmSync(runnerTemp, { recursive: true, force: true });
-    }
-  });
+        };
+        if (withToken) env.NODE_AUTH_TOKEN = "test-only-token";
+        else delete env.NODE_AUTH_TOKEN;
+        const result = spawnSync(process.execPath, [publisher, "--provenance"], {
+          encoding: "utf8",
+          env,
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("GITHUB_REF must be the exact release tag");
+        expect(result.stderr).not.toContain("NODE_AUTH_TOKEN");
+        expect(existsSync(join(runnerTemp, "claudexor-npm-release"))).toBe(false);
+      } finally {
+        rmSync(runnerTemp, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("binds the published tarball to latest, repository, workflow, tag and candidate SHA", () => {
-    expect(validatePublishedProvenance(fixture())).toEqual({ ok: true, reasons: [] });
+    const input = fixture();
+    expect(validatePublishedProvenance(input)).toEqual({ ok: true, reasons: [] });
+    expect(validatePublishedProvenance({ ...input, allowSameSourceRebuild: true })).toEqual({
+      ok: true,
+      reasons: [],
+    });
   });
 
   it.each([
     [
       "registry integrity",
+      "tarball integrity mismatch",
       (input: ReturnType<typeof fixture>) => {
         input.metadata.dist.integrity = "sha512-wrong";
       },
     ],
     [
       "metadata predicate",
+      "npm metadata provenance predicate mismatch",
       (input: ReturnType<typeof fixture>) => {
         input.metadata.dist.attestations.provenance.predicateType = "wrong";
       },
     ],
     [
       "SLSA attestation",
+      "SLSA provenance attestation is missing",
       (input: ReturnType<typeof fixture>) => {
         input.attestationDocument.attestations = [];
       },
     ],
     [
       "subject PURL",
+      "SLSA subject does not match the packed tarball",
       (input: ReturnType<typeof fixture>) => {
         const next = statement(input);
         next.subject[0].name = "pkg:npm/other@2.0.0";
@@ -154,6 +172,7 @@ describe("npm release provenance", () => {
     ],
     [
       "tarball digest",
+      "SLSA subject does not match the packed tarball",
       (input: ReturnType<typeof fixture>) => {
         const next = statement(input);
         next.subject[0].digest.sha512 = "c".repeat(128);
@@ -162,6 +181,7 @@ describe("npm release provenance", () => {
     ],
     [
       "repository",
+      "SLSA workflow identity mismatch",
       (input: ReturnType<typeof fixture>) => {
         const next = statement(input);
         next.predicate.buildDefinition.externalParameters.workflow.repository =
@@ -171,6 +191,7 @@ describe("npm release provenance", () => {
     ],
     [
       "workflow path",
+      "SLSA workflow identity mismatch",
       (input: ReturnType<typeof fixture>) => {
         const next = statement(input);
         next.predicate.buildDefinition.externalParameters.workflow.path =
@@ -180,6 +201,7 @@ describe("npm release provenance", () => {
     ],
     [
       "workflow ref",
+      "SLSA workflow identity mismatch",
       (input: ReturnType<typeof fixture>) => {
         const next = statement(input);
         next.predicate.buildDefinition.externalParameters.workflow.ref = "refs/heads/main";
@@ -188,6 +210,7 @@ describe("npm release provenance", () => {
     ],
     [
       "candidate commit",
+      "SLSA source commit mismatch",
       (input: ReturnType<typeof fixture>) => {
         const next = statement(input);
         next.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = "d".repeat(40);
@@ -196,72 +219,28 @@ describe("npm release provenance", () => {
     ],
     [
       "latest dist-tag",
+      "latest dist-tag mismatch",
       (input: ReturnType<typeof fixture>) => {
         input.metadata["dist-tags"].latest = "1.0.1";
       },
     ],
-  ])("rejects mismatched %s", (_label, mutate) => {
+  ])("rejects mismatched %s", (_label, reason, mutate) => {
     const input = fixture();
     mutate(input);
-    expect(validatePublishedProvenance(input).ok).toBe(false);
-  });
-
-  // v2.1.1 postmortem: builds are not byte-reproducible across CI runs, so
-  // the already-published SKIP path anchors on npm's provenance instead of
-  // local byte-identity — the SLSA subject must match the PUBLISHED tarball
-  // digest and the workflow/tag/commit identity stays fully enforced.
-  describe("allowSameSourceRebuild (retry skip path)", () => {
-    function rebuildFixture() {
-      const input = fixture();
-      // A published tarball whose bytes differ from the local re-pack: the
-      // registry integrity and the SLSA subject agree with EACH OTHER but
-      // not with the local integrity/sha512Hex.
-      const publishedSha512Hex = "e".repeat(128);
-      input.metadata.dist.integrity = `sha512-${Buffer.from(publishedSha512Hex, "hex").toString("base64")}`;
-      const next = statement(input);
-      next.subject[0].digest.sha512 = publishedSha512Hex;
-      replaceStatement(input, next);
-      return { ...input, allowSameSourceRebuild: true };
-    }
-
-    it("accepts a same-source rebuild whose provenance matches the published bytes", () => {
-      expect(validatePublishedProvenance(rebuildFixture())).toEqual({ ok: true, reasons: [] });
-    });
-
-    it("still rejects the same rebuild under the strict fresh-publish contract", () => {
-      expect(
-        validatePublishedProvenance({ ...rebuildFixture(), allowSameSourceRebuild: false }).ok,
-      ).toBe(false);
-    });
-
-    it("rejects a published subject that does not match the published tarball", () => {
-      const input = rebuildFixture();
-      const next = statement(input);
-      next.subject[0].digest.sha512 = "f".repeat(128);
-      replaceStatement(input, next);
-      expect(validatePublishedProvenance(input).ok).toBe(false);
-    });
-
-    it("rejects a rebuild from a different candidate commit", () => {
-      const input = rebuildFixture();
-      const next = statement(input);
-      next.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = "d".repeat(40);
-      replaceStatement(input, next);
-      expect(validatePublishedProvenance(input).ok).toBe(false);
-    });
-
-    it("rejects a rebuild published by a different workflow ref", () => {
-      const input = rebuildFixture();
-      const next = statement(input);
-      next.predicate.buildDefinition.externalParameters.workflow.ref = "refs/heads/main";
-      replaceStatement(input, next);
-      expect(validatePublishedProvenance(input).ok).toBe(false);
+    expect(validatePublishedProvenance(input)).toMatchObject({
+      ok: false,
+      reasons: expect.arrayContaining([reason]),
     });
   });
 });
 
 describe("npm release publishing", () => {
-  function registry(views: any[], publishes: any[] = [{ status: 0 }], fetches: any[] = [200]) {
+  function registry(
+    views: any[],
+    publishes: any[] = [{ status: 0 }],
+    fetches: any[] = [200],
+    document?: ReturnType<typeof fixture>["attestationDocument"],
+  ) {
     const { metadata: _metadata, attestationDocument, ...input } = fixture();
     let clock = 0;
     const take = (items: any[]) => (items.length > 1 ? items.shift() : items[0]);
@@ -276,11 +255,16 @@ describe("npm release publishing", () => {
         if (typeof answer === "string") return { status: 1, stderr: `npm error code ${answer}` };
         return { status: 0, stdout: JSON.stringify(answer) };
       },
-      fetch: vi.fn(async (_url, options) => {
+      fetch: vi.fn(async (url, options) => {
+        calls.push(["attest", String(url)]);
         expect(options.signal).toBeInstanceOf(AbortSignal);
         const answer = take(fetches);
         if (answer instanceof Error) throw answer;
-        return { status: answer, ok: answer === 200, json: async () => attestationDocument };
+        return {
+          status: answer,
+          ok: answer === 200,
+          json: async () => document ?? attestationDocument,
+        };
       }),
       now: () => clock,
       sleep: vi.fn(async (ms) => {
@@ -289,7 +273,12 @@ describe("npm release publishing", () => {
       log: vi.fn(),
       error: vi.fn(),
     };
-    return { input, io, calls, publishes: () => calls.filter((args) => args[0] === "publish") };
+    return {
+      input,
+      io,
+      steps: () => calls.map(([step]) => step),
+      publishes: () => calls.filter(([step]) => step === "publish"),
+    };
   }
   const failed = (code: string) => ({ status: 1, stderr: `npm error code ${code}` });
 
@@ -299,14 +288,14 @@ describe("npm release publishing", () => {
     expect(r.publishes()).toEqual(
       Array(2).fill(["publish", "/packed/core.tgz", "--access", "public", "--provenance"]),
     );
-    expect(r.calls.map((args) => args[0])).toEqual(["view", "publish", "view", "publish", "view"]);
+    expect(r.steps()).toEqual(["view", "publish", "view", "publish", "view", "attest"]);
     expect(r.io.sleep).toHaveBeenCalledWith(15_000);
   });
 
   it("accepts a failed acknowledgement only after reading and validating the exposed original bytes", async () => {
     const r = registry([404, fixture().metadata], [failed("ECONNRESET")]);
     await publishNpmPackage("core.tgz", r.input, r.io);
-    expect(r.publishes()).toHaveLength(1);
+    expect(r.steps()).toEqual(["view", "publish", "view", "attest"]);
   });
 
   it("never repeats an acknowledged publish while its version listing lags", async () => {
@@ -341,7 +330,16 @@ describe("npm release publishing", () => {
   it("reconciles the final failed attempt without a fourth publish", async () => {
     const r = registry([404, 404, 404, fixture().metadata], [failed("ENOTFOUND")]);
     await publishNpmPackage("core.tgz", r.input, r.io);
-    expect(r.publishes()).toHaveLength(3);
+    expect(r.steps()).toEqual([
+      "view",
+      "publish",
+      "view",
+      "publish",
+      "view",
+      "publish",
+      "view",
+      "attest",
+    ]);
   });
 
   it.each(["E401", "E403", "EINTEGRITY", "ENOENT", "EUNKNOWN"])(
@@ -357,7 +355,7 @@ describe("npm release publishing", () => {
   it("retries a transient view before deciding whether to publish", async () => {
     const r = registry(["EAI_AGAIN", 404, fixture().metadata]);
     await publishNpmPackage("core.tgz", r.input, r.io);
-    expect(r.calls.map((args) => args[0])).toEqual(["view", "view", "publish", "view"]);
+    expect(r.steps()).toEqual(["view", "view", "publish", "view", "attest"]);
     expect(r.publishes()).toHaveLength(1);
   });
 
@@ -486,52 +484,71 @@ describe("npm release publishing", () => {
     await publishNpmPackage("core.tgz", r.input, r.io);
     expect(r.publishes()).toHaveLength(1);
     expect(r.io.sleep).toHaveBeenCalledWith(10_000);
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it("never treats a newly exposed mismatching publication as a same-source rebuild", async () => {
-    const other = fixture().metadata;
-    other.dist.integrity = `sha512-${Buffer.from(sha512Hex, "hex").toString("base64")}`;
-    const r = registry([404, other], [failed("ECONNRESET")]);
+    const published = fixture(publishedHex);
+    const r = registry(
+      [404, published.metadata],
+      [failed("ECONNRESET")],
+      undefined,
+      published.attestationDocument,
+    );
     await expect(publishNpmPackage("core.tgz", r.input, r.io)).rejects.toThrow(
       "tarball integrity mismatch",
     );
-    expect(r.publishes()).toHaveLength(1);
+    expect(r.steps()).toEqual(["view", "publish", "view", "attest"]);
   });
 
-  it("retains the verified pre-existing same-source rebuild path", async () => {
-    const existing = fixture().metadata;
-    existing.dist.integrity = `sha512-${Buffer.from(sha512Hex, "hex").toString("base64")}`;
-    const r = registry([existing]);
+  it("verifies the previously published bytes of a same-source rebuild before skipping", async () => {
+    const published = fixture(publishedHex);
+    expect(validatePublishedProvenance({ ...published, allowSameSourceRebuild: true })).toEqual({
+      ok: true,
+      reasons: [],
+    });
+    const r = registry([published.metadata], undefined, undefined, published.attestationDocument);
     await publishNpmPackage("core.tgz", r.input, r.io);
-    expect(r.publishes()).toHaveLength(0);
+    expect(r.steps()).toEqual(["view", "attest"]);
     expect(r.io.log).toHaveBeenCalledWith(
       `npm already published with verified provenance: ${packageName}@${version}`,
     );
   });
 
-  it("needs no stored npm token: a run without NODE_AUTH_TOKEN reaches the release checks", () => {
-    const runnerTemp = mkdtempSync(join(tmpdir(), "claudexor-npm-oidc-"));
-    try {
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        RUNNER_TEMP: runnerTemp,
-        GITHUB_SHA: candidateSha,
-        GITHUB_REPOSITORY: repository,
-        GITHUB_REF: "refs/heads/main",
-        PATH: "",
-      };
-      delete env.NODE_AUTH_TOKEN;
-      const result = spawnSync(process.execPath, [publisher, "--provenance"], {
-        encoding: "utf8",
-        env,
-      });
-      expect(result.status).toBe(1);
-      expect(result.stderr).not.toContain("NODE_AUTH_TOKEN");
-      expect(result.stderr).toContain("GITHUB_REF must be the exact release tag");
-    } finally {
-      rmSync(runnerTemp, { recursive: true, force: true });
-    }
-  });
+  it.each([
+    [
+      "subject",
+      "SLSA subject does not match the published tarball",
+      (doc: any) => {
+        doc.subject[0].digest.sha512 = "f".repeat(128);
+      },
+    ],
+    [
+      "commit",
+      "SLSA source commit mismatch",
+      (doc: any) => {
+        doc.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = "d".repeat(40);
+      },
+    ],
+    [
+      "ref",
+      "SLSA workflow identity mismatch",
+      (doc: any) => {
+        doc.predicate.buildDefinition.externalParameters.workflow.ref = "refs/heads/main";
+      },
+    ],
+  ] as const)(
+    "refuses a previously published rebuild with a different %s",
+    async (_, reason, change) => {
+      const published = fixture(publishedHex);
+      const next = statement(published);
+      change(next);
+      replaceStatement(published, next);
+      const r = registry([published.metadata], undefined, undefined, published.attestationDocument);
+      await expect(publishNpmPackage("core.tgz", r.input, r.io)).rejects.toThrow(reason);
+      expect(r.steps()).toEqual(["view", "attest"]);
+    },
+  );
 
   it("reports npm's error lines instead of the debug-log pointer", () => {
     const stderr = [

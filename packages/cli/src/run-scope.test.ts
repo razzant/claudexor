@@ -1,3 +1,5 @@
+import { buildNewThread, mergeThreadPatch } from "../../daemon/src/thread-store-support.js";
+import { projectThread } from "../../control-api/src/thread-projection.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "./args.js";
 import { runModeFlagScopeError } from "./command-scope.js";
@@ -115,6 +117,9 @@ describe("ask --new-thread: the explicit CLI start of a conversation", () => {
       startAskThread(addr, { scope: { kind: "project", root: "/gone" } }),
     ).rejects.toMatchObject({
       message: "the project root is gone",
+      code: "project_root_missing",
+      retryable: false,
+      category: "operational",
     });
   });
 
@@ -147,13 +152,13 @@ describe("ask --new-thread: the explicit CLI start of a conversation", () => {
 
 describe("--resume: the newest thread of this project (D28)", () => {
   const addr = { baseUrl: "http://127.0.0.1:1", token: "fixture" };
-  const thread = (id: string, updatedAt: string, repoRoot: string) => ({
+  const thread = (id: string, updatedAt: string, repoRoot: string | null, state = "active") => ({
     id,
     title: id,
     repoRoot,
     createdAt: "2026-07-16T00:00:00.000Z",
     updatedAt,
-    state: "active",
+    state,
   });
   const listing = (threads: unknown[]) =>
     vi.stubGlobal(
@@ -166,15 +171,41 @@ describe("--resume: the newest thread of this project (D28)", () => {
       thread("here-old", "2026-07-16T09:00:00.000Z", process.cwd()),
       thread("elsewhere", "2026-07-16T12:00:00.000Z", "/another/project"),
       thread("here-new", "2026-07-16T10:00:00.000Z", process.cwd()),
+      thread("here-mid", "2026-07-16T09:30:00.000Z", process.cwd()),
+      thread("trash", "2026-07-16T13:00:00.000Z", process.cwd(), "trashed"),
+      thread("archived", "2026-07-16T14:00:00.000Z", process.cwd(), "closed"),
     ]);
     await expect(resumeThreadId(addr)).resolves.toBe("here-new");
   });
 
+  it("filing an older thread into a folder does not make it the --resume target", async () => {
+    vi.useFakeTimers({ now: new Date("2026-10-03T08:00:00.000Z"), toFake: ["Date"] });
+    try {
+      const older = buildNewThread({ repoRoot: process.cwd() });
+      vi.setSystemTime(new Date("2026-10-03T09:00:00.000Z"));
+      const newer = buildNewThread({ repoRoot: process.cwd() });
+      vi.setSystemTime(new Date("2026-10-03T10:00:00.000Z"));
+      const filed = projectThread(mergeThreadPatch(older, { folder: "Research" }), false);
+      expect(filed).toMatchObject({ folder: "Research", updatedAt: "2026-10-03T08:00:00.000Z" });
+      listing([filed, projectThread(newer, false)]);
+      await expect(resumeThreadId(addr)).resolves.toBe(newer.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("names an empty project and a failed listing as two distinct refusals", async () => {
-    listing([thread("elsewhere", "2026-07-16T12:00:00.000Z", "/another/project")]);
-    await expect(resumeThreadId(addr)).rejects.toThrow(
-      "--resume found no threads to continue in this project",
-    );
+    for (const rows of [
+      [],
+      [thread("trash", "2026-07-16T09:00:00.000Z", process.cwd(), "trashed")],
+      [thread("elsewhere", "2026-07-16T12:00:00.000Z", "/another/project")],
+      [thread("unbound", "2026-07-16T23:00:00.000Z", null)],
+    ]) {
+      listing(rows);
+      await expect(resumeThreadId(addr)).rejects.toThrow(
+        "--resume found no threads to continue in this project",
+      );
+    }
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response("", { status: 503 })),

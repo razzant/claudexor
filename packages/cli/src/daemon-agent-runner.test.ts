@@ -1,7 +1,9 @@
+import { ArtifactStore } from "@claudexor/artifact-store";
+import { ActiveTaskContract, RunFailure } from "@claudexor/schema";
 import type { ResourceStorePort } from "@claudexor/daemon";
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
   createAccountEvidence,
   type InteractionRegistry,
@@ -10,7 +12,7 @@ import {
   type RunEventBus,
 } from "@claudexor/daemon";
 import type { DelegationBudgetAuthority } from "@claudexor/orchestrator";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, onTestFinished } from "vitest";
 
 /**
  * Production-shaped positive capability check (INV-120) for the delegated
@@ -65,13 +67,19 @@ function runnerFixture(ingest = vi.fn(), publish = vi.fn()) {
   });
 }
 
+function fresh(prefix: string) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }), 0);
+  return dir;
+}
+
 describe("createDaemonAgentRunner", () => {
   it("forwards execution.delegated so a full run with no trust record is admitted", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claudexor-runner-delegated-"));
+    const dir = fresh("claudexor-runner-delegated-");
     writeFileSync(join(dir, "task.txt"), "do the thing\n");
     // A scoped config dir with NO trust file: admission must come from the
     // delegated marker travelling this path, never from an inherited allow.
-    const configDir = mkdtempSync(join(tmpdir(), "claudexor-runner-notrust-"));
+    const configDir = fresh("claudexor-runner-notrust-");
     process.env.CLAUDEXOR_CONFIG_DIR = configDir;
     try {
       const ingest = vi.fn();
@@ -93,9 +101,10 @@ describe("createDaemonAgentRunner", () => {
       expect(captured.input?.["access"]).toBe("full");
       // And the real gate admitted it, recording the profile honestly.
       expect(res.lifecycle).toBe("succeeded");
-      expect(readFileSync(join(res.runDir, "context", "task.yaml"), "utf8")).toContain(
-        "effective_profile: full",
+      const task = ActiveTaskContract.parse(
+        new ArtifactStore(res.runDir).readYaml(join(res.runDir, "context", "task.yaml")),
       );
+      expect(task.access.effective_profile).toBe("full");
       // Presentation events are still published, but cannot write a second
       // quota observation after the bound native intake has already run.
       const event = {
@@ -132,9 +141,10 @@ describe("createDaemonAgentRunner", () => {
   });
 
   it("forwards the caller's auxiliary roots; the engine canonicalizes, records and gates them", async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-runner-aux-")));
-    const cache = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-runner-aux-cache-")));
-    const spelled = join(cache, ".");
+    const dir = fresh("claudexor-runner-aux-");
+    const cache = fresh("claudexor-runner-aux-cache-");
+    const spelled = `${cache}${sep}.`;
+    expect(spelled).not.toBe(cache);
     writeFileSync(join(dir, "task.txt"), "bootstrap\n");
     const res = (await runnerFixture()(
       {
@@ -154,13 +164,12 @@ describe("createDaemonAgentRunner", () => {
     )) as { lifecycle: string; runDir: string };
     // Caller spelling crosses the daemon boundary; the contract holds the canonical grant.
     expect(captured.input?.["auxiliaryWritableRoots"]).toEqual([spelled]);
-    expect(readFileSync(join(res.runDir, "context", "task.yaml"), "utf8")).toContain(
-      `auxiliary_writable_roots:\n    - ${cache}`,
-    );
+    const store = new ArtifactStore(res.runDir);
+    const task = ActiveTaskContract.parse(store.readYaml(join(res.runDir, "context", "task.yaml")));
+    expect(task.access.auxiliary_writable_roots).toEqual([cache]);
     // fake-success declares no native mechanism: the explicit lane refuses before spawning.
     expect(res.lifecycle).toBe("failed");
-    expect(readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8")).toContain(
-      "code: auxiliary_writable_roots_unsupported",
-    );
+    const failure = RunFailure.parse(store.readYaml(join(res.runDir, "final", "failure.yaml")));
+    expect(failure.code).toBe("auxiliary_writable_roots_unsupported");
   });
 });

@@ -40,16 +40,18 @@ function lane(
   catalog: ReturnType<typeof listed>,
   options: { mode?: "forbidden"; absence?: "advisory" } = {},
 ) {
-  const reads: Array<string | null> = [];
-  const prepares: Array<string | null> = [];
+  const modeOf = (spec?: { diagnosticGeneration?: string }) =>
+    spec && Object.hasOwn(spec, "diagnosticGeneration") ? spec.diagnosticGeneration : null;
+  const reads: Array<ReturnType<typeof modeOf>> = [];
+  const prepares: Array<ReturnType<typeof modeOf>> = [];
   const adapter = {
     id: "fixture",
     async prepareProcessing(spec: { diagnosticGeneration?: string }) {
-      prepares.push(spec.diagnosticGeneration ?? null);
+      prepares.push(modeOf(spec));
       return PREPARED;
     },
     async models(spec?: HarnessModelSpec) {
-      reads.push(spec?.diagnosticGeneration ?? null);
+      reads.push(modeOf(spec));
       return catalog;
     },
     async *run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent> {
@@ -81,29 +83,27 @@ describe("the model gate keeps the admission's probe mode", () => {
   it("reads the catalog under the forbidden mode and adds nothing otherwise", async () => {
     const forbidden = lane(listed(), { mode: "forbidden" });
     const allowed = lane(listed());
-    await forbidden.admit("listed");
+    await expect(forbidden.admit("listed")).resolves.toBeUndefined();
     await allowed.admit("listed");
     expect(forbidden.reads).toEqual(["forbidden"]);
     expect(allowed.reads).toEqual([null]);
   });
 
-  it("leaves the judgement to the harness's own declaration in either mode", async () => {
-    // An advisory harness forwards what its answer did not list; an authoritative one refuses.
-    await expect(
-      lane([], { mode: "forbidden", absence: "advisory" }).admit("pinned"),
-    ).resolves.toBeUndefined();
-    for (const mode of ["forbidden", undefined] as const)
-      await expect(lane([], mode ? { mode } : {}).admit("pinned")).rejects.toBeInstanceOf(
+  it.each(["forbidden", undefined] as const)(
+    "leaves catalog absence to the harness (mode: %s)",
+    async (mode) => {
+      const options = mode ? { mode } : {};
+      const advisory = lane([], { ...options, absence: "advisory" });
+      await expect(advisory.admit("pinned")).resolves.toBeUndefined();
+      expect(advisory.reads).toEqual([mode ?? null]);
+      await expect(lane([], options).admit("pinned")).rejects.toBeInstanceOf(
         HarnessUnavailableError,
       );
-  });
-
-  it("admits a listed model and refuses an absent one under the forbidden mode", async () => {
-    await expect(lane(listed(), { mode: "forbidden" }).admit("listed")).resolves.toBeUndefined();
-    await expect(lane(listed(), { mode: "forbidden" }).admit("absent")).rejects.toBeInstanceOf(
-      HarnessUnavailableError,
-    );
-  });
+      await expect(lane(listed(), options).admit("absent")).rejects.toBeInstanceOf(
+        HarnessUnavailableError,
+      );
+    },
+  );
 
   const dispatchSpec = () =>
     HarnessRunSpec.parse({
@@ -119,19 +119,17 @@ describe("the model gate keeps the admission's probe mode", () => {
     }
   }
 
-  it("carries the same mode into the listing check, the dispatch repeat read and its second preparation", async () => {
-    const dispatch = lane(listed(), { mode: "forbidden" });
-    const spec = dispatchSpec();
-    await drain(dispatch, spec);
-    expect(await routeListsModel(dispatch.routed, spec, "listed")).toBe(true);
-    expect(dispatch.reads).toEqual(["forbidden", "forbidden"]);
-    expect(dispatch.prepares).toEqual(["forbidden"]);
-  });
-
-  it("adds no mode to the repeat read or the second preparation when allowed", async () => {
-    const dispatch = lane(listed());
-    await drain(dispatch, dispatchSpec());
-    expect(dispatch.reads).toEqual([null]);
-    expect(dispatch.prepares).toEqual([null]);
-  });
+  it.each(["forbidden", undefined] as const)(
+    "carries the mode through dispatch, preparation and listing (mode: %s)",
+    async (mode) => {
+      const dispatch = lane(listed(), mode ? { mode } : {});
+      const spec = dispatchSpec();
+      const expected = mode ?? null;
+      await drain(dispatch, spec);
+      expect(dispatch.reads).toEqual([expected]);
+      expect(dispatch.prepares).toEqual([expected]);
+      expect(await routeListsModel(dispatch.routed, spec, "listed")).toBe(true);
+      expect(dispatch.reads).toEqual([expected, expected]);
+    },
+  );
 });

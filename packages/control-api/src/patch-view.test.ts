@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import { readArtifact } from "./artifact-read.js";
-import { unrenderedPatchView } from "./patch-view.js";
 
 // A disk that answers an I/O error from the second read of one file on.
 let failingAfterFirstRead: string | null = null;
@@ -33,44 +32,8 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-function runWithView(reason: string) {
-  const root = mkdtempSync(join(tmpdir(), "cx-patch-view-"));
-  dirs.push(root);
-  mkdirSync(join(root, "final"));
-  writeFileSync(
-    join(root, "final/work_product.yaml"),
-    stringify({
-      meta: { patch_view: { available: false, reason, limitBytes: 100, estimatedBytes: 10 } },
-    }),
-  );
-  return root;
-}
-
-describe("the typed answer for an absent patch view", () => {
-  it("says a result is too large only when it is", () => {
-    expect(
-      unrenderedPatchView(runWithView("exceeds_view_limit"), "final/patch.diff"),
-    ).toMatchObject({
-      code: "patch_view_unavailable",
-      reason: "exceeds_view_limit",
-      error: expect.stringContaining("too large to render as one patch"),
-    });
-  });
-
-  it("says a failed render failed", () => {
-    const answer = unrenderedPatchView(runWithView("render_failed"), "final/patch.diff");
-    expect(answer).toMatchObject({
-      code: "patch_view_unavailable",
-      reason: "render_failed",
-      error: expect.stringContaining("could not be rendered"),
-    });
-    expect(answer!["error"]).not.toContain("too large");
-    expect(answer!["error"]).toContain("can still be applied, verified and reverted");
-  });
-});
-
 /** A Git result's run whose patch view is not rendered, as the route reads it. */
-function unrenderedRun() {
+function unrenderedRun(reason = "exceeds_view_limit", estimatedBytes = 1000) {
   const root = mkdtempSync(join(tmpdir(), "cx-patch-view-run-"));
   dirs.push(root);
   mkdirSync(join(root, "final"));
@@ -85,9 +48,9 @@ function unrenderedRun() {
         result_kind: "patch",
         patch_view: {
           available: false,
-          reason: "exceeds_view_limit",
+          reason,
           limitBytes: 100,
-          estimatedBytes: 1000,
+          estimatedBytes,
         },
       },
     }),
@@ -102,12 +65,26 @@ const patchOf = (root: string) =>
 // error the second time was swallowed into "no such artifact", which the macOS app
 // shows as "No changes in this run". Only a record that is not there is no view.
 describe("the patch artifact of a result through the artifact read", () => {
-  it("answers an unrendered result's typed 413 (the control)", () => {
-    expect(patchOf(unrenderedRun())).toMatchObject({
+  it.each([
+    ["exceeds_view_limit", 1000, "too large to render as one patch"],
+    ["exceeds_view_limit", 10, "too large to render as one patch"],
+    ["render_failed", 10, "could not be rendered"],
+  ] as const)("answers 413 for %s (estimate %i)", (reason, estimate, message) => {
+    const response = patchOf(unrenderedRun(reason, estimate));
+    expect(response).toMatchObject({
       kind: "error",
       status: 413,
-      body: { code: "patch_view_unavailable", reason: "exceeds_view_limit" },
+      body: {
+        code: "patch_view_unavailable",
+        reason,
+        estimatedBytes: estimate,
+        error: expect.stringContaining(message),
+      },
     });
+    if (response.kind === "error" && reason === "render_failed") {
+      expect(response.body.error).not.toContain("too large");
+      expect(response.body.error).toContain("can still be applied, verified and reverted");
+    }
   });
 
   it("fails with the read error when the record cannot be read, never a 404", () => {

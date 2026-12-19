@@ -47,28 +47,46 @@ describe("enqueueAndAwait caller idempotency", () => {
     expect(posts[1]!.body).not.toHaveProperty("idempotencyKey");
   });
 
-  it("continues a thread in its own scope without registering the caller's cwd", async () => {
-    const posts: Array<{ url: string; body: unknown }> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init: RequestInit) => {
-        posts.push({ url, body: JSON.parse(String(init.body)) });
-        return Response.json({ jobId: "job", runId: "run", runDir: "/fixture" });
-      }),
-    );
-    const client = { status: vi.fn().mockResolvedValue({ state: "running" }) };
-    const body = {
-      ...request,
-      threadId: "thr-1",
-      scope: { kind: "project", root: "/elsewhere" },
-      execution: { isolation: "envelope" },
-    };
-    await enqueueAndAwait(client as never, addr, body, { waitForTerminal: false });
-    // One POST, to the thread: the route derives scope from the thread itself.
-    expect(posts).toEqual([
-      { url: `${addr.baseUrl}/v2/threads/thr-1/turns`, body: { mode: "ask", prompt: "inspect" } },
-    ]);
-  });
+  it.each([
+    [
+      {
+        ...request,
+        threadId: "thr-1",
+        scope: { kind: "project", root: "/elsewhere" },
+        execution: { isolation: "envelope" },
+      },
+      { mode: "ask", prompt: "inspect" },
+    ],
+    [
+      {
+        threadId: "thread-1",
+        prompt: "implement",
+        planRef: { runId: "forged", sha256: "a".repeat(64), path: "/tmp/forged" },
+      },
+      { prompt: "implement" },
+    ],
+  ] as const)(
+    "posts only public turn fields to the addressed thread %#",
+    async (body, expected) => {
+      const posts: Array<{ url: string; body: unknown }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          posts.push({ url, body: JSON.parse(String(init.body)) });
+          return Response.json(
+            { jobId: "job", runId: "run", runDir: "/fixture" },
+            { status: "planRef" in body ? 202 : 200 },
+          );
+        }),
+      );
+      const client = { status: vi.fn().mockResolvedValue({ state: "running" }) };
+      await enqueueAndAwait(client as never, addr, body, { waitForTerminal: false });
+      // One POST, to the thread: the route derives scope from the thread itself.
+      expect(posts).toEqual([
+        { url: `${addr.baseUrl}/v2/threads/${body.threadId}/turns`, body: expected },
+      ]);
+    },
+  );
 
   it("preserves internal Delegate admission when the caller supplies no key", async () => {
     const fetch = vi.fn();
@@ -112,23 +130,6 @@ describe("enqueueAndAwait caller idempotency", () => {
     expect(keys).toHaveLength(2);
     expect(keys.every((key) => key.length > 0)).toBe(true);
     expect(keys[0]).not.toBe(keys[1]);
-  });
-
-  it("does not retry or fall back to RPC after an ambiguous HTTP launch", async () => {
-    const failure = new TypeError("response lost after acceptance");
-    const fetch = vi.fn().mockRejectedValue(failure);
-    vi.stubGlobal("fetch", fetch);
-    const client = { enqueue: vi.fn(), status: vi.fn() };
-    await expect(
-      enqueueAndAwait(client as never, addr, request, {
-        waitForTerminal: false,
-        idempotencyKey: "caller-key",
-      }),
-    ).rejects.toBe(failure);
-    expect(fetch).toHaveBeenCalledOnce();
-    expect(new Headers(fetch.mock.calls[0]![1].headers).get("Idempotency-Key")).toBe("caller-key");
-    expect(client.enqueue).not.toHaveBeenCalled();
-    expect(client.status).not.toHaveBeenCalled();
   });
 
   it("refuses a caller key on internal Delegate enqueue before registration or admission", async () => {
@@ -188,6 +189,7 @@ describe("enqueueAndAwait caller idempotency", () => {
         return { id: accepted.record.id, state: queued ? "queued" : "running" };
       });
       const client = {
+        enqueue: vi.fn(),
         // Only the caller's socket poll materializes a queued command. The HTTP
         // route first returns the genuine 202 job-only acceptance.
         status: vi.fn(async (id: string) => {
@@ -242,6 +244,10 @@ describe("enqueueAndAwait caller idempotency", () => {
           failure,
         );
         expect(fetch).toHaveBeenCalledOnce();
+        expect(new Headers(fetch.mock.calls[0]![1]?.headers).get("Idempotency-Key")).toBe(
+          "caller-key",
+        );
+        expect(client.enqueue).not.toHaveBeenCalled();
         expect(client.status).not.toHaveBeenCalled();
         expect(queries.count()).toBe(1);
         const first = await enqueueAndAwait(client as never, address, request, opts);

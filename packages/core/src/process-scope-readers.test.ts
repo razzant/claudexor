@@ -8,7 +8,6 @@ import {
   parseEtime,
   psSelectionVanished,
   runPs,
-  SCOPE_AGE_SLACK_SECONDS,
   scopeAgeSeconds,
   type PsRunFailure,
   type PsRunner,
@@ -94,8 +93,8 @@ describe("darwin census with a known scope age", () => {
         10: "3-00:00:00", // old: cannot carry a marker minted 60 s ago
         20: "00:03", // young
         30: "??", // unparseable: read
-        40: etimeText(age + SCOPE_AGE_SLACK_SECONDS), // exactly age+slack
-        50: etimeText(age + SCOPE_AGE_SLACK_SECONDS + 1), // one second older
+        40: etimeText(120), // 60s scope age plus the 60s allowance
+        50: etimeText(121),
       },
       env: { 10: carrying, 20: carrying, 30: carrying, 40: carrying, 50: carrying },
     });
@@ -497,8 +496,7 @@ describe.runIf(process.platform === "darwin")("darwin census on real processes",
       let out = "";
       child.stdout.on("data", (chunk: Buffer) => {
         out += chunk.toString();
-        const n = Number(out.trim());
-        if (Number.isSafeInteger(n) && n > 0) resolve(n);
+        if (child.pid && out.trim() === String(child.pid)) resolve(child.pid);
       });
       child.once("error", reject);
     });
@@ -525,7 +523,7 @@ describe.runIf(process.platform === "darwin")("darwin census on real processes",
       expect(await reader.confirm(pid, marker)).toBe(true);
     } finally {
       try {
-        process.kill(pid, "SIGKILL");
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       } catch {
         /* already gone */
       }

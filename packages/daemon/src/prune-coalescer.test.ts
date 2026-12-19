@@ -25,7 +25,9 @@ describe("TerminalPruneCoalescer", () => {
     for (let i = 0; i < 10; i++) coalescer.onJobSettled(modelParams);
     expect(prunes).toBe(0);
 
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(prunes).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
     expect(prunes).toBe(1);
 
     // Non-model (product) completion flushes immediately and cancels any pending model timer.
@@ -36,7 +38,9 @@ describe("TerminalPruneCoalescer", () => {
     expect(prunes).toBe(2);
 
     // 100 model completions flush immediately without waiting for the timer.
-    for (let i = 0; i < 100; i++) coalescer.onJobSettled(modelParams);
+    for (let i = 0; i < 99; i++) coalescer.onJobSettled(modelParams);
+    expect(prunes).toBe(2);
+    coalescer.onJobSettled(modelParams);
     expect(prunes).toBe(3);
 
     // Stopping skips timer execution, and clear() cancels on shutdown.
@@ -93,6 +97,9 @@ describe("TerminalPruneCoalescer", () => {
     recoveryOnly = false;
     coalescer.onJobSettled(modelParams); // arm a 2s timer before entering recovery_only
     recoveryOnly = true;
+    // Let the pending timer fire before any further completion could clear it.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(prunes).toBe(2);
     coalescer.onJobSettled({ mode: "ask", prompt: "after-recovery-fence" });
     for (let i = 0; i < 100; i++) coalescer.onJobSettled(modelParams);
     coalescer.scheduleBacklog();
@@ -104,7 +111,9 @@ describe("TerminalPruneCoalescer", () => {
     backlogSlices = 3;
     coalescer.scheduleBacklog();
     for (let tick = 1; tick <= 3; tick++) {
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(prunes).toBe(1 + tick);
+      await vi.advanceTimersByTimeAsync(1);
       expect(prunes).toBe(2 + tick);
     }
     expect(backlogSlices).toBe(0);

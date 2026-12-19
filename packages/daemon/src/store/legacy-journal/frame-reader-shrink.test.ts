@@ -24,6 +24,10 @@ vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
     ...fs,
+    closeSync: (fd: number) => {
+      fs.closeSync(fd);
+      if (hooks.fd === fd) hooks.fd = -1;
+    },
     openSync: (...args: Parameters<typeof fs.openSync>) => {
       const fd = fs.openSync(...args);
       const flags = typeof args[1] === "number" ? args[1] : 0;
@@ -114,7 +118,8 @@ describe("positional frame reader under a shrinking file", () => {
       } finally {
         hooks.captureWriter = false;
         hooks.failReads = false;
-        hooks.fd = -1;
+        // The failing constructor cannot return its writer for us to close.
+        if (hooks.fd !== -1) closeSync(hooks.fd);
       }
       const recovered = new DurableJournal(options);
       expect(recovered.state()).toEqual({ status: "ready", discardedTailBytes: 5 });

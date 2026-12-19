@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -110,10 +110,18 @@ describe("exact native resource source coverage", () => {
     }));
     const fetchRefill = vi.fn();
     const fetchPrepaid = vi.fn();
+    const fetchUsage = vi.fn(async () => usage);
     const result = await refreshClaudeOauthUsageQuota(
-      { readCredential, fetchUsage: async () => usage, fetchRefill, fetchPrepaid, now: () => at },
+      { readCredential, fetchUsage, fetchRefill, fetchPrepaid, now: () => at },
       { foreground: false, target: { harness: "claude", profile_id: "claude-default" } },
     );
+    expect(fetchUsage).toHaveBeenCalledOnce();
+    expect(result.snapshots).toMatchObject([
+      {
+        subject: { subject_id: "claude-default" },
+        constraints: [{ id: "five_hour", used_ratio: 0.25 }],
+      },
+    ]);
     expect(fetchRefill).not.toHaveBeenCalled();
     expect(fetchPrepaid).not.toHaveBeenCalled();
     expect(result.resources?.[0]).not.toHaveProperty("balances");
@@ -132,10 +140,20 @@ describe("exact native resource source coverage", () => {
   it.each(["codex-default", "disabled"])(
     "addresses Codex %s without inspecting another native store",
     async (id) => {
-      fixture("codex");
+      const { profiles } = fixture("codex");
+      for (const p of profiles) {
+        if (p.profile_id !== id)
+          writeFileSync(join(p.isolation_locator, "auth.json"), "{}", { mode: 0o600 });
+      }
       const target = { harness: "codex", profile_id: id };
-      const spawn = vi.fn();
-      const result = await refreshCodexQuota({ spawn, cycle: { foreground: true, target } });
+      const spawn = vi.fn(() => {
+        throw new Error("unexpected app-server launch");
+      });
+      const result = await refreshCodexQuota({
+        bin: process.execPath,
+        spawn,
+        cycle: { foreground: true, target },
+      });
       expect(accountManagementTarget(target).profile.profile_id).toBe(id);
       expect(result.absences?.map((a) => a.subject.subject_id)).toEqual([id]);
       expect(spawn).not.toHaveBeenCalled();

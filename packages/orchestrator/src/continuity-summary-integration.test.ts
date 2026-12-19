@@ -52,7 +52,7 @@ beforeEach(() => {
 afterEach(() => {
   if (prevConfigDir === undefined) delete process.env["CLAUDEXOR_CONFIG_DIR"];
   else process.env["CLAUDEXOR_CONFIG_DIR"] = prevConfigDir;
-});
+}, 0);
 
 async function initRepo(): Promise<string> {
   const repo = reapMk(join(tmpdir(), "claudexor-v9c-"));
@@ -144,20 +144,26 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
       return out;
     };
 
-    async function turn(turnId: string, harness: string, prompt: string): Promise<string> {
-      const context: ThreadContinuityContext = {
-        turnId,
-        profileId: null,
-        priorTurns: [...priorTurns],
-        laneCheckpoints: checkpoints.map((c) => ({ ...c })),
-      };
+    const history = () => ({
+      priorTurns: [...priorTurns],
+      laneCheckpoints: checkpoints.map((c) => ({ ...c })),
+      resumeSessions: resumeMap(null),
+    });
+    async function turn(
+      turnId: string,
+      harness: string,
+      prompt: string,
+      snapshot = history(),
+    ): Promise<string> {
+      const { resumeSessions, ...prior } = snapshot;
+      const context: ThreadContinuityContext = { turnId, profileId: null, ...prior };
       const result = await orch().run({
         repoRoot: repo,
         prompt,
         mode: "ask",
         harnesses: [harness],
         threadId: "th-v9c",
-        resumeSessions: resumeMap(null),
+        resumeSessions,
         onSessionObserved: (h, nid, _model, profileId) => {
           sessions[h] = { sessionId: nid, profileId: profileId ?? null };
           const idx = checkpoints.findIndex(
@@ -183,7 +189,8 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
     // must be carried — that blows the 24 KiB budget and forces a collapse, so
     // the engine summarises the collapsed prefix inline on lane B.
     summaryInputDirs.length = 0;
-    const bDir = await turn("t7", "lane-b", "beta: switch lanes");
+    const beforeSwitch = history();
+    const bDir = await turn("t7", "lane-b", "beta: switch lanes", beforeSwitch);
     expect(disclosures["t7"].kind).toBe("packet");
     expect(disclosures["t7"].summarized).toBe(true);
     // The pass may deliver its transcript in the enclosing run's own context/.
@@ -193,13 +200,11 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
     expect(packet).toContain(SUMMARY_MARKER);
     expect(packet).toContain("cached conversation summary below");
 
-    // The summary was persisted in the thread's lane dir and is readable back.
-    // (The exact boundary key advances with the head; at least one entry exists.)
-    const boundaryTurn = ["t1", "t2", "t3", "t4", "t5"].find(
-      (id) => readThreadSummary(repo, "th-v9c", id) !== null,
-    );
-    expect(boundaryTurn).toBeDefined();
-    expect(readThreadSummary(repo, "th-v9c", boundaryTurn as string)).toContain(SUMMARY_MARKER);
+    expect(readThreadSummary(repo, "th-v9c", "t1")).toContain(SUMMARY_MARKER);
+    // Another orchestrator sees the same six prior turns before B's checkpoint advances.
+    const again = await turn("t7-retry", "lane-b", "beta: switch lanes", beforeSwitch);
+    expect(summaryInputDirs).toEqual([join(bDir, "context")]);
+    expect(readFileSync(join(again, "context", "THREAD.md"), "utf8")).toBe(packet);
   });
 
   it("runs a fresh summary with the captured processing receipt and the enclosing lease admission", async () => {
@@ -208,14 +213,16 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
     const adapter: HarnessAdapter = {
       ...base,
       async *run(spec) {
-        seen.push(spec);
+        seen.push({ step: "run", cost: spec.processing_cost_basis?.kind });
         yield* base.run(spec);
       },
     };
     const processingAdmission: ProcessingAdmission = async (spec) => {
-      seen.unshift("admitted");
-      expect(spec.processing_preference).toBe("standard");
-      expect(spec.processing?.requested).toBe("standard");
+      seen.push({
+        step: "admit",
+        preference: spec.processing_preference,
+        requested: spec.processing?.requested,
+      });
     };
     const summary = await summarizeThreadPrefix({
       adapter,
@@ -240,17 +247,19 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
         processing_allow_paid: false,
       },
       processingAdmission,
+      physicalDispatchStarted: () => void seen.push({ step: "dispatch" }),
     });
     expect(summary).toContain(SUMMARY_MARKER);
-    expect(seen[0]).toBe("admitted");
-    expect((seen[1] as { processing_cost_basis: unknown }).processing_cost_basis).toMatchObject({
-      kind: "included",
-    });
+    expect(seen).toEqual([
+      { step: "admit", preference: "standard", requested: "standard" },
+      { step: "dispatch" },
+      { step: "run", cost: "included" },
+    ]);
   });
 });
 
 describe("[INV-137] a Codex summary pass names no model and keeps ordinary service (#806)", () => {
-  afterEach(() => clearCodexEffortCache());
+  afterEach(() => clearCodexEffortCache(), 0);
 
   type Tiers = { id: string }[];
   /** Service tiers of the lane's named model `one` and of the account's default

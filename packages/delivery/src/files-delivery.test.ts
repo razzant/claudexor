@@ -130,6 +130,7 @@ describe("directory delivery", () => {
     const delivered = await verifyAndDeliverFiles(f.source, f.candidate, { paths: ["output.bin"] });
     expect(delivered).toMatchObject({ applied: true, appliedPaths: ["output.bin"] });
     expect(await readFile(join(f.source, "a.txt"), "utf8")).toBe("original");
+    expect(await readFile(join(f.source, "output.bin"))).toEqual(Buffer.from([0, 255, 1]));
   });
 
   it("catches an edit between verification and mutation while retaining the later bytes", async () => {
@@ -139,6 +140,8 @@ describe("directory delivery", () => {
       return null;
     });
     expect(delivered).toMatchObject({ applied: false, treeMutated: false, refused: true });
+    expect(delivered.detail).toContain("target changed after final verify");
+    expect(delivered.appliedPaths).toEqual([]);
     expect(await readFile(join(f.source, "a.txt"), "utf8")).toBe("owner edited during verify");
   });
 
@@ -178,28 +181,8 @@ describe("directory delivery", () => {
         reason: "the run was stopped during final verification",
       },
     });
-    expect(await readFile(marker, "utf8").catch(() => "never ran")).toBe("never ran");
+    await expect(readFile(marker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(f.source, "a.txt"), "utf8")).toBe("original");
-  });
-});
-
-describe("a final verification that cannot restore its baseline", () => {
-  it("keeps the typed space cause beside the unproven verdict", async () => {
-    const f = await fixture(true);
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
-    vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
-    const record = await finalVerifyFiles(f.candidate, undefined, [], { emit: () => undefined });
-
-    expect(record).toMatchObject({ attempted: true, applied_cleanly: null });
-    expect(record.reason).toContain("full length");
-    expect(finalVerifySpaceFailure(record)).toMatchObject({ code: "capture_space_insufficient" });
-  });
-
-  it("has no space cause for a verification that simply passed", async () => {
-    const f = await fixture(true);
-    const record = await finalVerifyFiles(f.candidate, undefined, [], { emit: () => undefined });
-    expect(record.applied_cleanly).toBe(true);
-    expect(finalVerifySpaceFailure(record)).toBeUndefined();
   });
 });
 
@@ -210,6 +193,11 @@ describe("a directory delivery that runs out of room", () => {
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
     const receipt = await verifyAndDeliverFiles(f.source, f.candidate);
 
+    expect(receipt.finalVerify).toMatchObject({ attempted: true, applied_cleanly: null });
+    expect(receipt.finalVerify.reason).toContain("full length");
+    expect(finalVerifySpaceFailure(receipt.finalVerify)).toMatchObject({
+      code: "capture_space_insufficient",
+    });
     expect(ControlDeliveryResponse.parse(receipt)).toMatchObject({
       applied: false,
       refused: true,
@@ -246,16 +234,6 @@ describe("a directory delivery that runs out of room", () => {
     });
     expect(await readFile(join(f.source, "a.txt"), "utf8")).toBe("prepared");
     await expect(readFile(join(f.source, "huge.bin"))).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  it("keeps a clean delivery's public receipt as before", async () => {
-    const f = await fixture(false, true);
-    const receipt = await verifyAndDeliverFiles(f.source, f.candidate);
-    const parsed = ControlDeliveryResponse.parse(receipt);
-    expect(parsed).toMatchObject({ applied: true, refused: false });
-    expect(parsed.refusal).toBeUndefined();
-    expect(parsed.appliedPaths?.sort()).toEqual(["a.txt", "huge.bin", "output.bin"]);
-    expect(filesDeliverySpaceFailure(receipt)).toBeUndefined();
   });
 
   it("types a verification whose temporary directory cannot be made", async () => {
@@ -321,10 +299,12 @@ describe("a files verification's own cost", () => {
     const prototype = Object.getPrototypeOf(probe) as FileHandle;
     await probe.close();
     const sync = vi.spyOn(prototype, "sync");
-    const result = await work();
-    const count = sync.mock.calls.length;
-    sync.mockRestore();
-    return { result, count };
+    try {
+      const result = await work();
+      return { result, count: sync.mock.calls.length };
+    } finally {
+      sync.mockRestore();
+    }
   }
 
   it("never flushes its disposable copy, while the real Apply target stays durable", async () => {
@@ -336,6 +316,11 @@ describe("a files verification's own cost", () => {
     expect(verified.count).toBe(0);
     const delivered = await syncs(() => verifyAndDeliverFiles(f.source, f.candidate));
     expect(delivered.result.applied).toBe(true);
+    const parsed = ControlDeliveryResponse.parse(delivered.result);
+    expect(parsed).toMatchObject({ applied: true, refused: false });
+    expect(parsed.refusal).toBeUndefined();
+    expect(parsed.appliedPaths?.toSorted()).toEqual(["a.txt", "huge.bin", "output.bin"]);
+    expect(filesDeliverySpaceFailure(delivered.result)).toBeUndefined();
     // One flush per file written at the target; none for the verification copy.
     expect(delivered.count).toBe(delivered.result.appliedPaths.length);
   });
@@ -345,6 +330,7 @@ describe("a files verification's own cost", () => {
     const reads = vi.spyOn(fileCopyHost, "digest");
     const record = await finalVerifyFiles(f.candidate, undefined, [], { emit: () => undefined });
     expect(record.applied_cleanly).toBe(true);
+    expect(finalVerifySpaceFailure(record)).toBeUndefined();
     const blobs = reads.mock.calls
       .map(([path]) => String(path))
       .filter((path) => path.startsWith(f.candidate.artifactRoot));

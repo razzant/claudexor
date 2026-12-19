@@ -1,14 +1,11 @@
 #!/usr/bin/env node
 /**
- * Cursor plugin end-to-end integration test (phases A/C/D + failure
- * modes; scripted parts only). The two MANUAL phases live in
- * docs/CHECKLISTS.md ("Cursor E2E"): B (Cursor discovery after reload) and
- * E (agent-in-the-loop through the Cursor UI).
+ * Cursor plugin integration test (scripted phases A/C/D and failure modes).
+ * Manual phases B and E require a Cursor session. See docs/FEATURES.md.
  *
- * Safe by construction: installs/doctors against a SCRATCH HOME first. Phase
- * C READS the real `~/.cursor/plugins/local/claudexor/mcp.json` and EXECUTES
- * the exact registered command — but with an ISOLATED CLAUDEXOR_CONFIG_DIR
- * and fake harnesses only, so no real host or engine state is mutated.
+ * A installs in a temporary home. C uses the registered command from the
+ * calling HOME if present, or A's fresh registration. Use a disposable HOME
+ * for a checkout-only test. Each run uses its own config and fake harnesses.
  * Exit 1 on any failed check.
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -24,6 +21,15 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import expectedTools from "../packages/mcp-server/test-support/public-tools.json" with { type: "json" };
+import {
+  hasAskAnswer,
+  hasPassedTests,
+  launchHandle,
+  matchesTestArgv,
+  terminal,
+} from "./lib/cursor-launch-handle.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "packages", "cli", "dist", "cli.js");
@@ -67,8 +73,7 @@ function runCli(args, env, cwd = scratch) {
   });
   let json = null;
   try {
-    const text = out.stdout ?? "";
-    json = JSON.parse(text.slice(text.indexOf("{")));
+    json = JSON.parse(out.stdout);
   } catch {
     /* callers assert on json presence */
   }
@@ -93,6 +98,20 @@ function jsonRpc(command, args, env, cwd) {
       }
     }
   });
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  async function exitWithin(timeout) {
+    let timer;
+    try {
+      return await Promise.race([
+        closed,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), timeout);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   return {
     send: (obj) => child.stdin.write(JSON.stringify(obj) + "\n"),
     waitFor: async (pred, timeout) => {
@@ -104,14 +123,36 @@ function jsonRpc(command, args, env, cwd) {
         await new Promise((r) => setTimeout(r, 100));
       }
     },
-    close: async () => {
+    async close() {
       child.stdin.end();
-      await new Promise((r) => setTimeout(r, 200));
-      child.kill();
+      if ((await exitWithin(200)) === "timeout") child.kill();
     },
+    exitWithin,
     stderrText: () => stderr,
-    exited: new Promise((res) => child.on("exit", res)),
+    received: (id) => messages.some((message) => message.id === id),
   };
+}
+
+const initialize = {
+  jsonrpc: "2.0",
+  id: 0,
+  method: "initialize",
+  params: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "cursor-itest", version: "1.0" },
+  },
+};
+async function connect(srv, phase) {
+  srv.send(initialize);
+  const init = await srv.waitFor((m) => m.id === 0, 20_000);
+  check(
+    phase,
+    "initialize negotiates 2025-06-18",
+    !init?.error && init?.result?.protocolVersion === "2025-06-18",
+    { serverInfo: init?.result?.serverInfo },
+  );
+  srv.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 }
 
 // ---------- Phase A: install lifecycle (scratch HOME) ----------
@@ -135,7 +176,11 @@ async function phaseA() {
   );
   check("A", "5 artifacts exist with ownership marker", allOwned, { pluginRoot });
   const rerun = runCli(["plugin", "install", "cursor", "--json"], scratchEnv);
-  check("A", "idempotent rerun (changed:false)", rerun.json?.results?.[0]?.changed === false, {});
+  check(
+    "A",
+    "idempotent rerun (changed:false)",
+    rerun.code === 0 && rerun.json?.ok === true && rerun.json.results?.[0]?.changed === false,
+  );
   const doctor = runCli(["plugin", "doctor", "cursor", "--json"], scratchEnv);
   const mcpAction = (doctor.json?.results?.[0]?.actions ?? []).some((a) =>
     a.includes("MCP initialize/tools-list self-test passed"),
@@ -146,23 +191,18 @@ async function phaseA() {
   // shared state file would surface as a state-path error instead of the
   // ownership block this case pins.
   const collisionHome = join(scratch, "collision-home");
-  mkdirSync(
-    join(collisionHome, ".cursor", "plugins", "local", "claudexor", "skills", "claudexor"),
-    { recursive: true },
+  const collision = join(
+    collisionHome,
+    ".cursor",
+    "plugins",
+    "local",
+    "claudexor",
+    "skills",
+    "claudexor",
+    "SKILL.md",
   );
-  writeFileSync(
-    join(
-      collisionHome,
-      ".cursor",
-      "plugins",
-      "local",
-      "claudexor",
-      "skills",
-      "claudexor",
-      "SKILL.md",
-    ),
-    "user file\n",
-  );
+  mkdirSync(dirname(collision), { recursive: true });
+  writeFileSync(collision, "user file\n");
   const blocked = runCli(["plugin", "install", "cursor", "--force", "--json"], {
     ...scratchEnv,
     HOME: collisionHome,
@@ -171,7 +211,10 @@ async function phaseA() {
   check(
     "A",
     "unowned SKILL.md blocks install (even --force)",
-    blocked.json?.ok === false && /not Claudexor-owned/.test(blocked.stdout + blocked.stderr),
+    blocked.code === 1 &&
+      blocked.json?.ok === false &&
+      /not Claudexor-owned/.test(blocked.stdout + blocked.stderr) &&
+      readFileSync(collision, "utf8") === "user file\n",
     {},
   );
 }
@@ -196,58 +239,22 @@ async function phaseC() {
     fixtureRepo,
   );
   try {
-    srv.send({
-      jsonrpc: "2.0",
-      id: 0,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: {},
-        clientInfo: { name: "cursor-itest", version: "1.0" },
-      },
-    });
-    const init = await srv.waitFor((m) => m.id === 0, 20_000);
-    check("C", "initialize negotiates 2025-06-18", init?.result?.protocolVersion === "2025-06-18", {
-      serverInfo: init?.result?.serverInfo,
-    });
-    srv.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await connect(srv, "C");
     srv.send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     const tools = await srv.waitFor((m) => m.id === 1, 15_000);
     const list = tools?.result?.tools ?? [];
-    // The expected surface mirrors the REGISTRATION SITE
-    // (packages/mcp-server/src/index.ts + recovery-tools.ts), not observed
-    // output. Exact name-set equality catches a missing, renamed, or
-    // unexpected extra tool — a bare count never named the delta.
-    const expectedTools = [
-      "claudexor_accounts",
-      "claudexor_answer_interaction",
-      "claudexor_apply_check",
-      "claudexor_ask",
-      "claudexor_best_of",
-      "claudexor_capabilities",
-      "claudexor_create",
-      "claudexor_inspect",
-      "claudexor_journal_recovery",
-      "claudexor_plan",
-      "claudexor_quarantine_journal",
-      "claudexor_run",
-      "claudexor_run_cancel",
-      "claudexor_run_interactions",
-      "claudexor_run_result",
-      "claudexor_run_status",
-      "claudexor_runs",
-      "claudexor_status",
-    ];
+    // Independent public names, shared with the SDK and managed-host tests.
     const names = list.map((t) => t.name);
     const missing = expectedTools.filter((n) => !names.includes(n));
     const extra = names.filter((n) => !expectedTools.includes(n));
     const race = list.find((t) => t.name === "claudexor_best_of");
     check(
       "C",
-      "tool name-set matches registration; best_of n.minimum=2",
-      missing.length === 0 && extra.length === 0 && race?.inputSchema?.properties?.n?.minimum === 2,
+      "registered tools match the public name set",
+      missing.length === 0 && extra.length === 0 && names.length === expectedTools.length,
       { count: names.length, missing, extra },
     );
+    check("C", "best_of n.minimum=2", race?.inputSchema?.properties?.n?.minimum === 2);
     const runSchema = list.find((t) => t.name === "claudexor_run")?.inputSchema?.properties ?? {};
     const requiredControls = [
       "prompt",
@@ -272,9 +279,15 @@ async function phaseC() {
       params: { name: "claudexor_run", arguments: { prompt: "x", repoPath: "relative/path" } },
     });
     const invalid = await srv.waitFor((m) => m.id === 2, 15_000);
-    check("C", "invalid args -> isError result", invalid?.result?.isError === true, {
-      head: String(invalid?.result?.content?.[0]?.text ?? "").slice(0, 80),
-    });
+    const reason = invalid?.result?.content?.[0]?.text;
+    check(
+      "C",
+      "invalid args -> isError result",
+      !invalid?.error &&
+        invalid?.result?.isError === true &&
+        reason?.includes("repoPath must be an absolute path"),
+      { head: reason?.slice(0, 80) },
+    );
     // Live fake ask through the registered command + ping DURING it.
     srv.send({
       jsonrpc: "2.0",
@@ -287,14 +300,27 @@ async function phaseC() {
     });
     srv.send({ jsonrpc: "2.0", id: 4, method: "ping" });
     const ping = await srv.waitFor((m) => m.id === 4, 10_000);
-    check("C", "ping answers during the ask", Boolean(ping), {});
-    const ask = await srv.waitFor((m) => m.id === 3, 120_000);
-    const text = String(ask?.result?.content?.[0]?.text ?? "");
     check(
       "C",
-      "ask returns text + runId trailer",
-      !ask?.result?.isError && /runId: \S+/.test(text),
-      { head: text.slice(0, 60) },
+      "ping succeeds alongside the ask",
+      !ping?.error && isDeepStrictEqual(ping?.result, {}),
+    );
+    const ask = await srv.waitFor((m) => m.id === 3, 120_000);
+    const launch = launchHandle(ask);
+    const result = await terminal(srv, launch, "claudexor_run_result", 120_000);
+    const data = result?.structuredContent;
+    check(
+      "C",
+      "registered ask succeeds and delivers the fixture answer",
+      hasAskAnswer(result, "Implemented by the fake harness."),
+      {
+        jobId: launch?.jobId,
+        launchStatus: launch?.status,
+        runId: data?.runId,
+        status: data?.status,
+        answer: data?.runFacts?.deliverable?.kind,
+        failure: data?.failure?.category,
+      },
     );
   } finally {
     await srv.close();
@@ -306,19 +332,10 @@ async function phaseD() {
   const configDir = join(scratch, "config-d");
   const env = { ...scratchEnv, CLAUDEXOR_CONFIG_DIR: configDir };
   const srv = jsonRpc(process.execPath, [cli, "mcp", "serve"], env, fixtureRepo);
+  // Canonical typed argv: one operator-supplied gate, no project config or shell parsing.
+  const tests = [{ program: "node", args: ["-e", "process.exit(0)"] }];
   try {
-    srv.send({
-      jsonrpc: "2.0",
-      id: 0,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: {},
-        clientInfo: { name: "cursor-itest", version: "1.0" },
-      },
-    });
-    await srv.waitFor((m) => m.id === 0, 20_000);
-    srv.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await connect(srv, "D");
     srv.send({
       jsonrpc: "2.0",
       id: 1,
@@ -329,43 +346,35 @@ async function phaseD() {
           prompt: "fix add() so it adds",
           repoPath: fixtureRepo,
           harness: "fake-implement",
-          // Canonical typed argv (schema TestCommandInvocation): explicit
-          // program + args, no implicit shell parsing.
-          tests: [{ program: "node", args: ["-e", "process.exit(0)"] }],
+          tests,
         },
       },
     });
     const call = await srv.waitFor((m) => m.id === 1, 180_000);
-    const text = String(call?.result?.content?.[0]?.text ?? "");
-    const runId = /runId: (\S+)/.exec(text)?.[1];
-    check("D", "write run returns runId", Boolean(runId), { head: text.slice(0, 80) });
-    // The deferred handle intentionally returns while the run is still live
-    // (the SDK-era contract); terminal truth comes from the explicit
-    // claudexor_run_status tool, polled here exactly as a host would.
-    let status = null;
-    if (runId) {
-      const deadline = Date.now() + 180_000;
-      for (let id = 100; Date.now() < deadline; id++) {
-        srv.send({
-          jsonrpc: "2.0",
-          id,
-          method: "tools/call",
-          params: { name: "claudexor_run_status", arguments: { runId } },
-        });
-        const poll = await srv.waitFor((m) => m.id === id, 30_000);
-        status = poll?.result?.structuredContent?.status ?? null;
-        if (status && status !== "queued" && status !== "running") break;
-        await new Promise((r) => setTimeout(r, 500));
-      }
-    }
-    check("D", "run_status polls to succeeded terminal", status === "succeeded", { status });
-    // Artifact correlation BY ID (the old mtime hack is retired): inspect works.
-    const inspect = runCli(["inspect", runId ?? "missing", "--json"], env, fixtureRepo);
+    const launch = launchHandle(call);
+    check("D", "write run returns the matching launch handle", Boolean(launch), {
+      runId: launch?.runId,
+      jobId: launch?.jobId,
+    });
+    const result = await terminal(srv, launch, "claudexor_run_status", 180_000);
+    const { status, runId, runFacts } = result?.structuredContent ?? {};
     check(
       "D",
-      "inspect resolves the MCP-started run",
-      inspect.code === 0 && inspect.stdout.includes(runId ?? "@"),
-      {},
+      "run_status confirms success and execution of supplied tests",
+      runId !== launch?.jobId && hasPassedTests(result, tests.length),
+      { status, runId, gates: runFacts?.gates },
+    );
+    // Artifact correlation BY ID (the old mtime hack is retired): inspect works.
+    const inspect = runCli(["inspect", runId ?? "missing", "--json"], env, fixtureRepo);
+    const inspectedRun = inspect.code === 0 && Boolean(runId) && inspect.json?.runId === runId;
+    check("D", "inspect resolves the MCP-started run", inspectedRun, {});
+    // RunFacts proves gate execution by ID; inspect reads the same run's frozen argv.
+    const commands = inspect.json?.contract?.tests?.commands;
+    check(
+      "D",
+      "frozen gate argv matches the supplied tests",
+      inspectedRun && matchesTestArgv(commands, tests),
+      { runId, commands },
     );
     // Artifacts are PROJECT-scoped in the external runtime namespace. The
     // daemon/inspect projection is the authority for the absolute location.
@@ -374,6 +383,7 @@ async function phaseD() {
       "D",
       "run artifacts live outside the project repo",
       typeof runDir === "string" &&
+        resolve(runDir) !== resolve(fixtureRepo) &&
         !resolve(runDir).startsWith(resolve(fixtureRepo) + "/") &&
         existsSync(join(runDir, "context", "task.yaml")),
       { runDir },
@@ -388,22 +398,11 @@ async function phaseD() {
 
 // ---------- Failure modes ----------
 async function failureModes() {
-  // Mode 1: read-only verbs work with NO daemon and NO doctor-ok harness -> honest failure text.
+  // Mode 1: the launch is an acknowledgement. The result carries the routing failure.
   const env = { ...scratchEnv, CLAUDEXOR_CONFIG_DIR: join(scratch, "config-f1") };
   const srv = jsonRpc(process.execPath, [cli, "mcp", "serve"], env, fixtureRepo);
   try {
-    srv.send({
-      jsonrpc: "2.0",
-      id: 0,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: {},
-        clientInfo: { name: "cursor-itest", version: "1.0" },
-      },
-    });
-    await srv.waitFor((m) => m.id === 0, 20_000);
-    srv.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await connect(srv, "F");
     srv.send({
       jsonrpc: "2.0",
       id: 1,
@@ -414,10 +413,19 @@ async function failureModes() {
       },
     });
     const bad = await srv.waitFor((m) => m.id === 1, 60_000);
-    const text = String(bad?.result?.content?.[0]?.text ?? "");
-    check("F", "unknown harness fails LOUD in the result", /unknown harness/.test(text), {
-      head: text.slice(0, 80),
-    });
+    const result = await terminal(srv, launchHandle(bad), "claudexor_run_result", 60_000);
+    const { status, failure } = result?.structuredContent ?? {};
+    const reason = "unknown harness 'no-such-harness'";
+    check(
+      "F",
+      "unknown harness fails in the terminal result",
+      status === "failed" &&
+        failure?.phase === "routing" &&
+        failure.category === "harness_unavailable" &&
+        failure.safeMessage?.includes(reason) &&
+        result.content?.[0]?.text?.includes(reason),
+      { status, phase: failure?.phase, category: failure?.category },
+    );
   } finally {
     await srv.close();
   }
@@ -428,17 +436,15 @@ async function failureModes() {
     scratchEnv,
     scratch,
   );
-  const exitCode = await Promise.race([
-    staleCmd.exited,
-    new Promise((r) => setTimeout(() => r("timeout"), 10_000)),
-  ]);
+  const exitCode = await staleCmd.exitWithin(10_000);
   check(
     "F",
     "stale cliPath fails to boot (nonzero exit)",
-    exitCode !== 0 && exitCode !== "timeout",
+    Number.isInteger(exitCode) && exitCode !== 0,
     { exitCode },
   );
-  // Mode 3: version-skew warning on stderr.
+  await staleCmd.close();
+  // Mode 3: an old plugin version alone must cause a pre-handshake refusal.
   const skew = jsonRpc(
     process.execPath,
     [cli, "mcp", "serve"],
@@ -446,27 +452,25 @@ async function failureModes() {
       ...scratchEnv,
       CLAUDEXOR_PLUGIN_VERSION: "0.0.1",
       CLAUDEXOR_CONFIG_DIR: join(scratch, "config-f3"),
+      CLAUDEXOR_ROOT_MODE: "explicit",
     },
     scratch,
   );
-  skew.send({
-    jsonrpc: "2.0",
-    id: 0,
-    method: "initialize",
-    params: {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "x", version: "1" },
-    },
-  });
-  await skew.waitFor((m) => m.id === 0, 15_000);
-  await skew.close();
+  skew.send(initialize);
+  const code = await skew.exitWithin(15_000);
+  const stderr = skew.stderrText();
   check(
     "F",
-    "version-skew warning on stderr",
-    skew.stderrText().includes("plugin artifacts are version 0.0.1"),
-    {},
+    "skew refuses before handshake with repair guidance",
+    Number.isInteger(code) &&
+      code !== 0 &&
+      !skew.received(0) &&
+      stderr.includes("plugin_artifact_skew") &&
+      stderr.includes("plugin artifacts are version 0.0.1") &&
+      stderr.includes("claudexor plugin repair all"),
+    { code },
   );
+  await skew.close();
 }
 
 await phaseA();
@@ -477,6 +481,6 @@ await failureModes();
 const failed = results.filter((r) => !r.ok);
 process.stdout.write(`\nRESULT PASS=${results.length - failed.length} FAIL=${failed.length}\n`);
 process.stdout.write(
-  "Manual phases B (Cursor discovery after reload) and E (agent-in-the-loop) live in docs/CHECKLISTS.md.\n",
+  "Manual phases B (Cursor discovery after reload) and E (agent-in-the-loop) remain separate. See docs/FEATURES.md.\n",
 );
 process.exit(failed.length > 0 ? 1 : 0);

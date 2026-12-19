@@ -256,27 +256,6 @@ private func seedSuccessorProjections(_ model: AppModel) throws {
             handshakePollTimeout: 0.1)
     }
 
-    @Test func supersededGenerationBeforeStopAdmissionPerformsNoLifecycleMutation() async {
-        let daemon = ReconciliationDaemonStub()
-        daemon.targetIdentity = target
-        daemon.runningIdentity = target
-        let gate = SuspendedReconciliationEffect()
-        daemon.busyGate = gate
-        let validity = ReconciliationGenerationValidity()
-
-        let task = Task {
-            await reconciler(daemon).reconcile(
-                serving: old, isCurrent: { await validity.isCurrent() })
-        }
-        await gate.waitUntilEntered()
-        await validity.supersede()
-        await gate.release()
-
-        #expect(await task.value == .supersededBeforeLifecycle)
-        #expect(daemon.stops == 0)
-        #expect(daemon.starts == 0)
-    }
-
     @Test func admittedStopFinishesExactRecoveryAfterGenerationIsSuperseded() async {
         let daemon = ReconciliationDaemonStub()
         daemon.targetIdentity = target

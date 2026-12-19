@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { observeReads } from "./test-support/observed-reads.js";
 import { hashJson } from "@claudexor/util";
 import { BlobFiles } from "./blob-files.js";
 import { setGlobalGenerationInTx } from "./generations.js";
@@ -34,7 +35,6 @@ beforeEach(async () => {
   router = new SqlProjectRouter(projects);
 });
 afterEachClosed(async () => {
-  vi.restoreAllMocks();
   obligations?.close();
   await store?.close();
   return () => {
@@ -97,30 +97,34 @@ describe("thread creation replay before mutable root admission", () => {
   it("looks up replay by the complete PK for 2000 scopes without hydrating unrelated bodies", () => {
     const input = { key: "scope-key", client: "test", request: { root: "unavailable" } };
     const scopes = Array.from({ length: 2000 }, (_, i) => ({ pid: i + 100, name: `project:${i}` }));
-    const thread = buildNewThread({ title: "target" });
-    const key = threadCreationIdempotency(scopes[1750]!.name, input)!;
-    const prepared = prepareThreadMutation(projects.blobs, {
-      threads: [thread],
-      threadCreation: { ...key, threadId: thread.id },
-    });
-    store.transaction(() => applyThreadMutation(store, scopes[1750]!.pid, prepared, "2030"));
-    const spy = vi.spyOn(projects.blobs, "read");
-    expect(findThreadCreationAcross(store, scopes, input)).toEqual(thread);
-    expect(spy).not.toHaveBeenCalled();
-    const query = threadReplayQuery(
-      scopes.map((scope) => [scope.pid, threadCreationIdempotency(scope.name, input)!.keyDigest]),
+    function bind(index: number, title: string, request: object) {
+      const scope = scopes[index]!;
+      const thread = buildNewThread({ title });
+      const key = threadCreationIdempotency(scope.name, { ...input, request })!;
+      const prepared = prepareThreadMutation(projects.blobs, {
+        threads: [thread],
+        threadCreation: { ...key, threadId: thread.id },
+      });
+      store.transaction(() => applyThreadMutation(store, scope.pid, prepared, "2030"));
+      return thread;
+    }
+    const other = bind(0, "other", { root: "different" });
+    const thread = bind(1750, "target", input.request);
+    store.transaction(() => store.prepare("UPDATE thread SET body=x'00' WHERE id=?").run(other.id));
+    const { result, reads } = observeReads(store, () =>
+      findThreadCreationAcross(store, scopes, input),
     );
-    const plan = store.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).all(...query.values) as Array<{
-      detail: string;
-    }>;
-    expect(
-      plan.some((row) =>
-        row.detail.includes(
-          "SEARCH idempotency USING PRIMARY KEY (owner=? AND pid=? AND key_digest=?)",
-        ),
-      ),
-    ).toBe(true);
-    expect(plan.some((row) => row.detail.includes("SCAN idempotency"))).toBe(false);
+    expect(result).toEqual(thread);
+    const bodies = reads.filter((read) => /\bFROM\s+thread\b/i.test(read.sql));
+    expect(bodies).toMatchObject([{ args: [thread.id, scopes[1750]!.pid], rows: 1 }]);
+    const lookups = reads.filter((read) => /\bFROM\s+idempotency\b/i.test(read.sql));
+    expect(lookups).toHaveLength(1);
+    expect(lookups[0]!.rows).toBe(2);
+    const plan = lookups[0]!.plan();
+    expect(plan).toContain(
+      "SEARCH idempotency USING PRIMARY KEY (owner=? AND pid=? AND key_digest=?)",
+    );
+    expect(plan).not.toContain("SCAN idempotency");
   });
 
   it.each([16_383, 16_384])(

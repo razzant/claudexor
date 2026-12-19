@@ -28,7 +28,7 @@ function openCommands(dir: string) {
 }
 
 /** A terminal predecessor run accepted and settled by an earlier daemon life. */
-function seedPredecessor(store: CommandStore, state = "failed"): void {
+function seedPredecessor(store: CommandStore, dir: string, state = "failed"): void {
   store.accept({
     id: "job-p",
     params: { prompt: "build it", mode: "agent" },
@@ -39,7 +39,7 @@ function seedPredecessor(store: CommandStore, state = "failed"): void {
     state: state as JobRecord["state"],
     runId: "run-p",
     taskId: "task-p",
-    runDir: "/tmp/run-p",
+    runDir: join(dir, "run-p"),
   });
 }
 
@@ -57,11 +57,11 @@ describe("continueFrom admission in the daemon enqueue RPC", () => {
     const dir = tempDir();
     const socketPath = join(dir, "daemon.sock");
     const first = openCommands(dir);
-    seedPredecessor(first.store);
+    seedPredecessor(first.store, dir);
     // The successor runs (binds a run) and then fails: a claimed successor
     // that fails stays the head of the chain.
     const runner = async (_params: unknown, ctx: { onRunStart: (info: never) => void }) => {
-      ctx.onRunStart({ runId: "run-s", taskId: "task-s", runDir: "/tmp/run-s" } as never);
+      ctx.onRunStart({ runId: "run-s", taskId: "task-s", runDir: join(dir, "run-s") } as never);
       return { lifecycle: "failed" };
     };
     const server = new DaemonServer({
@@ -133,7 +133,7 @@ describe("continueFrom admission in the daemon enqueue RPC", () => {
     const dir = tempDir();
     const socketPath = join(dir, "daemon.sock");
     const commands = openCommands(dir);
-    seedPredecessor(commands.store, "running");
+    seedPredecessor(commands.store, dir, "running");
     const server = new DaemonServer({
       socketPath,
       token: "token",

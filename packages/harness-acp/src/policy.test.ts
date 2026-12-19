@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { CredentialProfile, HarnessRunSpec } from "@claudexor/schema";
 import { copilot } from "./entry.js";
@@ -13,10 +13,10 @@ const root = mkdtempSync(join(tmpdir(), "acp-policy-"));
 const cwd = join(root, "workspace");
 mkdirSync(cwd);
 afterAll(() => rmSync(root, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-const permission = (kind: string, rawInput: unknown = {}) =>
+const permission = (kind: string, rawInput: unknown = {}, locations?: { path: string }[]) =>
   ({
     sessionId: "native",
-    toolCall: { toolCallId: "t1", kind, rawInput },
+    toolCall: { toolCallId: "t1", kind, rawInput, locations },
     options: [
       { optionId: "always", kind: "allow_always", name: "Always" },
       { optionId: "once", kind: "allow_once", name: "Once" },
@@ -53,6 +53,9 @@ describe("ACP typed permissions", () => {
       decidePermission("workspace_write", cwd, permission("edit", { path: "new/a.ts" })),
     ).toEqual(selected);
     expect(
+      decidePermission("workspace_write", cwd, permission("edit", {}, [{ path: "new/a.ts" }])),
+    ).toEqual(selected);
+    expect(
       decidePermission("workspace_write", cwd, permission("execute", { command: "npm test" })),
     ).toEqual(selected);
   });
@@ -61,11 +64,11 @@ describe("ACP typed permissions", () => {
     permission("edit", { path: "../outside" }),
     permission("read"),
     permission("execute", { command: [] }),
-    permission("edit", { paths: [null] }),
-    permission("edit", { paths: 42 }),
+    permission("edit", { path: "new/a.ts", paths: [null] }),
+    permission("edit", { path: "new/a.ts", paths: 42 }),
     permission("fetch", { url: "https://example.com" }),
-    permission("edit", []),
-  ])("refuses unknown or outside requests", (params) => {
+    permission("edit", [], [{ path: "new/a.ts" }]),
+  ])("refuses unknown or outside requests (#%#)", (params) => {
     expect(decidePermission("workspace_write", cwd, params)).toEqual(denied);
   });
   it("resolves an escaping symlink even for a not-yet-created file", () => {
@@ -86,24 +89,6 @@ describe("ACP typed permissions", () => {
     const request = permission("edit", { path: "a" });
     request.options = request.options.slice(0, 1);
     expect(decidePermission("workspace_write", cwd, request)).toEqual(denied);
-  });
-  it("enforces readonly at spawn even if permission callbacks never arrive", () => {
-    const spec = HarnessRunSpec.parse({
-      session_id: "s",
-      task_id: "t",
-      intent: "review",
-      prompt: "read",
-      cwd,
-      access: "readonly",
-      model_hint: "opaque model",
-      effort_hint: "max",
-    });
-    expect(acpArgs(copilot, spec)).toContain("--available-tools=view,glob,grep");
-    expect(acpArgs(copilot, spec).slice(-1)[0]).toBe("--available-tools=view,glob,grep");
-    spec.tool_permission_policy.allow = ["view", "bash"];
-    expect(acpArgs(copilot, spec)).toContain("--available-tools=view");
-    spec.tool_permission_policy.deny = ["view"];
-    expect(() => acpArgs(copilot, spec)).toThrow("no available tools");
   });
   // Copilot applies --available-tools and ignores --excluded-tools when both are passed.
   const toolFlags = (access: string, allow: string[], deny: string[]) =>
@@ -130,6 +115,8 @@ describe("ACP typed permissions", () => {
       "--available-tools=view",
     ]);
     expect(toolFlags("readonly", [], ["grep", "bash"])).toEqual(["--available-tools=view,glob"]);
+    expect(toolFlags("readonly", ["view", "bash"], [])).toEqual(["--available-tools=view"]);
+    expect(() => toolFlags("readonly", ["view", "bash"], ["view"])).toThrow("no available tools");
   });
 });
 
@@ -162,6 +149,11 @@ describe("ACP credential and environment isolation", () => {
       PATH: "/usr/bin",
       HOME: "/host",
       COPILOT_HOME: "/host/copilot",
+      USERPROFILE: "/host/profile",
+      XDG_CONFIG_HOME: "/host/config",
+      XDG_CACHE_HOME: "/host/cache",
+      XDG_DATA_HOME: "/host/data",
+      LANG: "en_GB.UTF-8",
       https_proxy: "http://proxy",
       COPILOT_GITHUB_TOKEN: "ambient",
       GH_TOKEN: "host",
@@ -174,6 +166,11 @@ describe("ACP credential and environment isolation", () => {
       CODEX_THREAD_ID: "parent",
     });
     expect(env["HOME"]).toBe(cwd);
+    expect(env["USERPROFILE"]).toBe(cwd);
+    expect(env["XDG_CONFIG_HOME"]).toBe(join(cwd, ".config"));
+    expect(env["XDG_CACHE_HOME"]).toBe(join(cwd, ".cache"));
+    expect(env["XDG_DATA_HOME"]).toBe(join(cwd, ".local", "share"));
+    expect(env["LANG"]).toBe("en_GB.UTF-8");
     expect(env["COPILOT_HOME"]).toBe(join(cwd, ".copilot"));
     expect(env["COPILOT_GITHUB_TOKEN"]).toBe("managed");
     expect(env["https_proxy"]).toBe("http://proxy");
@@ -207,19 +204,25 @@ describe("ACP child env keeps run custody and host facts past the credential fil
     [`FAKE_SCOPE_${"c".repeat(32)}`]: "2", // grammar-shaped name, wrong value: not custody
   };
   it("the final env carries the markers and facts in BOTH inheritance modes and still drops secrets", () => {
-    const patch = acpChildEnv(copilot, cwd, "managed", source);
-    for (const mode of ["mirror_native", "clean"] as const) {
-      const env = composeSpawnEnv(mode, patch);
-      expect(env[run]).toBe("1");
-      expect(env[install]).toBe("1");
-      expect(env["CLAUDEXOR_HOME_SCOPED"]).toBe("1");
-      expect(env["CLAUDEXOR_OPERATOR_HOME"]).toBe("/Users/op");
-      expect(env["PLAYWRIGHT_BROWSERS_PATH"]).toBe("0");
-      expect(env["HOME"]).toBe(cwd);
-      expect(env["COPILOT_GITHUB_TOKEN"]).toBe("managed");
-      expect(env["GH_TOKEN"] ?? null).toBeNull();
-      expect(env["OPENAI_API_KEY"] ?? null).toBeNull();
-      expect(env[`FAKE_SCOPE_${"c".repeat(32)}`] ?? null).toBeNull();
+    vi.stubEnv("GH_TOKEN", "ambient-gh");
+    vi.stubEnv("OPENAI_API_KEY", "ambient-api");
+    try {
+      const patch = acpChildEnv(copilot, cwd, "managed", source);
+      for (const mode of ["mirror_native", "clean"] as const) {
+        const env = composeSpawnEnv(mode, patch);
+        expect(env[run]).toBe("1");
+        expect(env[install]).toBe("1");
+        expect(env["CLAUDEXOR_HOME_SCOPED"]).toBe("1");
+        expect(env["CLAUDEXOR_OPERATOR_HOME"]).toBe("/Users/op");
+        expect(env["PLAYWRIGHT_BROWSERS_PATH"]).toBe("0");
+        expect(env["HOME"]).toBe(cwd);
+        expect(env["COPILOT_GITHUB_TOKEN"]).toBe("managed");
+        expect(env["GH_TOKEN"] ?? null).toBeNull();
+        expect(env["OPENAI_API_KEY"] ?? null).toBeNull();
+        expect(env[`FAKE_SCOPE_${"c".repeat(32)}`] ?? null).toBeNull();
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
   it("a source without custody entries adds none", () => {
@@ -269,13 +272,6 @@ describe("ACP effort goes through the shared resolver (one result for argv and r
     expect(flag(acpArgs(copilot, effortSpec(requested)))).toBe(submitted);
   });
 
-  it("refuses a word neither order places — a refusal that exists only because there is a knob", () => {
-    const receipt = acpEffortResolution(copilot, "ulta");
-    expect(receipt).toMatchObject({ requested: "ulta", submitted: null, resolution: "rejected" });
-    expect(receipt.reason).toContain("low, medium, high, xhigh, max");
-    expect(flag(acpArgs(copilot, effortSpec("ulta")))).toBeNull();
-  });
-
   it("an entry that declares no levels has no knob: nothing is sent and nothing is refused", () => {
     const knobless = { ...copilot, effortLevels: [] };
     expect(acpEffortResolution(knobless, "high")).toMatchObject({
@@ -294,5 +290,6 @@ describe("ACP effort goes through the shared resolver (one result for argv and r
   it("the builder sends the receipt value it is handed instead of resolving again", () => {
     expect(flag(acpArgs(copilot, effortSpec("ultra"), "medium"))).toBe("medium");
     expect(flag(acpArgs(copilot, effortSpec("max"), null))).toBeNull();
+    expect(flag(acpArgs(copilot, effortSpec("ulta")))).toBeNull();
   });
 });

@@ -1,3 +1,4 @@
+import { expectStrictAuthRoute } from "./test-support/strict-auth-route.js";
 import { describe, expect, it } from "vitest";
 import {
   selectStrictAuthRoute,
@@ -38,6 +39,9 @@ describe("strict doctor auth preference", () => {
       shouldVerifyApiKey({ preference: "auto", apiKeyAvailable: true, nativeReady: false }),
     ).toBe(true);
     expect(
+      shouldVerifyApiKey({ preference: "auto", apiKeyAvailable: false, nativeReady: false }),
+    ).toBe(false);
+    expect(
       shouldVerifyApiKey({ preference: "api_key", apiKeyAvailable: true, nativeReady: true }),
     ).toBe(true);
     expect(
@@ -46,31 +50,6 @@ describe("strict doctor auth preference", () => {
   });
 
   it("never invokes a fallback callback for an explicit runtime route", () => {
-    const attempts: string[] = [];
-    const subscription = () => {
-      attempts.push("subscription");
-      return false;
-    };
-    const apiKey = () => {
-      attempts.push("api_key");
-      return true;
-    };
-    expect(selectStrictAuthRoute("subscription", subscription, apiKey)).toBeNull();
-    expect(attempts).toEqual(["subscription"]);
-    attempts.length = 0;
-    expect(
-      selectStrictAuthRoute(
-        "api_key",
-        () => {
-          attempts.push("subscription");
-          return true;
-        },
-        () => {
-          attempts.push("api_key");
-          return false;
-        },
-      ),
-    ).toBeNull();
-    expect(attempts).toEqual(["api_key"]);
+    expectStrictAuthRoute(selectStrictAuthRoute);
   });
 });

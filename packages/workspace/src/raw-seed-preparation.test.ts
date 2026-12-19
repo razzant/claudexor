@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -20,7 +21,8 @@ import {
   type PreparationQuietVerdict,
 } from "@claudexor/core";
 import { WorkspaceManager } from "./manager.js";
-import { readEnvelopeCustody } from "./envelope-custody.js";
+import { readEnvelopeCustody, ENVELOPE_CUSTODY_FILE } from "./envelope-custody.js";
+import { refExists } from "../test-support/worktree-state.js";
 import { readEnvelopePreparation, releaseEnvelopeBase } from "./envelope-preparation.js";
 import {
   preparationStopsOf,
@@ -139,6 +141,9 @@ describe("Raw membership before envelope handoff (A8)", () => {
     expect(error).toMatchObject({ heldBase: w.base });
     expect(readFileSync(join(w.base, "tree", "README.md"), "utf8")).toBe("base\n");
     expect(readEnvelopeCustody(w.base)).toBeNull();
+    expect(
+      lstatSync(join(w.base, ENVELOPE_CUSTODY_FILE), { throwIfNoEntry: false }),
+    ).toBeUndefined();
     expect(readEnvelopePreparation(w.base)).toMatchObject({ preparing: true });
     const termination = {
       survivors: [],
@@ -217,6 +222,7 @@ describe("Raw membership before envelope handoff (A8)", () => {
         custody: { runId: "run", runDir: join(w.root, "run") },
       });
       expect(seedCalls).toBe(seedRawRecords ? 1 : 0);
+      expect(await refExists(envelope.worktree_path, RAW_ACCEPTED_REF)).toBe(seedRawRecords);
       if (seedRawRecords)
         expect(w.git(envelope.worktree_path, "rev-parse", RAW_ACCEPTED_REF)).toBe(w.tree);
       expect(readEnvelopePreparation(w.base)?.preparing).toBe(false);
@@ -254,9 +260,9 @@ describe("Raw membership before envelope handoff (A8)", () => {
 
   it("a directory envelope does not start a raw-record transfer", async () => {
     const w = world();
-    let seedCalls = 0;
+    const started: string[][] = [];
     intercept = (args) => {
-      if (seedTransaction(args)) seedCalls += 1;
+      started.push(args);
       return undefined;
     };
     const envelope = await w.manager.create({
@@ -266,10 +272,10 @@ describe("Raw membership before envelope handoff (A8)", () => {
       workspaceKind: "directory",
       scopePaths: ["README.md"],
     });
-    expect(seedCalls).toBe(0);
+    expect(started).toEqual([]);
     expect(readFileSync(join(envelope.worktree_path, "README.md"), "utf8")).toBe("base\n");
     await w.manager.dispose(envelope);
     expect(existsSync(w.base)).toBe(false);
-    expect(existsSync(join(w.repo, "README.md"))).toBe(true);
+    expect(readFileSync(join(w.repo, "README.md"), "utf8")).toBe("base\n");
   });
 });

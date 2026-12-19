@@ -24,7 +24,13 @@ import {
   renameRefusalProblem,
   type WindowsRenameRefusal,
 } from "./harness-npm-conversion.js";
-import { executable, result, vendorFixture } from "./test-support/vendor-program-fixture.js";
+import {
+  writeWindowsImage as image,
+  writeNpmLauncher,
+  executable,
+  result,
+  vendorFixture,
+} from "./test-support/vendor-program-fixture.js";
 
 type HideHandle = ReturnType<typeof import("@claudexor/core").hideProgramPaths>;
 
@@ -109,15 +115,6 @@ function virtualTime(duringFirstWait?: (advance: (ms: number) => void) => void) 
   return { wait, elapsed: () => now };
 }
 
-const image = (path: string) => {
-  const bytes = Buffer.alloc(512);
-  bytes.write("MZ");
-  bytes.writeUInt32LE(128, 60);
-  bytes.write("PE\0\0", 128);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, bytes);
-};
-
 /** Exercise the real maintenance receipt; the installer and version probes are scripted. */
 function conversionFixture(platform: "win32" | "darwin" = "win32", installerExit = 0) {
   const w = vendorFixture();
@@ -144,20 +141,7 @@ function conversionFixture(platform: "win32" | "darwin" = "win32", installerExit
     JSON.stringify({ name: "@fixture/harness", version: "1.0.0", bin: { "fixture-harness": bin } }),
   );
   if (windows) {
-    writeFileSync(
-      launcher,
-      [
-        "@ECHO off",
-        "GOTO start",
-        ":find_dp0",
-        "SET dp0=%~dp0",
-        "EXIT /b",
-        ":start",
-        "SETLOCAL",
-        "CALL :find_dp0",
-        '"%dp0%\\node_modules\\@fixture\\harness\\bin\\fixture-harness.exe"   %*',
-      ].join("\r\n"),
-    );
+    writeNpmLauncher(launcher);
     w.program.platforms.win32 = {
       ...w.program.platforms.darwin!,
       install: { kind: "exec", command: "fixture-installer.exe", args: [] },
@@ -791,6 +775,9 @@ describe("Windows npm conversion hide refusals", () => {
 
   it("keeps the launcher and both packages if npm reoccupies the old path after hide", async () => {
     const copy = conversionFixture();
+    const manifest = readFileSync(join(copy.pkg, "package.json"));
+    const launcher = readFileSync(copy.launcher);
+    const binary = readFileSync(copy.entry);
     faults.refusals = ["EPERM"];
     virtualTime(() => {
       faults.beforeStat = (path) => {
@@ -811,8 +798,9 @@ describe("Windows npm conversion hide refusals", () => {
     });
     expect(renames()).toEqual(["rename refused EPERM", "rename"]);
     expect(readFileSync(join(copy.pkg, "package.json"), "utf8")).toBe("new package");
-    expect(existsSync(copy.hidden)).toBe(true);
-    expect(existsSync(copy.launcher)).toBe(true);
+    expect(readFileSync(join(copy.hidden, "package.json"))).toEqual(manifest);
+    expect(readFileSync(join(copy.hidden, "bin/fixture-harness.exe"))).toEqual(binary);
+    expect(readFileSync(copy.launcher)).toEqual(launcher);
   });
 });
 

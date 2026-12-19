@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { RunTelemetry, SCHEMA_VERSION } from "@claudexor/schema";
-import { controlRoute } from "./run-card-facts.js";
+import { detailFor } from "./run-projection.js";
 import { projectHistoryRun } from "./thread-history-run.js";
 
 const roots: string[] = [];
@@ -86,13 +86,13 @@ function record() {
 describe("a reopened thread turn carries the run detail's route receipt", () => {
   it("projects the same deciding-try route, Auto fallback included", () => {
     const rec = record();
-    const row = projectHistoryRun(rec as never, {
+    const row = projectHistoryRun(rec, {
       waitingOnUser: false,
       asyncQuestionsOnly: false,
       operator: null,
       childRunIds: [],
     });
-    expect(row.run.route).toEqual(controlRoute(telemetry, rec.params));
+    expect(row.run.route).toEqual(detailFor(rec).summary.route);
     expect(row.run.route).toMatchObject({
       harnessId: "claude",
       harnessFallback: true,

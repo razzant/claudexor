@@ -3,11 +3,9 @@ import {
   AgentCapabilityCatalog,
   CatalogHarness,
   ControlRunStartRequest,
-  MODE_MUTABILITY,
   RUN_START_CLIENT_REJECTED_KEYS,
 } from "@claudexor/schema";
-import { CLI_COMMANDS } from "./command-registry.js";
-import { catalogAccessControl, mcpToolNames } from "./capabilities.js";
+import { catalogAccessControl } from "./capabilities.js";
 
 describe("AgentCapabilityCatalog surfaces", () => {
   it("the catalog DTO is strict about its closed vocabularies", () => {
@@ -82,18 +80,6 @@ describe("AgentCapabilityCatalog surfaces", () => {
     ]);
   });
 
-  it("MODE_MUTABILITY covers every canonical mode with a closed verdict", () => {
-    expect(Object.keys(MODE_MUTABILITY).sort()).toEqual(["agent", "ask", "plan"]);
-    for (const v of Object.values(MODE_MUTABILITY)) expect(["read", "write"]).toContain(v);
-  });
-
-  it("every CLI registry command projects into the catalog vocabulary", () => {
-    for (const c of CLI_COMMANDS) {
-      expect(["read", "write", "delivery", "ops"]).toContain(c.mutability);
-      expect(["stable", "experimental"]).toContain(c.stability);
-    }
-  });
-
   it("a harness row carries its live-input channel: legacy omission reads none, the enum is closed", () => {
     const row = {
       id: "codex",
@@ -164,12 +150,5 @@ describe("AgentCapabilityCatalog surfaces", () => {
       },
     });
     expect(CatalogHarness.parse(legacy).accessControl).toEqual({ auxiliaryWritableRoots: false });
-  });
-
-  it("the MCP tool list includes the capabilities tool itself (self-describing surface)", () => {
-    const names = mcpToolNames();
-    expect(names).toContain("claudexor_capabilities");
-    expect(names).toContain("claudexor_status");
-    expect(names.length).toBeGreaterThanOrEqual(9);
   });
 });

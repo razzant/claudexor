@@ -162,6 +162,7 @@ for (const [mode, patterns] of Object.entries(PATTERNS))
         [],
       );
       expect(applied).toMatchObject({ applied: true });
+      expect(read(f.repo, "near/n.txt")).toBe("n delivered\n");
       restoreUnrelated(f.repo);
       const before = unrelated(f.repo);
 
@@ -170,37 +171,6 @@ for (const [mode, patterns] of Object.entries(PATTERNS))
         reverted: true,
       });
       expect(read(f.repo, "near/n.txt")).toBe("n\n");
-      expect(unrelated(f.repo)).toEqual(before);
-    });
-
-    it("a take-back leaves it as it was and says the target is unchanged", async () => {
-      const f = await fixture(patterns, true);
-      // A checkout filter that does not round-trip: near/new.weird fails its content proof.
-      git(f.repo, "config", "filter.up.smudge", "tr a-z A-Z");
-      git(f.repo, "config", "filter.up.clean", "cat");
-      writeFileSync(join(f.repo, ".git/info/attributes"), "*.weird filter=up\n");
-      restoreUnrelated(f.repo);
-      const before = unrelated(f.repo);
-
-      const delivered = await verifyAndDeliver(
-        f.repo,
-        f.delivery,
-        { mode: "apply", projectRoot: f.repo, owner: f.run },
-        [],
-      );
-      expect({
-        applied: delivered.applied,
-        treeMutated: delivered.treeMutated,
-        code: delivered.refusal?.code,
-        detail: delivered.detail,
-      }).toMatchObject({
-        applied: false,
-        treeMutated: false,
-        code: "delivery_content_mismatch",
-        detail: expect.stringContaining("so the target is unchanged"),
-      });
-      expect(read(f.repo, "near/n.txt")).toBe("n\n");
-      expect(read(f.repo, "near/new.weird")).toBeNull();
       expect(unrelated(f.repo)).toEqual(before);
     });
 
@@ -224,38 +194,46 @@ for (const [mode, patterns] of Object.entries(PATTERNS))
         expect(git(f.repo, "status", "--porcelain")).toBe("");
       });
 
-    it("a commit's take-back leaves it, and every mark of the live index, as they were", async () => {
-      const f = await fixture(patterns, true);
-      git(f.repo, "config", "filter.up.smudge", "tr a-z A-Z");
-      git(f.repo, "config", "filter.up.clean", "cat");
-      writeFileSync(join(f.repo, ".git/info/attributes"), "*.weird filter=up\n");
-      restoreUnrelated(f.repo);
-      const before = unrelated(f.repo);
-      const head = git(f.repo, "rev-parse", "HEAD");
+    it.each(["apply", "commit"] as const)(
+      "%s take-back preserves the live index and unrelated files",
+      async (delivery) => {
+        const f = await fixture(patterns, true);
+        git(f.repo, "config", "filter.up.smudge", "tr a-z A-Z");
+        git(f.repo, "config", "filter.up.clean", "cat");
+        writeFileSync(join(f.repo, ".git/info/attributes"), "*.weird filter=up\n");
+        restoreUnrelated(f.repo);
+        const before = unrelated(f.repo);
+        const head = git(f.repo, "rev-parse", "HEAD");
 
-      const delivered = await verifyAndDeliver(
-        f.repo,
-        f.delivery,
-        { mode: "commit", message: "deliver", projectRoot: f.repo, owner: f.run },
-        [],
-      );
-      expect({
-        applied: delivered.applied,
-        treeMutated: delivered.treeMutated,
-        code: delivered.refusal?.code,
-        detail: delivered.detail,
-      }).toMatchObject({
-        applied: false,
-        treeMutated: false,
-        code: "delivery_content_mismatch",
-        detail: expect.stringContaining("so the target is unchanged"),
-      });
-      expect(git(f.repo, "rev-parse", "HEAD")).toBe(head);
-      expect(read(f.repo, "near/n.txt")).toBe("n\n");
-      expect(read(f.repo, "near/new.weird")).toBeNull();
-      expect(unrelated(f.repo)).toEqual(before);
-      expect(git(f.repo, "status", "--porcelain")).toBe("");
-    });
+        const delivered = await verifyAndDeliver(
+          f.repo,
+          f.delivery,
+          {
+            mode: delivery,
+            ...(delivery === "commit" ? { message: "deliver" } : {}),
+            projectRoot: f.repo,
+            owner: f.run,
+          },
+          [],
+        );
+        expect({
+          applied: delivered.applied,
+          treeMutated: delivered.treeMutated,
+          code: delivered.refusal?.code,
+          detail: delivered.detail,
+        }).toMatchObject({
+          applied: false,
+          treeMutated: false,
+          code: "delivery_content_mismatch",
+          detail: expect.stringContaining("so the target is unchanged"),
+        });
+        expect(git(f.repo, "rev-parse", "HEAD")).toBe(head);
+        expect(read(f.repo, "near/n.txt")).toBe("n\n");
+        expect(read(f.repo, "near/new.weird")).toBeNull();
+        expect(unrelated(f.repo)).toEqual(before);
+        expect(git(f.repo, "status", "--porcelain")).toBe("");
+      },
+    );
 
     // `pr` only past a clean publication scan (#555): the pinned scanner and a local
     // origin that refuses the push, so nothing leaves the machine.

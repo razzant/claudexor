@@ -73,6 +73,7 @@ struct HistoryMockupRenderingTests {
         history.presentation.focusedMessages.insert("mock-turn-0")
         history.presentation.selectedMessages.insert("mock-turn-0")
         await settle(host)
+        #expect(state.atBottom && !history.following)
         #expect(scroll.contentInsets.bottom == 0)
         history.presentation.focusedMessages.removeAll()
         history.presentation.selectedMessages.removeAll()
@@ -174,7 +175,7 @@ struct HistoryMockupRenderingTests {
                     try await checkManualReading(host, state: state, history: history)
                 }
                 manifest.append(try capture(host, window: window, scene: scene, name: name,
-                    directory: directory, claim: claim(scene), state: state))
+                    directory: directory, claim: claim(scene), state: model.selectedHistory == nil ? nil : state))
                 if scene == "05-before-earlier" || short {
                     let anchor = state.mountedIDs.first!
                     let oldIDs = state.mountedIDs
@@ -415,8 +416,11 @@ struct HistoryMockupRenderingTests {
         let start = (view.string as NSString).range(of: starting).location
         let length = min(maxLength ?? view.string.utf16.count, view.string.utf16.count - start)
         (window as? HistoryCaptureWindow)?.captureActiveSelection = true
+        let selection = NSRange(location: start, length: length)
         window.makeFirstResponder(view)
-        view.setSelectedRange(NSRange(location: start, length: length))
+        view.setSelectedRange(selection)
+        #expect(window.firstResponder === view)
+        #expect(view.selectedRange() == selection && selection.length > 0)
         view.needsDisplay = true
     }
 

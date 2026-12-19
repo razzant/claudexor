@@ -143,41 +143,34 @@ async function reviewWith(
 }
 
 describe("diff review: one seat's preparation failure (Opus/Fable W2)", () => {
-  it("is that seat's incomplete evidence; the healthy seat still answers", async () => {
-    const broken = seat("broken", "anthropic", "catalog read exploded");
-    const healthy = seat("healthy", "openai");
-    const { result, events } = await reviewWith([broken, healthy], "when_unavailable");
-    expect(healthy.sent).toHaveLength(1);
-    expect(broken.sent).toHaveLength(0);
-    // The failed seat stays incomplete: never hidden, never a PASS.
-    expect(result.findings).toEqual(
-      expect.arrayContaining([expect.objectContaining({ severity: "INSUFFICIENT_EVIDENCE" })]),
-    );
-    expect(result.crossFamilyHealthy).toBe(false);
-    expect(
-      events.some(
-        (e) => e.type === "reviewer.failed" && JSON.stringify(e).includes("catalog read exploded"),
-      ),
-    ).toBe(true);
-  });
-
-  it("a family/<key> seat's plain preparation failure is that seat's evidence too", async () => {
-    const broken = seat("broken", "anthropic", "family catalog exploded", "family/grok-4.7");
-    const healthy = seat("healthy", "openai");
-    const { result, events } = await reviewWith([broken, healthy], "when_unavailable");
-    expect(broken.prepared.length).toBeGreaterThan(0);
-    expect(healthy.sent).toHaveLength(1);
-    expect(broken.sent).toHaveLength(0);
-    expect(result.findings).toEqual(
-      expect.arrayContaining([expect.objectContaining({ severity: "INSUFFICIENT_EVIDENCE" })]),
-    );
-    expect(
-      events.some(
-        (e) =>
-          e.type === "reviewer.failed" && JSON.stringify(e).includes("family catalog exploded"),
-      ),
-    ).toBe(true);
-  });
+  it.each([
+    { model: "broken-model", message: "catalog read exploded" },
+    { model: "family/grok-4.7", message: "family catalog exploded" },
+  ])(
+    "keeps incomplete evidence for $model while the healthy seat answers",
+    async ({ model, message }) => {
+      const broken = seat("broken", "anthropic", message, model);
+      const healthy = seat("healthy", "openai");
+      const { result, events } = await reviewWith([broken, healthy], "when_unavailable");
+      expect(broken.prepared.length).toBeGreaterThan(0);
+      expect(healthy.sent).toHaveLength(1);
+      expect(broken.sent).toHaveLength(0);
+      expect(result.findings).toContainEqual(
+        expect.objectContaining({
+          severity: "INSUFFICIENT_EVIDENCE",
+          reviewer: expect.objectContaining({ harness_id: "broken", requested_model: model }),
+        }),
+      );
+      expect(result.crossFamilyHealthy).toBe(false);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "reviewer.failed",
+          harness_id: "broken",
+          message,
+        }),
+      );
+    },
+  );
 
   it("a typed configuration refusal still refuses the whole panel before any seat runs", async () => {
     const refused = seat(
@@ -189,6 +182,8 @@ describe("diff review: one seat's preparation failure (Opus/Fable W2)", () => {
     await expect(reviewWith([refused, healthy], "when_unavailable")).rejects.toThrow(
       "config refuses this seat",
     );
+    expect(refused.prepared.length).toBeGreaterThan(0);
+    expect(refused.sent).toEqual([]);
     expect(healthy.sent).toEqual([]);
   });
 
@@ -220,8 +215,7 @@ describe("a family seat moved to another account, then failing there (direct adm
     });
   const first = profile("first");
   const second = profile("second");
-  function movedSeat(): ReviewerSpec {
-    let calls = 0;
+  function movedSeat(calls: (string | undefined)[]): ReviewerSpec {
     const base = seat("fam", "anthropic").spec;
     return {
       ...base,
@@ -230,10 +224,9 @@ describe("a family seat moved to another account, then failing there (direct adm
       profilePinned: false,
       adapter: {
         ...base.adapter,
-        prepareProcessing: async () => {
-          // The first account lacks the family; the account the ordinary choice
-          // moves the seat to fails with a plain error.
-          if (calls++ === 0) throw new ModelFamilyUnresolvedError("not listed here", true);
+        prepareProcessing: async ({ credentialProfile }) => {
+          calls.push(credentialProfile?.profile_id);
+          if (calls.length === 1) throw new ModelFamilyUnresolvedError("not listed here", true);
           throw new Error("second account exploded");
         },
       },
@@ -245,23 +238,27 @@ describe("a family seat moved to another account, then failing there (direct adm
   const run = { processingPreference: "fast" as const, repoRoot: tmpdir() };
 
   it("diff review (per_seat): the seat returns to its own account, unprepared", async () => {
+    const calls: (string | undefined)[] = [];
     const [prepared] = await prepareReviewerProcessing(
-      [movedSeat()],
+      [movedSeat(calls)],
       run,
       config,
       budget,
       families,
       "per_seat",
     );
+    expect(calls).toEqual(["first", "second"]);
     expect(prepared!.credentialProfile?.profile_id).toBe("first");
     expect(prepared!.processing).toBeUndefined();
     expect(prepared!.processingAllowPaid).toBe(true);
   });
 
   it("Agent review (refuse): the same failure refuses the panel before any candidate spends", async () => {
+    const calls: (string | undefined)[] = [];
     await expect(
-      prepareReviewerProcessing([movedSeat()], run, config, budget, families),
+      prepareReviewerProcessing([movedSeat(calls)], run, config, budget, families),
     ).rejects.toThrow("second account exploded");
+    expect(calls).toEqual(["first", "second"]);
   });
 });
 

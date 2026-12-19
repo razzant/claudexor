@@ -129,6 +129,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       } finally {
         await saved.dispose();
       }
+      expect(readdirSync(f.pending)).toHaveLength(1);
     });
   },
 );

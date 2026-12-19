@@ -107,14 +107,15 @@ itUnix(
     expect(runners).toHaveBeenCalledOnce();
     rmSync(repo, { recursive: true }); // Discovery must not need the original root.
     const listeners = new Set<RunObservationListener>();
-    const snapshot = (ids: readonly string[], signal?: AbortSignal) =>
+    const snapshot = vi.fn((ids: readonly string[], signal?: AbortSignal) =>
       readRunObservations(
         f.graph.commands.queries,
         f.graph.interactions,
         f.store.storeId!,
         ids,
         signal,
-      );
+      ),
+    );
     const forbidden = vi.fn((): never => {
       throw new Error("observation attempted a control action");
     });
@@ -308,12 +309,17 @@ itUnix(
 
     // Four observers retain the queued job handle through a binding whose future
     // run ID they do not know. Unrelated notifications are never attention.
+    snapshot.mockClear();
+    const watched = [
+      { runId: queued.jobId, seen: queued.observation.token },
+      { runId: "obsolete-receipt", seen: null },
+    ];
     let settled = 0;
     const waits = Array.from({ length: 4 }, () =>
       waitTool
         .handler(
           {
-            targets: [{ runId: queued.jobId, seen: queued.observation.token }],
+            targets: watched,
             waitMs: 1500,
           },
           {},
@@ -324,8 +330,10 @@ itUnix(
         }),
     );
     await vi.waitFor(() => expect(listeners.size).toBe(4));
+    const initial = snapshot.mock.calls.slice();
     for (let i = 0; i < 20; i++) for (const listener of listeners) listener(new Set(["unrelated"]));
-    expect(settled).toBe(0);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const unrelated = { reads: snapshot.mock.calls.length, settled };
     mkdirSync(repo); // The fixture producer explicitly releases A; recovery did not.
     expect(
       f.graph.interactions.answer(active.runId!, "question-a", {
@@ -335,7 +343,10 @@ itUnix(
     ).toBe("delivered");
     // Binding B and registering its question commit notices that wake the waits.
     await vi.waitFor(() => expect(runners).toHaveBeenCalledTimes(2));
-    for (const result of await Promise.all(waits)) {
+    const results = await Promise.all(waits);
+    expect(initial.map(([ids]) => ids)).toEqual(Array(4).fill([queued.jobId, "obsolete-receipt"]));
+    expect(unrelated).toEqual({ reads: 4, settled: 0 });
+    for (const result of results) {
       expect(result.attention).toEqual([0]);
       expect(result.summaries[0]).toMatchObject({
         status: "running",
@@ -345,6 +356,10 @@ itUnix(
       expect(result.summaries[0]!.token).not.toBe(queued.observation.token);
     }
     expect(listeners.size).toBe(0);
+    // A timeout would read the acknowledged obsolete receipt again too.
+    const notices = snapshot.mock.calls.slice(4);
+    expect(new Set(notices.map(([, signal]) => signal)).size).toBe(4);
+    for (const [ids] of notices) expect(ids).toEqual([queued.jobId]);
     const bound = await recover(saved);
     expect(bound.find((row) => row.jobId === queued.jobId)?.runId).toBe("run-b");
     expect(new Set(bound.map((row) => row.jobId))).toEqual(

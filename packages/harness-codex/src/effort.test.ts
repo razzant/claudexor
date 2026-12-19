@@ -3,13 +3,13 @@ import type { ChildProcess } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HarnessEvent, ModelEffortCapability } from "@claudexor/schema";
+import type { HarnessEvent } from "@claudexor/schema";
 import { HarnessRunSpec, effortLevelsForModel } from "@claudexor/schema";
 import { resolveEffort } from "@claudexor/core";
 import { CODEX_VENDOR_CLI_VERSION, clearCodexEffortCache, createCodexAdapter } from "./index.js";
 import { codexExecArgs } from "./index.js";
+import { emittedEffort } from "./test-support/effort-args.js";
 import {
-  codexCatalogForRun,
   codexEffortClampedEvent,
   codexEffortIgnoredEvent,
   codexRunEffortResolution,
@@ -22,6 +22,8 @@ import {
   codexEffortCapability,
   codexEffortsForEnv,
   probeCodexEfforts,
+  codexEffortResolution,
+  codexEffortFor,
   readModelListEfforts,
   unionEffortLevels,
   type CodexEffortCapability,
@@ -77,27 +79,27 @@ const base = {
   browser: null,
 } satisfies Parameters<typeof codexExecArgs>[0];
 
-/** The `-c model_reasoning_effort="X"` value the args carry, or null. */
-function emittedEffort(args: string[]): string | null {
-  const hit = args.find((a) => a.startsWith("model_reasoning_effort="));
-  return hit ? (/"([^"]*)"/.exec(hit)?.[1] ?? null) : null;
-}
-
 describe("codex effort is resolved per MODEL, not per harness", () => {
-  it("accepts ultra for gpt-5.6-sol (live-verified: sol advertises ultra)", () => {
-    const args = codexExecArgs({ ...base, model_hint: "gpt-5.6-sol", effort_hint: "ultra" });
-    expect(emittedEffort(args)).toBe("ultra");
-  });
+  it.each([
+    ["gpt-5.6-sol", "ultra", "ultra", null],
+    ["gpt-5.6-sol", "max", "max", null],
+    ["gpt-5.4", "ultra", "xhigh", null],
+    ["gpt-5.4", "ultra", "xhigh", "s1"],
+    ["gpt-5.6-luna", "max", "max", null],
+    ["gpt-5.5", "max", "xhigh", null],
+    ["gpt-brand-new", "ultra", "ultra", null],
+    ["gpt-5.4", null, null, null],
+  ] as const)(
+    "exec resolves %s with %s to %s (resume %s)",
+    (model_hint, effort_hint, expected, resume_session_id) => {
+      const args = codexExecArgs({ ...base, model_hint, effort_hint, resume_session_id });
+      if (resume_session_id)
+        expect(args.slice(0, 3)).toEqual(["exec", "resume", resume_session_id]);
+      expect(emittedEffort(args)).toBe(expected);
+    },
+  );
 
-  it("does NOT send ultra to gpt-5.4, which stops at xhigh — the ceiling belongs to the model", () => {
-    const args = codexExecArgs({ ...base, model_hint: "gpt-5.4", effort_hint: "ultra" });
-    // The merged codex ladder places ultra above xhigh (sol's own advertised
-    // order), so it clamps onto gpt-5.4's real ceiling instead of being
-    // forwarded to die as an opaque vendor `unsupported_value`.
-    expect(emittedEffort(args)).toBe("xhigh");
-  });
-
-  it("refuses ultra for gpt-5.4 with an error naming what IS advertised, on a surface that can talk back", () => {
+  it("names the advertised gpt-5.4 ladder when rejecting hyperdrive and accepts ultra on Sol", () => {
     const advertised = effortLevelsForModel(
       {
         effort_levels: unionEffortLevels(CODEX_EFFORT_SNAPSHOT.models),
@@ -106,7 +108,6 @@ describe("codex effort is resolved per MODEL, not per harness", () => {
       "gpt-5.4",
     );
     expect([...advertised]).toEqual(["low", "medium", "high", "xhigh"]);
-    // The same pairing accepts it on sol, which is exactly the per-model point.
     const onSol = effortLevelsForModel(
       {
         effort_levels: unionEffortLevels(CODEX_EFFORT_SNAPSHOT.models),
@@ -122,16 +123,7 @@ describe("codex effort is resolved per MODEL, not per harness", () => {
     const refusal = resolveEffort("hyperdrive", advertised);
     expect(refusal.status).toBe("rejected");
     if (refusal.status !== "rejected") throw new Error("expected a rejection");
-    expect(refusal.message).toContain("low, medium, high, xhigh");
-  });
-
-  it("max reaches gpt-5.6-luna (advertised) but clamps on gpt-5.5 (not advertised)", () => {
-    expect(
-      emittedEffort(codexExecArgs({ ...base, model_hint: "gpt-5.6-luna", effort_hint: "max" })),
-    ).toBe("max");
-    expect(
-      emittedEffort(codexExecArgs({ ...base, model_hint: "gpt-5.5", effort_hint: "max" })),
-    ).toBe("xhigh");
+    expect(refusal.message).toContain("(advertised: low, medium, high, xhigh)");
   });
 
   it("passes a level this repo has never heard of straight through when the model advertises it", () => {
@@ -145,25 +137,6 @@ describe("codex effort is resolved per MODEL, not per harness", () => {
       { effortCatalog: future },
     );
     expect(emittedEffort(args)).toBe("hyperdrive");
-  });
-
-  it("falls back to the harness-wide union when the model is unknown to the probe", () => {
-    const args = codexExecArgs({ ...base, model_hint: "gpt-brand-new", effort_hint: "ultra" });
-    expect(emittedEffort(args)).toBe("ultra");
-  });
-
-  it("sends no effort flag when none was requested", () => {
-    expect(emittedEffort(codexExecArgs({ ...base, model_hint: "gpt-5.4" }))).toBeNull();
-  });
-
-  it("resolves effort on the resume path too, not just a fresh exec", () => {
-    const args = codexExecArgs({
-      ...base,
-      resume_session_id: "s1",
-      model_hint: "gpt-5.4",
-      effort_hint: "ultra",
-    });
-    expect(emittedEffort(args)).toBe("xhigh");
   });
 });
 
@@ -214,13 +187,9 @@ describe("codex effort probe degrades gracefully", () => {
     },
   );
 
-  it("returns null — and raises NO unhandled error — when the child dies mid-handshake", async () => {
-    // The regression: a broken pipe is delivered on the stream's `error` event,
-    // NOT thrown out of `write()`, so the probe's try/catch could not see it and
-    // the EPIPE escaped as an UNCAUGHT EXCEPTION that failed the whole test run.
-    // This stub accepts the `initialize` frame and exits immediately, so the two
-    // follow-up frames are written into a pipe with no reader left — the exact
-    // shape that appears wherever codex is absent or refuses to serve.
+  it("degrades to null without an uncaught error when the child exits after its greeting", async () => {
+    // Reply and exit immediately. Whether a follow-up write actually sees EPIPE
+    // depends on scheduling, so exercise the race repeatedly with a real child.
     const dir = reapMk(join(tmpdir(), "claudexor-codex-dies-"));
     const bin = join(dir, "codex");
     writeFileSync(bin, '#!/bin/sh\nprintf \'{"jsonrpc":"2.0","id":1,"result":{}}\\n\'\nexit 0\n');
@@ -230,11 +199,14 @@ describe("codex effort probe degrades gracefully", () => {
     const collect = (error: unknown): void => void escaped.push(error);
     process.on("uncaughtException", collect);
     try {
-      // Three rounds: the break lands in a short window between the child's exit
-      // and node tearing the stream down, so repeating removes the last doubt
-      // that a pass is just a lucky miss.
-      for (let round = 0; round < 3; round += 1) {
-        expect(await probeCodexEfforts(bin, { timeoutMs: 5_000 })).toBeNull();
+      for (let round = 0; round < 3; round++) {
+        const before = spawned.length;
+        expect(await probeCodexEfforts(bin, { timeoutMs: 5000 })).toBeNull();
+        if (process.platform !== "win32") {
+          const attempts = spawned.slice(before).filter((child) => child.spawnfile === bin);
+          expect(attempts).toHaveLength(1);
+          expect(attempts[0]?.pid).toBeGreaterThan(0);
+        }
       }
       // The EPIPE surfaces a tick after the write, so let the loop turn over
       // before judging: settling first and crashing second is the whole bug.
@@ -282,18 +254,18 @@ describe("codex effort probe degrades gracefully", () => {
     }
   }, 30_000);
 
-  it("arg building keeps working on the snapshot when the probe cannot answer", () => {
-    // No capability passed = exactly the state after a failed probe.
-    const args = codexExecArgs({ ...base, model_hint: "gpt-5.6-sol", effort_hint: "max" });
-    expect(emittedEffort(args)).toBe("max");
-  });
-
   it("the snapshot matches every visible model in the pinned CLI capture and keeps historical coverage", () => {
     const capture = JSON.parse(
       readFileSync(new URL("../fixtures/models-0.162.1.json", import.meta.url), "utf8"),
-    ) as { data: unknown[] };
+    ) as { data: Array<{ id: string; hidden?: boolean }> };
     const recorded = readModelListEfforts(capture.data);
     expect(recorded).not.toBeNull();
+    expect(Object.keys(recorded!.models).sort()).toEqual(
+      capture.data
+        .filter((model) => !model.hidden)
+        .map((model) => model.id)
+        .sort(),
+    );
     expect(CODEX_EFFORT_SNAPSHOT.defaultModel).toBe(recorded!.defaultModel);
     expect(CODEX_EFFORT_SNAPSHOT.models).toMatchObject(recorded!.models);
     // A model absent from this account's new capture retains its prior ladder.
@@ -311,9 +283,6 @@ describe("codex effort probe degrades gracefully", () => {
     ]);
   });
 });
-
-// Type-level guard: the arg builder's spec shape stays assignable from a real spec.
-export type _CodexEffortSpecShape = Pick<HarnessRunSpec, "effort_hint" | "model_hint">;
 
 describe("the effort probe is cached, not re-spawned per call", () => {
   /** Adapter wired to a stub vendor so discovery runs without a real codex. */
@@ -399,30 +368,16 @@ describe("the effort cache is keyed by the codex IDENTITY, not just the binary",
     return { deps: { probeEfforts, nowMs: () => 0 }, homes };
   }
 
-  it("probes each CODEX_HOME separately instead of serving one account another's catalog", async () => {
-    clearCodexEffortCache();
-    const { deps, homes } = envProbe();
-    const a = await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-a" });
-    const b = await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-b" });
-    // Keyed by the binary alone, profile B was served A's ladder for the whole
-    // TTL — omitting `ultra`, which B genuinely advertises.
-    expect(homes).toEqual(["/tmp/claudexor-profile-a", "/tmp/claudexor-profile-b"]);
-    expect(a.catalog.models["gpt-9"]?.levels).toEqual(["low", "high"]);
-    expect(b.catalog.models["gpt-9"]?.levels).toEqual(["low", "medium", "high", "ultra"]);
-    clearCodexEffortCache();
-  });
-
   it("keeps an independent cache entry per home, so neither profile evicts the other", async () => {
     clearCodexEffortCache();
     const { deps, homes } = envProbe();
-    await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-a" });
-    await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-b" });
-    const aAgain = await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-a" });
-    const bAgain = await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-b" });
-    // Two probes total: each home was cached under its own key and both hit.
-    expect(homes).toHaveLength(2);
-    expect(aAgain.catalog.models["gpt-9"]?.levels).toEqual(["low", "high"]);
-    expect(bAgain.catalog.models["gpt-9"]?.levels).toEqual(["low", "medium", "high", "ultra"]);
+    for (let round = 0; round < 2; round++) {
+      const a = await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-a" });
+      const b = await codexEffortsForEnv(deps, { CODEX_HOME: "/tmp/claudexor-profile-b" });
+      expect(homes).toEqual(["/tmp/claudexor-profile-a", "/tmp/claudexor-profile-b"]);
+      expect(a.catalog.models["gpt-9"]?.levels).toEqual(["low", "high"]);
+      expect(b.catalog.models["gpt-9"]?.levels).toEqual(["low", "medium", "high", "ultra"]);
+    }
     clearCodexEffortCache();
   });
 
@@ -669,22 +624,23 @@ describe("the harness ladder is the positional MERGE of the vendor's own per-mod
       },
       defaultModel: "gpt-a",
     };
-    expect(
-      emittedEffort(
-        codexExecArgs(
-          { ...base, model_hint: "gpt-a", effort_hint: "medium" },
-          { effortCatalog: catalog },
+    for (const word of ["none", "medium", "high"]) {
+      const expected = word === "high" ? "high" : null;
+      const decision = codexEffortResolution(catalog, "gpt-a", word);
+      expect(decision.resolution).toMatchObject({
+        submitted: expected,
+        resolution: expected === null ? "rejected" : "exact",
+      });
+      expect(codexEffortFor(catalog, "gpt-a", word)).toBe(expected);
+      expect(
+        emittedEffort(
+          codexExecArgs(
+            { ...base, model_hint: "gpt-a", effort_hint: word },
+            { effortCatalog: catalog },
+          ),
         ),
-      ),
-    ).toBeNull();
-    expect(
-      emittedEffort(
-        codexExecArgs(
-          { ...base, model_hint: "gpt-a", effort_hint: "high" },
-          { effortCatalog: catalog },
-        ),
-      ),
-    ).toBe("high");
+      ).toBe(expected);
+    }
   });
 });
 
@@ -711,7 +667,7 @@ describe("a hint-less run is held to the DEFAULT model's ladder, not the union",
     expect(emittedEffort(args)).toBe("xhigh");
   });
 
-  it("refuses a level the merged order cannot place at all — no flag, disclosed upstream", () => {
+  it("omits a flag for an unplaceable level when the model hint is absent", () => {
     const args = codexExecArgs(
       { ...base, model_hint: null, effort_hint: "hyperdrive" },
       {
@@ -721,30 +677,38 @@ describe("a hint-less run is held to the DEFAULT model's ladder, not the union",
     expect(emittedEffort(args)).toBeNull();
   });
 
-  it("sends NO flag and discloses when the default model advertises no effort surface", () => {
-    // The default's ladder is KNOWN-EMPTY (the vendor listed the model with no
-    // effort surface), not unknown — so a hint-less request must not clamp
-    // against the sibling union; it drops the flag and the INV-105 seam
-    // discloses the ignored setting.
-    const effortlessDefault: CodexEffortCatalog = {
-      models: { "gpt-sib": catalog.models["gpt-sib"] as ModelEffortCapability },
-      defaultModel: "gpt-plain",
-    };
-    const args = codexExecArgs(
-      { ...base, model_hint: null, effort_hint: "ultra" },
-      { effortCatalog: effortlessDefault },
-    );
-    expect(emittedEffort(args)).toBeNull();
-    const disclosed = codexEffortIgnoredEvent(effortlessDefault, {
-      session_id: "s1",
-      model_hint: null,
-      effort_hint: "ultra",
-    });
-    expect(disclosed?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=ultra"),
-    ]);
-    expect(disclosed?.text).toContain("gpt-plain");
-  });
+  it.each([
+    ["missing", "unverifiable"],
+    ["empty", "omitted"],
+  ] as const)(
+    "prepares no flag when the default model has %s effort metadata",
+    async (metadata, expected) => {
+      const observed: CodexEffortCatalog = {
+        models: { "gpt-sib": catalog.models["gpt-sib"]! },
+        defaultModel: "gpt-plain",
+      };
+      if (metadata === "empty") observed.models["gpt-plain"] = { levels: [], default: null };
+      const spec = { ...base, session_id: "s1", effort_hint: "ultra" };
+      expect(emittedEffort(codexExecArgs(spec, { effortCatalog: observed }))).toBeNull();
+      const disclosed = codexEffortIgnoredEvent(observed, spec);
+      expect(disclosed?.payload?.["ignored_settings"]).toEqual([
+        expect.stringContaining("effort=ultra"),
+      ]);
+      expect(disclosed?.text).toContain("gpt-plain");
+      clearCodexEffortCache();
+      const run = await codexRunEffortResolution(spec, {
+        nowMs: () => 0,
+        probeEfforts: async () => observed,
+        detectVersion: async () => null,
+      });
+      expect(run.resolution).toMatchObject({ submitted: null, resolution: expected });
+      expect(run.event?.effort_resolution).toMatchObject({ submitted: null, resolution: expected });
+      expect(run.event?.payload?.["ignored_settings"]).toEqual([
+        expect.stringContaining("effort=ultra"),
+      ]);
+      clearCodexEffortCache();
+    },
+  );
 
   it("keeps the union fallback only when the catalog recorded NO default model", () => {
     const unknownDefault: CodexEffortCatalog = { models: catalog.models, defaultModel: null };
@@ -758,87 +722,54 @@ describe("a hint-less run is held to the DEFAULT model's ladder, not the union",
   });
 });
 
-describe("an effort dropped AFTER preflight is disclosed on the run (INV-105)", () => {
-  /** The profile-account shape: preflight saw the default account's manifest
-   * (which advertises `ultra` on a sibling model), but THIS env's catalog has
-   * one model that stops at high and no rankable position for `ultra`. */
-  const profileCatalog: CodexEffortCatalog = {
-    models: { "gpt-9": { levels: ["low", "high"], default: "high" } },
-    defaultModel: "gpt-9",
-  };
-
-  it("codexEffortIgnoredEvent yields the ignored-settings disclosure exactly when the flag is dropped", () => {
-    const dropped = codexEffortIgnoredEvent(profileCatalog, {
-      session_id: "s1",
-      model_hint: "gpt-9",
-      effort_hint: "hyperdrive",
-    });
-    expect(dropped?.type).toBe("status");
-    expect(dropped?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=hyperdrive"),
-    ]);
-    // An honored level (verbatim or clamped) is NOT an ignored setting.
-    expect(
-      codexEffortIgnoredEvent(profileCatalog, {
-        session_id: "s1",
-        model_hint: "gpt-9",
-        effort_hint: "high",
-      }),
-    ).toBeNull();
-    // Nothing requested: nothing to disclose.
-    expect(
-      codexEffortIgnoredEvent(profileCatalog, {
-        session_id: "s1",
-        model_hint: "gpt-9",
-        effort_hint: null,
-      }),
-    ).toBeNull();
+async function captureEffortRun(
+  model_hint: string | null,
+  effort_hint: string,
+  catalog: CodexEffortCatalog | null,
+  installedVersion: string | null,
+) {
+  clearCodexEffortCache();
+  const detectVersion = vi.fn(async () => installedVersion);
+  const probeEfforts = vi.fn(async () => catalog);
+  const calls: string[][] = [];
+  const adapter = createCodexAdapter({
+    detectVersion,
+    probeEfforts,
+    probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
+    hasApiKey: () => false,
+    runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
+      calls.push(options.args);
+      yield {
+        type: "completed",
+        session_id: options.spec.session_id,
+        ts: "2026-01-01T00:00:00.000Z",
+      };
+    },
   });
-
-  it("the RUN records a rejection and does not spawn when the final catalog cannot place the level", async () => {
-    clearCodexEffortCache();
-    let cliArgs: string[] | undefined;
-    const adapter = createCodexAdapter({
-      detectVersion: async () => "codex-cli 0.156.1",
-      probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
-      hasApiKey: () => false,
-      probeEfforts: async () => profileCatalog,
-      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
-        cliArgs = options.args;
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    const spec = HarnessRunSpec.parse({
-      session_id: "codex-effort-drop",
-      intent: "implement",
-      prompt: "do it",
-      cwd: "/repo",
-      // Preflight accepted this level against the default account's union; the
-      // run's own catalog (probeEfforts above) cannot place it.
-      effort_hint: "hyperdrive",
-      model_hint: "gpt-9",
-      auth_preference: "auto",
-    });
-    const events: HarnessEvent[] = [];
-    await expect(
-      (async () => {
-        for await (const ev of adapter.run(spec)) events.push(ev);
-      })(),
-    ).rejects.toThrow(/cannot place/);
-    const disclosure = events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
-    expect(disclosure?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=hyperdrive"),
-    ]);
-    // ...and the child was really spawned WITHOUT any effort flag.
-    expect(cliArgs).toBeUndefined();
-    expect(events[0]?.effort_resolution?.resolution).toBe("rejected");
-    clearCodexEffortCache();
+  const spec = HarnessRunSpec.parse({
+    session_id: "codex-effort-run",
+    intent: "implement",
+    prompt: "do it",
+    cwd: "/repo",
+    model_hint,
+    effort_hint,
+    auth_preference: "auto",
   });
-});
+  const events: HarnessEvent[] = [];
+  try {
+    for await (const ev of adapter.run(spec)) events.push(ev);
+    expect(probeEfforts).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
+    return {
+      args: calls[0]!,
+      events,
+      detectVersion,
+      disclosures: events.filter((e) => Array.isArray(e.payload?.["ignored_settings"])),
+    };
+  } finally {
+    clearCodexEffortCache();
+  }
+}
 
 describe("the snapshot fallback drives arg emission ONLY on the version it was captured from (INV-105)", () => {
   it("snapshot trust is exact-version, and an unknown/unparseable version never vouches", () => {
@@ -849,6 +780,8 @@ describe("the snapshot fallback drives arg emission ONLY on the version it was c
     // A LONGER dotted token is a different version, not a prefix match.
     expect(codexSnapshotTrustedForVersion("0.156.1.1")).toBe(false);
     expect(codexSnapshotTrustedForVersion("0.156.10")).toBe(false);
+    expect(codexSnapshotTrustedForVersion("0.162.1.1")).toBe(false);
+    expect(codexSnapshotTrustedForVersion("0.162.10")).toBe(false);
     // A pre-release or build of the same triple is another binary, not the stamp.
     expect(
       codexSnapshotTrustedForVersion(`codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}-rc.1`),
@@ -860,204 +793,100 @@ describe("the snapshot fallback drives arg emission ONLY on the version it was c
     expect(codexSnapshotTrustedForVersion("codex (version unknown)")).toBe(false);
   });
 
-  it("a same-version fallback keeps the catalog; a MISMATCHED one yields an EMPTY catalog", () => {
-    const fallback = { catalog: CODEX_EFFORT_SNAPSHOT, live: false };
-    expect(
-      codexCatalogForRun(fallback, `codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}`),
-    ).toBe(CODEX_EFFORT_SNAPSHOT);
-    // The C3 defect shape: the run's live probe failed on some OTHER installed
-    // version — the snapshot's levels must not become that binary's run args.
-    expect(codexCatalogForRun(fallback, "codex-cli 0.98.0")).toEqual({
-      models: {},
-      defaultModel: null,
-    });
-    expect(codexCatalogForRun(fallback, null)).toEqual({ models: {}, defaultModel: null });
-  });
+  it.each(["codex-cli 0.98.0", `codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}-rc.1`])(
+    "discloses a dropped effort after a failed probe on %s",
+    async (version) => {
+      const { args, disclosures } = await captureEffortRun("gpt-5.6-sol", "ultra", null, version);
+      expect(emittedEffort(args)).toBeNull();
+      expect(disclosures).toHaveLength(1);
+      const ignored = disclosures[0]?.payload?.["ignored_settings"];
+      expect(ignored).toEqual([expect.stringContaining("effort=ultra")]);
+      expect(ignored).toEqual([expect.stringContaining(CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST)]);
+    },
+  );
 
-  it("a LIVE model/list answer is the binary's own truth — trusted on any version, no gate", () => {
-    const live = {
-      catalog: {
-        models: { "gpt-9": { levels: ["low", "high"], default: "high" } },
-        defaultModel: "gpt-9",
-      } satisfies CodexEffortCatalog,
-      live: true,
-    };
-    expect(codexCatalogForRun(live, "codex-cli 9.9.9")).toBe(live.catalog);
-    expect(codexCatalogForRun(live, null)).toBe(live.catalog);
-  });
+  it.each(["ultra", "max"])(
+    "keeps %s after a failed probe on the exact snapshot version",
+    async (effort) => {
+      const { args, disclosures, events } = await captureEffortRun(
+        "gpt-5.6-sol",
+        effort,
+        null,
+        `codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}`,
+      );
+      expect(emittedEffort(args)).toBe(effort);
+      expect(events[0]?.effort_resolution?.source).toBe("versioned_snapshot");
+      expect(disclosures).toEqual([]);
+    },
+  );
 
-  /** Adapter whose live probe FAILED (snapshot fallback) on `installedVersion`. */
-  const snapshotFallbackAdapter = (installedVersion: string, capture: (args: string[]) => void) =>
-    createCodexAdapter({
-      detectVersion: async () => installedVersion,
-      probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
-      hasApiKey: () => false,
-      probeEfforts: async () => null,
-      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
-        capture(options.args);
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
+  it.each(["codex-cli 9.9.9", null])(
+    "uses a live probe without a separate version gate (%s)",
+    async (version) => {
+      for (const effort of ["high", "hyperdrive"]) {
+        const live = {
+          models: {
+            "gpt-9": {
+              levels: effort === "high" ? ["low", "high"] : ["low", "high", "hyperdrive"],
+              default: "high",
+            },
+          },
+          defaultModel: "gpt-9",
         };
-      },
-    });
+        const { args, events, detectVersion, disclosures } = await captureEffortRun(
+          "gpt-9",
+          effort,
+          live,
+          version,
+        );
+        expect(detectVersion).not.toHaveBeenCalled();
+        expect(events[0]?.effort_resolution).toMatchObject({
+          source: "live_probe",
+          resolution: "exact",
+          submitted: effort,
+        });
+        expect(emittedEffort(args)).toBe(effort);
+        expect(disclosures).toEqual([]);
+      }
+    },
+  );
 
-  const ultraSpec = (sessionId: string) =>
-    HarnessRunSpec.parse({
-      session_id: sessionId,
-      intent: "implement",
-      prompt: "do it",
-      cwd: "/repo",
-      // The snapshot advertises this level on gpt-5.6-sol — the exact bait.
-      model_hint: "gpt-5.6-sol",
-      effort_hint: "ultra",
-      auth_preference: "auto",
-    });
-
-  it("a MISMATCHED-version snapshot fallback sends NO effort flag and discloses the drop", async () => {
-    // The C3 regression shape: installed codex differs from the pinned CLI,
-    // the live probe failed, and the snapshot's model_reasoning_effort went
-    // to a binary that may reject it. The version gate must drop the flag and
-    // say so through the existing INV-105 drop seam.
-    clearCodexEffortCache();
-    let cliArgs: string[] | undefined;
-    const adapter = snapshotFallbackAdapter("codex-cli 0.98.0", (args) => {
-      cliArgs = args;
-    });
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(ultraSpec("codex-effort-snapshot-mismatch")))
-      events.push(ev);
-    expect(cliArgs).toBeDefined();
-    expect(cliArgs?.some((a) => a.startsWith("model_reasoning_effort="))).toBe(false);
-    const disclosure = events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
-    expect(disclosure?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=ultra"),
-    ]);
-    expect(disclosure?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining(CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST),
-    ]);
-    clearCodexEffortCache();
-  });
-
-  it("a same-triple PRE-RELEASE snapshot fallback gets the vendor default and the drop disclosure", async () => {
-    clearCodexEffortCache();
-    let cliArgs: string[] | undefined;
-    const adapter = snapshotFallbackAdapter(
-      `codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}-rc.1`,
-      (args) => {
-        cliArgs = args;
-      },
-    );
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(ultraSpec("codex-effort-snapshot-prerelease")))
-      events.push(ev);
-    expect(cliArgs).toBeDefined();
-    expect(cliArgs?.some((a) => a.startsWith("model_reasoning_effort="))).toBe(false);
-    const disclosure = events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
-    expect(disclosure?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=ultra"),
-    ]);
-    clearCodexEffortCache();
-  });
-
-  it("a SAME-version snapshot fallback keeps trusting the snapshot: the flag rides, nothing is disclosed", async () => {
-    clearCodexEffortCache();
-    let cliArgs: string[] | undefined;
-    const adapter = snapshotFallbackAdapter(
-      `codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}`,
-      (args) => {
-        cliArgs = args;
-      },
-    );
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(ultraSpec("codex-effort-snapshot-same-version")))
-      events.push(ev);
-    expect(cliArgs).toBeDefined();
-    expect(cliArgs?.some((a) => a === 'model_reasoning_effort="ultra"')).toBe(true);
-    expect(events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]))).toBeUndefined();
-    clearCodexEffortCache();
-  });
-
-  it("a LIVE probe drives the run untouched on any installed version", async () => {
-    clearCodexEffortCache();
-    let cliArgs: string[] | undefined;
-    const adapter = createCodexAdapter({
-      detectVersion: async () => "codex-cli 9.9.9",
-      probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
-      hasApiKey: () => false,
-      probeEfforts: async () => ({
-        models: { "gpt-9": { levels: ["low", "high"], default: "high" } },
-        defaultModel: "gpt-9",
-      }),
-      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
-        cliArgs = options.args;
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    const spec = HarnessRunSpec.parse({
-      session_id: "codex-effort-live-any-version",
-      intent: "implement",
-      prompt: "do it",
-      cwd: "/repo",
-      model_hint: "gpt-9",
-      effort_hint: "high",
-      auth_preference: "auto",
-    });
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(spec)) events.push(ev);
-    expect(cliArgs?.some((a) => a === 'model_reasoning_effort="high"')).toBe(true);
-    expect(events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]))).toBeUndefined();
-    clearCodexEffortCache();
-  });
-
-  it("the gate holds on a PROFILE-resolved CODEX_HOME too, probing and versioning THAT env", async () => {
-    // A credential profile's run resolves its own CODEX_HOME; the version gate
-    // must ride that same env: the probe AND the --version check both see the
-    // profile home, and a failed probe on a mismatched CLI drops the flag.
-    clearCodexEffortCache();
-    const probedHomes: Array<string | undefined> = [];
-    const versionEnvs: Array<string | null | undefined> = [];
-    const resolution = await codexRunEffortResolution(
-      { session_id: "s-profile", model_hint: "gpt-5.6-sol", effort_hint: "ultra" },
-      {
-        probeEfforts: async (_bin, env) => {
-          probedHomes.push(env?.["CODEX_HOME"]);
-          return null;
+  it.each(["codex-cli 0.98.0", null, `codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}`])(
+    "checks the version of the probed profile before trusting a snapshot (%s)",
+    async (version) => {
+      clearCodexEffortCache();
+      const home = "/tmp/claudexor-profile-gate";
+      const probes: unknown[] = [];
+      const versions: unknown[] = [];
+      const result = await codexRunEffortResolution(
+        { session_id: "s-profile", model_hint: "gpt-5.6-sol", effort_hint: "ultra" },
+        {
+          nowMs: () => 0,
+          probeEfforts: async (_bin, env) => {
+            probes.push(env?.CODEX_HOME);
+            return null;
+          },
+          detectVersion: async (_signal, env) => {
+            versions.push(env?.CODEX_HOME);
+            return version;
+          },
         },
-        nowMs: () => 0,
-        detectVersion: async (_signal, env) => {
-          versionEnvs.push(env?.["CODEX_HOME"]);
-          return "codex-cli 0.98.0";
-        },
-      },
-      { CODEX_HOME: "/tmp/claudexor-profile-gate" },
-    );
-    expect(probedHomes).toEqual(["/tmp/claudexor-profile-gate"]);
-    expect(versionEnvs).toEqual(["/tmp/claudexor-profile-gate"]);
-    expect(resolution.catalog).toEqual({ models: {}, defaultModel: null });
-    expect(resolution.disclosure?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=ultra"),
-    ]);
-    // The same profile env on the SAME-version CLI keeps the snapshot usable.
-    clearCodexEffortCache();
-    const trusted = await codexRunEffortResolution(
-      { session_id: "s-profile-2", model_hint: "gpt-5.6-sol", effort_hint: "ultra" },
-      {
-        probeEfforts: async () => null,
-        nowMs: () => 0,
-        detectVersion: async () => `codex-cli ${CODEX_EFFORT_SNAPSHOT_VERIFIED_AGAINST}`,
-      },
-      { CODEX_HOME: "/tmp/claudexor-profile-gate" },
-    );
-    expect(trusted.catalog).toBe(CODEX_EFFORT_SNAPSHOT);
-    expect(trusted.disclosure).toBeNull();
-    clearCodexEffortCache();
-  });
+        { CODEX_HOME: home },
+      );
+      expect(probes).toEqual([home]);
+      expect(versions).toEqual([home]);
+      if (version === "codex-cli 0.162.1") {
+        expect(result.catalog).toEqual(CODEX_EFFORT_SNAPSHOT);
+        expect(result.disclosure).toBeNull();
+      } else {
+        expect(result.catalog).toEqual({ models: {}, defaultModel: null });
+        expect(result.disclosure?.payload?.["ignored_settings"]).toEqual([
+          expect.stringContaining("effort=ultra"),
+        ]);
+      }
+      clearCodexEffortCache();
+    },
+  );
 });
 
 describe("an effort the run CLAMPED is disclosed too (INV-105) — a moved level is a changed setting", () => {
@@ -1072,112 +901,59 @@ describe("an effort the run CLAMPED is disclosed too (INV-105) — a moved level
     defaultModel: "gpt-cap",
   };
 
-  it("codexEffortClampedEvent discloses the requested level, the level sent, and the deciding model", () => {
-    const clamped = codexEffortClampedEvent(catalog, {
-      session_id: "s1",
-      model_hint: "gpt-cap",
-      effort_hint: "ultra",
-    });
-    expect(clamped?.type).toBe("status");
-    expect(clamped?.text).toContain("clamped");
-    expect(clamped?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=ultra"),
-    ]);
-    expect(clamped?.payload?.["ignored_settings"]).toEqual([expect.stringContaining("xhigh")]);
-    expect(clamped?.text).toContain("gpt-cap");
-    // ...and the flag really goes out at the clamped level, unchanged by the seam.
-    expect(
-      emittedEffort(
-        codexExecArgs(
-          { ...base, model_hint: "gpt-cap", effort_hint: "ultra" },
-          { effortCatalog: catalog },
-        ),
-      ),
-    ).toBe("xhigh");
-  });
-
-  it("a hint-less run clamping onto the DEFAULT model's ceiling names that model", () => {
-    const clamped = codexEffortClampedEvent(catalog, {
-      session_id: "s1",
-      model_hint: null,
-      effort_hint: "ultra",
-    });
-    expect(clamped?.text).toContain("gpt-cap");
-    expect(clamped?.payload?.["ignored_settings"]).toEqual([expect.stringContaining("xhigh")]);
-  });
-
-  it("a PASS-THROUGH (advertised level) emits nothing, and a DROP keeps the drop shape only", () => {
-    // Advertised verbatim: neither seam fires.
-    expect(
-      codexEffortClampedEvent(catalog, {
-        session_id: "s1",
-        model_hint: "gpt-cap",
-        effort_hint: "xhigh",
-      }),
-    ).toBeNull();
-    expect(
-      codexEffortIgnoredEvent(catalog, {
-        session_id: "s1",
-        model_hint: "gpt-cap",
-        effort_hint: "xhigh",
-      }),
-    ).toBeNull();
-    // Unplaceable level: the DROP seam owns it, the clamp seam stays silent.
-    const spec = { session_id: "s1", model_hint: "gpt-cap", effort_hint: "hyperdrive" };
-    expect(codexEffortClampedEvent(catalog, spec)).toBeNull();
-    expect(codexEffortIgnoredEvent(catalog, spec)?.payload?.["ignored_settings"]).toEqual([
+  it.each([
+    { model_hint: "gpt-cap", exact: "xhigh", observed: catalog },
+    {
+      model_hint: "gpt-9",
+      exact: "high",
+      observed: {
+        models: { "gpt-9": { levels: ["low", "high"], default: "high" } },
+        defaultModel: "gpt-9",
+      },
+    },
+  ])("separates ignored and clamped levels on $model_hint", ({ observed, model_hint, exact }) => {
+    const spec = { session_id: "s1", model_hint };
+    for (const effort_hint of [exact, null]) {
+      const input = { ...spec, effort_hint };
+      expect(codexEffortClampedEvent(observed, input)).toBeNull();
+      expect(codexEffortIgnoredEvent(observed, input)).toBeNull();
+    }
+    const unsupported = { ...spec, effort_hint: "hyperdrive" };
+    expect(codexEffortClampedEvent(observed, unsupported)).toBeNull();
+    const ignored = codexEffortIgnoredEvent(observed, unsupported);
+    expect(ignored?.type).toBe("status");
+    expect(ignored?.payload?.["ignored_settings"]).toEqual([
       expect.stringContaining("effort=hyperdrive"),
     ]);
-    // Nothing requested: nothing to disclose.
-    expect(
-      codexEffortClampedEvent(catalog, {
-        session_id: "s1",
-        model_hint: "gpt-cap",
-        effort_hint: null,
-      }),
-    ).toBeNull();
   });
 
-  it("the RUN discloses the clamp and still sends the clamped flag", async () => {
-    clearCodexEffortCache();
-    let cliArgs: string[] | undefined;
-    const adapter = createCodexAdapter({
-      detectVersion: async () => "codex-cli 0.156.1",
-      probeLogin: async () => ({ authed: true, method: "chatgpt", probeError: null }),
-      hasApiKey: () => false,
-      probeEfforts: async () => catalog,
-      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
-        cliArgs = options.args;
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    const spec = HarnessRunSpec.parse({
-      session_id: "codex-effort-clamp",
-      intent: "implement",
-      prompt: "do it",
-      cwd: "/repo",
-      // Governance forwards this verbatim (it sits in the harness-wide union);
-      // the routed model's ceiling is xhigh, so the run clamps — and says so.
-      effort_hint: "ultra",
-      model_hint: "gpt-cap",
-      auth_preference: "auto",
-    });
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(spec)) events.push(ev);
-    const disclosure = events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
-    expect(disclosure?.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=ultra"),
-    ]);
-    expect(disclosure?.text).toContain("clamped");
-    expect(disclosure?.text).toContain("xhigh");
-    // ...and the child was really spawned WITH the clamped flag.
-    expect(cliArgs?.some((a) => a === 'model_reasoning_effort="xhigh"')).toBe(true);
-    clearCodexEffortCache();
-  });
+  it.each(["gpt-cap", null])(
+    "names the deciding model and sends its clamped flag (hint %s)",
+    async (model) => {
+      const { args, disclosures } = await captureEffortRun(
+        model,
+        "ultra",
+        catalog,
+        "codex-cli 0.156.1",
+      );
+      expect(disclosures).toHaveLength(1);
+      const [clamp] = disclosures;
+      expect(clamp?.type).toBe("status");
+      expect(clamp?.text).toContain("clamped");
+      expect(clamp?.text).toContain("gpt-cap");
+      expect(clamp?.text).toContain("xhigh");
+      expect(clamp?.payload?.["ignored_settings"]).toEqual([
+        expect.stringContaining("effort=ultra"),
+      ]);
+      expect(clamp?.payload?.["ignored_settings"]).toEqual([expect.stringContaining("xhigh")]);
+      expect(emittedEffort(args)).toBe("xhigh");
+      const direct = codexExecArgs(
+        { ...base, model_hint: model, effort_hint: "ultra" },
+        { effortCatalog: catalog },
+      );
+      expect(emittedEffort(direct)).toBe("xhigh");
+    },
+  );
 });
 
 it("describes effort preparation without claiming a dispatch or observed vendor use", () => {

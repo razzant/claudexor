@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  continuationNotice,
-  evidenceIndexPointer,
-  packetContinuationPrompt,
-} from "./continuity-notice.js";
+import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
 
 describe("continuation notice", () => {
   it("is one constant notice naming the cause, never the original prompt", () => {
@@ -45,12 +41,11 @@ describe("continuation notice", () => {
       evidencePath: "/runs/r1/attempts/a01/continuation/evidence-index.md",
       evidenceMarkdown: "# Evidence index\n\n- tool calls: 2",
     });
-    expect(prompt.startsWith("WORK ORDER\n\nEngine constraints: none\n\nNOTICE\n\n")).toBe(true);
-    expect(prompt).toContain(
-      evidenceIndexPointer(
-        "/runs/r1/attempts/a01/continuation/evidence-index.md",
-        "# Evidence index\n\n- tool calls: 2",
-      ),
+    expect(prompt).toBe(
+      "WORK ORDER\n\nEngine constraints: none\n\nNOTICE\n\n" +
+        "Earlier work on this task was done by another process that could not finish. " +
+        "Its evidence index is at: /runs/r1/attempts/a01/continuation/evidence-index.md — " +
+        "read it before continuing. The same index follows:\n\n# Evidence index\n\n- tool calls: 2",
     );
   });
 });

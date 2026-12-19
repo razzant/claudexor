@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { describe, expect, it, vi } from "vitest";
 import {
   descendantProcessGroupIds,
   killWindowsProcessTree,
@@ -37,6 +39,7 @@ function fakeWorld(opts: {
   const coopLethal = opts.coopLethal ?? false;
   const signals: Array<{ pgid: number; signal: string }> = [];
   let t = 0;
+  let firstKill: number | undefined;
   const snapshots = opts.snapshots ? [...opts.snapshots] : null;
 
   const identity: ProcessIdentityReader = {
@@ -70,6 +73,7 @@ function fakeWorld(opts: {
     signalProcessGroup: (negPgid: number, signal: NodeJS.Signals) => {
       const pgid = -negPgid;
       signals.push({ pgid, signal });
+      if (signal === "SIGKILL") firstKill ??= t;
       const lethal = signal === "SIGKILL" || (coopLethal && signal === "SIGTERM");
       if (lethal && !immortal.has(pgid)) alive.delete(pgid);
     },
@@ -87,6 +91,7 @@ function fakeWorld(opts: {
     tree,
     signals,
     isAlive: (pgid: number) => alive.has(pgid),
+    firstKill: () => firstKill,
     now: () => t,
     sleep: async (ms: number) => {
       t += ms;
@@ -105,10 +110,7 @@ describe("descendantProcessGroupIds", () => {
       { pid: 999, ppid: 1, pgid: 999 }, // unrelated
     ];
     expect(descendantProcessGroupIds(100, nodes).sort((a, b) => a - b)).toEqual([100, 300]);
-  });
-
-  it("returns an empty list when the root is already gone", () => {
-    expect(descendantProcessGroupIds(100, [{ pid: 999, ppid: 1, pgid: 999 }])).toEqual([]);
+    expect(descendantProcessGroupIds(100, nodes.slice(-1))).toEqual([]);
   });
 });
 
@@ -127,6 +129,7 @@ describe("readProcessTable", () => {
 
   it("fails closed to [] on a non-zero ps exit", () => {
     expect(readProcessTable(() => ({ status: 1, stdout: "" }))).toEqual([]);
+    expect(readProcessTable(() => ({ status: 1, stdout: "100 1 100\n" }))).toEqual([]);
   });
 });
 
@@ -200,6 +203,7 @@ describe.runIf(process.platform !== "win32")("reapProcessTree", () => {
     // First signal is cooperative; SIGKILL appears only once the clock passed grace.
     expect(world.signals[0]).toEqual({ pgid: 100, signal: "SIGTERM" });
     expect(world.signals.some((s) => s.signal === "SIGKILL")).toBe(true);
+    expect(world.firstKill()).toBe(200);
   });
 
   it("captures a descendant group that forks AFTER the first signal (fixed point)", async () => {
@@ -337,81 +341,48 @@ describe.runIf(process.platform !== "win32")("reapProcessTree", () => {
     };
   }
 
-  it("stops discovering descendants once the root PID is reused mid-deadline (root-identity bound)", async () => {
-    // Intact tree first (root 100 + escaped descendant 300); a later snapshot is
-    // the impostor's tree (100 -> 500). 500 must NEVER be signalled.
-    const world = fakeWorld({
-      alive: [100, 300, 500],
-      snapshots: [
-        [
-          { pid: 100, ppid: 1, pgid: 100 },
-          { pid: 200, ppid: 100, pgid: 100 },
-          { pid: 300, ppid: 200, pgid: 300 },
+  it.each([true, false])(
+    "stops following a reused root PID only with a recorded identity (bound %s)",
+    async (bound) => {
+      // The later snapshot adds 500 to a different process with the same pid.
+      const world = fakeWorld({
+        alive: [100, 300, 500],
+        snapshots: [
+          [
+            { pid: 100, ppid: 1, pgid: 100 },
+            { pid: 200, ppid: 100, pgid: 100 },
+            { pid: 300, ppid: 200, pgid: 300 },
+          ],
+          [
+            { pid: 100, ppid: 1, pgid: 100 },
+            { pid: 500, ppid: 100, pgid: 500 },
+          ],
+          [
+            { pid: 100, ppid: 1, pgid: 100 },
+            { pid: 500, ppid: 100, pgid: 500 },
+          ],
         ],
-        [
-          { pid: 100, ppid: 1, pgid: 100 },
-          { pid: 500, ppid: 100, pgid: 500 },
-        ],
-        [
-          { pid: 100, ppid: 1, pgid: 100 },
-          { pid: 500, ppid: 100, pgid: 500 },
-        ],
-      ],
-    });
-    const outcome = await reapProcessTree({
-      rootPid: 100,
-      rootIdentity: ORIG_ROOT,
-      identity: reusingRootChecker(),
-      groups: world.groups,
-      tree: world.tree,
-      now: world.now,
-      sleep: world.sleep,
-      graceMs: 100,
-      cooperativeSignal: "SIGTERM",
-      probeIntervalMs: 50,
-    });
-    expect(outcome.state).toBe("confirmed");
-    // The originally-valid tree was reaped to death...
-    expect(world.isAlive(100)).toBe(false);
-    expect(world.isAlive(300)).toBe(false);
-    // ...but the impostor's descendant was never enrolled or signalled.
-    expect(world.signals.some((s) => s.pgid === 500)).toBe(false);
-    expect(world.isAlive(500)).toBe(true);
-  });
-
-  it("WITHOUT a root identity, the same reuse fixture leaks a signal to the impostor tree", async () => {
-    // Control: the identical fixture, minus rootIdentity, DOES discover and
-    // signal the reused pid's descendant 500 — proving the guard above is what
-    // prevents it (not the fixture merely never reaching the impostor snapshot).
-    const world = fakeWorld({
-      alive: [100, 300, 500],
-      snapshots: [
-        [
-          { pid: 100, ppid: 1, pgid: 100 },
-          { pid: 300, ppid: 100, pgid: 300 },
-        ],
-        [
-          { pid: 100, ppid: 1, pgid: 100 },
-          { pid: 500, ppid: 100, pgid: 500 },
-        ],
-        [
-          { pid: 100, ppid: 1, pgid: 100 },
-          { pid: 500, ppid: 100, pgid: 500 },
-        ],
-      ],
-    });
-    await reapProcessTree({
-      rootPid: 100,
-      groups: world.groups,
-      tree: world.tree,
-      now: world.now,
-      sleep: world.sleep,
-      graceMs: 100,
-      cooperativeSignal: "SIGTERM",
-      probeIntervalMs: 50,
-    });
-    expect(world.signals.some((s) => s.pgid === 500)).toBe(true);
-  });
+      });
+      const outcome = await reapProcessTree({
+        rootPid: 100,
+        ...(bound ? { rootIdentity: ORIG_ROOT } : {}),
+        identity: reusingRootChecker(),
+        groups: world.groups,
+        tree: world.tree,
+        now: world.now,
+        sleep: world.sleep,
+        graceMs: 100,
+        cooperativeSignal: "SIGTERM",
+        probeIntervalMs: 50,
+      });
+      expect(outcome.state).toBe("confirmed");
+      // The originally-valid tree was reaped to death...
+      expect(world.isAlive(100)).toBe(false);
+      expect(world.isAlive(300)).toBe(false);
+      expect(world.signals.some((s) => s.pgid === 500)).toBe(!bound);
+      expect(world.isAlive(500)).toBe(bound);
+    },
+  );
 });
 
 describe("resolveKillTreeStrategy", () => {
@@ -435,12 +406,16 @@ describe("killWindowsProcessTree", () => {
 
   it("invokes taskkill /PID <pid> /T /F from System32 and reports killed on exit 0", () => {
     calls = [];
-    const result = killWindowsProcessTree(4242, run(0), () => true);
-    expect(result).toEqual({ status: "killed", pid: 4242 });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.cmd.toLowerCase()).toContain("system32");
-    expect(calls[0]?.cmd.toLowerCase()).toContain("taskkill.exe");
-    expect(calls[0]?.args).toEqual(["/PID", "4242", "/T", "/F"]);
+    vi.stubEnv("SystemRoot", "D:\\Fixture");
+    try {
+      const result = killWindowsProcessTree(4242, run(0), () => true);
+      expect(result).toEqual({ status: "killed", pid: 4242 });
+      expect(calls).toEqual([
+        { cmd: "D:\\Fixture\\System32\\taskkill.exe", args: ["/PID", "4242", "/T", "/F"] },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("reports not_found only when the root is absent before taskkill", () => {
@@ -480,7 +455,7 @@ describe("killWindowsProcessTree", () => {
       },
       () => true,
     );
-    expect(thrown.status).toBe("failed");
+    expect(thrown).toEqual({ status: "failed", pid: 4242, detail: "spawn blew up" });
   });
 
   it("refuses an invalid pid without ever spawning", () => {
@@ -553,6 +528,8 @@ describe("reapProcessTree on win32 (taskkill leg)", () => {
       probeIntervalMs: 50,
       ...world,
     });
+    expect(world.kills).toEqual([4242]);
+    expect(world.now()).toBe(500);
     expect(outcome).toEqual({ state: "unconfirmed", survivors: [4242], unresolved: [] });
   });
 
@@ -564,6 +541,8 @@ describe("reapProcessTree on win32 (taskkill leg)", () => {
       tree: poisonedTree,
       ...world,
     });
+    expect(world.kills).toEqual([4242]);
+    expect(world.now()).toBe(0);
     expect(outcome).toEqual({ state: "unconfirmed", survivors: [4242], unresolved: [] });
   });
 
@@ -598,10 +577,26 @@ describe("reapProcessTree on win32 (taskkill leg)", () => {
 });
 
 describe("processGroupServiceWithWindowsSupport", () => {
-  it("is the ordinary process-group service off win32", () => {
+  it("is the ordinary process-group service off win32", async () => {
     expect(processGroupServiceWithWindowsSupport("linux").captureLeader(process.pid)).toEqual(
       new ProcessGroupService({ platform: "linux" }).captureLeader(process.pid),
     );
+    if (process.platform === "win32") return;
+    const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},5000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    await once(child, "spawn");
+    const closed = once(child, "close");
+    try {
+      expect(processGroupServiceWithWindowsSupport().captureLeader(child.pid!)).toMatchObject({
+        status: "known",
+        handle: { pgid: child.pid, leader: { pid: child.pid, platform: process.platform } },
+      });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed;
+    }
   });
 
   it("captures a real win32 leader on Windows and stays unprovable elsewhere", () => {

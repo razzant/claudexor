@@ -153,6 +153,7 @@ it("appends holds discovered during native cleanup without repeating earlier hol
     sql.store.prepare("UPDATE project SET current_pid=NULL WHERE id=?").run(unbound.id),
   );
   let change = true;
+  let stillCurrent: boolean | undefined;
   const gc = runner(async ({ references }) => {
     if (change) {
       sql.store.transaction(() =>
@@ -160,11 +161,13 @@ it("appends holds discovered during native cleanup without repeating earlier hol
           .prepare("UPDATE partition SET status='recovery_required' WHERE id=?")
           .run(recoveringPid),
       );
-      expect(references!.recheck!()).toBe(false);
+      stillCurrent = references!.recheck!();
     }
     return { reports: [], errors: [], freedBytes: 0, truncated: false };
   });
   const held = await gc({ dry_run: false });
+  expect(stillCurrent).toBe(false);
+  expect(held.errors).not.toContainEqual(expect.stringContaining("native home retention stopped"));
   expect(held.holds.map((hold) => hold.class)).toEqual([
     "unbound_active_registration",
     "recovery_pending",

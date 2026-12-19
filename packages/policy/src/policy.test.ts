@@ -25,7 +25,7 @@ describe("classifyRisk", () => {
     const r = classifyRisk({ changedPaths: ["a.ts", "b.ts", "c.ts"], additions: 120 });
     expect(r.level).toBe("medium");
   });
-  it("matches BOTH ends of a rename — moving a sensitive file out stays critical (G1)", () => {
+  it("keeps the sensitive side critical when given both paths of a rename (G1)", () => {
     // `git mv .env config/settings.txt`: the new side is innocuous, so a
     // new-side-only projection reads "low" and the human gate never fires.
     const moved = classifyRisk({
@@ -65,7 +65,7 @@ describe("pathGuard", () => {
 });
 
 describe("requireHuman", () => {
-  it("requires human for protected paths, additional patterns escalate too", () => {
+  it("checks built-in and caller-supplied approval rules separately", () => {
     expect(requireHuman(["src/auth/x.ts"]).required).toBe(true);
     expect(requireHuman(["src/util.ts"]).required).toBe(false);
     expect(requireHuman(["infra/prod.tf"], ["**/infra/**"]).required).toBe(true);

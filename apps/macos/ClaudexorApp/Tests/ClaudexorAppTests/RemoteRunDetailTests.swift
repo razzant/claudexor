@@ -6,6 +6,8 @@ import Testing
 @testable import ClaudexorApp
 
 @Suite(.serialized) struct RemoteRunDetailTests {
+    private let fixture = ResourceAppFixture()
+
     /// The product view gives the earlier text and the accepted answer separate
     /// native documents, so an unclosed fence in the first cannot swallow the second.
     @MainActor
@@ -46,18 +48,18 @@ import Testing
 
     @MainActor
     @Test func failedRemoteDetailLoadRemainsRetryable() async {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let calls = RemoteRunDetailCounter()
         let (model, locationID) = makeModel(runId: "run-retry")
-        RemoteRunDetailURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-retry" else {
+        fixture.handler = { request in
+            guard request.url.path == "/v2/runs/run-retry" else {
                 throw RemoteRunDetailError.badRequest
             }
             if calls.incrementAndGet() == 1 {
-                return (response(for: request, status: 503), Data("offline".utf8), 0)
+                return (503, Data("offline".utf8))
             }
             let body = #"{"summary":{"runId":"run-retry","state":"succeeded","mode":"agent"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"fresh answer","truncated":false},"lastSeq":2}"#
-            return (response(for: request), Data(body.utf8), 0)
+            return (200, Data(body.utf8))
         }
 
         #expect(!(await model.loadRunDetail("run-retry", locationID: locationID)))
@@ -70,12 +72,12 @@ import Testing
 
     @MainActor
     @Test func addressedAnswerShowsEarlierPreviewBeforeTheSameAcceptedText() async {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let (model, locationID) = makeModel(runId: "run-speaks")
         let requests = RemoteRunDetailCounter()
-        RemoteRunDetailURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-speaks",
-                  request.url?.query == "includeEarlierAssistantOutput=true" else {
+        fixture.handler = { request in
+            guard request.url.path == "/v2/runs/run-speaks",
+                  request.url.query == "includeEarlierAssistantOutput=true" else {
                 throw RemoteRunDetailError.badRequest // No implicit full-artifact fetch.
             }
             // The old route tolerates the unknown query and returns its normal answer.
@@ -83,7 +85,7 @@ import Testing
             let sequence = requests.incrementAndGet()
             let earlier = sequence == 1 ? "" : ###", "earlierAssistantOutput":{"path":"final/earlier-assistant-output.md","text":"## Earlier assistant text (not the accepted final)\n\nInitial swatch report.","bytes":20000,"truncated":true}"###
             let body = #"{"summary":{"runId":"run-speaks","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false\#(earlier)},"lastSeq":\#(sequence)}"#
-            return (response(for: request), Data(body.utf8), 0)
+            return (200, Data(body.utf8))
         }
         #expect(await model.loadRunDetail("run-speaks", locationID: locationID))
         #expect(model.task("run-speaks", at: locationID)?.answerText == "Accepted text.")
@@ -103,19 +105,19 @@ import Testing
     /// fresh addressed detail replace it with a positive unavailability note.
     @MainActor
     @Test func localAddressedDetailAsksForEarlierTextBeyondAPlainHydration() async throws {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let (model, _) = makeModel(runId: "run-local", local: true)
         let queries = RemoteRunDetailRecorder()
         let state = RemoteRunDetailRecorder()
         state.append("text")
-        RemoteRunDetailURLProtocol.handler = { request in
-            let query = request.url?.query ?? ""
-            if request.url?.path == "/v2/runs", query.isEmpty {
-                let list = #"{"runs":[{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"}]}"#
-                return (response(for: request), Data(list.utf8), 0)
+        fixture.handler = { request in
+            let query = request.url.query ?? ""
+            if request.url.path == "/v2/runs", query.isEmpty {
+                let list = #"{"runs":[{"runId":"another","state":"succeeded","mode":"ask"},{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"}]}"#
+                return (200, Data(list.utf8))
             }
             let addressed = query == "includeEarlierAssistantOutput=true"
-            guard request.url?.path == "/v2/runs/run-local", addressed || query.isEmpty else {
+            guard request.url.path == "/v2/runs/run-local", addressed || query.isEmpty else {
                 throw RemoteRunDetailError.badRequest
             }
             queries.append(query)
@@ -123,7 +125,7 @@ import Testing
                 ? ###", "earlierAssistantOutput":{"path":"final/earlier-assistant-output.md","text":"## Earlier assistant text (not the accepted final)\n\nInitial swatch report.","bytes":80,"truncated":false}"###
                 : #", "earlierAssistantOutputUnavailable":"source_gap""#
             let body = #"{"summary":{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false\#(extra)},"lastSeq":4}"#
-            return (response(for: request), Data(body.utf8), 0)
+            return (200, Data(body.utf8))
         }
 
         // An ordinary view (Evidence, Changes) hydrates the run without earlier text.
@@ -144,6 +146,7 @@ import Testing
 
         // A runs-list refresh carries only the summary and keeps the addressed view.
         await model.refreshRuns()
+        #expect(model.task("another") != nil)
         #expect(model.task("run-local")?.earlierAnswerText == earlier)
         #expect(model.task("run-local")?.answerText == "Accepted text.")
 
@@ -161,15 +164,15 @@ import Testing
 
     @MainActor
     @Test func localLocationScopedLoadIsAnAddressedRead() async {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let (model, _) = makeModel(runId: "run-local", local: true)
         let queries = RemoteRunDetailRecorder()
-        RemoteRunDetailURLProtocol.handler = { request in
-            queries.append(request.url?.query ?? "")
-            let earlier = request.url?.query == "includeEarlierAssistantOutput=true"
+        fixture.handler = { request in
+            queries.append(request.url.query ?? "")
+            let earlier = request.url.query == "includeEarlierAssistantOutput=true"
                 ? ###","earlierAssistantOutput":{"path":"final/earlier-assistant-output.md","text":"Initial swatch report.","bytes":22,"truncated":false}"### : ""
             let body = #"{"summary":{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false\#(earlier)},"lastSeq":4}"#
-            return (response(for: request), Data(body.utf8), 0)
+            return (200, Data(body.utf8))
         }
         await model.ensureRunDetail("run-local")
         #expect(await model.loadRunDetail("run-local", locationID: .local))
@@ -182,18 +185,18 @@ import Testing
     /// runs with the hydration cache, so a later unrelated load is plain again.
     @MainActor
     @Test func addressedRunsRetireWithTheHydrationCache() async {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let (model, _) = makeModel(runId: "run-local", local: true)
         let queries = RemoteRunDetailRecorder()
-        RemoteRunDetailURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-local" else {
-                return (response(for: request, status: 404), Data("{}".utf8), 0)
+        fixture.handler = { request in
+            guard request.url.path == "/v2/runs/run-local" else {
+                return (404, Data("{}".utf8))
             }
-            queries.append(request.url?.query ?? "")
-            let earlier = request.url?.query == "includeEarlierAssistantOutput=true"
+            queries.append(request.url.query ?? "")
+            let earlier = request.url.query == "includeEarlierAssistantOutput=true"
                 ? ###","earlierAssistantOutput":{"path":"final/earlier-assistant-output.md","text":"Initial swatch report.","bytes":22,"truncated":false}"### : ""
             let body = #"{"summary":{"runId":"run-local","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false\#(earlier)},"lastSeq":4}"#
-            return (response(for: request), Data(body.utf8), 0)
+            return (200, Data(body.utf8))
         }
         let boundaries: [(String, @MainActor () async -> Void)] = [
             ("new draft", { model.startDraftThread() }),
@@ -216,16 +219,16 @@ import Testing
 
     @MainActor
     @Test func remoteAddressedEarlierTextSurvivesARunsListRefresh() async throws {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let (model, locationID) = makeModel(runId: "run-remote")
-        RemoteRunDetailURLProtocol.handler = { request in
-            switch (request.url?.path, request.url?.query) {
+        fixture.handler = { request in
+            switch (request.url.path, request.url.query) {
             case ("/v2/runs", nil):
-                let list = #"{"runs":[{"runId":"run-remote","state":"succeeded","mode":"ask","outputReadyState":"ready"}]}"#
-                return (response(for: request), Data(list.utf8), 0)
+                let list = #"{"runs":[{"runId":"another","state":"succeeded","mode":"ask"},{"runId":"run-remote","state":"succeeded","mode":"ask","outputReadyState":"ready"}]}"#
+                return (200, Data(list.utf8))
             case ("/v2/runs/run-remote", "includeEarlierAssistantOutput=true"):
                 let body = #"{"summary":{"runId":"run-remote","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false,"earlierAssistantOutputUnavailable":"publication_failed"},"lastSeq":5}"#
-                return (response(for: request), Data(body.utf8), 0)
+                return (200, Data(body.utf8))
             default:
                 throw RemoteRunDetailError.badRequest
             }
@@ -235,6 +238,7 @@ import Testing
         #expect(model.task("run-remote", at: locationID)?.earlierAnswerNote == note)
         #expect(model.task("run-remote", at: locationID)?.earlierAnswerText == nil)
         await model.refreshRemoteRuns(locationID)
+        #expect(model.task("another", at: locationID) != nil)
         #expect(model.task("run-remote", at: locationID)?.earlierAnswerNote == note)
         #expect(model.task("run-remote", at: locationID)?.answerText == "Accepted text.")
     }
@@ -244,12 +248,12 @@ import Testing
     /// other turns, a closed detail, or another location's selection.
     @MainActor
     @Test func boundedRemotePageKeepsTheOpenDetailAndSelectedFamily() async throws {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let source = try HistoryTestSource(count: 25) // loaded rows: runs 5-24; turn list: 0-24
         let (model, locationID) = makeModel(runId: "mock-run-0")
         model.remoteTasks[locationID]? += source.runs.filter { ["mock-run-1", "mock-run-5"].contains($0.id) }
         select(source, in: model, at: locationID, open: "mock-run-0")
-        RemoteRunDetailURLProtocol.handler = familyFixture
+        fixture.handler = { try familyFixture($0) }
         #expect(await model.loadRunDetail("mock-run-0", locationID: locationID))
         await model.refreshRemoteRuns(locationID)
         var kept = Set(model.remoteTasks[locationID]?.map(\.id) ?? [])
@@ -269,13 +273,13 @@ import Testing
     /// detail loads and inserts it; its markers no longer stand in for a row.
     @MainActor
     @Test func localReopenAfterEvictionLoadsTheAuthorizedSelection() async throws {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let source = try HistoryTestSource(count: 25)
         let (model, _) = makeModel(runId: "run-unrelated", local: true)
         select(source, in: model, at: .local, open: "mock-run-0")
         let reads = RemoteRunDetailRecorder()
-        RemoteRunDetailURLProtocol.handler = { request in
-            if request.url?.path == "/v2/runs/mock-run-0" { reads.append(request.url?.query ?? "") }
+        fixture.handler = { request in
+            if request.url.path == "/v2/runs/mock-run-0" { reads.append(request.url.query ?? "") }
             return try familyFixture(request)
         }
         let reopen = { await model.ensureAddressedRunDetail(
@@ -301,7 +305,7 @@ import Testing
 
     @MainActor
     @Test func localReopenLoadsReportAfterHistoryRestoresOnlyTheChildSummary() async throws {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let source = try HistoryTestSource(count: 25) // parent run-0 is off the loaded page
         let child = "run-child"
         let (model, _) = makeModel(runId: child, local: true)
@@ -317,12 +321,12 @@ import Testing
             }
         }
         let reads = RemoteRunDetailRecorder()
-        RemoteRunDetailURLProtocol.handler = { request in
-            switch (request.url?.path, request.url?.query) {
+        fixture.handler = { request in
+            switch (request.url.path, request.url.query) {
             case ("/v2/runs/mock-run-0", nil):
                 reads.append("parent")
                 let body = #"{"summary":{"runId":"mock-run-0","state":"succeeded","mode":"agent"},"children":[{"runId":"run-child","state":"succeeded","mode":"ask","delegatedFromRunId":"mock-run-0"}],"lastSeq":6}"#
-                return (response(for: request), Data(body.utf8), 0)
+                return (200, Data(body.utf8))
             case ("/v2/runs/run-child", let query):
                 reads.append(query ?? "plain child")
                 return try familyFixture(request)
@@ -353,17 +357,18 @@ import Testing
     }
 
     @MainActor
-    @Test func remoteLegacyDetailUsesTheSharedBoundedArtifactFallback() async throws {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+    @Test(arguments: ["", "A"])
+    func remoteLegacyDetailUsesTheSharedBoundedArtifactFallback(prefix: String) async throws {
+        defer { fixture.handler = nil }
         let (model, locationID) = makeModel(runId: "run-legacy")
-        let legacyAnswer = String(repeating: "é", count: 128_001)
-        RemoteRunDetailURLProtocol.handler = { request in
-            switch request.url?.path {
+        let legacyAnswer = prefix + String(repeating: "é", count: 128_001)
+        fixture.handler = { request in
+            switch request.url.path {
             case "/v2/runs/run-legacy":
-                let body = #"{"summary":{"runId":"run-legacy","state":"succeeded","mode":"ask"},"artifacts":[{"path":"final/answer.md","kind":"file","bytes":256002}],"lastSeq":3}"#
-                return (response(for: request), Data(body.utf8), 0)
+                let body = #"{"summary":{"runId":"run-legacy","state":"succeeded","mode":"ask"},"artifacts":[{"path":"final/answer.md","kind":"file","bytes":\#(legacyAnswer.utf8.count)}],"lastSeq":3}"#
+                return (200, Data(body.utf8))
             case "/v2/runs/run-legacy/artifacts/final/answer.md":
-                return (response(for: request), Data(legacyAnswer.utf8), 0)
+                return (200, Data(legacyAnswer.utf8))
             default:
                 throw RemoteRunDetailError.badRequest
             }
@@ -373,46 +378,55 @@ import Testing
         let answer = try #require(model.task("run-legacy", at: locationID)?.answerText)
         let preview = try #require(answer.components(
             separatedBy: "\n\n_Inline preview bounded").first)
-        #expect(preview.utf8.count == 256_000)
+        // A leading ASCII byte puts the cut inside the last two-byte scalar.
+        let expected = prefix + String(repeating: "é", count: prefix.isEmpty ? 128_000 : 127_999)
+        #expect(preview.utf8.elementsEqual(expected.utf8))
         #expect(!answer.contains("�"))
         #expect(answer.contains("open final/answer.md for the full artifact"))
     }
 
     @MainActor
     @Test func newerRemoteDetailWinsWhenResponsesCompleteInReverseOrder() async {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let calls = RemoteRunDetailCounter()
         let (model, locationID) = makeModel(runId: "run-race")
-        RemoteRunDetailURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-race" else {
+        let gate = ResourceResponseGate()
+        fixture.handler = { request in
+            let call = calls.incrementAndGet()
+            if call == 1 { await gate.pause() }
+            guard request.url.path == "/v2/runs/run-race" else {
                 throw RemoteRunDetailError.badRequest
             }
-            let call = calls.incrementAndGet()
             let answer = call == 1 ? "stale answer" : "fresh answer"
             let sequence = call == 1 ? 1 : 2
             let body = #"{"summary":{"runId":"run-race","state":"succeeded","mode":"agent"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"\#(answer)","truncated":false},"lastSeq":\#(sequence)}"#
-            return (response(for: request), Data(body.utf8), call == 1 ? 0.15 : 0)
+            return (200, Data(body.utf8))
         }
 
         let first = Task { await model.loadRunDetail("run-race", locationID: locationID) }
-        while calls.value < 1 { await Task.yield() }
-        let second = Task { await model.loadRunDetail("run-race", locationID: locationID) }
-        _ = await (first.value, second.value)
-
+        await gate.waitForStart()
+        #expect(await model.loadRunDetail("run-race", locationID: locationID))
+        #expect(model.task("run-race", at: locationID)?.answerText == "fresh answer")
+        await gate.finish()
+        #expect(!(await first.value))
         #expect(calls.value == 2)
         #expect(model.task("run-race", at: locationID)?.answerText == "fresh answer")
     }
 
     @MainActor
     @Test func retainedReportKeepsCauseAndArtifactAcrossRemoteHydrationAndListRefresh() async throws {
-        defer { RemoteRunDetailURLProtocol.handler = nil }
+        defer { fixture.handler = nil }
         let (model, locationID) = makeModel(runId: "run-retained")
-        RemoteRunDetailURLProtocol.handler = { request in
-            guard request.url?.path == "/v2/runs/run-retained" else {
+        fixture.handler = { request in
+            if request.url.path == "/v2/runs" {
+                let list = #"{"runs":[{"runId":"run-retained","state":"failed","mode":"agent","outputReadyState":"diagnostic"},{"runId":"another","state":"succeeded","mode":"ask"}]}"#
+                return (200, Data(list.utf8))
+            }
+            guard request.url.path == "/v2/runs/run-retained" else {
                 throw RemoteRunDetailError.badRequest
             }
             let body = ##"{"summary":{"runId":"run-retained","state":"failed","mode":"agent","outputReadyState":"diagnostic","error":"Native stream closed"},"primaryOutput":{"kind":"report","path":"final/retained-output.md","text":"# Useful partial review","truncated":true},"outcomeBanner":"Failed","artifacts":[{"path":"attempts/a01/produced/images","kind":"directory"},{"path":"attempts/a01/produced/images/result.png","kind":"file"}],"lastSeq":8}"##
-            return (response(for: request), Data(body.utf8), 0)
+            return (200, Data(body.utf8))
         }
         #expect(await model.loadRunDetail("run-retained", locationID: locationID))
         let task = try #require(model.task("run-retained", at: locationID))
@@ -422,9 +436,11 @@ import Testing
         #expect(task.primaryOutputTruncated)
         #expect(task.capturedArtifactPaths == ["attempts/a01/produced/images/result.png"])
         #expect(task.engineError == "Native stream closed")
-        let summary = try JSONDecoder().decode(RunSummary.self, from: Data(
-            #"{"runId":"run-retained","state":"failed","mode":"agent","outputReadyState":"diagnostic"}"#.utf8))
-        let refreshed = AppModel.mergeRefreshedTask(summary: summary, existing: task)
+        await model.refreshRemoteRuns(locationID)
+        #expect(model.task("another", at: locationID) != nil)
+        let refreshed = try #require(model.task("run-retained", at: locationID))
+        #expect(refreshed.answerText == "# Useful partial review")
+        #expect(refreshed.diagnosticText?.contains("Native stream closed") == true)
         #expect(refreshed.hasRetainedOutput)
         #expect(refreshed.primaryOutputPath == task.primaryOutputPath)
         #expect(refreshed.primaryOutputTruncated)
@@ -433,11 +449,7 @@ import Testing
 
     @MainActor
     private func makeModel(runId: String, local: Bool = false) -> (AppModel, ExecutionLocationID) {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RemoteRunDetailURLProtocol.self]
-        let client = GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:43123")!, token: "test",
-            session: URLSession(configuration: config))
+        let client = fixture.gateway()
         let locationID: ExecutionLocationID = local ? .local : .remote(UUID())
         let model = AppModel(client: local ? client : nil, requestNotificationAuthorization: false)
         model.selectedExecutionLocation = locationID
@@ -511,18 +523,18 @@ private func select(_ source: HistoryTestSource, in model: AppModel, at location
 }
 
 /// A bounded runs page of 200 newer runs and an addressed detail for any run.
-private func familyFixture(_ request: URLRequest) throws -> (HTTPURLResponse, Data, TimeInterval) {
-    let path = request.url?.path ?? ""
-    if path == "/v2/runs", request.url?.query == nil {
+private func familyFixture(_ request: ResourceRecordedRequest) throws -> (Int, Data) {
+    let path = request.url.path
+    if path == "/v2/runs", request.url.query == nil {
         let rows = (0..<200).map { #"{"runId":"run-new-\#($0)","state":"succeeded","mode":"ask"}"# }
-        return (response(for: request), Data(#"{"runs":[\#(rows.joined(separator: ","))]}"#.utf8), 0)
+        return (200, Data(#"{"runs":[\#(rows.joined(separator: ","))]}"#.utf8))
     }
-    guard path.hasPrefix("/v2/runs/"), request.url?.query == "includeEarlierAssistantOutput=true" else {
+    guard path.hasPrefix("/v2/runs/"), request.url.query == "includeEarlierAssistantOutput=true" else {
         throw RemoteRunDetailError.badRequest
     }
     let id = String(path.dropFirst("/v2/runs/".count))
     let body = ###"{"summary":{"runId":"\###(id)","state":"succeeded","mode":"ask","outputReadyState":"ready"},"primaryOutput":{"kind":"answer","path":"final/answer.md","text":"Accepted text.","truncated":false,"earlierAssistantOutput":{"path":"final/earlier-assistant-output.md","text":"Initial swatch report.","bytes":22,"truncated":false}},"lastSeq":6}"###
-    return (response(for: request), Data(body.utf8), 0)
+    return (200, Data(body.utf8))
 }
 
 private enum RemoteRunDetailError: Error { case badRequest }
@@ -533,40 +545,4 @@ private final class RemoteRunDetailCounter: @unchecked Sendable {
 
     var value: Int { lock.withLock { count } }
     func incrementAndGet() -> Int { lock.withLock { count += 1; return count } }
-}
-
-private func response(for request: URLRequest, status: Int = 200) -> HTTPURLResponse {
-    HTTPURLResponse(
-        url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-        headerFields: ["Content-Type": "application/json"])!
-}
-
-private final class RemoteRunDetailURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var handler:
-        ((URLRequest) throws -> (HTTPURLResponse, Data, TimeInterval))?
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        do {
-            guard let handler = Self.handler else { throw RemoteRunDetailError.badRequest }
-            let (response, data, delay) = try handler(request)
-            let deliver = { [weak self] in
-                guard let self else { return }
-                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                client?.urlProtocol(self, didLoad: data)
-                client?.urlProtocolDidFinishLoading(self)
-            }
-            if delay > 0 {
-                DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: deliver)
-            } else {
-                deliver()
-            }
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
-        }
-    }
-
-    override func stopLoading() {}
 }

@@ -4,7 +4,6 @@ import AjvModule from "ajv";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ControlModelOperationDetail,
-  ControlModelSourcesAccountsResponse,
   ImageCallRequest,
   ImageCallResult,
   ModelUsage,
@@ -167,43 +166,6 @@ describe("image model operations over HTTP", () => {
     expect(validateQuery("image")).toBe(true);
     expect(validateQuery(request)).toBe(false);
     expect(validateQuery("video")).toBe(false);
-  });
-
-  it("projects a source's image facet only in the negotiated account view", async () => {
-    const imageGeneration = {
-      models: ["gpt-image-2"],
-      modelsProvenance: "fixture",
-      inputMimes: ["image/png", "image/jpeg", "image/webp"],
-      maxInputImages: 5,
-      maxInputImagesProvenance: "fixture",
-      supportedOptions: ["size", "quality", "background", "n"],
-    };
-    const request = await fixture({
-      modelSources: vi.fn(async (view?: "accounts") => ({
-        sources: [
-          {
-            id: "codex",
-            label: "Codex",
-            credentialHarness: "codex",
-            ...(view === "accounts"
-              ? {
-                  processingPreferences: ["standard"],
-                  accountCatalog: true,
-                  imageGeneration,
-                }
-              : {}),
-          },
-        ],
-      })),
-    });
-    const accounts = ControlModelSourcesAccountsResponse.parse(
-      await (await request("/model-sources?view=accounts")).json(),
-    );
-    expect(accounts.sources[0]!.imageGeneration).toEqual(imageGeneration);
-    const legacy = (await (await request("/model-sources")).json()) as {
-      sources: Record<string, unknown>[];
-    };
-    expect(legacy.sources[0]).not.toHaveProperty("imageGeneration");
   });
 });
 

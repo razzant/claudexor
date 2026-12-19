@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
-import { PassThrough } from "node:stream";
+import * as daemonRun from "./daemon-run.js";
+import { mcpWire } from "./test-support/interaction-daemon.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   createPartition,
@@ -14,8 +14,7 @@ import {
   type RunnerFn,
 } from "@claudexor/daemon";
 import { DaemonControlApiServer } from "@claudexor/control-api";
-import { defaultClaudexorTools, serveClaudexorMcp } from "@claudexor/mcp-server";
-import type { RunTimeLimitRequest, RunTimeLimitSnapshot, TimeLimitMode } from "@claudexor/schema";
+import type { RunTimeLimitSnapshot, TimeLimitMode } from "@claudexor/schema";
 import { createRunTimeLimit } from "./run-time-limit.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
@@ -95,7 +94,14 @@ async function fixture() {
     });
     return { status: response.status, body: await response.json() };
   };
-  return { root, client, request, starts: () => starts, abortReasons };
+  return {
+    root,
+    client,
+    baseUrl: `http://${host}:${port}`,
+    request,
+    starts: () => starts,
+    abortReasons,
+  };
 }
 
 async function runningJob(f: Awaited<ReturnType<typeof fixture>>, params: unknown) {
@@ -122,93 +128,41 @@ async function terminalJob(f: Awaited<ReturnType<typeof fixture>>, id: string) {
   );
 }
 
-function timerMcpWire(f: Awaited<ReturnType<typeof fixture>>) {
-  const c2s = new PassThrough();
-  const s2c = new PassThrough();
-  const tools = defaultClaudexorTools(async (params) => {
-    if (params.mode !== "__run_time_limit") throw new Error("unexpected MCP tool");
-    const { runId, request } = params as { runId: string; request: RunTimeLimitRequest };
-    const response = await f.request(
-      request.action === "read" ? "GET" : "PATCH",
-      runId,
-      request.action === "read" ? undefined : request,
-    );
-    if (response.status !== 200) {
-      const problem = response.body as { code?: string; message?: string };
-      throw Object.assign(new Error(problem.message ?? "time limit request failed"), {
-        code: problem.code,
-        status: response.status,
-      });
-    }
-    return response.body;
-  });
-  const handle = serveClaudexorMcp({
-    version: "0.0.0-test",
-    tools,
-    transport: { read: c2s, write: s2c },
-  });
-  const lines = createInterface({ input: s2c });
-  const pending = new Map<number, (reply: any) => void>();
-  lines.on("line", (line) => {
-    const reply = JSON.parse(line);
-    if (typeof reply.id === "number") pending.get(reply.id)?.(reply);
-  });
-  let nextId = 0;
-  const call = (method: string, params: unknown): Promise<any> =>
-    new Promise((resolve, reject) => {
-      const id = ++nextId;
-      const deadline = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`MCP ${method} did not respond`));
-      }, 5_000);
-      pending.set(id, (reply) => {
-        clearTimeout(deadline);
-        pending.delete(id);
-        resolve(reply);
-      });
-      c2s.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-  const notifyInitialized = () =>
-    c2s.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-  cleanups.push(async () => {
-    await handle.close();
-    lines.close();
-    c2s.destroy();
-    s2c.destroy();
-  });
-  return { call, notifyInitialized };
-}
-
 describe("run time limit across SQLite, daemon socket, CLI helper, and HTTP", () => {
   it("reaches a soft deadline without restarting work, then extends, disables, and rejects stale or terminal edits", async () => {
     const f = await fixture();
     const run = await runningJob(f, { prompt: "soft timer fixture" });
     expect(f.starts()).toBe(1);
-    const mcp = timerMcpWire(f);
-    const initialized = await mcp.call("initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "timer-fixture", version: "1.0" },
+    const discovery = vi.spyOn(daemonRun, "connectDaemonIfRunning").mockResolvedValue({
+      client: f.client,
+      addr: { baseUrl: f.baseUrl, token: "fixture" },
+      engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
     });
+    cleanups.push(() => {
+      discovery.mockRestore();
+    });
+    const mcp = mcpWire(cleanups, 5_000);
+    const initialized = await mcp.start("timer-fixture");
     expect(initialized.result).toMatchObject({ protocolVersion: "2025-06-18" });
-    mcp.notifyInitialized();
-    const listed = await mcp.call("tools/list", {});
+    const listed = await mcp.list();
     expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toContain(
       "claudexor_run_time_limit",
     );
-    const initial = await mcp.call("tools/call", {
-      name: "claudexor_run_time_limit",
-      arguments: { runId: run.runId, action: "read" },
+    const initial = await mcp.tool("claudexor_run_time_limit", {
+      runId: run.runId,
+      action: "read",
     });
     expect(initial.result).toMatchObject({
-      structuredContent: { state: "disabled", revision: 0 },
+      structuredContent: { runId: run.runId, state: "disabled", revision: 0 },
     });
-    const set = await mcp.call("tools/call", {
-      name: "claudexor_run_time_limit",
-      arguments: { runId: run.runId, action: "set", seconds: 1, expectedRevision: 0 },
+    const set = await mcp.tool("claudexor_run_time_limit", {
+      runId: run.runId,
+      action: "set",
+      seconds: 1,
+      expectedRevision: 0,
     });
     expect(set.result).toMatchObject({
-      structuredContent: { state: "armed", mode: "soft", revision: 1 },
+      structuredContent: { runId: run.runId, state: "armed", mode: "soft", revision: 1 },
     });
     const reached = await vi.waitFor(
       async () => {
@@ -232,7 +186,7 @@ describe("run time limit across SQLite, daemon socket, CLI helper, and HTTP", ()
       action: "disable",
       expectedRevision: reached.revision,
     });
-    expect(stale).toMatchObject({ status: 409 });
+    expect(stale).toMatchObject({ status: 409, body: { code: "time_limit_revision_conflict" } });
     const disabled = await f.request("PATCH", run.runId, {
       action: "disable",
       expectedRevision: armed.revision,

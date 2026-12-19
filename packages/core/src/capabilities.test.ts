@@ -23,6 +23,7 @@ describe("needsScopedHomeKeychainBridge", () => {
   it("consumes the declared platform filter", () => {
     const darwinOnly = profile(["darwin"]);
     expect(needsScopedHomeKeychainBridge(darwinOnly, "darwin")).toBe(true);
+    expect(needsPrivatePerProfileKeychain(darwinOnly, "darwin")).toBe(false);
     expect(needsScopedHomeKeychainBridge(darwinOnly, "linux")).toBe(false);
     expect(needsScopedHomeKeychainBridge(darwinOnly, "win32")).toBe(false);
   });

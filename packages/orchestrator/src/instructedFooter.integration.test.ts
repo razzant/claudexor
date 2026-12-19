@@ -124,9 +124,7 @@ describe("instructed WorkReport footer through the orchestrator (owner decision 
       unverified_reason: "report_missing",
     });
     expect(outcomeExitCode(result.facts)).toBe(0);
-    const answer = text("final/answer.md");
-    expect(answer).toContain("The change is sound.");
-    expect(answer).toContain(verdict);
+    expect(text("final/answer.md")).toBe(`# Answer\n\n${reply}\n`);
     expect(telemetry.attempts[0]?.outcome).toMatchObject({
       status: "success",
       deliverable_present: true,
@@ -146,9 +144,8 @@ describe("instructed WorkReport footer through the orchestrator (owner decision 
         required_inputs: [{ kind: "api_key", locator: null, description: "Need the staging key" }],
       },
     });
-    const { result, text } = await run(instructedHarness(["Partial answer.", footer].join("\n")), {
-      mode: "ask",
-    });
+    const reply = ["Partial answer.", footer].join("\n");
+    const { result, text } = await run(instructedHarness(reply), { mode: "ask" });
 
     expect(result.lifecycle).toBe("succeeded");
     expect(result.facts.work_state).toEqual({
@@ -157,9 +154,7 @@ describe("instructed WorkReport footer through the orchestrator (owner decision 
       unverified_reason: "report_malformed",
     });
     expect(outcomeExitCode(result.facts)).toBe(0);
-    const answer = text("final/answer.md");
-    expect(answer).toContain("Partial answer.");
-    expect(answer).toContain("Need the staging key");
+    expect(text("final/answer.md")).toBe(`# Answer\n\n${reply}\n`);
   });
 
   it("ask: a VALID needs_input footer still vetoes and leaves the answer without the footer", async () => {

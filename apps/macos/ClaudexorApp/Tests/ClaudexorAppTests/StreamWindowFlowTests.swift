@@ -101,7 +101,12 @@ struct StreamWindowFlowTests {
         #expect(!window.isVisible)
         #expect(paintedInTime, "the switched history did not paint within 10 s")
         #expect(!runsAnsweredBeforePaint && streamsAtPaint == streams)
-        if let reconciled { #expect(painted < reconciled && !model.runListReconciliationNeeded) }
+        let request = try #require(server.requests.first { $0.path == "/v2/runs" })
+        #expect(request.at >= started && request.openStreams == streams)
+        let answered = try #require(server.answeredAt("/v2/runs"))
+        let finished = try #require(reconciled)
+        #expect(painted < answered - started && answered - started <= finished)
+        #expect(!model.runListReconciliationNeeded)
         #expect(server.openStreamPaths.count == streams && server.unauthorizedRequests == 0)
     }
 

@@ -61,6 +61,7 @@ const validateWire = new Ajv({ strict: false, allErrors: true }).compile(
 interface Wire {
   lookup: boolean;
   calls: string[];
+  lists: unknown[];
   tripped: string[];
   failFindAccepted?: boolean;
 }
@@ -117,6 +118,7 @@ function tripwireFacade(wire: Wire) {
           const name = String(prop);
           if (wire.lookup) {
             wire.calls.push(name);
+            if (name === "list") wire.lists.push(args[0]);
             if (!READS.has(name)) {
               wire.tripped.push(name);
               throw new Error(`tripwire: daemon.${name} during a lookup`);
@@ -189,7 +191,7 @@ async function fixture(
 ): Promise<Fixture> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-start-lookup-")));
   removals.push(() => rmSync(root, { recursive: true, force: true }));
-  const wire: Wire = { lookup: false, calls: [], tripped: [] };
+  const wire: Wire = { lookup: false, calls: [], lists: [], tripped: [] };
   const f = { root, wire } as Fixture;
   const open = async () => {
     f.engine = await startLookupEngine({
@@ -253,6 +255,7 @@ async function lookup(
 ) {
   const before = await quiescent(f);
   f.wire.calls.length = 0;
+  f.wire.lists.length = 0;
   f.wire.lookup = true;
   let answer: { status: number; body: Record<string, any> };
   try {
@@ -390,12 +393,13 @@ describe("POST /v2/runs/lookup", () => {
       status: "found",
       handle: { jobId: created.body["jobId"], runId: created.body["runId"] },
     });
+    expect(f.wire.lists).toMatchObject([{ id: source.body.runId }]);
     // The create route also names a predecessor by its job id; both spellings bind one key.
     const byJob = await lookup(f, (e) =>
       e.lookupRun({ ...next, continueFrom: source.body["jobId"] }, "next"),
     );
     expect(byJob.body["handle"]["jobId"]).toBe(created.body["jobId"]);
-    expect(f.wire.calls).toContain("list");
+    expect(f.wire.lists).toMatchObject([{ id: source.body.jobId }]);
   });
 
   it.each([
@@ -442,6 +446,7 @@ describe("POST /v2/runs/lookup", () => {
           context: { continueFrom: from },
         });
         expect(f.wire.calls).toEqual(["list"]);
+        expect(f.wire.lists).toMatchObject([{ id: from }]);
       }
     },
   );
@@ -584,20 +589,27 @@ describe("POST /v2/threads/:id/turns/lookup", () => {
     await settled(f, bound.body["jobId"], "succeeded");
     const tail = await f.engine.post(`/threads/${threadId}/turns`, { prompt: BIND }, "tail");
     await settled(f, tail.body["jobId"], "succeeded");
-    const jobId = bound.body["jobId"] as string;
-    f.engine.sql.graph.commands.findById(jobId)!.prune([jobId]);
-    expect(await f.engine.client.list({ id: jobId })).toEqual([]);
-    const answer = await lookup(f, (e) => e.lookupTurn(threadId, { prompt: BIND }, "pruned"));
-    expect(answer.body).toEqual({
-      status: "turn_only",
-      storeId: f.engine.storeId,
-      threadId,
-      turnId: bound.body["turnId"],
-      runId: bound.body["runId"],
-      enqueueError: null,
-    });
-    const replay = await f.engine.post(`/threads/${threadId}/turns`, { prompt: BIND }, "pruned");
-    expect(replay.body).toMatchObject({ code: "thread_turn_already_bound" });
+    // Both a moved-on turn and the current tail remain bound after command pruning.
+    for (const [key, original] of [
+      ["pruned", bound],
+      ["tail", tail],
+    ] as const) {
+      const jobId = original.body["jobId"] as string;
+      f.engine.sql.graph.commands.findById(jobId)!.prune([jobId]);
+      expect(await f.engine.client.list({ id: jobId })).toEqual([]);
+      const answer = await lookup(f, (e) => e.lookupTurn(threadId, { prompt: BIND }, key));
+      expect(answer.body).toEqual({
+        status: "turn_only",
+        storeId: f.engine.storeId,
+        threadId,
+        turnId: original.body["turnId"],
+        runId: original.body["runId"],
+        enqueueError: null,
+      });
+      const replay = await f.engine.post(`/threads/${threadId}/turns`, { prompt: BIND }, key);
+      expect(replay.status).toBe(409);
+      expect(replay.body).toMatchObject({ code: "thread_turn_already_bound", retryable: false });
+    }
   });
 
   it("answers not_found, conflict and a typed missing thread", async () => {
@@ -632,7 +644,12 @@ describe("repeat and restart", () => {
     await settled(f, refused.body["context"]["jobId"], "failed");
     const turn = await f.engine.post(`/threads/${threadId}/turns`, { prompt: BIND }, "turn");
     await settled(f, turn.body["jobId"], "succeeded");
-    await f.engine.post(`/threads/${threadId}/turns`, { prompt: PREFLIGHT_REFUSE }, "orphan");
+    const orphan = await f.engine.post(
+      `/threads/${threadId}/turns`,
+      { prompt: PREFLIGHT_REFUSE },
+      "orphan",
+    );
+    expect(orphan.status).toBe(400);
     const reads = [
       (e: StartLookupEngine) => e.lookupRun(ask(BIND), "run"),
       (e: StartLookupEngine) => e.lookupRun(ask(REFUSE), "refused"),
@@ -642,12 +659,35 @@ describe("repeat and restart", () => {
     ];
     const first = [];
     for (const read of reads) first.push(await lookup(f, read));
+    const storeId = f.engine.storeId;
+    expect(first.map((answer) => answer.status)).toEqual([200, 200, 200, 200, 200]);
+    expect(first.map((answer) => answer.body)).toMatchObject([
+      { status: "found", storeId, handle: await expectedHandle(f, run.body.jobId) },
+      { status: "found", storeId, handle: await expectedHandle(f, refused.body.context.jobId) },
+      { status: "not_found", storeId },
+      {
+        status: "found",
+        storeId,
+        handle: {
+          ...(await expectedHandle(f, turn.body.jobId)),
+          threadId,
+          turnId: turn.body.turnId,
+        },
+      },
+      {
+        status: "turn_only",
+        storeId,
+        threadId,
+        turnId: orphan.body.context.turnId,
+        runId: null,
+        enqueueError: { code: "fixture_preflight_refusal" },
+      },
+    ]);
     for (const [index, read] of reads.entries())
       expect(await lookup(f, read)).toEqual(first[index]);
     // A job still waiting for its run when the daemon stops ends without one and stays found.
     const waiting = await f.engine.post("/runs", ask(WAIT), "waiting");
     await settled(f, waiting.body["jobId"], "running");
-    const storeId = f.engine.storeId;
     await f.restart();
     expect(f.engine.storeId).toBe(storeId);
     for (const [index, read] of reads.entries())

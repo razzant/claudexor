@@ -150,8 +150,15 @@ describe("Codex Fast retains existing admission restrictions", () => {
         allowPaid: true,
         credentialProfile: account,
       });
+      expect(prepared.receipt).toMatchObject({
+        requested: null,
+        submitted: tier === "ultrafast" ? "ultrafast" : null,
+        submittedNative: tier,
+        reason: "native_explicit",
+        source: "codex.managed_config",
+      });
       const cost = processingCostEvidence(prepared, "subscription_entitlement", [tier])!;
-      expect(cost.billing).toBe("unknown");
+      expect(cost).toMatchObject({ billing: "unknown" });
       expect(
         rankHarnesses([{ harnessId: "codex", available: true, costEvidence: cost }], {
           goal: "economy",
@@ -224,13 +231,19 @@ describe("Codex Fast retains existing admission restrictions", () => {
         }
       };
       if (next === "second" || next === "rebound") {
+        const expectedProfile = structuredClone(actualProfile);
         await consume();
-        expect(launches[0]?.processing).toMatchObject({
-          requested: "fast",
-          submittedNative: "default",
+        expect(launches).toMatchObject([
+          {
+            credential_profile: expectedProfile,
+            processing: { requested: "fast", submittedNative: "default" },
+          },
+        ]);
+        expect(verify).toHaveBeenCalledWith(expectedProfile);
+        expect(lease.cost).toMatchObject({
+          billing: "subscription_entitlement",
+          provenance: ["harness:codex", next === "second" ? "profile:second" : "profile:first"],
         });
-        expect(verify).toHaveBeenCalledWith(actualProfile);
-        expect(lease.cost.billing).toBe("subscription_entitlement");
       } else {
         await expect(consume()).rejects.toBeInstanceOf(RoutingPreflightError);
         expect(launches).toEqual([]);
@@ -300,17 +313,30 @@ describe("Codex Fast retains existing admission restrictions", () => {
       cost: reviewerProcessingCost(reviewers),
     }).lease!;
     expect(lease).toBeDefined();
+    const seat = reviewers[0]!;
+    expect(seat).toMatchObject({
+      requestedModel: "model",
+      credentialProfile: { profile_id: "review" },
+      processingPreference: "fast",
+      processingAllowPaid: false,
+      processing: {
+        receipt: { submittedNative: "priority" },
+        costBasis: { kind: "included", debit: "unobserved" },
+      },
+    });
     const prepared = await prepareReviewerRunSpec(
-      f.adapter,
+      seat.adapter,
       HarnessRunSpec.parse({
         session_id: "review",
         intent: "review",
         prompt: "test",
         cwd: "/fixture",
-        model_hint: "model",
-        credential_profile: account,
-        processing_preference: "fast",
-        processing_allow_paid: false,
+        model_hint: seat.requestedModel,
+        credential_profile: seat.credentialProfile,
+        processing_preference: seat.processingPreference,
+        processing_allow_paid: seat.processingAllowPaid,
+        processing: seat.processing?.receipt,
+        processing_cost_basis: seat.processing?.costBasis,
       }),
     );
     reviewerProcessingAdmission(ledger, lease.lease_id, reviewers, "a01")(0, prepared.spec);

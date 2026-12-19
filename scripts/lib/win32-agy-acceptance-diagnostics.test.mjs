@@ -5,8 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   describeRemaining,
   inAppSidecarFacts,
-  preferCapturedSidecars,
-  probeFailure,
+  probeProcess,
   readInAppSidecars,
   remainingProcesses,
 } from "./win32-agy-acceptance-diagnostics.mjs";
@@ -22,7 +21,7 @@ const missing = { exists: false, value: null };
 
 afterEach(() => {
   vi.restoreAllMocks();
-});
+}, 0);
 
 describe("Win32 agy acceptance sidecar facts", () => {
   it("keep only allowlisted, typed receipt, input and state facts", () => {
@@ -112,36 +111,15 @@ describe("Win32 agy acceptance sidecar facts", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
-
-  it("never let a later read replace what the worker captured", () => {
-    const captured = inAppSidecarFacts(
-      { input: read({ consumed: true }), state: missing, receipt: read({ exitCode: 1 }) },
-      vocabulary,
-    );
-    const late = inAppSidecarFacts(
-      { input: missing, state: read({ stage: "running" }), receipt: missing },
-      vocabulary,
-    );
-    expect(preferCapturedSidecars(captured, late)).toEqual({
-      input: { source: "worker", ...captured.input },
-      state: { source: "worker", ...captured.state },
-      receipt: { source: "worker", ...captured.receipt },
-    });
-    expect(preferCapturedSidecars(undefined, late)).toEqual({
-      input: { source: "test", ...late.input },
-      state: { source: "test", ...late.state },
-      receipt: { source: "test", ...late.receipt },
-    });
-  });
 });
 
 describe("Win32 agy acceptance remaining processes", () => {
   it("name only the processes not proven gone, with every role", () => {
-    const kill = vi.spyOn(process, "kill");
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
     const probes = new Map([
       [101, { state: "gone" }],
       [202, { state: "alive" }],
-      [303, probeFailure(Object.assign(new Error("denied"), { code: "EPERM" }))],
+      [303, { state: "unknown", code: "EPERM" }],
     ]);
     const probed = [];
     const remaining = remainingProcesses(
@@ -171,14 +149,19 @@ describe("Win32 agy acceptance remaining processes", () => {
   });
 
   it("treat only ESRCH as gone", () => {
-    expect(probeFailure(Object.assign(new Error("gone"), { code: "ESRCH" }))).toEqual({
-      state: "gone",
-    });
-    expect(probeFailure(Object.assign(new Error("denied"), { code: "EPERM" }))).toEqual({
-      state: "unknown",
-      code: "EPERM",
-    });
-    expect(probeFailure(new Error("no code"))).toEqual({ state: "unknown", code: "unknown" });
-    expect(probeFailure(undefined)).toEqual({ state: "unknown", code: "unknown" });
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    expect(probeProcess(101)).toEqual({ state: "alive" });
+    for (const [error, expected] of [
+      [Object.assign(new Error("gone"), { code: "ESRCH" }), { state: "gone" }],
+      [Object.assign(new Error("denied"), { code: "EPERM" }), { state: "unknown", code: "EPERM" }],
+      [new Error("no code"), { state: "unknown", code: "unknown" }],
+      [undefined, { state: "unknown", code: "unknown" }],
+    ]) {
+      kill.mockImplementationOnce(() => {
+        throw error;
+      });
+      expect(probeProcess(101)).toEqual(expected);
+    }
+    expect(kill.mock.calls).toEqual(Array(5).fill([101, 0]));
   });
 });

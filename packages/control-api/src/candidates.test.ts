@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DecisionRecord, makeOutcomeFacts } from "@claudexor/schema";
 import { candidatesFor } from "./candidates.js";
+import { detailFor } from "./run-projection.js";
 import { inRunProjection } from "./projection-context.js";
 import { readRawTextArtifact } from "./run-artifact-read.js";
 
@@ -41,15 +42,27 @@ describe("candidatesFor ranking scorecard projection (QA-028)", () => {
       decisive_axis: { key: "tool_warnings", winner_value: "0", runner_up_value: "1" },
     });
 
-    const cards = candidatesFor(runDir, decision);
+    mkdirSync(join(runDir, "arbitration"));
+    writeFileSync(join(runDir, "arbitration", "decision.yaml"), JSON.stringify(decision));
+    const detail = detailFor({
+      id: "job-x",
+      runId: "run-x",
+      runDir,
+      state: "succeeded",
+      params: { mode: "agent" },
+    });
+    const cards = detail.candidates;
     const a01 = cards.find((c) => c.attemptId === "a01");
     const a02 = cards.find((c) => c.attemptId === "a02");
     expect(a02?.winner).toBe(true);
+    expect(a01?.winner).toBe(false);
     expect(a02?.rankingAxes).toEqual({ tool_warnings: "0", diff_lines: "10" });
     expect(a01?.rankingAxes).toEqual({ tool_warnings: "1", diff_lines: "10" });
-    // The decisive axis stays on the decision record itself (winner-vs-runnerup
-    // relation), which ControlRunDetail already carries verbatim.
-    expect(decision.decisive_axis?.key).toBe("tool_warnings");
+    expect(detail.decision?.decisive_axis).toEqual({
+      key: "tool_warnings",
+      winner_value: "0",
+      runner_up_value: "1",
+    });
   });
 
   it("leaves rankingAxes null when there is no decision / scorecard", () => {
@@ -57,6 +70,7 @@ describe("candidatesFor ranking scorecard projection (QA-028)", () => {
     const cards = candidatesFor(runDir, null);
     expect(cards[0]?.rankingAxes).toBeNull();
     expect(cards[0]?.diffstat).toBeNull();
+    expect(cards[0]?.confinement).toBeNull();
   });
 
   it.skipIf(process.platform === "win32").each([true, false])(
@@ -84,6 +98,7 @@ describe("candidatesFor ranking scorecard projection (QA-028)", () => {
       mkdirSync(join(runDir, "reviews"));
       const original = "review_verified: true\nfindings: []\n";
       const relative = "reviews/a01.yaml";
+      const updated = "review_verified: false\nfindings: []\n";
       writeFileSync(join(runDir, relative), original);
       const record = { id: "r", state: "succeeded", runDir };
       inRunProjection(() => {
@@ -91,11 +106,15 @@ describe("candidatesFor ranking scorecard projection (QA-028)", () => {
         else expect(candidatesFor(runDir, null)[0]?.reviewVerified).toBe(true);
         expect(readRawTextArtifact(record, relative)).toBe(original);
         expect(candidatesFor(runDir, null)[0]?.reviewVerified).toBe(true);
-        writeFileSync(join(runDir, relative), "review_verified: false\nfindings: []\n");
+        writeFileSync(join(runDir, relative), updated);
         expect(candidatesFor(runDir, null)[0]?.reviewVerified).toBe(true);
         expect(readRawTextArtifact(record, relative)).toBe(original);
       });
       expect(candidatesFor(runDir, null)[0]?.reviewVerified).toBe(false);
+      inRunProjection(() => {
+        expect(readRawTextArtifact(record, relative)).toBe(updated);
+        expect(candidatesFor(runDir, null)[0]?.reviewVerified).toBe(false);
+      });
     },
   );
 
@@ -141,11 +160,6 @@ describe("candidatesFor ranking scorecard projection (QA-028)", () => {
       const card = candidatesFor(runDir, null)[0]?.confinement;
       expect(card?.mechanism).toBe("seatbelt");
       expect(card?.proven).toBe(false);
-    });
-
-    it("stays null for a run that never asked for a boundary", () => {
-      const runDir = runDirWith({ a01: "attempt_id: a01\nharness_id: codex\n" });
-      expect(candidatesFor(runDir, null)[0]?.confinement).toBeNull();
     });
   });
 });

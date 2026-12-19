@@ -10,6 +10,7 @@ import {
 describe("Claude native OAuth refresh wake", () => {
   it("uses the vendor five-minute refresh window", () => {
     const now = Date.parse("2026-08-30T07:00:00Z");
+    expect(CLAUDE_OAUTH_REFRESH_SKEW_MS).toBe(300_000);
     expect(claudeOauthAccessTokenIsFresh(null, now)).toBe(false);
     expect(claudeOauthAccessTokenIsFresh(now + CLAUDE_OAUTH_REFRESH_SKEW_MS, now)).toBe(false);
     expect(claudeOauthAccessTokenIsFresh(now + CLAUDE_OAUTH_REFRESH_SKEW_MS + 1, now)).toBe(true);
@@ -24,7 +25,7 @@ describe("Claude native OAuth refresh wake", () => {
           options: SpawnOptions;
         }
       | undefined;
-    let stdinEnded = false;
+    const actions: string[] = [];
     let resolveClosed!: () => void;
     const closed = new Promise<void>((resolve) => {
       resolveClosed = resolve;
@@ -32,9 +33,11 @@ describe("Claude native OAuth refresh wake", () => {
     const spawn = async function* (cmd: string, args: string[], options: SpawnOptions = {}) {
       captured = { cmd, args, options };
       options.onSpawn?.({
-        write: () => {},
+        write: () => {
+          actions.push("write");
+        },
         end: () => {
-          stdinEnded = true;
+          actions.push("end");
           resolveClosed();
         },
         closed,
@@ -47,7 +50,10 @@ describe("Claude native OAuth refresh wake", () => {
 
     const refreshed = await refreshClaudeNativeAuth(
       { CLAUDE_CONFIG_DIR: "/profiles/claude-a", ANTHROPIC_API_KEY: null },
-      async () => expiries.shift() ?? null,
+      async () => {
+        actions.push("expiry");
+        return expiries.shift() ?? null;
+      },
       {
         spawn: spawn as typeof import("@claudexor/core").spawnProcess,
         nowMs: () => now,
@@ -69,7 +75,7 @@ describe("Claude native OAuth refresh wake", () => {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       CLAUDE_CODE_SKIP_PROMPT_HISTORY: "1",
     });
-    expect(stdinEnded).toBe(true);
+    expect(actions).toEqual(["expiry", "expiry", "end"]);
     expect(captured?.options.abortSignal?.aborted).toBe(false);
     expect(diagnostics).toEqual([
       {

@@ -5,7 +5,7 @@
  * ordinary turn opens none unless a tree is made. No successful turn leaves an
  * open `thread-preparation:<job>` row in the daemon's run-scope index.
  */
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,10 +17,11 @@ import {
   type RunEventBus,
 } from "@claudexor/daemon";
 import type { DelegationBudgetAuthority } from "@claudexor/orchestrator";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, onTestFinished } from "vitest";
 
-// The daemon's run-scope index binds to this config dir on first use.
-process.env.CLAUDEXOR_CONFIG_DIR = mkdtempSync(join(tmpdir(), "claudexor-runner-prep-"));
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 vi.mock("./run-orchestrator.js", () => ({
   buildRunOrchestrator: () => ({
@@ -67,7 +68,11 @@ function runner() {
 async function inPlaceTurn(jobId: string, holds: boolean) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-runner-prep-project-")));
   writeFileSync(join(dir, "task.txt"), "do the thing\n");
-  const attached: string[] = [];
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }), 0);
+  // The preparation index uses the fresh per-file root from vitest.setup.
+  const index = daemonRunScopeIndex();
+  const open = vi.spyOn(index, "open");
+  const attached: { marker: string; preparations: string[] }[] = [];
   const result = (await runner()(
     {
       prompt: "x",
@@ -84,7 +89,11 @@ async function inPlaceTurn(jobId: string, holds: boolean) {
       onRunStart: () => {},
       deadlineScope: {
         attach: async (marker: string) => {
-          attached.push(marker);
+          const preparations = index
+            .list()
+            .filter((row) => row.run_id === `thread-preparation:${jobId}` && row.state === "open")
+            .map((row) => row.marker);
+          attached.push({ marker, preparations });
         },
         holds: () => holds,
         terminalCommitted: () => {},
@@ -94,21 +103,25 @@ async function inPlaceTurn(jobId: string, holds: boolean) {
   const rows = daemonRunScopeIndex()
     .list()
     .filter((entry) => entry.run_id === `thread-preparation:${jobId}`);
-  return { result, attached, rows };
+  return { result, attached, rows, opened: open.mock.calls.map(([id]) => id) };
 }
 
 describe("a thread turn's preparation scope in the runner", () => {
   it("a job with a deadline opens it first, hands it over, and a successful in-place turn settles it", async () => {
-    const { result, attached, rows } = await inPlaceTurn("job-deadline", true);
+    const { result, attached, rows, opened } = await inPlaceTurn("job-deadline", true);
     expect(result.lifecycle).toBe("succeeded");
     // The preparation's marker first, then the run's own.
     expect(attached).toHaveLength(2);
-    expect(attached[0]).not.toBe(attached[1]);
+    expect(opened).toContain("thread-preparation:job-deadline");
+    expect(attached[0]!.preparations).toEqual([attached[0]!.marker]);
+    expect(attached[1]!.preparations).toEqual([]);
+    expect(attached[0]!.marker).not.toBe(attached[1]!.marker);
     expect(rows.filter((row) => row.state === "open")).toEqual([]);
   });
 
   it("an ordinary in-place turn opens no preparation scope", async () => {
-    const { result, attached, rows } = await inPlaceTurn("job-plain", false);
+    const { result, attached, rows, opened } = await inPlaceTurn("job-plain", false);
+    expect(opened).not.toContain("thread-preparation:job-plain");
     expect(result.lifecycle).toBe("succeeded");
     expect(attached).toHaveLength(1); // the run's own scope only
     expect(rows).toEqual([]);

@@ -38,36 +38,46 @@ const primary = (extra: Partial<QuotaSnapshot> = {}): QuotaSnapshot =>
   });
 
 describe("primary quota recovery", () => {
-  it("retires a generic refusal after an early reset, without waiting for or advancing its date", () => {
-    const old = snapshot();
-    const current = primary({ constraints: [window("codex:primary", { resets_at: reset })] });
-    const recovered = withoutSupersededQuotaConstraints(old, current, now);
-    expect(recovered.constraints).toEqual([]);
-    expect(recovered.observed_at).toBe(oldTime);
-    expect(old.constraints).toEqual([cooldown]);
-    expect(current.constraints[0]?.used_ratio).toBe(0.2);
-  });
-
-  it.each([{ constraints: [] }, { constraints: [window("codex:primary", { used_ratio: null })] }])(
-    "recognized successful unknown quota permits the next attempt without inventing usage: %j",
+  it.each([
+    { constraints: [window("codex:primary")] },
+    { constraints: [] },
+    { constraints: [window("codex:primary", { used_ratio: null })] },
+  ])(
+    "retires a generic refusal on a newer primary read and preserves both inputs (%j)",
     ({ constraints }) => {
+      const old = snapshot();
       const current = primary({ constraints });
-      expect(withoutSupersededQuotaConstraints(snapshot(), current, now).constraints).toEqual([]);
-      expect(current.constraints).toEqual(constraints);
+      const before = structuredClone({ old, current });
+      const recovered = withoutSupersededQuotaConstraints(old, current, now);
+      expect(recovered.constraints).toEqual([]);
+      expect(recovered.observed_at).toBe(oldTime);
+      expect({ old, current }).toEqual(before);
     },
   );
 
   it.each([
-    primary({ freshness: "unknown" }),
-    primary({ freshness: "stale" }),
-    primary({ observed_at: oldTime }),
-    primary({ observed_at: "2026-10-04T11:58:00Z" }),
-    primary({ observed_at: "2026-10-04T10:00:00Z" }),
-    primary({ source: "codex_rollout" }),
-    primary({ source: "claude_oauth_usage" }),
-    primary({ constraints: [window("codex:primary", { resets_at: oldTime })] }),
-  ])("does not accept late, stale or non-primary evidence: %j", (current) => {
-    const old = snapshot();
+    { current: primary({ freshness: "unknown" }), refusedAt: oldTime },
+    { current: primary({ freshness: "stale" }), refusedAt: oldTime },
+    { current: primary({ observed_at: oldTime }), refusedAt: oldTime },
+    { current: primary({ observed_at: "2026-10-04T11:58:00Z" }), refusedAt: oldTime },
+    { current: primary({ observed_at: "2026-10-04T10:00:00Z" }), refusedAt: oldTime },
+    { current: primary({ source: "codex_rollout" }), refusedAt: oldTime },
+    { current: primary({ source: "claude_oauth_usage" }), refusedAt: oldTime },
+    {
+      current: primary({ constraints: [window("codex:primary", { resets_at: oldTime })] }),
+      refusedAt: oldTime,
+    },
+    {
+      current: primary({ observed_at: "2026-10-04T11:59:40Z" }),
+      refusedAt: "2026-10-04T11:59:50Z",
+    },
+    // A newer empty read must age out even with no individual window to check.
+    {
+      current: primary({ observed_at: "2026-10-04T10:00:00Z", constraints: [] }),
+      refusedAt: "2026-10-04T09:59:00Z",
+    },
+  ])("does not accept late, stale or non-primary evidence: %j", ({ current, refusedAt }) => {
+    const old = snapshot({ observed_at: refusedAt });
     expect(withoutSupersededQuotaConstraints(old, current, now)).toBe(old);
   });
 
@@ -80,6 +90,10 @@ describe("primary quota recovery", () => {
     const old = snapshot();
     const current = primary({ subject: { ...old.subject, ...subject } });
     expect(withoutSupersededQuotaConstraints(old, current, now)).toBe(old);
+    if ("harness" in subject) {
+      const other = { ...current, source: "claude_oauth_usage" as const };
+      expect(withoutSupersededQuotaConstraints(old, other, now)).toBe(old);
+    }
   });
 
   it.each([
@@ -88,11 +102,16 @@ describe("primary quota recovery", () => {
     window("model", { used_ratio: 1, applies_to_models: ["model-one"] }),
   ])("keeps the new known limit after retiring the older generic refusal: %j", (limit) => {
     const current = primary({ constraints: [limit] });
+    const before = structuredClone(current.constraints);
     expect(withoutSupersededQuotaConstraints(snapshot(), current, now).constraints).toEqual([]);
-    expect(current.constraints).toEqual([limit]);
+    expect(current.constraints).toEqual(before);
     expect(
-      quotaSnapshotAvailability(current, { now, model: limit.applies_to_models?.[0] }).state,
-    ).not.toBe("available");
+      quotaSnapshotAvailability(current, { now, model: limit.applies_to_models?.[0] }),
+    ).toMatchObject({
+      state: limit.cooldown_until ? "cooldown" : "exhausted",
+      blocking_constraints: [limit.id],
+      resets_at: reset,
+    });
     if (limit.applies_to_models)
       expect(quotaSnapshotAvailability(current, { now, model: "other" }).state).toBe("available");
   });
@@ -166,9 +185,14 @@ describe("primary quota recovery", () => {
       { constraints: [] },
     ])("a newer recognized read neither retires nor moves it: %j", ({ constraints }) => {
       const old = refused();
+      const before = structuredClone(old);
       expect(withoutSupersededQuotaConstraints(old, primary({ constraints }), now)).toBe(old);
-      expect(old.constraints).toEqual([refusal]);
-      expect(quotaSnapshotAvailability(old, { now: justBefore }).state).not.toBe("available");
+      expect(old).toEqual(before);
+      expect(quotaSnapshotAvailability(old, { now: justBefore })).toMatchObject({
+        state: "cooldown",
+        resets_at: null,
+        blocking_constraints: [REOPENING_UNKNOWN_COOLDOWN_ID],
+      });
       // Its own recheck alone ends the block; the row may then try again.
       expect(quotaSnapshotAvailability(old, { now: new Date(recheck) }).state).toBe("available");
     });
@@ -195,16 +219,21 @@ describe("primary quota recovery", () => {
     it("a model-scoped refusal is kept even by a measured read of its own scope", () => {
       const scoped = { ...refusal, applies_to_models: ["model-one"] };
       const old = refused({ constraints: [scoped] });
-      const measured = primary({
-        constraints: [window("reopening_unknown", { applies_to_models: ["model-one"] })],
-      });
-      expect(withoutSupersededQuotaConstraints(old, measured, now)).toBe(old);
+      const sameModel = { applies_to_models: ["model-one"] };
+      const before = structuredClone(old);
+      for (const limit of [
+        window("reopening_unknown", sameModel),
+        window("reopening_unknown", {
+          ...sameModel,
+          window_seconds: null,
+          applies_to_request_kinds: ["text"],
+        }),
+      ]) {
+        expect(withoutSupersededQuotaConstraints(old, primary({ constraints: [limit] }), now)).toBe(
+          old,
+        );
+        expect(old).toEqual(before);
+      }
     });
-  });
-
-  it("does not let a successful read erase a refusal observed after the request began", () => {
-    const old = snapshot({ observed_at: "2026-10-04T11:59:50Z" });
-    const inFlight = primary({ observed_at: "2026-10-04T11:59:40Z" });
-    expect(withoutSupersededQuotaConstraints(old, inFlight, now)).toBe(old);
   });
 });

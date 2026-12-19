@@ -1,7 +1,8 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { git, holdsObject } from "../test-support/git.js";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { WorkspaceManager } from "./manager.js";
 import { ensureThreadWorktree } from "./thread-tree.js";
@@ -29,10 +30,11 @@ const ENV = {
   GIT_COMMITTER_NAME: "t",
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
-const git = (repo: string, args: string[]) =>
-  execFileSync("git", ["-C", repo, ...args], { env: ENV })
-    .toString("utf8")
-    .trim();
+function runtimeRoot() {
+  const path = mkdtempSync(join(tmpdir(), "cx-custody-rt-"));
+  dirs.push(path);
+  return path;
+}
 const userGc = (repo: string) => {
   git(repo, ["reflog", "expire", "--expire=now", "--all"]);
   git(repo, ["gc", "-q", "--prune=now"]);
@@ -58,7 +60,7 @@ describe("object custody survives the user's gc --prune=now (D2)", () => {
     const runDir = mkdtempSync(join(tmpdir(), "cx-custody-run-"));
     dirs.push(runDir);
     const manager = new WorkspaceManager(execution, {
-      runtimeRoot: mkdtempSync(join(tmpdir(), "cx-custody-rt-")),
+      runtimeRoot: runtimeRoot(),
       projectRoot: project,
     });
     const env = await manager.create({
@@ -73,20 +75,12 @@ describe("object custody survives the user's gc --prune=now (D2)", () => {
       readFileSync(join(env.worktree_path, ".git", "objects", "info", "alternates"), "utf8"),
     ).toContain(join(store, "objects"));
     expect(existsSync(objectStorePath(execution))).toBe(false);
-    expect(
-      spawnSync("git", ["-C", store, "cat-file", "-e", env.base_sha!], {
-        env: { ...ENV, GIT_DIR: store },
-      }).status,
-    ).toBe(0);
+    expect(holdsObject(store, env.base_sha!, { GIT_DIR: store })).toBe(true);
     writeFileSync(join(env.worktree_path, "candidate.txt"), "candidate\n");
     const captured = await manager.captureDiff(env, runDir);
     expect(captured.captureIncomplete).toBe(false);
     expect(existsSync(objectStorePath(execution))).toBe(false);
-    expect(
-      spawnSync("git", ["-C", store, "cat-file", "-e", captured.result!.candidate_tree], {
-        env: { ...ENV, GIT_DIR: store },
-      }).status,
-    ).toBe(0);
+    expect(holdsObject(store, captured.result!.candidate_tree, { GIT_DIR: store })).toBe(true);
   });
 
   it("an isolated envelope over a dirty base keeps resolving and capturing it", async () => {
@@ -96,7 +90,7 @@ describe("object custody survives the user's gc --prune=now (D2)", () => {
     const runDir = mkdtempSync(join(tmpdir(), "cx-custody-run-"));
     dirs.push(runDir);
     const manager = new WorkspaceManager(repo, {
-      runtimeRoot: mkdtempSync(join(tmpdir(), "cx-custody-rt-")),
+      runtimeRoot: runtimeRoot(),
     });
     const env = await manager.create({
       taskId: "t1",
@@ -113,9 +107,7 @@ describe("object custody survives the user's gc --prune=now (D2)", () => {
     expect(existsSync(join(repo, ".git", "objects", "info", "alternates"))).toBe(false);
     userGc(repo);
     // The dangling snapshot left the user's object database; the clone still has it.
-    expect(
-      spawnSync("git", ["-C", repo, "cat-file", "-e", snapshot], { env: ENV }).status,
-    ).not.toBe(0);
+    expect(holdsObject(repo, snapshot)).toBe(false);
     expect(git(env.worktree_path, ["cat-file", "-t", snapshot])).toBe("commit");
     expect(readFileSync(join(env.worktree_path, "untracked.txt"), "utf8")).toBe(
       "dirty and untracked\n",
@@ -136,9 +128,7 @@ describe("object custody survives the user's gc --prune=now (D2)", () => {
     expect(snapshot).not.toBeNull();
     await isolatedBaseCustody(repo, repo, snapshot!, [repo]);
     userGc(repo);
-    expect(
-      spawnSync("git", ["-C", repo, "cat-file", "-e", snapshot!], { env: ENV }).status,
-    ).not.toBe(0);
+    expect(holdsObject(repo, snapshot!)).toBe(false);
     const imported = await importIntoRepository({ projectRoot: repo, repo, roots: [snapshot!] });
     expect(imported.missing).toEqual([]);
     git(repo, ["branch", "from-store", snapshot!]);

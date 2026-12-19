@@ -6,7 +6,7 @@ import type { ProjectThreadPort } from "@claudexor/daemon";
 import { DaemonControlApiServer } from "@claudexor/control-api";
 import { CaptureOutputExceeded } from "@claudexor/core";
 import { CONTROL_PROTOCOL_MAJOR } from "@claudexor/schema";
-import { captureFailureEvidence, captureWorkingTreeTransient } from "@claudexor/workspace";
+import { captureWorkingTreeTransient } from "@claudexor/workspace";
 import { verifyAndDeliver } from "@claudexor/delivery";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { applyThreadDiff } from "./thread-delivery.js";
@@ -118,8 +118,14 @@ it("answers the sanitized capture facts on the first refusal and on every durabl
   const [first, replay] = await daemon(async (post) => [await post(), await post()]);
   expect(first.status).toBe(409);
   expect(first.body).toMatchObject({ code: "capture_output_exceeded" });
-  const facts = captureFailureEvidence(failure);
-  expect(facts.cleanup).toMatchObject({ code: "EACCES" });
+  const facts = {
+    code: "capture_output_exceeded",
+    causeCode: "capture_output_exceeded",
+    stream: "stdout",
+    bufferBudgetBytes: 256 * 1024 * 1024,
+    message: "stdout exceeded the 268435456-byte combined capture buffer budget",
+    cleanup: { code: "EACCES", message: "scratch cleanup failed near [redacted]" },
+  };
   expect(first.body["context"]).toEqual({ captureFailure: facts });
   // The idempotent replay answers from the durable journal row, in the same
   // daemon and after a restart, without re-running the capture.

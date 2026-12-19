@@ -19,7 +19,7 @@ import type { ReviewerSpec } from "@claudexor/review";
 import { Orchestrator } from "./orchestrator.js";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
 import { observePromptCacheTtl, type PromptCacheTelemetry } from "./prompt-cache-telemetry.js";
-import { routePromptCacheTtl, withReviewerPromptCacheTtl } from "./prompt-cache-routing.js";
+import { withReviewerPromptCacheTtl } from "./prompt-cache-routing.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -33,20 +33,14 @@ const declaring = {
 const silent = { id: "plain", capabilityProfile: HarnessCapabilityProfile.parse({}) };
 
 describe("prompt-cache lifetime routing", () => {
-  it("forwards only a declared value and discloses the rest", () => {
-    expect(routePromptCacheTtl(declaring, undefined)).toEqual({});
-    expect(routePromptCacheTtl(declaring, "1h")).toEqual({ ttl: "1h" });
-    expect(routePromptCacheTtl(silent, "5m")).toEqual({
-      ignored:
-        "prompt_cache_ttl=5m (capability_profile.prompt_cache_ttls does not declare it for plain)",
-    });
-    expect(routePromptCacheTtl({ id: "bare" }, "1h").ignored).toContain("for bare");
-  });
-
   it("reviewers inherit on the same terms and an undeclared harness is disclosed once", () => {
     const warnings: string[] = [];
+    const short = {
+      id: "short",
+      capabilityProfile: HarnessCapabilityProfile.parse({ prompt_cache_ttls: ["5m"] }),
+    };
     const reviewers = withReviewerPromptCacheTtl(
-      [{ adapter: declaring }, { adapter: silent }, { adapter: silent }],
+      [{ adapter: declaring }, { adapter: silent }, { adapter: silent }, { adapter: short }],
       "1h",
       (detail) => warnings.push(detail),
     );
@@ -54,9 +48,11 @@ describe("prompt-cache lifetime routing", () => {
       "1h",
       undefined,
       undefined,
+      undefined,
     ]);
     expect(warnings).toEqual([
       "reviewer prompt_cache_ttl=1h (capability_profile.prompt_cache_ttls does not declare it for plain)",
+      "reviewer prompt_cache_ttl=1h (capability_profile.prompt_cache_ttls does not declare it for short)",
     ]);
     expect(
       withReviewerPromptCacheTtl([{ adapter: silent }], undefined, () => {
@@ -208,10 +204,7 @@ describe("prompt-cache lifetime through a real orchestrated run", () => {
       ...(promptCacheTtl ? { promptCacheTtl } : {}),
     });
     const store = new ArtifactStore(root);
-    const events = readFileSync(join(result.runDir, "events.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string; payload?: Record<string, unknown> });
+    const events = runEvents(result.runDir);
     return {
       result,
       contract: store.readYaml<any>(join(result.runDir, "context", "task.yaml")),
@@ -226,9 +219,9 @@ describe("prompt-cache lifetime through a real orchestrated run", () => {
     expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
     expect(run.contract.prompt_cache_ttl).toBe("1h");
     expect(specs.map((spec) => spec.prompt_cache_ttl)).toEqual(["1h"]);
-    expect(run.started.every((event) => event.payload?.["ignored_settings"] === undefined)).toBe(
-      true,
-    );
+    expect(run.started.map((event) => event.payload?.["ignored_settings"])).toStrictEqual([
+      undefined,
+    ]);
     expect(run.telemetry.attempts[0].prompt_cache_ttl).toEqual({
       requested: "1h",
       submitted: "1h",
@@ -239,23 +232,37 @@ describe("prompt-cache lifetime through a real orchestrated run", () => {
     });
   });
 
-  it("discloses the lifetime on harness.started for a route that does not declare it", async () => {
-    const specs: HarnessRunSpec[] = [];
-    const run = await ask(fakeAdapter("plain", silent.capabilityProfile, specs), "5m");
-    expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
-    expect(run.contract.prompt_cache_ttl).toBe("5m");
-    expect(specs.map((spec) => spec.prompt_cache_ttl)).toEqual([undefined]);
-    expect(run.started.map((event) => event.payload?.["ignored_settings"])).toEqual([
-      ["prompt_cache_ttl=5m (capability_profile.prompt_cache_ttls does not declare it for plain)"],
-    ]);
-    expect(run.telemetry.attempts[0].prompt_cache_ttl).toBeUndefined();
-  });
+  it.each([
+    ["plain", "5m"],
+    ["bare", "1h"],
+  ] as const)(
+    "discloses an undeclared lifetime once for %s on harness.started",
+    async (id, ttl) => {
+      const specs: HarnessRunSpec[] = [];
+      const adapter = fakeAdapter(id, silent.capabilityProfile, specs);
+      // An older adapter can omit the profile entirely at the dispatch boundary.
+      const { capabilityProfile: _profile, ...bare } = adapter;
+      const run = await ask(id === "bare" ? bare : adapter, ttl);
+      expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
+      expect(run.contract.prompt_cache_ttl).toBe(ttl);
+      expect(specs.map((spec) => spec.prompt_cache_ttl)).toStrictEqual([undefined]);
+      expect(run.started.map((event) => event.payload?.["ignored_settings"])).toEqual([
+        [
+          `prompt_cache_ttl=${ttl} (capability_profile.prompt_cache_ttls does not declare it for ${id})`,
+        ],
+      ]);
+      expect(run.telemetry.attempts[0].prompt_cache_ttl).toBeUndefined();
+    },
+  );
 
   it("Default captures nothing and forwards nothing", async () => {
     const specs: HarnessRunSpec[] = [];
     const run = await ask(fakeAdapter("cached", declaring.capabilityProfile, specs));
     expect(run.contract.prompt_cache_ttl).toBeUndefined();
     expect(specs.map((spec) => spec.prompt_cache_ttl)).toEqual([undefined]);
+    expect(run.started.map((event) => event.payload?.["ignored_settings"])).toStrictEqual([
+      undefined,
+    ]);
     expect(run.telemetry.attempts[0].prompt_cache_ttl).toMatchObject({
       requested: null,
       submitted: null,

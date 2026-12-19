@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { fakePe } from "../../packages/cli/src/test-support/conpty-pe.ts";
 import {
   inspectWin32ConptyHelper,
   verifyWin32ConptyHelperCustody,
@@ -24,8 +26,8 @@ describe("Win32 ConPTY helper artifact custody", () => {
     const bytes = fakePe();
     writeFileSync(first, bytes);
     writeFileSync(second, bytes);
-    const sha256 = inspectWin32ConptyHelper(first);
-    expect(sha256).toMatch(/^[0-9a-f]{64}$/);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    expect(inspectWin32ConptyHelper(first)).toBe(sha256);
     expect(verifyWin32ConptyHelperCustody([first, second], sha256)).toMatchObject({
       sha256,
       files: [
@@ -46,20 +48,8 @@ describe("Win32 ConPTY helper artifact custody", () => {
     changedBytes[300] = 1;
     writeFileSync(changed, changedBytes);
     symlinkSync(good, linked);
-    expect(() => inspectWin32ConptyHelper(wrongArchitecture)).toThrow(/expected x64/);
-    expect(() => inspectWin32ConptyHelper(linked)).toThrow(/regular file/);
+    expect(() => verifyWin32ConptyHelperCustody([good, wrongArchitecture])).toThrow(/expected x64/);
+    expect(() => verifyWin32ConptyHelperCustody([good, linked])).toThrow(/regular file/);
     expect(() => verifyWin32ConptyHelperCustody([good, changed])).toThrow(/byte mismatch/);
   });
 });
-
-function fakePe({ machine = 0x8664 } = {}) {
-  const bytes = Buffer.alloc(512);
-  bytes.write("MZ", 0, "ascii");
-  bytes.writeUInt32LE(0x80, 0x3c);
-  bytes.write("PE\0\0", 0x80, "ascii");
-  bytes.writeUInt16LE(machine, 0x84);
-  bytes.writeUInt16LE(0xf0, 0x94);
-  bytes.writeUInt16LE(0x0002, 0x96);
-  bytes.writeUInt16LE(0x020b, 0x98);
-  return bytes;
-}

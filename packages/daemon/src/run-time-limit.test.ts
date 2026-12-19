@@ -28,14 +28,6 @@ describe("live run time limit", () => {
     expect(events).toEqual(["reached"]);
     timer.dispose();
   });
-  it("has no implicit deadline", async () => {
-    const { timer, events } = setup();
-    await vi.advanceTimersByTimeAsync(86_400_000);
-    expect(timer.snapshot().state).toBe("disabled");
-    expect(timer.signal.aborted).toBe(false);
-    expect(events).toEqual([]);
-    timer.dispose();
-  });
   it("preserves legacy hard limit and refuses resurrection after expiry", async () => {
     const { timer } = setup(10);
     await vi.advanceTimersByTimeAsync(10_000);
@@ -87,13 +79,17 @@ describe("live run time limit", () => {
     ).toThrow(/disabled/);
     timer.dispose();
   });
-  it("set measures from now and keeps an unclocked run's soft mode", async () => {
-    const { timer } = setup();
+  it("has no implicit deadline and sets a soft limit from now", async () => {
+    const { timer, events } = setup();
     expect(timer.snapshot()).toMatchObject({ state: "disabled", mode: "soft", revision: 0 });
+    await vi.advanceTimersByTimeAsync(86_400_000);
+    expect(timer.snapshot().state).toBe("disabled");
+    expect(timer.signal.aborted).toBe(false);
+    expect(events).toEqual([]);
     await vi.advanceTimersByTimeAsync(5000);
     expect(timer.control({ action: "set", seconds: 10, expectedRevision: 0 })).toMatchObject({
       mode: "soft",
-      deadlineAt: "2026-10-15T12:00:15.000Z",
+      deadlineAt: "2026-10-16T12:00:15.000Z",
     });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(timer.signal.aborted).toBe(false);
@@ -148,20 +144,15 @@ describe("live run time limit", () => {
   });
   it("a failed notification cannot turn a soft limit into cancellation or prevent a hard stop", async () => {
     vi.useFakeTimers();
-    const soft = new RunTimeLimit({
-      seconds: 1,
-      mode: "soft",
-      onChange: () => {
-        throw new Error("observer down");
-      },
-    });
-    const hard = new RunTimeLimit({
-      seconds: 1,
-      onChange: () => {
-        throw new Error("observer down");
-      },
-    });
+    const failed: string[] = [];
+    const observer = (mode: string) => (action: string) => {
+      failed.push(`${mode}:${action}`);
+      throw new Error("observer down");
+    };
+    const soft = new RunTimeLimit({ seconds: 1, mode: "soft", onChange: observer("soft") });
+    const hard = new RunTimeLimit({ seconds: 1, onChange: observer("hard") });
     await vi.advanceTimersByTimeAsync(1000);
+    expect(failed.sort()).toEqual(["hard:reached", "soft:reached"]);
     expect(soft.signal.aborted).toBe(false);
     expect(hard.signal.aborted).toBe(true);
     soft.dispose();

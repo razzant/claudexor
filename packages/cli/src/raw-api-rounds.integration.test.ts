@@ -6,10 +6,9 @@
  * that base holds every round. A refused patch is the attempt's own typed failure
  * with its usage kept, never a crashed process.
  */
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
 import { revertInPlaceFromAnchor, verifyAndDeliver } from "@claudexor/delivery";
@@ -34,17 +33,20 @@ import {
   attemptRecord,
   blobOidOf,
   committed,
+  deliverFromBase,
   failureRecord,
   git,
   nativeReader,
   ownedDir,
   removeOwnedDirs,
+  takeOwnedDirs,
   runEvents,
   sentPacket,
   startLoopback,
   telemetryRecord,
   type Loopback,
 } from "./test-support/raw-api-loopback.js";
+import { afterEachClosed } from "./test-support/after-each-closed.js";
 import { applyThreadDiff } from "./thread-delivery.js";
 
 // Real Git runs: the timeouts detect hangs, and a busy machine is not one.
@@ -61,9 +63,15 @@ beforeEach(() => {
   provider.reset();
   process.env[KEY_ENV] = "sk-contract";
 });
-afterEach(() => {
-  delete process.env[KEY_ENV];
-  removeOwnedDirs();
+const closing: Array<{ close(): Promise<void> }> = [];
+const runtimeDirs: string[] = [];
+afterEachClosed(async () => {
+  const owned = [...runtimeDirs.splice(0), ...takeOwnedDirs()];
+  for (const store of closing.splice(0)) await store.close();
+  return () => {
+    delete process.env[KEY_ENV];
+    removeOwnedDirs(owned);
+  };
 });
 
 const openrouter = () =>
@@ -74,6 +82,19 @@ const openrouter = () =>
     baseUrl: provider.baseUrl,
     keyEnv: KEY_ENV,
   });
+
+/** The real adapter, its stream intercepted at the seam a fault would hit. */
+const intercepted = (onPatch: (event: any, spec: HarnessRunSpec) => void): HarnessAdapter => {
+  const adapter = openrouter();
+  const run = adapter.run.bind(adapter);
+  adapter.run = async function* (spec) {
+    for await (const event of run(spec)) {
+      if (event.type === "patch_produced") onPatch(event, spec);
+      yield event;
+    }
+  };
+  return adapter;
+};
 
 /** A required gate: passes only once `file` holds `text`. */
 const gateOn = (file: string, text: string) => ({
@@ -109,21 +130,6 @@ const edit = (path: string, from: string, to: string) =>
   `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
 const create = (path: string, line: string) =>
   `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1 @@\n+${line}\n`;
-
-/** The final patch must apply to the run's base and reproduce `expected`. */
-function deliverFromBase(
-  repo: string,
-  base: string,
-  runDir: string,
-  expected: Record<string, string>,
-) {
-  const delivered = ownedDir("cx-raw-delivered-");
-  execFileSync("git", ["clone", "-q", "--no-checkout", repo, delivered], { stdio: "pipe" });
-  git(delivered, "checkout", "-q", base);
-  git(delivered, "apply", "--whitespace=nowarn", join(runDir, "final", "patch.diff"));
-  for (const [path, content] of Object.entries(expected))
-    expect(readFileSync(join(delivered, path), "utf8"), path).toBe(content);
-}
 
 describe("every raw round starts from the exact candidate; delivery keeps its base (#551)", () => {
   it("a second round edits what the first created, and the patch from the base holds both", async () => {
@@ -186,7 +192,13 @@ describe("every raw round starts from the exact candidate; delivery keeps its ba
     const repo = committed({ "AGENTS.md": "# agents\n" });
     const base = git(repo, "rev-parse", "HEAD");
     provider.answers = [{ patch: edit("README.md", "# repo", "# raw") }];
-    const result = await rounds(openrouter(), repo, 1);
+    let bridge = "";
+    const adapter = intercepted((_event, spec) => {
+      const file = join(spec.cwd, "CLAUDE.md");
+      if (existsSync(file)) bridge = readFileSync(file, "utf8");
+    });
+    const result = await rounds(adapter, repo, 1);
+    expect(bridge).toContain("@AGENTS.md");
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(provider.posts).toHaveLength(1);
     const patch = readFileSync(join(result.runDir, "final", "patch.diff"), "utf8");
@@ -210,43 +222,6 @@ describe("every raw round starts from the exact candidate; delivery keeps its ba
     const [first, second] = [sentPacket(provider.posts[0]), sentPacket(provider.posts[1])];
     expect(second.base_commit_sha).toBe(first.base_commit_sha);
     expect(first.base_commit_sha).not.toBe(git(repo, "rev-parse", "HEAD"));
-  });
-
-  it("a native round then a raw round: the raw packet reads the native work and the result holds both", async () => {
-    const repo = committed({ "a.txt": "one\n" });
-    const base = git(repo, "rev-parse", "HEAD");
-    const native: HarnessRunSpec[] = [];
-    // A new diff each round: the same one twice is `stuck_no_progress`, not a stall.
-    const reader = nativeReader("native", "anthropic", native, (spec) => {
-      writeFileSync(join(spec.cwd, "native.txt"), `from native ${native.length}\n`);
-    });
-    const raw = openrouter();
-    provider.answers = [{ patch: edit("native.txt", "from native 2", "from raw") }];
-    const result = await new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["native", reader],
-        ["openrouter", raw],
-      ]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "Build the feature",
-      mode: "agent",
-      harnesses: ["native", "openrouter"],
-      models: { openrouter: "vendor/big" },
-      attempts: 3,
-      review: false,
-      tests: [gateOn("native.txt", "from raw")],
-    });
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(native).toHaveLength(2);
-    expect(provider.posts).toHaveLength(1);
-    const packet = sentPacket(provider.posts[0]);
-    expect(packet.base_commit_sha).toBe(base);
-    expect(packet.readable_files.find((file) => file.path === "native.txt")?.content).toBe(
-      "from native 2\n",
-    );
-    deliverFromBase(repo, base, result.runDir, { "native.txt": "from raw\n" });
   });
 
   it("a file Git converts on checkout: rounds read and patch its stored form, and delivery keeps Git's conversion", async () => {
@@ -507,6 +482,12 @@ describe("a file an accepted patch writes stays in the result whatever the ignor
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(provider.posts).toHaveLength(3);
     expect(attemptRecord(result.runDir, "a02")).toContain("raw_patch_stale_preimage");
+    const request = provider.posts[2]!.body.messages.at(-1).content as string;
+    const marker = request.indexOf("RAW_CONTEXT_PACKET:");
+    expect(marker).toBeGreaterThan(0);
+    expect(request.slice(0, marker)).toContain(
+      "preimage oid for debug.log does not match the packet",
+    );
     deliverFromBase(repo, base, result.runDir, {
       "README.md": "# final\n",
       "debug.log": "edited\n",
@@ -677,7 +658,12 @@ describe("a file an accepted patch writes stays in the result whatever the ignor
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(native).toHaveLength(2);
     expect(provider.posts).toHaveLength(1);
-    const manifest = sentPacket(provider.posts[0]).file_manifest.map((entry) => entry.path);
+    const packet = sentPacket(provider.posts[0]);
+    expect(packet.base_commit_sha).toBe(base);
+    expect(packet.readable_files.find((file) => file.path === "native.txt")?.content).toBe(
+      "from native 2\n",
+    );
+    const manifest = packet.file_manifest.map((entry) => entry.path);
     expect(manifest).toContain("native.txt");
     expect(manifest).not.toContain("native.log");
     expect(manifest).not.toContain("gate.log");
@@ -693,13 +679,6 @@ describe("a file an accepted patch writes stays in the result whatever the ignor
 });
 
 describe("a persistent thread keeps what its raw turns actually adopted, and nothing else (#594)", () => {
-  const closing: Array<{ close(): Promise<void> }> = [];
-  const runtimeDirs: string[] = [];
-  afterEach(async () => {
-    for (const store of closing.splice(0)) await store.close();
-    for (const dir of runtimeDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  });
-
   /** A real SQL thread with its persistent worktree, and turns through the real Orchestrator. */
   const threadProject = async () => {
     const repo = realpathSync(committed({ ".gitignore": "*.log\n" }));
@@ -799,6 +778,10 @@ describe("a persistent thread keeps what its raw turns actually adopted, and not
       { patch: create("debug.log", "accepted") },
     ];
     const rejected = await t.turn([openrouter()], { tests: [gateOn("README.md", "# never")] });
+    expect(rejected.facts.checks).toBe("failed");
+    const proposal = read(rejected.runDir, "attempts/a01/patch.diff");
+    expect(proposal).toContain("diff --git a/debug.log b/debug.log");
+    expect(proposal).toContain("+rejected");
     expect(readFileSync(join(rejected.runDir, "final", "work_product.yaml"), "utf8")).toContain(
       "apply_state: not_applied",
     );
@@ -835,6 +818,18 @@ describe("a persistent thread keeps what its raw turns actually adopted, and not
     );
     expect(result.lifecycle, result.summary).toBe("succeeded");
     const present = ["one.log", "two.log"].filter((path) => existsSync(join(t.worktree, path)));
+    const proposals = new Map(
+      result.candidates.map(({ attemptId }) => {
+        const patch = read(result.runDir, `attempts/${attemptId}/patch.diff`);
+        const file = ["one.log", "two.log"].filter((name) =>
+          patch.includes(`diff --git a/${name} b/${name}`),
+        );
+        expect(file).toHaveLength(1);
+        return [attemptId, file[0]!] as const;
+      }),
+    );
+    expect([...proposals.values()].sort()).toEqual(["one.log", "two.log"]);
+    expect(present).toEqual([proposals.get(result.winner!)]);
     expect(
       present,
       readFileSync(join(result.runDir, "final", "work_product.yaml"), "utf8"),
@@ -917,67 +912,34 @@ describe("a refused patch is the attempt's typed failure with its usage kept (#5
     expect(result.spendUsd).toBeCloseTo(0.25);
   });
 
-  /** The real adapter, its stream intercepted at the seam a fault would hit. */
-  const intercepted = (onPatch: (event: any, spec: HarnessRunSpec) => void): HarnessAdapter => {
-    const adapter = openrouter();
-    const run = adapter.run.bind(adapter);
-    adapter.run = async function* (spec) {
-      for await (const event of run(spec)) {
-        if (event.type === "patch_produced") onPatch(event, spec);
-        yield event;
-      }
-    };
-    return adapter;
-  };
-
-  it("a worktree that changed after its packet was sent ends the run typed; no round follows", async () => {
+  it.each([
+    { fault: "worktree", code: "raw_patch_base_mismatch", cost: 0.25 },
+    { fault: "digest", code: "raw_patch_digest_mismatch", cost: 0.25 },
+    { fault: "tree", code: "raw_patch_base_mismatch", cost: undefined },
+  ])("ends after one request on a $fault mismatch", async ({ fault, code, cost }) => {
     const repo = committed();
-    provider.answers = [{ patch: edit("README.md", "# repo", "# raw"), cost: 0.25 }];
-    const adapter = intercepted((_event, spec) => {
-      writeFileSync(join(spec.cwd, "stray.txt"), "appeared after the packet\n");
+    provider.answers = [{ patch: edit("README.md", "# repo", "# raw"), cost }];
+    const adapter = intercepted((event, spec) => {
+      if (fault === "worktree")
+        writeFileSync(join(spec.cwd, "stray.txt"), "appeared after the packet\n");
+      else if (fault === "digest") event.patch_envelope.patch_hash = `sha256:${"0".repeat(64)}`;
+      else event.patch_envelope.base_tree_sha = "0".repeat(40);
     });
     const result = await rounds(adapter, repo, 3);
     expect(provider.posts).toHaveLength(1);
-    const failure = failureRecord(result.runDir);
-    expect(failure.code).toBe("raw_patch_base_mismatch");
-    expect(failure.category).toBe("internal");
+    expect(failureRecord(result.runDir)).toMatchObject({ code, category: "internal" });
     noCrash(result.runDir);
-    expect(result.spendUsd).toBeCloseTo(0.25);
-  });
-
-  it("a patch whose digest does not match its bytes ends the run typed; no round follows", async () => {
-    const repo = committed();
-    provider.answers = [{ patch: edit("README.md", "# repo", "# raw"), cost: 0.25 }];
-    const adapter = intercepted((event) => {
-      event.patch_envelope.patch_hash = `sha256:${"0".repeat(64)}`;
-    });
-    const result = await rounds(adapter, repo, 3);
-    expect(provider.posts).toHaveLength(1);
-    expect(failureRecord(result.runDir).code).toBe("raw_patch_digest_mismatch");
-    noCrash(result.runDir);
-    expect(result.spendUsd).toBeCloseTo(0.25);
-  });
-
-  it("a patch bound to another tree than its packet ends the run typed", async () => {
-    const repo = committed();
-    provider.answers = [{ patch: edit("README.md", "# repo", "# raw") }];
-    const adapter = intercepted((event) => {
-      event.patch_envelope.base_tree_sha = "0".repeat(40);
-    });
-    const result = await rounds(adapter, repo, 3);
-    expect(provider.posts).toHaveLength(1);
-    expect(failureRecord(result.runDir).code).toBe("raw_patch_base_mismatch");
-    noCrash(result.runDir);
+    if (cost !== undefined) expect(result.spendUsd).toBeCloseTo(0.25, 6);
   });
 
   describe("after an accepted round, the refusal stays named and that round's work stays kept", () => {
     /** The real control projection of this run's real artifacts, as every surface reads it. */
-    const projected = (result: { runId: string; taskId: string; runDir: string }) => {
+    const projected = (result: Awaited<ReturnType<typeof rounds>>) => {
       const record: DaemonRunRecord = {
         id: "job-raw",
         runId: result.runId,
         taskId: result.taskId,
-        state: "failed",
+        state: result.lifecycle,
         runDir: result.runDir,
         params: { mode: "agent", prompt: "Build the feature" },
       };
@@ -987,7 +949,7 @@ describe("a refused patch is the attempt's typed failure with its usage kept (#5
     const keepsTheAcceptedRound = (
       repo: string,
       base: string,
-      result: { runId: string; taskId: string; runDir: string },
+      result: Awaited<ReturnType<typeof rounds>>,
     ) => {
       const { summary, detail } = projected(result);
       expect(summary.result.kind).toBe("patch");

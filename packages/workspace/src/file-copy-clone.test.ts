@@ -1,4 +1,14 @@
-import { copyFile, lstat, mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,15 +31,15 @@ afterEach(async () => {
 });
 
 /** 48 MiB with 4 KiB of data at each end: a hole longer than APFS fills itself (~16 MiB). */
-async function sparseSource() {
+async function sparseSource(size = SIZE) {
   const root = await mkdtemp(join(tmpdir(), "claudexor-clone-route-"));
   roots.push(root);
   const source = join(root, "source");
   const handle = await open(source, "wx", 0o640);
   try {
-    await handle.truncate(SIZE);
+    await handle.truncate(size);
     await handle.write(Buffer.alloc(4096, "A"), 0, 4096, 0);
-    await handle.write(Buffer.alloc(4096, "B"), 0, 4096, SIZE - 4096);
+    await handle.write(Buffer.alloc(4096, "B"), 0, 4096, size - 4096);
   } finally {
     await handle.close();
   }
@@ -54,16 +64,28 @@ describe("which copies may be clones", () => {
     expect((await readFile(source)).equals(before)).toBe(true);
   });
 
-  it("offers only an engine-owned immutable source to the clone route", async () => {
-    const clone = vi
-      .spyOn(fileCopyHost, "clone")
-      .mockImplementation(async (from, to) => (await copyFile(from, to), true));
-    const { source, target } = await sparseSource();
-    await writeIndependentCopy(source, target, { immutableSource: true, mode: 0o640 });
-    expect(clone).toHaveBeenCalledWith(source, target);
-    if (posix) expect((await lstat(target)).mode & 0o777).toBe(0o640);
-    expect((await readFile(target)).equals(await readFile(source))).toBe(true);
-  });
+  it.each([
+    ["explicit", SIZE, 0o640],
+    ["default", MiB, undefined],
+  ] as const)(
+    "clones an immutable source with %s permissions without a space check",
+    async (_which, size, mode) => {
+      const clone = vi
+        .spyOn(fileCopyHost, "clone")
+        .mockImplementation(async (from, to) => (await copyFile(from, to), true));
+      const space = vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
+      const { source, target } = await sparseSource(size);
+      if (posix) await chmod(source, 0o644);
+      await writeIndependentCopy(source, target, {
+        immutableSource: true,
+        ...(mode === undefined ? {} : { mode }),
+      });
+      expect(clone).toHaveBeenCalledWith(source, target);
+      expect(space).not.toHaveBeenCalled();
+      if (posix) expect((await lstat(target)).mode & 0o777).toBe(mode ?? 0o600);
+      expect((await readFile(target)).equals(await readFile(source))).toBe(true);
+    },
+  );
 
   it.skipIf(process.platform !== "darwin")(
     "on macOS an immutable source takes the checked sparse stream (no clone primitive)",
@@ -74,6 +96,9 @@ describe("which copies may be clones", () => {
       expect(digest.sizeBytes).toBe(SIZE);
       expect(space).toHaveBeenCalled();
       expect((await readdir(root)).sort()).toEqual(["source", "target"]);
+      expect((await readFile(target)).equals(await readFile(source))).toBe(true);
+      const from = await allocated(source);
+      if (from !== null && from < SIZE / 2) expect(await allocated(target)).toBeLessThan(SIZE / 2);
     },
   );
 });

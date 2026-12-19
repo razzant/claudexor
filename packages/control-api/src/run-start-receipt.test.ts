@@ -45,16 +45,26 @@ const record = (fields: Partial<DaemonRunRecord>) =>
 
 describe("receiptDeadline", () => {
   it.each([
-    ["its own deadline", { params: { deadline: { at: snapshot.at } } }],
-    ["a continuation that inherits one", { params: { continueFrom: "run-first" } }],
-    ["a Delegate child capped by its parent", { params: { delegatedFromRunId: "run-parent" } }],
-    ["a job its deadline ended", { errorCode: "run_deadline_expired", params: {} }],
-  ])("reads the durable deadline of %s for a reader that opted in", async (_label, fields) => {
+    ["its own deadline", { params: { deadline: { at: snapshot.at } } }, true],
+    [
+      "its own deadline for an earlier client",
+      { params: { deadline: { at: snapshot.at } } },
+      false,
+    ],
+    ["a continuation that inherits one", { params: { continueFrom: "run-first" } }, true],
+    [
+      "a Delegate child capped by its parent",
+      { params: { delegatedFromRunId: "run-parent" } },
+      true,
+    ],
+    ["a job its deadline ended", { errorCode: "run_deadline_expired", params: {} }, true],
+  ] as const)("peeks at the durable record for %s", async (_label, fields, reads) => {
     const d = daemon(true);
-    expect(await receiptDeadline(d.client as never, record(fields), true)).toEqual({
+    expect(await receiptDeadline(d.client as never, record(fields), reads)).toEqual({
       deadline: snapshot,
     });
     expect(d.asked).toEqual(["job-x"]);
+    expect(d.actions).toEqual(["peek"]);
   });
 
   it.each([
@@ -65,14 +75,6 @@ describe("receiptDeadline", () => {
     const d = daemon(true);
     expect(await receiptDeadline(d.client as never, record(fields), false)).toEqual({});
     expect(d.asked).toEqual([]);
-  });
-
-  it("answers the deadline a request set itself, opt-in or not", async () => {
-    const own = record({ params: { deadline: { at: snapshot.at } } });
-    for (const reads of [true, false])
-      expect(await receiptDeadline(daemon(true).client as never, own, reads)).toEqual({
-        deadline: snapshot,
-      });
   });
 
   it("leaves the field out for a continuation that holds no record", async () => {
@@ -91,14 +93,14 @@ describe("receiptDeadline", () => {
   });
 
   it("a replay of a run that held a deadline is refused with the start that carries a new one", async () => {
-    const held = daemon(true);
-    expect(
-      await deadlineReplayRefusal(
-        held.client as never,
-        record({ params: { continueFrom: "run-first" } }),
-        "Exact Retry",
-      ),
-    ).toMatchObject({ code: "run_deadline_replay_refused", retryable: false });
+    const refusal = await deadlineReplayRefusal(
+      daemon(true).client as never,
+      record({ params: { continueFrom: "run-first" } }),
+      "Exact Retry",
+    );
+    expect(refusal).toMatchObject({ code: "run_deadline_replay_refused", retryable: false });
+    expect(refusal!.requiredActions[0]).toContain("POST /v2/runs");
+    expect(refusal!.requiredActions[0]).toContain("deadline.at");
     const none = daemon(false);
     expect(
       await deadlineReplayRefusal(
@@ -107,16 +109,6 @@ describe("receiptDeadline", () => {
         "Exact Retry",
       ),
     ).toBe(null);
-  });
-
-  it("reads with the read-only projection: no transition, no stop", async () => {
-    const d = daemon(true);
-    await receiptDeadline(
-      d.client as never,
-      record({ params: { deadline: { at: snapshot.at } } }),
-      false,
-    );
-    expect(d.actions).toEqual(["peek"]);
   });
 
   it.each([
@@ -145,16 +137,5 @@ describe("receiptDeadline", () => {
         false,
       ),
     ).rejects.toMatchObject({ code: "run_deadline_record_unavailable" });
-  });
-
-  it("a thread turn's refusal names the thread turn start with a new key", async () => {
-    const refusal = await deadlineReplayRefusal(
-      daemon(true).client as never,
-      record({ params: { deadline: { at: snapshot.at } } }),
-      "A turn retry",
-      { threadId: "thr-1" },
-    );
-    expect(refusal!.requiredActions[0]).toContain("POST /v2/threads/thr-1/turns");
-    expect(refusal!.requiredActions[0]).toContain("new idempotency key");
   });
 });

@@ -229,7 +229,9 @@ describe("delegated run file references", () => {
         expect((await get("/projects/prj-2/file?path=shots/new.png&runId=run-del")).status).toBe(
           409,
         );
-        expect((await get("/projects/prj-1/file?path=shots/new.png&runId=nope")).status).toBe(404);
+        expect((await get("/projects/prj-1/file?path=shots/action.png&runId=nope")).status).toBe(
+          404,
+        );
         // A run whose recorded project root no longer resolves names no project.
         const moved = await get("/projects/prj-1/file?path=shots/new.png&runId=run-moved");
         expect(moved.status).toBe(409);

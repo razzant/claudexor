@@ -39,7 +39,7 @@ describe("managed Codex model credentials", () => {
       refresh,
       now: () => NOW,
     });
-    expect(read).toHaveBeenCalledWith(join(profile().isolation_locator!, "auth.json"));
+    expect(read).toHaveBeenCalledExactlyOnceWith(join(profile().isolation_locator!, "auth.json"));
     expect(refresh).not.toHaveBeenCalled();
     expect(result.accountId).toBe("account");
     expect(result.accountFingerprint).toMatch(/^[a-f0-9]{64}$/);
@@ -60,6 +60,7 @@ describe("managed Codex model credentials", () => {
     expect(refresh).toHaveBeenCalledExactlyOnceWith(profile().isolation_locator, signal);
     expect(read).toHaveBeenCalledTimes(2);
     expect(result.expiresAt).toBeGreaterThan(NOW);
+    expect(result.accessToken).toBe(JSON.parse(auth()).tokens.access_token);
   });
   it("fingerprint survives a token refresh but not account or principal change", async () => {
     const get = (body: string) =>
@@ -131,11 +132,18 @@ describe("managed Codex model credentials", () => {
     });
     const deps = { readAuthFile: async () => current, refresh, now: () => NOW };
     const first = prepareCodexModelAuth(profile(), new AbortController().signal, deps);
-    const second = prepareCodexModelAuth(profile(), new AbortController().signal, deps);
+    const queuedRead = vi.fn(deps.readAuthFile);
+    const second = prepareCodexModelAuth(profile(), new AbortController().signal, {
+      ...deps,
+      readAuthFile: queuedRead,
+    });
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
     release();
     const [a, b] = await Promise.all([first, second]);
     expect(a.accountFingerprint).toBe(b.accountFingerprint);
+    expect(a.accessToken).toBe(JSON.parse(auth()).tokens.access_token);
+    expect(b.accessToken).toBe(a.accessToken);
+    expect(queuedRead).toHaveLastResolvedWith(auth());
     expect(refresh).toHaveBeenCalledTimes(1);
   });
   it("cancels a queued waiter promptly without releasing later callers past live refresh", async () => {
@@ -221,18 +229,24 @@ describe("managed Codex model credentials", () => {
       rmSync(other, { recursive: true, force: true });
     }
   });
-  it("does not expose unreadable credentials or claim missing file means logout", async () => {
-    await expect(
-      prepareCodexModelAuth(profile(), new AbortController().signal, {
+  it.each([undefined, "ENOENT"])(
+    "does not expose unreadable credentials or claim missing file means logout (%s)",
+    async (code) => {
+      const pending = prepareCodexModelAuth(profile(), new AbortController().signal, {
         readAuthFile: async () => {
-          throw new Error("SECRET_DIAGNOSTIC");
+          const error = new Error("SECRET_DIAGNOSTIC");
+          throw code ? Object.assign(error, { code }) : error;
         },
-      }),
-    ).rejects.toMatchObject({
-      message: "The selected managed Codex credential file cannot be read.",
-      problem: { code: "auth_unavailable" },
-    });
-  });
+      });
+      await expect(pending).rejects.toMatchObject({
+        message: "The selected managed Codex credential file cannot be read.",
+        problem: { code: "auth_unavailable" },
+      });
+      expect(JSON.stringify(await pending.catch((error) => error.problem))).not.toContain(
+        "SECRET_DIAGNOSTIC",
+      );
+    },
+  );
   it("does not invent an account fingerprint when principal metadata is absent", async () => {
     const body = JSON.stringify({ tokens: { access_token: "opaque", account_id: "account" } });
     const result = await prepareCodexModelAuth(profile(), new AbortController().signal, {
@@ -276,7 +290,10 @@ describe("official Codex refresh protocol", () => {
   it("uses initialized + account/read refreshToken and closes its scoped child", async () => {
     const sent: unknown[] = [];
     let cleaned = false;
+    let readPastAccount = false;
+    let keepStdinOpen: boolean | undefined;
     const run: typeof spawnProcess = async function* (_bin, args, opts: SpawnOptions = {}) {
+      keepStdinOpen = opts.keepStdinOpen;
       expect(args).toEqual([...CODEX_FILE_AUTH_ARGS, "app-server", "--stdio"]);
       expect(opts.env?.CODEX_HOME).toBe(profile().isolation_locator);
       expect(opts.env?.OPENAI_API_KEY).toBeNull();
@@ -289,6 +306,7 @@ describe("official Codex refresh protocol", () => {
       try {
         yield { type: "stdout", line: '{"id":1,"result":{}}' };
         yield { type: "stdout", line: '{"id":2,"result":{"account":{"type":"chatgpt"}}}' };
+        readPastAccount = true;
       } finally {
         cleaned = true;
       }
@@ -299,6 +317,8 @@ describe("official Codex refresh protocol", () => {
       { method: "initialized", params: null },
       { id: 2, method: "account/read", params: { refreshToken: true } },
     ]);
+    expect(keepStdinOpen).toBe(true);
+    expect(readPastAccount).toBe(false);
     expect(cleaned).toBe(true);
   });
   it("propagates unconfirmed process termination as refresh failure", async () => {
@@ -318,9 +338,18 @@ describe("official Codex refresh protocol", () => {
       yield { type: "stderr", line: "SECRET_DIAGNOSTIC" };
       yield { type: "stdout", line: '{"id":2,"result":{"account":null}}' };
     };
-    await expect(
-      refreshCodexModelAuth(profile().isolation_locator!, new AbortController().signal, run),
-    ).rejects.toMatchObject({ problem: { code: "auth_required" } });
+    const pending = refreshCodexModelAuth(
+      profile().isolation_locator!,
+      new AbortController().signal,
+      run,
+    );
+    await expect(pending).rejects.toMatchObject({
+      problem: { code: "auth_required" },
+      message: expect.not.stringContaining("SECRET_DIAGNOSTIC"),
+    });
+    expect(JSON.stringify(await pending.catch((error) => error.problem))).not.toContain(
+      "SECRET_DIAGNOSTIC",
+    );
   });
   it("does not confuse a malformed vendor response with a confirmed logout", async () => {
     const run: typeof spawnProcess = async function* () {

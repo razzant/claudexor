@@ -53,14 +53,15 @@ it("counts a disconnect once and puts arbitrary methods and URLs in one fixed bu
 });
 
 it.each([
-  [200, false, true, "served"],
-  [404, false, true, "not_found"],
-  [503, false, true, "failed"],
-  [200, false, false, "disconnected"],
-  [200, true, false, "disconnected_at_entry"],
+  [200, false, true, false, "served"],
+  [404, false, true, false, "not_found"],
+  [503, false, true, false, "failed"],
+  [200, false, false, false, "disconnected"],
+  [200, true, false, false, "disconnected_at_entry"],
+  [200, false, true, true, "served"],
 ] as const)(
-  "records route outcome for status %s / entry disconnect %s / finished %s",
-  (statusCode, destroyed, writableFinished, outcome) => {
+  "records status %s (lost response %s, finished %s, consumed body %s)",
+  (statusCode, destroyed, writableFinished, complete, outcome) => {
     const timing = new ProcessTiming();
     const res = Object.assign(new EventEmitter(), {
       statusCode,
@@ -71,46 +72,27 @@ it.each([
       {
         method: "GET",
         url: "/v2/runs/private",
-        destroyed,
-        complete: false,
+        destroyed: destroyed || complete,
+        complete,
         socket: { destroyed: false },
       } as IncomingMessage,
       res,
       timing,
     );
     res.emit(writableFinished ? "finish" : "close");
-    res.emit("close");
-    expect(timing.facts().routes).toMatchObject([
+    const expected = [
       {
         method: "GET",
         route: "/v2/runs/:id",
         outcomes: [{ outcome, lifetime: { count: 1 } }],
         lifetime: { count: 1 },
       },
-    ]);
+    ];
+    expect(timing.facts().routes).toMatchObject(expected);
+    res.emit("close");
+    expect(timing.facts().routes).toMatchObject(expected);
   },
 );
-
-it("does not label a completed request body as disconnected at entry", () => {
-  const timing = new ProcessTiming();
-  const res = Object.assign(new EventEmitter(), {
-    statusCode: 200,
-    writableFinished: true,
-  }) as ServerResponse;
-  trackRequest(
-    {
-      method: "GET",
-      url: "/v2/runs/run",
-      destroyed: true,
-      complete: true,
-      socket: { destroyed: false },
-    } as IncomingMessage,
-    res,
-    timing,
-  );
-  res.emit("finish");
-  expect(timing.facts().routes[0]?.outcomes?.[0]?.outcome).toBe("served");
-});
 
 it("records an already lost socket at entry without awaiting another close event", () => {
   const timing = new ProcessTiming();

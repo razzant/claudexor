@@ -4,73 +4,49 @@ import Testing
 @testable import ClaudexorApp
 
 @Suite struct RemoteSetupLoginRoutingTests {
-    @Test func currentEngineFactSelectsExactTransport() {
-        #expect(RemoteSetupLoginRouting.decision(harness: .claude, capability: .inApp)
-            == .transport(.daemon))
-        #expect(RemoteSetupLoginRouting.decision(harness: .codex, capability: .externalTerminal)
-            == .transport(.clientPty))
-    }
-
-    @Test func decodedLegacyRowKeepsOldFallback() {
-        #expect(RemoteSetupLoginRouting.decision(harness: .codex, capability: .legacyAbsent)
-            == .transport(.daemon))
-        #expect(RemoteSetupLoginRouting.decision(harness: .cursor, capability: .legacyAbsent)
-            == .transport(.clientPty))
-    }
-
-    @Test func explicitNullAndMissingCurrentProjectionRefuseLoudly() {
-        guard case .unavailable(let message) = RemoteSetupLoginRouting.decision(
-            harness: .agy, capability: .unavailable)
-        else { Issue.record("explicit null must refuse"); return }
-        #expect(message.contains("no managed login"))
-
-        for projection: [HarnessInfo]? in [nil, []] {
-            guard case .unavailable(let gap) = RemoteSetupLoginRouting.decision(
-                harness: .claude, in: projection)
-            else { Issue.record("missing current row must refuse"); continue }
-            #expect(gap.contains("current managed-login capability"))
-        }
-    }
-
-    @MainActor @Test func coldRoutingAwaitsTheCurrentProjectionBeforeSelectingTransport() async {
-        for family in [HarnessFamily.claude, .cursor] {
-            var loadCompleted = false
-            let decision = await RemoteSetupLoginRouting
-                .decisionAfterLoadingCurrentProjection(
-                    harness: SetupHarness(rawValue: family.rawValue)!) {
-                        await Task.yield()
-                        loadCompleted = true
-                        return [HarnessInfo(
-                            family: family, health: .ok, version: "current", auth: "ready",
-                            intents: ["implement"], setupLogin: .inApp)]
-                    }
-            #expect(loadCompleted)
-            #expect(decision == .transport(.daemon))
-        }
-
-        let oldEngineDecision = await RemoteSetupLoginRouting
-            .decisionAfterLoadingCurrentProjection(harness: .codex) {
-                [HarnessInfo(
-                    family: .codex, health: .ok, version: "old", auth: "ready",
-                    intents: ["implement"], setupLogin: .legacyAbsent)]
-            }
-        #expect(oldEngineDecision == .transport(.daemon))
-    }
-
-    @MainActor @Test func attemptedProjectionLoadThatReturnsNothingIsALoudGap() async {
-        var loadAttempts = 0
-        let decision = await RemoteSetupLoginRouting
-            .decisionAfterLoadingCurrentProjection(harness: .claude) {
-                loadAttempts += 1
+    @MainActor @Test func coldRoutingAwaitsTheCurrentProjectionBeforeSelectingTransport() async throws {
+        let cases: [(SetupHarness, String?, SetupJobTransport)] = [
+            (.claude, "in_app", .daemon), (.cursor, "in_app", .daemon),
+            (.codex, "external_terminal", .clientPty),
+            (.codex, nil, .daemon), (.cursor, nil, .clientPty),
+        ]
+        for (harness, mode, expected) in cases {
+            let login = mode.map { #","setupLogin":{"mode":"\#($0)"}"# } ?? ""
+            let data = Data(#"{"id":"\#(harness.rawValue)","status":"ok","enabledIntents":["implement"]\#(login)}"#.utf8)
+            let row = try JSONDecoder().decode(HarnessStatus.self, from: data)
+            var loads = 0
+            let decision = await RemoteSetupLoginRouting.decisionAfterLoadingCurrentProjection(harness: harness) {
                 await Task.yield()
-                return nil
+                loads += 1
+                return AppModel.mapHarnessStatuses([row])
             }
-        #expect(loadAttempts == 1)
-        guard case .unavailable(let message) = decision else {
-            Issue.record("an attempted load with no current row must refuse")
-            return
+            #expect(loads == 1)
+            #expect(decision == .transport(expected))
         }
-        #expect(message.contains("current managed-login capability"))
+    }
+
+    @MainActor @Test func missingAndExplicitlyUnavailableLoginHaveDistinctReasons() async throws {
+        let data = Data(#"{"id":"agy","status":"ok","setupLogin":null}"#.utf8)
+        let unsupported = try JSONDecoder().decode(HarnessStatus.self, from: data)
+        let cases: [(SetupHarness, [HarnessInfo]?, String)] = [
+            (.claude, nil, "current managed-login capability"),
+            (.claude, [], "current managed-login capability"),
+            (.agy, AppModel.mapHarnessStatuses([unsupported]), "no managed login"),
+        ]
+        for (harness, rows, reason) in cases {
+            var attempts = 0
+            let decision = await RemoteSetupLoginRouting.decisionAfterLoadingCurrentProjection(harness: harness) {
+                attempts += 1
+                await Task.yield()
+                return rows
+            }
+            #expect(attempts == 1)
+            guard case .unavailable(let message) = decision else {
+                Issue.record("A missing or explicitly unavailable login must refuse")
+                continue
+            }
+            #expect(message.contains(reason))
+        }
     }
 }
 
@@ -165,7 +141,7 @@ import Testing
         #expect(try RemoteRuntimeInstaller.currentPointerTarget(
             fromProbe: Data("versions/4.3.1-0123abcd\n".utf8)) == "versions/4.3.1-0123abcd")
         #expect(try RemoteRuntimeInstaller.currentPointerTarget(fromProbe: Data()) == nil)
-        for unsafe in ["current", "versions/a/b", "versions/../x", "/abs/versions/x"] {
+        for unsafe in ["current", "versions/a/b", "versions/../x", "versions/..", "/abs/versions/x"] {
             #expect(throws: SSHConnectionError.self) {
                 try RemoteRuntimeInstaller.currentPointerTarget(fromProbe: Data(unsafe.utf8))
             }
@@ -200,63 +176,39 @@ import Testing
                 == "That connection no longer exists; nothing was installed.")
     }
 
-    @Test func onlyConnectionFailuresTriggerRemoteReadReconnect() {
-        #expect(isRecoverableRemoteTransportFailure(
-            URLError(.cannotConnectToHost)))
-        #expect(isRecoverableRemoteTransportFailure(
-            URLError(.networkConnectionLost)))
-        #expect(isRecoverableRemoteTransportFailure(
-            URLError(.timedOut)))
-
-        #expect(!isRecoverableRemoteTransportFailure(
-            URLError(.cancelled)))
-        #expect(!isRecoverableRemoteTransportFailure(
-            GatewayError.http(status: 404, body: "")))
-        #expect(!isRecoverableRemoteTransportFailure(
-            GatewayError.decoding("bad payload")))
+    @MainActor @Test func onlyConnectionFailuresSuggestRemoteReconnect() {
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        for code in [URLError.Code.cannotConnectToHost, .networkConnectionLost, .timedOut] {
+            #expect(model.userMessageForRemote(URLError(code)) == "The SSH tunnel is unavailable. Reconnect the host.")
+        }
+        let other: [Error] = [URLError(.cancelled), GatewayError.http(status: 404, body: ""),
+                              GatewayError.decoding("bad payload")]
+        for error in other {
+            #expect(!model.userMessageForRemote(error).contains("Reconnect"))
+        }
     }
 
     @Test func deviceLoginReconcilesOnlyTheKnownProtocolFalseNegative() {
-        #expect(remoteDeviceLoginRecoveredFromProtocolMismatch(
-            jobState: .failed,
-            selectionReason: .protocolViolation,
-            effectiveRoute: .vendorNative,
-            effectiveSource: .nativeSession,
-            nativeSessionVerified: true,
-            harnessRoutable: true))
+        func terminal(_ state: SetupJobState = .failed,
+                      _ reason: AuthCapabilitySelectionReason = .protocolViolation,
+                      _ route: CredentialRoute = .vendorNative,
+                      _ source: AuthSourceKind = .nativeSession,
+                      verified: Bool = true, routable: Bool = true) -> RemoteDeviceLoginTerminalPresentation {
+            RemoteDeviceLoginTerminalPresentation(
+                jobState: state, selectionReason: reason, effectiveRoute: route, effectiveSource: source,
+                nativeSessionVerified: verified, harnessRoutable: routable)
+        }
+        #expect(terminal(.failed, .routeMismatch, .managedAPIKey, .apiKeyEnvironment) == .failed)
+        #expect(terminal(.failed, .routeMismatch) == .failed)
+        #expect(terminal(.failed, .protocolViolation, .managedAPIKey) == .failed)
+        #expect(terminal(.failed, .protocolViolation, .vendorNative, .apiKeyEnvironment) == .failed)
+        #expect(terminal(verified: false) == .failed)
+        #expect(terminal(routable: false) == .failed)
+        #expect(terminal(.cancelled) == .failed)
 
-        #expect(!remoteDeviceLoginRecoveredFromProtocolMismatch(
-            jobState: .failed,
-            selectionReason: .routeMismatch,
-            effectiveRoute: .managedAPIKey,
-            effectiveSource: .apiKeyEnvironment,
-            nativeSessionVerified: true,
-            harnessRoutable: true))
-        #expect(!remoteDeviceLoginRecoveredFromProtocolMismatch(
-            jobState: .failed,
-            selectionReason: .protocolViolation,
-            effectiveRoute: .vendorNative,
-            effectiveSource: .nativeSession,
-            nativeSessionVerified: false,
-            harnessRoutable: true))
-        #expect(!remoteDeviceLoginRecoveredFromProtocolMismatch(
-            jobState: .cancelled,
-            selectionReason: .protocolViolation,
-            effectiveRoute: .vendorNative,
-            effectiveSource: .nativeSession,
-            nativeSessionVerified: true,
-            harnessRoutable: true))
-
-        let recovered = RemoteDeviceLoginTerminalPresentation(
-            jobState: .failed,
-            selectionReason: .protocolViolation,
-            effectiveRoute: .vendorNative,
-            effectiveSource: .nativeSession,
-            nativeSessionVerified: true,
-            harnessRoutable: true)
+        let recovered = terminal()
         #expect(recovered == .readyWithWarning)
         #expect(recovered.label == "Signed in; setup check failed")
-        #expect(recovered.label != "Login verified")
 
         #expect(RemoteDeviceLoginTerminalPresentation(
             jobState: .succeeded,
@@ -280,32 +232,49 @@ import Testing
         #expect(ended(nil) == .failed)
     }
 
-    @Test func profileReadinessUsesTheExactProfile() throws {
-        let entry = try JSONDecoder().decode(
-            CredentialProfileEntry.self,
-            from: Data(#"{"profile":{"profile_id":"work","harness_id":"codex","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}}"#.utf8))
-        #expect(RemoteNativeLoginReadiness.profile(entry) == .init(
-            nativeSessionVerified: true, harnessRoutable: true))
-
-        let failed = try JSONDecoder().decode(
-            CredentialProfileEntry.self,
-            from: Data(#"{"profile":{"profile_id":"work","harness_id":"codex","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"failed","detail":"wrong account","last_verified_at":null}}"#.utf8))
-        #expect(RemoteNativeLoginReadiness.profile(failed) == .init(
-            nativeSessionVerified: false, harnessRoutable: false))
+    @MainActor @Test func profileReadinessUsesTheExactProfile() async throws {
+        let good = #"{"profile":{"profile_id":"work","harness_id":"codex","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}}"#
+        let failed = #"{"profile":{"profile_id":"work","harness_id":"codex","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"failed","detail":"wrong account","last_verified_at":null}}"#
+        let otherProfile = good.replacingOccurrences(of: "work", with: "personal")
+        let otherHarness = good.replacingOccurrences(of: "codex", with: "claude")
+        let fixture = ResourceAppFixture()
+        let connection = RemoteConnection(id: UUID(), sshAlias: "build-box")
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        model.remoteConnections = [connection]
+        model.remoteClients[connection.locationID] = fixture.gateway()
+        defer { model.cancelRemoteStreams(connection.locationID) }
+        func load(_ work: String, harness: String = "codex") async throws -> RemoteNativeLoginReadiness {
+            fixture.handler = { request in
+                guard request.url.path == "/v2/credential-profiles" else { return (404, Data()) }
+                let body = """
+                {"profiles":[\(otherProfile),\(otherHarness),\(work)],"harnesses":[],
+                 "git":{"status":"available","version":"fixture","detail":null,"remediation":null},
+                 "quotaEventCursor":"fixture","quota":{"snapshots":[],"absences":[],"refreshed_at":null}}
+                """
+                return (200, Data(body.utf8))
+            }
+            let actual = await model.refreshRemoteNativeLoginReadiness(
+                connectionID: connection.id, harnessID: harness, profileID: "work")
+            return try #require(actual)
+        }
+        let disabled = good.replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#)
+        #expect(try await load(good) == .init(nativeSessionVerified: true, harnessRoutable: true))
+        #expect(try await load(disabled) == .init(nativeSessionVerified: true, harnessRoutable: false))
+        let rejected = try await load(failed)
+        #expect(rejected == .init(nativeSessionVerified: false, harnessRoutable: false))
+        #expect(model.remoteConnectionMessages[connection.id] == "wrong account")
 
         // #793: the job's exact account, refreshed once it ended, keeps its refusal in the
         // Accounts row's words beside the job's own outcome, the vendor's sentence once.
-        let refused = try JSONDecoder().decode(
-            CredentialProfileEntry.self,
-            from: Data(#"{"profile":{"profile_id":"work","harness_id":"agy","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location","detail":"Not available in your location.","last_verified_at":null}}"#.utf8))
-        let readiness = RemoteNativeLoginReadiness.profile(refused, place: "through build-box")
+        let refused = #"{"profile":{"profile_id":"work","harness_id":"agy","display_name":"Work","credential_kind":"config_dir_login","enabled":true},"status":{"availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location","detail":"Not available in your location.","last_verified_at":null}}"#
+        let readiness = try await load(refused, harness: "agy")
         #expect(!readiness.nativeSessionVerified && !readiness.harnessRoutable)
         #expect(readiness.refusal?.line(beside: "agy login exited with code 1")
             == "Signed in — not available through build-box. Not available in your location.")
         #expect(readiness.refusal?.line(beside: "agy: Not available in your location.")
             == "Signed in — not available through build-box")
         // Any other failure, and a harness-level readiness, carries none.
-        #expect(RemoteNativeLoginReadiness.profile(failed).refusal == nil)
+        #expect(rejected.refusal == nil)
         #expect(RemoteNativeLoginReadiness(nativeSessionVerified: false, harnessRoutable: false)
             .refusal == nil)
     }
@@ -318,11 +287,12 @@ import Testing
         }
         let refused = try readiness(#"{"availability":"available","verification":"failed","verification_source":"vendor","verification_reason":"unsupported_location","detail":"Not available in your location.","last_verified_at":null}"#)
         let rejected = try readiness(#"{"availability":"unavailable","verification":"failed","verification_source":"vendor","detail":"authentication required","last_verified_at":null}"#)
-        func ended(_ readiness: RemoteNativeLoginReadiness?, exitCode: Int? = 1)
+        func ended(_ readiness: RemoteNativeLoginReadiness?, exitCode: Int? = 1,
+                   reason: SetupJobOutcomeReason = .commandFailed)
             -> RemoteDeviceLoginTerminalPresentation {
             RemoteDeviceLoginTerminalPresentation(job: SetupJob(
                 jobId: "setup-work", harness: .agy, action: .login, state: .failed, phase: .completed,
-                outcome: SetupJobOutcome(reason: .commandFailed, exitCode: exitCode),
+                outcome: SetupJobOutcome(reason: reason, exitCode: exitCode),
                 message: "agy login exited with code 1", createdAt: "2026-12-12T10:00:00Z",
                 profileId: "work"), readiness: readiness)
         }
@@ -333,6 +303,7 @@ import Testing
         #expect(ended(refused).label == "Failed (exit 1)")
         #expect(ended(refused).systemImage == "xmark.circle")
         #expect(ended(refused, exitCode: nil).label == "Failed (command failed)")
+        #expect(ended(refused, exitCode: 0, reason: .authNotReady) == .notReady)
         // Without that refusal (another failure, or no readiness yet) it is a failed login.
         #expect(rejected.refusal == nil)
         #expect(ended(rejected) == .failed && ended(rejected).label == "Login failed")

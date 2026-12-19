@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, join, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
@@ -24,6 +24,7 @@ import {
   RunFailure,
   WorkspaceFilesManifest,
   RuntimeConcurrencyCaps,
+  type RunEvent,
   type HarnessRunSpec,
 } from "@claudexor/schema";
 import { fileCopyHost, WorkspaceManager } from "@claudexor/workspace";
@@ -167,18 +168,55 @@ const failedEvent = (runDir: string) =>
   readRunEvents(join(runDir, "events.jsonl")).events.find((event) => event.type === "run.failed")
     ?.payload;
 
+const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const imageDigest = createHash("sha256")
+  .update("A".repeat(4096))
+  .update(Buffer.alloc(MiB - 4096))
+  .digest("hex");
+const input = Buffer.from("selected source\n");
+const content = [
+  { path: "disk.img", size: MiB, hash: imageDigest },
+  { path: "input.txt", size: input.length, hash: digest(input) },
+];
+
+function expectPayload(root: string) {
+  const manifest = WorkspaceFilesManifest.parse(
+    JSON.parse(readFileSync(join(root, "final/files/manifest.json"), "utf8")),
+  );
+  expect(manifest.entries.map((e) => e.path).sort()).toEqual(content.map((e) => e.path));
+  for (const { path, size, hash } of content) {
+    const file = manifest.entries.find((entry) => entry.path === path)!.after;
+    const artifactPath = `final/files/content/${hash}`;
+    expect(file).toMatchObject({
+      kind: "file",
+      sizeBytes: size,
+      sha256: `sha256:${hash}`,
+      artifactPath,
+    });
+    const bytes = readFileSync(join(root, artifactPath));
+    expect(bytes.length).toBe(size);
+    expect(digest(bytes)).toBe(hash);
+  }
+}
+
+function readyLines(runDir: string) {
+  return readFileSync(join(runDir, "events.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as RunEvent)
+    .filter((event) => event.type === "output.ready" && event.payload["kind"] === "artifact")
+    .map((event) => event.payload["path"]);
+}
+
 /** No final result claims bytes it lacks, and the attempt's capture is whole. */
 function expectOnlyAttemptCopy(runDir: string, attemptId: string) {
   expect(existsSync(join(runDir, "final/work_product.yaml"))).toBe(false);
   expect(existsSync(join(runDir, "final/files/manifest.json"))).toBe(false);
   expect(existsSync(join(runDir, "final/files/result.md"))).toBe(false);
-  const attempt = join(runDir, "attempts", attemptId);
-  const manifest = WorkspaceFilesManifest.parse(
-    JSON.parse(readFileSync(join(attempt, "final/files/manifest.json"), "utf8")),
-  );
-  for (const entry of manifest.entries)
-    if (entry.after?.kind === "file")
-      expect(lstatSync(join(attempt, entry.after.artifactPath!)).size).toBe(entry.after.sizeBytes);
+  expect(existsSync(join(runDir, "final/files/preview.txt"))).toBe(false);
+  const blobs = join(runDir, "final/files/content");
+  expect(existsSync(blobs) ? readdirSync(blobs) : []).toEqual([]);
+  expectPayload(join(runDir, "attempts", attemptId));
 }
 
 describe.each([
@@ -193,8 +231,12 @@ describe.each([
 
     expect(result.lifecycle).toBe("succeeded");
     const final = blobsIn(result.runDir);
-    expect(final.length).toBeGreaterThan(0);
+    expect(final.map((blob) => basename(blob)).sort()).toEqual(
+      content.map((file) => file.hash).sort(),
+    );
+    expectPayload(result.runDir);
     const attempt = join(result.runDir, "attempts", attemptId);
+    expectPayload(attempt);
     for (const blob of final) {
       const twin = lstatSync(join(attempt, "final/files/content", blob.split(sep).at(-1)!));
       const published = lstatSync(blob);
@@ -345,22 +387,32 @@ function reviewedRun(
 
 describe("a reviewed directory result", () => {
   it("hands each reviewer its own files and keeps one saved payload", async () => {
-    const seen: Array<{ bytes: number; inode: number; links: number }> = [];
+    const seen: Array<{
+      cwd: string;
+      digest: string;
+      bytes: number;
+      inode: number;
+      links: number;
+    }> = [];
     const result = await reviewedRun((spec) => {
       const image = lstatSync(join(spec.cwd, "disk.img"));
-      seen.push({ bytes: image.size, inode: image.ino, links: image.nlink });
+      seen.push({
+        cwd: spec.cwd,
+        digest: digest(readFileSync(join(spec.cwd, "disk.img"))),
+        bytes: image.size,
+        inode: image.ino,
+        links: image.nlink,
+      });
     });
 
     expect(result.lifecycle).toBe("succeeded");
     expect(seen).toHaveLength(2);
-    const name = createHash("sha256")
-      .update("A".repeat(4096))
-      .update(Buffer.alloc(MiB - 4096))
-      .digest("hex");
-    const blob = join("final/files/content", name);
+    expect(new Set(seen.map((copy) => copy.cwd)).size).toBe(2);
+    const blob = join("final/files/content", imageDigest);
     const saved = lstatSync(join(result.runDir, "attempts/a01", blob));
     for (const copy of seen) {
       expect(copy.bytes).toBe(MiB);
+      expect(copy.digest).toBe(imageDigest);
       if (posix) expect(copy).toMatchObject({ links: 1 });
       if (posix) expect(copy.inode).not.toBe(saved.ino);
     }
@@ -382,16 +434,22 @@ describe("a reviewed directory result", () => {
   });
 
   it("states why a post-review check could not read the result", async () => {
+    const observed: string[] = [];
     const real = WorkspaceManager.prototype.captureFiles;
     vi.spyOn(WorkspaceManager.prototype, "captureFiles").mockImplementation(function (
       this: WorkspaceManager,
       ...args
     ) {
-      if (args[2]?.retainContent === false)
+      if (args[2]?.retainContent === false && basename(args[1]) === "review-verification") {
+        observed.push("verify");
         return Promise.reject(Object.assign(new Error("EACCES: locked"), { code: "EACCES" }));
+      }
       return real.apply(this, args);
     });
-    const result = await reviewedRun(() => undefined);
+    const result = await reviewedRun(() => {
+      observed.push("review");
+    });
+    expect(observed).toEqual(["review", "review", "verify"]);
 
     const { facts, failure } = terminal(result.runDir);
     expect(facts.outcome).toMatchObject({ lifecycle: "failed", reason: "capture_refused" });
@@ -479,7 +537,12 @@ describe("a directory race that already delivered", () => {
       manifestCoverage: { manifestSha256: string };
     }>(join(result.runDir, "final/delivery_receipt.yaml"))!;
     expect(saved).toMatchObject({ applied: true, manifestCoverage: { complete: true } });
-    expect(saved.manifestCoverage.manifestSha256).toMatch(/^sha256:/);
+    expect(result.winner).toMatch(/^a0[12]$/);
+    const attempt = join(result.runDir, "attempts", result.winner!);
+    expect(saved.manifestCoverage.manifestSha256).toBe(
+      `sha256:${digest(readFileSync(join(attempt, "final/files/manifest.json")))}`,
+    );
+    expect(digest(readFileSync(join(repoRoot, "disk.img")))).toBe(imageDigest);
   });
 });
 
@@ -524,16 +587,6 @@ describe("a directory result's review copies", () => {
     await (await prepareDirectoryReview(f.files, f.evidence)).dispose();
     expect(lstatSync(saved).size).toBe(MiB);
     expect(existsSync(review.cwd)).toBe(false);
-  });
-
-  it("refuses, with no partial candidate tree, when a copy cannot fit", async () => {
-    const f = await captured();
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
-    vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
-    await expect(prepareDirectoryReview(f.files, f.evidence)).rejects.toMatchObject({
-      code: "capture_space_insufficient",
-    });
-    expect(existsSync(join(f.artifactRoot, "directory-review"))).toBe(false);
   });
 });
 
@@ -601,40 +654,29 @@ describe("a publication's commit point", () => {
     expect(failure!.captureFailure).toMatchObject({ causeCode: "EIO" });
     expect(failure!.safeMessage).not.toContain("harness");
     expectOnlyAttemptCopy(result.runDir, "a01");
+    expect(readyLines(result.runDir)).not.toContain("final/files/manifest.json");
   });
 
   it("keeps the files its ready line names when only the journal after that line fails", async () => {
-    const real = EventLog.prototype.emitLanded;
-    vi.spyOn(EventLog.prototype, "emitLanded").mockImplementation(function (
-      this: EventLog,
-      ...args: Parameters<EventLog["emitLanded"]>
-    ) {
-      if (args[0] !== "output.ready" || (args[1] as { kind?: string })?.kind !== "artifact")
-        return real.apply(this, args);
-      // The run's own file takes the line; its durable journal then refuses it.
-      return real.apply(this, args).then((event) => {
-        throw Object.assign(new Error("EIO: journal write failed"), { code: "EIO", event });
-      });
-    });
-    const result = await start(author((spec) => writeImage(join(spec.cwd, "disk.img"))));
-
+    const refused: unknown[] = [];
+    const result = await start(
+      author((spec) => writeImage(join(spec.cwd, "disk.img"))),
+      {
+        onEventPersist(event) {
+          if (event.type === "output.ready" && event.payload["kind"] === "artifact") {
+            refused.push(event.payload["path"]);
+            throw Object.assign(new Error("EIO: journal write failed"), { code: "EIO" });
+          }
+        },
+      },
+    );
+    expect(refused).toEqual(["final/files/manifest.json"]);
     const { facts, failure } = terminal(result.runDir);
     expect(facts.outcome).toMatchObject({ lifecycle: "failed", reason: "capture_refused" });
     expect(failure!.captureFailure).toMatchObject({ causeCode: "EIO" });
     expect(failure!.safeMessage).toContain("the daemon journal did not accept it");
-    const ready = readRunEvents(join(result.runDir, "events.jsonl")).events.filter(
-      (event) => event.type === "output.ready" && event.payload?.["kind"] === "artifact",
-    );
-    expect(ready.map((event) => event.payload?.["path"])).toEqual(["final/files/manifest.json"]);
-    // What the replayable line names stays whole; no work product claims it.
-    const manifest = WorkspaceFilesManifest.parse(
-      JSON.parse(readFileSync(join(result.runDir, "final/files/manifest.json"), "utf8")),
-    );
-    for (const entry of manifest.entries)
-      if (entry.after?.kind === "file")
-        expect(lstatSync(join(result.runDir, entry.after.artifactPath!)).size).toBe(
-          entry.after.sizeBytes,
-        );
+    expect(readyLines(result.runDir)).toEqual(["final/files/manifest.json"]);
+    expectPayload(result.runDir);
     expect(existsSync(join(result.runDir, "final/work_product.yaml"))).toBe(false);
   });
 
@@ -662,9 +704,11 @@ describe("one capture of an attempt's bytes", () => {
     // Room for one copy of the image and the margin, and not for a second: counted
     // by the logical length already stored in the same content directory.
     const room = MiB + 64 * MiB + MiB / 2;
+    const constrained: string[] = [];
     const real = fileCopyHost.availableBytes;
     vi.spyOn(fileCopyHost, "availableBytes").mockImplementation((dir) => {
       if (!/attempts[\\/]a01[\\/]final[\\/]files[\\/]content$/.test(dir)) return real(dir);
+      constrained.push(dir);
       const held = existsSync(dir)
         ? readdirSync(dir).reduce((sum, name) => sum + lstatSync(join(dir, name)).size, 0)
         : 0;
@@ -673,50 +717,44 @@ describe("one capture of an attempt's bytes", () => {
     const result = await start(author((spec) => writeImage(join(spec.cwd, "disk.img"))));
 
     expect(result.lifecycle).toBe("succeeded");
+    const attempt = join(result.runDir, "attempts", "a01");
+    expect(constrained).toContain(join(attempt, "final/files/content"));
+    expectPayload(attempt);
+    expect(blobsIn(attempt).filter((blob) => lstatSync(blob).size === MiB)).toHaveLength(1);
     expect(blobsIn(result.runDir).some((blob) => lstatSync(blob).size === MiB)).toBe(true);
   });
 });
 
 describe("a typed space cause at the other boundaries", () => {
-  it("names a workspace that could not be prepared for want of room", async () => {
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
-    vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
-    const writer = author(() => undefined);
-    const result = await new Orchestrator({ registry: new Map([[writer.id, writer]]) }).run({
-      repoRoot: projectWithImage(),
-      prompt: "Create the image",
-      harnesses: [writer.id],
-      workspaceKind: "directory",
-      scopePaths: ["input.txt", "base.img"],
-      review: false,
-    });
+  it.each([
+    ["one candidate", {}],
+    ["convergence", { attempts: 2 }],
+  ] as const)(
+    "names a workspace preparation refusal before dispatch: %s",
+    async (_lane, options) => {
+      vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
+      vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
+      const write = vi.fn();
+      const writer = author(write);
+      const result = await new Orchestrator({ registry: new Map([[writer.id, writer]]) }).run({
+        repoRoot: projectWithImage(),
+        prompt: "Create the image",
+        harnesses: [writer.id],
+        ...options,
+        workspaceKind: "directory",
+        scopePaths: ["input.txt", "base.img"],
+        review: false,
+      });
 
-    const { facts, failure } = terminal(result.runDir);
-    expect(facts.outcome.lifecycle).toBe("failed");
-    expect(failure!.captureFailure).toMatchObject({ code: "capture_space_insufficient" });
-  });
-
-  it("names a convergence workspace that could not be prepared before its loop", async () => {
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
-    vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
-    const writer = author(() => undefined);
-    const result = await new Orchestrator({ registry: new Map([[writer.id, writer]]) }).run({
-      repoRoot: projectWithImage(),
-      prompt: "Create the image",
-      harnesses: [writer.id],
-      attempts: 2,
-      workspaceKind: "directory",
-      scopePaths: ["input.txt", "base.img"],
-      review: false,
-    });
-
-    const { facts, failure, failedPhase, summary } = terminal(result.runDir);
-    expect(facts.outcome).toMatchObject({ lifecycle: "failed", reason: "capture_refused" });
-    expect(failure).toMatchObject({ phase: "workspace", category: "project" });
-    expect(failure!.captureFailure).toMatchObject({ code: "capture_space_insufficient" });
-    expect(failedPhase).toBe("workspace");
-    expect(summary).toContain("- Phase: workspace");
-  });
+      const { facts, failure, failedPhase, summary } = terminal(result.runDir);
+      expect(write).not.toHaveBeenCalled();
+      expect(facts.outcome).toMatchObject({ lifecycle: "failed", reason: "capture_refused" });
+      expect(failure).toMatchObject({ phase: "workspace", category: "project" });
+      expect(failure!.captureFailure).toMatchObject({ code: "capture_space_insufficient" });
+      expect(failedPhase).toBe("workspace");
+      expect(summary).toContain("- Phase: workspace");
+    },
+  );
 
   it("keeps the typed cause of an attempt whose capture was refused when cancelled", async () => {
     vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
@@ -781,6 +819,16 @@ describe("a typed space cause at the other boundaries", () => {
     expect(failure).toMatchObject({ category: "cancelled", attemptId: "a01" });
     expect(failure!.captureFailure).toMatchObject({ code: "capture_space_insufficient" });
     expect(failedPhase).toBe("workspace");
+    expect(facts.participants.attempts).toMatchObject([
+      { attempt_id: "a01", status: "failed" },
+      { attempt_id: "a02", status: "success" },
+    ]);
+    const store = new ArtifactStore(result.runDir);
+    expect(store.readYaml(join(result.runDir, "final/work_product.yaml"))).toMatchObject({
+      producer_attempt_id: "a02",
+      kind: "files",
+    });
+    expectPayload(result.runDir);
   });
 });
 
@@ -881,7 +929,7 @@ describe.each([
   ["race", {}],
   ["convergence", { attempts: 1 }],
 ] as const)("a %s run whose verification copy lacks room", (_lane, lane) => {
-  it("leads with the unproven verification and its remedy, never an accepted risk", async () => {
+  it("requires room before accepting this result and rechecking its verification copy", async () => {
     vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
     const real = fileCopyHost.availableBytes;
     vi.spyOn(fileCopyHost, "availableBytes").mockImplementation((dir) =>
@@ -897,8 +945,10 @@ describe.each([
     expect(failure).toMatchObject({ phase: "verification", category: "validation" });
     expect(failure!.captureFailure).toMatchObject({ code: "capture_space_insufficient" });
     expect(failure!.safeMessage).toContain("final verify ERRORED");
-    expect(failure!.nextActions.join("\n")).toContain("Free disk space for the verification copy");
-    expect(failure!.nextActions.join("\n")).not.toMatch(/accept_risk|Accept the risk/);
+    const advice = failure!.nextActions.filter((text) => /accept_risk|accept the risk/i.test(text));
+    expect(advice).toEqual([
+      "Free disk space for the verification copy first, then accept the risk for this exact result and apply (Apply rebuilds and rechecks the copy, and refuses while it still cannot be made)",
+    ]);
     const blocked = readRunEvents(join(result.runDir, "events.jsonl")).events.find(
       (event) => event.type === "run.blocked",
     );

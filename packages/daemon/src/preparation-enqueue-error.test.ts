@@ -13,7 +13,8 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
 import type { CaptureResult, CaptureTermination } from "@claudexor/core";
 
 let cut: ((args: string[]) => Promise<CaptureResult> | undefined) | null = null;
@@ -42,11 +43,14 @@ type JobRecord = import("./server.js").JobRecord;
 
 const closes: Array<() => Promise<void> | void> = [];
 const dirs: string[] = [];
-afterEach(async () => {
+afterEachClosed(async () => {
   cut = null;
+  const owned = dirs.splice(0);
   for (const close of closes.splice(0).reverse()) await close();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-}, 0);
+  return () => {
+    for (const dir of owned) rmSync(dir, { recursive: true, force: true });
+  };
+});
 function temp(prefix: string): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   dirs.push(dir);

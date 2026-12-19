@@ -39,6 +39,8 @@ import ClaudexorKit
         #expect(AuthSheetPresentation.shouldAutoStartLogin(
             requested: true, consumed: false, lifecycle: idle, targetVerified: false))
         #expect(!AuthSheetPresentation.shouldAutoStartLogin(
+            requested: false, consumed: false, lifecycle: idle, targetVerified: false))
+        #expect(!AuthSheetPresentation.shouldAutoStartLogin(
             requested: true, consumed: false, lifecycle: unknown, targetVerified: false))
         #expect(!AuthSheetPresentation.shouldAutoStartLogin(
             requested: true, consumed: true, lifecycle: idle, targetVerified: false))
@@ -77,18 +79,14 @@ import ClaudexorKit
         let run = AppModel.liveTask(from: summary)
         #expect(run.mode == .maxAttempts)
         #expect(run.n == 1)
-        #expect(line(
-            run.phase,
-            harnesses: run.harnesses,
-            n: run.n,
-            isRace: run.mode == .bestOfN
-        ).identity == nil)
+        #expect(TurnPresentation.statusLine(for: run).identity == nil)
     }
 
     @Test func quietTerminalsKeepAQuietStateWordAndNoChip() {
         #expect(line(.succeeded).stateWord == RunPhase.succeeded.label)
         #expect(attention(.succeeded) == nil)
-        #expect(line(.cancelled).stateWord == RunPhase.cancelled.label)
+        #expect(line(.cancelled).stateWord == "Cancelled")
+        #expect(RunPhase.cancelled.tone == .neutral)
         #expect(line(.cancelled, reason: "user_cancelled").stateWord == "Cancelled")
         #expect(line(.cancelled, reason: "wall_clock_exceeded").stateWord == "Time limit reached")
         #expect(attention(.cancelled) == nil)
@@ -170,16 +168,17 @@ import ClaudexorKit
     }
 
     @Test func failuresAndRunningToolsNeverGroupAndBreakRuns() {
-        let failed = TranscriptBlock.tool(
-            id: "f", ToolBlock(name: "Read", kind: "file", status: .error, detail: "boom", exitCode: 1))
-        let rows = TranscriptPresentation.rows([
-            ok("1", "Read"), ok("2", "Read"), failed, ok("3", "Read"), ok("4", "Read"),
-        ])
-        // The failure splits the run: 2 + 2 stay under the threshold, and the
-        // failed row stands alone with its status intact.
-        #expect(rows.count == 5)
-        if case .tool(_, let tool) = rows[2] { #expect(tool.status == .error) }
-        else { Issue.record("failed tool must stand alone") }
+        for tool in [
+            ToolBlock(name: "Read", kind: "file", status: .error, detail: "boom", exitCode: 1),
+            ToolBlock(name: "Read", kind: "file", status: .running),
+        ] {
+            let rows = TranscriptPresentation.rows([
+                ok("1", "Read"), ok("2", "Read"), .tool(id: "f", tool), ok("3", "Read"), ok("4", "Read"),
+            ])
+            // Two pairs below the threshold, separated by the actual non-success.
+            #expect(rows.count == 5)
+            #expect(rows.dropFirst(2).first == .tool(id: "f", tool))
+        }
     }
 
     @Test func poorStreamsDegradeHonestly() {
@@ -250,12 +249,14 @@ import ClaudexorKit
         #expect(codex.vendor == "Codex")
         #expect(codex.offersBrowserCallback)
 
-        for (harness, vendor) in [(SetupHarness.claude, "Claude"), (.cursor, "Cursor")] {
+        for harness in SetupHarness.allCases {
+            let card = AuthSheetPresentation.loginDisclosureCard(harness: harness)
+            #expect(!card.vendor.isEmpty && card.vendor != harness.rawValue)
+        }
+        for (harness, vendor) in [(SetupHarness.claude, "Claude"), (.cursor, "Cursor"), (.agy, "Antigravity")] {
             let card = AuthSheetPresentation.loginDisclosureCard(harness: harness)
             #expect(card.vendor == vendor)
             #expect(card.vendor != "OpenAI")
-            // The browser-callback flow is a codex app-server selector; there
-            // is nothing for a terminal login to switch to.
             #expect(!card.offersBrowserCallback)
         }
     }
@@ -279,6 +280,7 @@ import ClaudexorKit
         // Lapsed wins over a filled field AND over an in-flight submission.
         for (isSending, field) in [(false, "PASTE-42"), (true, "PASTE-42"), (false, "")] {
             let lapsed = Availability(windowLapsed: true, sending: isSending, codeField: field)
+            #expect(!lapsed.enabled)
             #expect(lapsed.blockedReason == .windowLapsed)
             #expect(lapsed.help.contains("new link"))
         }
@@ -431,6 +433,8 @@ import ClaudexorKit
         // Unknown process state resolves before anything else.
         #expect(cta(streamLost: true) == .reconnect)
         #expect(cta(blocksReplacement: true) == .reconnect)
+        #expect(cta(streamLost: true, jobActive: true) == .reconnect)
+        #expect(cta(jobActive: true, blocksReplacement: true) == .reconnect)
         // An active job means the primary thing is already happening.
         #expect(cta(jobActive: true) == .done)
         // Healthy sheet: closing is the only primary act.
@@ -508,31 +512,20 @@ import ClaudexorKit
             profileId: profileId)
     }
 
-    @Test func deviceAuthUnsupportedExposesTheTerminalFallbackAction() throws {
-        let job = try fallbackJob(harness: .codex, state: .notSupported, errorCode: .deviceAuthUnsupported)
-        // Not a dead-end label: the state yields a first-class native action.
-        #expect(AuthSheetPresentation.deviceAuthFallback(job: job) == .terminalLogin)
-    }
-
-    @Test func deviceAuthFallbackRequiresKnownDarwinEngine() throws {
-        for platform in ["linux", nil] {
-            let job = try fallbackJob(harness: .codex, state: .notSupported,
-                                      errorCode: .deviceAuthUnsupported, enginePlatform: platform)
-            #expect(AuthSheetPresentation.deviceAuthFallback(job: job) == nil)
-        }
-    }
-
-    @Test func notSupportedWithoutTheTypedCodeHasNoFallbackAction() throws {
-        // e.g. vendor not installed — no device_auth_unsupported receipt, so the
-        // Terminal-fallback action is not claimed.
-        let job = try fallbackJob(harness: .codex, state: .notSupported, errorCode: nil)
-        #expect(AuthSheetPresentation.deviceAuthFallback(job: job) == nil)
-    }
-
-    @Test func deviceAuthFallbackIsCodexOnlyAndNotSupportedOnly() throws {
-        #expect(AuthSheetPresentation.deviceAuthFallback(
-            job: try fallbackJob(harness: .claude, state: .notSupported, errorCode: .deviceAuthUnsupported)) == nil)
-        #expect(AuthSheetPresentation.deviceAuthFallback(
-            job: try fallbackJob(harness: .codex, state: .failed, errorCode: .deviceAuthUnsupported)) == nil)
+    @Test(arguments: [
+        (.codex, .notSupported, .deviceAuthUnsupported, "darwin", .terminalLogin),
+        (.codex, .notSupported, .deviceAuthUnsupported, "linux", nil),
+        (.codex, .notSupported, .deviceAuthUnsupported, nil, nil),
+        (.codex, .notSupported, nil, "darwin", nil),
+        (.codex, .notSupported, .terminalTransportUnsupported, "darwin", nil),
+        (.claude, .notSupported, .deviceAuthUnsupported, "darwin", nil),
+        (.codex, .failed, .deviceAuthUnsupported, "darwin", nil),
+    ] as [(SetupHarness, SetupJobState, SetupNativeCommandErrorCode?, String?, AuthSheetPresentation.DeviceAuthFallback?)])
+    func terminalLoginFallbackRequiresUnsupportedDeviceAuthOnDarwin(
+        harness: SetupHarness, state: SetupJobState, error: SetupNativeCommandErrorCode?,
+        platform: String?, expected: AuthSheetPresentation.DeviceAuthFallback?
+    ) throws {
+        let job = try fallbackJob(harness: harness, state: state, errorCode: error, enginePlatform: platform)
+        #expect(AuthSheetPresentation.deviceAuthFallback(job: job) == expected)
     }
 }

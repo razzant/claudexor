@@ -1,37 +1,20 @@
 /** Historical replay/file contract against the sealed legacy reference.
  * SQL serving behavior is covered by store/thread-contract.test.ts. */
-import { mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
+import { threadJournal } from "./store/test-support/thread-journal.js";
+import type { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   ThreadStore,
   type ThreadHeadPingSink,
 } from "./store/test-support/fixtures/legacy/daemon/threads.js";
-import { rmSync as __rmSyncReap } from "node:fs";
-import { afterAll as __afterAllReap } from "vitest";
-
-// W-h: reap every temp dir this suite creates so the gate stops leaking tmpdirs.
-const __reapDirs: string[] = [];
-function reapMk(...args: Parameters<typeof mkdtempSync>): string {
-  const dir = mkdtempSync(...args);
-  __reapDirs.push(dir);
-  return dir;
-}
-__afterAllReap(() => {
-  for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
-}, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-
-function store(): { root: string; journal: DurableJournal; s: ThreadStore } {
-  const root = realpathSync(reapMk(join(tmpdir(), "claudexor-threads-")));
-  const journal = new DurableJournal({ rootDir: root, partition: "global" });
+function store() {
+  const { root, journal } = threadJournal();
   return { root, journal, s: new ThreadStore(journal) };
 }
 
 function reload(root: string, journal: DurableJournal): ThreadStore {
   journal.close();
-  return new ThreadStore(new DurableJournal({ rootDir: root, partition: "global" }));
+  return new ThreadStore(threadJournal({ root }).journal);
 }
 
 describe("ThreadStore", () => {
@@ -44,24 +27,6 @@ describe("ThreadStore", () => {
     expect(proj.mode).toBe("agent");
     const iso = s.createThread({ repoRoot: "/tmp/proj", workspace: "isolated" });
     expect(iso.workspace.mode).toBe("isolated");
-  });
-
-  it("deduplicates thread creation by request and preserves the key across restart", () => {
-    const { root, journal, s } = store();
-    const input = {
-      repoRoot: "/tmp/proj",
-      idempotency: { key: "thread-1", client: "test", request: { root: "/tmp/proj" } },
-    };
-    const first = s.createThread(input);
-    expect(s.createThread(input).id).toBe(first.id);
-    expect(() =>
-      s.createThread({
-        ...input,
-        idempotency: { key: "thread-1", client: "test", request: { root: "/tmp/other" } },
-      }),
-    ).toThrow(/different request/);
-    const reloaded = reload(root, journal);
-    expect(reloaded.createThread(input).id).toBe(first.id);
   });
 
   it("createTurn (run_id=null) then bindTurnRun is the single writer of run lineage", () => {
@@ -126,11 +91,14 @@ describe("ThreadStore", () => {
     });
     expect(reloaded.resumeMap(thread.id)).toEqual({});
     expect(reloaded.resumeMap(thread.id, "work")).toEqual({});
-    expect(reloaded.sessionsForThread(thread.id)).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ state: "stale", native_session_id: null, resume_kind: "none" }),
-        expect.objectContaining({ state: "stale", native_session_id: null, resume_kind: "none" }),
-      ]),
+    const sessions = reloaded.sessionsForThread(thread.id);
+    expect(sessions).toHaveLength(2);
+    const stale = { state: "stale", native_session_id: null, resume_kind: "none" };
+    expect(sessions).toContainEqual(
+      expect.objectContaining({ ...stale, harness_id: "claude", profile_id: null }),
+    );
+    expect(sessions).toContainEqual(
+      expect.objectContaining({ ...stale, harness_id: "codex", profile_id: "work" }),
     );
   });
 
@@ -218,21 +186,15 @@ describe("ThreadStore", () => {
     reloadedStore.bindTurnRun(turn.id, "run-retry");
     expect(reloadedStore.getTurn(turn.id)?.enqueue_error).toBeNull();
     expect(reloadedStore.getTurn(turn.id)?.run_id).toBe("run-retry");
-  });
-
-  it("setTurnEnqueueError is a no-op once a run is bound (late failure reports belong to the run)", () => {
-    const { s } = store();
-    const t = s.createThread({ repoRoot: "/tmp/proj" });
-    const turn = s.createTurn(t.id, "ok work");
-    s.bindTurnRun(turn.id, "run-1");
-    s.setTurnEnqueueError(turn.id, {
+    reloadedStore.setTurnEnqueueError(turn.id, {
       message: "late refusal",
       code: null,
       retryable: true,
       required_actions: [],
       context: {},
     });
-    expect(s.getTurn(turn.id)?.enqueue_error).toBeNull();
+    expect(reloadedStore.getTurn(turn.id)?.enqueue_error).toBeNull();
+    expect(reloadedStore.getTurn(turn.id)?.run_id).toBe("run-retry");
   });
 
   it("bindTurnRun is idempotent for one run and refuses to rewrite turn history", () => {
@@ -268,68 +230,53 @@ describe("ThreadStore", () => {
     expect(s.getThread(thread.id)?.head_run_id).toBe("run-second");
   });
 
-  it("auto-titles a thread from the first prompt's first line", () => {
+  it("auto-titles from the first line on grapheme boundaries (QA-048)", () => {
     const { s } = store();
     const t = s.createThread({ repoRoot: "/tmp/proj" });
     s.createTurn(t.id, "Make a cyberpunk racing game\nwith neon tracks");
     expect(s.getThread(t.id)?.title).toBe("Make a cyberpunk racing game");
-  });
-
-  it("auto-title is grapheme-safe and never splits a surrogate pair (QA-048)", () => {
-    const { s } = store();
     // 59 ASCII + a supplementary emoji at the 60th grapheme: the old
     // .slice(0,60) kept 60 UTF-16 code units, splitting 😀 into a lone \ud83d
     // that Foundation's JSONDecoder then rejects for the whole thread list.
     const boundaryEmoji = s.createThread({ repoRoot: "/tmp/proj" });
-    const title60 = s.createTurn(boundaryEmoji.id, `${"a".repeat(59)}😀`);
-    void title60;
-    const emojiTitle = s.getThread(boundaryEmoji.id)?.title ?? "";
-    // Exactly 60 graphemes -> kept whole, no truncation, no lone surrogate.
-    expect(emojiTitle).toBe(`${"a".repeat(59)}😀`);
-    expect(emojiTitle.endsWith("😀")).toBe(true);
-    // Every string produced must be valid UTF-16 (no unpaired surrogate).
-    expect(JSON.parse(JSON.stringify(emojiTitle))).toBe(emojiTitle);
+    s.createTurn(boundaryEmoji.id, `${"a".repeat(59)}😀`);
+    expect(s.getThread(boundaryEmoji.id)?.title).toBe(`${"a".repeat(59)}😀`);
 
     // 61+ graphemes: overflow gets a deliberate ellipsis, whole graphemes only.
     const long = s.createThread({ repoRoot: "/tmp/proj" });
     s.createTurn(long.id, `${"b".repeat(59)}😀tail`);
-    const longTitle = s.getThread(long.id)?.title ?? "";
-    expect(longTitle.endsWith("…")).toBe(true);
-    expect(
-      [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(longTitle)].length,
-    ).toBe(60);
-    expect(longTitle.includes("\uD83D")).toBe(false);
+    expect(s.getThread(long.id)?.title).toBe(`${"b".repeat(59)}…`);
   });
 
-  it("updateThread renames and archives", () => {
-    const { s } = store();
-    const t = s.createThread({ repoRoot: "/tmp/proj" });
-    s.updateThread(t.id, { title: "Renamed" });
-    expect(s.getThread(t.id)?.title).toBe("Renamed");
-    s.updateThread(t.id, { state: "closed" });
-    expect(s.getThread(t.id)?.state).toBe("closed");
-  });
+  it.each([undefined, "isolated"] as const)(
+    "renames, archives and keeps a %s thread restorable for 30 days before purge",
+    (workspace) => {
+      const { root, journal, s } = store();
+      const thread = s.createThread({ repoRoot: "/tmp/proj", workspace });
+      s.updateThread(thread.id, { title: "Renamed" });
+      expect(s.getThread(thread.id)?.title).toBe("Renamed");
+      s.updateThread(thread.id, { state: "closed" });
+      expect(s.getThread(thread.id)?.state).toBe("closed");
+      s.setThreadWorktree(thread.id, "/tmp/thread-tree", "base-1");
 
-  it("keeps trashed threads restorable for 30 days and leaves a purge tombstone", () => {
-    const { root, journal, s } = store();
-    const thread = s.createThread({ repoRoot: "/tmp/proj", workspace: "isolated" });
-    s.updateThread(thread.id, { state: "closed" });
-    s.setThreadWorktree(thread.id, "/tmp/thread-tree", "base-1");
-
-    const trashed = s.trashThread(thread.id);
-    expect(trashed.state).toBe("trashed");
-    expect(trashed.pre_trash_state).toBe("closed");
-    expect(Date.parse(trashed.purge_after ?? "")).toBeGreaterThan(Date.now());
-    const restoredStore = reload(root, journal);
-    expect(restoredStore.getThread(thread.id)?.state).toBe("trashed");
-    expect(restoredStore.restoreThread(thread.id).state).toBe("closed");
-    restoredStore.trashThread(thread.id);
-    const purged = restoredStore.purgeThread(thread.id);
-    expect(purged.state).toBe("purged");
-    expect(purged.workspace.worktree_path).toBeNull();
-    expect(restoredStore.listThreads().some((item) => item.id === thread.id)).toBe(false);
-    expect(() => restoredStore.restoreThread(thread.id)).toThrow(/purged/);
-  });
+      const trashed = s.trashThread(thread.id);
+      expect(trashed.state).toBe("trashed");
+      expect(trashed.pre_trash_state).toBe("closed");
+      expect(Date.parse(trashed.purge_after!) - Date.parse(trashed.trashed_at!)).toBe(
+        30 * 86_400_000,
+      );
+      expect(Date.parse(trashed.purge_after!)).toBeGreaterThan(Date.now());
+      const restoredStore = reload(root, journal);
+      expect(restoredStore.getThread(thread.id)?.state).toBe("trashed");
+      expect(restoredStore.restoreThread(thread.id).state).toBe("closed");
+      restoredStore.trashThread(thread.id);
+      const purged = restoredStore.purgeThread(thread.id);
+      expect(purged.state).toBe("purged");
+      expect(purged.workspace.worktree_path).toBeNull();
+      expect(restoredStore.listThreads().some((item) => item.id === thread.id)).toBe(false);
+      expect(() => restoredStore.restoreThread(thread.id)).toThrow(/purged/);
+    },
+  );
 
   it("lists purged threads only on request, and a repeated purge journals nothing", () => {
     const { journal, s } = store();
@@ -411,42 +358,36 @@ describe("ThreadStore", () => {
     expect(s.getThread(t.id)?.primary_harness).toBe("claude");
   });
 
-  it("records the last observed model on a session", () => {
-    const { s } = store();
-    const t = s.createThread({ repoRoot: "/tmp/proj" });
-    s.recordSession(t.id, "codex", "vendor-sess-1", "gpt-5.5");
-    const sess = s.sessionsForThread(t.id);
-    expect(sess[0]?.native_session_id).toBe("vendor-sess-1");
-    expect(sess[0]?.last_observed_model).toBe("gpt-5.5");
-    expect(s.resumeMap(t.id)).toEqual({ codex: { sessionId: "vendor-sess-1", profileId: null } });
-  });
-
   it("thread sticky credential profile is durable and clearable (W5.4)", () => {
-    const { s } = store();
+    const { root, journal, s } = store();
     const t = s.createThread({ repoRoot: "/tmp/proj", credentialProfileId: "work" });
     expect(s.getThread(t.id)?.credential_profile_id).toBe("work");
     s.updateThread(t.id, { credentialProfileId: "personal" });
     expect(s.getThread(t.id)?.credential_profile_id).toBe("personal");
-    s.updateThread(t.id, { credentialProfileId: null });
-    expect(s.getThread(t.id)?.credential_profile_id).toBeNull();
+    const reopened = reload(root, journal);
+    expect(reopened.getThread(t.id)?.credential_profile_id).toBe("personal");
+    reopened.updateThread(t.id, { credentialProfileId: null });
+    expect(reopened.getThread(t.id)?.credential_profile_id).toBeNull();
     // An unrelated patch must not disturb the sticky profile.
-    s.updateThread(t.id, { credentialProfileId: "work" });
-    s.updateThread(t.id, { title: "renamed" });
-    expect(s.getThread(t.id)?.credential_profile_id).toBe("work");
+    reopened.updateThread(t.id, { credentialProfileId: "work" });
+    reopened.updateThread(t.id, { title: "renamed" });
+    expect(reopened.getThread(t.id)?.credential_profile_id).toBe("work");
   });
 
   it("thread sticky access is durable and clearable (D26)", () => {
-    const { s } = store();
+    const { root, journal, s } = store();
     const t = s.createThread({ repoRoot: "/tmp/proj", access: "full" });
     expect(s.getThread(t.id)?.access).toBe("full");
     s.updateThread(t.id, { access: "workspace_write" });
     expect(s.getThread(t.id)?.access).toBe("workspace_write");
-    s.updateThread(t.id, { access: null });
-    expect(s.getThread(t.id)?.access).toBeNull();
+    const reopened = reload(root, journal);
+    expect(reopened.getThread(t.id)?.access).toBe("workspace_write");
+    reopened.updateThread(t.id, { access: null });
+    expect(reopened.getThread(t.id)?.access).toBeNull();
     // An unrelated patch must not disturb the sticky scope.
-    s.updateThread(t.id, { access: "full" });
-    s.updateThread(t.id, { title: "renamed" });
-    expect(s.getThread(t.id)?.access).toBe("full");
+    reopened.updateThread(t.id, { access: "full" });
+    reopened.updateThread(t.id, { title: "renamed" });
+    expect(reopened.getThread(t.id)?.access).toBe("full");
   });
 
   it("persists, renames, and clears a thread folder across journal replay", () => {
@@ -504,7 +445,12 @@ describe("ThreadStore", () => {
     });
     expect(s.sessionsForThread(t.id)[0]?.profile_id).toBe("work");
     // A default-ladder session stays default-only.
-    s.recordSession(t.id, "codex", "sess-default");
+    s.recordSession(t.id, "codex", "sess-default", "gpt-5.5");
+    expect(s.sessionsForThread(t.id).find((row) => row.harness_id === "codex")).toMatchObject({
+      profile_id: null,
+      native_session_id: "sess-default",
+      last_observed_model: "gpt-5.5",
+    });
     expect(s.resumeMap(t.id)).toEqual({ codex: { sessionId: "sess-default", profileId: null } });
     expect(s.resumeMap(t.id, "work")).toEqual({
       claude: { sessionId: "sess-under-work", profileId: "work" },
@@ -583,6 +529,13 @@ describe("ThreadStore", () => {
         sessionId: "native-b",
         profileId: "codex-b",
       });
+      vi.setSystemTime(Date.now() + 1);
+      s.recordSession(t.id, "codex", "native-a-2", null, "codex-a");
+      expect(s.accountBindings(t.id)["codex"]).toBe("codex-a");
+      expect(s.resumeMapAuto(t.id)["codex"]).toEqual({
+        sessionId: "native-a-2",
+        profileId: "codex-a",
+      });
       // A lane checkpoint alone (read-only lane that never emitted a session id)
       // also binds its harness.
       s.recordLaneCheckpoint(t.id, "cursor", "cursor-work", turn.id);
@@ -606,8 +559,27 @@ describe("ThreadStore", () => {
     // Another harness's null session must NOT be touched either.
     s.recordSession(t.id, "claude", "native-claude", null, null);
 
+    const start = journal.currentSequence();
     const result = s.migrateNullProfileContinuity("codex", "codex-default");
     expect(result).toEqual({ sessions: 1, checkpoints: 1 });
+    expect(journal.records(start)).toMatchObject([
+      {
+        type: "thread.entities_upserted",
+        payload: {
+          sessions: [
+            {
+              thread_id: t.id,
+              harness_id: "codex",
+              profile_id: "codex-default",
+              native_session_id: "native-default",
+            },
+          ],
+          checkpoints: [
+            { thread_id: t.id, harness_id: "codex", profile_id: "codex-default", turn_id: turn.id },
+          ],
+        },
+      },
+    ]);
     // The null session moved IN PLACE (no duplicate row): resume under the
     // migrated row id finds it, the null key no longer does.
     expect(s.resumeMap(t.id, "codex-default")).toEqual({
@@ -628,6 +600,7 @@ describe("ThreadStore", () => {
     expect(reloaded.resumeMap(t.id, "codex-default")).toEqual({
       codex: { sessionId: "native-default", profileId: "codex-default" },
     });
+    expect(reloaded.laneCheckpoint(t.id, "codex", "codex-default")).toBe(turn.id);
   });
 
   it("migration never moves an already-advanced row lane checkpoint backwards", () => {
@@ -679,23 +652,29 @@ describe("ThreadStore", () => {
     }
   });
 
-  it("rollbackProfileContinuity returns migrated sessions/checkpoints to the engine-default keys", () => {
-    const { s } = store();
-    const t = s.createThread({ repoRoot: "/tmp/proj" });
-    const turn = s.createTurn(t.id, "turn");
-    s.recordSession(t.id, "codex", "native-default", null, null);
-    s.recordLaneCheckpoint(t.id, "codex", null, turn.id);
-    s.migrateNullProfileContinuity("codex", "codex-default");
-
-    const result = s.rollbackProfileContinuity("codex", "codex-default");
-    expect(result.sessions).toBe(1);
-    // A 3.5.0 engine resumes exactly what it recorded before the migration.
-    expect(s.resumeMap(t.id)).toEqual({
-      codex: { sessionId: "native-default", profileId: null },
-    });
-    expect(s.resumeMap(t.id, "codex-default")).toEqual({});
-    expect(s.laneCheckpoint(t.id, "codex", null)).toBe(turn.id);
-  });
+  it.each([false, true])(
+    "rolls migrated continuity back to the default lane (advanced: %s)",
+    (advanced) => {
+      const { s } = store();
+      const t = s.createThread({ repoRoot: "/tmp/proj" });
+      const turn = s.createTurn(t.id, "turn");
+      s.recordSession(t.id, "codex", "native-default", null, null);
+      s.recordLaneCheckpoint(t.id, "codex", null, turn.id);
+      s.migrateNullProfileContinuity("codex", "codex-default");
+      const current = advanced ? s.createTurn(t.id, "next") : turn;
+      if (advanced) s.recordLaneCheckpoint(t.id, "codex", "codex-default", current.id);
+      expect(s.laneCheckpoint(t.id, "codex", "codex-default")).toBe(current.id);
+      expect(s.laneCheckpoint(t.id, "codex", null)).toBe(turn.id);
+      const result = s.rollbackProfileContinuity("codex", "codex-default");
+      expect(result).toEqual({ sessions: 1, checkpoints: 1 });
+      // A 3.5.0 engine resumes exactly what it recorded before the migration.
+      expect(s.resumeMap(t.id)).toEqual({
+        codex: { sessionId: "native-default", profileId: null },
+      });
+      expect(s.resumeMap(t.id, "codex-default")).toEqual({});
+      expect(s.laneCheckpoint(t.id, "codex", null)).toBe(current.id);
+    },
+  );
 
   it("assertKnownIds fails loudly on bogus, foreign, and thread-less turn ids (socket-caller fence)", () => {
     const { s } = store();
@@ -723,10 +702,9 @@ describe("ThreadStore", () => {
 
 describe("ThreadStore thread.head.updated ping (W12)", () => {
   function pingStore(partition = "global") {
-    const root = realpathSync(reapMk(join(tmpdir(), "claudexor-threads-ping-")));
     const pings: Array<{ threadId: string; projectId: string | null }> = [];
     const sink: ThreadHeadPingSink = (ping) => pings.push(ping);
-    const journal = new DurableJournal({ rootDir: root, partition });
+    const { root, journal } = threadJournal({ partition });
     return { root, journal, pings, s: new ThreadStore(journal, sink) };
   }
 
@@ -778,16 +756,23 @@ describe("ThreadStore thread.head.updated ping (W12)", () => {
       repoRoot: "/tmp/proj",
       idempotency: { key: "thread-1", client: "test", request: { root: "/tmp/proj" } },
     };
-    s.createThread(input);
+    const first = s.createThread(input);
     expect(pings).toHaveLength(1);
-    // Same idempotency key returns the existing thread: nothing persisted, no ping.
-    s.createThread(input);
+    expect(s.createThread(input).id).toBe(first.id);
+    expect(() =>
+      s.createThread({
+        ...input,
+        idempotency: { key: "thread-1", client: "test", request: { root: "/tmp/other" } },
+      }),
+    ).toThrow(/different request/);
     expect(pings).toHaveLength(1);
     journal.close();
     const replayed: Array<{ threadId: string; projectId: string | null }> = [];
-    void new ThreadStore(new DurableJournal({ rootDir: root, partition: "global" }), (ping) =>
+    const restored = new ThreadStore(threadJournal({ root }).journal, (ping) =>
       replayed.push(ping),
     );
+    expect(replayed).toEqual([]);
+    expect(restored.createThread(input).id).toBe(first.id);
     expect(replayed).toEqual([]);
   });
 
@@ -814,17 +799,15 @@ describe("ThreadStore thread.head.updated ping (W12)", () => {
     const t = s.createThread({ repoRoot: "/tmp/proj" });
     const turn = s.createTurn(t.id, "switch lanes");
     expect(s.getTurn(turn.id)?.continuity).toBeNull();
-    s.setTurnContinuity(turn.id, {
-      kind: "packet",
+    const disclosure = {
+      kind: "packet" as const,
       packet_turns: 2,
       summarized: false,
       lane_switched_from: { harness_id: "codex", profile_id: null },
-    });
-    const stamped = s.getTurn(turn.id)?.continuity;
-    expect(stamped?.kind).toBe("packet");
-    expect(stamped?.packet_turns).toBe(2);
-    expect(stamped?.lane_switched_from?.harness_id).toBe("codex");
+    };
+    s.setTurnContinuity(turn.id, structuredClone(disclosure));
+    expect(s.getTurn(turn.id)?.continuity).toMatchObject(disclosure);
     const reloaded = reload(root, journal);
-    expect(reloaded.getTurn(turn.id)?.continuity?.kind).toBe("packet");
+    expect(reloaded.getTurn(turn.id)?.continuity).toMatchObject(disclosure);
   });
 });

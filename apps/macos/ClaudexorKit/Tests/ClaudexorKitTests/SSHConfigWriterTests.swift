@@ -90,7 +90,7 @@ import Testing
             SSHHostDraft(alias: "fresh", hostName: "fresh.internal", user: "deploy", port: "2202"),
             toConfigAt: config)
         let written = try String(contentsOfFile: config, encoding: .utf8)
-        #expect(written.hasPrefix(original))
+        #expect(written == original + "\n\n" + receipt.appendedBlock)
         #expect(written.contains("Host fresh\n  HostName fresh.internal\n  User deploy\n  Port 2202\n"))
         // Append-only also means the user's own (looser) mode is left alone.
         #expect(try mode(of: config) == 0o644)
@@ -107,6 +107,7 @@ import Testing
         #expect(try mode(of: config) == 0o600)
         #expect(receipt.backupPath == nil)
         let written = try String(contentsOfFile: config, encoding: .utf8)
+        #expect(written.hasSuffix("Host first\n  HostName first.internal\n"))
         // Only the directives the user filled in — no empty User/Port lines.
         #expect(!written.contains("User"))
         #expect(!written.contains("Port"))

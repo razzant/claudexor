@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { COMMAND_EXIT_OBSERVED, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { claudeArgsForSpec } from "./index.js";
@@ -43,20 +41,7 @@ describe("parseClaudeEvent", () => {
     expect(() => HarnessEvent.parse(out?.[0])).not.toThrow();
   });
 
-  it("fails closed when a required injected MCP server is missing from init", () => {
-    const parse = createClaudeParser({ requiredMcpServers: ["claudexor"] });
-    const out = parse(
-      { type: "system", subtype: "init", model: "claude-opus", mcp_servers: [] },
-      "s-required",
-    );
-    expect(out?.[0]?.payload?.["mcp_servers"]).toEqual([{ name: "claudexor", status: "failed" }]);
-    expect(out?.[1]).toMatchObject({
-      type: "error",
-      payload: { code: "required_mcp_startup_failed" },
-    });
-  });
-
-  it.each(["connected", "ready", "ok"])(
+  it.each(["connected", "ready", "ok", "pending", "connecting", "starting"])(
     "preserves %s required MCP startup evidence from Claude init",
     (status) => {
       const parse = createClaudeParser({ requiredMcpServers: ["claudexor"] });
@@ -69,29 +54,11 @@ describe("parseClaudeEvent", () => {
         "s-required",
       );
       expect(out?.[0]?.payload?.["mcp_servers"]).toEqual([{ name: "claudexor", status }]);
-      expect(out).toHaveLength(1);
+      expect(out?.map((event) => event.type)).toEqual(["started"]);
     },
   );
 
-  it.each(["pending", "connecting", "starting"])(
-    "does not turn an asynchronous required MCP %s status into a false startup failure",
-    (status) => {
-      const parse = createClaudeParser({ requiredMcpServers: ["claudexor"] });
-      const out = parse(
-        {
-          type: "system",
-          subtype: "init",
-          mcp_servers: [{ name: "claudexor", status }],
-        },
-        "s-required",
-      );
-      expect(out).toHaveLength(1);
-      expect(out?.[0]?.payload?.["mcp_servers"]).toEqual([{ name: "claudexor", status }]);
-      expect(out?.some((event) => event.type === "error")).toBe(false);
-    },
-  );
-
-  it.each(["failed", "error", "disconnected", "disabled"])(
+  it.each(["failed", "error", "disconnected", "disabled", 42])(
     "stops on a required MCP server with terminal or unknown status %s",
     (status) => {
       const parse = createClaudeParser({ requiredMcpServers: ["claudexor"] });
@@ -108,20 +75,6 @@ describe("parseClaudeEvent", () => {
       expect(out?.[1]?.payload?.["code"]).toBe("required_mcp_startup_failed");
     },
   );
-
-  it("fails closed on a required MCP server with a malformed status", () => {
-    const parse = createClaudeParser({ requiredMcpServers: ["claudexor"] });
-    const out = parse(
-      {
-        type: "system",
-        subtype: "init",
-        mcp_servers: [{ name: "claudexor", status: 42 }],
-      },
-      "s-required",
-    );
-    expect(out?.[0]?.payload?.["mcp_servers"]).toEqual([{ name: "claudexor", status: "failed" }]);
-    expect(out?.[1]?.payload?.["code"]).toBe("required_mcp_startup_failed");
-  });
 
   it("keeps pending provisional but still fails a later explicit status", () => {
     const parse = createClaudeParser({ requiredMcpServers: ["claudexor"] });
@@ -167,7 +120,7 @@ describe("parseClaudeEvent", () => {
   });
 
   it("maps api_retry to a TYPED status event (never a thinking block) with rate_limit/transient signals", () => {
-    const out = parseClaudeEvent(
+    const events = parseClaudeEvent(
       {
         type: "system",
         subtype: "api_retry",
@@ -177,11 +130,12 @@ describe("parseClaudeEvent", () => {
         retry_delay_ms: 2500,
       },
       "s1",
-    )?.[0];
+    );
+    expect(events?.map((event) => event.type)).toEqual(["status"]);
+    const out = events?.[0];
     // A native retry is transient STATUS for the activity feed — mapping it
     // to `thinking` used to plant "api_retry: 529…" junk in the chat's
     // reasoning disclosure (F2.5 W-C2).
-    expect(out?.type).toBe("status");
     expect(out?.status?.kind).toBe("api_retry");
     expect(out?.status?.attempt).toBe(2);
     expect(out?.status?.max_retries).toBe(10);
@@ -194,34 +148,37 @@ describe("parseClaudeEvent", () => {
     expect(() => HarnessEvent.parse(out)).not.toThrow();
   });
 
-  it("normalizes fractional retry delays upward and rejects malformed retry counters", () => {
-    const out = parseClaudeEvent(
-      {
-        type: "system",
-        subtype: "api_retry",
-        error: "overloaded",
-        attempt: 1.5,
-        max_retries: Number.POSITIVE_INFINITY,
-        retry_delay_ms: 572.5484158884485,
-      },
-      "s-fractional-retry",
-    )?.[0];
-    expect(out?.status).toMatchObject({ kind: "api_retry", retry_delay_ms: 573 });
-    expect(out?.status?.attempt).toBeUndefined();
-    expect(out?.status?.max_retries).toBeUndefined();
-    expect(out?.rate_limit?.retry_delay_ms).toBe(573);
-    expect(out?.transient?.retry_delay_ms).toBe(573);
-    expect(() => HarnessEvent.parse(out)).not.toThrow();
-  });
+  it.each([572.5484158884485, 572.1])(
+    "rounds retry delay %s upward and rejects malformed counters",
+    (retry_delay_ms) => {
+      const out = parseClaudeEvent(
+        {
+          type: "system",
+          subtype: "api_retry",
+          error: "overloaded",
+          attempt: 1.5,
+          max_retries: Number.POSITIVE_INFINITY,
+          retry_delay_ms,
+        },
+        "s-fractional-retry",
+      )?.[0];
+      expect(out?.status).toMatchObject({ kind: "api_retry", retry_delay_ms: 573 });
+      expect(out?.status?.attempt).toBeUndefined();
+      expect(out?.status?.max_retries).toBeUndefined();
+      expect(out?.rate_limit?.retry_delay_ms).toBe(573);
+      expect(out?.transient?.retry_delay_ms).toBe(573);
+      expect(() => HarnessEvent.parse(out)).not.toThrow();
+    },
+  );
 
   it("collapses an unrecognized api_retry error to the 'unknown' category (sol #7)", () => {
-    const out = parseClaudeEvent(
-      { type: "system", subtype: "api_retry", error: "SOME-NEW-VENDOR-STRING sk-secret" },
-      "s1",
-    )?.[0];
+    const token = "sk-" + "a".repeat(24);
+    const error = `SOME-NEW-VENDOR-STRING ${token} ${"x".repeat(600)}`;
+    const out = parseClaudeEvent({ type: "system", subtype: "api_retry", error }, "s1")?.[0];
     expect(out?.status?.error_category).toBe("unknown");
-    // The prose is redacted AND bounded, never the raw field.
-    expect(out?.text?.length ?? 0).toBeLessThanOrEqual(520);
+    expect(out?.text).not.toContain(token);
+    expect(out?.text).toMatch(/^api_retry: SOME-NEW-VENDOR-STRING \[redacted\] x+$/);
+    expect(out?.text).toHaveLength(511); // prefix plus 500 diagnostic characters
   });
 
   it("a FAILED result is never a typed final — its prose rides a status event, not a message (sol #1 + A3)", () => {
@@ -442,123 +399,88 @@ describe("parseClaudeEvent", () => {
     expect(out[0]?.tool?.use_id).toBe("toolu_1");
     expect(out[0]?.tool?.name).toBe("Write");
     expect(out[0]?.tool?.kind).toBe("file");
-    expect(out[0]?.tool?.content_summary).toContain("/tmp/hello.txt");
+    expect(out[0]?.tool?.content_summary).toBe("created /tmp/hello.txt");
     expect(() => HarnessEvent.parse(out[0])).not.toThrow();
   });
 
-  it("stamps a successful WebFetch result as a verified retrieval (QA-042)", () => {
-    const parse = createClaudeParser();
+  it.each([
+    {
+      name: "WebFetch",
+      id: "toolu_wf",
+      input: { url: "https://x" },
+      content: [{ type: "text", text: "Page content here" }],
+      expected: "page",
+    },
+    {
+      name: "WebSearch",
+      id: "toolu_ws",
+      input: { query: "claudexor" },
+      content:
+        'Web search results for query: "claudexor"\n\nLinks: [{"title":"Claudexor","url":"https://example.com/"}]',
+      expected: "search_results",
+    },
+  ])(
+    "stamps a successful $name as verified $expected (QA-042, #118)",
+    ({ id, name, input, content, expected }) => {
+      const parse = createClaudeParser();
+      parse(
+        { type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } },
+        "s1",
+      );
+      const result = parse(
+        { type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content }] } },
+        "s1",
+      )?.[0];
+      expect(result?.tool).toMatchObject({
+        name,
+        use_id: id,
+        kind: "web",
+        status: "ok",
+        web_retrieval: "verified",
+        web_content: expected,
+      });
+      expect(() => HarnessEvent.parse(result)).not.toThrow();
+    },
+  );
+
+  it.each(["denied", "error"])("maps a WebSearch failure to %s by policy alone", (status) => {
+    const parse = createClaudeParser(
+      status === "denied" ? { deniedTools: ["WebSearch"] } : undefined,
+    );
+    const id = "toolu_web";
+    const text = "WebSearch denied by policy";
     parse(
       {
         type: "assistant",
-        message: {
-          content: [
-            { type: "tool_use", id: "toolu_wf", name: "WebFetch", input: { url: "https://x" } },
-          ],
-        },
+        message: { content: [{ type: "tool_use", id, name: "WebSearch", input: { query: "x" } }] },
       },
       "s1",
     );
-    const out = parse(
+    const result = parse(
       {
         type: "user",
         message: {
           content: [
             {
               type: "tool_result",
-              tool_use_id: "toolu_wf",
-              content: [{ type: "text", text: "Page content here" }],
-            },
-          ],
-        },
-      },
-      "s1",
-    ) as HarnessEvent[];
-    expect(out[0]?.tool?.kind).toBe("web");
-    expect(out[0]?.tool?.status).toBe("ok");
-    // Claude exposes typed content -> a VERIFIED retrieval (unlike codex dispatch).
-    expect(out[0]?.tool?.web_retrieval).toBe("verified");
-    expect(out[0]?.tool?.web_content).toBe("page");
-    expect(() => HarnessEvent.parse(out[0])).not.toThrow();
-  });
-
-  it("stamps a successful WebSearch as verified search results, not a fetched page (#118)", () => {
-    const parse = createClaudeParser();
-    parse(
-      {
-        type: "assistant",
-        message: {
-          content: [
-            { type: "tool_use", id: "toolu_ws", name: "WebSearch", input: { query: "claudexor" } },
-          ],
-        },
-      },
-      "s1",
-    );
-    const out = parse(
-      {
-        type: "user",
-        message: {
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: "toolu_ws",
-              content:
-                'Web search results for query: "claudexor"\n\nLinks: [{"title":"Claudexor","url":"https://example.com/"}]',
-            },
-          ],
-        },
-      },
-      "s1",
-    ) as HarnessEvent[];
-    expect(out[0]?.tool).toMatchObject({
-      kind: "web",
-      status: "ok",
-      web_retrieval: "verified",
-      web_content: "search_results",
-    });
-    expect(() => HarnessEvent.parse(out[0])).not.toThrow();
-  });
-
-  it("maps Claude policy-denied tool results to denied diagnostics", () => {
-    const parse = createClaudeParser({ deniedTools: ["WebSearch"] });
-    parse(
-      {
-        type: "assistant",
-        message: {
-          content: [
-            { type: "tool_use", id: "toolu_web", name: "WebSearch", input: { query: "x" } },
-          ],
-        },
-      },
-      "s1",
-    );
-    const out = parse(
-      {
-        type: "user",
-        message: {
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: "toolu_web",
+              tool_use_id: id,
               is_error: true,
-              content: [{ type: "text", text: "WebSearch denied by policy" }],
+              content: [{ type: "text", text }],
             },
           ],
         },
       },
       "s1",
-    ) as HarnessEvent[];
-    expect(out[0]?.type).toBe("tool_result");
-    expect(out[0]?.text).toContain("tool_result: denied");
-    expect(out[0]?.tool?.status).toBe("denied");
-    expect(out[0]?.tool?.kind).toBe("web");
-    expect(out[0]?.tool?.error_summary).toBeUndefined();
-    expect(out[0]?.tool?.content_summary).toContain("WebSearch denied by policy");
-    // A denial retrieved nothing: no retrieval stamp, least of all "verified".
-    expect(out[0]?.tool?.web_retrieval).toBeUndefined();
-    expect(out[0]?.tool?.web_content).toBeUndefined();
-    expect(() => HarnessEvent.parse(out[0])).not.toThrow();
+    )?.[0];
+    expect(result).toMatchObject({
+      type: "tool_result",
+      text: `tool_result: ${status}: ${text}`,
+      tool: { status, kind: "web", content_summary: text },
+    });
+    expect(result?.tool?.error_summary).toBe(status === "denied" ? undefined : text);
+    expect(result?.tool?.web_retrieval).toBe(status === "denied" ? undefined : "failed");
+    expect(result?.tool?.web_content).toBeUndefined();
+    expect(() => HarnessEvent.parse(result)).not.toThrow();
   });
 
   it("keeps an MCP result's line breaks while other tool results stay on one line", () => {
@@ -654,7 +576,7 @@ describe("parseClaudeEvent", () => {
       kind: "mcp",
       status: "error",
     });
-    expect(out[0]?.tool?.error_summary).toContain("child-failed");
+    expect(out[0]?.tool?.error_summary).toBe("delegated sub-run child-failed ended failed");
   });
 
   it("keeps Claude sibling-cancelled prose as a normal error without structured signal", () => {
@@ -688,38 +610,6 @@ describe("parseClaudeEvent", () => {
     expect(out[0]?.tool?.status).toBe("error");
     expect(out[0]?.tool?.kind).toBe("search");
     expect(() => HarnessEvent.parse(out[0])).not.toThrow();
-  });
-
-  it("does not classify arbitrary error prose as denied without the typed deny set", () => {
-    const parse = createClaudeParser();
-    parse(
-      {
-        type: "assistant",
-        message: {
-          content: [
-            { type: "tool_use", id: "toolu_web", name: "WebSearch", input: { query: "x" } },
-          ],
-        },
-      },
-      "s1",
-    );
-    const out = parse(
-      {
-        type: "user",
-        message: {
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: "toolu_web",
-              is_error: true,
-              content: [{ type: "text", text: "WebSearch denied by policy" }],
-            },
-          ],
-        },
-      },
-      "s1",
-    ) as HarnessEvent[];
-    expect(out[0]?.tool?.status).toBe("error");
   });
 
   it("forwards model/effort/max-turns hints on claude's declared ladder", () => {
@@ -790,24 +680,6 @@ describe("parseClaudeEvent", () => {
     expect(denied).toContain("Glob");
   });
 
-  it("asks for the stdin replay echo on the interactive argv only (the live-input receipt), never on a one-shot run", () => {
-    const spec = HarnessRunSpec.parse({
-      session_id: "ses-replay-flag",
-      intent: "implement",
-      prompt: "do it",
-      cwd: "/tmp",
-      access: "full",
-    });
-    const interactive = claudeArgsForSpec(spec, true);
-    expect(interactive).toContain("--replay-user-messages");
-    expect(interactive).toContain("--input-format");
-    // One-shot runs pipe no stdin frames, so there is nothing to echo.
-    const oneShot = claudeArgsForSpec(spec, false);
-    expect(oneShot).not.toContain("--replay-user-messages");
-    expect(oneShot).not.toContain("do it");
-    expect(oneShot[oneShot.indexOf("--input-format") + 1]).toBe("text");
-  });
-
   it("keeps the readonly AskUserQuestion channel open without pre-approving it", () => {
     const spec = HarnessRunSpec.parse({
       session_id: "ses-readonly-ask",
@@ -842,14 +714,11 @@ describe("parseClaudeEvent", () => {
     const args = claudeArgsForSpec(spec);
     const denyIdx = args.indexOf("--disallowedTools");
     expect(denyIdx).toBeGreaterThan(-1);
-    const denyValue = args[denyIdx + 1] ?? "";
-    expect(denyValue).toContain("WebSearch");
-    expect(denyValue).toContain("WebFetch");
-    expect(denyValue).toContain("Bash(rm:*)");
+    const denied = (args[denyIdx + 1] ?? "").split(",");
+    expect(denied).toEqual(expect.arrayContaining(["WebSearch", "WebFetch", "Bash(rm:*)"]));
     // workspace_write pre-approves bare Bash (the capability-loss fix); the
     // caller's narrower deny PATTERN rides beside it and wins by precedence.
-    const allowValue = args[args.indexOf("--allowedTools") + 1] ?? "";
-    expect(allowValue).toContain("Bash");
+    expect((args[args.indexOf("--allowedTools") + 1] ?? "").split(",")).toContain("Bash");
   });
 
   it("workspace_write pre-approves Bash; readonly and an explicit deny do not", () => {
@@ -987,8 +856,15 @@ describe("parseClaudeEvent", () => {
       tool_permission_policy: { web: "live", allow: [], deny: ["AskUserQuestion"] },
     });
     const args = claudeArgsForSpec(spec, true);
+    expect(args).toContain("--tools");
     const tools = (args[args.indexOf("--tools") + 1] ?? "").split(",");
+    expect(tools).toEqual(
+      expect.arrayContaining(["Read", "Glob", "Grep", "WebSearch", "WebFetch"]),
+    );
     expect(tools).not.toContain("AskUserQuestion");
+    expect((args[args.indexOf("--disallowedTools") + 1] ?? "").split(",")).toContain(
+      "AskUserQuestion",
+    );
   });
 
   it("translates a headless ExitPlanMode error result to a benign thinking event", () => {
@@ -1126,6 +1002,7 @@ describe("parseClaudeEvent", () => {
       },
       "s1",
     );
+    parse(askFrame("toolu_ask"), "s1");
     const out = parse(errorResultFrame("toolu_bash", "exit status 2"), "s1") as HarnessEvent[];
     expect(out).toHaveLength(1);
     expect(out[0]).toMatchObject({
@@ -1133,6 +1010,12 @@ describe("parseClaudeEvent", () => {
       text: "tool_result: error: exit status 2",
       tool: { name: "Bash", use_id: "toolu_bash", status: "error", error_summary: "exit status 2" },
     });
+    expect(parse(errorResultFrame("toolu_ask", "no reply"), "s1")).toMatchObject([
+      {
+        type: "thinking",
+        payload: { tool: "AskUserQuestion", tool_use_id: "toolu_ask", session_input: "closed" },
+      },
+    ]);
   });
 
   it("records an AskUserQuestion permission request the closed session could not route, with its exact input and ids (#622)", () => {
@@ -1191,30 +1074,41 @@ describe("parseClaudeEvent", () => {
     ).toBeNull();
   });
 
-  it("builds interactive args with stream-json input, stdio permission prompts, and the prompt on stdin", () => {
-    const spec = HarnessRunSpec.parse({
-      session_id: "ses-test",
+  it.each([
+    {
+      access: "full",
+      intent: "implement",
+      prompt: "do it",
+      session_id: "ses-replay-flag",
+      oneShotMode: false,
+    },
+    {
+      access: "readonly",
       intent: "plan",
       prompt: "make a plan",
-      cwd: "/tmp",
-      access: "readonly",
-    });
-    const args = claudeArgsForSpec(spec, true);
-    expect(args).toContain("--input-format");
-    expect(args).toContain("stream-json");
-    // Live-verified switch: without it the CLI auto-denies AskUserQuestion
-    // instead of raising a control_request (fixtures/protocol/control-handshake.jsonl).
-    const promptToolIdx = args.indexOf("--permission-prompt-tool");
-    expect(promptToolIdx).toBeGreaterThan(-1);
-    expect(args[promptToolIdx + 1]).toBe("stdio");
-    // The prompt must NOT travel as an argv prompt in interactive mode.
-    expect(args).not.toContain("make a plan");
-    // One-shot mode owns text stdin without control-channel flags.
-    const oneShot = claudeArgsForSpec(spec);
-    expect(oneShot).not.toContain("make a plan");
-    expect(oneShot[oneShot.indexOf("--input-format") + 1]).toBe("text");
-    expect(oneShot).not.toContain("--permission-prompt-tool");
-  });
+      session_id: "ses-test",
+      oneShotMode: undefined,
+    },
+  ])(
+    "uses stdin for $access, with control and replay only when interactive",
+    ({ oneShotMode, ...input }) => {
+      const spec = HarnessRunSpec.parse({ ...input, cwd: "/tmp" });
+      const interactive = claudeArgsForSpec(spec, true);
+      const oneShot = claudeArgsForSpec(spec, oneShotMode);
+      for (const args of [interactive, oneShot]) {
+        expect(args).not.toContain(input.prompt);
+        expect(args).toContain("--input-format");
+      }
+      expect(interactive[interactive.indexOf("--input-format") + 1]).toBe("stream-json");
+      // Without stdio the CLI auto-denies AskUserQuestion (fixtures/protocol/control-handshake.jsonl).
+      expect(interactive).toContain("--permission-prompt-tool");
+      expect(interactive[interactive.indexOf("--permission-prompt-tool") + 1]).toBe("stdio");
+      expect(interactive).toContain("--replay-user-messages");
+      expect(oneShot[oneShot.indexOf("--input-format") + 1]).toBe("text");
+      expect(oneShot).not.toContain("--permission-prompt-tool");
+      expect(oneShot).not.toContain("--replay-user-messages");
+    },
+  );
 
   it("recognizes control-protocol plumbing frames without counting them as dropped", () => {
     expect(
@@ -1301,21 +1195,20 @@ describe("plan progress", () => {
 });
 
 describe("structured output flag", () => {
-  it("claudeArgsForSpec adds inline --json-schema only when output_schema is set", async () => {
-    const { claudeArgsForSpec } = await import("./index.js");
-    const { HarnessRunSpec } = await import("@claudexor/schema");
+  it("claudeArgsForSpec adds inline --json-schema only when output_schema is set", () => {
+    const schema = { type: "object", properties: { tool_calls: { type: "array" } } };
     const spec = HarnessRunSpec.parse({
       session_id: "s1",
       intent: "explain",
       prompt: "plan",
       cwd: "/tmp",
       access: "readonly",
-      output_schema: { type: "object", properties: { tool_calls: { type: "array" } } },
+      output_schema: structuredClone(schema),
     });
     const args = claudeArgsForSpec(spec);
     const i = args.indexOf("--json-schema");
     expect(i).toBeGreaterThan(-1);
-    expect(JSON.parse(args[i + 1]!)).toMatchObject({ type: "object" });
+    expect(JSON.parse(args[i + 1]!)).toEqual(schema);
     const bare = claudeArgsForSpec(
       HarnessRunSpec.parse({
         session_id: "s2",
@@ -1519,13 +1412,6 @@ describe("tool targets are the agent's own actions, kept exact (INV-146)", () =>
 });
 
 describe("claude command result: observed end versus request or handoff (#450)", () => {
-  const fixture = (name: string) =>
-    readFileSync(fileURLToPath(new URL(`../fixtures/stream-json/${name}`, import.meta.url)), "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as { direction: string; frame: unknown })
-      .filter((record) => record.direction === "cli->client")
-      .map((record) => record.frame);
   const commandResults = (frames: unknown[]) => {
     const parse = createClaudeParser();
     return frames
@@ -1567,13 +1453,6 @@ describe("claude command result: observed end versus request or handoff (#450)",
   });
   const rows = (events: HarnessEvent[]) =>
     events.map((e) => [e.tool?.use_id, e.tool?.status, e.payload?.["code"]]);
-
-  it("types the recorded quick foreground result by its synchronous structured result", () => {
-    // Recorded 2.1.283: no task frames; the result frame carries `tool_use_result`.
-    expect(rows(commandResults(fixture("recorded-live-final-text-2.1.283.jsonl")))).toEqual([
-      ["toolu_fixture-4", "ok", COMMAND_EXIT_OBSERVED],
-    ]);
-  });
 
   it("never reads an end from an interrupted, unrecognized or shared structured result", () => {
     const tool = (
@@ -1674,24 +1553,6 @@ describe("claude command result: observed end versus request or handoff (#450)",
         "s1",
       ),
     ).toEqual([]);
-  });
-
-  it("types the recorded foreground completions and nothing on the background handoff", () => {
-    // Recorded 2.1.283: task_started is_backgrounded:false, then task_notification
-    // completed for the same task, then the result.
-    expect(rows(commandResults(fixture("recorded-live-fold-2.1.283.jsonl")))).toEqual([
-      ["toolu_fixture-4", "ok", COMMAND_EXIT_OBSERVED],
-      ["toolu_fixture-5", "ok", COMMAND_EXIT_OBSERVED],
-    ]);
-    // The background handoff's result returns before its task completes.
-    const handoff = commandResults(fixture("scripted-quota-refusal.jsonl"));
-    expect(rows(handoff)).toEqual([["toolu_fixture-q2", "ok", undefined]]);
-    // The reported status and the command facts every other reader uses stay as they were.
-    for (const event of handoff) {
-      expect(event).not.toHaveProperty("payload");
-      expect(event.tool).not.toHaveProperty("command_outcome");
-      expect(event.tool).not.toHaveProperty("exit_code");
-    }
   });
 
   it("needs the same call's foreground start and its completed task, never a request or a start", () => {

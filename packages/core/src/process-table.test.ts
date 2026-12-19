@@ -10,10 +10,10 @@ import {
 
 describe("process table rows", () => {
   it("parses pid/ppid/pgid/lstart rows, including a space-padded day, and rejects anything else", () => {
-    expect(parseProcessTableRow("13235 90801 13235 Mon Oct 12 14:08:47 2026    ")).toEqual({
+    expect(parseProcessTableRow("13235 90801 777 Mon Oct 12 14:08:47 2026    ")).toEqual({
       pid: 13235,
       ppid: 90801,
-      pgid: 13235,
+      pgid: 777,
       birth: "Mon Oct 12 14:08:47 2026",
     });
     expect(parseProcessTableRow("    1     0     1 Sat Oct  5 20:10:23 2026")).toEqual({

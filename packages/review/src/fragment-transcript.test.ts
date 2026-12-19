@@ -1406,6 +1406,13 @@ describe("an AGY review whose first turn agy ended on a refused call (#818)", ()
         expect(res.healthyProviders).toEqual([]);
         expect(res.findings.some((f) => f.severity === "BLOCK")).toBe(false);
         expect(res.findings.map((f) => f.severity)).toEqual(["INSUFFICIENT_EVIDENCE"]);
+        const metadata = JSON.parse(
+          readFileSync(join(ws.artifactsDir, "01-agy", "metadata.json"), "utf8"),
+        );
+        expect(metadata.status).toBe(mode === "timeout" ? "timed_out" : "failed");
+        expect(res.findings[0]!.claim).toContain(
+          mode === "timeout" ? "Reviewer timed out" : "Reviewer cancelled",
+        );
         const transcript = readFileSync(join(ws.artifactsDir, "01-agy", "transcript.md"), "utf8");
         expect(transcript).toBe(blockerText);
       } finally {

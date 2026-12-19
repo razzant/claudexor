@@ -17,18 +17,6 @@ import Testing
         return dir
     }
 
-    @Test func findsIconInFirstBaseWithBundle() throws {
-        let base = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: base) }
-        let icon = base.appendingPathComponent(Self.bundleName).appendingPathComponent("AppIcon.png")
-        try FileManager.default.createDirectory(
-            at: icon.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: icon)
-
-        let resolved = AppDelegate.devIconURL(bases: [base])
-        #expect(resolved?.standardizedFileURL == icon.standardizedFileURL)
-    }
-
     @Test func fallsBackToLaterBaseWhenFirstIsEmpty() throws {
         let empty = try makeTempDir()
         let populated = try makeTempDir()
@@ -41,8 +29,10 @@ import Testing
             at: icon.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data([0x89, 0x50, 0x4E, 0x47]).write(to: icon)
 
-        let resolved = AppDelegate.devIconURL(bases: [nil, empty, populated])
-        #expect(resolved?.standardizedFileURL == icon.standardizedFileURL)
+        for bases: [URL?] in [[populated], [nil, empty, populated]] {
+            let resolved = AppDelegate.devIconURL(bases: bases)
+            #expect(resolved?.standardizedFileURL == icon.standardizedFileURL)
+        }
     }
 
     @Test func returnsNilNonfatallyWhenBundleAbsent() throws {

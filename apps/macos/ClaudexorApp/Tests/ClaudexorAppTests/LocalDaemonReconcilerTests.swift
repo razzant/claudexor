@@ -108,6 +108,8 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
     private(set) var startedScripts: [URL] = []
     private(set) var stoppedIdentities: [RuntimeClosureIdentity] = []
     private(set) var probedScripts: [URL] = []
+    private(set) var probedBeforeFirstStop: [URL] = []
+    private var lastHandshake: RuntimeServingHandshake?
     /// Stops and starts in call order, e.g. "stop 3.1.2" or "start /saved".
     private(set) var events: [String] = []
     /// At each start, whether a spawn still queued from each earlier launch
@@ -131,6 +133,7 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
 
     func stopForRuntimeReplacement(expectedIdentity: RuntimeClosureIdentity) async throws {
         let gate = try lock.withLock {
+            if stops == 0 { probedBeforeFirstStop = probedScripts }
             stops += 1
             stoppedIdentities.append(expectedIdentity)
             events.append("stop \(expectedIdentity.version)")
@@ -194,7 +197,11 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
     }
 
     func servingHandshake() async -> RuntimeServingHandshake? {
-        lock.withLock { engine(consumingBootDelay: true) }
+        lock.withLock {
+            let result = engine(consumingBootDelay: true)
+            lastHandshake = result
+            return result
+        }
     }
 
     /// The engine a client handshake sees right now, for an app-side fixture.
@@ -202,9 +209,8 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
         lock.withLock { engine(consumingBootDelay: false) }
     }
 
-    /// The event log, read under the lock while a reconciliation still runs.
-    func recordedEvents() -> [String] {
-        lock.withLock { events }
+    func observedHandshake() -> RuntimeServingHandshake? {
+        lock.withLock { lastHandshake }
     }
 
     func setExternalEngine(_ engine: RuntimeServingHandshake?) {
@@ -305,18 +311,6 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
         #expect(daemon.startedScripts == [script])
     }
 
-    @Test func busyDaemonIsDeferredWithoutStopping() async {
-        let daemon = ReconciliationDaemonStub()
-        daemon.targetIdentity = target
-        daemon.busy = true
-
-        let result = await reconciler(daemon).reconcile(serving: old)
-
-        #expect(result == .deferred(.busy, serving: old, target: target))
-        #expect(daemon.stops == 0)
-        #expect(daemon.starts == 0)
-    }
-
     @Test func unknownActivityIsDeferredWithoutStopping() async {
         let daemon = ReconciliationDaemonStub()
         daemon.targetIdentity = target
@@ -359,12 +353,14 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
     @Test func aDeferredMismatchCanReconcileAfterWorkBecomesIdle() async {
         let daemon = ReconciliationDaemonStub()
         daemon.targetIdentity = target
-        daemon.runningIdentity = target
         daemon.busy = true
         let sut = reconciler(daemon)
 
         let deferred = await sut.reconcile(serving: old)
         #expect(deferred == .deferred(.busy, serving: old, target: target))
+        #expect(daemon.stops == 0)
+        #expect(daemon.starts == 0)
+        daemon.setRunningIdentity(target)
         daemon.setBusy(false)
         let replaced = await sut.reconcile(serving: old)
         #expect(replaced == .replaced(target))
@@ -433,18 +429,6 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
         #expect(daemon.starts == 1)
     }
 
-    @Test func unreachablePostStartIdentityFailsAfterTheBoundedPoll() async {
-        let daemon = ReconciliationDaemonStub()
-        daemon.targetIdentity = target
-        daemon.runningIdentity = nil
-
-        let result = await reconciler(daemon, pollTimeout: 0.01).reconcile(serving: old)
-
-        #expect(result == .failed(.postStartUnreachable(expected: target, previous: .notSaved(old))))
-        #expect(daemon.stops == 1)
-        #expect(daemon.starts == 1)
-    }
-
     @Test func concurrentRequestsCoalesceIntoOneLifecycleTransition() async {
         let daemon = ReconciliationDaemonStub()
         daemon.targetIdentity = target
@@ -475,44 +459,30 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
     }
 
     @MainActor
-    @Test func appPollKeepsBusyCompatibleDaemonThenRetriesWhenIdle() async {
+    @Test(arguments: [true, false])
+    func appPollReconnectsAfterReplacement(initiallyBusy: Bool) async {
         DaemonHandshakeURLProtocol.engine = EngineBuildIdentity(
             version: old.version, sha: old.buildSha, entry: "/old/daemon.js")
         let daemon = ReconciliationDaemonStub()
         daemon.targetIdentity = target
-        daemon.busy = true
+        daemon.busy = initiallyBusy
         let model = appModel(daemon)
-
-        #expect(await model.pollEngineIdentity())
-
-        #expect(model.engineIdentity?.sha == old.buildSha)
-        #expect(model.localDaemonReconciliationNotice
-            == "Engine refresh is deferred while work is active.")
-        #expect(daemon.stops == 0)
-        #expect(daemon.starts == 0)
-
-        daemon.runningIdentity = target
-        daemon.setBusy(false)
-        #expect(await model.pollEngineIdentity() == false)
+        let generation = model.connectionGeneration
+        if initiallyBusy {
+            #expect(await model.pollLocalConnection(generation: generation) == .connected)
+            #expect(model.engineIdentity?.sha == old.buildSha)
+            #expect(model.localDaemonReconciliationNotice
+                == "Engine refresh is deferred while work is active.")
+            #expect(daemon.stops == 0)
+            #expect(daemon.starts == 0)
+            daemon.setBusy(false)
+        } else {
+            model.engineIdentity = DaemonHandshakeURLProtocol.engine
+        }
+        daemon.setRunningIdentity(target)
+        #expect(await model.pollLocalConnection(generation: generation) == .reconnect)
         #expect(model.engineIdentity == nil)
         #expect(model.localDaemonReconciliationNotice == nil)
-        #expect(daemon.stops == 1)
-        #expect(daemon.starts == 1)
-    }
-
-    @MainActor
-    @Test func appPollReplacementForcesReconnectWithoutPublishingEitherIdentity() async {
-        DaemonHandshakeURLProtocol.engine = EngineBuildIdentity(
-            version: old.version, sha: old.buildSha, entry: "/old/daemon.js")
-        let daemon = ReconciliationDaemonStub()
-        daemon.targetIdentity = target
-        daemon.runningIdentity = target
-        let model = appModel(daemon)
-        model.engineIdentity = DaemonHandshakeURLProtocol.engine
-
-        #expect(await model.pollEngineIdentity() == false)
-
-        #expect(model.engineIdentity == nil)
         #expect(daemon.stops == 1)
         #expect(daemon.starts == 1)
     }
@@ -526,7 +496,7 @@ final class ReconciliationDaemonStub: RuntimeDaemonControl, @unchecked Sendable 
         daemon.runningIdentity = old
         let model = appModel(daemon)
 
-        #expect(await model.pollEngineIdentity() == false)
+        #expect(await model.pollLocalConnection(generation: model.connectionGeneration) == .lifecycleFailed)
 
         #expect(model.engineIdentity == nil)
         #expect(model.localDaemonReconciliationNotice

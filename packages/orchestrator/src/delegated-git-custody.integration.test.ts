@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { git as gitWithEnv } from "../../workspace/test-support/git.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,8 +34,7 @@ afterEachClosed(async () => {
   };
 });
 
-const git = (root: string, ...args: string[]) =>
-  execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+const git = (root: string, ...args: string[]) => gitWithEnv(root, args);
 
 function repo(prefix: string, content: string): string {
   const root = mkdtempSync(join(tmpdir(), `cx-custody-${prefix}-`));
@@ -150,18 +149,18 @@ async function runToResult(
   return { result, meta };
 }
 
-function storeHolds(project: string, oid: string): boolean {
+function storeLookup(project: string, object: string): string {
   const store = objectStorePath(project);
-  if (!existsSync(join(store, "objects"))) return false;
-  try {
-    execFileSync("git", ["-C", store, "cat-file", "-e", `${oid}^{tree}`], {
-      env: { ...process.env, ...storeEnv(store) },
-      stdio: "ignore",
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  return gitWithEnv(
+    store,
+    ["cat-file", "--batch-check=%(objecttype)"],
+    storeEnv(store),
+    object + "\n",
+  );
+}
+
+function storeHolds(project: string, oid: string): boolean {
+  return storeLookup(project, `${oid}^{tree}`) === "tree";
 }
 
 const anchorIsThere = (project: string, id: string) =>
@@ -233,32 +232,21 @@ async function routes(input: {
 }
 
 describe("custody of a Git result whose execution root is not its project", () => {
-  it("a delegated envelope run keeps its objects in the project store, with no store for its execution root", async () => {
+  it("a delegated envelope run's result checks and applies on its execution root", async () => {
     const project = repo("project", "project bytes\n");
     const execution = repo("exec", "before\n");
-    const { meta } = await runToResult({
+    const { result, meta } = await runToResult({
       repoRoot: project,
       executionRoot: execution,
       delegated: true,
     });
-
     // The store keeps what lies beyond the boundary commit; the base is that commit's.
     expect(storeHolds(project, meta.git_result.candidate_tree)).toBe(true);
     expect(git(execution, "rev-parse", "HEAD^{tree}")).toBe(meta.git_result.base_tree);
     expect(existsSync(objectStorePath(execution))).toBe(false);
-    // Git stays where the run executed: the user's own repositories gain no ref.
+    // Before delivery neither working tree has been changed.
     expect(git(execution, "status", "--porcelain")).toBe("");
     expect(git(project, "status", "--porcelain")).toBe("");
-  });
-
-  it("a delegated envelope run's result checks and applies on its execution root", async () => {
-    const project = repo("project", "project bytes\n");
-    const execution = repo("exec", "before\n");
-    const { result } = await runToResult({
-      repoRoot: project,
-      executionRoot: execution,
-      delegated: true,
-    });
     const request = await routes({
       runDir: result.runDir,
       runId: result.runId,
@@ -317,6 +305,10 @@ describe("custody of a Git result whose execution root is not its project", () =
     expect(apply.status).toBe(409);
     expect(await apply.json()).toMatchObject({ context: { treeMutated: true } });
     expect(existsSync(objectStorePath(execution))).toBe(false);
+    expect(readFileSync(join(execution, "added.txt"), "utf8")).toBe("added\n");
+    expect(readFileSync(join(execution, "file.txt"), "utf8")).toBe("after\n");
+    expect(readFileSync(join(project, "file.txt"), "utf8")).toBe("project bytes\n");
+    expect(existsSync(join(project, "added.txt"))).toBe(false);
     const state = new ArtifactStore(result.runDir).readYaml<{ revertAnchorId: string }>(
       join(result.runDir, "final/delivery_state.yaml"),
     )!;
@@ -342,7 +334,7 @@ describe("custody of a Git result whose execution root is not its project", () =
       graceMs: 0,
       retiredOwners: new Set([result.runDir]),
     });
-    expect(storeHolds(project, candidate)).toBe(false);
+    expect(storeLookup(project, candidate)).toBe(`${candidate} missing`);
   });
 
   it("an isolated thread's turn keeps its objects in the project store, with no store for its worktree", async () => {
@@ -354,7 +346,6 @@ describe("custody of a Git result whose execution root is not its project", () =
       inPlace: true,
     });
 
-    expect(meta.git_result).toBeTruthy();
     expect(storeHolds(project, meta.git_result.candidate_tree)).toBe(true);
     expect(existsSync(objectStorePath(worktree.path))).toBe(false);
     expect(readFileSync(join(worktree.path, "file.txt"), "utf8")).toBe("after\n");
@@ -508,6 +499,9 @@ describe("custody of a Git result whose execution root is not its project", () =
     const meta = new ArtifactStore(result.runDir).readYaml<{ meta: GitResultMeta }>(
       join(result.runDir, "final/work_product.yaml"),
     )!.meta;
+    expect(result.lifecycle).toBe("failed");
+    expect(readFileSync(join(worktree.path, "file.txt"), "utf8")).toBe("after\n");
+    expect(readFileSync(join(project, "file.txt"), "utf8")).toBe("before\n");
     expect(meta.apply_state).toBe("applied_review_blocked");
     expect(meta.revert_anchor_id).toEqual(expect.stringMatching(/^sha256:/));
     expect(anchorIsThere(project, meta.revert_anchor_id!)).toBe(true);

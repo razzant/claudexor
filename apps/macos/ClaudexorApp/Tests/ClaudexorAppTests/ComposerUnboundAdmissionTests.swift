@@ -48,12 +48,14 @@ import ClaudexorKit
         let store = try source.store(loaded: true)
         model.selectedHistory = store
         model.selectedThreadId = source.detail.thread.id
-        #expect(store.header?.latestAdmission?.runId == nil)
-        #expect(store.header?.latestAdmission?.state == admissionState)
+        let admission = try #require(store.header?.latestAdmission)
+        #expect(admission.id == "mock-turn-1")
+        #expect(admission.runId == nil)
+        #expect(admission.state == admissionState)
         return model
     }
 
-    @Test(arguments: ["succeeded", "interrupted"])
+    @Test(arguments: ["succeeded", "interrupted", "failed", "cancelled"])
     func aFinishedUnboundAdmissionReleasesTheComposer(_ state: String) throws {
         let model = try Self.model(admissionState: state)
         #expect(model.composerTurnState == .idle)
@@ -69,14 +71,6 @@ import ClaudexorKit
         #expect(model.selectedThreadBusy)
         #expect(model.selectedThreadStarting)
         #expect(model.selectedHeadRunId == nil)
-    }
-
-    @Test(arguments: ["failed", "cancelled"])
-    func aFailedOrCancelledUnboundAdmissionKeepsTheComposerIdle(_ state: String) throws {
-        let model = try Self.model(admissionState: state)
-        #expect(model.composerTurnState == .idle)
-        #expect(!model.selectedThreadBusy)
-        #expect(!model.selectedThreadStarting)
     }
 
     /// The producer's restart-recovery shape for an interrupted runless turn.

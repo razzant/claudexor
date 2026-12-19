@@ -46,11 +46,11 @@ import Testing
     }
 
     @MainActor
-    @Test func menuImageAccessorIsStableAndCached() {
-        // The rasterized menu image path returns for both a real mark and the
-        // generic fallback without throwing; a second call is served from cache.
-        _ = HarnessIconImage.image(for: .claude)
-        _ = HarnessIconImage.image(for: .claude)
-        _ = HarnessIconImage.image(for: .raw)
+    @Test func menuImagesKeepBrandMarksDistinctFromTheFallback() {
+        let branded = HarnessIconImage.image(for: .claude)
+        let fallback = HarnessIconImage.image(for: .raw)
+        #expect(fallback == Image(systemName: HarnessIconCatalog.genericSymbol))
+        #expect(branded != fallback)
+        #expect(HarnessIconImage.image(for: .claude) == branded)
     }
 }

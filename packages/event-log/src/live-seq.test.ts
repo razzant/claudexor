@@ -1,8 +1,27 @@
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  openSync,
+  readFileSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventLog, liveRunEventSeq } from "./index.js";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, openSync: vi.fn(fs.openSync), readFileSync: vi.fn(fs.readFileSync) };
+});
+function expectMemoryCursor(path: string, expected: number | null) {
+  vi.mocked(openSync).mockClear();
+  vi.mocked(readFileSync).mockClear();
+  expect(liveRunEventSeq(path)).toBe(expected);
+  expect(vi.mocked(openSync).mock.calls.map(([file]) => file)).not.toContain(path);
+  expect(vi.mocked(readFileSync).mock.calls.map(([file]) => file)).not.toContain(path);
+}
 
 const roots: string[] = [];
 const logs: EventLog[] = [];
@@ -30,19 +49,19 @@ afterEach(() => {
 describe("liveRunEventSeq", () => {
   it("returns null for absent and retained-only logs without parsing their files", () => {
     const path = fixture();
-    expect(liveRunEventSeq(path)).toBeNull();
+    expectMemoryCursor(path, null);
     writeFileSync(path, '{"seq":42}\n');
-    expect(liveRunEventSeq(path)).toBeNull();
+    expectMemoryCursor(path, null);
   });
 
   it("uses the registered writer's counter without inspecting a later file tail", () => {
     const path = fixture();
     const log = writer(path);
-    expect(liveRunEventSeq(path)).toBe(0);
+    expectMemoryCursor(path, 0);
     log.emit("run.created");
-    expect(liveRunEventSeq(path)).toBe(1);
+    expectMemoryCursor(path, 1);
     appendFileSync(path, '{"seq":99}\n');
-    expect(liveRunEventSeq(path)).toBe(1);
+    expectMemoryCursor(path, 1);
   });
 
   it("returns null after disposal even when events remain on disk", () => {

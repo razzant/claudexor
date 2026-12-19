@@ -145,6 +145,10 @@ describe("run-owned launches", () => {
       directLaunches('import { spawn, type ChildProcess } from "node:child_process";'),
     ).toEqual(["spawn"]);
     expect(directLaunches('import type { ChildProcess } from "node:child_process";')).toEqual([]);
+    expect(directLaunches('import type { spawn } from "node:child_process";')).toEqual([]);
+    expect(directLaunches('import { type exec, spawn as launch } from "child_process";')).toEqual([
+      "spawn",
+    ]);
     expect(directLaunches('import * as cp from "child_process";')).toEqual(["* (namespace)"]);
     expect(directLaunches('const cp = await import("node:child_process");')).toEqual(["dynamic"]);
   });

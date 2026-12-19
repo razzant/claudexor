@@ -133,17 +133,17 @@ const common = (spec: HarnessRunSpec) => ({
 });
 
 it.each([
-  { mode: "ask" as const, attempts: undefined },
-  { mode: "agent" as const, attempts: undefined },
-  { mode: "agent" as const, attempts: 3 },
-  { mode: "plan" as const, attempts: undefined },
-  { mode: "ask" as const, attempts: undefined, deepScan: true, n: 1 },
+  { mode: "ask" as const, intent: "explain", attempts: undefined },
+  { mode: "agent" as const, intent: "implement", attempts: undefined },
+  { mode: "agent" as const, intent: "repair", attempts: 3 },
+  { mode: "plan" as const, intent: "plan", attempts: undefined },
+  { mode: "ask" as const, intent: "audit", attempts: undefined, deepScan: true, n: 1 },
 ])(
-  "$mode (attempts=$attempts) preserves typed input refusal through final artifacts without rotating or retrying",
-  async ({ mode, attempts, ...options }) => {
+  "$mode ($intent) preserves typed input refusal through final artifacts without rotating or retrying",
+  async ({ mode, intent, attempts, ...options }) => {
     const calls: string[] = [];
     const { root, adapter, vendorSnapshots } = fixture(async function* (spec) {
-      calls.push(`${spec.credential_profile?.profile_id}:${spec.model_hint}`);
+      calls.push(`${spec.credential_profile?.profile_id}:${spec.model_hint}:${spec.intent}`);
       yield { ...common(spec), type: "error", error: "request refused", request_refusal: refusal };
       yield { ...common(spec), type: "completed", payload: { harness_reported_error: true } };
     });
@@ -166,7 +166,7 @@ it.each([
       onEvent: (e) => events.push(e.type),
     });
     expect(result.lifecycle).toBe("failed");
-    expect(calls).toEqual(["a:target"]);
+    expect(calls).toEqual([`a:target:${intent}`]);
     expect(
       events.filter(
         (e) =>
@@ -293,7 +293,11 @@ it.each([false, true])(
     const failure = RunFailure.parse(
       new ArtifactStore(root).readYaml(join(result.runDir, "final/failure.yaml")),
     );
-    expect(calls).toContain("b");
+    expect(calls.slice(0, 2)).toEqual(["a", "b"]);
+    expect(failure.poolAttempts.slice(0, 2)).toMatchObject([
+      { profileId: "a", category: earlierQuota ? "rate_limited" : "unknown_harness_error" },
+      { profileId: "b", category: "unknown_harness_error" },
+    ]);
     expect(calls).not.toContain("c");
     expect(failure).toMatchObject({ code: null, resetsAt: null });
     expect(failure.safeMessage).toContain("fixture structural failure");

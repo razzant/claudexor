@@ -56,24 +56,12 @@ describe("a confirmed Codex app-server capability miss", () => {
     }
   });
 
-  it("leaves an Invalid Request on an optional method undecorated", () => {
-    const reply = codexAppServerReply(errorFrame(-32600, "steer refused"), "turn/steer", program);
-    expect(reply).toMatchObject({
-      kind: "rpc_error",
-      error: { code: -32600, message: "steer refused" },
-    });
+  it.each([
+    ["turn/steer", -32600, "steer refused"],
+    ["turn/steer", -32601, "Optional method missing"],
+    ["model/list", -32601, "Optional method missing"],
+  ] as const)("leaves optional %s error %i undecorated", (method, code, message) => {
+    const reply = codexAppServerReply(errorFrame(code, message), method, program);
+    expect(reply).toMatchObject({ kind: "rpc_error", error: { code, message } });
   });
-
-  it.each(["turn/steer", "model/list"])(
-    "does not call an optional %s absence an incompatible run",
-    (method) => {
-      const reply = codexAppServerReply(
-        errorFrame(-32601, "Optional method missing"),
-        method,
-        program,
-      );
-      expect(reply.kind).toBe("rpc_error");
-      expect(messageOf(reply)).toBe("Optional method missing");
-    },
-  );
 });

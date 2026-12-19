@@ -122,12 +122,17 @@ describe("reviewer workspace copies exactly and names what it cannot read (#535 
   it("a directory result keeps FILES.json; only a result with no manifest gets the changed-paths file", async () => {
     const f = fixture();
     writeFileSync(join(f.cwd, "small.txt"), "small\n");
-    writeFileSync(join(f.evidenceDir, "FILES.json"), "{}\n");
+    const manifest = '{"entries":[{"path":"small.txt"}]}\n';
+    writeFileSync(join(f.evidenceDir, "FILES.json"), manifest);
     const prompts: string[] = [];
     const lists: boolean[] = [];
+    let received: string | null = null;
     const probeIt = probe("manifest-reviewer", (spec) => {
+      const dir = join(spec.cwd, ".claudexor-review-evidence");
       prompts.push(spec.prompt);
-      lists.push(existsSync(join(spec.cwd, ".claudexor-review-evidence", "CHANGED_PATHS.json")));
+      lists.push(existsSync(join(dir, "CHANGED_PATHS.json")));
+      const file = join(dir, "FILES.json");
+      received = existsSync(file) ? readFileSync(file, "utf8") : null;
     });
     await reviewCandidate({
       candidateLabel: "Directory result",
@@ -140,6 +145,7 @@ describe("reviewer workspace copies exactly and names what it cannot read (#535 
     expect(prompts[0]).toContain("Read FILES.json");
     expect(prompts[0]).not.toContain("CHANGED_PATHS.json");
     expect(lists).toEqual([false]);
+    expect(received).toBe(manifest);
   });
 
   it("copies exactly a candidate file too large to read as one string", async () => {

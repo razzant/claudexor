@@ -145,5 +145,6 @@ describe("free space before a checkout", () => {
       changed: 1,
       treeMutated: true,
     });
+    expect(readFileSync(join(repo, "new.bin"), "utf8")).toBe("y".repeat(8192));
   });
 });

@@ -6,29 +6,6 @@ import Testing
 
 @MainActor @Suite(.serialized)
 struct HistoryStoreRaceTests {
-    @Test func metadataAcknowledgementWinsOverAnOlderRead() async throws {
-        let source = try HistoryTestSource(count: 1)
-        let gate = HistoryTestGate()
-        let store = ThreadHistoryStore(locationID: .local, threadID: source.detail.thread.id) { selector, limit, _ in
-            let page = try source.page(selector, limit: limit)
-            if selector != nil { await gate.wait() }
-            return page
-        }
-        await store.open()
-        let read = Task { await store.refresh() }
-        try await gate.entered()
-        var json = try source.object(source.detail.thread)
-        json["title"] = "Acknowledged title"
-        let acknowledged = try JSONDecoder().decode(ThreadSummary.self, from: JSONSerialization.data(withJSONObject: json))
-        store.acknowledgeMetadata(acknowledged)
-        gate.release()
-        await read.value
-        #expect(store.header?.thread.title == "Acknowledged title")
-        // A genuinely later observation is authoritative again.
-        await store.jump()
-        #expect(store.header?.thread.title == source.detail.thread.title)
-    }
-
     @Test(arguments: [0, 45]) func missingOrdinalDisclosesUnnumberedArrivals(count: Int) async throws {
         let source = try HistoryTestSource(count: count)
         source.transform = { json in
@@ -59,17 +36,20 @@ struct HistoryStoreRaceTests {
             await store.earlier(retaining: 1)
             for _ in 0..<5 { #expect(store.cacheBytes > 0) }
             #expect(store.rowSizes.count == store.records.count)
+            #expect(!store.rowSizes.isEmpty)
+            #expect(Set(store.rowSizes.keys).isSubset(of: Set(encoded.keys)))
         }
         #expect(encoded.values.allSatisfy { $0 == 1 })
     }
 
-    @Test(arguments: [false, true], [0, 45])
-    func followerRecoveryUsesTheNewestPage(stale: Bool, count: Int) async throws {
+    @Test(arguments: [(0, "arrival"), (0, "epoch"), (45, "epoch"), (45, "stale")])
+    func followerRecoveryUsesTheNewestPage(count: Int, change: String) async throws {
         let source = try HistoryTestSource(count: count)
-        var reject = false
+        var staleReplies = 0
         let store = ThreadHistoryStore(locationID: .local, threadID: source.detail.thread.id) { selector, limit, _ in
-            if reject, case .cursor = selector {
-                reject = false
+            source.requests.append(selector)
+            if change == "stale", staleReplies == 0, case .cursor = selector {
+                staleReplies += 1
                 throw GatewayError.http(status: 409, body: "thread_history_cursor_stale")
             }
             return try source.page(selector, limit: limit)
@@ -77,8 +57,12 @@ struct HistoryStoreRaceTests {
         await store.open()
         store.readingAnchor = store.mountedIDs.first
         (source.detail, source.runs) = try HistoryMockupFixtures.make(count: 85, short: true)
-        if stale { reject = true } else { source.epoch = "replacement-epoch" }
+        source.requests.removeAll()
+        if change == "epoch" { source.epoch = "replacement-epoch" }
         await store.refresh()
+        #expect(staleReplies == (change == "stale" ? 1 : 0))
+        #expect(source.requests.count == (change == "arrival" ? 1 : 2))
+        #expect(store.revision?.epoch == source.epoch)
         #expect(store.mountedIDs.last == "mock-turn-84")
         #expect(store.following && store.navigationFollows && store.readingAnchor == nil)
     }

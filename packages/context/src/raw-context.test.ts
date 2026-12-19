@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,10 +34,12 @@ const sameSource = (root: string, packet: RawContextPacket) => {
   for (const file of packet.readable_files) {
     const stored = execFileSync("git", ["-C", root, "cat-file", "blob", file.blob_oid]);
     expect(Buffer.from(file.content).equals(stored), file.path).toBe(true);
+    const hash = `sha256:${createHash("sha256").update(stored).digest("hex")}`;
+    expect(file.content_hash, file.path).toBe(hash);
     expect(
       packet.file_manifest.find((entry) => entry.path === file.path),
       file.path,
-    ).toMatchObject({ disposition: "full", bytes: stored.length, hash: file.content_hash });
+    ).toMatchObject({ disposition: "full", bytes: stored.length, hash });
   }
 };
 
@@ -92,8 +95,10 @@ describe("raw context packet honours ProjectConfig.context (#147)", () => {
     });
   });
 
-  it("refuses a missing or an uncommitted mandatory file before anything is sent", async () => {
+  it("delivers exact mandatory files from HEAD and refuses missing or uncommitted paths (INV-146)", async () => {
     const root = repo({ "README.md": "# repo\n", ".env": "TOKEN=1\n" }, { "NEW.md": "new\n" });
+    const packet = await buildRawContextPacket(root, "HEAD", { mandatory: [".env"] });
+    expect(packet.readable_files.find((file) => file.path === ".env")?.content).toBe("TOKEN=1\n");
     for (const [mandatory, cause] of [
       ["GONE.md", "GONE.md (missing or unreadable)"],
       ["NEW.md", "NEW.md (missing or unreadable)"],
@@ -108,12 +113,6 @@ describe("raw context packet honours ProjectConfig.context (#147)", () => {
         message: expect.stringContaining(cause),
       });
     }
-  });
-
-  it("delivers a credential-named mandatory file exactly, like any project file (INV-146)", async () => {
-    const root = repo({ "README.md": "# repo\n", ".env": "TOKEN=1\n" });
-    const packet = await buildRawContextPacket(root, "HEAD", { mandatory: [".env"] });
-    expect(packet.readable_files.find((file) => file.path === ".env")?.content).toBe("TOKEN=1\n");
   });
 
   it("honours include and exclude for optional files", async () => {
@@ -213,17 +212,20 @@ describe("raw context budget against the selected model's window (#147)", () => 
     }
     const again = await buildRawContextPacket(root, "HEAD", { capacity: cap });
     expect(again.packet_hash).toBe(packet.packet_hash);
-  });
-
-  it("counts framing and the output allowance: more of either leaves fewer optional files", async () => {
-    const root = repo(files);
-    const sized = async (cap: RawRequestCapacity) =>
-      readable(await buildRawContextPacket(root, "HEAD", { capacity: cap }));
-    const base = { contextWindow: 6_500, outputAllowance: 1_000, framingTokens: 1_500 };
-    expect(await sized(capacity(base))).toHaveLength(3);
-    expect(await sized(capacity({ ...base, framingTokens: 2_600 }))).toHaveLength(2);
-    expect(await sized(capacity({ ...base, outputAllowance: 2_100 }))).toHaveLength(2);
-    expect(await sized(capacity({ ...base, contextWindow: 100_000 }))).toHaveLength(5);
+    const sized = async (overrides: Partial<RawRequestCapacity>) =>
+      buildRawContextPacket(root, "HEAD", { capacity: { ...cap, ...overrides } });
+    expect(readable(await sized({ framingTokens: 2600 }))).toEqual(["a.ts", "b.ts"]);
+    expect(readable(await sized({ outputAllowance: 2100 }))).toEqual(["a.ts", "b.ts"]);
+    expect(readable(await sized({ contextWindow: 100000 }))).toEqual(Object.keys(files));
+    // Four files fit as plain text, but their packet records push this request over its window.
+    const tight = await sized({ contextWindow: 6700 });
+    expect(readable(tight)).toEqual(["a.ts", "b.ts", "c.ts"]);
+    expect(tight.budget?.estimated_packet_tokens).toBe(tokens(tight));
+    expect(tokens(tight) + cap.framingTokens + cap.outputAllowance).toBeLessThanOrEqual(6700);
+    expect(tight.omissions).toMatchObject([
+      { path: "d.ts", reason: "token budget exceeded" },
+      { path: "e.ts", reason: "token budget exceeded" },
+    ]);
   });
 
   it("keeps mandatory files whole while optional files make room for them", async () => {
@@ -235,6 +237,9 @@ describe("raw context budget against the selected model's window (#147)", () => 
     // Path order is the packet's localeCompare order; MUST.md is kept whatever its place.
     expect(readable(packet)).toEqual(["a.ts", "b.ts", "MUST.md"]);
     expect(packet.budget).toMatchObject({ omitted_for_budget: 3, mandatory_paths: ["MUST.md"] });
+    expect(packet.readable_files.find((file) => file.path === "MUST.md")?.content).toBe(
+      `must ${"z".repeat(4000)}\n`,
+    );
   });
 
   it("labels an UNKNOWN window as an assumed ceiling and still records the estimate", async () => {
@@ -250,7 +255,7 @@ describe("raw context budget against the selected model's window (#147)", () => 
       context_window: null,
       output_allowance_tokens: 2_000,
       framing_tokens: 500,
-      selection_limit_tokens: RAW_CONTEXT_ASSUMED_CEILING_TOKENS,
+      selection_limit_tokens: 200_000,
       estimated_packet_tokens: tokens(packet),
       omitted_for_budget: 0,
       mandatory_paths: [],
@@ -289,11 +294,7 @@ describe("raw context budget against the selected model's window (#147)", () => 
     writeFileSync(join(root, "a.txt"), "two\n");
     rmSync(join(root, "gone.txt"));
     writeFileSync(join(root, "new.txt"), "fresh\n");
-    const scratchIndex = join(root, ".git", "scratch-index");
-    const env = { ...process.env, GIT_INDEX_FILE: scratchIndex };
-    execFileSync("git", ["-C", root, "read-tree", "HEAD"], { env });
-    execFileSync("git", ["-C", root, "add", "-A"], { env });
-    const tree = execFileSync("git", ["-C", root, "write-tree"], { env, encoding: "utf8" }).trim();
+    const tree = treeNow(root);
 
     const packet = await buildRawContextPacket(root, base, { candidateTree: tree });
     expect(packet.base_commit_sha).toBe(base);

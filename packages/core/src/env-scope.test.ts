@@ -1,12 +1,13 @@
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CLEAN_ENV_ALLOWLIST,
   WINDOWS_RUNTIME_ENV_KEYS,
   pickAllowlistedEnv,
   composeBaseEnv,
+  composeSpawnEnv,
   PROVIDER_SECRET_ENV,
   providerScrubEnv,
 } from "./env-scope.js";
@@ -17,7 +18,11 @@ const NO_RUNNER = "/no/such/node";
 
 describe("providerScrubEnv", () => {
   it("scrubs cross-provider secrets (codex must not inherit anthropic; claude not openai)", () => {
+    expect(PROVIDER_SECRET_ENV).toContain("OPENAI_API_KEY");
+    expect(PROVIDER_SECRET_ENV).toContain("ANTHROPIC_API_KEY");
     const scrub = providerScrubEnv();
+    expect(scrub.CLAUDEXOR_RAWAPI_KEY).toBeNull();
+    expect(scrub.CLAUDEXOR_RAWAPI_BASE_URL).toBeNull();
     expect(scrub.OPENAI_API_KEY).toBeNull();
     expect(scrub.ANTHROPIC_API_KEY).toBeNull();
     expect(scrub.CLAUDE_CODE_OAUTH_TOKEN).toBeNull();
@@ -35,18 +40,20 @@ describe("providerScrubEnv", () => {
   it("keeps only the one var the chosen route legitimately needs", () => {
     const scrub = providerScrubEnv(["ANTHROPIC_API_KEY"]);
     expect("ANTHROPIC_API_KEY" in scrub).toBe(false); // kept (the adapter sets it)
-    expect(scrub.OPENAI_API_KEY).toBeNull(); // every other provider still scrubbed
-  });
-
-  it("covers both major provider key vars", () => {
-    expect(PROVIDER_SECRET_ENV).toContain("OPENAI_API_KEY");
-    expect(PROVIDER_SECRET_ENV).toContain("ANTHROPIC_API_KEY");
-  });
-
-  it("scrubs raw-api credentials and redirect config", () => {
-    const scrub = providerScrubEnv();
-    expect(scrub.CLAUDEXOR_RAWAPI_KEY).toBeNull();
-    expect(scrub.CLAUDEXOR_RAWAPI_BASE_URL).toBeNull();
+    expect(scrub).toMatchObject({
+      OPENAI_API_KEY: null,
+      OPENAI_BASE_URL: null,
+      ANTHROPIC_BASE_URL: null,
+      CLAUDE_CODE_OAUTH_TOKEN: null,
+      CODEX_ACCESS_TOKEN: null,
+      CLAUDE_CODE_USE_FOUNDRY: null,
+      ANTHROPIC_FOUNDRY_AUTH_TOKEN: null,
+      AZURE_CLIENT_SECRET: null,
+      OPENROUTER_API_KEY: null,
+      AWS_SECRET_ACCESS_KEY: null,
+      CLAUDEXOR_RAWAPI_KEY: null,
+      CLAUDEXOR_RAWAPI_BASE_URL: null,
+    });
   });
 });
 
@@ -130,10 +137,7 @@ describe("composeBaseEnv managed-runner Node prepend rides every lane class (QA-
     rmSync(root, { recursive: true, force: true });
   }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-  // The three lane classes (INV-067) differ only in the scoped HOME + per-harness
-  // config dirs layered on top of the base env; the base env — and its PATH — is
-  // the SAME composeBaseEnv output for all of them. Proving the prepend for each
-  // scoped-HOME shape, under both inheritance modes, covers every lane.
+  // The actual spawn layer applies each profile's directories after resolving PATH.
   const laneEnv = (homeDir: string): Record<string, string> => ({
     HOME: homeDir,
     CODEX_HOME: join(homeDir, ".codex"),
@@ -153,20 +157,27 @@ describe("composeBaseEnv managed-runner Node prepend rides every lane class (QA-
     for (const [label, homeSuffix] of lanes) {
       it(`${mode}: ${label} lane env keeps the managed-runner dir first on PATH`, () => {
         const homeDir = join(root, ...homeSuffix);
-        // A hostile parent PATH with an ad-hoc Homebrew Node first: the QA-022
-        // grandchild-shell hazard. The spawn layer merges the lane's scoped env
-        // (HOME etc.) ON TOP of composeBaseEnv, and the lane env carries no PATH.
-        const parent = { HOME: "/parent", PATH: "/opt/homebrew/bin:/usr/bin" };
-        const base = composeBaseEnv(mode, parent, fakeNode, "darwin");
-        const spawnEnv = { ...base, ...laneEnv(homeDir) };
+        const inherited = join(root, "inherited");
+        const original = Object.getOwnPropertyDescriptor(process, "execPath")!;
+        let spawnEnv: NodeJS.ProcessEnv;
+        try {
+          vi.stubEnv("HOME", join(root, "parent"));
+          vi.stubEnv("PATH", ["/opt/homebrew/bin", "/usr/bin", inherited].join(delimiter));
+          Object.defineProperty(process, "execPath", { ...original, value: fakeNode });
+          spawnEnv = composeSpawnEnv(mode, laneEnv(homeDir));
+        } finally {
+          Object.defineProperty(process, "execPath", original);
+          vi.unstubAllEnvs();
+        }
         const entries = (spawnEnv.PATH ?? "").split(delimiter);
+        expect(entries).toContain(inherited);
         // The exact Node the daemon runs on wins over the killable Homebrew one.
         expect(entries[0]).toBe(runnerDir);
         expect(entries[0]).toBe(dirname(fakeNode));
         // Never removes existing entries — /usr/bin still resolvable downstream.
         expect(entries).toContain("/usr/bin");
         // The lane's scoped HOME is the effective HOME the harness child sees.
-        expect(spawnEnv.HOME).toBe(homeDir);
+        expect(spawnEnv).toMatchObject(laneEnv(homeDir));
       });
     }
   }
@@ -178,6 +189,15 @@ describe("composeBaseEnv managed-runner Node prepend rides every lane class (QA-
     // Prepending a killable Node's dir would poison the very shell we protect.
     expect((base.PATH ?? "").split(delimiter)[0]).not.toBe(dirname(brewNode));
     expect((base.PATH ?? "").split(delimiter)[0]).toBe("/parent/.claudexor/node/bin");
+    const dir = join(root, "Cellar", "node", "25.8.1", "bin");
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o755);
+    const executable = join(dir, "node");
+    writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const first = (platform: NodeJS.Platform) =>
+      composeBaseEnv("mirror_native", parent, executable, platform).PATH?.split(delimiter)[0];
+    expect(first("linux")).toBe(dir);
+    expect(first("darwin")).toBe("/parent/.claudexor/node/bin");
   });
 });
 

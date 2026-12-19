@@ -642,9 +642,16 @@ Tests and local smokes must never touch real user state:
   blocks until the daemon is actually ready, so a follow-up `status`/run can't race it.
 - Real-harness dogfood lives in `scripts/real-harness-battery.mjs`. Its default
   scratch mode runs disposable repos under `~/.claudexor/dogfood`, with an
-  isolated config root. It asserts engine-owned artifacts, quarantines repeated
-  host/network transient failures as ENV, and must not target the Claudexor repo
-  for harness writes.
+  isolated config root. Deep Scan reconciles the scout denominator and omissions
+  with the journal and names proven pre-dispatch refusals beside the run id.
+  On clean branch/commit fixtures, the saved tree must match the delivered Git
+  tree and the pre-apply HEAD must be its sole parent. Positive Ask checks require
+  the expected `runFacts.deliverable` and a zero outcome exit. MCP follows the
+  accepted job even when its initial state is unknown. MCP and ACP bind to the
+  phase project (and ACP to its new session's turn), match the rendered primary
+  answer, and verify receipt parity separately. Structured CLI failures take
+  precedence over transient host/network diagnostics (ENV). Only known read
+  commands may retry. Harness writes must not target the Claudexor repo.
 - A credentialed disposable VM may opt into the existing default login state:
 
   ```bash
@@ -703,7 +710,8 @@ Tests and local smokes must never touch real user state:
   Every Codex and
   Claude task attempt in the daemon's complete new-job inventory must disclose
   `local_session` from `native_session`; an API fallback or undisclosed route
-  fails this VM acceptance, while Cursor retains its declared credential
+  fails this VM acceptance. A Deep Scan refusal explains a missing start
+  without satisfying route proof. Cursor retains its declared credential
   transport. The lane is strict: FAIL, ENV, or required SKIP greater than zero,
   a phase filter, or omission of Codex, Claude, Cursor, or Agy makes the
   acceptance run fail. A typed OpenCode conditional omission is counted

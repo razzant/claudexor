@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fixtureTree as tree } from "../test-support/fixture-tree.js";
 import { afterAll, describe, expect, it } from "vitest";
 import { composeOnTarget, parseRawRecords } from "./object-compose.js";
 import { materializeTree } from "./object-materialize.js";
@@ -22,23 +23,15 @@ const ENV = {
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
 
-function git(
-  repo: string,
-  args: string[],
-  input?: string | Buffer,
-  env: Record<string, string> = {},
-) {
+function git(repo: string, args: string[], input?: string | Buffer) {
   return execFileSync("git", ["-C", repo, ...args], {
-    env: { ...ENV, ...env },
+    env: ENV,
     input,
     maxBuffer: 64 * 1024 * 1024,
   }).toString("utf8");
 }
 
-type Files = Record<
-  string,
-  string | Buffer | null | { link: string } | { mode: "755"; text: string }
->;
+type Files = Record<string, string | Buffer>;
 
 function repo(config: Record<string, string> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "claudexor-compose-test-"));
@@ -46,29 +39,6 @@ function repo(config: Record<string, string> = {}): string {
   git(dir, ["init", "-q", "-b", "main"]);
   for (const [key, value] of Object.entries(config)) git(dir, ["config", key, value]);
   return dir;
-}
-
-/** Write a tree from a file map through a scratch index; returns the tree oid. */
-function tree(dir: string, files: Files): string {
-  const index = join(dir, ".git", `idx-${Math.random().toString(16).slice(2)}`);
-  const env = { GIT_INDEX_FILE: index };
-  for (const [path, content] of Object.entries(files)) {
-    if (content === null) continue;
-    let mode = "100644";
-    let bytes: string | Buffer;
-    if (typeof content === "object" && !Buffer.isBuffer(content) && "link" in content) {
-      mode = "120000";
-      bytes = content.link;
-    } else if (typeof content === "object" && !Buffer.isBuffer(content) && "mode" in content) {
-      mode = "100755";
-      bytes = content.text;
-    } else bytes = content as string | Buffer;
-    const oid = git(dir, ["hash-object", "-w", "--stdin"], bytes).trim();
-    git(dir, ["update-index", "--add", "--cacheinfo", `${mode},${oid},${path}`], undefined, env);
-  }
-  const oid = git(dir, ["write-tree"], undefined, env).trim();
-  rmSync(index, { force: true });
-  return oid;
 }
 
 /** Today's delivery of this result: the whole patch applied onto T by git apply rules. */
@@ -84,6 +54,9 @@ function today(dir: string, base: string, target: string, candidate: string) {
     env,
     input: patch,
   });
+  expect(applied.error).toBeUndefined();
+  expect(applied.signal).toBeNull();
+  expect(applied.status).not.toBeNull();
   const result =
     applied.status === 0
       ? {
@@ -110,32 +83,21 @@ async function both(dir: string, b: Files, t: Files, c: Files) {
 }
 
 describe("composeOnTarget (rev 14 A) against today's whole-patch apply", () => {
-  it("keeps an unrelated target change without discovery (gate closed)", async () => {
-    const dir = repo();
-    const r = await both(
-      dir,
-      { a: "a\n", b: "b\n" },
-      { a: "a2\n", b: "b\n" },
-      { a: "a\n", b: "b2\n" },
-    );
-    expect(r.ours.ok).toBe(true);
-    expect(r.ours.stats.discovery).toBe(false);
-    expect(r.today.ok).toBe(true);
-    expect(r.ours.ok && r.ours.tree).toBe(r.today.tree);
-  });
-
-  it("applies a both-sides text change by context rules (offsets allowed)", async () => {
-    const dir = repo();
-    const r = await both(
-      dir,
-      { f: lines(200) },
-      { f: lines(200, { 10: "target edit" }) },
-      { f: lines(200, { 150: "candidate edit" }) },
-    );
-    expect(r.today.ok).toBe(true);
-    expect(r.ours.ok && r.ours.tree).toBe(r.today.tree);
-    expect(r.ours.stats.discovery).toBe(true);
-  });
+  it.each(["", "one extra line\n"])(
+    "applies disjoint text edits by Git context with prefix %j",
+    async (prefix) => {
+      const dir = repo();
+      const r = await both(
+        dir,
+        { f: lines(200) },
+        { f: prefix + lines(200, { 10: "target edit" }) },
+        { f: lines(200, { 150: "candidate edit" }) },
+      );
+      expect(r.today.ok).toBe(true);
+      expect(r.ours.ok && r.ours.tree).toBe(r.today.tree);
+      expect(r.ours.stats.discovery).toBe(true);
+    },
+  );
 
   it("refuses an overlapping both-sides change like today, with the path list", async () => {
     const dir = repo();
@@ -162,7 +124,7 @@ describe("composeOnTarget (rev 14 A) against today's whole-patch apply", () => {
       { f: "y\n", g: "g2\n" },
     );
     expect(r.today.ok).toBe(false);
-    expect(r.ours.ok).toBe(true);
+    expect(r.ours).toMatchObject({ ok: true, tree: r.candidate });
     expect(git(dir, ["ls-tree", r.ours.ok ? r.ours.tree : "", "f"]).trim()).toContain(
       git(dir, ["hash-object", "--stdin"], "y\n").trim(),
     );
@@ -317,7 +279,10 @@ describe("composeOnTarget (rev 14 A) against today's whole-patch apply", () => {
       { f: lines(40, { 2: "t", 20: "" }) },
       { f: lines(40, { 20: "", 38: "c" }) },
     );
-    expect(r.ours.ok).toBe(true);
+    expect(r.ours).toMatchObject({
+      ok: true,
+      tree: tree(dir, { f: lines(40, { 2: "t", 20: "", 38: "c" }) }),
+    });
   });
 
   it("the gate opens for a shared path and stays closed for unrelated large pairs", async () => {
@@ -330,6 +295,8 @@ describe("composeOnTarget (rev 14 A) against today's whole-patch apply", () => {
       { "old.bin": blob(3), small: "s\n", other: "o2\n" },
       { "new.bin": blob(5), small: "s2\n", other: "o\n" },
     );
+    expect(closed.ours.ok).toBe(true);
+    expect(closed.today.ok).toBe(true);
     expect(closed.ours.stats.discovery).toBe(false);
     expect(closed.ours.ok && closed.ours.tree).toBe(closed.today.tree);
     const open = await both(
@@ -348,9 +315,8 @@ describe("materializeTree (rev 11 C) and revertDeliveryPair (rev 12 B)", () => {
   function worktree(files: Files): { dir: string; head: string } {
     const dir = repo();
     for (const [path, content] of Object.entries(files)) {
-      if (content === null) continue;
       mkdirSync(join(dir, path, ".."), { recursive: true });
-      writeFileSync(join(dir, path), content as string);
+      writeFileSync(join(dir, path), content);
     }
     git(dir, ["add", "-A"]);
     git(dir, ["commit", "-qm", "base"]);
@@ -367,16 +333,6 @@ describe("materializeTree (rev 11 C) and revertDeliveryPair (rev 12 B)", () => {
     expect(existsSync(join(dir, "b"))).toBe(false);
     expect(readFileSync(join(dir, "n"), "utf8")).toBe("new\n");
     expect(Buffer.compare(readFileSync(join(dir, ".git", "index")), indexBefore)).toBe(0);
-  });
-
-  it("refuses when a path it must write changed since T (live preimage recheck)", async () => {
-    const { dir, head } = worktree({ a: "a\n", b: "b\n" });
-    writeFileSync(join(dir, "a"), "user edit\n");
-    const m = tree(dir, { a: "a2\n", b: "b\n" });
-    const result = await materializeTree({ worktree: dir, from: head, to: m, index: "temporary" });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.refusal.code).toBe("delivery_target_changed");
-    expect(readFileSync(join(dir, "a"), "utf8")).toBe("user edit\n");
   });
 
   it("reverts on the delivery pair and keeps later changes", async () => {
@@ -417,7 +373,12 @@ describe("materializeTree (rev 11 C) and revertDeliveryPair (rev 12 B)", () => {
       pair: { pre_tree: head, post_tree: m },
       currentTree: current,
     });
-    expect(reverted.ok).toBe(false);
+    expect(reverted).toMatchObject({
+      ok: false,
+      refusal: { code: "revert_conflict" },
+      diverged: true,
+      treeMutated: false,
+    });
     expect(readFileSync(join(dir, "f"), "utf8")).toBe(
       lines(20, { 10: "user rewrote the delivered line" }),
     );

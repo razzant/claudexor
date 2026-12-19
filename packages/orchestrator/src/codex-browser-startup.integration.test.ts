@@ -43,9 +43,11 @@ const REPORT = JSON.stringify({
 /** A Codex app-server whose Browser reports `starting`, then `outcome` if any. */
 function codexWithBrowser(outcome?: Outcome) {
   const methods: string[] = [];
+  const statesAtTurn: unknown[] = [];
   let spawns = 0;
   const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
     spawns += 1;
+    let browserState: unknown;
     const queue: Frame[] = [];
     let wake: (() => void) | undefined;
     let ended = false;
@@ -62,6 +64,7 @@ function codexWithBrowser(outcome?: Outcome) {
       write(line) {
         const { id, method } = JSON.parse(line) as { id?: number; method: string };
         methods.push(method);
+        if (method === "turn/start") statesAtTurn.push(browserState);
         const reply = (result: Frame): Frame => ({ id, result });
         const turn = { threadId: THREAD, turnId: "turn-1" };
         if (method === "initialize") push(reply({}));
@@ -99,12 +102,15 @@ function codexWithBrowser(outcome?: Outcome) {
     });
     while (!ended || queue.length) {
       const frame = queue.shift();
-      if (frame) yield { type: "stdout", line: JSON.stringify(frame) };
-      else await new Promise<void>((resolve) => (wake = resolve));
+      if (frame) {
+        if (frame["method"] === "mcpServer/startupStatus/updated")
+          browserState = (frame["params"] as Frame)["status"];
+        yield { type: "stdout", line: JSON.stringify(frame) };
+      } else await new Promise<void>((resolve) => (wake = resolve));
     }
     yield { type: "exit", code: 0, signal: null, durationMs: 0 };
   };
-  return { spawn, methods, spawns: () => spawns };
+  return { spawn, methods, statesAtTurn, spawns: () => spawns };
 }
 
 /** Which of the orchestrator's two Stop channels reach the app-server run loop. */
@@ -290,9 +296,12 @@ describe("the selected Browser's startup outcome reaches the run's route facts (
   ])("$outcome.status", async ({ outcome, expected }) => {
     const out = await browserRun({ outcome });
     // The turn starts only after the outcome, and Browser stays optional either way.
+    expect(out.peer.methods).toContain("thread/start");
     expect(out.peer.methods.indexOf("turn/start")).toBeGreaterThan(
       out.peer.methods.indexOf("thread/start"),
     );
+    expect(out.peer.statesAtTurn).toEqual([outcome.status]);
+    expect(out.result.lifecycle, out.result.summary).toBe("succeeded");
     expect(out.attempt?.native_session_started).toBe(true);
     expect(out.attempt?.browser?.startup).toMatchObject({ ...expected });
     expect(out.attempt?.browser?.startup?.waited_ms).toBeGreaterThanOrEqual(0);

@@ -41,7 +41,7 @@ const at = (seq: number, extra: Record<string, unknown> = {}) => ({
 });
 
 describe("compacted journal frames", () => {
-  it("replays nested records with escaped delimiters and Unicode payloads", () => {
+  it("numbers dense legacy records and replays nested data with escaped delimiters and Unicode payloads", () => {
     const records = [
       {
         time: "2026-01-01T00:00:00.000Z",
@@ -56,12 +56,14 @@ describe("compacted journal frames", () => {
         type: "probe.finished",
         payload: { ok: true },
       },
+      at(3),
     ];
 
     const result = replayFrames(compactedFrame(records), "global");
 
     expect(result.error).toBeNull();
     expect(result.incompleteOffset).toBeNull();
+    expect(result.records.map(({ seq }) => seq)).toEqual([1, 2, 3]);
     expect(result.records.map(({ time, type, payload }) => ({ time, type, payload }))).toEqual(
       records,
     );
@@ -132,11 +134,13 @@ describe("seq-preserving compacted snapshots", () => {
       seq: 1,
       logicalSpan: 4,
     });
-    const second = compactedFrame([at(5, { seq: 5 })], undefined, {
-      seq: 5,
-      logicalSpan: 3,
-      previousFrameHash: hashOf(first),
-    });
+    const next = (seq: number) =>
+      compactedFrame([at(seq, { seq })], undefined, {
+        seq: 5,
+        logicalSpan: 3,
+        previousFrameHash: hashOf(first),
+      });
+    const second = next(5);
     const empty = compactedFrame([], undefined, {
       seq: 8,
       logicalSpan: 2,
@@ -156,12 +160,13 @@ describe("seq-preserving compacted snapshots", () => {
     const result = replayFrames(Buffer.concat([first, second, empty, tail]), "global");
     expect(result.error).toBeNull();
     expect(result.records.map((record) => record.seq)).toEqual([1, 3, 5, 10]);
-  });
 
-  it("still decodes a legacy dense snapshot without seq fields", () => {
-    const result = replayFrames(compactedFrame([at(1), at(2), at(3)]), "global");
-    expect(result.error).toBeNull();
-    expect(result.records.map((record) => record.seq)).toEqual([1, 2, 3]);
+    const invalid = replayFrames(Buffer.concat([first, next(4)]), "global");
+    expect(invalid.records.map(({ seq }) => seq)).toEqual([1, 3]);
+    expect(invalid.error).toEqual({
+      offset: first.length,
+      reason: "compacted snapshot is invalid: Error: record sequence is invalid",
+    });
   });
 
   it.each([
@@ -179,7 +184,7 @@ describe("seq-preserving compacted snapshots", () => {
       { logicalSpan: 3 },
       "record sequence is invalid",
     ],
-    ["seq before the header", [at(0, { seq: 0 })], { logicalSpan: 2 }, "invalid logical record"],
+    ["a zero seq", [at(0, { seq: 0 })], { logicalSpan: 2 }, "invalid logical record"],
     [
       "seq past the span",
       [at(1, { seq: 1 }), at(9, { seq: 9 })],

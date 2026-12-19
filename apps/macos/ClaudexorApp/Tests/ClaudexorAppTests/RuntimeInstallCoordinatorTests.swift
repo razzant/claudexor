@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import ClaudexorKit
@@ -99,6 +100,7 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
     /// mutate filesystem state between the failed forward write and the rollback
     /// restore (e.g. drop a permissions obstruction).
     var onStop: (@Sendable () -> Void)?
+    var onStart: (@Sendable () -> Void)?
     var replacementStopResults: [StubReplacementStopResult] = []
     /// Serving handshakes for which an exact identity (keyed by `key(_:)`)
     /// still answers in recovery-only admission before normal admission
@@ -130,6 +132,7 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
         }
     }
     func start() throws {
+        onStart?()
         try lock.withLock {
             starts += 1
             if startThrowsOnce && starts == 1 { throw StubStartError() }
@@ -221,18 +224,19 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
 
     // MARK: - Happy path
 
-    @Test func installsUnpacksAndSwapsAtomically() async throws {
+    @Test func stopsTheServingEngineBeforeSwappingAndStartsWithTheInstalledPointer() async throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let installer = RuntimeInstaller(root: root)
         let (bytes, sha) = try fixtureClosure()
         let daemon = StubDaemon()
         daemon.probeReturns = "3.4.0"
-        // The previous engine serves until the swap; the candidate answers after.
+        let observed = RuntimeClosureIdentity(version: "3.2.0", buildSha: previousBuildSha)
         daemon.handshakeIdentitySequence = [
-            RuntimeClosureIdentity(version: "3.2.0", buildSha: previousBuildSha)
+            observed, RuntimeClosureIdentity(version: "3.4.0", buildSha: candidateBuildSha),
         ]
-        daemon.handshakeReturns = "3.4.0"
+        daemon.onStop = { #expect(!FileManager.default.fileExists(atPath: installer.currentPointerURL.path)) }
+        daemon.onStart = { #expect(installer.readCurrent()?.engineSha == candidateBuildSha) }
 
         let recorder = PhaseRecorder()
         let coord = RuntimeInstallCoordinator(
@@ -253,32 +257,9 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
         #expect(installer.containedDaemonScript(current) != nil)
         // Stop-before-swap, relaunch-after.
         #expect(daemon.stops == 1)
+        #expect(daemon.stoppedIdentities == [observed])
         #expect(daemon.starts == 1)
         #expect(recorder.contains(.done(version: "3.4.0")))
-    }
-
-    @Test func forwardStopBindsTheFreshObservedServingIdentityNotTheInstallTarget() async throws {
-        let root = tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let installer = RuntimeInstaller(root: root)
-        let (bytes, sha) = try fixtureClosure()
-        let daemon = StubDaemon()
-        daemon.probeReturns = "3.4.0"
-        let observed = RuntimeClosureIdentity(
-            version: "3.2.0", buildSha: previousBuildSha)
-        daemon.handshakeIdentitySequence = [
-            observed,
-            RuntimeClosureIdentity(version: "3.4.0", buildSha: candidateBuildSha),
-        ]
-        let coord = RuntimeInstallCoordinator(
-            installer: installer, transport: LocalTransport(bytes), daemon: daemon,
-            lifecycleOwner: testInstallLifecycleOwner,
-            rollbackSelection: { testBundledSelection })
-
-        _ = try await coord.install(
-            manifest: manifest(version: "3.4.0", sha: sha), assetURL: assetURL)
-
-        #expect(daemon.stoppedIdentities == [observed])
     }
 
     @Test func reconciliationAndInstallShareOneExactSessionLifecycleLease() async throws {
@@ -377,7 +358,8 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
             lifecycleOwner: testInstallLifecycleOwner)
         // A manifest whose sha does NOT match the served bytes.
         let bad = manifest(version: "3.4.0", sha: String(repeating: "e", count: 64))
-        await #expect(throws: RuntimeInstallError.self) {
+        let actual = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        await #expect(throws: RuntimeInstallError.shaMismatch(expected: bad.sha256, actual: actual)) {
             try await coord.install(manifest: bad, assetURL: assetURL)
         }
         #expect(installer.readCurrent() == nil)  // never swapped
@@ -455,31 +437,19 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
         #expect(daemon.starts == 0)
     }
 
-    @Test func refusesWhenTheProbeVersionMismatches() async throws {
+    @Test(arguments: [
+        RuntimeClosureIdentity(version: "3.4.0", buildSha: wrongBuildSha),
+        RuntimeClosureIdentity(version: "9.9.9", buildSha: candidateBuildSha),
+        RuntimeClosureIdentity(version: "9.9.9", buildSha: wrongBuildSha),
+    ])
+    func refusesAMismatchedProbeBeforeStoppingTheServingEngine(_ observed: RuntimeClosureIdentity) async throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let installer = RuntimeInstaller(root: root)
         let (bytes, sha) = try fixtureClosure()
         let daemon = StubDaemon()
-        daemon.probeReturns = "9.9.9"  // wrong
-        let coord = RuntimeInstallCoordinator(
-            installer: installer, transport: LocalTransport(bytes), daemon: daemon,
-            lifecycleOwner: testInstallLifecycleOwner)
-        await #expect(throws: RuntimeInstallError.self) {
-            try await coord.install(manifest: manifest(version: "3.4.0", sha: sha), assetURL: assetURL)
-        }
-        #expect(installer.readCurrent() == nil)
-        #expect(daemon.stops == 0)
-    }
-
-    @Test func refusesWhenProbeVersionMatchesButBuildShaDoesNot() async throws {
-        let root = tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let installer = RuntimeInstaller(root: root)
-        let (bytes, sha) = try fixtureClosure()
-        let daemon = StubDaemon()
-        daemon.probeReturns = "3.4.0"
-        daemon.probeBuildSha = wrongBuildSha
+        daemon.probeReturns = observed.version
+        daemon.probeBuildSha = observed.buildSha
         let coord = RuntimeInstallCoordinator(
             installer: installer, transport: LocalTransport(bytes), daemon: daemon,
             lifecycleOwner: testInstallLifecycleOwner)
@@ -491,8 +461,7 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
         #expect(error as? RuntimeInstallError == .probeMismatch(
             expected: RuntimeClosureIdentity(
                 version: "3.4.0", buildSha: candidateBuildSha),
-            got: RuntimeClosureIdentity(
-                version: "3.4.0", buildSha: wrongBuildSha)))
+            got: observed))
         #expect(installer.readCurrent() == nil)
         #expect(daemon.stops == 0)
     }
@@ -596,13 +565,17 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
         let daemon = StubDaemon()
         daemon.probeReturns = "3.4.0"  // probe OK
         daemon.handshakeReturns = "3.2.0"  // but the relaunched engine is NOT 3.4.0
+        let recorder = PhaseRecorder()
         let coord = RuntimeInstallCoordinator(
             installer: installer, transport: LocalTransport(bytes), daemon: daemon,
-            lifecycleOwner: testInstallLifecycleOwner)
-
-        await #expect(throws: RuntimeInstallError.self) {
+            lifecycleOwner: testInstallLifecycleOwner, onPhase: { recorder.record($0) })
+        let failure = RuntimeInstallError.handshakeMismatch(
+            expected: RuntimeClosureIdentity(version: "3.4.0", buildSha: candidateBuildSha),
+            got: RuntimeClosureIdentity(version: "3.2.0", buildSha: previousBuildSha))
+        await #expect(throws: failure) {
             try await coord.install(manifest: manifest(version: "3.4.0", sha: sha), assetURL: assetURL)
         }
+        #expect(recorder.contains(.rolledBack(reason: "post-relaunch handshake mismatch")))
         // Rolled BACK: the active pointer is the previous 3.2.0 again.
         let current = try #require(installer.readCurrent())
         #expect(current.version == "3.2.0")
@@ -704,13 +677,20 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
             RuntimeClosureIdentity(version: "3.2.0", buildSha: previousBuildSha),
         ]
         daemon.startThrowsOnce = true  // the relaunch throws
+        let recorder = PhaseRecorder()
         let coord = RuntimeInstallCoordinator(
             installer: installer, transport: LocalTransport(bytes), daemon: daemon,
-            lifecycleOwner: testInstallLifecycleOwner)
+            lifecycleOwner: testInstallLifecycleOwner, onPhase: { recorder.record($0) })
 
-        await #expect(throws: RuntimeInstallError.self) {
+        let error = await captureError {
             try await coord.install(manifest: manifest(version: "3.4.0", sha: sha), assetURL: assetURL)
         }
+        guard case .io(let message)? = error as? RuntimeInstallError else {
+            Issue.record("Expected the original relaunch error after rollback")
+            return
+        }
+        #expect(message.contains("engine relaunch failed"))
+        #expect(recorder.contains(.rolledBack(reason: "engine relaunch failed after swap")))
         // Rolled BACK: the active pointer is the previous 3.2.0, engine works.
         let current = try #require(installer.readCurrent())
         #expect(current.version == "3.2.0")
@@ -818,7 +798,8 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
 
     // MARK: - Rollback verifies recovery (Fix 2)
 
-    @Test func rollbackReportsFailedWhenTheRestoreWriteFails() async throws {
+    @Test(arguments: [1, 2])
+    func rollbackReportsFailedWhenTheRestoreWriteFails(blockedAtStop: Int) async throws {
         let root = tempRoot()
         defer {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
@@ -833,8 +814,11 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
             RuntimeClosureIdentity(version: "3.2.0", buildSha: previousBuildSha)
         ]
         daemon.handshakeReturns = "9.9.9"  // step-10 mismatch → rollback
-        // stop() runs first in rollback; lock the root so the restore write fails.
+        // A failure from the first stop blocks both writes. A failure from
+        // the second lets the candidate land and blocks only the restoration.
+        let stops = Counter()
         daemon.onStop = { [rootPath = root.path] in
+            guard stops.next() == blockedAtStop else { return }
             try? FileManager.default.setAttributes(
                 [.posixPermissions: 0o500], ofItemAtPath: rootPath)
         }
@@ -851,6 +835,9 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
             Issue.record("expected recoveryFailed, got \(String(describing: err))"); return
         }
         #expect(step.contains("pointer"))
+        #expect(daemon.stops == 2)
+        #expect(daemon.starts == (blockedAtStop == 1 ? 0 : 1))
+        #expect(installer.readCurrent()?.version == (blockedAtStop == 1 ? "3.2.0" : "3.4.0"))
         // A recovery failure is surfaced as .failed, never a green .rolledBack.
         #expect(recorder.phases.contains { if case .failed = $0 { return true }; return false })
         #expect(!recorder.phases.contains { if case .rolledBack = $0 { return true }; return false })
@@ -882,7 +869,8 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
         #expect(step.contains("relaunch"))
     }
 
-    @Test func rollbackReportsFailedWhenTheRecoveredEngineReportsAWrongVersion() async throws {
+    @Test(arguments: [wrongBuildSha, previousBuildSha])
+    func rollbackReportsFailedWhenTheRecoveredEngineReportsAWrongVersion(_ shaAtRecovery: String) async throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let installer = RuntimeInstaller(root: root)
@@ -891,11 +879,10 @@ private final class StubDaemon: RuntimeDaemonControl, @unchecked Sendable {
         let daemon = StubDaemon()
         daemon.probeReturns = "3.4.0"
         daemon.handshakeIdentitySequence = [
-            RuntimeClosureIdentity(version: "3.2.0", buildSha: previousBuildSha)
+            RuntimeClosureIdentity(version: "3.2.0", buildSha: previousBuildSha),
+            RuntimeClosureIdentity(version: "9.9.9", buildSha: wrongBuildSha),
+            RuntimeClosureIdentity(version: "9.9.9", buildSha: shaAtRecovery),
         ]
-        // 9.9.9 is neither the new (3.4.0) nor the previous (3.2.0) version, so the
-        // step-10 handshake AND the rollback handshake both mismatch.
-        daemon.handshakeReturns = "9.9.9"
         let coord = RuntimeInstallCoordinator(
             installer: installer, transport: LocalTransport(bytes), daemon: daemon,
             lifecycleOwner: testInstallLifecycleOwner)

@@ -94,6 +94,67 @@ struct ThreadSwitchReconciliationTests {
         try result.get()
     }
 
+    @Test func delayedThreadAResponseCannotReplaceSelectedThreadB() async throws {
+        defer { HistoryURLProtocol.handler = nil }
+        let (model, _) = ThreadHistoryIntegrationTests().makeModel(.local)
+        let first = try distinctHistorySource(thread: "A", runPrefix: "a", count: 0)
+        let second = try distinctHistorySource(thread: "B", runPrefix: "b", count: 0)
+        let gate = RunListGate()
+        var arrived = false
+        HistoryURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/v2/threads/A/history":
+                arrived = true
+                await gate.wait()
+                return (200, try JSONEncoder().encode(first.page(nil)))
+            case "/v2/threads/B/history":
+                return (200, try JSONEncoder().encode(second.page(nil)))
+            default: throw URLError(.badURL)
+            }
+        }
+        let open = Task { await model.openThread("A") }
+        try await withReleasedGates([gate], tasks: { [open] }) {
+            try await until { arrived }
+            await model.openThread("B")
+            #expect(model.selectedHistory?.header?.thread.id == "B")
+        }
+        #expect(model.selectedThreadId == "B")
+        #expect(model.selectedHistory?.header?.thread.id == "B")
+    }
+
+    @Test func remoteStreamRefreshKeepsVisibleConversationUntilReplacementArrives() async throws {
+        defer { HistoryURLProtocol.handler = nil }
+        let location = ExecutionLocationID.remote(UUID())
+        let (model, _) = ThreadHistoryIntegrationTests().makeModel(location)
+        let source = try distinctHistorySource(thread: "remote-thread", runPrefix: "r", count: 1)
+        let gate = RunListGate()
+        var reads = 0
+        HistoryURLProtocol.handler = { request in
+            guard request.url?.path == "/v2/threads/remote-thread/history" else { throw URLError(.badURL) }
+            reads += 1
+            if reads == 2 { await gate.wait() }
+            let title = reads == 1 ? "Visible" : "Refreshed"
+            source.transform = { json in
+                var header = json["header"] as! [String: Any]
+                var thread = header["thread"] as! [String: Any]
+                thread["title"] = title
+                header["thread"] = thread
+                json["header"] = header
+            }
+            source.runs[0].answerText = "\(title) answer"
+            return (200, try JSONEncoder().encode(source.page(nil)))
+        }
+        await model.openThread(locationID: location, id: "remote-thread")
+        let refresh = Task { await model.refreshOpenThread(locationID: location, id: "remote-thread") }
+        try await withReleasedGates([gate], tasks: { [refresh] }) {
+            try await until { reads == 2 }
+            #expect(model.selectedHistory?.header?.thread.title == "Visible")
+            #expect(model.selectedHistory?.rows.first?.primaryOutput?.text == "Visible answer")
+        }
+        #expect(model.selectedHistory?.header?.thread.title == "Refreshed")
+        #expect(model.selectedHistory?.rows.first?.primaryOutput?.text == "Refreshed answer")
+    }
+
     @Test(arguments: [false, true])
     func historyIsInstalledBeforeAnUnrelatedRunListAnswers(secondTrigger: Bool) async throws {
         defer { HistoryURLProtocol.handler = nil }
@@ -168,10 +229,14 @@ struct ThreadSwitchReconciliationTests {
             try await until { model.selectedHistory?.state == .ready }
         }
         #expect(runLists == 1)
+        #expect(model.selectedHistory?.state == .ready)
+        #expect(model.selectedHistory?.mountedIDs == ["mock-turn-0", "mock-turn-1", "mock-turn-2"])
         #expect(model.runListReconciliationNeeded)
         #expect(model.liveTasks.map(\.id) == ["run-other-thread"]) // last-known rows kept
         await model.refreshOpenThread(locationID: .local, id: threadB)
         #expect(runLists == 2 && model.runListReconciliationNeeded) // still failing: still due
+        #expect(model.selectedHistory?.state == .ready)
+        #expect(model.selectedHistory?.mountedIDs == ["mock-turn-0", "mock-turn-1", "mock-turn-2"])
     }
 
     @Test(arguments: ["no-live-runs", "same-thread-refresh"])

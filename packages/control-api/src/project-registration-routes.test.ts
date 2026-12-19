@@ -67,6 +67,8 @@ describe("paired project registration routes", () => {
         expect.objectContaining({ name: "folderState", required: false, enum: ["include"] }),
       ],
     });
+    for (const parameter of probe!.parameters)
+      expect(parameter).toMatchObject({ location: "query", repeatable: false });
     expect(
       OPERATION_CATALOG.operations.find(
         (o) => o.method === "POST" && o.path === "/v2/projects/:id/release",
@@ -76,6 +78,7 @@ describe("paired project registration routes", () => {
       requestSchema: "ControlProjectBinding",
       responseSchema: "ControlProjectReleaseReceipt",
       idempotency: "natural",
+      parameters: [],
     });
   });
 

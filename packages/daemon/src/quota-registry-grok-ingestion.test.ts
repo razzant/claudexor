@@ -62,6 +62,8 @@ describe("Grok quota ingestion through the real adapter", () => {
         expect(snapshot?.constraints.some((constraint) => constraint.cooldown_until !== null)).toBe(
           true,
         );
+        const recovered = new QuotaRegistry(journal).read().snapshots;
+        expect(recovered).toEqual([snapshot]);
       } finally {
         journal.close();
         rmSync(root, { recursive: true, force: true });

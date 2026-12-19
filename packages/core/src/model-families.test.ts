@@ -66,6 +66,8 @@ describe("family/<key> resolves to a listed member of the running account", () =
   });
 
   it.each([
+    ["low", "grok-4.7-low", "exact"],
+    ["high", "grok-4.7-high", "exact"],
     ["xhigh", "grok-4.7-xhigh", "exact"],
     ["medium", "grok-4.7-medium", "exact"],
     ["max", "grok-4.7-xhigh", "downward"],
@@ -73,6 +75,13 @@ describe("family/<key> resolves to a listed member of the running account", () =
   ] as const)("family/grok-4.7 + %s → %s (%s), never a -fast sibling", (effort, id, resolution) => {
     const selected = selectModelFamilyVariant(effort, "family/grok-4.7", ROWS);
     expect(selected.model).toBe(id);
+    expect(
+      selectEffortVariant(
+        effort,
+        "grok-4.7-high",
+        ROWS.map((r) => r.id),
+      ).model,
+    ).toBe(id);
     expect(EffortResolution.parse(selected.effort)).toMatchObject({
       requested: effort,
       submitted: id.split("-").at(-1),
@@ -119,18 +128,6 @@ describe("family/<key> resolves to a listed member of the running account", () =
     expect(
       refusal(() => selectModelFamilyVariant("high", "family/composer-2", ROWS)).message,
     ).toContain('lists no level variant of family "composer-2"');
-  });
-
-  it("agrees with the legacy native path wherever both choose", () => {
-    for (const effort of ["low", "medium", "high", "xhigh", "max", "minimal"]) {
-      expect(selectModelFamilyVariant(effort, "family/grok-4.7", ROWS).model).toBe(
-        selectEffortVariant(
-          effort,
-          "grok-4.7-high",
-          ROWS.map((r) => r.id),
-        ).model,
-      );
-    }
   });
 });
 
@@ -232,7 +229,6 @@ describe("family/<key> is refused before any spawn, never stripped or forwarded"
 describe("listModelFamilies publishes what a spawn can choose", () => {
   it("offers unambiguous families with two or more levels, ordered by key and level", () => {
     const families = listModelFamilies(ROWS);
-    for (const family of families) HarnessModelFamily.parse(family);
     expect(families.map((f) => f.selector)).toEqual([
       "family/claude-opus-5-5-thinking",
       "family/gemini-4-neon",
@@ -251,6 +247,14 @@ describe("listModelFamilies publishes what a spawn can choose", () => {
         { effort: "xhigh", id: "grok-4.7-xhigh" },
       ],
     });
+    for (const family of families) {
+      HarnessModelFamily.parse(family);
+      expect(modelFamilyListed(family.selector, ROWS)).toBe(true);
+      for (const member of family.members)
+        expect(selectModelFamilyVariant(member.effort, family.selector, ROWS).model).toBe(
+          member.id,
+        );
+    }
   });
 
   it("derives a label only when every member label agrees without its level word", () => {
@@ -259,16 +263,7 @@ describe("listModelFamilies publishes what a spawn can choose", () => {
     );
     const mixed = [row("x-low", { label: "X (Low)" }), row("x-high", { label: "Other X (High)" })];
     expect(listModelFamilies(mixed)[0]?.label).toBeNull();
-  });
-
-  it("every published family resolves at spawn for every listed level", () => {
-    for (const family of listModelFamilies(ROWS))
-      for (const member of family.members) {
-        expect(modelFamilyListed(family.selector, ROWS)).toBe(true);
-        expect(selectModelFamilyVariant(member.effort, family.selector, ROWS).model).toBe(
-          member.id,
-        );
-      }
+    expect(listModelFamilies([mixed[0]!, row("x-high")])[0]?.label).toBeNull();
   });
 });
 

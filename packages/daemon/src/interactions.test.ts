@@ -65,9 +65,22 @@ describe("InteractionRegistry disabled expiry", () => {
     const { journal, registry } = storeAndRegistry();
     const controller = new AbortController();
     const pending = registry.register({ ...context(null), signal: controller.signal }, {});
-    expect(registry.pendingForRun("run-1")).toHaveLength(1);
+    const sibling = registry.register(
+      { ...context(null), request: { ...context(null).request, interaction_id: "int-2" } },
+      {},
+    );
+    expect(
+      registry
+        .pendingForRun("run-1")
+        .map((row) => row.interactionId)
+        .sort(),
+    ).toEqual(["int-1", "int-2"]);
     controller.abort();
     await expect(pending).resolves.toEqual({ kind: "released", reason: "interrupted" });
+    expect(registry.pendingForRun("run-1")).toMatchObject([{ interactionId: "int-2" }]);
+    const answer = { interaction_id: "int-2", answers: [] };
+    expect(registry.answer("run-1", "int-2", answer).status).toBe("delivered");
+    await expect(sibling).resolves.toEqual(answer);
     expect(registry.pendingForRun("run-1")).toEqual([]);
     expect(registry.answer("run-1", "int-1", { interaction_id: "int-1", answers: [] }).status).toBe(
       "already_resolved",
@@ -90,7 +103,7 @@ describe("InteractionRegistry disabled expiry", () => {
     // daemon's uncaught exception; the waiter receives it instead of a release.
     controller.abort();
     await expect(waiting).rejects.toBe(storeFailure);
-    resolve.mockRestore();
+    resolve.mockClear();
     // The row is still pending, but no live session waits for it: an answer is
     // refused as such and releases it, never reported delivered.
     const answers = {
@@ -101,7 +114,10 @@ describe("InteractionRegistry disabled expiry", () => {
       status: "not_found",
       message: expect.stringContaining("no live session"),
     });
+    expect(resolve.mock.calls).toEqual([["run-1", "int-1", "interrupted"]]);
     expect(registry.pendingForRun("run-1")).toEqual([]);
+    expect(registry.answer("run-1", "int-1", answers).status).toBe("already_resolved");
+    resolve.mockRestore();
     journal.close();
   });
 
@@ -153,12 +169,13 @@ describe("InteractionRegistry disabled expiry", () => {
   });
 
   it("does not persist a request whose signal was already aborted", async () => {
-    const { journal, registry } = storeAndRegistry();
+    const { journal, store, registry } = storeAndRegistry();
     const controller = new AbortController();
     controller.abort();
     const pending = registry.register({ ...context(null), signal: controller.signal }, {});
     await expect(pending).resolves.toEqual({ kind: "released", reason: "interrupted" });
     expect(registry.pendingForRun("run-1")).toEqual([]);
+    expect(store.status("run-1", "int-1")).toBe("missing");
     journal.close();
   });
 
@@ -187,23 +204,6 @@ describe("InteractionRegistry disabled expiry", () => {
     expect(registry.pendingForRun("run-1")).toEqual([]);
     await expect(pending).resolves.toEqual({ kind: "released", reason: "timeout" });
     journal.close();
-  });
-
-  it("does not resurrect a disabled pending interaction after restart", () => {
-    const root = mkdtempSync(join(realpathSync(tmpdir()), "claudexor-disabled-restart-"));
-    roots.push(root);
-    const journalRoot = join(root, "journal");
-    const firstJournal = new DurableJournal({ rootDir: journalRoot, partition: "global" });
-    const first = new InteractionStore(firstJournal);
-    first.request(context(null));
-    firstJournal.close();
-
-    const secondJournal = new DurableJournal({ rootDir: journalRoot, partition: "global" });
-    const second = new InteractionStore(secondJournal);
-    second.recoverAfterStartup();
-    expect(second.pendingForRun("run-1")).toEqual([]);
-    expect(second.status("run-1", "int-1")).toBe("resolved");
-    secondJournal.close();
   });
 
   it("refuses unknown, duplicate and empty answers without consuming the pending question", async () => {
@@ -250,25 +250,6 @@ describe("InteractionRegistry disabled expiry", () => {
     await expect(waiting).resolves.toEqual(partial);
     expect(registry.pendingForRun("run-1")).toEqual([]);
     expect(registry.answer("run-1", "int-1", partial).status).toBe("already_resolved");
-    journal.close();
-  });
-
-  it("never reports delivered when no live session waits for a pending question", () => {
-    const { journal, store, registry } = storeAndRegistry();
-    // A durable pending row this daemon process holds no live waiter for.
-    store.request({ ...context(null), request: TWO_QUESTIONS });
-    const resolve = vi.spyOn(store, "resolve");
-    const answers = {
-      interaction_id: "int-1",
-      answers: [{ question_id: "q1", selected_labels: ["A"] }],
-    };
-    expect(registry.answer("run-1", "int-1", answers)).toEqual({
-      status: "not_found",
-      message: expect.stringContaining("no live session"),
-    });
-    expect(resolve.mock.calls).toEqual([["run-1", "int-1", "interrupted"]]);
-    expect(registry.pendingForRun("run-1")).toEqual([]);
-    expect(registry.answer("run-1", "int-1", answers).status).toBe("already_resolved");
     journal.close();
   });
 

@@ -46,7 +46,16 @@ describe("run time limit MCP query", () => {
         request: { action: "extend", seconds: 30, expectedRevision: 1 },
       }),
     ).rejects.toMatchObject({ code: "revision_conflict" });
-    expect(controlApiFetch).toHaveBeenCalledTimes(1);
+    expect(controlApiFetch).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      "/runs/r/time-limit",
+      expect.objectContaining({ method: "PATCH" }),
+    );
+    expect(JSON.parse(String(vi.mocked(controlApiFetch).mock.calls[0]![2]!.body))).toEqual({
+      action: "extend",
+      seconds: 30,
+      expectedRevision: 1,
+    });
   });
 
   it("blocks belt access before connecting", async () => {

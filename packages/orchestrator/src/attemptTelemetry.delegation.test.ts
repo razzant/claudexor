@@ -5,11 +5,7 @@ import {
   observeAttemptTelemetry,
   setAttemptOutcome,
 } from "./attemptTelemetry.js";
-import {
-  delegationBeltToolFailure,
-  delegationBeltUnavailable,
-  isDelegationBeltTool,
-} from "./delegationToolEvidence.js";
+import { delegationBeltToolFailure, delegationBeltUnavailable } from "./delegationToolEvidence.js";
 import type { HarnessEvent } from "@claudexor/schema";
 import { aggregateRunDelegation } from "./runTelemetryWriter.js";
 
@@ -71,45 +67,6 @@ const outcomeOpts = {
 };
 
 describe("delegation belt readiness telemetry (QA-024)", () => {
-  it("marks the belt requested when a belt server name is injected", () => {
-    const t = createAttemptTelemetry("auto", false, "auto", [], null, "claudexor");
-    expect(t.delegationBelt.requested).toBe(true);
-    expect(t.delegationBelt.serverName).toBe("claudexor");
-    // No belt requested when no server injected.
-    const none = createAttemptTelemetry("auto", false);
-    expect(none.delegationBelt.requested).toBe(false);
-  });
-
-  it("recognizes exact Claude and Codex belt tool identities without prefix collisions", () => {
-    expect(
-      isDelegationBeltTool({ name: "mcp__claudexor__claudexor_ask", kind: "mcp" }, "claudexor"),
-    ).toBe(true);
-    expect(
-      isDelegationBeltTool(
-        { name: "claudexor_ask", kind: "mcp", target: "claudexor:claudexor_ask" },
-        "claudexor",
-      ),
-    ).toBe(true);
-    expect(
-      isDelegationBeltTool(
-        { name: "mcp__claudexor_evil__claudexor_ask", kind: "mcp" },
-        "claudexor",
-      ),
-    ).toBe(false);
-    expect(
-      isDelegationBeltTool(
-        { name: "claudexor_ask", kind: "mcp", target: "claudexor_evil:claudexor_ask" },
-        "claudexor",
-      ),
-    ).toBe(false);
-    expect(
-      isDelegationBeltTool(
-        { name: "claudexor_ask", kind: "command", target: "claudexor:claudexor_ask" },
-        "claudexor",
-      ),
-    ).toBe(false);
-  });
-
   it("a requested belt reported `failed` with zero tool evidence terminalizes FAILED, never silent success", () => {
     const t = createAttemptTelemetry("auto", false, "auto", [], null, "claudexor");
     observeAttemptTelemetry(t, startedWithBelt("failed"));
@@ -133,18 +90,38 @@ describe("delegation belt readiness telemetry (QA-024)", () => {
     });
   });
 
-  it("a failed belt remains terminal even if a tool event was observed before failure", () => {
-    const t = createAttemptTelemetry("auto", false, "auto", [], null, "claudexor");
-    observeAttemptTelemetry(t, startedWithBelt("failed"));
-    observeAttemptTelemetry(t, beltToolCall());
-    expect(t.delegationBelt.toolEvidence).toBe(true);
-    expect(delegationBeltUnavailable(t)).toBe(true);
-    setAttemptOutcome(t, outcomeOpts);
-    expect(t.outcome?.status).toBe("failed");
-    expect(
-      aggregateRunDelegation(true, [attemptTelemetryRecord("a-used-failed", "claude", t)]),
-    ).toMatchObject({ reason: "startup_failed", effective: true, used: true });
-  });
+  it.each([
+    { order: "after", events: [startedWithBelt("failed"), beltToolCall()] },
+    {
+      order: "before",
+      events: [
+        beltToolCall(),
+        {
+          type: "error",
+          session_id: "s",
+          ts,
+          error: "Required injected MCP startup failed: claudexor",
+          payload: {
+            code: "required_mcp_startup_failed",
+            mcp_servers: [{ name: "claudexor", status: "failed" }],
+          },
+        } satisfies HarnessEvent,
+      ],
+    },
+  ])(
+    "keeps a belt call $order startup failure visible without waiving the failure",
+    ({ events }) => {
+      const t = createAttemptTelemetry("auto", false, "auto", [], null, "claudexor");
+      for (const event of events) observeAttemptTelemetry(t, event);
+      expect(t.delegationBelt.toolEvidence).toBe(true);
+      expect(delegationBeltUnavailable(t)).toBe(true);
+      setAttemptOutcome(t, outcomeOpts);
+      expect(t.outcome?.status).toBe("failed");
+      expect(
+        aggregateRunDelegation(true, [attemptTelemetryRecord("a-used-failed", "claude", t)]),
+      ).toMatchObject({ reason: "startup_failed", effective: true, used: true });
+    },
+  );
 
   it("consumes stderr-only typed MCP failure evidence before any started frame", () => {
     const telemetry = createAttemptTelemetry("auto", false, "auto", [], null, "claudexor");
@@ -221,7 +198,11 @@ describe("delegation belt readiness telemetry (QA-024)", () => {
     });
   });
 
-  it("recovers only after the same belt tool, kind, and target succeeds", () => {
+  it.each([
+    { name: "claudexor_plan" },
+    { kind: "command" },
+    { target: "claudexor:claudexor_plan" },
+  ] as const)("does not recover a failed belt operation on a partial match %j", (different) => {
     const t = createAttemptTelemetry("auto", false, "auto", [], null, "claudexor");
     observeAttemptTelemetry(t, beltToolResult("codex", "error"));
     observeAttemptTelemetry(t, {
@@ -229,10 +210,11 @@ describe("delegation belt readiness telemetry (QA-024)", () => {
       tool: {
         name: "claudexor_ask",
         kind: "mcp",
-        target: "claudexor:claudexor_plan",
+        target: "claudexor:claudexor_ask",
         status: "ok",
+        ...different,
       },
-    } as HarnessEvent);
+    });
     expect(delegationBeltToolFailure(t)).toBe(true);
 
     observeAttemptTelemetry(t, beltToolResult("codex", "ok"));

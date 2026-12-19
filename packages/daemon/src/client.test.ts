@@ -39,17 +39,28 @@ async function withSocket(
 
 describe("daemon RPC transport", () => {
   it("bounds a silent socket at ten seconds with retryable daemon_busy", async () => {
+    let received!: () => void;
+    const request = new Promise<void>((resolve) => (received = resolve));
     await withSocket(
-      () => {},
+      (socket) => socket.once("data", received),
       async (client) => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-        const answer = expect(client.health()).rejects.toMatchObject({
-          code: "daemon_busy",
-          status: 503,
-          retryable: true,
+        let result: unknown;
+        const answer = client.health().then(
+          (value) => {
+            result = { value };
+          },
+          (error) => {
+            result = { error };
+          },
+        );
+        await Promise.race([request, answer]);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toMatchObject({
+          error: { code: "daemon_busy", status: 503, retryable: true },
         });
-        await vi.advanceTimersByTimeAsync(10_000);
-        await answer;
         vi.useRealTimers();
       },
     );
@@ -73,11 +84,17 @@ describe("daemon RPC transport", () => {
   });
   it.each(["not json", "null", "{}"])("refuses an invalid response: %s", async (response) => {
     await withSocket(
-      (s) => s.end(response + "\n"),
+      (s) =>
+        s.once("data", (data) => {
+          const { id } = JSON.parse(data.toString());
+          // Ignoring the bad line would make the next line a successful answer.
+          s.end(response + "\n" + JSON.stringify({ id, result: { ok: true } }) + "\n");
+        }),
       async (client) => {
         await expect(client.health()).rejects.toMatchObject({
           code: "daemon_unavailable",
           status: 503,
+          retryable: true,
         });
       },
     );

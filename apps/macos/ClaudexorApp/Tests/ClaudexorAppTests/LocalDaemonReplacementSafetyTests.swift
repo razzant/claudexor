@@ -97,7 +97,8 @@ struct LocalDaemonReplacementSafetyTests {
         let unorderable = identity(version)
         let stable = identity("3.3.0", sha: "b")
 
-        for (serving, selected) in [(unorderable, stable), (stable, unorderable)] {
+        let earlier = identity("3.1.0", sha: "c")
+        for (serving, selected) in [(unorderable, stable), (stable, unorderable), (earlier, unorderable)] {
             let daemon = ReconciliationDaemonStub()
             daemon.targetIdentity = selected
             daemon.runningIdentity = serving
@@ -105,30 +106,14 @@ struct LocalDaemonReplacementSafetyTests {
 
             let result = await reconciler(daemon, target: selected).reconcile(serving: serving)
 
+            #expect(result == .deferred(.targetNotNewer, serving: serving, target: selected))
             expectUsableWithNotice(result)
             #expect(daemon.stops == 0)
             #expect(daemon.starts == 0)
         }
     }
 
-    @Test func staleServingObservationCannotReplaceAnotherClientsNewerSwitch() async {
-        let staleObservation = identity("3.1.2")
-        let selected = identity("3.2.0", sha: "b")
-        let anotherClientsSwitch = identity("3.3.0", sha: "c")
-        let daemon = ReconciliationDaemonStub()
-        daemon.targetIdentity = selected
-        daemon.runningIdentity = anotherClientsSwitch
-        daemon.servingIdentity = anotherClientsSwitch
-
-        let result = await reconciler(daemon, target: selected)
-            .reconcile(serving: staleObservation)
-
-        expectUsableWithNotice(result)
-        #expect(daemon.stops == 0)
-        #expect(daemon.starts == 0)
-        #expect(daemon.stoppedIdentities.isEmpty)
-    }
-
+    @MainActor
     @Test func sameVersionAndShaAreCoherentAcrossEntryPaths() async throws {
         let selected = identity("3.2.0")
         let entryA = "/fixtures/App-A/claudexord.bundle.cjs"
@@ -144,10 +129,12 @@ struct LocalDaemonReplacementSafetyTests {
             daemon.runningIdentity = serving
             daemon.servingIdentity = serving
 
-            let result = await reconciler(daemon, target: selected, scriptPath: selectedEntry)
-                .reconcile(serving: serving)
-
-            #expect(result == .coherent(selected))
+            let owner = reconciler(daemon, target: selected, scriptPath: selectedEntry)
+            #expect(await owner.reconcile(serving: serving) == .coherent(selected))
+            let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+            model.localDaemonReconciler = owner
+            #expect(await model.localDaemonPolicy(for: engine) == .useCompatible(notice: nil))
+            #expect(model.localDaemonBuildSwitch == nil)
             #expect(daemon.busyProbes == 0)
             #expect(daemon.stops == 0)
             #expect(daemon.starts == 0)

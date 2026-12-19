@@ -114,6 +114,8 @@ describe("account-scoped harness model inventory", () => {
     // the vendor; that row must not read as a live enumeration of this account.
     const f = fixture();
     const manifest = await f.adapter.discover();
+    manifest.capabilities.known_models_verified_against = "hint-fixture";
+    f.adapter.discover = async () => manifest;
     f.models.mockImplementation(async (spec) =>
       spec?.credentialProfile?.profile_id === "a"
         ? [{ id: "hint-only", label: null, context_window: null, routes: null, origin: "hint" }]
@@ -126,7 +128,7 @@ describe("account-scoped harness model inventory", () => {
     expect(response.partial).toBe(false);
     expect(response.accounts[0]?.catalog).toMatchObject({
       source: "manifest",
-      verifiedAgainst: manifest.capabilities.known_models_verified_against ?? null,
+      verifiedAgainst: "hint-fixture",
       provenance: "manifest",
       models: [{ id: "hint-only", origin: "hint" }],
     });
@@ -143,14 +145,14 @@ describe("account-scoped harness model inventory", () => {
     f.models.mockResolvedValue([]);
     const response = await harnessAccountModels(f.input);
     expect(response.partial).toBe(true);
-    expect(
-      response.accounts.every(
-        (row) =>
-          row.catalog === null &&
-          row.availability === "unknown" &&
-          row.problem?.code === "model_catalog_unavailable",
-      ),
-    ).toBe(true);
+    expect(response.accounts).toMatchObject(
+      ["a", "b"].map((credentialProfileId) => ({
+        credentialProfileId,
+        catalog: null,
+        availability: "unknown",
+        problem: { code: "model_catalog_unavailable" },
+      })),
+    );
   });
 
   it("retains an unavailable row with honest manifest fallback without querying its credentials", async () => {

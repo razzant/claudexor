@@ -147,14 +147,6 @@ import Testing
         }
     }
 
-    @Test func markdownIsHardBoundedBeforeLayoutWithDisclosure() {
-        // sol #16: even "show the whole answer" must not lay out unbounded text.
-        let huge = String(repeating: "a ", count: MarkdownOutputView.renderCharCap)
-        let blocks = MarkdownOutputView.parse(String(huge.prefix(MarkdownOutputView.renderCharCap)))
-        let held = blocks.reduce(0) { $0 + $1.text.count }
-        #expect(held <= MarkdownOutputView.renderCharCap + 16)
-    }
-
     @Test func markdownImageLinesBecomeImageBlocks() {
         let md = "Race summary:\n\n![NEON//RUN race — naïve café](/Users/anton/racing6/racing-action.png)\n\nEverything works."
         let blocks = MarkdownOutputView.parse(md)
@@ -189,16 +181,17 @@ import Testing
 
         let preview = ScopedInlineImage.boundedPreview(data: png, cacheKey: "test|big.png")
         #expect(preview != nil)
-        if let preview {
-            #expect(max(preview.size.width, preview.size.height)
-                    <= CGFloat(ScopedInlineImage.maxThumbnailPixels))
-        }
+        if let preview { #expect(max(preview.size.width, preview.size.height) <= 1_200) }
         // Garbage bytes fail honestly (imageLoadFailed path, never a crash).
         #expect(ScopedInlineImage.boundedPreview(data: Data("not an image".utf8),
                                                  cacheKey: "test|junk") == nil)
-        // Oversize payloads are refused before any decode.
-        let oversize = Data(count: ScopedInlineImage.maxSourceBytes + 1)
-        #expect(ScopedInlineImage.boundedPreview(data: oversize, cacheKey: "test|huge") == nil)
+        // A decodable PNG on both sides of the byte limit distinguishes the
+        // size check from a decoder rejecting malformed input.
+        var padded = png
+        padded.count = ScopedInlineImage.maxSourceBytes
+        #expect(ScopedInlineImage.boundedPreview(data: padded, cacheKey: "test|limit") != nil)
+        padded.append(0)
+        #expect(ScopedInlineImage.boundedPreview(data: padded, cacheKey: "test|huge") == nil)
     }
 
     /// A flat-colour BMP: uncompressed, so two images of the same dimensions

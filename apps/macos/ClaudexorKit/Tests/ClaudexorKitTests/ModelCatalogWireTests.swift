@@ -58,6 +58,8 @@ import Testing
     @Test func olderEnginesWithoutTheNewFieldsStillDecode() throws {
         let json = #"{"harnessId":"codex","models":[{"id":"gpt-5.5"}],"source":"manifest","verifiedAgainst":"0.137.0"}"#
         let response = try JSONDecoder().decode(HarnessModelsResponse.self, from: Data(json.utf8))
+        #expect(response.source == "manifest")
+        #expect(response.verifiedAgainst == "0.137.0")
         #expect(response.problem == nil && response.problemCause == nil && response.canEnumerate)
         #expect(response.models.first?.inputModalities == nil && response.models.first?.maxOutputTokens == nil)
         #expect(response.routingVariants.isEmpty && response.row(forModel: "gpt-5.5:nitro") == nil)

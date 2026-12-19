@@ -88,7 +88,8 @@ function stubAdapter(
   rows: Record<string, RowState>,
   spawns: string[],
   unpinned: boolean[],
-  probes: ProbeCall[] = [],
+  probes: ProbeCall[],
+  onProbe?: () => void,
 ): HarnessAdapter {
   const id = "stub";
   return {
@@ -112,6 +113,7 @@ function stubAdapter(
     },
     async probeCredentialProfile(profile, signal, options) {
       probes.push({ profileId: profile.profile_id, signal, options });
+      onProbe?.();
       return status(profile.profile_id, rows[profile.profile_id] ?? "unknown");
     },
     async *run(spec) {
@@ -131,6 +133,7 @@ async function ask(
   registered: string[],
   pin?: string,
   signal?: AbortSignal,
+  onProbe?: () => void,
 ) {
   const configDir = reapMk("claudexor-row-admission-config-");
   const previous = process.env.CLAUDEXOR_CONFIG_DIR;
@@ -154,7 +157,7 @@ async function ask(
     const unpinned: boolean[] = [];
     const probes: ProbeCall[] = [];
     const res = await new Orchestrator({
-      registry: new Map([["stub", stubAdapter(rows, spawns, unpinned, probes)]]),
+      registry: new Map([["stub", stubAdapter(rows, spawns, unpinned, probes, onProbe)]]),
       reviewers: [],
     }).run({
       repoRoot: await initRepo(),
@@ -172,25 +175,17 @@ async function ask(
 }
 
 describe("row admission refusal names observed row states (#363)", () => {
-  it("unanswered probes are named unknown, with no login advice from the default route", async () => {
-    const res = await ask({ a: "unknown", b: "unknown" }, ["a", "b"]);
+  it.each([
+    ["unknown", TIMED_OUT],
+    ["logged_out", LOGGED_OUT],
+    ["stale_lkg", STALE_LKG],
+  ] as const)("reports each unavailable row when a is %s and b times out", async (a, detail) => {
+    const res = await ask({ a, b: "unknown" }, ["a", "b"]);
     expect(res.lifecycle).toBe("failed");
     expect(res.spawns).toEqual([]);
-    expect(res.summary).toContain(`stub has no ready account (a: ${TIMED_OUT}; b: ${TIMED_OUT})`);
+    expect(res.summary).toContain(`stub has no ready account (a: ${detail}; b: ${TIMED_OUT})`);
     expect(res.summary).not.toContain("auth login");
-    expect(res.summary).not.toMatch(/logged out|not signed in/i);
-  });
-
-  it("login advice appears only for the row whose probe positively reported logged-out", async () => {
-    const res = await ask({ a: "logged_out", b: "unknown" }, ["a", "b"]);
-    expect(res.summary).toContain(`a: ${LOGGED_OUT}; b: ${TIMED_OUT}`);
-    expect(res.summary).not.toContain("auth login");
-  });
-
-  it("a ready row still admits the lane and serves the run", async () => {
-    const res = await ask({ a: "unknown", b: "ready" }, ["a", "b"]);
-    expect(res.lifecycle).toBe("succeeded");
-    expect(res.spawns).toEqual(["b"]);
+    if (a !== "logged_out") expect(res.summary).not.toMatch(/logged out|not signed in/i);
   });
 
   it("an explicit pin keeps its strict refusal text", async () => {
@@ -200,21 +195,16 @@ describe("row admission refusal names observed row states (#363)", () => {
     expect(res.summary).toContain(`stub credential profile is not ready: ${TIMED_OUT}`);
   });
 
-  it("an unpinned lane is admitted on a timeout's bounded last positive, and the pool picks it (#363)", async () => {
-    // `a` sorts first and holds only the generic last-known-good grace, which
-    // no unpinned pool consumes; `b` holds the Cursor last positive.
-    const res = await ask({ a: "stale_lkg", b: "stale_positive" }, ["a", "b"]);
+  it.each([
+    ["unknown", "ready"],
+    ["stale_lkg", "stale_positive"],
+  ] as const)("the pool passes over %s and dispatches just the %s row", async (a, b) => {
+    // Only the bounded last positive after timeout can stand in for an unpinned row.
+    const res = await ask({ a, b }, ["a", "b"]);
     expect(res.lifecycle).toBe("succeeded");
     expect(res.spawns).toEqual(["b"]);
     // The spawn is told the pool chose it, so it may start on that answer.
     expect(res.unpinned).toEqual([true]);
-  });
-
-  it("the generic last-known-good grace alone still admits no unpinned row", async () => {
-    const res = await ask({ a: "stale_lkg", b: "unknown" }, ["a", "b"]);
-    expect(res.lifecycle).toBe("failed");
-    expect(res.spawns).toEqual([]);
-    expect(res.summary).toContain(`stub has no ready account (a: ${STALE_LKG}; b: ${TIMED_OUT})`);
   });
 
   it("an explicit pin is never admitted on a last positive after a timeout (#363)", async () => {
@@ -247,19 +237,28 @@ describe("row admission refusal names observed row states (#363)", () => {
     expect(pinned.probes[0]?.options).toEqual({ pinned: true });
     expect(pinned.probes[0]?.signal).toBe(run.signal);
     const pooled = await ask({ a: "unknown", b: "ready" }, ["a", "b"], undefined, run.signal);
+    expect(pooled.lifecycle).toBe("succeeded");
     expect(pooled.spawns).toEqual(["b"]);
     const admission = pooled.probes.filter((call) => call.signal === run.signal);
     expect(admission.map((call) => call.profileId)).toEqual(["a", "b"]);
     expect(admission.every((call) => call.options === undefined)).toBe(true);
   });
 
-  it("a run cancelled during the pin's admission ends cancelled and dispatches nothing (#532)", async () => {
-    const run = new AbortController();
-    run.abort();
-    const res = await ask({ a: "ready" }, ["a"], "a", run.signal);
-    expect(res.lifecycle).toBe("cancelled");
-    expect(res.spawns).toEqual([]);
-  });
+  it.each(["before", "during"])(
+    "stops %s admission of the pinned row without dispatching (#532)",
+    async (when) => {
+      const run = new AbortController();
+      if (when === "before") run.abort();
+      const res = await ask({ a: "ready" }, ["a"], "a", run.signal, () => run.abort());
+      expect(res.lifecycle).toBe("cancelled");
+      expect(res.spawns).toEqual([]);
+      if (when === "during") {
+        expect(res.probes[0]?.profileId).toBe("a");
+        expect(res.probes[0]?.signal).toBe(run.signal);
+        expect(res.probes[0]?.options).toEqual({ pinned: true });
+      }
+    },
+  );
 
   it("with no registered row, the default route's doctor verdict still speaks", async () => {
     const res = await ask({}, []);

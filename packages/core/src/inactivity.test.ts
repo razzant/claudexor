@@ -41,74 +41,81 @@ function reapingSource(cleanupDelayMs: number, signal: AbortSignal): AsyncGenera
 
 describe("withInactivityWatchdog death-proof drain (QA-027)", () => {
   it("waits past the old grace for a >2s reap and surfaces the terminal fact before throwing", async () => {
-    const cleanupDelayMs = 3000; // exceeds the retired 2000ms grace
+    vi.useFakeTimers();
     const controller = new AbortController();
-    const source = reapingSource(cleanupDelayMs, controller.signal);
-    let aborted = false;
-    const started = Date.now();
+    const source = reapingSource(3000, controller.signal);
 
     const watched = withInactivityWatchdog(source, {
       timeoutMs: 50,
       countsAsProgress: () => true,
-      onTimeout: () => {
-        aborted = true;
-        controller.abort();
+      onTimeout: () => controller.abort(),
+      // Exercise the default reap deadline. A 2s grace used to lose this event.
+    })[Symbol.asyncIterator]();
+    expect(await watched.next()).toEqual({ done: false, value: "live-event" });
+    let terminal: IteratorResult<string> | undefined;
+    const pending = watched.next().then(
+      (result) => {
+        terminal = result;
       },
-      cleanupDeadlineMs: 8000,
-    });
-
-    const seen: string[] = [];
-    let thrown: unknown = null;
-    try {
-      for await (const ev of watched) seen.push(ev);
-    } catch (err) {
-      thrown = err;
-    }
-    const elapsed = Date.now() - started;
-
-    // The watchdog fired and aborted the child.
-    expect(aborted).toBe(true);
-    // No terminal was surfaced before the reap deadline: the drain held the
-    // caller in the loop until the source finished its reap (>= cleanupDelayMs).
-    expect(elapsed).toBeGreaterThanOrEqual(cleanupDelayMs);
-    // The typed termination_unconfirmed terminal fact reached the caller (it was
-    // NOT cut off by an early iterator.return that drops the disclosure).
-    expect(seen).toContain("termination_unconfirmed");
-    expect(seen).toContain("live-event");
-    // The timeout is still signaled to the caller after the drain completes.
-    expect(thrown).toBeInstanceOf(HarnessInactivityTimeoutError);
+      (error) => error,
+    );
+    await vi.advanceTimersByTimeAsync(49);
+    expect(controller.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(controller.signal.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(terminal).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(terminal).toEqual({ done: false, value: "termination_unconfirmed" });
+    await pending;
+    await expect(watched.next()).rejects.toBeInstanceOf(HarnessInactivityTimeoutError);
   }, 15000);
 
-  it("bounds the drain by the reap deadline for a source that never proves death", async () => {
-    // A source whose cleanup never yields a terminal and never resolves: the
-    // watchdog must not park the run forever — it gives up at cleanupDeadlineMs.
-    async function* wedged(): AsyncGenerator<string> {
-      try {
-        yield "live-event";
-        await new Promise<void>(() => {});
-      } finally {
-        await new Promise<void>(() => {}); // never resolves
+  it.each([
+    { limit: 400, budget: 400 },
+    { limit: undefined, budget: 8000 },
+  ])(
+    "bounds both drain and return to $budget ms for a wedged source",
+    async ({ limit, budget }) => {
+      vi.useFakeTimers();
+      // A source whose cleanup never yields a terminal and never resolves: the
+      // watchdog must not park the run forever — it gives up at cleanupDeadlineMs.
+      async function* wedged(): AsyncGenerator<string> {
+        try {
+          yield "live-event";
+          await new Promise<void>(() => {});
+        } finally {
+          await new Promise<void>(() => {}); // never resolves
+        }
       }
-    }
-    const started = Date.now();
-    const watched = withInactivityWatchdog(wedged(), {
-      timeoutMs: 50,
-      countsAsProgress: () => true,
-      onTimeout: () => {},
-      cleanupDeadlineMs: 400,
-    });
-    let thrown: unknown = null;
-    try {
-      for await (const _ev of watched) void _ev;
-    } catch (err) {
-      thrown = err;
-    }
-    const elapsed = Date.now() - started;
-    expect(thrown).toBeInstanceOf(HarnessInactivityTimeoutError);
-    // Bounded: it did not hang; it returned within a small multiple of the
-    // 400ms cleanup deadline (the drain deadline plus the finally return grace).
-    expect(elapsed).toBeLessThan(4000);
-  }, 15000);
+      const source = wedged();
+      const close = vi.spyOn(source, "return");
+      const abort = vi.fn();
+      const watched = withInactivityWatchdog(source, {
+        timeoutMs: 50,
+        countsAsProgress: () => true,
+        onTimeout: abort,
+        cleanupDeadlineMs: limit,
+      })[Symbol.asyncIterator]();
+      expect((await watched.next()).value).toBe("live-event");
+      let thrown: unknown;
+      const pending = watched.next().catch((error) => {
+        thrown = error;
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(abort).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(budget - 1);
+      expect(close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(close).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(budget - 1);
+      expect(thrown).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(thrown).toBeInstanceOf(HarnessInactivityTimeoutError);
+      await pending;
+    },
+    15000,
+  );
 
   it("keeps inactivity as the terminal cause when abort rejects the pending source read", async () => {
     const controller = new AbortController();
@@ -250,14 +257,9 @@ describe("countsAsAgentProgress", () => {
       false,
     ],
     ["completed", event({ type: "completed" }), false],
+    ["unknown kind", event({ type: "vendor_keepalive" as HarnessEvent["type"] }), false],
   ] as const)("classifies %s", (_name, input, expected) => {
     expect(countsAsAgentProgress(input)).toBe(expected);
-  });
-
-  it("defaults an unknown future event kind to non-progress", () => {
-    expect(countsAsAgentProgress(event({ type: "vendor_keepalive" as HarnessEvent["type"] }))).toBe(
-      false,
-    );
   });
 });
 
@@ -545,6 +547,7 @@ describe("withInactivityWatchdog useful-progress window", () => {
   });
 
   it("re-arms for a genuine message delta", async () => {
+    vi.useFakeTimers();
     const controller = new AbortController();
     async function* progressing(): AsyncGenerator<HarnessEvent> {
       await tick(20);
@@ -553,28 +556,56 @@ describe("withInactivityWatchdog useful-progress window", () => {
         session_id: "ses_progressing",
         ts: new Date().toISOString(),
         text: "real delta",
+        payload: { delta: true },
       };
       await new Promise<void>((resolve) => {
         if (controller.signal.aborted) resolve();
         else controller.signal.addEventListener("abort", () => resolve(), { once: true });
       });
     }
-    const started = Date.now();
-    let thrown: unknown = null;
-    try {
-      for await (const _value of withInactivityWatchdog(progressing(), {
-        timeoutMs: 30,
-        countsAsProgress: countsAsAgentProgress,
-        onTimeout: () => controller.abort(),
-        cleanupDeadlineMs: 100,
-      })) {
-        // drain
-      }
-    } catch (error) {
-      thrown = error;
+    const abort = vi.fn(() => controller.abort());
+    const watched = withInactivityWatchdog(progressing(), {
+      timeoutMs: 30,
+      countsAsProgress: countsAsAgentProgress,
+      onTimeout: abort,
+      cleanupDeadlineMs: 100,
+    })[Symbol.asyncIterator]();
+    const first = watched.next();
+    await vi.advanceTimersByTimeAsync(20);
+    await expect(first).resolves.toMatchObject({
+      done: false,
+      value: { text: "real delta", payload: { delta: true } },
+    });
+    const pending = watched.next().catch((error) => error);
+    await vi.advanceTimersByTimeAsync(29);
+    expect(abort).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(abort).toHaveBeenCalledOnce();
+    await expect(pending).resolves.toBeInstanceOf(HarnessInactivityTimeoutError);
+  });
+
+  it("waits through multiple suspended windows without a version counter", async () => {
+    vi.useFakeTimers();
+    let suspended = true;
+    async function* waiting() {
+      yield "first";
+      await tick(200);
+      suspended = false;
+      yield "second";
     }
-    expect(Date.now() - started).toBeGreaterThanOrEqual(45);
-    expect(thrown).toBeInstanceOf(HarnessInactivityTimeoutError);
+    const timeout = vi.fn();
+    const watched = withInactivityWatchdog(waiting(), {
+      timeoutMs: 50,
+      countsAsProgress: () => true,
+      isSuspended: () => suspended,
+      onTimeout: timeout,
+    })[Symbol.asyncIterator]();
+    expect(await watched.next()).toEqual({ done: false, value: "first" });
+    const next = watched.next().catch((error) => error);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(timeout).not.toHaveBeenCalled();
+    await expect(next).resolves.toEqual({ done: false, value: "second" });
+    expect((await watched.next()).done).toBe(true);
   });
 
   it("starts a full inactivity window after an interaction answer", async () => {

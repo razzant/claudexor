@@ -241,7 +241,7 @@ async function capped(
     mode: "ask",
     ...input,
   } as Parameters<Orchestrator["run"]>[0]);
-  return { result, calls, end: terminal(result.runDir) };
+  return { repo, result, calls, end: terminal(result.runDir) };
 }
 
 /** What the caller can observe of a capped run, as one comparable value. */
@@ -267,16 +267,19 @@ const INTERRUPTED = {
 };
 
 describe("#299 a capped turn is a typed interruption with its partial output kept", () => {
-  it("Ask: interrupted / turn_limit_reached, one invocation, partial kept only as retained output", async () => {
-    const run = await capped("claude", { mode: "ask" });
-    // The cap is the caller's decision: no resume or replay under the same cap.
-    expect(observed(run)).toEqual(INTERRUPTED);
-    // The partial is evidence, never an invented final answer.
-    expect(existsSync(join(run.result.runDir, "final", "answer.md"))).toBe(false);
-    expect(readFileSync(join(run.result.runDir, "final", "retained-output.md"), "utf8")).toContain(
-      PARTIAL,
-    );
-  });
+  it.each([1, 0])(
+    "Ask, exit %i: interrupted / turn_limit_reached, one invocation, partial kept only as retained output",
+    async (exitCode) => {
+      const run = await capped("claude", { mode: "ask" }, { exitCode });
+      // The cap is the caller's decision: no resume or replay under the same cap.
+      expect(observed(run)).toEqual(INTERRUPTED);
+      // The partial is evidence, never an invented final answer.
+      expect(existsSync(join(run.result.runDir, "final", "answer.md"))).toBe(false);
+      expect(
+        readFileSync(join(run.result.runDir, "final", "retained-output.md"), "utf8"),
+      ).toContain(PARTIAL);
+    },
+  );
 
   it("Agent: the partial change is kept, not adopted, and the run is resumable by turn_limit", async () => {
     // Daemon-owned runs keep stopped work for an explicit continueFrom.
@@ -291,15 +294,18 @@ describe("#299 a capped turn is a typed interruption with its partial output kep
     expect(readFileSync(join(kept.workspace!.root!, "partial.txt"), "utf8")).toBe(
       "half of the change\n",
     );
+    expect(existsSync(join(run.repo, "partial.txt"))).toBe(false);
   });
 
   it("Plan: interrupted / turn_limit_reached without changing the Plan continuation contract", async () => {
     const run = await capped("claude", { mode: "plan" });
     // The Plan pipeline emits no in-run resumable facts (INV-046 unchanged).
     expect(observed(run)).toEqual({ ...INTERRUPTED, resumableCause: null });
+    expect(run.end.type).toBe("run.failed");
+    expect(run.end.resumable).toBeUndefined();
   });
 
-  it("deep scan: every capped scout is an interrupted omission", async () => {
+  it("deep scan: the only capped scout is an interrupted omission", async () => {
     const run = await capped("claude", { mode: "ask", deepScan: true, n: 1 });
     const { lifecycle, reason, invocations } = observed(run);
     expect({ lifecycle, reason, invocations }).toEqual({
@@ -307,6 +313,9 @@ describe("#299 a capped turn is a typed interruption with its partial output kep
       reason: "turn_limit_reached",
       invocations: [[CAP, null]],
     });
+    expect(run.calls[0]?.intent).toBe("audit");
+    expect(run.result.candidates).toMatchObject([{ status: "failed" }]);
+    expect(existsSync(join(run.result.runDir, "final", "report.md"))).toBe(false);
   });
 
   it("Grok's capped result takes the same typed path", async () => {
@@ -359,12 +368,6 @@ describe("#299 a capped turn is a typed interruption with its partial output kep
     expect(readFileSync(join(run.result.runDir, "final", "answer.md"), "utf8")).toContain(
       "Done: parse() is fine.",
     );
-  });
-
-  it("a capped result whose CLI exits 0 is the same typed stop, never an answer", async () => {
-    const run = await capped("claude", { mode: "ask" }, { exitCode: 0 });
-    expect(observed(run)).toEqual(INTERRUPTED);
-    expect(existsSync(join(run.result.runDir, "final", "answer.md"))).toBe(false);
   });
 });
 

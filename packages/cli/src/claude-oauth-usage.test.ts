@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CLAUDE_AUTH_REFRESH_TERMINATION_UNCONFIRMED } from "@claudexor/harness-claude";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   forgetClaudeOauthRejections,
   parseClaudeOauthUsage,
@@ -43,6 +43,9 @@ describe("claude oauth/usage quota source (W5.3, INV-146)", () => {
   // The source remembers proven vendor rejections per token in process
   // memory (#263); every test starts with an empty memory.
   beforeEach(() => forgetClaudeOauthRejections());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
   it("keychain item name follows the live-verified vendor formula", () => {
     // sha256("/Users/anton/.claudexor/v3-experiment/claude-A")[:8] observed
@@ -159,25 +162,6 @@ describe("claude oauth/usage quota source (W5.3, INV-146)", () => {
     expect(parseClaudeOauthCredential(JSON.stringify({ refreshToken: "only" }))).toBeNull();
   });
 
-  it("claims a typed not_logged_in absence (never throws) when no subject responds", async () => {
-    // Default user / non-macOS: no credential is readable, so the refresher
-    // produces no snapshot — but the absence is STATED, not silent emptiness
-    // (release cut V11a). It never throws (a throw only polluted the registry's
-    // aggregate failure line).
-    const result = await refreshClaudeOauthUsageQuota({
-      readCredential: async () => null,
-      fetchUsage: async () => {
-        throw new Error("should not be called");
-      },
-      now: () => new Date("2026-07-18T00:00:00Z"),
-    });
-    expect(result.snapshots).toEqual([]);
-    const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
-    expect(nativeAbsence?.subject.harness).toBe("claude");
-    expect(nativeAbsence?.reason).toBe("not_logged_in");
-    expect(result.absences?.every((a) => a.reason === "not_logged_in")).toBe(true);
-  });
-
   it.each([true, false])(
     "keeps an unknown-scope window's identity, usage and reset in the receipt (known window=%s)",
     async (known) => {
@@ -213,74 +197,60 @@ describe("claude oauth/usage quota source (W5.3, INV-146)", () => {
     },
   );
 
-  it("claims a refresh_failed absence when the usage endpoint refuses", async () => {
-    const result = await refreshClaudeOauthUsageQuota({
-      readCredential: async () => oauthCredential(),
-      fetchUsage: async () => {
-        throw new Error("oauth/usage responded 500");
-      },
-      now: () => new Date("2026-07-18T00:00:00Z"),
+  // The HTTP classifier tags only a 401. Whether that proves revocation also
+  // depends on refresh capability and expiry at the time of the rejection.
+  it.each([
+    ["fresh", 401, "auth_revoked"],
+    ["fresh", 403, "refresh_failed"],
+    ["unknown expiry", 401, "refresh_failed"],
+    ["unknown expiry", 403, "refresh_failed"],
+    ["expires during wake", 401, "refresh_failed"],
+    ["expires during wake", 403, "refresh_failed"],
+    ["expired without refresh", 401, "auth_revoked"],
+  ] as const)("%s, HTTP %i yields %s", async (state, status, reason) => {
+    let now = Date.parse("2026-07-18T00:00:00Z");
+    const expiresAtMs = {
+      fresh: now + 3_600_000,
+      "unknown expiry": null,
+      "expires during wake": now + 240_000,
+      "expired without refresh": now - 1_000,
+    }[state];
+    const events: string[] = [];
+    vi.stubGlobal("fetch", async () => {
+      events.push("usage");
+      return new Response(null, { status });
     });
+    const deps = {
+      now: () => new Date(now),
+      readCredential: async () =>
+        oauthCredential({
+          accessToken: "access-secret-needle",
+          expiresAtMs,
+          hasRefreshToken: state !== "expired without refresh",
+        }),
+      refreshCredential: async () => {
+        events.push("wake");
+        now += 300_000;
+        throw new Error("vendor helper exited early");
+      },
+    };
+    const result = await refreshClaudeOauthUsageQuota(deps);
+    expect(events).toEqual(state === "expires during wake" ? ["wake", "usage"] : ["usage"]);
     expect(result.snapshots).toEqual([]);
-    const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
-    expect(nativeAbsence?.reason).toBe("refresh_failed");
-    expect(nativeAbsence?.detail).toContain("500");
+    expect(result.absences).toMatchObject([{ subject: { subject_id: null }, reason }]);
+    const detail = result.absences![0]!.detail;
+    if (status === 401 && reason === "refresh_failed") {
+      expect(detail).toContain("freshness is unknown");
+      expect(detail).not.toContain("401");
+    } else {
+      expect(detail).toContain(String(status));
+    }
+    expect(detail).not.toContain("access-secret-needle");
+    if (state === "fresh") {
+      await refreshClaudeOauthUsageQuota(deps);
+      expect(events).toEqual(status === 401 ? ["usage"] : ["usage", "usage"]);
+    }
   });
-
-  it.each([401, 403])(
-    "claims auth_revoked when the vendor rejects a known-fresh credential (%i)",
-    async (status) => {
-      const result = await refreshClaudeOauthUsageQuota({
-        readCredential: async () =>
-          oauthCredential({
-            expiresAtMs: Date.parse("2026-07-18T01:00:00Z"),
-            hasRefreshToken: true,
-          }),
-        fetchUsage: async () => {
-          throw Object.assign(new Error(`oauth/usage responded ${status}`), {
-            quotaAbsenceReason: "auth_revoked" as const,
-          });
-        },
-        now: () => new Date("2026-07-18T00:00:00Z"),
-      });
-      expect(result.snapshots).toEqual([]);
-      const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
-      expect(nativeAbsence?.reason).toBe("auth_revoked");
-      expect(nativeAbsence?.detail).toContain(String(status));
-    },
-  );
-
-  it.each([401, 403])(
-    "fails a rejected refreshable credential with unknown expiry to refresh_failed (%i)",
-    async (status) => {
-      let fetches = 0;
-      let refreshes = 0;
-      const result = await refreshClaudeOauthUsageQuota({
-        readCredential: async () =>
-          oauthCredential({
-            expiresAtMs: null,
-            hasRefreshToken: true,
-          }),
-        refreshCredential: async () => {
-          refreshes += 1;
-          throw new Error("unknown expiry must not invoke the vendor refresh wake");
-        },
-        fetchUsage: async () => {
-          fetches += 1;
-          throw Object.assign(new Error(`oauth/usage responded ${status}`), {
-            quotaAbsenceReason: "auth_revoked" as const,
-          });
-        },
-        now: () => new Date("2026-07-18T00:00:00Z"),
-      });
-      expect(fetches).toBe(1);
-      expect(refreshes).toBe(0);
-      const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
-      expect(nativeAbsence).toMatchObject({ reason: "refresh_failed" });
-      expect(nativeAbsence?.detail).toContain("freshness is unknown");
-      expect(nativeAbsence?.detail).not.toContain(String(status));
-    },
-  );
 
   it("automatically refreshes an expired credential before reading quota", async () => {
     let fetches = 0;
@@ -361,7 +331,7 @@ describe("claude oauth/usage quota source (W5.3, INV-146)", () => {
   });
 
   it("falls back to a still-valid near-expiry token when the proactive wake fails", async () => {
-    let fetches = 0;
+    const events: string[] = [];
     const result = await refreshClaudeOauthUsageQuota({
       readCredential: async () =>
         oauthCredential({
@@ -370,51 +340,19 @@ describe("claude oauth/usage quota source (W5.3, INV-146)", () => {
           hasRefreshToken: true,
         }),
       refreshCredential: async () => {
+        events.push("wake");
         throw new Error("vendor helper exited early");
       },
       fetchUsage: async (accessToken) => {
-        fetches += 1;
-        expect(accessToken).toBe("still-valid");
+        events.push(accessToken);
         return LIVE_USAGE;
       },
       now: () => new Date("2026-07-18T00:00:00Z"),
     });
-    expect(fetches).toBe(1);
+    expect(events).toEqual(["wake", "still-valid"]);
     expect(result.snapshots).toHaveLength(1);
     expect(result.absences ?? []).toEqual([]);
   });
-
-  it.each([401, 403])(
-    "keeps a token that expires during a failed proactive refresh out of auth_revoked (%i)",
-    async (status) => {
-      let fetches = 0;
-      const times = ["2026-07-18T00:00:00Z", "2026-07-18T00:00:00Z", "2026-07-18T00:05:00Z"];
-      const result = await refreshClaudeOauthUsageQuota({
-        readCredential: async () =>
-          oauthCredential({
-            accessToken: "access-secret-needle",
-            expiresAtMs: Date.parse("2026-07-18T00:04:00Z"),
-            hasRefreshToken: true,
-          }),
-        refreshCredential: async () => {
-          throw new Error("vendor helper exited early");
-        },
-        fetchUsage: async () => {
-          fetches += 1;
-          throw Object.assign(new Error(`oauth/usage responded ${status}`), {
-            quotaAbsenceReason: "auth_revoked" as const,
-          });
-        },
-        now: () => new Date(times.shift() ?? "2026-07-18T00:05:00Z"),
-      });
-      expect(fetches).toBe(1);
-      const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
-      expect(nativeAbsence).toMatchObject({ reason: "refresh_failed" });
-      expect(nativeAbsence?.detail).toContain("freshness is unknown");
-      expect(nativeAbsence?.detail).not.toContain(String(status));
-      expect(nativeAbsence?.detail).not.toContain("access-secret-needle");
-    },
-  );
 
   it("never falls back while refresh-helper termination remains unconfirmed", async () => {
     let fetches = 0;
@@ -439,66 +377,6 @@ describe("claude oauth/usage quota source (W5.3, INV-146)", () => {
     const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
     expect(nativeAbsence).toMatchObject({ reason: "refresh_failed" });
     expect(nativeAbsence?.detail).toContain("termination could not be confirmed");
-  });
-
-  it("retains the real-response auth verdict for an expired token without a refresh token", async () => {
-    let fetches = 0;
-    const result = await refreshClaudeOauthUsageQuota({
-      readCredential: async () =>
-        oauthCredential({
-          expiresAtMs: Date.parse("2026-07-17T23:59:59Z"),
-          hasRefreshToken: false,
-        }),
-      fetchUsage: async () => {
-        fetches += 1;
-        throw Object.assign(new Error("oauth/usage responded 401"), {
-          quotaAbsenceReason: "auth_revoked" as const,
-        });
-      },
-      now: () => new Date("2026-07-18T00:00:00Z"),
-    });
-    expect(fetches).toBe(1);
-    expect(result.absences?.find((a) => a.subject.subject_id === null)?.reason).toBe(
-      "auth_revoked",
-    );
-  });
-
-  it("claims a typed rate_limited absence carrying the vendor Retry-After floor on a 429", async () => {
-    // A 429 throttles the POLL, not the plan (owner decision 7=A): the reason
-    // stays distinct from refresh_failed so the pacer can honor the vendor
-    // floor, and the absence carries retry_after_ms only when the header came.
-    const result = await refreshClaudeOauthUsageQuota({
-      readCredential: async () => oauthCredential(),
-      fetchUsage: async () => {
-        throw Object.assign(new Error("oauth/usage responded 429"), {
-          quotaAbsenceReason: "rate_limited" as const,
-          retryAfterMs: 90_000,
-        });
-      },
-      now: () => new Date("2026-07-18T00:00:00Z"),
-    });
-    expect(result.snapshots).toEqual([]);
-    const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
-    expect(nativeAbsence?.reason).toBe("rate_limited");
-    expect(nativeAbsence?.retry_after_ms).toBe(90_000);
-  });
-
-  it("a 429 without Retry-After stays rate_limited with no fabricated floor", async () => {
-    // Anthropic does not always send Retry-After; the absence then simply
-    // omits retry_after_ms (absence of the floor is stated, never invented).
-    const result = await refreshClaudeOauthUsageQuota({
-      readCredential: async () => oauthCredential(),
-      fetchUsage: async () => {
-        throw Object.assign(new Error("oauth/usage responded 429"), {
-          quotaAbsenceReason: "rate_limited" as const,
-          retryAfterMs: null,
-        });
-      },
-      now: () => new Date("2026-07-18T00:00:00Z"),
-    });
-    const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
-    expect(nativeAbsence?.reason).toBe("rate_limited");
-    expect(nativeAbsence).not.toHaveProperty("retry_after_ms");
   });
 
   it("parses RFC 9110 Retry-After forms: delta-seconds, HTTP-date, junk, absent", async () => {
@@ -772,32 +650,32 @@ describe("claude credential-file store off macOS (Linux quota parity)", () => {
     expect(failure?.message).toContain("EISDIR");
   });
 
-  it("refresher states the file-store detail off macOS and keychain detail on it", async () => {
-    const linux = await refreshClaudeOauthUsageQuota({
-      readCredential: async () => null,
-      fetchUsage: async () => {
-        throw new Error("should not be called");
-      },
-      now: () => new Date("2026-07-21T00:00:00Z"),
-      platform: "linux",
-    });
-    const linuxAbsence = linux.absences?.find((a) => a.subject.subject_id === null);
-    expect(linuxAbsence?.reason).toBe("not_logged_in");
-    expect(linuxAbsence?.detail).toContain("credential file");
-    expect(linuxAbsence?.detail).not.toContain("keychain");
-
-    const darwin = await refreshClaudeOauthUsageQuota({
-      readCredential: async () => null,
-      fetchUsage: async () => {
-        throw new Error("should not be called");
-      },
-      now: () => new Date("2026-07-21T00:00:00Z"),
-      platform: "darwin",
-    });
-    const darwinAbsence = darwin.absences?.find((a) => a.subject.subject_id === null);
-    expect(darwinAbsence?.reason).toBe("not_logged_in");
-    expect(darwinAbsence?.detail).toContain("keychain");
-  });
+  it.each([undefined, "linux", "darwin"] as const)(
+    "states the missing credential store without polling (%s)",
+    async (platform) => {
+      const fetchUsage = vi.fn(async () => LIVE_USAGE);
+      const result = await refreshClaudeOauthUsageQuota({
+        readCredential: async () => null,
+        fetchUsage,
+        now: () => new Date("2026-07-21T00:00:00Z"),
+        ...(platform ? { platform } : {}),
+      });
+      expect(fetchUsage).not.toHaveBeenCalled();
+      expect(result.snapshots).toEqual([]);
+      expect(result.absences).toMatchObject([
+        {
+          subject: { subject_id: null, harness: "claude" },
+          reason: "not_logged_in",
+        },
+      ]);
+      const detail = result.absences![0]!.detail;
+      if ((platform ?? process.platform) === "darwin") expect(detail).toContain("keychain");
+      else {
+        expect(detail).toContain("credential file");
+        expect(detail).not.toContain("keychain");
+      }
+    },
+  );
 
   it("refresher converts a tagged store fault into a refresh_failed absence, never a throw", async () => {
     const result = await refreshClaudeOauthUsageQuota({

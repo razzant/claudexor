@@ -15,9 +15,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { DurableJournal } from "../test-support/fixtures/legacy/journal/index.js";
+import {
+  DurableJournal,
+  journalPartitionDirectory as frozenDirectory,
+} from "../test-support/fixtures/legacy/journal/index.js";
 import { inspectPreparedJournal as frozenInspect } from "../test-support/fixtures/legacy/journal/read-only-preparation.js";
 import { inspectPreparedJournal, fingerprintPreparedJournal } from "./read-only-preparation.js";
 import { journalPartitionDirectory } from "./journal-partition.js";
@@ -163,7 +166,8 @@ describe("cold legacy inspection without writer activation", () => {
   });
   it("contains traversal-like logical partition names in the legacy directory formula", () => {
     const f = fixture("../../private/other", false);
-    expect(f.partitionDir.startsWith(`${f.journalRoot}/`)).toBe(true);
+    expect(dirname(f.partitionDir)).toBe(f.journalRoot);
+    expect(f.partitionDir).toBe(frozenDirectory(f.journalRoot, f.options.partition));
     expect(inspectUnchanged(f).recovery.status).toBe("ready");
     expect(existsSync(f.partitionDir)).toBe(false);
   });

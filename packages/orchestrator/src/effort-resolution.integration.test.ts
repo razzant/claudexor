@@ -7,7 +7,7 @@ import {
   HarnessModel,
   HarnessRunSpec,
   RunTelemetry,
-  TaskContract,
+  ActiveTaskContract,
   SCHEMA_VERSION,
   HarnessEvent,
 } from "@claudexor/schema";
@@ -21,37 +21,54 @@ import {
 import { prepareClaudeProcessing } from "../../harness-claude/src/processing.js";
 import { prepareCursorProcessing } from "../../harness-cursor/src/processing.js";
 import { createAttemptTelemetry, observeAttemptTelemetry } from "./attemptTelemetry.js";
-import { modelHandoff } from "./observed-model-telemetry.js";
+import { modelHandoff, type ModelHandoff } from "./observed-model-telemetry.js";
+import { engineModelHandoff } from "./model-handoff.js";
+import { routeSpecKnobs } from "./route-spec-knobs.js";
 import { writeRunTelemetryArtifact } from "./runTelemetryWriter.js";
 import effortFixture from "../../schema/fixtures/effort-resolution.json" with { type: "json" };
 
-function persist(events: HarnessEvent[], harnessId: string, requestedModel: string | null = null) {
+const askContract = (root: string) =>
+  ActiveTaskContract.parse({
+    schema_version: SCHEMA_VERSION,
+    task_id: "task",
+    created_at: new Date(0).toISOString(),
+    repo: { root, base_ref: "main" },
+    mode: { kind: "ask" },
+    user_intent: { raw: "fixture" },
+  });
+
+// Synthetic streams supply their own processing and effort evidence.
+// Governed runs pass the actual callback instead.
+function handoffFor(events: HarnessEvent[], model: string | null) {
+  return engineModelHandoff(
+    undefined,
+    {
+      model_hint: model,
+      credential_profile: null,
+      processing: events.find((e) => e.processing)?.processing,
+    },
+    [],
+    events.find((e) => e.effort_resolution)?.effort_resolution,
+  );
+}
+
+function persist(
+  events: HarnessEvent[],
+  harnessId: string,
+  requestedModel: string | null = null,
+  handoff = handoffFor(events, requestedModel),
+) {
   const root = mkdtempSync(join(tmpdir(), "effort-artifact-"));
   try {
     const store = new ArtifactStore(root, { claudexorDir: root });
     const paths = store.createRun("run");
     const telemetry = createAttemptTelemetry("off", false, "off", [], requestedModel);
-    // The lane records its adapter handoff before the stream, as the model gate
-    // does: a model-id effort carrier sends the prepared id beside the hint.
-    const carrier = events.find((e) => e.effort_resolution)?.effort_resolution?.parameter;
-    const prepared = events.find((e) => e.processing)?.processing?.submittedNative ?? null;
-    modelHandoff(telemetry)({
-      submitted: requestedModel,
-      native: carrier === "--model" ? prepared : null,
-      modelFallback: false,
-    });
+    modelHandoff(telemetry)(handoff);
     for (const event of events) observeAttemptTelemetry(telemetry, event);
     writeRunTelemetryArtifact({
       store,
       finalDir: paths.finalDir,
-      contract: TaskContract.parse({
-        schema_version: SCHEMA_VERSION,
-        task_id: "task",
-        created_at: new Date(0).toISOString(),
-        repo: { root, base_ref: "main" },
-        mode: { kind: "ask" },
-        user_intent: { raw: "fixture" },
-      }),
+      contract: askContract(root),
       runId: "run",
       taskId: "task",
       mode: "ask",
@@ -79,7 +96,7 @@ it("round-trips the canonical contract fixture through final telemetry without r
 });
 
 it.each([{ requested: "future", submitted: "future", resolution: "exact" }, effortFixture])(
-  "keeps $requested through preflight and persists final native evidence",
+  "keeps $requested through route preparation and persists final native evidence",
   async (expected) => {
     clearCodexEffortCache();
     let sent: string[] = [];
@@ -102,15 +119,22 @@ it.each([{ requested: "future", submitted: "future", resolution: "exact" }, effo
         };
       },
     });
-    // Preflight carries the preference to the route unchanged — discovery only
-    // describes the default account — so the spec holds exactly what was asked.
+    const knobs = routeSpecKnobs(
+      { adapter, settings: null, supportsMaxTurns: false, supportsToolLists: false },
+      {
+        ...askContract(process.cwd()),
+        routing_models: { codex: "target" },
+        routing_efforts: { codex: expected.requested },
+      },
+    );
+    expect(knobs.effort).toBe(expected.requested);
     const spec = HarnessRunSpec.parse({
       session_id: "session",
       intent: "explain",
       cwd: process.cwd(),
       prompt: "fixture",
-      model_hint: "target",
-      effort_hint: expected.requested,
+      model_hint: knobs.model,
+      effort_hint: knobs.effort,
     });
     const events = [];
     for await (const event of adapter.run(spec)) events.push(event);
@@ -164,6 +188,14 @@ it("uses Claude's known vendor order below a missing level, logs it, and persist
       observed: null,
     },
   });
+  const clamped = expect.stringContaining("effort=xhigh (clamped to low:");
+  expect(events.filter((event) => event.effort_resolution)).toMatchObject([
+    {
+      type: "status",
+      text: clamped,
+      payload: { ignored_settings: [clamped] },
+    },
+  ]);
   expect(events.some((event) => event.type === "message")).toBe(false);
 });
 
@@ -356,6 +388,7 @@ it("a model-id effort carrier: ONE prepared result feeds --model, the processing
     model_hint: "grok-4.7-high",
     effort_hint: "max",
   });
+  const handoffs: ModelHandoff[] = [];
   const events: HarnessEvent[] = [];
   for await (const event of runModelGovernedRoute(
     {
@@ -367,8 +400,12 @@ it("a model-id effort carrier: ONE prepared result feeds --model, the processing
       settings: null,
     },
     spec,
+    { onHandoff: (handoff) => handoffs.push(handoff) },
   ))
     events.push(event);
+  expect(handoffs).toStrictEqual([
+    { submitted: "grok-4.7-high", native: "grok-4.7-xhigh", modelFallback: false },
+  ]);
   // argv == processing.submittedNative == the prepared model; the caller's hint is untouched.
   expect(sent[sent.indexOf("--model") + 1]).toBe("grok-4.7-xhigh");
   expect(observedSpec?.model_hint).toBe("grok-4.7-high");
@@ -388,7 +425,7 @@ it("a model-id effort carrier: ONE prepared result feeds --model, the processing
   expect(receipts[0]?.payload?.["ignored_settings"]).toEqual([
     expect.stringContaining("effort=max: downward; submitted=xhigh"),
   ]);
-  const telemetry = persist(events, "cursor", "grok-4.7-high");
+  const telemetry = persist(events, "cursor", "grok-4.7-high", handoffs[0]!);
   const attempt = telemetry.attempts[0];
   // What Ouroboros reads: requested id, final id, level receipt, no false mismatch.
   expect(attempt?.requested_model).toBe("grok-4.7-high");
@@ -508,7 +545,9 @@ it.each([
       }),
       HarnessEvent.parse({ ...base, type: "completed", processing }),
     ];
-    expect(persist(events, harness, model).auth_route?.model_mismatch).toBeNull();
+    const handoff = handoffFor(events, model);
+    expect(handoff).toStrictEqual({ submitted: model, native: null, modelFallback: false });
+    expect(persist(events, harness, model, handoff).auth_route?.model_mismatch).toBeNull();
     // A service receipt cannot manufacture a model hint that was never known.
     expect(persist(events, harness).auth_route?.model_mismatch).toBeNull();
     expect(persist(events, harness, "requested-model").auth_route?.model_mismatch).toEqual({

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HarnessEvent } from "@claudexor/schema";
-import { createCursorParser, parseCursorEvent, parseCursorStderrFailure } from "./parse.js";
+import { createCursorParser, parseCursorStderrFailure } from "./parse.js";
 
 /**
  * Cursor billing refusal (#318), classifier side. Synthetic fixtures only — no
@@ -32,7 +32,10 @@ describe("cursor billing refusal (#318): unpaid invoice is typed billing, not qu
     expect(event?.rate_limit?.applies_to_models).toBeUndefined();
   });
 
-  it("stream error frame carries the same typed billing refusal on its own route", () => {
+  it.each([
+    { type: "error", message: INVOICE },
+    { type: "result", subtype: "error_during_execution", result: INVOICE },
+  ])("types an invoice on the $type stream channel as an account-wide billing refusal", (frame) => {
     const parse = createCursorParser(
       "vendor_native",
       undefined,
@@ -40,55 +43,27 @@ describe("cursor billing refusal (#318): unpaid invoice is typed billing, not qu
       false,
       "gemini-3.7-flash-high",
     );
-    const event = billingOf(parse({ type: "error", message: INVOICE }, "ses-stream"));
+    const event = billingOf(parse(frame, "ses-stream"));
     expect(event).toMatchObject({
       type: "error",
       credential_route: "vendor_native",
-      rate_limit: { reopening: "unknown", resets_at: null },
-      status: { error_category: "billing_error" },
+      rate_limit: { reopening: "unknown", resets_at: null, retry_delay_ms: null },
+      status: { kind: "api_retry", error_category: "billing_error" },
     });
     expect(event?.rate_limit?.applies_to_models).toBeUndefined();
   });
 
-  it("non-success result prose carries the same typed billing refusal", () => {
-    const parse = createCursorParser(
-      "vendor_native",
-      undefined,
-      false,
-      false,
-      "gemini-3.7-flash-high",
-    );
-    const event = billingOf(
-      parse({ type: "result", subtype: "error_during_execution", result: INVOICE }, "ses-result"),
-    );
-    expect(event).toMatchObject({
-      type: "error",
-      rate_limit: { reopening: "unknown", resets_at: null },
-      status: { error_category: "billing_error" },
-    });
-  });
-
-  it("a SUCCESS result that merely mentions an invoice is never a refusal", () => {
-    const parse = createCursorParser("vendor_native");
-    const out = parse(
-      { type: "result", subtype: "success", result: "Here is how to pay an unpaid invoice." },
-      "ses-ok",
-    );
-    expect(billingOf(out)).toBeUndefined();
-    expect((out ?? []).some((event) => event.type === "error")).toBe(false);
-  });
-
-  it("the bare ActionRequiredError wrapper (re-login) still never classifies", () => {
-    expect(
-      parseCursorStderrFailure("ActionRequiredError: Please log in again", "ses-x"),
-    ).toBeNull();
-    expect(parseCursorStderrFailure("segmentation fault", "ses-x")).toBeNull();
-    const stream = parseCursorEvent(
-      { type: "error", message: "ActionRequiredError: Please log in again" },
-      "ses-x",
-    );
-    expect(billingOf(stream)).toBeUndefined();
-  });
+  it.each(["Here is how to pay an unpaid invoice.", INVOICE])(
+    "preserves successful output even when it quotes an invoice (%#)",
+    (result) => {
+      const parse = createCursorParser("vendor_native");
+      const out = parse({ type: "result", subtype: "success", result }, "ses-ok");
+      expect(out).toMatchObject([{ type: "message", text: result, final: true }]);
+      expect(out?.[0]?.rate_limit).toBeUndefined();
+      expect(out?.[0]?.status?.error_category).not.toBe("billing_error");
+      expect(billingOf(out)).toBeUndefined();
+    },
+  );
 
   it("a usage limit is NOT relabelled as a billing refusal", () => {
     const event = parseCursorStderrFailure(
@@ -103,12 +78,13 @@ describe("cursor billing refusal (#318): unpaid invoice is typed billing, not qu
   });
 
   it.each([
+    "ActionRequiredError: Please log in again",
     "ActionRequiredError: Cannot open the unpaid invoice fixture.",
     'Test assertion failed: expected "ActionRequiredError: You have an unpaid invoice".',
     `Test assertion failed: expected these lines:\n  ${INVOICE}`,
     `cursor-agent exited with code 1: unrelated error\n\u001b[31m${INVOICE}\u001b[0m`,
     `cursor-agent exited with code 1:\n${INVOICE}`,
-  ])("an invoice mention in a vendor failure is not an account verdict: %s", (message) => {
+  ])("keeps other vendor failures out of billing and usage limits (%#)", (message) => {
     const parse = createCursorParser("vendor_native");
     expect(parseCursorStderrFailure(message, "ses-stderr")).toBeNull();
     const error = parse({ type: "error", message }, "ses-error");
@@ -117,8 +93,13 @@ describe("cursor billing refusal (#318): unpaid invoice is typed billing, not qu
       "ses-result",
     );
     for (const events of [error, result]) {
-      expect((events ?? []).some((event) => event.type === "error")).toBe(true);
+      const errors = events?.filter((event) => event.type === "error");
+      expect(errors).toHaveLength(1);
       expect(billingOf(events)).toBeUndefined();
+      for (const event of events ?? []) {
+        expect(event.status?.error_category).not.toBe("billing_error");
+        expect(event.rate_limit).toBeUndefined();
+      }
     }
   });
 
@@ -129,7 +110,12 @@ describe("cursor billing refusal (#318): unpaid invoice is typed billing, not qu
       "gemini-3.7-flash-high",
       PROFILE,
     );
-    expect(event?.status?.error_category).toBe("billing_error");
+    expect(event).toMatchObject({
+      type: "error",
+      status: { error_category: "billing_error" },
+      payload: { cursor_billing_refusal: true },
+      rate_limit: { reopening: "unknown", resets_at: null, retry_delay_ms: null },
+    });
     expect(event?.rate_limit?.applies_to_models).toBeUndefined();
   });
 

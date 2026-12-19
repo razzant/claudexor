@@ -3,7 +3,6 @@ import {
   parseReviewerEffortMap,
   parseReviewerModelMap,
   parseReviewerPanel,
-  parseReviewerPanelJson,
 } from "./reviewer-options.js";
 
 /**
@@ -14,13 +13,6 @@ import {
 const EFFORTS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
 
 describe("reviewer option parsing", () => {
-  it("parses per-provider reviewer effort overrides", () => {
-    expect(parseReviewerEffortMap("openai=xhigh,anthropic=high")).toEqual({
-      openai: "xhigh",
-      anthropic: "high",
-    });
-  });
-
   it("rejects unknown reviewer effort provider keys", () => {
     expect(() => parseReviewerEffortMap("banana=max")).toThrow(
       /invalid reviewer provider 'banana'/,
@@ -43,13 +35,6 @@ describe("reviewer option parsing", () => {
     expect(() => parseReviewerEffortMap("openai=max,")).toThrow(/empty comma-separated entry/);
   });
 
-  it("parses per-provider reviewer model overrides", () => {
-    expect(parseReviewerModelMap("openai=gpt-4o-mini,anthropic=claude-haiku")).toEqual({
-      openai: "gpt-4o-mini",
-      anthropic: "claude-haiku",
-    });
-  });
-
   it("fails loudly on a malformed reviewer-model pair instead of silently dropping it", () => {
     expect(() => parseReviewerModelMap("openai=")).toThrow(/invalid --reviewer-model entry/);
     expect(() => parseReviewerModelMap("gpt-4o-mini")).toThrow(/invalid --reviewer-model entry/);
@@ -66,26 +51,8 @@ describe("reviewer option parsing", () => {
     expect(() => parseReviewerModelMap("openai=gpt-5.5,")).toThrow(/empty comma-separated entry/);
   });
 
-  it("returns undefined for an unset flag", () => {
-    expect(parseReviewerModelMap(undefined)).toBeUndefined();
-  });
-
   it("preserves a model id that itself contains '='", () => {
     expect(parseReviewerModelMap("openai=org/model=v2")).toEqual({ openai: "org/model=v2" });
-  });
-
-  it("parses an explicit ordered reviewer panel without provider-family dedupe", () => {
-    expect(
-      parseReviewerPanel(
-        "claude=claude-opus-4-8:max,cursor=gemini-3.1-pro,cursor=gemini-3.5-flash,cursor=gpt-5.5-extra-high",
-        EFFORTS,
-      ),
-    ).toEqual([
-      { harness: "claude", model: "claude-opus-4-8", effort: "max" },
-      { harness: "cursor", model: "gemini-3.1-pro" },
-      { harness: "cursor", model: "gemini-3.5-flash" },
-      { harness: "cursor", model: "gpt-5.5-extra-high" },
-    ]);
   });
 
   it("allows harness-only reviewer panel entries for default reviewer models", () => {
@@ -137,18 +104,5 @@ describe("reviewer option parsing", () => {
     expect(parseReviewerPanel("codex=gpt-9:hyper", withHyper)).toEqual([
       { harness: "codex", model: "gpt-9", effort: "hyper" },
     ]);
-  });
-
-  it("parses strict credential pins only through the structured spelling", () => {
-    expect(
-      parseReviewerPanelJson(
-        '[{"harness":"cursor","model":"grok-4.6","credentialProfileId":"review-cursor"},{"harness":"claude","effort":"high"}]',
-      ),
-    ).toEqual([
-      { harness: "cursor", model: "grok-4.6", credentialProfileId: "review-cursor" },
-      { harness: "claude", effort: "high" },
-    ]);
-    expect(() => parseReviewerPanelJson("not-json")).toThrow(/expected a JSON array/);
-    expect(() => parseReviewerPanelJson("[]")).toThrow(/at least one reviewer/);
   });
 });

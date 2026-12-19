@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { run } from "./inrun-continuity.test-support.js";
 
 describe("typed permission refusal across real attempt/continuity owner", () => {
@@ -24,7 +26,13 @@ describe("typed permission refusal across real attempt/continuity owner", () => 
       expect(outcome.spawns).toHaveLength(1);
       expect(outcome.rotated).toHaveLength(0);
       expect(outcome.resumable).toMatchObject({ cause: "permission_denied" });
-      expect(JSON.stringify(outcome.result)).toContain("capability_refused");
+      expect(outcome.result.lifecycle).toBe("failed");
+      expect(outcome.result.summary).toContain("capability_refused");
+      const final = join(outcome.result.runDir, "final");
+      expect(readFileSync(join(final, "retained-output.md"), "utf8")).toContain(
+        "Useful partial observation",
+      );
+      expect(existsSync(join(final, "answer.md"))).toBe(false);
     },
   );
 });

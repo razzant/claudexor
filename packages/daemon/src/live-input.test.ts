@@ -96,18 +96,6 @@ describe("LiveInputRegistry decision order (CONTRACT v2)", () => {
     });
   });
 
-  it("answers not_active/interaction_pending with NO vendor write while a question is open (INV-048)", async () => {
-    const message = vi.fn(async () => ({ outcome: "accepted" }) as LiveMessageAdapterResult);
-    const r = registry([{ interactionId: "int-1" }]);
-    r.register(attempt({ adapter: adapterWith("codex", message) }));
-    await expect(send(r)).resolves.toMatchObject({
-      outcome: "not_active",
-      reason: "interaction_pending",
-      attemptId: "a01",
-    });
-    expect(message).not.toHaveBeenCalled();
-  });
-
   it("sends a message beside an async question: the agent is still working (#628)", async () => {
     const message = vi.fn(
       async () => ({ outcome: "accepted", nativeTurnId: "turn-9" }) as LiveMessageAdapterResult,
@@ -122,6 +110,7 @@ describe("LiveInputRegistry decision order (CONTRACT v2)", () => {
   it("refuses beside a blocking question even when an async one is also pending", async () => {
     const message = vi.fn(async () => ({ outcome: "accepted" }) as LiveMessageAdapterResult);
     for (const pending of [
+      [{ interactionId: "int-1" }],
       [
         { interactionId: "async-1", delivery: "async" as const },
         { interactionId: "blocking-1", delivery: "blocking" as const },
@@ -131,7 +120,11 @@ describe("LiveInputRegistry decision order (CONTRACT v2)", () => {
       const r = registry(pending);
       r.register(attempt({ adapter: adapterWith("codex", message) }));
       const refused = await send(r);
-      expect(refused).toMatchObject({ outcome: "not_active", reason: "interaction_pending" });
+      expect(refused).toMatchObject({
+        outcome: "not_active",
+        reason: "interaction_pending",
+        attemptId: "a01",
+      });
       expect(refused.message).toBe(
         "a blocking question is pending; the message was not sent and did not answer it",
       );
@@ -147,6 +140,14 @@ describe("LiveInputRegistry decision order (CONTRACT v2)", () => {
       reason: "no_live_session",
       harnessId: "cursor",
       liveInput: "none",
+    });
+    const withoutMethod = registry();
+    withoutMethod.register(attempt({ adapter: adapterWith("codex") }));
+    await expect(send(withoutMethod)).resolves.toMatchObject({
+      outcome: "unsupported",
+      reason: "no_live_session",
+      liveInput: "mid_turn",
+      attemptId: "a01",
     });
     const message = vi.fn(async () => ({ outcome: "accepted" }) as LiveMessageAdapterResult);
     const declaredNone = registry();
@@ -244,15 +245,9 @@ describe("LiveInputRegistry live session getter and registration ownership", () 
   it("a stale release cannot evict a replacement registration for the same attempt id", async () => {
     const r = registry();
     const stale = r.register(attempt({ harnessId: "old" }));
-    r.register(attempt({ harnessId: "new" }));
+    const live = r.register(attempt({ harnessId: "new" }));
     stale.release();
     await expect(send(r)).resolves.toMatchObject({ outcome: "accepted", harnessId: "new" });
-  });
-
-  it("release ends the steering window: the next send answers not_active/no_live_session", async () => {
-    const r = registry();
-    const live = r.register(attempt());
-    await expect(send(r)).resolves.toMatchObject({ outcome: "accepted" });
     live.release();
     await expect(send(r)).resolves.toMatchObject({
       outcome: "not_active",

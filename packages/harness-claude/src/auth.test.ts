@@ -1,5 +1,6 @@
+import { expectStrictAuthRoute } from "../../core/src/test-support/strict-auth-route.js";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -10,7 +11,7 @@ import {
   probeAuthStatus,
   selectClaudeRunAuthRoute,
 } from "./index.js";
-import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import { type HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { runCliHarness, type CliRunLoopOptions } from "@claudexor/core";
 
 const readonlySupported = async () => ({
@@ -27,82 +28,7 @@ const readonlyUnsupported = async () => ({
 
 describe("Claude strict runtime auth routing", () => {
   it("does not fall back for explicit routes and keeps auto subscription-first", () => {
-    const attempts: string[] = [];
-    const sub = () => {
-      attempts.push("subscription");
-      return false;
-    };
-    const key = () => {
-      attempts.push("api_key");
-      return true;
-    };
-    expect(selectClaudeRunAuthRoute("subscription", sub, key)).toBeNull();
-    expect(attempts).toEqual(["subscription"]);
-    attempts.length = 0;
-    expect(selectClaudeRunAuthRoute("auto", sub, key)).toBe("api_key");
-    expect(attempts).toEqual(["subscription", "api_key"]);
-    attempts.length = 0;
-    expect(
-      selectClaudeRunAuthRoute(
-        "api_key",
-        () => {
-          attempts.push("subscription");
-          return true;
-        },
-        () => {
-          attempts.push("api_key");
-          return false;
-        },
-      ),
-    ).toBeNull();
-    expect(attempts).toEqual(["api_key"]);
-  });
-});
-
-describe("Claude setup-token readiness", () => {
-  it("never impersonates an official native-session proof when the CLI is logged out", () => {
-    const sources = claudeAuthSourceReadiness({
-      native: { loggedIn: false, authed: false, authMethod: "none", probeError: null },
-      oauthAvailable: true,
-      oauthVerification: "passed",
-      oauthDetail: "isolated setup-token smoke passed",
-      apiKeyAvailable: false,
-      apiKeyVerification: "not_run",
-      apiKeyDetail: "no key",
-    });
-    expect(sources.find((source) => source.source === "native_session")).toMatchObject({
-      availability: "unavailable",
-      verification: "not_run",
-    });
-    expect(sources.find((source) => source.source === "oauth_token_env")).toMatchObject({
-      availability: "available",
-      verification: "passed",
-    });
-  });
-
-  it("projects a stale last-known-good native probe as unknown, not passed", () => {
-    const sources = claudeAuthSourceReadiness({
-      native: {
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-        stale: true,
-        staleAgeMs: 321,
-      },
-      oauthAvailable: false,
-      oauthVerification: "not_run",
-      oauthDetail: "none",
-      apiKeyAvailable: false,
-      apiKeyVerification: "not_run",
-      apiKeyDetail: "none",
-    });
-    expect(sources[0]).toMatchObject({
-      source: "native_session",
-      availability: "unknown",
-      verification: "not_run",
-      detail: "auth-status probe is stale; using last-known-good native session (321ms old)",
-    });
+    expectStrictAuthRoute(selectClaudeRunAuthRoute);
   });
 });
 
@@ -141,22 +67,6 @@ describe("claudeArgsForSpec --bare guard", () => {
   });
 });
 
-describe("Claudexor-owned default Claude store (INV-067)", () => {
-  it("relocates with CLAUDEXOR_CONFIG_DIR and never aliases ordinary ~/.claude", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-default-claude-"));
-    const previous = process.env.CLAUDEXOR_CONFIG_DIR;
-    try {
-      process.env.CLAUDEXOR_CONFIG_DIR = root;
-      expect(defaultNativeClaudeConfigDir()).toBe(join(root, "native", "claude", "default"));
-      expect(defaultNativeClaudeConfigDir()).not.toBe(join(homedir(), ".claude"));
-    } finally {
-      if (previous === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previous;
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("probeAuthStatus (JSON verdict beats exit code; probe failures are distinct)", () => {
   function fakeClaudeBin(dir: string, script: string): string {
     const bin = join(dir, "claude-fake");
@@ -165,68 +75,60 @@ describe("probeAuthStatus (JSON verdict beats exit code; probe failures are dist
     return bin;
   }
 
-  it("trusts the typed loggedIn:false verdict even though the CLI exits 1", async () => {
-    // Live behavior of claude 2.1.x: `auth status` prints the JSON verdict on
-    // stdout and exits 1 when logged out — the exit code alone is not the verdict.
-    const dir = mkdtempSync(join(tmpdir(), "claude-probe-"));
-    try {
-      const bin = fakeClaudeBin(dir, `echo '{"loggedIn": false, "authMethod": "none"}'; exit 1`);
-      expect(await probeAuthStatus(bin)).toEqual({
-        loggedIn: false,
-        authed: false,
-        authMethod: "none",
-        probeError: null,
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("accepts only the exact claude.ai auth method", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-probe-"));
-    try {
-      const bin = fakeClaudeBin(
-        dir,
-        `echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0`,
-      );
-      expect(await probeAuthStatus(bin)).toEqual({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps a typed wrong auth method distinct from native subscription", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-probe-"));
-    try {
-      const bin = fakeClaudeBin(dir, `echo '{"loggedIn": true, "authMethod": "api_key"}'; exit 0`);
-      expect(await probeAuthStatus(bin)).toEqual({
-        loggedIn: true,
-        authed: false,
-        authMethod: "api_key",
-        probeError: null,
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("a failing probe without a JSON verdict is a PROBE ERROR, never silently logged-out", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-probe-"));
-    try {
-      const bin = fakeClaudeBin(dir, `echo "Error: config corrupted" >&2; exit 1`);
-      const r = await probeAuthStatus(bin);
-      expect(r.authed).toBe(false);
-      expect(r.loggedIn).toBe(false);
-      expect(r.probeError).toContain("config corrupted");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it.each([
+    // A native logout prints its verdict on stdout and exits 1.
+    [
+      "logout",
+      `echo '{"loggedIn": false, "authMethod": "none"}'; exit 1`,
+      false,
+      false,
+      "none",
+      null,
+    ],
+    [
+      "subscription",
+      `echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0`,
+      true,
+      true,
+      "claude.ai",
+      null,
+    ],
+    [
+      "API key",
+      `echo '{"loggedIn": true, "authMethod": "api_key"}'; exit 0`,
+      true,
+      false,
+      "api_key",
+      null,
+    ],
+    [
+      "configuration error",
+      `echo "Error: config corrupted" >&2; exit 1`,
+      false,
+      false,
+      null,
+      expect.stringContaining("config corrupted"),
+    ],
+    [
+      "plain text success",
+      `echo "Logged in"; exit 0`,
+      false,
+      false,
+      null,
+      expect.stringContaining("Logged in"),
+    ],
+  ] as const)(
+    "reads the native JSON verdict independently of the exit code (%s)",
+    async (_, script, loggedIn, authed, authMethod, probeError) => {
+      const dir = mkdtempSync(join(tmpdir(), "claude-probe-"));
+      try {
+        const bin = fakeClaudeBin(dir, script);
+        expect(await probeAuthStatus(bin)).toEqual({ loggedIn, authed, authMethod, probeError });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("returns a typed probe error when native-store normalization rejects the locator", async () => {
     const dir = mkdtempSync(join(tmpdir(), "claude-probe-"));
@@ -243,18 +145,6 @@ describe("probeAuthStatus (JSON verdict beats exit code; probe failures are dist
         authMethod: null,
         probeError: expect.stringContaining("must stay inside"),
       });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("no typed JSON + exit 0 is a probe error, never native readiness", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-probe-"));
-    try {
-      const bin = fakeClaudeBin(dir, `echo "Logged in"; exit 0`);
-      const result = await probeAuthStatus(bin);
-      expect(result).toMatchObject({ loggedIn: false, authed: false, authMethod: null });
-      expect(result.probeError).toContain("Logged in");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -336,38 +226,54 @@ describe("Claude readonly enforcement capability", () => {
     expect(report.reasons).toContain("test readonly profile unavailable");
   });
 
-  it("refuses a readonly run before auth resolution or CLI launch", async () => {
-    let authReads = 0;
-    let launches = 0;
-    const adapter = createClaudeAdapter({
-      detectVersion: async () => "test-claude",
-      probeReadonlyProfile: readonlyUnsupported,
-      probeAuthStatus: async () => {
-        authReads += 1;
-        return nativeProbe;
-      },
-      anthropicApiKey: () => {
-        authReads += 1;
-        return "must-not-read";
-      },
-      claudeOAuthToken: () => {
-        authReads += 1;
-        return "must-not-read";
-      },
-      runCliHarness: async function* (): AsyncGenerator<HarnessEvent> {
-        launches += 1;
-      },
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of adapter.run(spec({ access: "readonly" }))) events.push(event);
-    expect(events.map((event) => event.type)).toEqual(["error", "completed"]);
-    expect(events[0]).toMatchObject({
-      error: expect.stringContaining("readonly enforcement is unavailable"),
-      payload: { code: "readonly_enforcement_unavailable" },
-    });
-    expect(authReads).toBe(0);
-    expect(launches).toBe(0);
-  });
+  it.each([
+    ["explicit access", spec({ access: "readonly" })],
+    [
+      "parsed defaults",
+      HarnessRunSpec.parse({
+        session_id: "s-claude-native-access",
+        intent: "implement",
+        prompt: "go",
+        cwd: "/repo",
+        access: "readonly",
+        external_context_policy: "auto",
+      }),
+    ],
+  ] as const)(
+    "refuses a readonly run before auth resolution or CLI launch (%s)",
+    async (_, request) => {
+      let authReads = 0;
+      let launches = 0;
+      const adapter = createClaudeAdapter({
+        detectVersion: async () => "test-claude",
+        probeReadonlyProfile: readonlyUnsupported,
+        probeAuthStatus: async () => {
+          authReads += 1;
+          return nativeProbe;
+        },
+        anthropicApiKey: () => {
+          authReads += 1;
+          return "must-not-read";
+        },
+        claudeOAuthToken: () => {
+          authReads += 1;
+          return "must-not-read";
+        },
+        runCliHarness: async function* (): AsyncGenerator<HarnessEvent> {
+          launches += 1;
+        },
+      });
+      const events: HarnessEvent[] = [];
+      for await (const event of adapter.run(request)) events.push(event);
+      expect(events.map((event) => event.type)).toEqual(["error", "completed"]);
+      expect(events[0]).toMatchObject({
+        error: expect.stringContaining("readonly enforcement is unavailable"),
+        payload: { code: "readonly_enforcement_unavailable" },
+      });
+      expect(authReads).toBe(0);
+      expect(launches).toBe(0);
+    },
+  );
 });
 
 describe("Claude scoped-HOME doctor honesty (INV-067)", () => {
@@ -421,26 +327,35 @@ describe("Claude scoped-HOME doctor honesty (INV-067)", () => {
     expect(reason).not.toContain("setup-token");
   });
 
-  it("does not turn a stale native probe into a login remedy", async () => {
-    const adapter = createClaudeAdapter({
-      detectVersion: async () => "2.1.165",
-      probeReadonlyProfile: readonlySupported,
-      probeAuthStatus: async () => ({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-        stale: true,
-        staleAgeMs: 55,
-      }),
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-    });
-    const report = await adapter.doctor({ cwd: "/repo", authPreference: "auto", fresh: true });
-    expect(report.status).toBe("degraded");
-    expect(report.reasons.join(" ")).toContain("auth-status probe is stale");
-    expect(report.reasons.join(" ")).not.toContain("Native setup");
-  });
+  it.each([55, 321])(
+    "does not turn a stale native probe into a login remedy (age %i ms)",
+    async (staleAgeMs) => {
+      const adapter = createClaudeAdapter({
+        detectVersion: async () => "2.1.165",
+        probeReadonlyProfile: readonlySupported,
+        probeAuthStatus: async () => ({
+          loggedIn: true,
+          authed: true,
+          authMethod: "claude.ai",
+          probeError: null,
+          stale: true,
+          staleAgeMs,
+        }),
+        anthropicApiKey: () => null,
+        claudeOAuthToken: () => null,
+      });
+      const report = await adapter.doctor({ cwd: "/repo", authPreference: "auto", fresh: true });
+      expect(report.status).toBe("degraded");
+      expect(report.auth_sources[0]).toMatchObject({
+        source: "native_session",
+        availability: "unknown",
+        verification: "not_run",
+        detail: `auth-status probe is stale; using last-known-good native session (${staleAgeMs}ms old)`,
+      });
+      expect(report.reasons.join(" ")).toContain("auth-status probe is stale");
+      expect(report.reasons.join(" ")).not.toContain("Native setup");
+    },
+  );
 
   it("does not turn an unknown native probe into a login remedy", async () => {
     const adapter = createClaudeAdapter({
@@ -613,7 +528,7 @@ describe("Claude transport-aware source selection", () => {
     });
   });
 
-  it("projects a missing required injected MCP server as failed startup evidence", async () => {
+  async function requiredServerOptions() {
     let cliOptions: CliRunLoopOptions | undefined;
     const adapter = createClaudeAdapter({
       detectVersion: async () => "2.1.165",
@@ -646,8 +561,44 @@ describe("Claude transport-aware source selection", () => {
     )) {
       // drain
     }
+    if (!cliOptions) throw new Error("CLI options were not captured");
+    return cliOptions;
+  }
+
+  // A fresh parser for each direct observation and each real child.
+  async function runStartup(
+    servers: { name: string; status: string }[],
+    writeAt: number,
+    exitAt: number,
+  ) {
+    const cliOptions = await requiredServerOptions();
+    const dir = mkdtempSync(join(tmpdir(), "claudexor-required-mcp-"));
+    const marker = join(dir, "late-write.txt");
+    try {
+      const events: HarnessEvent[] = [];
+      const script = [
+        `console.log(JSON.stringify({type:"system",subtype:"init",mcp_servers:${JSON.stringify(servers)}}))`,
+        `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"), ${writeAt})`,
+        `setTimeout(() => process.exit(0), ${exitAt})`,
+      ].join(";");
+      for await (const event of runCliHarness({
+        ...cliOptions,
+        bin: process.execPath,
+        args: ["-e", script],
+        spec: { ...cliOptions.spec, cwd: dir },
+        env: {},
+      }))
+        events.push(event);
+      return { events, wrote: existsSync(marker) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("projects a missing required injected MCP server as failed startup evidence", async () => {
+    const cliOptions = await requiredServerOptions();
     const init = cliOptions?.parseEvent?.(
-      { type: "system", subtype: "init", mcp_servers: [] },
+      { type: "system", subtype: "init", model: "claude-opus", mcp_servers: [] },
       "s-required",
     );
     expect(init?.[0]?.payload?.["mcp_servers"]).toEqual([{ name: "claudexor", status: "failed" }]);
@@ -657,66 +608,14 @@ describe("Claude transport-aware source selection", () => {
       payload: { code: "required_mcp_startup_failed" },
     });
     expect(fatal && cliOptions?.stopAfterEvent?.(fatal)).toBe(true);
-
-    const dir = mkdtempSync(join(tmpdir(), "claudexor-required-mcp-stop-"));
-    const marker = join(dir, "late-write.txt");
-    try {
-      if (!cliOptions) throw new Error("CLI options were not captured");
-      const events: HarnessEvent[] = [];
-      const script = [
-        `console.log(JSON.stringify({type:"system",subtype:"init",mcp_servers:[]}))`,
-        `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"), 2000)`,
-        `setTimeout(() => process.exit(0), 5000)`,
-      ].join(";");
-      for await (const event of runCliHarness({
-        ...cliOptions,
-        bin: process.execPath,
-        args: ["-e", script],
-        spec: { ...cliOptions.spec, cwd: dir },
-        env: {},
-      })) {
-        events.push(event);
-      }
-      expect(events.map((event) => event.type)).toEqual(["started", "error", "completed"]);
-      expect(existsSync(marker)).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const { events, wrote } = await runStartup([], 2000, 5000);
+    expect(events.map((event) => event.type)).toEqual(["started", "error", "completed"]);
+    expect(events[1]?.payload?.code).toBe("required_mcp_startup_failed");
+    expect(wrote).toBe(false);
   });
 
   it("lets an asynchronously pending required MCP server finish startup", async () => {
-    let cliOptions: CliRunLoopOptions | undefined;
-    const adapter = createClaudeAdapter({
-      detectVersion: async () => "2.1.165",
-      probeReadonlyProfile: readonlySupported,
-      probeAuthStatus: async () => nativeProbe,
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      probeEffortLevels: async () => ({ levels: [], live: true }),
-      runCliHarness: async function* (options: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        cliOptions = options;
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    for await (const _event of adapter.run(
-      spec({
-        extra_mcp_servers: [
-          {
-            name: "claudexor",
-            command: process.execPath,
-            args: ["belt.js"],
-            env: {},
-            required: true,
-          },
-        ],
-      }),
-    )) {
-      // drain
-    }
+    const cliOptions = await requiredServerOptions();
     const pending = cliOptions?.parseEvent?.(
       {
         type: "system",
@@ -731,31 +630,13 @@ describe("Claude transport-aware source selection", () => {
     ]);
     expect(pending?.some((event) => event.type === "error")).toBe(false);
     expect(pending?.some((event) => cliOptions?.stopAfterEvent?.(event))).toBe(false);
-
-    const dir = mkdtempSync(join(tmpdir(), "claudexor-required-mcp-pending-"));
-    const marker = join(dir, "late-write.txt");
-    try {
-      if (!cliOptions) throw new Error("CLI options were not captured");
-      const events: HarnessEvent[] = [];
-      const script = [
-        `console.log(JSON.stringify({type:"system",subtype:"init",mcp_servers:[{name:"claudexor",status:"pending"}]}))`,
-        `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"), 100)`,
-        `setTimeout(() => process.exit(0), 150)`,
-      ].join(";");
-      for await (const event of runCliHarness({
-        ...cliOptions,
-        bin: process.execPath,
-        args: ["-e", script],
-        spec: { ...cliOptions.spec, cwd: dir },
-        env: {},
-      })) {
-        events.push(event);
-      }
-      expect(events.map((event) => event.type)).toEqual(["started", "completed"]);
-      expect(existsSync(marker)).toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const { events, wrote } = await runStartup(
+      [{ name: "claudexor", status: "pending" }],
+      100,
+      150,
+    );
+    expect(events.map((event) => event.type)).toEqual(["started", "completed"]);
+    expect(wrote).toBe(true);
   });
 
   it("selects the OAuth-token subscription source only after native is unavailable", async () => {

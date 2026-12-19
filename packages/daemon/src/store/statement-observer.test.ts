@@ -111,6 +111,9 @@ describeStore("native statement execution observation", () => {
     const insert = store.prepare("INSERT INTO values_table(value) VALUES(?)");
     expect(Object.getPrototypeOf(insert)).toBe(Object.getPrototypeOf(store.db.prepare("SELECT 1")));
     expect(store.prepare("INSERT INTO values_table(value) VALUES(?)")).toBe(insert);
+    const a = store.prepare("SELECT 1 AS one");
+    expect(store.prepare("SELECT 1 AS one")).toBe(a);
+    expect(store.prepare("SELECT 2 AS two")).not.toBe(a);
     expect(store.transaction(() => insert.run("one"))).toMatchObject({
       changes: 1,
       lastInsertRowid: 1,

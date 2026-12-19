@@ -21,6 +21,7 @@ describe("thread PATCH forwarding (release wave round-7 tier1 blocker)", () => {
         credential_profile_id: null,
         eligible_harnesses: [],
         primary_harness: null,
+        access: "readonly",
       }),
       updateThread: (_id: string, patch: Record<string, unknown>) => {
         seen = patch;
@@ -42,7 +43,7 @@ describe("thread PATCH forwarding (release wave round-7 tier1 blocker)", () => {
     );
     await services.updateThread("th-1", {
       title: "t",
-      state: "active",
+      state: "closed",
       primaryHarness: "claude",
       credentialProfileId: "work",
       eligibleHarnesses: ["claude"],
@@ -52,6 +53,7 @@ describe("thread PATCH forwarding (release wave round-7 tier1 blocker)", () => {
     // a service-layer drop silently voids it (the exact blocker class).
     expect(seen).toMatchObject({
       title: "t",
+      state: "closed",
       primaryHarness: "claude",
       credentialProfileId: "work",
       eligibleHarnesses: ["claude"],
@@ -59,41 +61,7 @@ describe("thread PATCH forwarding (release wave round-7 tier1 blocker)", () => {
     });
     await services.updateThread("th-1", { credentialProfileId: null });
     expect(seen).toMatchObject({ credentialProfileId: null });
-    if (previous === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-    else process.env.CLAUDEXOR_CONFIG_DIR = previous;
-    rmSync(configDir, { recursive: true, force: true });
-  });
 
-  it("updateThread forwards sticky access — set and null-clear reach the store (QA-037)", async () => {
-    const configDir = mkdtempSync(join(tmpdir(), "claudexor-thread-access-"));
-    const previous = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    let seen: Record<string, unknown> | undefined;
-    const threads = {
-      getThread: () => ({
-        credential_profile_id: null,
-        eligible_harnesses: [],
-        primary_harness: null,
-        access: "readonly",
-      }),
-      updateThread: (_id: string, patch: Record<string, unknown>) => {
-        seen = patch;
-        return { id: "th-1" };
-      },
-    };
-    const services = controlServices(
-      undefined as never,
-      undefined as never,
-      undefined as never,
-      threads as never,
-      undefined as never,
-      undefined as never,
-      undefined as never,
-      undefined as never,
-      undefined as never,
-      createAccountEvidence(),
-      () => [],
-    );
     // Elevation: a concrete sticky scope must reach the store, else the schema
     // field is silently voided at HTTP 200 (the QA-037 partial-write class).
     await services.updateThread("th-1", { access: "workspace_write" });
@@ -105,6 +73,7 @@ describe("thread PATCH forwarding (release wave round-7 tier1 blocker)", () => {
     // Omission semantics preserved: a title-only PATCH must not touch access.
     await services.updateThread("th-1", { title: "renamed" });
     expect(seen?.access).toBeUndefined();
+    expect(seen).toMatchObject({ title: "renamed" });
     if (previous === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
     else process.env.CLAUDEXOR_CONFIG_DIR = previous;
     rmSync(configDir, { recursive: true, force: true });
@@ -162,15 +131,15 @@ describe("thread PATCH forwarding (release wave round-7 tier1 blocker)", () => {
         enabled: false,
       })),
     }));
-    let updated = false;
+    const updates: Record<string, unknown>[] = [];
     const threads = {
       getThread: () => ({
         credential_profile_id: "work",
         eligible_harnesses: ["claude"],
         primary_harness: "claude",
       }),
-      updateThread: () => {
-        updated = true;
+      updateThread: (_id: string, patch: Record<string, unknown>) => {
+        updates.push(patch);
         return { id: "th-1" };
       },
     };
@@ -188,7 +157,8 @@ describe("thread PATCH forwarding (release wave round-7 tier1 blocker)", () => {
       () => [],
     );
     await services.updateThread("th-1", { title: "Renamed" });
-    expect(updated).toBe(true);
+    await services.updateThread("th-1", { state: "closed" });
+    expect(updates).toMatchObject([{ title: "Renamed" }, { state: "closed" }]);
     if (previous === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
     else process.env.CLAUDEXOR_CONFIG_DIR = previous;
     rmSync(configDir, { recursive: true, force: true });
@@ -282,5 +252,50 @@ describe("thread turn resource holder forwarding (#249)", () => {
       undefined,
       { owner: "turn", id: "tn-recorded" },
     ]);
+  });
+
+  it("writes the exact prompt body off the request thread before the turn commits", async () => {
+    const prompt = "p".repeat(70_000);
+    const calls: string[] = [];
+    let finishStaging: () => void = () => {};
+    const staging = new Promise<void>((resolve) => {
+      finishStaging = resolve;
+    });
+    const turn = { id: "tn-staged" };
+    const threads = {
+      getThread: () => undefined,
+      stageTurnPrompt: async (id: string, body: string) => {
+        calls.push(`stage:${id}:${body === prompt}:${body.length}`);
+        await staging;
+      },
+      createTurn: (id: string, body: string) => {
+        calls.push(`create:${id}:${body === prompt}:${body.length}`);
+        return turn;
+      },
+    };
+    const services = controlServices(
+      undefined as never,
+      undefined as never,
+      undefined as never,
+      threads as never,
+      undefined as never,
+      undefined as never,
+      undefined as never,
+      (() => ({ resolve: () => [] })) as never,
+      undefined as never,
+      createAccountEvidence(),
+      () => [],
+    );
+
+    const pending = services.createThreadTurn("th-1", prompt, {});
+    // The body is staged with the exact thread id and bytes, and the commit
+    // waits for that write: nothing reaches createTurn while staging is open.
+    expect(calls).toEqual(["stage:th-1:true:70000"]);
+    // A premature createTurn deferred to a microtask must fail here too.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(calls.length).toBe(1);
+    finishStaging();
+    expect(await pending).toBe(turn);
+    expect(calls).toEqual(["stage:th-1:true:70000", "create:th-1:true:70000"]);
   });
 });

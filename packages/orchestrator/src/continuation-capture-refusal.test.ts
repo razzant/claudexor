@@ -583,6 +583,17 @@ describe("a continuation that does not refuse its capture (unchanged)", () => {
       lifecycle: "interrupted",
       reason: "context_capacity_exhausted",
     });
+    expect(completion(result, "a01c")).toMatchObject({ status: "failed" });
+    expect(events(result.runDir)).toContainEqual(
+      expect.objectContaining({
+        type: "harness.event",
+        payload: expect.objectContaining({
+          attempt_id: "a01c",
+          type: "error",
+          error: "continuation crashed",
+        }),
+      }),
+    );
     expect(refusalOf(result, "a01c")).toBeUndefined();
     expect(retainedSourcesOfRun(result.runDir, result.runId)).toEqual([]);
     const failure = failureOf(result);
@@ -706,15 +717,20 @@ describe("terminal owners with a kept continuation copy", () => {
   });
 
   it("a candidate's own refusal still leads; a continuation's copy follows", () => {
-    const own = { ...refusal, sourceRoot: "/runtime/own/tree", detail: "own refusal" };
+    const own = {
+      ...refusal,
+      sourceRoot: "/runtime/own/tree",
+      detail: "own refusal",
+      failure: { ...refusal.failure, message: "Own capture failed" },
+    };
     const refused = candidate("a02", { captureRefusal: own });
     const terminal = candidateFailureTerminal(refused, "race", [interrupted, refused]);
-    expect(terminal.metadata.captureFailure).toBe(own.failure);
+    expect(terminal.metadata.captureFailure).toEqual(own.failure);
     expect(terminal.metadata.nextActions[0]).toBe("Inspect the changed files at /runtime/own/tree");
     expect(terminal.metadata.followUps).toEqual([INSPECT]);
   });
 
-  it("a review or arbitration failure keeps its cause and its remedy, then names the copy", () => {
+  it("a review failure keeps its cause and its remedy, then names the copy", () => {
     const input = context();
     failAfterCandidates({ ...input, runs: [interrupted] }, "review", new Error("panel crashed"));
     expect(failure(input)).toMatchObject({
@@ -739,6 +755,8 @@ describe("terminal owners with a kept continuation copy", () => {
     });
     const record = failure(input);
     expect(record.phase).toBe("budget");
+    expect(record.code).toBe("hard_cap");
+    expect(record.nextActions[0]).toContain("Raise the per-run budget cap (--max-usd");
     expect(record.nextActions.at(-1)).toBe(INSPECT);
     expect(record.nextActions).not.toContain(
       "Decide on those changes yourself: Claudexor kept no exact result to apply or revert",

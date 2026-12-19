@@ -267,10 +267,21 @@ import ClaudexorKit
         })
         #expect(Self.card(context).chip == TurnPresentation.Attention(text: "Context capacity exhausted", tone: .failure))
         #expect(Self.card(context).line.stateWord == nil)
-        let contract = Self.fold("run.failed", try Self.editing(try ProducerWire.value("outcome-facts-failed")) {
-            $0["reason"] = .string("work_report_contract")
-        })
-        #expect(Self.card(contract).chip == TurnPresentation.Attention(text: "No valid work report", tone: .failure))
-        #expect(TurnFailureCard(run: contract, reason: "reason", openRun: {}).title == "No valid work report")
+        for (reason, title) in [("work_report_contract", "No valid work report"),
+                                ("cost_unverifiable", "Cost unverifiable"),
+                                ("workspace_unavailable", "Workspace unavailable"),
+                                ("capture_refused", "Changes not captured")] {
+            var run = Self.fold("run.failed", try Self.editing(try ProducerWire.value("outcome-facts-failed")) {
+                $0["reason"] = .string(reason)
+            })
+            if reason == "capture_refused" {
+                run.applyState = "applied_review_blocked"
+                run.adopted = true
+                let apply = RunFacts.headerPrimary(run).filter { $0.id == "apply" }
+                #expect(apply.map(\.text) == ["Applied · review blocked"] && apply.first?.tone == .warning)
+            }
+            #expect(Self.card(run).chip == TurnPresentation.Attention(text: title, tone: .failure))
+            #expect(TurnFailureCard(run: run, reason: "reason", openRun: {}).title == title)
+        }
     }
 }

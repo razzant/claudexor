@@ -216,6 +216,8 @@ it("names a latched generation hold and stays quiet once a fresh proof can retir
   const gc = runner();
   const receipt = await gc({ dry_run: false });
   expect(receipt.deleted_runs).toEqual([]);
+  expect(receipt.truncated).toBe(true);
+  expect(gc.hasMore!(receipt)).toBe(false);
   expect(receipt.holds).toContainEqual({
     class: "references_changed",
     count: 1,

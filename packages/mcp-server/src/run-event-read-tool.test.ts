@@ -36,7 +36,8 @@ describe("claudexor_run_event_read", () => {
   it("mirrors every range fact and the exact part bytes in text", async () => {
     const runner = vi.fn(async () => part);
     const signal = new AbortController().signal;
-    const result = await tool(runner).handler({ runId: "run-1", seq: 1, maxBytes: 5 }, { signal });
+    const read = tool(runner);
+    const result = await read.handler({ runId: "run-1", seq: 1, maxBytes: 5 }, { signal });
     expect(runner).toHaveBeenCalledWith(
       { mode: "__run_event_read", runId: "run-1", seq: 1, offset: 0, maxBytes: 5 },
       { signal },
@@ -48,15 +49,19 @@ describe("claudexor_run_event_read", () => {
     expect(header).toContain("bytes 0-5 of 9");
     expect(header).toContain(`sha256 ${part.sha256}`);
     expect(header).toContain("read again with offset 5");
-  });
-
-  it("tells a text-only client when the event is complete and where to resume", async () => {
+    expect(header).not.toContain("afterSeq");
     const last = { ...part, offset: 5, nextOffset: 9, text: '"b"}' };
-    const result = await tool(vi.fn(async () => last)).handler(
-      { runId: "run-1", seq: 1, offset: 5 },
-      {},
+    runner.mockResolvedValueOnce(last);
+    const end = await read.handler({ runId: "run-1", seq: 1, offset: 5 }, {});
+    expect(runner).toHaveBeenLastCalledWith(
+      expect.objectContaining({ runId: "run-1", seq: 1, offset: 5 }),
+      expect.anything(),
     );
-    expect((result as { text: string }).text.split("\n")[0]).toContain("afterSeq 1");
+    expect(end).toMatchObject({ structured: last });
+    const [complete, ...tail] = (end as { text: string }).text.split("\n");
+    expect(complete).toContain("afterSeq 1");
+    expect(complete).not.toContain("read again");
+    expect(tail.join("\n")).toBe(last.text);
   });
 
   it.each([

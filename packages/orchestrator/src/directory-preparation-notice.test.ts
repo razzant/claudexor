@@ -43,8 +43,8 @@ const posix = process.platform !== "win32";
 
 interface Seen {
   prompt: string;
-  /** Event types already written when the executor started (harness events by kind). */
-  before: string[];
+  id: string;
+  before: ReturnType<typeof readRunEvents>["events"];
 }
 
 function author(id: string, runsDir: string, seen: Seen[]): HarnessAdapter {
@@ -73,11 +73,8 @@ function author(id: string, runsDir: string, seen: Seen[]): HarnessAdapter {
         prompt: spec.prompt,
         // The live run's journal through the event log's reader: what the run
         // has emitted, landed or still queued.
-        before: readRunEvents(join(runDir!, "events.jsonl")).events.map((event) =>
-          event.type === "harness.event"
-            ? `harness.event:${String(event.payload["type"] ?? "?")}`
-            : event.type,
-        ),
+        id,
+        before: readRunEvents(join(runDir!, "events.jsonl")).events,
       });
       const ts = new Date().toISOString();
       yield { type: "started", ts, session_id: spec.session_id };
@@ -192,13 +189,17 @@ describe("an isolated directory copy announces its preparation before the execut
     expect(summary.warning).toBe(warning);
     // Already on record when the executor started, and in its prompt.
     expect(seen).toHaveLength(1);
-    expect(seen[0]!.before).toContain("workspace.prepared");
-    // As the executor starts: after `harness.started` (entry into the execution
-    // path, once the copy exists), before anything the executor itself emitted.
-    expect(seen[0]!.before.indexOf("workspace.prepared")).toBeGreaterThan(
-      seen[0]!.before.indexOf("harness.started"),
+    const { before } = seen[0]!;
+    const started = before.findIndex((event) => event.type === "harness.started");
+    expect(started).toBeGreaterThanOrEqual(0);
+    expect(before.findIndex((event) => event.type === "workspace.prepared")).toBeGreaterThan(
+      started,
     );
-    expect(seen[0]!.before).not.toContain("harness.event:started");
+    expect(
+      before.filter(
+        (event) => event.type === "harness.event" && event.payload["type"] === "started",
+      ),
+    ).toEqual([]);
     expect(seen[0]!.prompt).toContain(`When this workspace was created: ${summary.text}`);
     for (const path of missing) expect(seen[0]!.prompt).toContain(JSON.stringify(path));
     if (missing.length === 0) expect(seen[0]!.prompt).not.toContain("Not found there");
@@ -244,10 +245,23 @@ describe("an isolated directory copy announces its preparation before the execut
     const prepared = events(result.runDir).filter((event) => event.type === "workspace.prepared");
     expect(prepared.map((event) => event.payload["attempt_id"]).sort()).toEqual(["a01", "a02"]);
     expect(seen).toHaveLength(2);
-    for (const { prompt } of seen)
+    for (const { id, prompt, before } of seen) {
+      const starts = before.filter(
+        (e) => e.type === "harness.started" && e.payload["harness_id"] === id,
+      );
+      expect(starts).toHaveLength(1);
+      const start = starts[0]!;
+      const own = before.filter(
+        (e) =>
+          e.type === "workspace.prepared" &&
+          e.payload["attempt_id"] === start.payload["attempt_id"],
+      );
+      expect(own).toHaveLength(1);
+      expect(before.indexOf(own[0]!)).toBeGreaterThan(before.indexOf(start));
       expect(prompt).toContain(
         `When this workspace was created: Isolated copy prepared from ${root}: 1 file copied from "input.txt".`,
       );
+    }
   });
 
   it("names all 25 absent selections in the event and the executor prompt", async () => {

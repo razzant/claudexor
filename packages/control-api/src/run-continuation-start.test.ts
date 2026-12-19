@@ -87,40 +87,22 @@ async function withServer(daemon: DaemonFacadeClient, fn: (base: string) => Prom
 }
 
 describe("resolveContinuationBody", () => {
-  it("fills omitted keys from the predecessor before defaults; explicit keys win", async () => {
-    const root = tempDir();
-    const { daemon } = fakeDaemon([predecessor(root)]);
-    const resolved = (await resolveContinuationBody(daemon, {
-      continueFrom: "job-p",
-      prompt: "",
-      model: "claude-opus-5-5",
-    })) as Record<string, unknown>;
-    expect(resolved).toMatchObject({
-      continueFrom: "run-p",
-      prompt: "",
-      mode: "agent",
-      scope: { kind: "project", root },
-      execution: { isolation: "live", delegated: true, workspaceRoot: root },
-      harnesses: ["claude"],
-      model: "claude-opus-5-5",
+  it("reports only unretained predecessors and keeps ordinary requests untouched", async () => {
+    const ordinary = { mode: "ask", prompt: "x", scope: { kind: "none" } };
+    expect(await resolveContinuationBody(fakeDaemon([]).daemon, ordinary)).toEqual({
+      mode: "ask",
+      prompt: "x",
+      scope: { kind: "none" },
     });
-    // Not part of what a continuation needs: never inherited.
-    expect(resolved).not.toHaveProperty("tests");
-  });
-
-  it("leaves ordinary requests and unknown predecessors untouched", async () => {
-    const { daemon } = fakeDaemon([]);
-    const ordinary = { prompt: "x" };
-    expect(await resolveContinuationBody(daemon, ordinary)).toBe(ordinary);
-    const unknown = { continueFrom: "run-gone", prompt: "" };
-    expect(await resolveContinuationBody(daemon, unknown)).toBe(unknown);
-  });
-
-  it("reports only a predecessor no retained record answers to as unrecovered", async () => {
     const root = tempDir();
     const runless = predecessor(root, { id: "job-q", runId: undefined });
     const { daemon } = fakeDaemon([predecessor(root), runless]);
     const read = (from: string) => readContinuationBody(daemon, { continueFrom: from, prompt: "" });
+    const unknown = { continueFrom: "run-gone", prompt: "" };
+    expect(await resolveContinuationBody(daemon, unknown)).toEqual({
+      continueFrom: "run-gone",
+      prompt: "",
+    });
     expect(await read("run-gone")).toEqual({
       body: { continueFrom: "run-gone", prompt: "" },
       unrecovered: "run-gone",
@@ -138,23 +120,97 @@ describe("resolveContinuationBody", () => {
   });
 });
 
+async function postSuccessor(record: DaemonRunRecord, body: Record<string, unknown>) {
+  const { daemon, enqueued } = fakeDaemon([record]);
+  await withServer(daemon, async (base) => {
+    const response = await postRun(base, body);
+    expect(response.status).toBe(200);
+  });
+  expect(enqueued).toHaveLength(1);
+  return enqueued[0]!;
+}
+
 describe("POST /v2/runs with continueFrom", () => {
-  it("enqueues the successor with the inherited workspace and an empty continuation prompt", async () => {
-    const root = tempDir();
-    const { daemon, enqueued } = fakeDaemon([predecessor(root)]);
-    await withServer(daemon, async (base) => {
-      const response = await postRun(base, { continueFrom: "run-p", prompt: "" });
-      expect(response.status).toBe(200);
-      expect(enqueued).toHaveLength(1);
-      expect(enqueued[0]).toMatchObject({
+  it.each([
+    [
+      "an empty prompt",
+      {},
+      { continueFrom: "run-p", prompt: "" },
+      { model: "claude-fable-5-1", continueModelInherited: true },
+    ],
+    [
+      "a job handle",
+      {},
+      { continueFrom: "job-p", prompt: "", model: "claude-opus-5-5" },
+      { model: "claude-opus-5-5", continueModelInherited: false },
+    ],
+    [
+      "a bare continuation",
+      { promptCacheTtl: "1h" },
+      { continueFrom: "run-p" },
+      { promptCacheTtl: "1h" },
+    ],
+    [
+      "an explicit lifetime",
+      { promptCacheTtl: "1h" },
+      { continueFrom: "run-p", promptCacheTtl: "5m" },
+      { promptCacheTtl: "5m" },
+    ],
+    ["default lifetime", {}, { continueFrom: "run-p" }, {}],
+  ] as const)(
+    "inherits the execution workspace for %s",
+    async (_label, original, body, expected) => {
+      const root = tempDir(),
+        workspaceRoot = tempDir();
+      const prior = predecessor(root);
+      prior.params = {
+        ...(prior.params as object),
+        execution: { isolation: "live", delegated: true, workspaceRoot },
+        tests: [{ program: "node", args: ["--version"], envAllowlist: [] }],
+        ...original,
+      };
+      const sent = await postSuccessor(prior, body);
+      expect(sent).toMatchObject({
         continueFrom: "run-p",
         prompt: "",
         mode: "agent",
         scope: { kind: "project", root },
-        execution: { isolation: "live", workspaceRoot: root },
-        model: "claude-fable-5-1",
+        execution: { isolation: "live", delegated: true, workspaceRoot },
+        harnesses: ["claude"],
+        ...expected,
       });
-    });
+      expect(sent).not.toHaveProperty("tests");
+      if (!("promptCacheTtl" in expected)) expect(sent).not.toHaveProperty("promptCacheTtl");
+    },
+  );
+
+  it.each([
+    [{}, null],
+    [{ model: "chosen" }, "models"],
+    [{ models: { second: "chosen" } }, "model"],
+    [{ harnesses: ["second"] }, "primaryHarness"],
+    [{ primaryHarness: "second" }, "harnesses"],
+  ] as const)("replaces related routing keys together for %o", async (override, absent) => {
+    const prior = predecessor(tempDir());
+    prior.params = {
+      ...(prior.params as object),
+      harnesses: ["first"],
+      primaryHarness: "first",
+      models: { first: "old" },
+      model: "old",
+    };
+    const sent = await postSuccessor(prior, { continueFrom: "run-p", ...override });
+    expect(sent).toMatchObject({ continueFrom: "run-p", ...override });
+    if ("models" in override) expect(sent["models"]).toEqual(override.models);
+    if (absent) expect(sent).not.toHaveProperty(absent);
+    if ("model" in override || "models" in override)
+      expect(sent).toHaveProperty("continueModelInherited", false);
+    else
+      expect(sent).toMatchObject({
+        model: "old",
+        models: { first: "old" },
+        continueModelInherited: true,
+      });
   });
 
   it("answers superseded with the chain head, and the thread/unknown refusals typed", async () => {
@@ -170,6 +226,11 @@ describe("POST /v2/runs with continueFrom", () => {
     ];
     const { daemon, enqueued } = fakeDaemon(records);
     await withServer(daemon, async (base) => {
+      const forged = await postRun(base, { continueFrom: "run-p", continueModelInherited: true });
+      expect(forged.status).toBe(400);
+      expect(await forged.json()).toMatchObject({
+        message: "continueModelInherited is server-owned",
+      });
       const superseded = await postRun(base, { continueFrom: "run-p", prompt: "" });
       expect(superseded.status).toBe(409);
       expect(await superseded.json()).toMatchObject({
@@ -246,15 +307,8 @@ describe("POST /v2/runs continueFrom: a family lane keeps its effective effort (
         ...params,
       },
     });
-  const continueWith = async (record: DaemonRunRecord, body: Record<string, unknown>) => {
-    const { daemon, enqueued } = fakeDaemon([record]);
-    await withServer(daemon, async (base) => {
-      const response = await postRun(base, { continueFrom: "run-p", prompt: "", ...body });
-      expect(response.status).toBe(200);
-    });
-    expect(enqueued).toHaveLength(1);
-    return enqueued[0]!;
-  };
+  const continueWith = (record: DaemonRunRecord, body: Record<string, unknown>) =>
+    postSuccessor(record, { continueFrom: "run-p", prompt: "", ...body });
 
   it("an inherited family selector inherits only its lane's frozen effort", async () => {
     const successor = await continueWith(familyPredecessor(tempDir()), {});

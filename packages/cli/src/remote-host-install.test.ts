@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -15,14 +15,13 @@ import {
 import { arch, platform, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { signRemoteRuntimeManifest } from "../../../scripts/lib/remote-runtime-manifest-contract.mjs";
+import { FINGERPRINT_A, signedRuntime, sshKey } from "./test-support/remote-runtime.js";
 import { parseArgs } from "./args.js";
 import { remoteCommand } from "./remote-command.js";
 import { installRemoteHost } from "./remote-host-install.js";
 import { type RemoteHostDeps, preflightRemoteHost } from "./remote-host-preflight.js";
 import {
   REMOTE_RUNTIME_TARGETS,
-  remoteRuntimeArchiveName,
   remoteRuntimeArchiveUrl,
   remoteRuntimeManifestUrl,
 } from "./remote-host-manifest.js";
@@ -42,22 +41,8 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0);
 
-/** A synthetic SSH public key: the wire format names its own type first. */
-function sshKey(seed: number): string {
-  const name = Buffer.from("ssh-ed25519");
-  const head = Buffer.alloc(4);
-  head.writeUInt32BE(name.length);
-  const body = Buffer.alloc(36, seed);
-  body.writeUInt32BE(32);
-  return `ssh-ed25519 ${Buffer.concat([head, name, body]).toString("base64")}`;
-}
 const HOST_KEY_A = sshKey(1);
 const HOST_KEY_B = sshKey(2);
-
-function fingerprint(key: string): string {
-  const blob = Buffer.from(key.split(" ")[1]!, "base64");
-  return `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/=+$/, "")}`;
-}
 
 /** A harmless stand-in for the runtime's `bin/claudexor`: it answers the
  * internal `remote` verbs the shared transaction calls, under the fake HOME.
@@ -67,6 +52,7 @@ function cliFixture(target: string): string {
   return `#!/bin/sh
 set -eu
 root="$HOME/.claudexor/remote"
+printf '%s\\n' "$*" >> "$HOME/runtime-calls"
 case "$1 $2" in
   "remote probe")
     printf '%s\\n' '{"ok":true,"target":"${target}","platform":"${os}","arch":"${cpu}","version":"${VERSION}","buildSha":"${BUILD_SHA}","protocolMajor":3}' ;;
@@ -191,32 +177,11 @@ function harness(opts: HarnessOptions = {}) {
   });
   const archive = readFileSync(archivePath);
   const sha = createHash("sha256").update(archive).digest("hex");
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const authority = {
-    keyId: "claudexor-remote-install-test-only",
-    algorithm: "Ed25519" as const,
-    publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-  };
-  const manifest = signRemoteRuntimeManifest(
-    {
-      version: VERSION,
-      buildSha: BUILD_SHA,
-      protocolMajor: 3,
-      minAppVersion: VERSION,
-      notes: "",
-      assets: REMOTE_RUNTIME_TARGETS.map((target) => ({
-        target,
-        platform: target.split("-")[0] as "linux" | "darwin",
-        arch: target.split("-")[1] as "x64" | "arm64",
-        nodeVersion: "24.22.3",
-        archiveName: remoteRuntimeArchiveName(VERSION, target),
-        archiveUrl: remoteRuntimeArchiveUrl(VERSION, target),
-        sha256: sha,
-      })),
-    },
-    privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    authority,
-  );
+  const { manifest, authority } = signedRuntime({
+    version: VERSION,
+    buildSha: BUILD_SHA,
+    sha256: sha,
+  });
   const fetches: string[] = [];
   const fetchImpl = (async (input: string | URL | Request) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -281,7 +246,7 @@ describe.skipIf(process.platform === "win32" || !LOCAL_TARGET)(
           user: userInfo().username,
           home: h.remoteHome,
           target: LOCAL_TARGET,
-          hostKeys: [{ type: "ssh-ed25519", fingerprint: fingerprint(HOST_KEY_A) }],
+          hostKeys: [{ type: "ssh-ed25519", fingerprint: FINGERPRINT_A }],
         },
         runtime: null,
         install: { version: VERSION, buildSha: BUILD_SHA, archiveSha256: h.sha, sudo: false },
@@ -313,9 +278,7 @@ describe.skipIf(process.platform === "win32" || !LOCAL_TARGET)(
       expect(readlinkSync(join(h.remoteRoot, "current"))).toBe(pointer);
       // No daemon, and nothing of this install beside its runtime directory.
       expect(existsSync(join(h.remoteHome, "daemon-started"))).toBe(false);
-      expect(existsSync(join(h.remoteRoot, ".install-lock"))).toBe(false);
-      expect(readdirSync(join(h.remoteRoot, "incoming"))).toEqual([]);
-      expect(readdirSync(join(h.remoteRoot, ".staging"))).toEqual([]);
+      released(h);
       expect(readdirSync(join(h.remoteRoot, "versions"))).toEqual([pointer.slice(9)]);
       // One writing step, which carries the archive itself.
       expect(h.calls()).toEqual([
@@ -329,6 +292,9 @@ describe.skipIf(process.platform === "win32" || !LOCAL_TARGET)(
         ),
         "yes build-box sh -s",
       ]);
+      const calls = () =>
+        readFileSync(join(h.remoteHome, "runtime-calls"), "utf8").trimEnd().split("\n");
+      expect(calls()).toEqual(["remote probe --json", `remote activate - ${pointer} --json`]);
       // The installed runtime answers its own probe, separately from the wizard.
       const probe = JSON.parse(
         execFileSync(
@@ -347,15 +313,19 @@ describe.skipIf(process.platform === "win32" || !LOCAL_TARGET)(
         protocolMajor: 3,
       });
 
+      const afterProbe = calls();
+      expect(afterProbe.at(-1)).toBe("remote probe --json");
       const again = await preflightRemoteHost("build-box", h.deps);
       expect(again).toMatchObject({ state: "installed", digest: null, install: null });
       expect(again.runtime).toEqual(installed.runtime);
+      expect(calls()).toEqual(afterProbe);
       const repeat = await codeOf(installRemoteHost("build-box", pre.digest!, h.deps));
       expect(repeat).toMatchObject({
         code: "preflight_changed",
         context: { state: "installed", activated: false },
       });
       expect(h.calls().filter((call) => call.includes(INSTALL_CALL))).toHaveLength(1);
+      expect(calls()).toEqual(afterProbe);
     });
 
     it("changes nothing for a digest the preflight did not show", async () => {
@@ -535,7 +505,7 @@ describe.skipIf(process.platform === "win32" || !LOCAL_TARGET)(
       expect(h.calls()).toEqual(["no build-box sh -s"]);
     });
 
-    it("names a refused SSH login and every blocked host state", async () => {
+    it("reports SSH refusal, locks, foreign or incompatible runtimes, missing keys and unsupported targets", async () => {
       const refused = harness({ refuse: true });
       expect(await codeOf(preflightRemoteHost("build-box", refused.deps))).toMatchObject({
         code: "ssh_unavailable",

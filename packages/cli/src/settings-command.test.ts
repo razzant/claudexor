@@ -11,40 +11,59 @@ import {
   settingPatch,
 } from "./settings-command.js";
 
-/**
- * Settings-coverage sweep (D28 / M6 item 3): every global/per-harness setting
- * the daemon HONORS (the ControlSettingsUpdateRequest + ControlHarnessSettingsPatch
- * schemas) must be reachable through the CLI settings surface. These sweeps are
- * self-enforcing: a NEW settable schema field with no CLI mapping FAILS here.
- */
+// Each example must both appear in CLI help and produce the independent
+// wire key and value. The schema checks include fields added in the future.
 describe("settings coverage sweep", () => {
   it("every global settable field is reachable via a CLI key", () => {
-    const reachable = new Set<string>(Object.values(GLOBAL_SETTING_FIELDS));
-    // `harnesses` is the per-harness container, covered by the harness sweep.
-    const schemaKeys = Object.keys(ControlSettingsUpdateRequest.shape).filter(
-      (k) => k !== "harnesses",
+    const tiers = { implement: [[{ harness: "codex", model: "gpt-5.5", effort: "high" }]] };
+    const examples = [
+      ["routing_goal", "quality", "routingGoal", "quality"],
+      ["paid_fallback", "never", "paidFallback", "never"],
+      ["quality_tiers", JSON.stringify(tiers), "qualityTiers", tiers],
+      ["interaction_timeout_ms", "90000", "interactionTimeoutMs", 90_000],
+      ["primary_harness", "codex", "primaryHarness", "codex"],
+      ["eligible_harnesses", "claude, codex", "eligibleHarnesses", ["claude", "codex"]],
+      ["env_inheritance", "clean", "envInheritance", "clean"],
+      ["paid_budget_per_run", "0.25", "paidBudgetPerRun", { kind: "finite", maxUsd: 0.25 }],
+      ["auth_preference", "api_key", "authPreference", "api_key"],
+    ] as const;
+    expect(Object.values(GLOBAL_SETTING_FIELDS).sort()).toEqual(
+      Object.keys(ControlSettingsUpdateRequest.shape)
+        .filter((k) => k !== "harnesses")
+        .sort(),
     );
-    for (const key of schemaKeys) {
-      expect(reachable.has(key), `global setting '${key}' has no CLI key`).toBe(true);
-    }
+    expect(Object.fromEntries(examples.map(([key, , field]) => [key, field]))).toEqual(
+      GLOBAL_SETTING_FIELDS,
+    );
+    for (const [key, input, field, value] of examples)
+      expect(settingPatch(key, input), key).toStrictEqual({ [field]: value });
   });
 
   it("every per-harness settable field is reachable via a CLI key", () => {
-    const reachable = new Set<string>(Object.values(HARNESS_SETTING_FIELDS));
-    for (const key of Object.keys(ControlHarnessSettingsPatch.shape)) {
-      expect(reachable.has(key), `harness setting '${key}' has no CLI key`).toBe(true);
-    }
-  });
-
-  it("no CLI mapping points at a field that no longer exists (no stale keys)", () => {
-    const globalSchema = new Set(Object.keys(ControlSettingsUpdateRequest.shape));
-    for (const field of Object.values(GLOBAL_SETTING_FIELDS)) {
-      expect(globalSchema.has(field), `stale global mapping to '${field}'`).toBe(true);
-    }
-    const harnessSchema = new Set(Object.keys(ControlHarnessSettingsPatch.shape));
-    for (const field of Object.values(HARNESS_SETTING_FIELDS)) {
-      expect(harnessSchema.has(field), `stale harness mapping to '${field}'`).toBe(true);
-    }
+    const examples = [
+      ["claude", "enabled", "false", "enabled", false],
+      ["codex", "native_credentials_enabled", "false", "nativeCredentialsEnabled", false],
+      ["codex", "default_model", "gpt-5.5", "defaultModel", "gpt-5.5"],
+      ["claude", "fallback_model", "none", "fallbackModel", null],
+      ["codex", "effort", "high", "effort", "high"],
+      ["claude", "max_turns", "12", "maxTurns", 12],
+      ["claude", "max_rounds", "none", "maxRounds", null],
+      ["claude", "tools_allow", "read, write", "toolsAllow", ["read", "write"]],
+      ["claude", "tools_deny", "edit", "toolsDeny", ["edit"]],
+      ["codex", "web", "off", "web", "off"],
+      ["codex", "auth_preference", "subscription", "authPreference", "subscription"],
+      ["codex", "profile_limit_action", "rotate", "profileLimitAction", "rotate"],
+    ] as const;
+    expect(Object.values(HARNESS_SETTING_FIELDS).sort()).toEqual(
+      Object.keys(ControlHarnessSettingsPatch.shape).sort(),
+    );
+    expect(Object.fromEntries(examples.map(([, key, , field]) => [key, field]))).toEqual(
+      HARNESS_SETTING_FIELDS,
+    );
+    for (const [id, key, input, field, value] of examples)
+      expect(settingPatch(`harness.${id}.${key}`, input), key).toStrictEqual({
+        harnesses: { [id]: { [field]: value } },
+      });
   });
 });
 
@@ -62,40 +81,6 @@ describe("settingPatch", () => {
       interactionTimeoutMs: INTERACTION_TIMEOUT_MAX_MS,
     });
     expect(() => settingPatch("interaction_timeout_ms", "8640000000000000")).toThrow();
-  });
-
-  it("maps the newly-covered global auth_preference", () => {
-    expect(settingPatch("auth_preference", "api_key")).toEqual({ authPreference: "api_key" });
-  });
-
-  it("maps per-harness typed fields (boolean/number/array/enum)", () => {
-    expect(settingPatch("harness.claude.enabled", "false")).toEqual({
-      harnesses: { claude: { enabled: false } },
-    });
-    expect(settingPatch("harness.claude.max_turns", "12")).toEqual({
-      harnesses: { claude: { maxTurns: 12 } },
-    });
-    expect(settingPatch("harness.claude.max_rounds", "none")).toEqual({
-      harnesses: { claude: { maxRounds: null } },
-    });
-    expect(settingPatch("harness.claude.tools_allow", "read, write")).toEqual({
-      harnesses: { claude: { toolsAllow: ["read", "write"] } },
-    });
-    expect(settingPatch("harness.codex.web", "off")).toEqual({
-      harnesses: { codex: { web: "off" } },
-    });
-    expect(settingPatch("harness.codex.auth_preference", "subscription")).toEqual({
-      harnesses: { codex: { authPreference: "subscription" } },
-    });
-    expect(settingPatch("harness.codex.profile_limit_action", "rotate")).toEqual({
-      harnesses: { codex: { profileLimitAction: "rotate" } },
-    });
-  });
-
-  it("maps the native CLI-login toggle (the accounts-authority key)", () => {
-    expect(settingPatch("harness.codex.native_credentials_enabled", "false")).toEqual({
-      harnesses: { codex: { nativeCredentialsEnabled: false } },
-    });
   });
 
   it("refuses the retired Active-account key loudly (F1: Active removed)", () => {

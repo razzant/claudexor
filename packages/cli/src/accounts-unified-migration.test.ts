@@ -127,6 +127,7 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     const codexHome = seedCodexLogin();
     const claudeDir = seedClaudeLogin();
     const codexBytes = readFileSync(join(codexHome, "auth.json"), "utf8");
+    const claudeBytes = readFileSync(join(claudeDir, ".claude.json"));
     const { stores, calls } = stubStores();
     const receipts = runAccountsUnifiedMigration(stores);
     expect(receipts.map((r) => [r.harness_id, r.row_id, r.outcome])).toEqual([
@@ -151,6 +152,7 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     });
     // Bytes never move (Claude keys its Keychain item by the exact dir path).
     expect(readFileSync(join(codexHome, "auth.json"), "utf8")).toBe(codexBytes);
+    expect(readFileSync(join(claudeDir, ".claude.json"))).toEqual(claudeBytes);
     // Continuity migrated as one unit; the legacy null subject retired.
     expect(calls.migrated).toEqual([
       { harness: "claude", rowId: "claude-default" },
@@ -433,9 +435,15 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
 
   it("retires the null quota subject from the refresh universe for migrated harnesses only", () => {
     seedCodexLogin();
-    seedClaudeLogin();
     const before = quotaSubjectUniverseFromConfig();
     expect(before.some((s) => s.harness === "codex" && s.subject_id === null)).toBe(true);
+    runAccountsUnifiedMigration(stubStores().stores);
+    const partial = quotaSubjectUniverseFromConfig();
+    expect(partial.filter((s) => s.subject_id === null).map((s) => s.harness)).toEqual(["claude"]);
+    expect(partial).toContainEqual(
+      expect.objectContaining({ harness: "codex", subject_id: "codex-default" }),
+    );
+    seedClaudeLogin();
     runAccountsUnifiedMigration(stubStores().stores);
     const after = quotaSubjectUniverseFromConfig();
     // No null subject for ANY harness — the row subject covers the same
@@ -589,9 +597,10 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
   it("writes a pre-migration config backup and records its ref", () => {
     seedCodexLogin();
     updateGlobalConfig((config) => config); // materialize config.yaml
+    const original = readFileSync(join(configDir, "config.yaml"));
     runAccountsUnifiedMigration(stubStores().stores);
     const record = readAccountsMigrationFile()["codex"];
     expect(record?.backup_ref).toBeTruthy();
-    expect(existsSync(join(record!.backup_ref!, "config.yaml"))).toBe(true);
+    expect(readFileSync(join(record!.backup_ref!, "config.yaml"))).toEqual(original);
   });
 });

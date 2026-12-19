@@ -1,4 +1,12 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -49,21 +57,13 @@ function fixture(script: string) {
 const adapter = () => createAgyAdapter({ prepareProfileKeychain: () => undefined });
 
 describe("Antigravity model inventory", () => {
-  it("parses the recorded vendor table without inventing context windows", () => {
-    const rows = parseAgyModelList(captured);
-    expect(rows.map((row) => row.id)).toContain("claude-opus-5-5-high");
-    expect(rows.map((row) => row.id)).toContain("claude-sonnet-5-5-low");
-    expect(rows.map((row) => row.id)).toContain("gemini-3.8-flash-high");
-    expect(rows.every((row) => row.context_window === null && row.origin === "live")).toBe(true);
-  });
-
   it("reads each profile through pipe EOF with self-update disabled and no JSON flag", async () => {
     const { root, profile } = fixture(`
 [ "$#" = 1 ] && [ "$1" = models ] || exit 11
 [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] || exit 12
 [ "$HOME" = "$USERPROFILE" ] || exit 13
 [ -z "$GEMINI_API_KEY$GOOGLE_API_KEY" ] || exit 14
-if read input; then exit 15; fi
+[ ! -c /dev/stdin ] && [ "$(wc -c)" -eq 0 ] || exit 15
 cat "$HOME/models.tsv"
 `);
     const a = profile("a"),
@@ -77,26 +77,38 @@ cat "$HOME/models.tsv"
     const first = await models({
       cwd: root,
       credentialProfile: a,
-      env: { GEMINI_API_KEY: "redacted" },
+      env: { GEMINI_API_KEY: "fixture-gemini", GOOGLE_API_KEY: "fixture-google" },
     });
     const second = await models({ cwd: root, credentialProfile: b });
-    expect(first.map((row) => row.id)).toContain("claude-opus-5-5-high");
+    expect(first.map((row) => row.id)).toEqual(
+      expect.arrayContaining([
+        "claude-opus-5-5-high",
+        "claude-sonnet-5-5-low",
+        "gemini-3.8-flash-high",
+      ]),
+    );
+    for (const row of first) expect(row).toMatchObject({ context_window: null, origin: "live" });
     expect(second.map((row) => row.id)).toContain("claude-next-generation-high");
     expect(second.map((row) => row.id)).not.toContain("claude-opus-5-5-high");
   });
 
   it("failed, malformed, partial and cancelled reads stay unknown without hint fallback", async () => {
-    const { root, profile } = fixture('cat "$HOME/models.tsv"; exit 1');
+    const { root, profile } = fixture(`echo read >> "$HOME/reads"
+cat "$HOME/models.tsv"
+[ ! -e "$HOME/fail" ] || exit 1`);
     const account = profile("a");
-    writeFileSync(join(account.isolation_locator!, "models.tsv"), captured);
-    expect(await adapter().models!({ cwd: root, credentialProfile: account })).toEqual([]);
-    expect(
-      await adapter().models!({
-        cwd: root,
-        credentialProfile: account,
-        abortSignal: AbortSignal.abort(),
-      }),
-    ).toEqual([]);
+    const file = (name: string) => join(account.isolation_locator!, name);
+    writeFileSync(file("models.tsv"), captured);
+    const read = (abortSignal?: AbortSignal) =>
+      adapter().models!({ cwd: root, credentialProfile: account, abortSignal });
+    // A cancelled read never starts even a working CLI.
+    expect(await read(AbortSignal.abort())).toEqual([]);
+    expect(existsSync(file("reads"))).toBe(false);
+    expect((await read()).map((row) => row.id)).toContain("claude-opus-5-5-high");
+    expect(readFileSync(file("reads"), "utf8")).toBe("read\n");
+    writeFileSync(file("fail"), "");
+    expect(await read()).toEqual([]);
+    expect(readFileSync(file("reads"), "utf8")).toBe("read\nread\n");
     for (const malformed of ["", "not a model listing", "{}", `${captured}\ntruncated row`]) {
       expect(parseAgyModelList(malformed)).toEqual([]);
     }

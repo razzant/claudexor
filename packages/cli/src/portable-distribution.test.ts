@@ -73,7 +73,6 @@ describe("portable Agent Skill, Copilot plugin, and MCP distribution", () => {
         "claudexor_task_group_runs",
         "claudexor_run_event_read",
         "claudexor_run_message",
-        "claudexor_run_continue",
         "claudexor_thread_history",
         "claudexor_thread_prompt",
         "claudexor_store_identity",

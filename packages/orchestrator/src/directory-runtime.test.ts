@@ -10,13 +10,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createServer } from "node:net";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import {
   ConformanceReport,
+  type HarnessRunSpec,
   HarnessManifest,
   RunFacts,
   WorkProduct,
@@ -39,7 +40,7 @@ function fixture() {
   writeFileSync(join(root, "outside.txt"), "unselected source");
   return root;
 }
-function writer(bytes: Buffer, fail = false) {
+function writer(bytes: Buffer | ((spec: HarnessRunSpec) => Buffer), fail = false) {
   const fake = createFakeHarness("fake-implement");
   const calls: string[] = [];
   const adapter: HarnessAdapter = {
@@ -65,7 +66,10 @@ function writer(bytes: Buffer, fail = false) {
       const ts = new Date().toISOString();
       yield { type: "started", ts, session_id: spec.session_id };
       if (spec.access !== "readonly") {
-        writeFileSync(join(spec.cwd, "output.bin"), bytes);
+        writeFileSync(
+          join(spec.cwd, "output.bin"),
+          typeof bytes === "function" ? bytes(spec) : bytes,
+        );
         yield {
           type: "file_change",
           ts,
@@ -87,7 +91,11 @@ function writer(bytes: Buffer, fail = false) {
   };
   return { adapter, calls };
 }
-function approvingReviewer(id: string, providerFamily: "openai" | "anthropic"): ReviewerSpec {
+function approvingReviewer(
+  id: string,
+  providerFamily: "openai" | "anthropic",
+  inspect?: (id: string, spec: HarnessRunSpec) => void,
+): ReviewerSpec {
   return {
     providerFamily,
     requestedModel: `${id}-model`,
@@ -111,6 +119,7 @@ function approvingReviewer(id: string, providerFamily: "openai" | "anthropic"): 
         });
       },
       async *run(spec) {
+        inspect?.(id, spec);
         const ts = new Date().toISOString();
         const route = { credential_route: "managed_api_key" as const };
         yield {
@@ -143,6 +152,12 @@ function readResult(root: string, runDir: string) {
     `sha256:${createHash("sha256").update(text).digest("hex")}`,
   );
   return { facts, product, manifest };
+}
+
+function outputFile(manifest: WorkspaceFilesManifest) {
+  const file = manifest.entries.find((entry) => entry.path === "output.bin")?.after;
+  if (file?.kind !== "file" || !file.artifactPath) throw new Error("missing captured output.bin");
+  return file;
 }
 
 describe("ordinary directory Agent execution", () => {
@@ -234,7 +249,11 @@ describe("ordinary directory Agent execution", () => {
     const root = fixture(),
       executionRoot = fixture();
     writeFileSync(join(executionRoot, "input.txt"), "caller workspace source\n");
-    const author = writer(Buffer.from([0, 255, 7]));
+    const versions = new Map([
+      ["a01", Buffer.from([0, 255, 7])],
+      ["a02", Buffer.from([0, 255, 8])],
+    ]);
+    const author = writer((spec) => versions.get(basename(dirname(spec.cwd)))!);
     const result = await new Orchestrator({
       registry: new Map([[author.adapter.id, author.adapter]]),
       reviewers: [
@@ -257,13 +276,18 @@ describe("ordinary directory Agent execution", () => {
     expect(
       new ArtifactStore(root).readYaml(join(result.runDir, "final/delivery_receipt.yaml")),
     ).toMatchObject({ applied: true, appliedPaths: ["output.bin"] });
-    expect(readFileSync(join(executionRoot, "output.bin"))).toEqual(Buffer.from([0, 255, 7]));
+    const chosen = versions.get(result.winner!);
+    expect(chosen).toBeDefined();
+    expect(readFileSync(join(executionRoot, "output.bin"))).toEqual(chosen);
     expect(existsSync(join(root, "output.bin"))).toBe(false);
     expect(readFileSync(join(root, "input.txt"), "utf8")).toBe("selected source\r\n");
     expect(author.calls).toHaveLength(2);
     expect(author.calls).not.toContain(executionRoot);
+    expect(new Set(author.calls).size).toBe(2);
     const { product, manifest } = readResult(root, result.runDir);
     expect(manifest).toMatchObject({ sourceRoot: executionRoot, isolation: "envelope" });
+    expect(product.producer_attempt_id).toBe(result.winner);
+    expect(readFileSync(join(result.runDir, outputFile(manifest).artifactPath!))).toEqual(chosen);
     const baseline = manifest.entries.find((entry) => entry.path === "input.txt")?.before;
     if (!baseline || baseline === "unknown" || baseline.kind !== "file")
       throw new Error("missing selected baseline");
@@ -469,11 +493,13 @@ describe("ordinary directory Agent execution", () => {
       });
       expect(result.facts.lifecycle).toBe("succeeded");
       expect(author.calls).toHaveLength(1);
-      expect(existsSync(join(result.runDir, "final/work_product.yaml"))).toBe(true);
-      const manifest = readFileSync(join(result.runDir, "final/files/manifest.json"), "utf8");
+      const { manifest } = readResult(root, result.runDir);
+      const output = outputFile(manifest);
       const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-      expect(manifest).toContain(digest);
+      expect(output.sha256).toBe(digest);
+      expect(readFileSync(join(result.runDir, output.artifactPath!)).equals(bytes)).toBe(true);
       expect(existsSync(join(root, "output.bin"))).toBe(inPlace);
+      if (inPlace) expect(readFileSync(join(root, "output.bin")).equals(bytes)).toBe(true);
     },
   );
 
@@ -498,71 +524,37 @@ describe("ordinary directory Agent execution", () => {
           yield event;
         }
       };
-      const reviewed: string[] = [];
-      const reviewer = (id: string, providerFamily: "openai" | "anthropic"): ReviewerSpec => ({
-        providerFamily,
-        requestedModel: `${id}-model`,
-        adapter: {
+      const snapshots: Array<{
+        id: string;
+        input: string;
+        output: Buffer;
+        generated: Buffer;
+        outside: boolean;
+        prompt: string;
+        baseline: string;
+      }> = [];
+      const inspect = (id: string, spec: HarnessRunSpec) => {
+        const evidenceRoot = join(spec.cwd, ".claudexor-review-evidence");
+        const fullManifest = WorkspaceFilesManifest.parse(
+          JSON.parse(readFileSync(join(evidenceRoot, "FILES.json"), "utf8")),
+        );
+        const baseline = fullManifest.entries.find((entry) => entry.path === "input.txt")?.before;
+        if (!baseline || baseline === "unknown" || baseline.kind !== "file")
+          throw new Error("missing selected baseline");
+        snapshots.push({
           id,
-          async discover() {
-            return HarnessManifest.parse({
-              id,
-              display_name: id,
-              kind: "local_cli",
-              provider_family: providerFamily,
-              access_profiles_supported: ["readonly"],
-              capabilities: { review: true, read_files: true, known_models: [`${id}-model`] },
-            });
-          },
-          async doctor() {
-            return ConformanceReport.parse({
-              harness_id: id,
-              status: "ok",
-              enabled_intents: ["review"],
-            });
-          },
-          async *run(spec) {
-            const ts = new Date().toISOString();
-            reviewed.push(id);
-            expect(readFileSync(join(spec.cwd, "input.txt"), "utf8")).toBe("selected source\r\n");
-            expect(readFileSync(join(spec.cwd, "output.bin"))).toEqual(Buffer.from([0, 255, 2]));
-            expect(readFileSync(join(spec.cwd, "dist/generated.bin"))).toEqual(
-              Buffer.from([7, 0, 255]),
-            );
-            expect(existsSync(join(spec.cwd, "outside.txt"))).toBe(false);
-            expect(spec.prompt).toContain("FILES.json");
-            const evidenceRoot = join(spec.cwd, ".claudexor-review-evidence");
-            const fullManifest = WorkspaceFilesManifest.parse(
-              JSON.parse(readFileSync(join(evidenceRoot, "FILES.json"), "utf8")),
-            );
-            const baseline = fullManifest.entries.find(
-              (entry) => entry.path === "input.txt",
-            )?.before;
-            if (!baseline || baseline === "unknown" || baseline.kind !== "file")
-              throw new Error("missing selected baseline");
-            expect(readFileSync(join(evidenceRoot, baseline.artifactPath!), "utf8")).toBe(
-              "selected source\r\n",
-            );
-            yield {
-              type: "started",
-              ts,
-              session_id: spec.session_id,
-              observed_model: `${id}-model`,
-              credential_route: "managed_api_key",
-            };
-            yield { type: "message", ts, session_id: spec.session_id, text: "```json\n[]\n```" };
-            yield {
-              type: "usage",
-              ts,
-              session_id: spec.session_id,
-              credential_route: "managed_api_key",
-              usage: { cost_usd: 0.001 },
-            };
-            yield { type: "completed", ts, session_id: spec.session_id };
-          },
-        },
-      });
-      const reviewers = [reviewer("review-a", "openai"), reviewer("review-b", "anthropic")];
+          input: readFileSync(join(spec.cwd, "input.txt"), "utf8"),
+          output: readFileSync(join(spec.cwd, "output.bin")),
+          generated: readFileSync(join(spec.cwd, "dist/generated.bin")),
+          outside: existsSync(join(spec.cwd, "outside.txt")),
+          prompt: spec.prompt,
+          baseline: readFileSync(join(evidenceRoot, baseline.artifactPath!), "utf8"),
+        });
+      };
+      const reviewers = [
+        approvingReviewer("review-a", "openai", inspect),
+        approvingReviewer("review-b", "anthropic", inspect),
+      ];
       const result = await new Orchestrator({
         registry: new Map([[author.adapter.id, author.adapter]]),
         reviewers,
@@ -580,7 +572,16 @@ describe("ordinary directory Agent execution", () => {
         review: "approved",
         noChanges: false,
       });
-      expect(reviewed.sort()).toEqual(["review-a", "review-b"]);
+      expect(snapshots.map((s) => s.id).sort()).toEqual(["review-a", "review-b"]);
+
+      for (const copy of snapshots) {
+        expect(copy.input).toBe("selected source\r\n");
+        expect(copy.output).toEqual(Buffer.from([0, 255, 2]));
+        expect(copy.generated).toEqual(Buffer.from([7, 0, 255]));
+        expect(copy.outside).toBe(false);
+        expect(copy.prompt).toContain("FILES.json");
+        expect(copy.baseline).toBe("selected source\r\n");
+      }
       expect(existsSync(join(root, ".git"))).toBe(false);
     },
   );
@@ -621,7 +622,14 @@ describe("ordinary directory Agent execution", () => {
 
   it("retains failed partial file work and continues it on the same account, never from scratch", async () => {
     const root = fixture();
-    const author = writer(Buffer.from([0, 255]), true);
+    const spawns: HarnessRunSpec[] = [];
+    const prior: Array<Buffer | null> = [];
+    const author = writer((spec) => {
+      spawns.push(spec);
+      const path = join(spec.cwd, "output.bin");
+      prior.push(existsSync(path) ? readFileSync(path) : null);
+      return Buffer.from([0, 255]);
+    }, true);
     const result = await new Orchestrator({
       registry: new Map([[author.adapter.id, author.adapter]]),
     }).run({
@@ -633,7 +641,47 @@ describe("ordinary directory Agent execution", () => {
     });
     // After progress the same account continues the work (packet, owner 1B),
     // bounded by transient_retry.max_retries; the partial file is kept.
-    expect(author.calls).toHaveLength(3);
+    expect(author.calls).toEqual([root, root, root]);
+    expect(prior).toEqual([null, Buffer.from([0, 255]), Buffer.from([0, 255])]);
+    expect(spawns.map((spec) => spec.credential_profile?.profile_id ?? null)).toEqual([
+      null,
+      null,
+      null,
+    ]);
+    const continued = readFileSync(join(result.runDir, "events.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "run.continuity");
+    expect(continued).toHaveLength(2);
+    for (const i of [1, 2]) {
+      const spec = spawns[i]!;
+      expect(continued[i - 1].payload).toMatchObject({
+        harness_id: author.adapter.id,
+        attempt_id: "a01",
+        session_id: spec.session_id,
+        receipt: {
+          tryIndex: i,
+          carrier: "packet",
+          workspace: "same_root",
+          from: { profileId: null },
+          to: { profileId: null },
+        },
+      });
+      const index = join(
+        result.runDir,
+        "attempts",
+        "a01",
+        "continuation",
+        `evidence-index-try${i}.md`,
+      );
+      expect(spec.prompt).toContain("Create output");
+      expect(spec.prompt).toContain("Continue the task from where it stopped");
+      expect(spec.prompt).toContain(index);
+      const evidence = readFileSync(index, "utf8");
+      expect(evidence.length).toBeGreaterThan(0);
+      expect(spec.prompt).toContain(evidence);
+    }
     expect(result.facts.lifecycle).toBe("failed");
     expect(readResult(root, result.runDir).product.meta.apply_state).toBe("applied");
     expect(readFileSync(join(root, "output.bin"))).toEqual(Buffer.from([0, 255]));
@@ -682,12 +730,14 @@ describe("ordinary directory Agent execution", () => {
       harnesses: [author.adapter.id],
     });
     expect(result.facts.lifecycle).toBe("succeeded");
-    const { facts } = readResult(root, result.runDir);
+    const { facts, manifest } = readResult(root, result.runDir);
     expect(facts.deliverable.path).toBe("final/files/manifest.json");
     expect(facts.presentation?.primary?.path).toBe("final/files/result.md");
+    const output = outputFile(manifest);
     expect(readFileSync(join(result.runDir, "final/files/result.md"), "utf8")).toContain(
-      "[output.bin]",
+      `[output.bin](${output.artifactPath})`,
     );
+    expect(readFileSync(join(result.runDir, output.artifactPath!))).toEqual(Buffer.from([0, 255]));
   });
 
   it.each([undefined, 3])(

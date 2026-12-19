@@ -12,7 +12,6 @@ import {
   Attachment,
   ControlRunStartRequest,
   HarnessManifest,
-  HarnessRunSpec,
   type GitCapability,
   type ResourceAttachmentRef,
 } from "@claudexor/schema";
@@ -74,8 +73,7 @@ describe("durable thread Git preflight", () => {
       },
     };
 
-    let providerCalls = 0;
-    const providerSpecs: HarnessRunSpec[] = [];
+    const admittedTurns: string[] = [];
     const provider: HarnessAdapter = {
       id: "provider-fixture",
       async discover() {
@@ -102,9 +100,8 @@ describe("durable thread Git preflight", () => {
       async doctor() {
         throw new Error("the requirements preflight must not run provider doctor");
       },
-      async *run(spec) {
-        providerCalls += 1;
-        providerSpecs.push(structuredClone(spec));
+      async *run() {
+        throw new Error("the requirements preflight must not start a provider");
       },
     };
     const registry: AdapterRegistry = new Map([[provider.id, provider]]);
@@ -164,25 +161,9 @@ describe("durable thread Git preflight", () => {
 
         const turn = request.turnId ? threads.getTurn(request.turnId) : undefined;
         if (!turn) throw new Error("durable turn disappeared before provider execution");
-        const spec = HarnessRunSpec.parse({
-          session_id: "ses-git-retry",
-          intent: "implement",
-          prompt: request.prompt,
-          instructions: request.instructions,
-          cwd: repo,
-          access: request.access,
-          external_context_policy: request.web ?? request.externalContextPolicy ?? "auto",
-          model_hint: request.models?.[provider.id] ?? request.model ?? null,
-          effort_hint: request.efforts?.[provider.id] ?? request.effort ?? null,
-          max_turns: request.maxTurns ?? null,
-          auth_preference: request.authPreference,
-          attachments: turn.attachments,
-        });
+        admittedTurns.push(turn.id);
         context.onRunStart({ runId: "run-retried", taskId: "task-retried", runDir });
         threads.bindTurnRun(turn.id, "run-retried");
-        for await (const _event of provider.run(spec)) {
-          // The fixture intentionally emits no events; invocation is the assertion.
-        }
         return { lifecycle: "succeeded" };
       },
     });
@@ -252,7 +233,7 @@ describe("durable thread Git preflight", () => {
       });
       expect(controlGitProbes).toBe(0);
       expect(daemonGitProbes).toBe(1);
-      expect(providerCalls).toBe(0);
+      expect(admittedTurns).toEqual([]);
       await expect(awaitTerminal(daemonClient, refused.context.jobId)).resolves.toMatchObject({
         state: "failed",
         errorCode: "git_missing",
@@ -292,7 +273,7 @@ describe("durable thread Git preflight", () => {
       });
 
       expect(daemonGitProbes).toBe(2);
-      expect(providerCalls).toBe(1);
+      expect(admittedTurns).toEqual([refused.context.turnId]);
       expect(runnerInputs).toHaveLength(2);
       expect(runnerInputs[1]).toEqual(runnerInputs[0]);
       expect(runnerInputs[1]).toMatchObject({
@@ -309,17 +290,6 @@ describe("durable thread Git preflight", () => {
         models: { [provider.id]: "fixture-model" },
         efforts: { [provider.id]: "high" },
       });
-      expect(providerSpecs).toEqual([
-        expect.objectContaining({
-          prompt,
-          cwd: repo,
-          access: "workspace_write",
-          external_context_policy: "off",
-          model_hint: "fixture-model",
-          effort_hint: "high",
-          attachments: [attachment],
-        }),
-      ]);
       expect(threads.turnsFor(thread.id)).toHaveLength(1);
       expect(threads.getTurn(refused.context.turnId)).toMatchObject({
         run_id: "run-retried",

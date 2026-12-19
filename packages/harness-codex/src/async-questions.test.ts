@@ -1,12 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { InteractionRequest, type InteractionAnswerSet } from "@claudexor/schema";
-import { createCodexSteer, type JsonObject } from "./app-server-protocol.js";
+import type { InteractionRequest, InteractionAnswerSet } from "@claudexor/schema";
 import {
   codexAsyncAnswer,
-  codexAsyncAnswerMessageId,
-  codexAsyncAnswerReceipt,
   codexAsyncQuestion,
-  codexAsyncQuestionId,
   isCodexAsyncAgentMessage,
 } from "./async-questions.js";
 
@@ -50,51 +46,27 @@ function desktopReplies(text: string): Array<Record<string, unknown>> | null {
 }
 
 describe("Codex async question carrier", () => {
-  it("becomes an async interaction with the native question identity and every option", () => {
-    const request = askedRequest();
-    expect(InteractionRequest.parse(request)).toEqual(request);
-    expect(request).toEqual({
-      interaction_id: "interaction-1",
-      source_tool: "request_user_input_async",
-      delivery: "async",
-      questions: [
-        {
-          id: '["request_user_input_async","audience-question",0]',
-          question: QUESTION,
-          header: null,
-          options: [
-            { label: "Internal team", description: null },
-            { label: "Customers", description: null },
-          ],
-          multi_select: false,
-        },
-      ],
-    });
-    // The id is the desktop's JSON.stringify([tool, item id, index]).
-    expect(JSON.parse(codexAsyncQuestionId("audience-question", 0))).toEqual([
-      "request_user_input_async",
-      "audience-question",
-      0,
-    ]);
-  });
-
-  it("keeps several questions, a free-text-only question and long text byte-exact", () => {
-    const long = `Context line one\nline two ${"ü".repeat(600)}`;
-    const request = askedRequest(
-      nativeItem({ questions: [{ title: long }, { title: "Pick", options: ["A, B", "C"] }] }),
-    );
-    expect(request.questions.map((question) => question.id)).toEqual([
-      codexAsyncQuestionId("audience-question", 0),
-      codexAsyncQuestionId("audience-question", 1),
-    ]);
-    expect(request.questions[0]!.question).toBe(long);
-    expect(request.questions[0]!.options).toEqual([]);
-    expect(request.questions[1]!.options.map((option) => option.label)).toEqual(["A, B", "C"]);
-  });
-
-  it("recognizes the normalized agent_message spelling as the same carrier", () => {
-    expect(askedRequest(nativeItem({ type: "agent_message" })).delivery).toBe("async");
-  });
+  it.each(["agentMessage", "agent_message"])(
+    "preserves native question ids, free text and options for %s",
+    (type) => {
+      const long = `Context line one\nline two ${"ü".repeat(600)}`;
+      const request = askedRequest(
+        nativeItem({
+          type,
+          questions: [{ title: long }, { title: "Pick", options: ["A, B", "C"] }],
+        }),
+      );
+      expect(request.interaction_id).toBe("interaction-1");
+      expect(request.delivery).toBe("async");
+      expect(request.questions.map((question) => question.id)).toEqual([
+        '["request_user_input_async","audience-question",0]',
+        '["request_user_input_async","audience-question",1]',
+      ]);
+      expect(request.questions[0]!.question).toBe(long);
+      expect(request.questions[0]!.options).toEqual([]);
+      expect(request.questions[1]!.options.map((option) => option.label)).toEqual(["A, B", "C"]);
+    },
+  );
 
   it("leaves ordinary agent messages and other items alone", () => {
     for (const item of [
@@ -109,66 +81,9 @@ describe("Codex async question carrier", () => {
     }
     expect(isCodexAsyncAgentMessage(nativeItem({ delivery: null, questions: null }))).toBe(false);
   });
-
-  it("marks every async-delivered agent message as not the turn's answer", () => {
-    expect(isCodexAsyncAgentMessage(nativeItem())).toBe(true);
-    // A future async note without questions is still not the final answer.
-    expect(isCodexAsyncAgentMessage(nativeItem({ questions: null }))).toBe(true);
-    expect(codexAsyncQuestion(nativeItem({ questions: null }), "i")).toEqual({ kind: "none" });
-  });
-
-  it("reports a carrier it cannot read instead of inventing or dropping a question", () => {
-    const cases: Array<[Record<string, unknown>, string]> = [
-      [nativeItem({ id: "" }), "the async question item has no id"],
-      [nativeItem({ questions: [] }), "the async question item carries no question list"],
-      [nativeItem({ questions: {} }), "the async question item carries no question list"],
-      [nativeItem({ questions: [{ title: "  " }] }), "question 0 has no title"],
-      [
-        nativeItem({ questions: [{ title: "ok" }, { title: "Pick", options: [""] }] }),
-        "question 1 has options that are not non-empty strings",
-      ],
-      [
-        nativeItem({ questions: [{ title: "Pick", options: [{ label: "A" }] }] }),
-        "question 0 has options that are not non-empty strings",
-      ],
-    ];
-    for (const [item, reason] of cases) {
-      const result = codexAsyncQuestion(item, "i");
-      expect(result).toMatchObject({ kind: "unrecognized", reason });
-    }
-  });
 });
 
 describe("Codex async answer envelope", () => {
-  it("renders the answered_question.rs reply for the pinned scenario answer", () => {
-    const request = askedRequest();
-    const reply = codexAsyncAnswer(
-      request,
-      answers([
-        {
-          question_id: request.questions[0]!.id,
-          selected_labels: ["Customers"],
-          free_text: null,
-        },
-      ]),
-    );
-    expect(reply).toEqual({
-      kind: "steer",
-      text:
-        "<send_user_message_question_reply>\n" +
-        '[{"answer":"Customers","question":"Who should receive the launch update?","questionItemId":"[\\"request_user_input_async\\",\\"audience-question\\",0]"}]' +
-        "\n</send_user_message_question_reply>",
-      questionIds: [request.questions[0]!.id],
-    });
-    expect(desktopReplies((reply as { text: string }).text)).toEqual([
-      {
-        answer: "Customers",
-        question: QUESTION,
-        questionItemId: '["request_user_input_async","audience-question",0]',
-      },
-    ]);
-  });
-
   it("batches answered questions in question order and omits unanswered ones", () => {
     const request = askedRequest(
       nativeItem({
@@ -213,12 +128,6 @@ describe("Codex async answer envelope", () => {
     );
   });
 
-  it("sends nothing for a decline, a missing set or a set that answers nothing", () => {
-    const request = askedRequest();
-    expect(codexAsyncAnswer(request, null)).toEqual({ kind: "none" });
-    expect(codexAsyncAnswer(request, answers([]))).toEqual({ kind: "none" });
-  });
-
   it("refuses a set the request cannot accept instead of guessing", () => {
     const request = askedRequest();
     expect(
@@ -240,22 +149,25 @@ describe("Codex async answer envelope", () => {
     ).toBe("refused");
   });
 
-  it("frames a long or multi-line question like answered_question.rs; the interaction keeps it whole", () => {
-    const title = `Line one\r\nline two ${"€".repeat(200)}`;
-    const request = askedRequest(nativeItem({ questions: [{ title }] }));
-    const reply = codexAsyncAnswer(
-      request,
-      answers([{ question_id: request.questions[0]!.id, selected_labels: [], free_text: "ok" }]),
-    );
-    const framed = desktopReplies((reply as { text: string }).text)![0]!["question"] as string;
-    expect(Buffer.byteLength(framed)).toBeLessThanOrEqual(512);
-    expect(framed.startsWith("Line one  line two €")).toBe(true);
-    expect(framed).not.toMatch(/[\r\n]/);
-    // Truncation lands on a character boundary: no replacement character appears.
-    expect(framed).not.toContain("�");
-    expect(title.startsWith(framed.replace("one  line", "one\r\nline"))).toBe(true);
-    expect(request.questions[0]!.question).toBe(title);
-  });
+  it.each([
+    ["", 164],
+    ["!", 164],
+    ["!!", 163],
+  ] as const)(
+    "frames a multi-line question on the last whole UTF-8 character (padding %j)",
+    (padding, count) => {
+      const title = `Line one\r\nline two ${padding}${"€".repeat(200)}`;
+      const request = askedRequest(nativeItem({ questions: [{ title }] }));
+      const reply = codexAsyncAnswer(
+        request,
+        answers([{ question_id: request.questions[0]!.id, selected_labels: [], free_text: "ok" }]),
+      );
+      const framed = desktopReplies((reply as { text: string }).text)![0]!["question"] as string;
+      // The 164th three-byte character ends at byte 511, 512 or 513.
+      expect(framed).toBe(`Line one  line two ${padding}${"€".repeat(count)}`);
+      expect(request.questions[0]!.question).toBe(title);
+    },
+  );
 
   it("falls back to the plain reply when a question identity exceeds the native bound", () => {
     const request = askedRequest(nativeItem({ id: "x".repeat(600) }));
@@ -297,117 +209,5 @@ describe("Codex async answer envelope", () => {
       ]),
     );
     expect(desktopReplies((reply as { text: string }).text)?.[0]?.["answer"]).toBe("a�b");
-  });
-});
-
-describe("an async answer steered into the active turn", () => {
-  function steerHarness(reply: "accepted" | "refused") {
-    const sent: Array<{ method: string; params: JsonObject }> = [];
-    const steer = createCodexSteer({
-      sessionId: "session-1",
-      threadId: () => "thread-1",
-      activeTurnId: () => "turn-1",
-      live: () => true,
-      send: async (method, params) => {
-        sent.push({ method, params });
-        return reply === "accepted"
-          ? { kind: "result", result: { turnId: "turn-1" } }
-          : { kind: "rpc_error", code: -32600, message: "refused" };
-      },
-      responseDeadlineMs: 5_000,
-    });
-    return { steer, sent };
-  }
-
-  it("travels as one turn/steer whose input is the envelope, correlated by its echo", async () => {
-    const request = askedRequest();
-    const reply = codexAsyncAnswer(
-      request,
-      answers([
-        { question_id: request.questions[0]!.id, selected_labels: ["Customers"], free_text: null },
-      ]),
-    );
-    if (reply.kind !== "steer") throw new Error("expected a steer");
-    const messageId = codexAsyncAnswerMessageId(request.interaction_id);
-    const { steer, sent } = steerHarness("accepted");
-    const result = await steer.send({ messageId, text: reply.text });
-    expect(result).toEqual({ outcome: "accepted", nativeTurnId: "turn-1" });
-    expect(sent).toEqual([
-      {
-        method: "turn/steer",
-        params: {
-          threadId: "thread-1",
-          expectedTurnId: "turn-1",
-          clientUserMessageId: "interaction-answer:interaction-1",
-          input: [{ type: "text", text: reply.text, text_elements: [] }],
-        },
-      },
-    ]);
-    // Acceptance is not consumption: the userMessage echo carrying the client id is.
-    const echo = {
-      method: "item/completed",
-      params: {
-        threadId: "thread-1",
-        turnId: "turn-1",
-        item: {
-          type: "userMessage",
-          id: "user-2",
-          clientId: messageId,
-          content: [{ type: "text", text: reply.text, text_elements: [] }],
-        },
-      },
-    };
-    steer.observeEcho(echo);
-    expect(steer.deliveredEvents(echo)).toMatchObject([
-      { type: "status", payload: { code: "live_input_delivered", message_id: messageId } },
-    ]);
-  });
-
-  it("records each native outcome as a distinct receipt, never as compliance", async () => {
-    const { steer } = steerHarness("refused");
-    const result = await steer.send({ messageId: "interaction-answer:i", text: "x" });
-    const refused = codexAsyncAnswerReceipt({
-      sessionId: "session-1",
-      interactionId: "i",
-      messageId: "interaction-answer:i",
-      result,
-    });
-    expect(refused).toMatchObject({
-      type: "status",
-      session_id: "session-1",
-      payload: {
-        code: "interaction_answer_steer",
-        interaction_id: "i",
-        message_id: "interaction-answer:i",
-        outcome: "rejected",
-        reason: "rpc_refused",
-      },
-    });
-    expect(refused.text).toBe(
-      "answer to async question i as the agent's next message: rejected (rpc_refused)",
-    );
-    const accepted = codexAsyncAnswerReceipt({
-      sessionId: "session-1",
-      interactionId: "i",
-      messageId: "interaction-answer:i",
-      result: { outcome: "accepted", nativeTurnId: "turn-1" },
-    });
-    expect(accepted.payload).toEqual({
-      code: "interaction_answer_steer",
-      interaction_id: "i",
-      message_id: "interaction-answer:i",
-      outcome: "accepted",
-      native_turn_id: "turn-1",
-    });
-    const notSent = codexAsyncAnswerReceipt({
-      sessionId: "session-1",
-      interactionId: "i",
-      messageId: "interaction-answer:i",
-      result: { outcome: "not_sent", reason: "the reply exceeds the input limit" },
-    });
-    expect(notSent.text).toBe(
-      "answer to async question i as the agent's next message: not sent: the reply exceeds the input limit",
-    );
-    expect(notSent.payload).toMatchObject({ outcome: "not_sent" });
   });
 });

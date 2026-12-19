@@ -221,6 +221,7 @@ private struct InstallRun {
         #expect(run.port.starts == 1)
         // The offer is retired: the version is installed, so Install would be refused.
         #expect(run.model.updateAvailability == nil)
+        #expect(UpdateChip.content(for: run.model) == .installOutcome(run.status))
     }
 
     @MainActor
@@ -233,14 +234,23 @@ private struct InstallRun {
         #expect(run.port.starts == 1)
     }
 
+    /// The last phase and the typed install error reach the main actor
+    /// independently. Either message must report the same rollback.
+    private func expectRollback(_ status: String, reported: RuntimeClosureIdentity?) {
+        let reason = reported == nil ? "timed out" : "mismatch"
+        let actual = reported.map { "\($0.version) @ \($0.buildSha)" } ?? "no exact identity"
+        let expected = "\(newEngine.version) @ \(newEngine.buildSha)"
+        #expect([
+            "Update rolled back: post-relaunch handshake \(reason).",
+            "Update rolled back: after relaunch the engine reported \(actual), expected \(expected).",
+        ].contains(status))
+    }
+
     @MainActor
     @Test func wrongCandidateRollsBackToANormalPreviousEngine() async throws {
         let run = try await install(
             [[normal(oldEngine)], [normal(wrongNewEngine)], [normal(oldEngine)]])
-        #expect([
-            "Update rolled back: post-relaunch handshake mismatch.",
-            RuntimeInstallError.handshakeMismatch(expected: newEngine, got: wrongNewEngine).errorDescription,
-        ].contains(run.status))
+        expectRollback(run.status, reported: wrongNewEngine)
         #expect(run.current == Self.previousPointer)
         #expect(run.port.stoppedIdentities == [oldEngine, wrongNewEngine])
         #expect(run.port.starts == 2)
@@ -262,6 +272,8 @@ private struct InstallRun {
         #expect(run.port.stoppedIdentities == [oldEngine, newEngine])
         #expect(run.port.starts == 2)
         #expect(run.model.updateAvailability != nil)
+        #expect(UpdateChip.content(for: run.model)
+            == .offer(UpdateAvailability(version: "4.2.0"), outcome: run.status))
     }
 
     @MainActor
@@ -270,10 +282,7 @@ private struct InstallRun {
             [[normal(oldEngine)], [nil],
              [recordedOldRecoveryOnly, recordedOldRecoveryOnly, normal(oldEngine)]],
             timeout: 0.3)
-        #expect([
-            "Update rolled back: post-relaunch handshake timed out.",
-            RuntimeInstallError.handshakeMismatch(expected: newEngine, got: nil).errorDescription,
-        ].contains(run.status))
+        expectRollback(run.status, reported: nil)
         #expect(run.current == Self.previousPointer)
     }
 
@@ -283,34 +292,12 @@ private struct InstallRun {
     @Test func wrongIdentityInRecoveryModeIsAMismatch() async throws {
         let run = try await install(
             [[normal(oldEngine)], [recordedOldRecoveryOnly], [normal(oldEngine)]])
-        #expect([
-            "Update rolled back: post-relaunch handshake mismatch.",
-            RuntimeInstallError.handshakeMismatch(expected: newEngine, got: oldEngine).errorDescription,
-        ].contains(run.status))
+        expectRollback(run.status, reported: oldEngine)
         #expect(run.port.stoppedIdentities == [oldEngine, oldEngine])
         #expect(run.current == Self.previousPointer)
     }
 
     // MARK: - Update chip consumer
-
-    /// A failed recovery keeps the offer, so retry and manual download stay
-    /// reachable; the chip shows the failure beside them instead of hiding it
-    /// behind Install.
-    @MainActor
-    @Test func failedRecoveryStaysVisibleBesideTheRetainedOffer() async throws {
-        let run = try await install([[normal(oldEngine)], [nil], [recordedOldRecoveryOnly]])
-        #expect(run.status.contains("answered only in recovery mode"))
-        #expect(UpdateChip.content(for: run.model)
-            == .offer(UpdateAvailability(version: "4.2.0"), outcome: run.status))
-    }
-
-    /// An installed engine, even one only in recovery mode, retires the offer
-    /// and shows its outcome alone.
-    @MainActor
-    @Test func recoveryOnlyInstallShowsItsOutcomeWithoutAnOffer() async throws {
-        let run = try await install([[normal(oldEngine)], [recordedNewRecoveryOnly]])
-        #expect(UpdateChip.content(for: run.model) == .installOutcome(run.status))
-    }
 
     @MainActor
     @Test(arguments: [true, nil] as [Bool?])
@@ -323,38 +310,7 @@ private struct InstallRun {
         #expect(run.current == Self.previousPointer)
         #expect(run.port.stoppedIdentities.isEmpty)
         #expect(run.port.starts == 0)
-    }
 
-    /// Persistent compatible-engine notices (a newer or alternate build left
-    /// running) sit above the update state; they never hide Install, View
-    /// release, a historical outcome or a check status.
-    @MainActor
-    @Test(arguments: [LocalDaemonReconciliationDeferral.targetNotNewer, .explicitBuildSwitchRequired])
-    func persistentEngineNoticeNeverHidesTheUpdateState(deferral: LocalDaemonReconciliationDeferral) throws {
-        let model = AppModel(requestNotificationAuthorization: false)
-        let notice = try #require(compatibleNotice(.deferred(deferral, serving: newEngine, target: oldEngine)))
-        model.localDaemonReconciliationNotice = notice
-        let offer = UpdateAvailability(version: "4.3.0")
-        model.updateAvailability = offer
-        #expect(UpdateChip.notice(for: model) == notice)
-        #expect(UpdateChip.content(for: model) == .offer(offer, outcome: nil))
-
-        let outcome = "Update rolled back: post-relaunch handshake mismatch."
-        model.runtimeInstallStatus = outcome
-        #expect(UpdateChip.content(for: model) == .offer(offer, outcome: outcome))
-        model.updateAvailability = nil
-        #expect(UpdateChip.content(for: model) == .installOutcome(outcome))
-        model.runtimeInstallStatus = nil
-        model.runtimeUpdateStatus = "Update check failed: offline"
-        #expect(UpdateChip.content(for: model) == .checkStatus("Update check failed: offline"))
-        #expect(UpdateChip.notice(for: model) == notice)
-    }
-
-    /// A refused install keeps its busy outcome and the retry beside the notice;
-    /// only an active install, which owns the lifecycle, replaces the notice.
-    @MainActor
-    @Test func engineNoticeKeepsABusyRefusalAndItsRetryVisible() async throws {
-        let run = try await install([[normal(oldEngine)]], busy: true)
         let notice = try #require(compatibleNotice(.deferred(.targetNotNewer, serving: newEngine, target: oldEngine)))
         run.model.localDaemonReconciliationNotice = notice
         #expect(UpdateChip.notice(for: run.model) == notice)
@@ -364,6 +320,34 @@ private struct InstallRun {
         run.model.runtimeInstallStatus = "Downloading engine runtime…"
         #expect(UpdateChip.notice(for: run.model) == nil)
         #expect(UpdateChip.content(for: run.model) == .installing("Downloading engine runtime…"))
+    }
+
+    /// Persistent compatible-engine notices (a newer or alternate build left
+    /// running) sit above the update state; they never hide Install, View
+    /// release, a historical outcome or a check status.
+    @MainActor
+    @Test(arguments: [LocalDaemonReconciliationDeferral.targetNotNewer, .explicitBuildSwitchRequired])
+    func persistentEngineNoticeNeverHidesTheUpdateState(deferral: LocalDaemonReconciliationDeferral) throws {
+        let model = AppModel(requestNotificationAuthorization: false)
+        let target = deferral == .explicitBuildSwitchRequired ? wrongNewEngine : oldEngine
+        let notice = try #require(compatibleNotice(.deferred(deferral, serving: newEngine, target: target)))
+        model.localDaemonReconciliationNotice = notice
+        let offer = UpdateAvailability(version: "4.3.0")
+        model.updateAvailability = offer
+        #expect(UpdateChip.notice(for: model) == notice)
+        #expect(UpdateChip.content(for: model) == .offer(offer, outcome: nil))
+
+        let outcome = "Update rolled back: post-relaunch handshake mismatch."
+        model.runtimeInstallStatus = outcome
+        #expect(UpdateChip.content(for: model) == .offer(offer, outcome: outcome))
+        #expect(UpdateChip.notice(for: model) == notice)
+        model.updateAvailability = nil
+        #expect(UpdateChip.content(for: model) == .installOutcome(outcome))
+        #expect(UpdateChip.notice(for: model) == notice)
+        model.runtimeInstallStatus = nil
+        model.runtimeUpdateStatus = "Update check failed: offline"
+        #expect(UpdateChip.content(for: model) == .checkStatus("Update check failed: offline"))
+        #expect(UpdateChip.notice(for: model) == notice)
     }
 
     /// The cached offer predates another app copy leaving a newer engine
@@ -523,6 +507,9 @@ private struct InstallRun {
             #expect(run.model.engineIdentity == nil)
             #expect(run.model.updateAvailability == nil)
             await run.model.checkForRuntimeUpdate()
+            #expect(fixture.responseStatuses == [200, 200])
+            let updater = try #require(run.model.runtimeUpdater)
+            #expect(await updater.cachedDecision == .upToDate)
             #expect(run.model.updateAvailability == nil)
             #expect(UpdateChip.content(for: run.model) == .installOutcome(run.status))
             // Normal adoption must not rewrite the original attempt as success,

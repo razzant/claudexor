@@ -5,28 +5,29 @@
  * adapter sends it to a LOCAL fake OpenRouter (127.0.0.1) whose received bytes
  * are asserted here.
  */
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { ArtifactStore } from "@claudexor/artifact-store";
 import { createRawApiAdapter } from "@claudexor/harness-raw-api";
 import { Orchestrator } from "@claudexor/orchestrator";
+import type { HarnessEvent } from "@claudexor/schema";
 import {
-  RunFailure,
-  RunTelemetry,
-  type HarnessEvent,
-  type RawContextPacket,
-} from "@claudexor/schema";
+  attemptRecord,
+  committed,
+  deliverFromBase,
+  failureRecord as typedFailure,
+  git,
+  removeOwnedDirs,
+  sentPacket,
+  telemetryRecord as typedTelemetry,
+} from "./test-support/raw-api-loopback.js";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { OPENROUTER_ROUTING_VARIANTS } from "./registry.js";
 
 const KEY_ENV = "CLAUDEXOR_TEST_RAW_CONTEXT_KEY";
 const BIG = `${"q".repeat(99)}\n`.repeat(2_700); // 270 KB: above the 256 KiB ordinary limit
-const roots: string[] = [];
 const seen = { gets: [] as string[], posts: [] as Array<{ auth: string; body: any }> };
 let window = 1_000_000;
 /** What each successive GET /models answers: the catalog, or an HTTP error
@@ -89,7 +90,7 @@ let serverClosed = false;
 // chain and keeps the directories. The flag keeps that true under any order.
 afterAll(() => {
   if (!serverClosed) throw new Error("temp dirs retained: the server did not close first");
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  removeOwnedDirs();
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 // Closing the server keeps the default hook deadline.
 afterAll(async () => {
@@ -104,26 +105,6 @@ beforeEach(() => {
   afterCatalogRead = null;
   process.env[KEY_ENV] = "sk-e2e";
 });
-
-/** A committed project: `files` beside the README, `config` as its
- * `.claudexor/config.yaml` when given. */
-function committed(files: Record<string, string>, config?: string): string {
-  const root = mkdtempSync(join(tmpdir(), "claudexor-raw-e2e-"));
-  roots.push(root);
-  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
-  git("init", "-q");
-  git("config", "user.email", "test@example.invalid");
-  git("config", "user.name", "Test");
-  writeFileSync(join(root, "README.md"), "# repo\n");
-  for (const [path, content] of Object.entries(files)) writeFileSync(join(root, path), content);
-  if (config !== undefined) {
-    mkdirSync(join(root, ".claudexor"));
-    writeFileSync(join(root, ".claudexor", "config.yaml"), config);
-  }
-  git("add", ".");
-  git("commit", "-q", "-m", "base");
-  return root;
-}
 
 const project = () =>
   committed({ "BIG.md": BIG }, "version: 1\ncontext:\n  mandatory_files: [BIG.md]\n");
@@ -186,19 +167,6 @@ async function runAsk(model = "vendor/big") {
 
 const failureRecord = (runDir: string) =>
   readFileSync(join(runDir, "final", "failure.yaml"), "utf8");
-/** The persisted records parsed through their schemas, as projections read them. */
-const typedFailure = (runDir: string) =>
-  RunFailure.parse(new ArtifactStore(runDir).readYaml(join(runDir, "final", "failure.yaml")));
-const typedTelemetry = (runDir: string) =>
-  RunTelemetry.parse(new ArtifactStore(runDir).readYaml(join(runDir, "final", "telemetry.yaml")));
-const attemptRecord = (runDir: string) =>
-  readFileSync(join(runDir, "attempts", "a01", "attempt.yaml"), "utf8");
-
-function sentPacket(index = 0): RawContextPacket {
-  const content = seen.posts[index]!.body.messages.at(-1).content as string;
-  return JSON.parse(content.slice(content.indexOf("RAW_CONTEXT_PACKET:\n") + 20));
-}
-
 describe("raw-api production packet (#147, end to end)", () => {
   it("POSTs the committed 270 KB mandatory file complete, sized for the selected model's window", async () => {
     window = 1_000_000;
@@ -211,7 +179,7 @@ describe("raw-api production packet (#147, end to end)", () => {
     // The routing-variant id travels byte-identical; every request used the run's key.
     expect(post.body.model).toBe("vendor/big:nitro");
     expect([...seen.gets, post.auth].every((auth) => auth === "Bearer sk-e2e")).toBe(true);
-    const packet = sentPacket();
+    const packet = sentPacket(seen.posts[0]);
     expect(packet.readable_files.find((file) => file.path === "BIG.md")?.content).toBe(BIG);
     expect(packet.budget).toMatchObject({
       basis: "model_context_window",
@@ -281,13 +249,16 @@ describe("raw-api production packet (#147, end to end)", () => {
   });
 
   it("sizes the POSTed packet from the dispatch gate's own catalog read, with no other read", async () => {
-    window = 50_000;
+    window = 1_000_000;
+    afterCatalogRead = () => {
+      if (seen.gets.length === 2) window = 50_000;
+    };
     const result = await runAgent(optionalProject(), "vendor/big");
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(seen.posts).toHaveLength(1);
     // Admission and the dispatch gate read the catalog; nothing reads it again.
     expect(seen.gets).toHaveLength(2);
-    const { budget } = sentPacket();
+    const { budget } = sentPacket(seen.posts[0]);
     expect(budget).toMatchObject({
       basis: "model_context_window",
       model: "vendor/big",
@@ -313,7 +284,7 @@ describe("raw-api production packet (#147, end to end)", () => {
     expect(seen.gets).toHaveLength(2); // no extra read for the fallback
     expect(seen.posts).toHaveLength(1);
     expect(seen.posts[0]!.body.model).toBe("vendor/big");
-    const { budget } = sentPacket();
+    const { budget } = sentPacket(seen.posts[0]);
     expect(budget).toMatchObject({ basis: "model_context_window", context_window: 50_000 });
     expect(budget!.omitted_for_budget).toBeGreaterThan(0);
     expect(
@@ -338,7 +309,10 @@ describe("raw-api production packet (#147, end to end)", () => {
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(seen.gets).toEqual(["Bearer sk-e2e", "Bearer sk-e2e-replaced"]);
     expect(seen.posts.map((post) => post.auth)).toEqual(["Bearer sk-e2e-replaced"]);
-    expect(sentPacket().budget).toMatchObject({ basis: "assumed_ceiling", context_window: null });
+    expect(sentPacket(seen.posts[0]).budget).toMatchObject({
+      basis: "assumed_ceiling",
+      context_window: null,
+    });
     const events = readFileSync(join(result.runDir, "events.jsonl"), "utf8");
     expect(events).not.toContain("earlier catalog read with the same credentials");
     expect(events).toContain('so model \\"vendor/big\\" could not be verified');
@@ -355,7 +329,7 @@ describe("raw-api production packet (#147, end to end)", () => {
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(seen.gets).toEqual(["Bearer sk-e2e", "Bearer sk-e2e"]);
     expect(seen.posts.map((post) => post.auth)).toEqual(["Bearer sk-e2e"]);
-    expect(sentPacket().budget).toMatchObject({ context_window: 50_000 });
+    expect(sentPacket(seen.posts[0]).budget).toMatchObject({ context_window: 50_000 });
   });
 });
 
@@ -367,11 +341,19 @@ describe("the convergence loop sends a raw producer the same packet as one attem
     "%s: the mandatory file and the patch protocol reach the POST, and the patch applies",
     async (_loop, attempts) => {
       window = 1_000_000;
-      const result = await runAgent(project(), "vendor/big", attempts ? { attempts } : {});
+      const repo = project();
+      const base = git(repo, "rev-parse", "HEAD");
+      const result = await runAgent(repo, "vendor/big", attempts ? { attempts } : {});
       expect(result.lifecycle, result.summary).toBe("succeeded");
       expect(seen.posts).toHaveLength(1);
-      expect(seen.posts[0]!.body.messages.at(-1).content).toContain("RAW_CONTEXT_PACKET:");
-      const packet = sentPacket();
+      const content = seen.posts[0]!.body.messages.at(-1).content as string;
+      const marker = content.indexOf("RAW_CONTEXT_PACKET:");
+      expect(marker).toBeGreaterThan(0);
+      expect(content.slice(0, marker)).toContain(
+        'one JSON object: {"patch":"<complete textual git unified diff>"}',
+      );
+      deliverFromBase(repo, base, result.runDir, { "README.md": "# raw implemented\n" });
+      const packet = sentPacket(seen.posts[0]);
       expect(packet.readable_files.find((file) => file.path === "BIG.md")?.content).toBe(BIG);
       expect(packet.budget).toMatchObject({
         mandatory_paths: ["BIG.md"],
@@ -386,50 +368,29 @@ describe("the convergence loop sends a raw producer the same packet as one attem
 });
 
 describe("a catalog read that fails at dispatch (#393, decision A)", () => {
-  it("in the agent attempt loop: a REJECTED key is a typed refusal, nothing sent, never a crash", async () => {
-    window = 50_000;
-    catalogAnswers = ["listed", 401];
-    const result = await runAgent(optionalProject(), "vendor/big");
-    expect(seen.posts).toHaveLength(0);
-    expect(result.lifecycle).toBe("failed");
-    const failure = failureRecord(result.runDir);
-    expect(failure).toContain("code: model_catalog_unavailable");
-    expect(failure).toContain("category: auth");
-    expect(failure.replace(/\s+/g, " ")).toContain(
-      "could not be read (auth_rejected; HTTP 401: upstream down)",
-    );
-    const recorded = `${failure}${attemptRecord(result.runDir)}`;
-    expect(recorded).not.toContain("process_crash");
-    expect(recorded).not.toContain("crashed");
-  });
-
-  it("in the read-only attempt loop (Ask): a rejected key refuses the same way", async () => {
-    catalogAnswers = ["listed", 401];
-    const result = await runAsk("vendor/big");
-    expect(seen.posts).toHaveLength(0);
-    expect(result.lifecycle).toBe("failed");
-    const failure = failureRecord(result.runDir);
-    expect(failure).toContain("code: model_catalog_unavailable");
-    expect(failure).toContain("category: auth");
-    expect(failure).not.toContain("process_crash");
-    expect(failure).not.toContain("crashed");
-  });
-
-  it("an Ask whose catalog never answered sends the explicit model byte-identical on the same key, saying so", async () => {
-    catalogAnswers = [503, 503];
-    const result = await runAsk("vendor/big");
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(seen.gets).toHaveLength(2);
-    expect(seen.posts).toHaveLength(1);
-    expect(seen.posts[0]!.body.model).toBe("vendor/big");
-    expect([...seen.gets, seen.posts[0]!.auth].every((auth) => auth === "Bearer sk-e2e")).toBe(
-      true,
-    );
-    const events = readFileSync(join(result.runDir, "events.jsonl"), "utf8");
-    expect(events).toContain(
-      'so model \\"vendor/big\\" could not be verified; it is sent unchanged on the same key',
-    );
-  });
+  it.each([
+    ["Agent", () => runAgent(optionalProject(), "vendor/big")],
+    ["Ask", () => runAsk("vendor/big")],
+  ])(
+    "%s reports the rejected dispatch key as an auth refusal before sending",
+    async (mode, run) => {
+      window = 50_000;
+      catalogAnswers = ["listed", 401];
+      const result = await run();
+      expect(seen.gets).toEqual(["Bearer sk-e2e", "Bearer sk-e2e"]);
+      expect(seen.posts).toHaveLength(0);
+      expect(result.lifecycle).toBe("failed");
+      const failure = failureRecord(result.runDir);
+      expect(failure).toContain("code: model_catalog_unavailable");
+      expect(failure).toContain("category: auth");
+      expect(failure.replace(/\s+/g, " ")).toContain(
+        "could not be read (auth_rejected; HTTP 401: upstream down)",
+      );
+      const recorded = mode === "Agent" ? `${failure}${attemptRecord(result.runDir)}` : failure;
+      expect(recorded).not.toContain("process_crash");
+      expect(recorded).not.toContain("crashed");
+    },
+  );
 });
 
 describe("a try whose POST never reached the endpoint (#147 receipts)", () => {

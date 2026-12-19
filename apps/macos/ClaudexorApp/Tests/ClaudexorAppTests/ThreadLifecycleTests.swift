@@ -16,19 +16,13 @@ struct ThreadLifecycleTests {
             LocatedThread(
                 locationID: .local, thread: try lifecycleThread(id: "th-\(index)", state: state))
         }
-        let sections = ThreadSidebarSections(rows)
-        #expect(sections.active.map(\.thread.id) == ["th-0", "th-4"])
-        #expect(sections.archived.map(\.thread.id) == ["th-1"])
-        #expect(sections.trash.map(\.thread.id) == ["th-2"])
-    }
-
-    @Test func aThreadWithoutALifecycleStateStaysActive() throws {
         let legacy = try JSONDecoder().decode(ThreadSummary.self, from: Data(
             lifecycleJSON(id: "th-legacy", state: "active")
                 .replacingOccurrences(of: #""state":"active""#, with: #""state":null"#).utf8))
-        let sections = ThreadSidebarSections([LocatedThread(locationID: .local, thread: legacy)])
-        #expect(sections.active.map(\.thread.id) == ["th-legacy"])
-        #expect(sections.archived.isEmpty && sections.trash.isEmpty)
+        let sections = ThreadSidebarSections(rows + [LocatedThread(locationID: .local, thread: legacy)])
+        #expect(sections.active.map(\.thread.id) == ["th-0", "th-4", "th-legacy"])
+        #expect(sections.archived.map(\.thread.id) == ["th-1"])
+        #expect(sections.trash.map(\.thread.id) == ["th-2"])
     }
 
     @Test func foldersGroupOnlyActiveThreadsAndEveryThreadIsListedOnce() throws {
@@ -120,12 +114,12 @@ struct ThreadLifecycleTests {
 
     @Test func trashCaptionStatesHowLongRestoreWorks() {
         let now = Date(timeIntervalSince1970: 1_790_000_000)
-        #expect(ThreadLifecycleCopy.trashCaption(
+        let future = ThreadLifecycleCopy.trashCaption(
             place: "repo", purgeAfter: "2030-01-15T12:00:00.000Z", now: now)
-            .hasPrefix("repo · restorable until "))
-        #expect(ThreadLifecycleCopy.trashCaption(
+        let past = ThreadLifecycleCopy.trashCaption(
             place: "repo", purgeAfter: "2020-01-15T12:00:00Z", now: now)
-            .hasPrefix("repo · restore period ended "))
+        #expect(future.hasPrefix("repo · restorable until ") && future.contains("Jan") && future.contains("2030"))
+        #expect(past.hasPrefix("repo · restore period ended ") && past.contains("Jan") && past.contains("2020"))
         #expect(ThreadLifecycleCopy.trashCaption(place: "repo", purgeAfter: nil, now: now)
             == "repo · in Trash")
         // Restore is offered exactly while the caption says it works; with no
@@ -139,6 +133,27 @@ struct ThreadLifecycleTests {
     // MARK: Commands
 
     @MainActor
+    @Test func archiveAndReopenSendTheEngineLifecycleStates() async throws {
+        let fixture = ResourceAppFixture()
+        let recorder = ResourceAppRecorder()
+        fixture.handler = { request in
+            if request.method == "PATCH" {
+                await recorder.record(request)
+                let body = try JSONDecoder().decode([String: String].self, from: request.body)
+                return (200, Data(lifecycleJSON(id: "th-1", state: body["state"] ?? "").utf8))
+            }
+            return (200, Data(#"{"threads":[],"problems":[]}"#.utf8))
+        }
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false, loadPersistedState: false)
+        await model.archiveThread(locationID: .local, id: "th-1")
+        await model.reopenThread(locationID: .local, id: "th-1")
+        let requests = await recorder.requests
+        #expect(requests.map(\.url.path) == ["/v2/threads/th-1", "/v2/threads/th-1"])
+        let changes = try requests.map { try JSONDecoder().decode([String: String].self, from: $0.body) }
+        #expect(changes == [["state": "closed"], ["state": "active"]])
+    }
+
+    @MainActor
     @Test func deleteMovesTheThreadToTrashAndLeavesItsConversation() async throws {
         defer { LifecycleStubURLProtocol.handler = nil }
         let server = LifecycleServer(states: ["th-1": "active"])
@@ -147,6 +162,8 @@ struct ThreadLifecycleTests {
         model.threads = [thread]
         model.selectedThreadId = "th-1"
         model.selectedThreadDetail = ThreadDetailResponse(thread: thread, sessions: [], turns: [])
+        model.selectedHistory = try distinctHistorySource(thread: "th-1", runPrefix: "prior", count: 1).store(loaded: true)
+        #expect(model.selectedHistory?.header?.thread.id == "th-1")
 
         await model.trashThread(locationID: .local, id: "th-1")
 
@@ -154,6 +171,7 @@ struct ThreadLifecycleTests {
         #expect(server.recorded.contains("GET /v2/threads"))
         // A trashed thread takes no turns: the conversation pane becomes a draft.
         #expect(model.selectedThreadId == nil)
+        #expect(model.selectedThreadDetail == nil && model.selectedHistory == nil)
         let sections = ThreadSidebarSections(model.locatedThreads)
         #expect(sections.active.isEmpty)
         #expect(sections.trash.map(\.thread.id) == ["th-1"])
@@ -428,11 +446,17 @@ struct ThreadLifecycleTests {
         let banner = try #require(model.threadStatus)
         #expect(banner.contains("stays in Trash"))
 
-        server.listUnreachable = true
+        let local = LifecycleServer(states: ["th-1": "active"])
+        LifecycleStubURLProtocol.handler = { request in
+            (request.url?.port == 1234 ? local : server).handle(request)
+        }
+        local.listUnreachable = true
         #expect(await model.refreshThreads() == false)
         #expect(model.threadStatus?.hasPrefix("Could not refresh threads: ") == true)
-        server.listUnreachable = false
+        local.listUnreachable = false
         #expect(await model.refreshThreads())
+        #expect(model.threadSummary("th-1", at: .local)?.state == "active")
+        #expect(model.threadSummary("th-1", at: remote)?.state == "trashed")
         #expect(model.threadStatus == banner)
     }
 

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { CredentialProfile, HarnessRunSpec, type ProcessingReceipt } from "@claudexor/schema";
 import { clearCodexEffortCache, createCodexAdapter } from "./index.js";
 import { readModelListEfforts } from "./effort-probe.js";
@@ -34,7 +34,7 @@ function adapter(tiers: Record<string, string[]>) {
           id: "model",
           isDefault: true,
           supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-          serviceTiers: (tiers[env?.CODEX_HOME?.split("/").pop() ?? ""] ?? []).map((id) => ({
+          serviceTiers: (tiers[basename(env?.CODEX_HOME ?? "")] ?? []).map((id) => ({
             id,
           })),
         },
@@ -131,29 +131,6 @@ describe("Codex keeps the first account's speed intent on a later try", () => {
     });
   });
 
-  it("keeps the same native premium choice only within the paid policy", async () => {
-    const native = adapter({ second: ["ultrafast", "priority"] });
-    const chosen: ProcessingReceipt = legacyCodexProcessing("ultrafast");
-    const paid = await native.prepareProcessing!({
-      ...base,
-      credentialProfile: account("second"),
-      allowPaid: true,
-      chosen,
-    });
-    expect(paid.receipt.submittedNative).toBe("ultrafast");
-    expect(paid.costBasis.kind).toBe("unknown");
-    const noPaid = await native.prepareProcessing!({
-      ...base,
-      credentialProfile: account("second"),
-      allowPaid: false,
-      chosen,
-    });
-    expect(noPaid.receipt).toMatchObject({
-      submittedNative: "default",
-      reason: "paid_processing_disallowed; ordinary_service_requested",
-    });
-  });
-
   it("leaves the same account's native setting and an explicit preference untouched", async () => {
     const native = adapter({ first: ["priority"] });
     const profile = account("first", "fast");
@@ -162,6 +139,11 @@ describe("Codex keeps the first account's speed intent on a later try", () => {
       ...base,
       credentialProfile: profile,
       chosen: first.receipt,
+    });
+    expect(first.receipt).toMatchObject({
+      submitted: "fast",
+      submittedNative: "fast",
+      source: "codex.managed_config",
     });
     expect(retry.receipt).toEqual(first.receipt);
     const explicit = await native.prepareProcessing!({
@@ -216,7 +198,11 @@ describe("Codex keeps the first account's speed intent on a later try", () => {
       chosen: first.receipt,
     });
     expect(second.receipt).toEqual(first.receipt);
-    expect(second.receipt.source).toBe("codex.managed_config");
+    expect(second.receipt).toMatchObject({
+      submitted: "fast",
+      submittedNative: "fast",
+      source: "codex.managed_config",
+    });
     const spec = HarnessRunSpec.parse({
       session_id: "s",
       intent: "explain",
@@ -301,8 +287,14 @@ describe("Codex keeps the first account's speed intent on a later try", () => {
       ...legacyCodexProcessing("ultrafast"),
       submitted: "fast",
     };
-    for (const chosen of [recorded, legacyCodexProcessing("ultrafast")]) {
-      const second = await native.prepareProcessing!({
+    const current = legacyCodexProcessing("ultrafast");
+    const premiumFirst = adapter({ second: ["ultrafast", "priority"] });
+    for (const [client, chosen] of [
+      [native, recorded],
+      [native, current],
+      [premiumFirst, current],
+    ] as const) {
+      const second = await client.prepareProcessing!({
         ...base,
         credentialProfile: account("second"),
         allowPaid: true,
@@ -313,8 +305,9 @@ describe("Codex keeps the first account's speed intent on a later try", () => {
         submittedNative: "ultrafast",
         reason: "initial_processing_retained",
       });
+      expect(second.costBasis.kind).toBe("unknown");
       // The new label never widens the paid policy: no-paid keeps ordinary service.
-      const noPaid = await native.prepareProcessing!({
+      const noPaid = await client.prepareProcessing!({
         ...base,
         credentialProfile: account("second"),
         allowPaid: false,

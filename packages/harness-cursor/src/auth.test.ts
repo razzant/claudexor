@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { runCapture, type CliRunLoopOptions } from "@claudexor/core";
 import {
@@ -27,10 +27,10 @@ const PROFILE_ENV = {
 /** A capture that never answers until its abort signal fires (the probe's own
  * budget or a caller's cancel), then reports the kill the way runCapture does. */
 const untilAborted =
-  (killed: () => { code: number | null; signal: string | null }) =>
-  (_bin: string, _argv: string[], opts: { abortSignal?: AbortSignal }) =>
+  (signal: NodeJS.Signals): typeof runCapture =>
+  (_bin, _argv, opts = {}) =>
     new Promise((resolve) => {
-      const done = () => resolve({ ...killed(), stdout: "", stderr: "" });
+      const done = () => resolve({ code: null, signal, stdout: "", stderr: "" });
       if (opts.abortSignal?.aborted) done();
       else opts.abortSignal?.addEventListener("abort", done, { once: true });
     });
@@ -43,18 +43,17 @@ const nativeProbe = (authed: boolean, probeError: string | null = null) =>
       : ({ kind: "loggedOut" } as const);
 
 describe("cursor auth status parsing", () => {
-  it("does not treat exit 0 Not logged in as authenticated", () => {
-    expect(cursorStatusAuthenticated(0, "Not logged in\n")).toBe(false);
-  });
-
-  it("recognizes authenticated status text", () => {
+  it("recognizes authenticated status text only on success", () => {
     expect(cursorStatusAuthenticated(0, "Logged in as user@example.com\n")).toBe(true);
+    expect(cursorStatusAuthenticated(1, "Logged in as user@example.com\n")).toBe(false);
     expect(cursorStatusAuthenticated(0, "✓ Logged in as user@example.com\n")).toBe(true);
     expect(cursorStatusAuthenticated(0, "Authenticated\n")).toBe(true);
     expect(cursorStatusAuthenticated(0, "Account: user@example.com\n")).toBe(true);
   });
 
   it("rejects bare or explicitly empty account text and unknown exit-0 output", () => {
+    expect(cursorStatusAuthenticated(0, "Not logged in\n")).toBe(false);
+    expect(cursorStatusLoggedOut("Not logged in\n")).toBe(true);
     expect(cursorStatusAuthenticated(0, "No account configured\n")).toBe(false);
     expect(cursorStatusAuthenticated(0, "Account: none\n")).toBe(false);
     expect(cursorStatusAuthenticated(0, "Unauthenticated account\n")).toBe(false);
@@ -66,10 +65,6 @@ describe("cursor auth status parsing", () => {
     expect(cursorStatusLoggedOut("No account configured\n")).toBe(true);
     expect(cursorStatusLoggedOut("Account: none\n")).toBe(true);
     expect(cursorStatusLoggedOut("Status OK\n")).toBe(false);
-  });
-
-  it("fails closed on non-zero status probes", () => {
-    expect(cursorStatusAuthenticated(1, "Logged in as user@example.com\n")).toBe(false);
   });
 
   it("does not persist an account principal from unrecognized status output", async () => {
@@ -194,12 +189,7 @@ describe("cursor auth status parsing", () => {
   });
 
   it("reports a probe killed by its OWN budget timer as an unanswered, unknown login state (#363)", async () => {
-    const result = await probeCursorNativeAuth(
-      PROFILE_ENV,
-      undefined,
-      untilAborted(() => ({ code: null, signal: "SIGKILL" })) as never,
-      20,
-    );
+    const result = await probeCursorNativeAuth(PROFILE_ENV, undefined, untilAborted("SIGKILL"), 20);
     expect(result).toEqual({
       kind: "unknown",
       error: "cursor-agent status did not answer within 0.02s (SIGKILL); login state unknown",
@@ -214,7 +204,7 @@ describe("cursor auth status parsing", () => {
     const pending = probeCursorNativeAuth(
       PROFILE_ENV,
       caller.signal,
-      untilAborted(() => ({ code: null, signal: "SIGTERM" })) as never,
+      untilAborted("SIGTERM"),
       60_000,
     );
     caller.abort();
@@ -239,41 +229,58 @@ describe("cursor auth status parsing", () => {
     }
   });
 
-  it("gives an unsupported-JSON text fallback its own budget: only ITS timer makes a timeout (#363)", async () => {
-    const run = async (fallback: "budget" | "outside") => {
-      const calls: string[][] = [];
-      const result = await probeCursorNativeAuth(
-        PROFILE_ENV,
-        undefined,
-        (async (_bin: string, argv: string[], opts: { abortSignal?: AbortSignal }) => {
-          calls.push(argv);
-          if (argv.includes("--format")) {
-            await new Promise((resolve) => setTimeout(resolve, 15)); // most of ITS budget
-            return { code: 2, signal: null, stdout: "", stderr: "unknown option --format" };
-          }
-          if (fallback === "outside")
-            return { code: null, signal: "SIGKILL", stdout: "", stderr: "" };
-          return untilAborted(() => ({ code: null, signal: "SIGKILL" }))(_bin, argv, opts);
-        }) as never,
-        20,
-      );
-      expect(calls).toEqual([
-        ["--disable-auto-update", "status", "--format", "json"],
-        ["--disable-auto-update", "status"],
-      ]);
-      return result;
-    };
-    expect(await run("budget")).toEqual({
-      kind: "unknown",
-      error: "cursor-agent status did not answer within 0.02s (SIGKILL); login state unknown",
-      timedOut: true,
-    });
-    // A retry killed from outside is no timeout, even though both children
-    // together outlasted one budget.
-    const outside = await run("outside");
-    expect(outside).toEqual({ kind: "unknown", error: "cursor-agent status failed (2)" });
-    expect(outside).not.toHaveProperty("timedOut");
-  });
+  it.each(["budget", "outside"])(
+    "gives the legacy status retry a fresh budget (%s)",
+    async (fallback) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const calls: string[][] = [];
+        const signals: (AbortSignal | undefined)[] = [];
+        const pending = probeCursorNativeAuth(
+          PROFILE_ENV,
+          undefined,
+          async (bin, argv, opts) => {
+            calls.push(argv);
+            signals.push(opts?.abortSignal);
+            if (argv.includes("--format")) {
+              await new Promise((resolve) => setTimeout(resolve, 15));
+              return { code: 2, signal: null, stdout: "", stderr: "unknown option --format" };
+            }
+            if (fallback === "outside") {
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              return { code: null, signal: "SIGKILL", stdout: "", stderr: "" };
+            }
+            return untilAborted("SIGKILL")(bin, argv, opts);
+          },
+          20,
+        );
+        await vi.advanceTimersByTimeAsync(15);
+        expect(calls).toEqual([
+          ["--disable-auto-update", "status", "--format", "json"],
+          ["--disable-auto-update", "status"],
+        ]);
+        expect(signals[0]?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(fallback === "outside" ? 10 : 19);
+        expect(signals[1]?.aborted).toBe(false);
+        if (fallback === "outside") {
+          const outside = await pending;
+          expect(outside).toEqual({ kind: "unknown", error: "cursor-agent status failed (2)" });
+          expect(outside).not.toHaveProperty("timedOut");
+        } else {
+          await vi.advanceTimersByTimeAsync(1);
+          expect(signals[1]?.aborted).toBe(true);
+          expect(await pending).toEqual({
+            kind: "unknown",
+            error: "cursor-agent status did not answer within 0.02s (SIGKILL); login state unknown",
+            timedOut: true,
+          });
+        }
+        expect(calls).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("tells the owned timeout, a caller cancel and an outside SIGKILL apart on a real child (#363)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "claudexor-cursor-status-child-"));
@@ -400,73 +407,60 @@ describe("cursor auth status parsing", () => {
     }
   });
 
-  it("bounds and redacts thrown probe errors before returning typed unknown evidence", async () => {
+  it.each(["", " "])("bounds and redacts thrown probe errors (separator %j)", async (separator) => {
     const secret = `sk-${"x".repeat(80)}`;
     const result = await probeCursorNativeAuth(undefined, undefined, async () => {
-      throw new Error(`${secret}${"y".repeat(800)}`);
+      throw new Error(`${secret}${separator}${"y".repeat(800)}`);
     });
-    expect(result.kind).toBe("unknown");
-    if (result.kind !== "unknown") throw new Error("expected unknown observation");
-    expect(result.error?.length).toBeLessThanOrEqual(500);
-    expect(result.error).not.toContain(secret);
+    expect(result).toEqual({
+      kind: "unknown",
+      error: separator ? "[redacted] " + "y".repeat(489) : "[redacted]",
+    });
   });
 });
 
 describe("cursor model inventory parsing", () => {
-  it("parses cursor-agent model list output into typed model ids", () => {
-    expect(
-      parseCursorModelList(
-        "Available models\n\nWarning: API route - reconnecting\ngpt-5.5-extra-high - GPT-5.5 1M Extra High\ngpt-5.5-xhigh-1M - GPT-5.5 1M XHigh\nmeta-llama/llama_3.1-70b - Llama 3.1 70B\norg:model:v2 - Vendor Model V2\ngemini-3.1-pro - Gemini 3.1 Pro\n2026-06-29T17:00:00Z - log line\n\nTip: use --model <id>\n",
-      ),
-    ).toEqual([
-      {
-        id: "gpt-5.5-extra-high",
-        label: "GPT-5.5 1M Extra High",
-        context_window: null,
-        routes: null,
-      },
-      { id: "gpt-5.5-xhigh-1M", label: "GPT-5.5 1M XHigh", context_window: null, routes: null },
-      {
-        id: "meta-llama/llama_3.1-70b",
-        label: "Llama 3.1 70B",
-        context_window: null,
-        routes: null,
-      },
-      { id: "org:model:v2", label: "Vendor Model V2", context_window: null, routes: null },
-      { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro", context_window: null, routes: null },
-    ]);
-  });
-
-  it("accepts uppercase and numeric Cursor model ids without accepting timestamp logs", () => {
-    expect(
-      parseCursorModelList(
-        ["GPT-4 - GPT 4", "O1 - O1", "1234 - Numeric", "2026-06-29T17:00:00Z - log line"].join(
-          "\n",
-        ),
-      ),
-    ).toEqual([
-      { id: "GPT-4", label: "GPT 4", context_window: null, routes: null },
-      { id: "O1", label: "O1", context_window: null, routes: null },
-      { id: "1234", label: "Numeric", context_window: null, routes: null },
-    ]);
+  it.each([
+    [
+      "with header",
+      "Available models\n\nWarning: API route - reconnecting\ngpt-5.5-extra-high - GPT-5.5 1M Extra High\ngpt-5.5-xhigh-1M - GPT-5.5 1M XHigh\nmeta-llama/llama_3.1-70b - Llama 3.1 70B\norg:model:v2 - Vendor Model V2\ngemini-3.1-pro - Gemini 3.1 Pro\n2026-06-29T17:00:00Z - log line\n\nTip: use --model <id>\n",
+      [
+        ["gpt-5.5-extra-high", "GPT-5.5 1M Extra High"],
+        ["gpt-5.5-xhigh-1M", "GPT-5.5 1M XHigh"],
+        ["meta-llama/llama_3.1-70b", "Llama 3.1 70B"],
+        ["org:model:v2", "Vendor Model V2"],
+        ["gemini-3.1-pro", "Gemini 3.1 Pro"],
+      ],
+    ],
+    [
+      "without header",
+      ["GPT-4 - GPT 4", "O1 - O1", "1234 - Numeric", "2026-06-29T17:00:00Z - log line"].join("\n"),
+      [
+        ["GPT-4", "GPT 4"],
+        ["O1", "O1"],
+        ["1234", "Numeric"],
+      ],
+    ],
+  ] as const)("parses model ids and ignores timestamped log lines (%s)", (_name, output, rows) => {
+    expect(parseCursorModelList(output)).toEqual(
+      rows.map(([id, label]) => ({ id, label, context_window: null, routes: null })),
+    );
   });
 });
 
 describe("cursor API-key smoke parsing", () => {
   it("requires the final stream-json assistant/result reply to equal exactly OK", () => {
-    expect(
-      cursorApiSmokePassed(
-        0,
-        [
-          JSON.stringify({ type: "system", apiKeySource: "env" }),
-          JSON.stringify({
-            type: "assistant",
-            message: { content: [{ type: "text", text: "thinking OK is required" }] },
-          }),
-          JSON.stringify({ type: "result", result: "OK" }),
-        ].join("\n"),
-      ),
-    ).toBe(true);
+    const env = JSON.stringify({ type: "system", apiKeySource: "env" });
+    const output = [
+      env,
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "thinking OK is required" }] },
+      }),
+      JSON.stringify({ type: "result", result: "OK" }),
+    ].join("\n");
+    expect(cursorApiSmokeFinalText(output)).toBe("OK");
+    expect(cursorApiSmokePassed(0, output)).toBe(true);
     expect(
       cursorApiSmokePassed(
         0,
@@ -477,6 +471,7 @@ describe("cursor API-key smoke parsing", () => {
       ),
     ).toBe(false);
     expect(cursorApiSmokePassed(0, "log: OK\n")).toBe(false);
+    expect(cursorApiSmokePassed(0, `${env}\nlog: OK\n`)).toBe(false);
     expect(
       cursorApiSmokePassed(
         1,
@@ -488,7 +483,7 @@ describe("cursor API-key smoke parsing", () => {
     ).toBe(false);
   });
 
-  it("extracts the last assistant text before falling back to result text", () => {
+  it("takes the last nonempty assistant text and trims it", () => {
     expect(
       cursorApiSmokeFinalText(
         [
@@ -582,7 +577,6 @@ describe("cursor API-key smoke parsing", () => {
 
   it("does not accept a Cursor API-key smoke that lacks env-key route proof", async () => {
     const result = await smokeIsolatedApiKey("cursor-key", {
-      cleanupBase: async () => {},
       runCapture: async () => ({
         code: 0,
         signal: null,
@@ -597,98 +591,25 @@ describe("cursor API-key smoke parsing", () => {
 });
 
 describe("selectCursorAuthRoute", () => {
-  it("keeps non-scoped auto on the native route when both auth sources exist", () => {
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "auto",
-        hasKey: true,
-        apiKeyReady: true,
-        nativeAuthed: true,
-        scopedHome: false,
-      }),
-    ).toBe("local_session");
-  });
-
-  it("keeps scoped auto native-first when both auth sources exist", () => {
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "auto",
-        hasKey: true,
-        apiKeyReady: true,
-        nativeAuthed: true,
-        scopedHome: true,
-      }),
-    ).toBe("local_session");
-  });
-
-  it("does not route through a key string that was not smoke-proven", () => {
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "auto",
-        hasKey: true,
-        apiKeyReady: false,
-        nativeAuthed: true,
-        scopedHome: true,
-      }),
-    ).toBe("local_session");
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "auto",
-        hasKey: true,
-        apiKeyReady: false,
-        nativeAuthed: false,
-        scopedHome: true,
-      }),
-    ).toBe("unavailable");
-  });
-
-  it("honors explicit subscription when native auth is available", () => {
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "subscription",
-        hasKey: true,
-        apiKeyReady: true,
-        nativeAuthed: true,
-        scopedHome: true,
-      }),
-    ).toBe("local_session");
-  });
-
-  it("does not silently fall back from explicit subscription to api_key", () => {
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "subscription",
-        hasKey: true,
-        apiKeyReady: true,
-        nativeAuthed: false,
-        scopedHome: true,
-      }),
-    ).toBe("unavailable");
-  });
-
-  it("fails closed for explicit api_key when only native auth is available", () => {
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "api_key",
-        hasKey: false,
-        apiKeyReady: false,
-        nativeAuthed: true,
-        scopedHome: true,
-      }),
-    ).toBe("unavailable");
-  });
-
-  it("fails closed when no auth source exists", () => {
-    expect(
-      selectCursorAuthRoute({
-        authPreference: "auto",
-        hasKey: false,
-        apiKeyReady: false,
-        nativeAuthed: false,
-        scopedHome: false,
-      }),
-    ).toBe("unavailable");
-  });
+  it.each([
+    ["auto", true, true, true, false, "local_session"],
+    ["auto", true, true, true, true, "local_session"],
+    ["auto", true, false, true, true, "local_session"],
+    ["auto", true, false, false, true, "unavailable"],
+    ["subscription", true, true, true, true, "local_session"],
+    ["subscription", true, true, false, true, "unavailable"],
+    ["api_key", false, false, true, true, "unavailable"],
+    ["auto", false, false, false, false, "unavailable"],
+    ["api_key", true, true, true, true, "api_key"],
+    ["auto", true, true, false, true, "api_key"],
+  ] as const)(
+    "%s with key=%s, verified=%s, signed in=%s, scoped=%s selects %s",
+    (authPreference, hasKey, apiKeyReady, nativeAuthed, scopedHome, expected) => {
+      expect(
+        selectCursorAuthRoute({ authPreference, hasKey, apiKeyReady, nativeAuthed, scopedHome }),
+      ).toBe(expected);
+    },
+  );
 
   it("discloses every auto API-key fallback", () => {
     expect(
@@ -823,67 +744,44 @@ describe("cursor adapter auth route wiring", () => {
     expect(events[0]?.type).toBe("completed");
   });
 
-  it("discover never probes the host login: the key is the only default source (D-U3)", async () => {
-    let nativeProbes = 0;
+  it("reports advisory model discovery and only the default API key without probing the host", async () => {
+    const nativeAuthOk = vi.fn(async () => nativeProbe(true));
+    const listCursorModels = vi.fn(async () => []);
+    const smokeIsolatedApiKey = vi.fn(async () => ({ ok: true, detail: "ok" }));
     const adapter = createCursorAdapter({
       detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => {
-        nativeProbes += 1;
-        return nativeProbe(true);
-      },
       cursorApiKey: () => "cursor-key",
-      listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
+      nativeAuthOk,
+      listCursorModels,
+      smokeIsolatedApiKey,
     });
-
-    await expect(adapter.discover()).resolves.toMatchObject({
+    const manifest = await adapter.discover();
+    expect(manifest).toMatchObject({
       capability_profile: { auth: { preferred_source: "api_key_env" } },
       auth_modes: ["api_key"],
     });
-    expect(nativeProbes).toBe(0);
-  });
-
-  it("declares its model list advisory: --list-models proves presence, never absence (INV-104)", async () => {
-    const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(false),
-      cursorApiKey: () => "cursor-key",
-      listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    const manifest = await adapter.discover();
+    expect(nativeAuthOk).not.toHaveBeenCalled();
+    expect(listCursorModels).not.toHaveBeenCalled();
+    expect(smokeIsolatedApiKey).not.toHaveBeenCalled();
     expect(manifest.capabilities.model_inventory_absence).toBe("advisory");
-    // Every route: the fail-soft menu answers for API-key and native alike.
     expect(manifest.capabilities.model_inventory_routes).toBeUndefined();
     expect(typeof adapter.models).toBe("function");
   });
 
-  it("reuses a successful API-key smoke across repeated scoped runs", async () => {
-    let smokeCalls = 0;
+  function scopedRuns(ttl?: number) {
+    let now = 1000;
+    const smoke = vi.fn(async () => ({ ok: true, detail: "ok" }));
+    const launched: string[] = [];
     const adapter = createCursorAdapter({
       detectVersion: async () => "cursor-test",
       nativeAuthOk: async () => nativeProbe(false),
       cursorApiKey: () => "cursor-key",
       listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => {
-        smokeCalls += 1;
-        return { ok: true, detail: "ok" };
-      },
+      smokeIsolatedApiKey: smoke,
+      ...(ttl === undefined ? {} : { apiSmokeCacheTtlMs: ttl }),
+      nowMs: () => now,
       runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
+        launched.push(opts.spec.session_id);
         yield {
           type: "completed",
           session_id: opts.spec.session_id,
@@ -891,102 +789,41 @@ describe("cursor adapter auth route wiring", () => {
         };
       },
     });
-
-    const collect = async (session_id: string): Promise<HarnessEvent[]> => {
+    async function run(session_id: string, elapsed = 0) {
+      now += elapsed;
       const events: HarnessEvent[] = [];
       for await (const ev of adapter.run(spec({ session_id, env: { HOME: "/tmp/scoped-home" } })))
         events.push(ev);
-      return events;
-    };
-    const hasReadinessDisclosure = (events: HarnessEvent[]): boolean =>
-      events.some((ev) => {
-        const payload =
-          typeof ev.payload === "object" && ev.payload !== null
-            ? (ev.payload as Record<string, unknown>)
-            : {};
-        return ev.type === "message" && payload.reason === "readiness_preferred";
-      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "message",
+          payload: expect.objectContaining({ reason: "readiness_preferred" }),
+        }),
+      );
+      expect(events.filter((event) => event.type === "error")).toEqual([]);
+      expect(events.at(-1)?.type).toBe("completed");
+    }
+    return { smoke, launched, run };
+  }
 
-    expect(hasReadinessDisclosure(await collect("s-one"))).toBe(true);
-    expect(hasReadinessDisclosure(await collect("s-two"))).toBe(true);
-    expect(smokeCalls).toBe(1);
-  });
-
-  it("keeps a smoke-proven API-key route stable across a long sequential panel", async () => {
-    let now = 1_000;
-    let smokeCalls = 0;
-    const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(false),
-      cursorApiKey: () => "cursor-key",
-      listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => {
-        smokeCalls += 1;
-        return { ok: true, detail: "ok" };
-      },
-      nowMs: () => now,
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-
-    const collect = async (session_id: string): Promise<void> => {
-      for await (const _ev of adapter.run(
-        spec({ session_id, env: { HOME: "/tmp/scoped-home" } }),
-      )) {
-        // drain
-      }
-    };
-
-    await collect("s-one");
-    now += 45 * 60_000;
-    await collect("s-two");
-
-    expect(smokeCalls).toBe(1);
+  it("retains a successful API-key smoke across scoped runs and a 45-minute panel", async () => {
+    const { smoke, launched, run } = scopedRuns();
+    await run("s-one");
+    await run("s-two");
+    expect(smoke).toHaveBeenCalledTimes(1);
+    await run("s-three", 45 * 60_000);
+    expect(smoke).toHaveBeenCalledTimes(1);
+    expect(launched).toEqual(["s-one", "s-two", "s-three"]);
   });
 
   it("re-smokes a cached API key after the smoke cache TTL expires", async () => {
-    let now = 1_000;
-    let smokeCalls = 0;
-    const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(false),
-      cursorApiKey: () => "cursor-key",
-      listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => {
-        smokeCalls += 1;
-        return { ok: true, detail: "ok" };
-      },
-      apiSmokeCacheTtlMs: 100,
-      nowMs: () => now,
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-
-    const collect = async (session_id: string): Promise<void> => {
-      for await (const _ev of adapter.run(
-        spec({ session_id, env: { HOME: "/tmp/scoped-home" } }),
-      )) {
-        // drain
-      }
-    };
-
-    await collect("s-one");
-    now = 1_099;
-    await collect("s-two");
-    now = 1_101;
-    await collect("s-three");
-
-    expect(smokeCalls).toBe(2);
+    const { smoke, launched, run } = scopedRuns(100);
+    await run("s-one");
+    await run("s-two", 99);
+    expect(smoke).toHaveBeenCalledTimes(1);
+    await run("s-three", 2);
+    expect(smoke).toHaveBeenCalledTimes(2);
+    expect(launched).toEqual(["s-one", "s-two", "s-three"]);
   });
 
   it("caches failed API-key smoke briefly to avoid repeated stale-key probes", async () => {
@@ -1004,21 +841,15 @@ describe("cursor adapter auth route wiring", () => {
       apiSmokeCacheTtlMs: 10_000,
       apiSmokeFailureCacheTtlMs: 100,
       nowMs: () => now,
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
     });
-
-    await adapter.doctor({ cwd: "/repo" });
-    now = 1_099;
-    await adapter.doctor({ cwd: "/repo" });
-    now = 1_101;
-    await adapter.doctor({ cwd: "/repo" });
-
+    const check = async () =>
+      expect((await adapter.doctor({ cwd: "/repo" })).status).toBe("degraded");
+    await check();
+    now = 1099;
+    await check();
+    expect(smokeCalls).toBe(1);
+    now = 1101;
+    await check();
     expect(smokeCalls).toBe(2);
   });
 
@@ -1028,20 +859,12 @@ describe("cursor adapter auth route wiring", () => {
       detectVersion: async () => "cursor-test",
       nativeAuthOk: async () => nativeProbe(false),
       cursorApiKey: () => "cursor-key",
-      listCursorModels: async () => [],
       smokeIsolatedApiKey: async () => {
         smokeCalls += 1;
         return { ok: smokeCalls !== 2, detail: `smoke-${smokeCalls}` };
       },
       apiSmokeCacheTtlMs: 60_000,
       apiSmokeFailureCacheTtlMs: 60_000,
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
     });
 
     const cached = await adapter.doctor({ cwd: "/repo", authPreference: "api_key" });
@@ -1054,24 +877,17 @@ describe("cursor adapter auth route wiring", () => {
     expect(smokeCalls).toBe(2);
   });
 
-  it("scrubs Cursor API-key env from discover and doctor native auth probes", async () => {
+  it("probes only a file store and removes both key overrides from the native environment", async () => {
     const probedEnvs: Array<Record<string, string | null | undefined> | undefined> = [];
     const adapter = createCursorAdapter({
       detectVersion: async () => "cursor-test",
       nativeAuthOk: async (env) => {
-        probedEnvs.push(env);
+        probedEnvs.push(structuredClone(env));
         return nativeProbe(false);
       },
       cursorApiKey: () => "cursor-key",
       listCursorModels: async () => [],
       smokeIsolatedApiKey: async () => ({ ok: false, detail: "stale key" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
     });
 
     await adapter.discover();
@@ -1081,11 +897,20 @@ describe("cursor adapter auth route wiring", () => {
     // all — there is nothing for a probe env to leak.
     expect(probedEnvs).toHaveLength(0);
 
-    const fileStoreEnv = { HOME: "/tmp/row-home", AGENT_CLI_CREDENTIAL_STORE: "file" };
+    const fileStoreEnv = {
+      HOME: "/tmp/row-home",
+      AGENT_CLI_CREDENTIAL_STORE: "file",
+      CURSOR_API_KEY: "scoped",
+      CLAUDEXOR_CURSOR_API_KEY: "other",
+    };
     await adapter.doctor({ cwd: "/repo", env: fileStoreEnv });
-    expect(probedEnvs).toHaveLength(1);
-    expect(probedEnvs.every((env) => env?.["CURSOR_API_KEY"] === null)).toBe(true);
-    expect(probedEnvs.every((env) => env?.["CLAUDEXOR_CURSOR_API_KEY"] === null)).toBe(true);
+    expect(probedEnvs).toEqual([
+      expect.objectContaining({
+        HOME: "/tmp/row-home",
+        CURSOR_API_KEY: null,
+        CLAUDEXOR_CURSOR_API_KEY: null,
+      }),
+    ]);
   });
 
   it("the default Accounts receipt has NO host identity; a file-store env carries its row's identity (D-U3)", async () => {
@@ -1105,9 +930,13 @@ describe("cursor adapter auth route wiring", () => {
     // The host Keychain login is never probed: no identity, no native source.
     expect(nativeStatusCalls).toBe(0);
     expect(receipt.identity).toBeNull();
-    expect(
-      receipt.report.auth_sources.find((source) => source.source === "native_session"),
-    ).toMatchObject({ availability: "unavailable", verification: "not_run" });
+    const native = receipt.report.auth_sources.find((source) => source.source === "native_session");
+    expect(native).toMatchObject({ availability: "unavailable", verification: "not_run" });
+    expect(native?.detail).toContain("claudexor auth login cursor");
+    expect(receipt.report.reasons).toContainEqual(
+      expect.stringContaining("claudexor auth login cursor"),
+    );
+    expect(JSON.stringify(receipt.report)).not.toMatch(/\bcursor-agent\s+login\b/i);
 
     // A row's file-store env proves ITS identity through the same receipt.
     const rowReceipt = await adapter.doctorForAccounts!({
@@ -1131,18 +960,10 @@ describe("cursor adapter auth route wiring", () => {
         probedEnvs.push(env);
         return nativeProbe(false);
       },
-      cursorApiKey: (env) => env?.["CURSOR_API_KEY"] ?? null,
       listCursorModels: async () => [],
       smokeIsolatedApiKey: async (key) => {
         smokedKeys.push(key ?? "");
         return { ok: key === "scoped-key", detail: "ok" };
-      },
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
       },
     });
 
@@ -1153,9 +974,9 @@ describe("cursor adapter auth route wiring", () => {
         env: { HOME: "/tmp/scoped-home", CURSOR_API_KEY: "scoped-key" },
       });
 
+      expect(smokedKeys).toEqual(["scoped-key"]);
       expect(report.status).toBe("ok");
       expect(report.enabled_intents).toContain("implement");
-      expect(smokedKeys).toEqual(["scoped-key"]);
       expect(probedEnvs).toHaveLength(0);
     } finally {
       if (previousHostKey === undefined) delete process.env.CURSOR_API_KEY;
@@ -1173,13 +994,6 @@ describe("cursor adapter auth route wiring", () => {
       smokeIsolatedApiKey: async () => {
         smokeCalls += 1;
         return { ok: true, detail: "would spend" };
-      },
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
       },
     });
 
@@ -1233,7 +1047,7 @@ describe("cursor adapter auth route wiring", () => {
     },
   ])(
     "normalizes native readiness for $name",
-    async ({ probe, availability, verification, status }) => {
+    async ({ name, probe, availability, verification, status }) => {
       let keyReads = 0;
       let observedSignal: AbortSignal | undefined;
       const adapter = createCursorAdapter({
@@ -1248,13 +1062,6 @@ describe("cursor adapter auth route wiring", () => {
         },
         listCursorModels: async () => [],
         smokeIsolatedApiKey: async () => ({ ok: true, detail: "must not run" }),
-        runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-          yield {
-            type: "completed",
-            session_id: opts.spec.session_id,
-            ts: "2026-01-01T00:00:00.000Z",
-          };
-        },
       });
       const controller = new AbortController();
       const report = await adapter.doctor({
@@ -1271,92 +1078,81 @@ describe("cursor adapter auth route wiring", () => {
       expect(report.auth_sources).toEqual([
         expect.objectContaining({ source: "native_session", availability, verification }),
       ]);
+      if (name === "logged out") {
+        expect(report.reasons).toContainEqual(
+          expect.stringContaining("claudexor auth login cursor"),
+        );
+        expect(JSON.stringify(report)).not.toMatch(/\bcursor-agent\s+login\b/i);
+      }
     },
   );
 
-  it("does not spawn cursor-agent when only an unproven API key route exists", async () => {
-    let spawned = false;
+  it.each([
+    {
+      key: "stale-key",
+      env: { HOME: "/tmp/scoped-home" },
+      reason: /^scoped Cursor HOME requires .*smoke-proven Cursor API key fallback$/,
+    },
+    {
+      key: null,
+      env: undefined,
+      reason: "Cursor requires either a native session or a smoke-proven Cursor API key fallback",
+    },
+  ])("refuses an unavailable route before spawning (key $key)", async ({ key, env, reason }) => {
+    const smokes: (string | null)[] = [];
+    const launch = vi.fn();
     const adapter = createCursorAdapter({
       detectVersion: async () => "cursor-test",
       nativeAuthOk: async () => nativeProbe(false),
-      cursorApiKey: () => "stale-key",
+      cursorApiKey: () => key,
       listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => ({ ok: false, detail: "smoke failed" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        spawned = true;
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
+      smokeIsolatedApiKey: async (value) => {
+        smokes.push(value);
+        return { ok: false, detail: key ? "smoke failed" : "no key" };
+      },
+      runCliHarness: async function* () {
+        launch();
       },
     });
-
     const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(spec({ env: { HOME: "/tmp/scoped-home" } })))
-      events.push(ev);
-
-    expect(spawned).toBe(false);
-    expect(events).toHaveLength(2);
-    expect(events[0]?.type).toBe("error");
-    expect(events[0]?.error).toContain("smoke-proven Cursor API key fallback");
-    expect(events[1]?.type).toBe("completed");
+    for await (const ev of adapter.run(env ? spec({ env }) : spec())) events.push(ev);
+    expect(smokes).toEqual(key ? [key] : []);
+    expect(launch).not.toHaveBeenCalled();
+    expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
+    expect(events[0]?.error).toMatch(reason);
   });
 
-  it("fails closed without spawning cursor-agent when no auth route is available", async () => {
-    let spawned = false;
+  it("reads the default model inventory after a successful key check", async () => {
+    const calls: unknown[] = [];
+    const nativeAuthOk = vi.fn(async () => nativeProbe(true));
     const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(false),
-      cursorApiKey: () => null,
-      listCursorModels: async () => [],
-      smokeIsolatedApiKey: async () => ({ ok: false, detail: "no key" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        spawned = true;
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-
-    const events: HarnessEvent[] = [];
-    for await (const ev of adapter.run(spec())) events.push(ev);
-
-    expect(spawned).toBe(false);
-    expect(events).toHaveLength(2);
-    expect(events[0]?.type).toBe("error");
-    expect(events[0]?.error).toContain(
-      "Cursor requires either a native session or a smoke-proven Cursor API key fallback",
-    );
-    expect(events[1]?.type).toBe("completed");
-  });
-
-  it("exposes the cursor model inventory producer", async () => {
-    const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(true),
+      nativeAuthOk,
       cursorApiKey: () => "cursor-key",
-      listCursorModels: async () => [
-        {
-          id: "gpt-5.5-extra-high",
-          label: "GPT-5.5 1M Extra High",
-          context_window: null,
-          routes: null,
-        },
-      ],
-      smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
+      listCursorModels: async (env, cwd) => {
+        calls.push(["list", env?.CURSOR_API_KEY, cwd]);
+        return [
+          { id: "api-model", label: "API Model", context_window: null, routes: null },
+          {
+            id: "gpt-5.5-extra-high",
+            label: "GPT-5.5 1M Extra High",
+            context_window: null,
+            routes: null,
+          },
+        ];
+      },
+      smokeIsolatedApiKey: async (key) => {
+        calls.push(["smoke", key]);
+        return { ok: true, detail: "ok" };
       },
     });
-
-    await expect(adapter.models?.({ cwd: "/repo" })).resolves.toEqual([
+    const models = await adapter.models?.({ cwd: "/repo" });
+    expect(nativeAuthOk).not.toHaveBeenCalled();
+    expect(calls).toEqual([
+      ["smoke", "cursor-key"],
+      ["list", "cursor-key", "/repo"],
+    ]);
+    expect(models).toEqual([
+      { id: "api-model", label: "API Model", context_window: null, routes: null },
       {
         id: "gpt-5.5-extra-high",
         label: "GPT-5.5 1M Extra High",
@@ -1366,98 +1162,30 @@ describe("cursor adapter auth route wiring", () => {
     ]);
   });
 
-  it("prefers a file-store env's native model inventory over an available key string (D-U3)", async () => {
-    let smokeCalls = 0;
-    const modelEnvs: Array<Record<string, string | null | undefined> | undefined> = [];
+  it("still reads the default catalog after an unsuccessful key check", async () => {
+    const calls: unknown[] = [];
     const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(true),
-      cursorApiKey: () => "stale-key",
-      listCursorModels: async (env) => {
-        modelEnvs.push(env);
-        return [{ id: "native-model", label: "Native Model", context_window: null, routes: null }];
-      },
-      smokeIsolatedApiKey: async () => {
-        smokeCalls += 1;
-        return { ok: true, detail: "ok" };
-      },
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-
-    await expect(
-      adapter.models?.({
-        cwd: "/repo",
-        env: { HOME: "/tmp/row-home", AGENT_CLI_CREDENTIAL_STORE: "file" },
-        authPreference: "auto",
-      }),
-    ).resolves.toEqual([
-      { id: "native-model", label: "Native Model", context_window: null, routes: null },
-    ]);
-    expect(modelEnvs).toHaveLength(1);
-    expect(modelEnvs[0]?.["CURSOR_API_KEY"]).toBeNull();
-    expect(smokeCalls).toBe(0);
-  });
-
-  it("uses API-key model inventory only after the key route is smoke-proven", async () => {
-    const modelEnvs: Array<Record<string, string | null | undefined> | undefined> = [];
-    const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(false),
-      cursorApiKey: () => "cursor-key",
-      listCursorModels: async (env) => {
-        modelEnvs.push(env);
-        return [{ id: "api-model", label: "API Model", context_window: null, routes: null }];
-      },
-      smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-
-    await expect(adapter.models?.({ cwd: "/repo" })).resolves.toEqual([
-      { id: "api-model", label: "API Model", context_window: null, routes: null },
-    ]);
-    expect(modelEnvs).toHaveLength(1);
-    expect(modelEnvs[0]?.["CURSOR_API_KEY"]).toBe("cursor-key");
-  });
-
-  it("still exposes Cursor model inventory when auth readiness is unavailable", async () => {
-    const modelEnvs: Array<Record<string, string | null | undefined> | undefined> = [];
-    const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
       nativeAuthOk: async () => nativeProbe(false),
       cursorApiKey: () => "stale-key",
-      listCursorModels: async (env) => {
-        modelEnvs.push(env);
-        return env?.["CURSOR_API_KEY"] === "stale-key"
+      listCursorModels: async (env, cwd) => {
+        calls.push(["list", env?.CURSOR_API_KEY, cwd]);
+        return env?.CURSOR_API_KEY === "stale-key"
           ? [{ id: "catalog-model", label: "Catalog Model", context_window: null, routes: null }]
           : [];
       },
-      smokeIsolatedApiKey: async () => ({ ok: false, detail: "smoke failed" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
+      smokeIsolatedApiKey: async (key) => {
+        calls.push(["smoke", key]);
+        return { ok: false, detail: "smoke failed" };
       },
     });
-
-    await expect(adapter.models?.({ cwd: "/repo" })).resolves.toEqual([
+    const models = await adapter.models?.({ cwd: "/repo" });
+    expect(calls).toEqual([
+      ["smoke", "stale-key"],
+      ["list", "stale-key", "/repo"],
+    ]);
+    expect(models).toEqual([
       { id: "catalog-model", label: "Catalog Model", context_window: null, routes: null },
     ]);
-    expect(modelEnvs).toHaveLength(1);
-    expect(modelEnvs[0]?.["CURSOR_API_KEY"]).toBe("stale-key");
   });
 
   it("does not use clean catalog fallback for scoped route model validation", async () => {
@@ -1467,7 +1195,7 @@ describe("cursor adapter auth route wiring", () => {
       nativeAuthOk: async () => nativeProbe(true),
       cursorApiKey: () => "cursor-key",
       listCursorModels: async (env) => {
-        modelEnvs.push(env);
+        modelEnvs.push(structuredClone(env));
         if (env?.["CURSOR_API_KEY"] === "cursor-key" && !env?.["HOME"])
           return [
             { id: "catalog-model", label: "Catalog Model", context_window: null, routes: null },
@@ -1475,13 +1203,6 @@ describe("cursor adapter auth route wiring", () => {
         return [];
       },
       smokeIsolatedApiKey: async () => ({ ok: false, detail: "smoke failed" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
     });
 
     await expect(
@@ -1503,17 +1224,10 @@ describe("cursor adapter auth route wiring", () => {
       nativeAuthOk: async () => nativeProbe(true),
       cursorApiKey: () => "available-but-forbidden-key",
       listCursorModels: async (env) => {
-        modelEnvs.push(env);
+        modelEnvs.push(structuredClone(env));
         return [];
       },
       smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
     });
 
     await expect(
@@ -1540,7 +1254,7 @@ describe("cursor adapter auth route wiring", () => {
       nativeAuthOk: async () => nativeProbe(true),
       cursorApiKey: () => "cursor-key",
       listCursorModels: async (env) => {
-        modelEnvs.push(env);
+        modelEnvs.push(structuredClone(env));
         return env?.["CURSOR_API_KEY"] === "cursor-key"
           ? [
               {
@@ -1563,13 +1277,6 @@ describe("cursor adapter auth route wiring", () => {
         smokeCalls += 1;
         return { ok: true, detail: "ok" };
       },
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        yield {
-          type: "completed",
-          session_id: opts.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
     });
 
     await expect(
@@ -1589,6 +1296,7 @@ describe("cursor adapter auth route wiring", () => {
     expect(smokeCalls).toBe(0);
     expect(modelEnvs).toHaveLength(1);
     expect(modelEnvs[0]?.["CURSOR_API_KEY"]).toBeNull();
+    expect(modelEnvs[0]?.HOME).toBe("/tmp/scoped-home");
   });
 });
 
@@ -1652,41 +1360,12 @@ describe("cursor credential-profile doctor probe (INV-135)", () => {
   });
 });
 
-describe("doctor remedies never name a bare vendor login (INV-067, v3.0.3 wave 3)", () => {
-  it("the source carries no bare cursor-agent login remedy string", () => {
-    // The doctor reason strings are static: pin the INV-067 rule at the
-    // source level so a future edit cannot reintroduce the bare vendor
-    // command an agent would copy into the wrong store.
-    const source = ["index.ts", "doctor.ts"]
-      .map((file) => readFileSync(join(import.meta.dirname, file), "utf8"))
-      .join("\n");
-    const remedies = source
-      .split("\n")
-      .filter((line) => /not authenticated|not ready|not logged in/.test(line));
-    expect(remedies.length).toBeGreaterThan(0);
-    for (const line of remedies) {
-      expect(line).not.toMatch(/\(cursor-agent login/);
-      expect(line).not.toMatch(/run `cursor-agent login`/);
-    }
-  });
-});
-
 describe("models() under a pinned credential profile (INV-135 x INV-104)", () => {
   // A real directory UNDER a Claudexor-owned root: the locator is canonicalized
   // and containment-checked, so a synthetic path would refuse for the wrong
   // reason and hide the regression this pins.
-  const configRoot = mkdtempSync(join(tmpdir(), "cursor-pinned-root-"));
-  const profileHome = join(configRoot, "profiles", "cursor-valentine");
+  const profileHome = join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles", "cursor-valentine");
   mkdirSync(profileHome, { recursive: true });
-  const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-  beforeAll(() => {
-    process.env.CLAUDEXOR_CONFIG_DIR = configRoot;
-  });
-  afterAll(() => {
-    if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-    else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    rmSync(configRoot, { recursive: true, force: true });
-  }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
   const fileStoreProfile = {
     profile_id: "valentine",
     harness_id: "cursor",
@@ -1747,15 +1426,25 @@ describe("models() under a pinned credential profile (INV-135 x INV-104)", () =>
     expect(env["CURSOR_API_KEY"]).toBeNull();
   });
 
-  it("returns an empty list rather than another account's when the profile refuses", async () => {
+  it("returns an empty list after the pinned profile refuses without consulting the default account", async () => {
+    const probes: unknown[] = [];
+    const cursorApiKey = vi.fn(() => "default-account-key");
+    const listCursorModels = vi.fn(async () => [
+      { id: "leaked-from-default", label: "Leaked", context_window: null, routes: null },
+    ]);
+    const smokeIsolatedApiKey = vi.fn(async () => ({ ok: true, detail: "ok" }));
     const adapter = createCursorAdapter({
-      detectVersion: async () => "cursor-test",
-      nativeAuthOk: async () => nativeProbe(false),
-      cursorApiKey: () => "default-account-key",
-      listCursorModels: async () => [
-        { id: "leaked-from-default", label: "Leaked", context_window: null, routes: null },
-      ],
-      smokeIsolatedApiKey: async () => ({ ok: true, detail: "ok" }),
+      nativeAuthOk: async (env) => {
+        probes.push({
+          home: env?.HOME,
+          store: env?.AGENT_CLI_CREDENTIAL_STORE,
+          key: env?.CURSOR_API_KEY,
+        });
+        return nativeProbe(false);
+      },
+      cursorApiKey,
+      listCursorModels,
+      smokeIsolatedApiKey,
     });
 
     const models = await adapter.models?.({
@@ -1765,12 +1454,16 @@ describe("models() under a pinned credential profile (INV-135 x INV-104)", () =>
       credentialProfile: fileStoreProfile,
     });
 
+    expect(probes).toEqual([{ home: realpathSync(profileHome), store: "file", key: null }]);
+    expect(cursorApiKey).not.toHaveBeenCalled();
+    expect(smokeIsolatedApiKey).not.toHaveBeenCalled();
+    expect(listCursorModels).not.toHaveBeenCalled();
     expect(models).toEqual([]);
   });
 });
 
 describe("API smoke observation identity", () => {
-  it("retains A, B, A per-credential entries without hashing secret bytes", async () => {
+  it("keeps an opaque UUID for each credential across A, B, A reads", async () => {
     const { smokeCursorApiKey } = await import("./smoke.js");
     const cache = new Map();
     const smoke = vi.fn(async (_key: string | null) => ({ ok: true, detail: "fixture" }));
@@ -1843,14 +1536,14 @@ describe("per-credential smoke expiry", () => {
     now = 29_999;
     await smokeCursorApiKey(deps, "B");
     await smokeCursorApiKey(deps, "A");
-    expect(smoke).toHaveBeenCalledTimes(2);
+    expect(smoke.mock.calls.map(([key]) => key)).toEqual(["A", "B"]);
     now = 30_001;
     await smokeCursorApiKey(deps, "B");
     await smokeCursorApiKey(deps, "A");
-    expect(smoke).toHaveBeenCalledTimes(3);
+    expect(smoke.mock.calls.map(([key]) => key)).toEqual(["A", "B", "B"]);
     smoke.mockResolvedValueOnce({ ok: false, detail: "fresh refusal" });
     expect((await smokeCursorApiKey(deps, "A", true)).ok).toBe(false);
     expect((await smokeCursorApiKey(deps, "A")).ok).toBe(true);
-    expect(smoke).toHaveBeenCalledTimes(4);
+    expect(smoke.mock.calls.map(([key]) => key)).toEqual(["A", "B", "B", "A"]);
   });
 });

@@ -76,6 +76,10 @@ describe("AGY native permission evidence", () => {
       event({ type: "message", text: diagnostic, final: true }),
       event({}),
     ]);
+    expect(prose).toMatchObject([
+      { type: "message", text: diagnostic, final: true },
+      { type: "completed" },
+    ]);
     expect(prose.some((e) => e.permission_denial)).toBe(false);
     const out = await replay([event({ payload: { stderr_tail: diagnostic, exit_code: 0 } })]);
     expect(out[0]).toMatchObject({
@@ -104,7 +108,8 @@ describe("AGY native permission evidence", () => {
       event({ payload: { exit_code: 0 } }),
     ]) {
       const kept = await replay([errored, completed]);
-      expect(kept.at(-1)!.payload?.["vendor_failure"]).toBeUndefined();
+      expect(kept).toMatchObject([{ type: "error", error: "words" }, completed]);
+      expect(kept.at(-1)?.payload?.vendor_failure).toBeUndefined();
     }
     // A later typed final supersedes the earlier failure.
     const superseded = await replay([
@@ -112,7 +117,12 @@ describe("AGY native permission evidence", () => {
       event({ type: "message", text: "answer", final: true }),
       event({ payload: { exit_code: 0, harness_reported_error: true } }),
     ]);
-    expect(superseded.at(-1)!.payload?.["vendor_failure"]).toBeUndefined();
+    expect(superseded).toMatchObject([
+      { type: "message", text: "answer", final: true },
+      { type: "completed", payload: { exit_code: 0 } },
+    ]);
+    expect(superseded.at(-1)?.payload?.vendor_failure).toBeUndefined();
+    expect(superseded.at(-1)?.payload?.harness_reported_error).toBeUndefined();
   });
 
   it("a stream without its terminal result is one honest error; aborted or already-failed tries get none", async () => {
@@ -127,10 +137,8 @@ describe("AGY native permission evidence", () => {
       [fragment, event({ type: "error", error: "exited 1" }), event({ payload: { exit_code: 1 } })],
       [event({ type: "message", text: "final", final: true }), event({})],
     ]) {
-      const kept = await replay(ended);
-      expect(
-        kept.filter((e) => e.type === "error" && e.error?.includes("terminal result")),
-      ).toHaveLength(0);
+      const expected = structuredClone(ended);
+      expect(await replay(ended)).toEqual(expected);
     }
   });
 
@@ -185,21 +193,24 @@ describe("AGY native permission evidence", () => {
       source: "agy_result_denied_actions",
     });
   });
-  it("does not fabricate a successful read or file change from DONE without output", () => {
-    const out = parseAgyEvent(
-      {
-        event: "step_update",
-        step_update: {
-          step_type: "tool",
-          state: "DONE",
-          tool_info: { name: "view_file", parameters: { TargetFile: "/fixture/input.md" } },
+  it.each(["view_file", "write_to_file"])(
+    "keeps DONE without output unconfirmed for %s",
+    (name) => {
+      const out = parseAgyEvent(
+        {
+          event: "step_update",
+          step_update: {
+            step_type: "tool",
+            state: "DONE",
+            tool_info: { name, parameters: { TargetFile: "/fixture/input.md" } },
+          },
         },
-      },
-      "test",
-    )!;
-    expect(out).toMatchObject([{ type: "status", payload: { native_tool_state: "DONE" } }]);
-    expect(out.some((e) => e.type === "tool_result" || e.type === "file_change")).toBe(false);
-  });
+        "test",
+      )!;
+      expect(out).toMatchObject([{ type: "status", payload: { native_tool_state: "DONE" } }]);
+      expect(out.some((e) => e.type === "tool_result" || e.type === "file_change")).toBe(false);
+    },
+  );
   it("keeps DONE with actual read/write output as successful tool evidence", () => {
     for (const name of ["view_file", "write_to_file"]) {
       const out = parseAgyEvent(
@@ -249,6 +260,7 @@ describe("AGY native permission evidence", () => {
     expect(errors[0]!.error).not.toContain("cause unknown");
 
     const withoutDenial = await replay([...emptySuccess, event({ payload: { exit_code: 0 } })]);
+    expect(withoutDenial.map((e) => e.type)).toEqual(["error", "completed"]);
     const unknownErrors = withoutDenial.filter((e) => e.type === "error");
     expect(unknownErrors).toHaveLength(1);
     expect(unknownErrors[0]!.error).toContain("cause unknown");
@@ -259,7 +271,10 @@ describe("AGY native permission evidence", () => {
       event({ type: "error", error: "downstream failure" }),
       event({ payload: { exit_code: 1 } }),
     ]);
-    expect(afterError.some((e) => e.error?.includes("cause unknown"))).toBe(false);
+    expect(afterError).toMatchObject([
+      { type: "error", error: "downstream failure" },
+      { type: "completed", payload: { exit_code: 1 } },
+    ]);
 
     const completion = createAgyNativeCompletion();
     completion.observeStderr(diagnostic);
@@ -363,14 +378,26 @@ describe("AGY explicit not-retryable record (vendor stderr `AGY_ERROR` line)", (
   it("is read only from stderr of a try that voiced its failure, never from model text", async () => {
     const line = record({ short_error: "x", retryable: false });
     // Model text carrying the same line is answer material, not a vendor record.
-    expect(
-      refusals(
-        await replay([
-          event({ type: "message", text: line, final: true }),
-          event({ payload: { exit_code: 0 } }),
-        ]),
-      ),
-    ).toEqual([]);
+    const answer = await replay([
+      event({ type: "message", text: line, final: true }),
+      event({ payload: { exit_code: 0 } }),
+    ]);
+    expect(answer).toMatchObject([
+      { type: "message", text: line, final: true },
+      { type: "completed" },
+    ]);
+    expect(refusals(answer)).toEqual([]);
+    // A real failure makes the refusal path eligible. A quote in model text still cannot supply it.
+    const quoted = await replay([
+      event({ type: "message", text: line, payload: { delta: true } }),
+      ...failed("unrelated"),
+    ]);
+    expect(refusals(quoted)).toEqual([]);
+    expect(quoted).toMatchObject([
+      { type: "message", text: line, payload: { delta: true } },
+      { type: "error", error: "agy terminal status ERROR" },
+      { type: "completed", payload: { harness_reported_error: true, exit_code: 3 } },
+    ]);
     // A warning the session continued past (no voiced error), an abort, a signal kill.
     for (const payload of [
       { stderr_tail: line, exit_code: 0 },
@@ -441,42 +468,49 @@ describe("AGY quota refusals on stderr and AGY_ERROR retryable:false suppression
     "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h44m33s.";
   const agyErrorLine = (fields: Record<string, unknown>) => `AGY_ERROR: ${JSON.stringify(fields)}`;
 
-  it("suppresses vendor_not_retryable when a stream result already classified a quota limit", async () => {
-    const resultError = parseAgyEvent(
-      {
-        event: "result",
-        result: {
-          status: "ERROR",
-          response: "",
-          error: "Third-party quota reached. Please switch to Gemini models. Resets in 3h44m33s.",
+  it.each([thirdPartyShort, "generic retry refusal"])(
+    "keeps a classified result quota ahead of a retryable:false stderr record (%#)",
+    async (short_error) => {
+      const resultError = parseAgyEvent(
+        {
+          event: "result",
+          result: {
+            status: "ERROR",
+            response: "",
+            error: "Third-party quota reached. Please switch to Gemini models. Resets in 3h44m33s.",
+          },
         },
-      },
-      "test",
-    )!;
-    const out = await replay([
-      ...resultError,
-      event({
-        payload: {
-          exit_code: 3,
-          harness_reported_error: true,
-          stderr_tail: agyErrorLine({
-            short_error: thirdPartyShort,
-            status: "RESOURCE_EXHAUSTED",
-            error_code: 429,
-            retryable: false,
-            error_id: "fixture-429-1",
-          }),
-        },
-      }),
-    ]);
-    expect(out.filter((e) => e.request_refusal)).toEqual([]);
-    const limits = out.filter((e) => e.rate_limit);
-    expect(limits).toHaveLength(1);
-    expect(limits[0]?.rate_limit).toMatchObject({
-      applies_to_model_prefixes: ["claude-", "gpt-"],
-      retry_delay_ms: (3 * 3600 + 44 * 60 + 33) * 1000,
-    });
-  });
+        "test",
+      )!;
+      const out = await replay([
+        ...resultError,
+        event({
+          payload: {
+            exit_code: 3,
+            harness_reported_error: true,
+            stderr_tail: agyErrorLine({
+              short_error,
+              status: "RESOURCE_EXHAUSTED",
+              error_code: 429,
+              retryable: false,
+              error_id: "fixture-429-1",
+            }),
+          },
+        }),
+      ]);
+      expect(out.filter((e) => e.request_refusal)).toEqual([]);
+      const limits = out.filter((e) => e.rate_limit);
+      expect(limits).toHaveLength(1);
+      expect(limits[0]?.payload?.vendor_failure).toMatchObject({
+        source: "agy_result",
+        message: "Third-party quota reached. Please switch to Gemini models. Resets in 3h44m33s.",
+      });
+      expect(limits[0]?.rate_limit).toMatchObject({
+        applies_to_model_prefixes: ["claude-", "gpt-"],
+        retry_delay_ms: (3 * 3600 + 44 * 60 + 33) * 1000,
+      });
+    },
+  );
 
   it("classifies quota from AGY_ERROR when result.error was generic and suppresses vendor_not_retryable", async () => {
     const out = await replay([
@@ -512,6 +546,30 @@ describe("AGY quota refusals on stderr and AGY_ERROR retryable:false suppression
     });
   });
 
+  async function stderrExit(line: string) {
+    const completion = createAgyNativeCompletion();
+    const out: HarnessEvent[] = [];
+    for await (const e of completion.wrap(
+      runCliHarness({
+        bin: process.execPath,
+        args: ["-e", `process.stderr.write(${JSON.stringify(line + "\n")}); process.exit(3);`],
+        input: "",
+        spec: HarnessRunSpec.parse({
+          session_id: "s-stderr-quota",
+          intent: "explain",
+          prompt: "x",
+          cwd: process.cwd(),
+        }),
+        label: "agy",
+        observeStderr: completion.observeStderr,
+        parseStderrFailure: completion.parseStderrFailure,
+        parseEvent: () => [],
+      }),
+    ))
+      out.push(EventSchema.parse(e));
+    return out;
+  }
+
   it.each([
     [
       "AGY_ERROR JSON with retryable:false",
@@ -529,26 +587,7 @@ describe("AGY quota refusals on stderr and AGY_ERROR retryable:false suppression
   ])(
     "classifies stderr-only nonzero exit (%s) without vendor_not_retryable",
     async (_label, line) => {
-      const completion = createAgyNativeCompletion();
-      const out: HarnessEvent[] = [];
-      for await (const e of completion.wrap(
-        runCliHarness({
-          bin: process.execPath,
-          args: ["-e", `process.stderr.write(${JSON.stringify(line + "\n")}); process.exit(3);`],
-          input: "",
-          spec: HarnessRunSpec.parse({
-            session_id: "s-stderr-quota",
-            intent: "explain",
-            prompt: "x",
-            cwd: process.cwd(),
-          }),
-          label: "agy",
-          observeStderr: completion.observeStderr,
-          parseStderrFailure: completion.parseStderrFailure,
-          parseEvent: () => [],
-        }),
-      ))
-        out.push(EventSchema.parse(e));
+      const out = await stderrExit(line);
       expect(out.filter((e) => e.request_refusal)).toEqual([]);
       const limits = out.filter((e) => e.rate_limit);
       expect(limits).toHaveLength(1);
@@ -604,7 +643,12 @@ describe("AGY quota refusals on stderr and AGY_ERROR retryable:false suppression
       applies_to_model_prefixes: ["claude-", "gpt-"],
       retry_delay_ms: (3 * 3600 + 32 * 60 + 4) * 1000,
     });
-    expect(limits[0]?.rate_limit?.resets_at).not.toBeNull();
+    expect(limits[0]?.payload?.vendor_failure).toEqual({
+      source: "agy_result",
+      message: "Third-party quota reached. Please switch to Gemini models.",
+      code: "ERROR",
+    });
+    expect(limits[0]?.rate_limit?.resets_at).toBe("2026-10-15T03:32:04.000Z");
     expect(limits[0]?.rate_limit?.reopening).toBeUndefined();
   });
 
@@ -673,50 +717,36 @@ describe("AGY quota refusals on stderr and AGY_ERROR retryable:false suppression
     expect(withoutResult.filter((e) => e.request_refusal)).toHaveLength(1);
   });
 
-  it("ignores stale stderr warnings before a non-quota terminal error line", async () => {
-    const staleStderr =
-      "warning: Third-party quota reached. Resets in 3h32m4s.\nerror: connection reset by peer";
-    // Voiced result error with stale warning in stderr_tail:
-    const voiced = await replay([
-      event({ type: "error", error: "connection reset by peer" }),
-      event({
-        payload: {
-          exit_code: 3,
-          harness_reported_error: true,
-          stderr_tail: staleStderr,
-        },
-      }),
-    ]);
-    expect(voiced.filter((e) => e.rate_limit)).toEqual([]);
-
-    // Stderr-only exit 3 with stale warning before plain non-quota error line:
-    const completion = createAgyNativeCompletion();
-    const out: HarnessEvent[] = [];
-    for await (const e of completion.wrap(
-      runCliHarness({
-        bin: process.execPath,
-        args: [
-          "-e",
-          `process.stderr.write(${JSON.stringify(staleStderr + "\n")}); process.exit(3);`,
-        ],
-        input: "",
-        spec: HarnessRunSpec.parse({
-          session_id: "s-stale-warn",
-          intent: "explain",
-          prompt: "x",
-          cwd: process.cwd(),
+  it.each([true, false])(
+    "ignores stale stderr quota warnings around a transport error (warning first: %s)",
+    async (first) => {
+      const warning = "warning: Third-party quota reached. Resets in 3h32m4s.";
+      const error = "error: connection reset by peer";
+      const staleStderr = (first ? [warning, error] : [error, warning]).join("\n");
+      // Voiced result error with stale warning in stderr_tail:
+      const voiced = await replay([
+        event({ type: "error", error: "connection reset by peer" }),
+        event({
+          payload: {
+            exit_code: 3,
+            harness_reported_error: true,
+            stderr_tail: staleStderr,
+          },
         }),
-        label: "agy",
-        observeStderr: completion.observeStderr,
-        parseStderrFailure: completion.parseStderrFailure,
-        parseEvent: () => [],
-      }),
-    ))
-      out.push(EventSchema.parse(e));
-    expect(out.filter((e) => e.rate_limit)).toEqual([]);
-    expect(out.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
-    expect(out.at(-1)?.payload?.["harness_reported_error"]).toBeUndefined();
-  });
+      ]);
+      expect(voiced.filter((e) => e.rate_limit)).toEqual([]);
+
+      expect(voiced[0]).toMatchObject({ type: "error", error: "connection reset by peer" });
+      const out = await stderrExit(staleStderr);
+      expect(out).toMatchObject([
+        { type: "error", error: `agy exited with code 3: ${staleStderr}` },
+        { type: "completed", payload: { exit_code: 3, stderr_tail: staleStderr } },
+      ]);
+      expect(out.filter((e) => e.rate_limit)).toEqual([]);
+      expect(out.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+      expect(out.at(-1)?.payload?.["harness_reported_error"]).toBeUndefined();
+    },
+  );
 
   it("downgrades a held typed final to retained evidence when a terminal quota error follows on the same turn", async () => {
     vi.useFakeTimers();
@@ -729,26 +759,58 @@ describe("AGY quota refusals on stderr and AGY_ERROR retryable:false suppression
         error_id: "fixture-held-final-429",
       });
       const completion = createAgyNativeCompletion();
-      vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
-      completion.observeStderr(quotaLine);
-      vi.setSystemTime(new Date("2026-12-09T12:01:00.000Z"));
       const out: HarnessEvent[] = [];
-      for await (const e of completion.wrap(
-        (async function* () {
-          yield event({ type: "message", text: "Partial final before exit 3.", final: true });
-          yield event({ type: "usage", usage: { input_tokens: 10, output_tokens: 5 } });
-          yield event({ type: "error", error: "agy exited with code 3" });
-          yield event({
-            ts: "2026-12-09T12:01:00.000Z",
-            payload: {
-              exit_code: 3,
-              harness_reported_error: true,
-              stderr_tail: quotaLine,
-            },
-          });
-        })(),
-      ))
-        out.push(EventSchema.parse(e));
+      // Let the loop derive harness_reported_error from a real ERROR frame.
+      const stream = runCliHarness({
+        bin: "agy",
+        args: [],
+        input: "",
+        label: "agy",
+        spec: HarnessRunSpec.parse({
+          session_id: "test",
+          intent: "explain",
+          prompt: "x",
+          cwd: process.cwd(),
+        }),
+        parseEvent: parseAgyEvent,
+        observeStderr: completion.observeStderr,
+        parseStderrFailure: completion.parseStderrFailure,
+        spawn: async function* () {
+          vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
+          yield {
+            type: "stdout",
+            line: JSON.stringify({
+              event: "result",
+              result: {
+                status: "SUCCESS",
+                response: "Partial final before exit 3.",
+                usage: { input_tokens: 10, output_tokens: 5 },
+              },
+            }),
+          };
+          yield { type: "stderr", line: quotaLine };
+          vi.setSystemTime(new Date("2026-12-09T12:01:00.000Z"));
+          yield {
+            type: "stdout",
+            line: JSON.stringify({
+              event: "result",
+              result: { status: "ERROR", response: "", error: "" },
+            }),
+          };
+          yield { type: "exit", code: 3, signal: null };
+        },
+      });
+      for await (const e of completion.wrap(stream)) out.push(EventSchema.parse(e));
+      expect(out).toMatchObject([
+        {
+          type: "message",
+          text: "Partial final before exit 3.",
+          payload: { buffered: true, non_success_result: true },
+        },
+        { type: "usage", usage: { input_tokens: 10, output_tokens: 5 } },
+        { type: "error" },
+        { type: "completed", payload: { exit_code: 3, harness_reported_error: true } },
+      ]);
       expect(out.some((e) => e.type === "message" && e.final === true)).toBe(false);
       expect(out.filter((e) => e.payload?.["non_success_result"] === true)).toHaveLength(1);
       expect(out.filter((e) => e.request_refusal)).toEqual([]);
@@ -828,11 +890,22 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
   });
 
   it("a final undated record of the same scope still takes its reset from the earlier step", async () => {
+    vi.useFakeTimers().setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
     const out = await replay([
       ...step(`${THIRD_PARTY} Resets in 3h32m4s.`),
-      failedExit(record(`RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY}`)),
+      failedExit(
+        record(`RESOURCE_EXHAUSTED (code 429): ${THIRD_PARTY}`),
+        "2026-12-09T12:01:00.000Z",
+      ),
     ]);
-    expect(limitOf(out).retry_delay_ms).toBe((3 * 3600 + 32 * 60 + 4) * 1000);
+    const limit = limitOf(out);
+    expect(out.find((e) => e.rate_limit)).toMatchObject({
+      ts: "2026-12-09T12:01:00.000Z",
+      payload: { vendor_failure: { source: "agy_stderr" } },
+    });
+    expect(limit.retry_delay_ms).toBe((3 * 3600 + 32 * 60 + 4) * 1000);
+    expect(limit.resets_at).toBe("2026-12-09T15:32:04.000Z");
+    expect(limit.reopening).toBeUndefined();
     endsWithCompleted(out);
   });
 
@@ -873,30 +946,29 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
     endsWithCompleted(out);
   });
 
-  it("an empty SUCCESS with no record stays the one cause-unknown failure", async () => {
-    const out = await replay([...emptySuccess(), event({ payload: { exit_code: 0 } })]);
-    expect(out.filter((e) => e.type === "error")).toHaveLength(1);
-    expect(out.find((e) => e.type === "error")!.error).toContain("cause unknown");
-    endsWithCompleted(out);
-  });
-
-  it("a relative stderr reset counts from the live line, also when the tail repeats it", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
-    const line = "error: Third-party quota reached. Resets in 30s.";
-    const completion = createAgyNativeCompletion();
-    completion.observeStderr(line);
-    vi.setSystemTime(new Date("2026-12-09T12:01:00.000Z"));
-    const out: HarnessEvent[] = [];
-    for await (const e of completion.wrap(
-      (async function* () {
-        yield event({ type: "error", error: "agy terminal status ERROR" });
-        yield failedExit(`warning: unrelated\n${line}`, "2026-12-09T12:01:00.000Z");
-      })(),
-    ))
-      out.push(EventSchema.parse(e));
-    expect(limitOf(out).resets_at).toBe("2026-12-09T12:00:30.000Z");
-  });
+  it.each([true, false])(
+    "dates the reset from live stderr even when repeated in the tail (%s)",
+    async (repeated) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
+      const line = "error: Third-party quota reached. Resets in 30s.";
+      const completion = createAgyNativeCompletion();
+      completion.observeStderr(line);
+      vi.setSystemTime(new Date("2026-12-09T12:01:00.000Z"));
+      const out: HarnessEvent[] = [];
+      for await (const e of completion.wrap(
+        (async function* () {
+          yield event({ type: "error", error: "agy terminal status ERROR" });
+          yield failedExit(
+            repeated ? `warning: unrelated\n${line}` : "warning: only noise survived in tail",
+            "2026-12-09T12:01:00.000Z",
+          );
+        })(),
+      ))
+        out.push(EventSchema.parse(e));
+      expect(limitOf(out).resets_at).toBe("2026-12-09T12:00:30.000Z");
+    },
+  );
 
   it("a stderr line first seen in the replayed tail counts from the completion time", async () => {
     const out = await replay([
@@ -930,23 +1002,6 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
     ))
       out.push(EventSchema.parse(e));
     expect(limitOf(out).resets_at).toBe("2026-12-09T12:00:50.000Z");
-  });
-
-  it("preserves the last live stderr error timing when the tail only contains non-error noise", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
-    const completion = createAgyNativeCompletion();
-    completion.observeStderr("error: Third-party quota reached. Resets in 30s.");
-    vi.setSystemTime(new Date("2026-12-09T12:01:00.000Z"));
-    const out: HarnessEvent[] = [];
-    for await (const e of completion.wrap(
-      (async function* () {
-        yield event({ type: "error", error: "agy terminal status ERROR" });
-        yield failedExit("warning: only noise survived in tail", "2026-12-09T12:01:00.000Z");
-      })(),
-    ))
-      out.push(EventSchema.parse(e));
-    expect(limitOf(out).resets_at).toBe("2026-12-09T12:00:30.000Z");
   });
 
   it("keeps an unreadable live AGY_ERROR cleared when the tail replays both lines", async () => {
@@ -1034,6 +1089,10 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
       ...connResetStep,
       ...successResult,
       event({ payload: { exit_code: 0, harness_reported_error: true } }),
+    ]);
+    expect(recoveredOut).toMatchObject([
+      { type: "message", text: "Recovered answer.", final: true },
+      { type: "completed" },
     ]);
     expect(recoveredOut.filter((e) => e.type === "error")).toEqual([]);
     expect(recoveredOut.filter((e) => e.rate_limit)).toEqual([]);
@@ -1180,8 +1239,17 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
       failedExit(quotaLine),
     ]);
     expect(out.some((e) => e.type === "message" && e.final === true)).toBe(false);
-    expect(out.filter((e) => e.payload?.["non_success_result"] === true)).toHaveLength(1);
-    expect(out.filter((e) => e.type === "usage")).toHaveLength(1);
+    expect(out).toMatchObject([
+      {
+        type: "message",
+        text: "Held final before explicit error.",
+        payload: { buffered: true, non_success_result: true },
+      },
+      { type: "usage", usage: { input_tokens: 7, output_tokens: 2 } },
+      { type: "error" },
+      { type: "completed" },
+    ]);
+    expect(out.filter((e) => e.payload?.non_success_result === true)).toHaveLength(1);
     expect(out.filter((e) => e.rate_limit)).toEqual([]);
     expect(out.filter((e) => e.request_refusal)).toEqual([]);
     expect(out.find((e) => e.type === "error")).toMatchObject({
@@ -1194,18 +1262,29 @@ describe("AGY terminal-record arbitration and stderr clock (#819 second review)"
 
   it("downgrades held final and strips provisional quota rate_limit on cancellation or stream end without completed (#818 + #819)", async () => {
     const quotaStep = step(`${THIRD_PARTY} Resets in 3h.`);
-    const cancelled = await replay([
+    const held = [
       event({ type: "message", text: "Held final before provisional step.", final: true }),
       event({ type: "usage", usage: { input_tokens: 4, output_tokens: 1 } }),
-      ...quotaStep,
-      event({ aborted: true, payload: { exit_code: 0, harness_reported_error: true } }),
-    ]);
-    expect(cancelled.some((e) => e.type === "message" && e.final === true)).toBe(false);
-    expect(cancelled.filter((e) => e.payload?.["non_success_result"] === true)).toHaveLength(1);
-    expect(cancelled.filter((e) => e.rate_limit)).toEqual([]);
-    expect(cancelled.find((e) => e.type === "error")?.payload?.["vendor_failure"]).toMatchObject({
-      source: "agy_step",
-    });
+    ];
+    for (const terminal of [
+      [],
+      [event({ aborted: true, payload: { exit_code: 0, harness_reported_error: true } })],
+    ]) {
+      const out = await replay([...held, ...quotaStep, ...terminal]);
+      expect(out).toMatchObject([
+        {
+          type: "message",
+          text: "Held final before provisional step.",
+          payload: { buffered: true, non_success_result: true },
+        },
+        { type: "usage", usage: { input_tokens: 4, output_tokens: 1 } },
+        { type: "error", payload: { vendor_failure: { source: "agy_step" } } },
+        ...(terminal.length ? [{ type: "completed", aborted: true }] : []),
+      ]);
+      expect(out.some((e) => e.type === "message" && e.final === true)).toBe(false);
+      expect(out.filter((e) => e.payload?.non_success_result === true)).toHaveLength(1);
+      expect(out.filter((e) => e.rate_limit)).toEqual([]);
+    }
 
     const truncated = await replay([...quotaStep]);
     expect(truncated.filter((e) => e.rate_limit)).toEqual([]);

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BudgetLedger } from "@claudexor/budget";
 import { ArtifactStore } from "@claudexor/artifact-store";
+import { readRunEvents } from "@claudexor/event-log";
 import type { HarnessAdapter } from "@claudexor/core";
 import type {
   CredentialProfile,
@@ -174,6 +175,16 @@ function codexLane(
   return { adapter, probes, ran };
 }
 
+function planLane() {
+  const lane = codexLane("verified");
+  const discover = lane.adapter.discover.bind(lane.adapter);
+  lane.adapter.discover = async () => {
+    const m = await discover();
+    return HarnessManifest.parse({ ...m, capabilities: { ...m.capabilities, plan: true } });
+  };
+  return lane;
+}
+
 /** The quota poller's authenticated vendor contact under one row's token. */
 function vendorHonored(profileId: string): QuotaSnapshot {
   return {
@@ -190,10 +201,11 @@ function vendorHonored(profileId: string): QuotaSnapshot {
   };
 }
 
+type ProfileRow = string | { apiKey: string };
 function writeConfig(
   configDir: string,
   paidFallback: "never" | "when_unavailable",
-  rows: string[],
+  rows: ProfileRow[],
   extra: string[] = [],
 ): void {
   writeFileSync(
@@ -202,16 +214,20 @@ function writeConfig(
       "routing:",
       `  paid_fallback: ${paidFallback}`,
       "credential_profiles:",
-      ...rows.flatMap((id) => [
-        `  - profile_id: ${id}`,
-        "    harness_id: codex",
-        `    display_name: ${id}`,
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", id))}`,
-        "    secret_ref: null",
-        "    enabled: true",
-        "    created_at: 2026-09-01T07:05:45.812Z",
-      ]),
+      ...rows.flatMap((row) => {
+        const api = typeof row !== "string";
+        const id = api ? row.apiKey : row;
+        return [
+          `  - profile_id: ${id}`,
+          "    harness_id: codex",
+          `    display_name: ${id}`,
+          `    credential_kind: ${api ? "api_key" : "config_dir_login"}`,
+          `    isolation_locator: ${api ? "null" : JSON.stringify(join(configDir, "profiles", id))}`,
+          `    secret_ref: ${api ? `openai:${id}` : "null"}`,
+          "    enabled: true",
+          "    created_at: 2026-09-01T07:05:45.812Z",
+        ];
+      }),
       ...extra,
       "",
     ].join("\n"),
@@ -220,7 +236,7 @@ function writeConfig(
 
 async function withConfig<T>(
   paidFallback: "never" | "when_unavailable",
-  rows: string[],
+  rows: ProfileRow[],
   body: () => Promise<T>,
   extra: string[] = [],
 ): Promise<T> {
@@ -273,22 +289,42 @@ function billingOf(result: OrchestratorResult): string | undefined {
     ?.billing_knowledge;
 }
 
+function recordedEvents(result: OrchestratorResult) {
+  const { events, malformed } = readRunEvents(join(result.runDir, "events.jsonl"));
+  expect(malformed).toBe(0);
+  return events;
+}
+
 function failureText(result: OrchestratorResult): string {
   const path = join(result.runDir, "final", "failure.yaml");
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
 describe("selected-profile billing attribution (#260)", () => {
-  it("keeps a vendor-verified pinned profile eligible under paid_fallback: never while the default store is logged out", async () => {
-    const lane = codexLane("logged_out");
-    const result = await withConfig("never", ["work-primary"], () =>
-      ask(lane, [vendorHonored("work-primary")], "work-primary"),
-    );
-
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(lane.ran).toEqual(["work-primary"]);
-    expect(billingOf(result)).toBe("subscription_entitlement");
-  });
+  it.each([
+    { id: "work-primary", pinned: true },
+    { id: "codex-work", pinned: false },
+  ])(
+    "bills a vendor-verified $id with the default store logged out (pinned=$pinned)",
+    async ({ id, pinned }) => {
+      const sendsAtProbe: number[] = [];
+      const lane = codexLane("logged_out", () => {
+        sendsAtProbe.push(lane.ran.length);
+        return "local_passed";
+      });
+      const result = await withConfig("never", [id], () =>
+        ask(lane, [vendorHonored(id)], pinned ? id : undefined),
+      );
+      expect(result.lifecycle, result.summary).toBe("succeeded");
+      expect(lane.ran).toEqual([id]);
+      expect(billingOf(result)).toBe("subscription_entitlement");
+      // Reuse admission evidence for ranking, then refresh it before dispatch.
+      if (pinned) {
+        expect(lane.probes).toEqual([id, id]);
+        expect(sendsAtProbe).toEqual([0, 0]);
+      }
+    },
+  );
 
   it("never lends a verified default store's entitlement to a pinned profile with only local-store evidence", async () => {
     const lane = codexLane("verified");
@@ -318,26 +354,6 @@ describe("selected-profile billing attribution (#260)", () => {
     expect(result.lifecycle).toBe("failed");
     expect(lane.ran).toEqual([]);
     expect(failureText(result)).toContain("after budget and quota routing");
-  });
-
-  it("bills an unpinned pool row by its own vendor evidence, not the logged-out default store", async () => {
-    const lane = codexLane("logged_out");
-    const result = await withConfig("never", ["codex-work"], () =>
-      ask(lane, [vendorHonored("codex-work")]),
-    );
-
-    expect(result.lifecycle, result.summary).toBe("succeeded");
-    expect(lane.ran).toEqual(["codex-work"]);
-    expect(billingOf(result)).toBe("subscription_entitlement");
-  });
-
-  it("reuses the admission probe for initial billing and refreshes it before physical dispatch", async () => {
-    const lane = codexLane("logged_out");
-    await withConfig("never", ["work-primary"], () =>
-      ask(lane, [vendorHonored("work-primary")], "work-primary"),
-    );
-
-    expect(lane.probes).toEqual(["work-primary", "work-primary"]);
   });
 
   it("keeps the admitted row's billing identity separate from the row a rotation actually ran", async () => {
@@ -559,8 +575,12 @@ describe.each(["ask", "agent"] as const)("%s profile billing through physical ro
       expect(billingOf(result)).toBe("subscription_entitlement");
       expect(telemetry(result).auth_route.profile_id).toBe(denied ? "a" : "b");
       expect(result.spendUsd).toBe(!denied && cap > 0 ? 0.2 : 0);
-      const events = readFileSync(join(result.runDir, "events.jsonl"), "utf8");
-      expect(events).toContain('"from_profile_id":"a","to_profile_id":"b"');
+      const rotations = recordedEvents(result).filter(
+        (event) => event.type === "route.profile.rotated",
+      );
+      expect(rotations.map((event) => event.payload)).toMatchObject([
+        { from_profile_id: "a", to_profile_id: "b" },
+      ]);
       if (denied) {
         expect(
           new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final", "failure.yaml")),
@@ -604,9 +624,9 @@ describe.each(["ask", "agent"] as const)("%s profile billing through physical ro
       expect(result.lifecycle).toBe("failed");
       expect(failureText(result)).toContain("vendor refused");
       expect(failureText(result)).not.toContain("finite_zero");
-      const events = readFileSync(join(result.runDir, "events.jsonl"), "utf8");
-      expect(events).toContain("route.profile.rotation_exhausted");
-      expect(events).not.toContain("route.profile.rotated");
+      const types = recordedEvents(result).map((event) => event.type);
+      expect(types).toContain("route.profile.rotation_exhausted");
+      expect(types).not.toContain("route.profile.rotated");
     },
   );
 });
@@ -841,37 +861,27 @@ it.each([false, true])(
       if (reprices.length === 2) releaseFirst();
       return result;
     });
-    const result = await withConfig("when_unavailable", ["a"], async () => {
-      if (api) {
-        const config = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
-        writeFileSync(
-          config,
-          readFileSync(config, "utf8")
-            .replace("credential_kind: config_dir_login", "credential_kind: api_key")
-            .replace(/isolation_locator: .*/, "isolation_locator: null")
-            .replace("secret_ref: null", "secret_ref: openai:a"),
-        );
-      }
-      return ask(lane, [], "a", {
+    const result = await withConfig("when_unavailable", [api ? { apiKey: "a" } : "a"], () =>
+      ask(lane, [], "a", {
         deepScan: true,
         n: 2,
         paidBudget: { kind: "finite", maxUsd: 2 },
-      });
-    });
-    expect(lane.ran, JSON.stringify({ result, reserves, reprices })).toHaveLength(2);
+      }),
+    );
+    expect(lane.ran, JSON.stringify({ result, reserves, reprices })).toEqual(["a", "a"]);
+    const billing = api ? "metered" : "unknown";
+    expect(reprices).toMatchObject([
+      { cost: { billing }, result: { granted: true } },
+      { cost: { billing }, result: { granted: true } },
+    ]);
   },
 );
 
 it.each([false, true])(
   "preserves config_error for same-profile Plan paid-fallback refusal before physical dispatch (unlimited=%s)",
   async (unlimited) => {
-    const lane = codexLane("verified");
+    const lane = planLane();
     const snapshots = [vendorHonored("a")];
-    const discover = lane.adapter.discover.bind(lane.adapter);
-    lane.adapter.discover = async () => {
-      const m = await discover();
-      return HarnessManifest.parse({ ...m, capabilities: { ...m.capabilities, plan: true } });
-    };
     let modelReads = 0;
     lane.adapter.models = async () => {
       if (++modelReads === 1) snapshots.splice(0);
@@ -885,11 +895,17 @@ it.each([false, true])(
         review: false,
       }),
     );
-    const failure = new ArtifactStore(result.runDir).readYaml<{ category: string }>(
-      join(result.runDir, "final/failure.yaml"),
-    );
+    expect(modelReads).toBeGreaterThan(0);
     expect(lane.ran).toEqual([]);
-    expect(failure?.category).toBe("config_error");
+    const failure = new ArtifactStore(result.runDir).readYaml(
+      join(result.runDir, "final", "failure.yaml"),
+    );
+    expect(failure).toMatchObject({
+      category: "config_error",
+      safeMessage: expect.stringContaining(
+        "paid_fallback: never refused codex profile a with unknown billing before dispatch",
+      ),
+    });
   },
 );
 
@@ -897,19 +913,9 @@ it.each([false, true])(
   "keeps an ordinary unknown or API-key single route working at positive cap (api=%s)",
   async (api) => {
     const lane = codexLane("verified", "local_passed", false, 0.2);
-    const result = await withConfig("when_unavailable", ["a"], async () => {
-      if (api) {
-        const config = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
-        writeFileSync(
-          config,
-          readFileSync(config, "utf8")
-            .replace("credential_kind: config_dir_login", "credential_kind: api_key")
-            .replace(/isolation_locator: .*/, "isolation_locator: null")
-            .replace("secret_ref: null", "secret_ref: openai:a"),
-        );
-      }
-      return ask(lane, [], "a", { paidBudget: { kind: "finite", maxUsd: 2 } });
-    });
+    const result = await withConfig("when_unavailable", [api ? { apiKey: "a" } : "a"], () =>
+      ask(lane, [], "a", { paidBudget: { kind: "finite", maxUsd: 2 } }),
+    );
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(lane.ran).toEqual(["a"]);
     expect(billingOf(result)).toBe(api ? "metered" : "unknown");
@@ -929,12 +935,7 @@ describe.each(["ask", "plan", "agent"] as const)(
     ])(
       "current exact profile before summary revoke=$revoke processing=$processing cap=$cap",
       async ({ revoke, processing, cap }) => {
-        const lane = codexLane("verified");
-        const discover = lane.adapter.discover.bind(lane.adapter);
-        lane.adapter.discover = async () => {
-          const m = await discover();
-          return HarnessManifest.parse({ ...m, capabilities: { ...m.capabilities, plan: true } });
-        };
+        const lane = planLane();
         const snapshots: QuotaSnapshot[] = [vendorHonored("a")];
         const sends: Array<{
           summary: boolean;
@@ -1013,12 +1014,16 @@ describe.each(["ask", "plan", "agent"] as const)(
           lifecycle: result.lifecycle,
           summary: result.summary,
         };
-        if (!revoke || cap > 0)
-          expect(sends.find((send) => send.summary)?.probes).toBeGreaterThan(1);
-        expect(sends.filter((send) => send.summary).length, JSON.stringify(trace)).toBe(
-          revoke && cap === 0 ? 0 : 1,
-        );
-        if (!revoke || cap > 0) expect(result.lifecycle, JSON.stringify(trace)).toBe("succeeded");
+        const summaries = sends.filter((send) => send.summary);
+        if (revoke && cap === 0) {
+          expect(summaries, JSON.stringify(trace)).toHaveLength(0);
+        } else {
+          expect(summaries, JSON.stringify(trace)).toMatchObject([
+            { profile: "a", billing: revoke ? "unknown" : "subscription_entitlement" },
+          ]);
+          expect(summaries[0]!.probes).toBeGreaterThan(1);
+          expect(result.lifecycle, JSON.stringify(trace)).toBe("succeeded");
+        }
       },
     );
   },
@@ -1074,12 +1079,7 @@ describe("eligible mixed pools", () => {
 });
 
 it("keeps actually started unpriced Plan work unknown instead of cancelling its lease", async () => {
-  const lane = codexLane("verified");
-  const discover = lane.adapter.discover.bind(lane.adapter);
-  lane.adapter.discover = async () => {
-    const m = await discover();
-    return HarnessManifest.parse({ ...m, capabilities: { ...m.capabilities, plan: true } });
-  };
+  const lane = planLane();
   lane.adapter.run = async function* (spec) {
     lane.ran.push(spec.credential_profile?.profile_id ?? null);
     const common = {
@@ -1091,21 +1091,13 @@ it("keeps actually started unpriced Plan work unknown instead of cancelling its 
     yield { ...common, type: "error", error: "fixture worker ended without usage" };
     yield { ...common, type: "completed" };
   };
-  const result = await withConfig("when_unavailable", ["a"], async () => {
-    const path = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
-    writeFileSync(
-      path,
-      readFileSync(path, "utf8")
-        .replace("credential_kind: config_dir_login", "credential_kind: api_key")
-        .replace(/isolation_locator: .*/, "isolation_locator: null")
-        .replace("secret_ref: null", "secret_ref: openai:a"),
-    );
-    return ask(lane, [], "a", {
+  const result = await withConfig("when_unavailable", [{ apiKey: "a" }], () =>
+    ask(lane, [], "a", {
       mode: "plan",
       paidBudget: { kind: "finite", maxUsd: 2 },
       review: false,
-    });
-  });
+    }),
+  );
   expect(lane.ran).toEqual(["a"]);
   expect(result.lifecycle).toBe("failed");
   expect(result.facts.reason).toBe("cost_unverifiable");

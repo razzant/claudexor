@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BETTERLEAKS_RELEASES } from "@claudexor/delivery";
+import { fakePe } from "./test-support/conpty-pe.js";
 
 const generator = resolve("scripts/generate-release-sbom.mjs");
 const remoteGenerator = resolve("scripts/generate-remote-runtime-sbom.mjs");
@@ -35,18 +36,69 @@ const licenses = {
   ],
 };
 
+interface Component {
+  SPDXID: string;
+  name: string;
+  versionInfo: string;
+  packageFileName?: string;
+  checksums?: unknown[];
+}
+
+function inventory(raw: string) {
+  const {
+    packages,
+    files = [],
+    relationships,
+  } = JSON.parse(raw) as {
+    packages: Component[];
+    files?: { SPDXID: string; fileName: string; checksums: unknown[] }[];
+    relationships: {
+      spdxElementId: string;
+      relationshipType: string;
+      relatedSpdxElement: string;
+    }[];
+  };
+  const ids = [...packages, ...files].map((item) => item.SPDXID);
+  for (const id of ids) expect(id).toMatch(/^SPDXRef-/);
+  expect(new Set(ids).size).toBe(ids.length);
+  const component = (name: string, version?: string) => {
+    const matches = packages.filter(
+      (item) => item.name === name && (version === undefined || item.versionInfo === version),
+    );
+    expect(matches, `${name} ${version ?? ""}`).toHaveLength(1);
+    return matches[0]!;
+  };
+  const dependencies = [
+    component("@playwright/mcp", browserVersion),
+    component("example-prod-dependency", "1.2.3"),
+    component("multi-version-dependency", "1.0.0"),
+    component("multi-version-dependency", "2.0.0"),
+  ];
+  const linkedIds = (from: Component, type: string) =>
+    relationships
+      .filter((edge) => edge.spdxElementId === from.SPDXID && edge.relationshipType === type)
+      .map((edge) => edge.relatedSpdxElement)
+      .sort();
+  return { component, dependencies, files, packages, relationships, linkedIds };
+}
+
 describe("release SPDX SBOM", () => {
   it("describes Claudexor and binds dependencies plus packaged runtimes", () => {
     const fixture = appFixture();
     try {
-      const document = generate(fixture.app);
-      const product = document.packages.find((pkg: any) => pkg.name === "Claudexor");
+      const generated = generateRaw(fixture.app, licenses);
+      const reordered = {
+        MIT: [
+          { ...licenses.MIT[1], versions: [...licenses.MIT[1].versions].reverse() },
+          licenses.MIT[0],
+        ],
+        "Apache-2.0": licenses["Apache-2.0"],
+      };
+      expect(generateRaw(fixture.app, reordered)).toBe(generated);
+      const { component, dependencies, relationships, linkedIds } = inventory(generated);
+      const product = component("Claudexor");
       expect(product).toMatchObject({ versionInfo: rootVersion, licenseDeclared: "MIT" });
-      expect(
-        document.relationships.filter(
-          (relationship: any) => relationship.relationshipType === "DESCRIBES",
-        ),
-      ).toEqual([
+      expect(relationships.filter((edge) => edge.relationshipType === "DESCRIBES")).toEqual([
         {
           spdxElementId: "SPDXRef-DOCUMENT",
           relationshipType: "DESCRIBES",
@@ -54,48 +106,25 @@ describe("release SPDX SBOM", () => {
         },
       ]);
 
-      const dependencies = document.relationships.filter(
-        (relationship: any) => relationship.relationshipType === "DEPENDS_ON",
+      expect(relationships.filter((edge) => edge.relationshipType === "DEPENDS_ON")).toHaveLength(
+        4,
       );
-      expect(dependencies).toHaveLength(4);
-      expect(
-        dependencies.every((relationship: any) => relationship.spdxElementId === product.SPDXID),
-      ).toBe(true);
-
-      const containedIds = new Set(
-        document.relationships
-          .filter((relationship: any) => relationship.relationshipType === "CONTAINS")
-          .map((relationship: any) => relationship.relatedSpdxElement),
+      expect(linkedIds(product, "DEPENDS_ON")).toEqual(
+        dependencies.map((pkg) => pkg.SPDXID).sort(),
       );
-      const runtimeNames = [
-        "@playwright/mcp",
-        "claudexor-conpty-helper",
-        "claudexor-process-identity",
-        "Node.js runtime",
-        "Betterleaks publication scanner (darwin-arm64)",
-        "Betterleaks publication scanner (darwin-x64)",
-      ];
-      for (const name of runtimeNames) {
-        const runtime = document.packages.find((pkg: any) => pkg.name === name);
-        expect(runtime, name).toBeDefined();
-        expect(containedIds.has(runtime.SPDXID), name).toBe(true);
+      const runtimes = Object.keys(fixture.digests).map((name) => component(name));
+      expect(linkedIds(product, "CONTAINS")).toEqual(runtimes.map((pkg) => pkg.SPDXID).sort());
+      for (const runtime of runtimes) {
+        const name = runtime.name;
         expect(runtime.checksums).toEqual([
           { algorithm: "SHA256", checksumValue: fixture.digests[name] },
         ]);
         expect(runtime.packageFileName).toMatch(/^Contents\/Resources\//);
       }
-      expect(document.packages.find((pkg: any) => pkg.name === "Node.js runtime").versionInfo).toBe(
-        nodeVersion,
-      );
-      expect(document.packages.find((pkg: any) => pkg.name === "@playwright/mcp").versionInfo).toBe(
-        browserVersion,
-      );
+      expect(component("Node.js runtime").versionInfo).toBe(nodeVersion);
+      expect(component("@playwright/mcp").versionInfo).toBe(browserVersion);
       for (const key of ["darwin-arm64", "darwin-x64"]) {
-        expect(
-          document.packages.find(
-            (pkg: any) => pkg.name === `Betterleaks publication scanner (${key})`,
-          ),
-        ).toMatchObject({
+        expect(component(`Betterleaks publication scanner (${key})`)).toMatchObject({
           versionInfo: "1.10.1",
           licenseDeclared: "MIT",
           downloadLocation: `https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/${BETTERLEAKS_RELEASES[key]!.asset}`,
@@ -114,7 +143,9 @@ describe("release SPDX SBOM", () => {
   it("fails closed when the packaged Browser MCP version differs from its pin", () => {
     const fixture = appFixture("0.0.77");
     try {
-      expect(() => generate(fixture.app)).toThrow(/packaged Browser MCP does not match/);
+      expect(() => generateRaw(fixture.app, licenses)).toThrow(
+        /packaged Browser MCP does not match/,
+      );
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
@@ -124,25 +155,9 @@ describe("release SPDX SBOM", () => {
     const fixture = appFixture();
     try {
       rmSync(join(fixture.app, "Contents/Resources/native/betterleaks/darwin-x64/provenance.json"));
-      expect(() => generate(fixture.app)).toThrow(
+      expect(() => generateRaw(fixture.app, licenses)).toThrow(
         /lacks the bundled darwin-x64 publication scanner/,
       );
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  });
-
-  it("emits byte-identical output when license groups arrive in a different order", () => {
-    const fixture = appFixture();
-    try {
-      const reordered = {
-        MIT: [
-          { ...licenses.MIT[1], versions: [...licenses.MIT[1].versions].reverse() },
-          licenses.MIT[0],
-        ],
-        "Apache-2.0": licenses["Apache-2.0"],
-      };
-      expect(generateRaw(fixture.app, reordered)).toBe(generateRaw(fixture.app, licenses));
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
@@ -174,52 +189,38 @@ describe("remote runtime SPDX SBOM", () => {
       JSON.stringify({ kind: "claudexor-remote-runtime", version: rootVersion, assets }),
     );
     try {
-      const generated = execFileSync(
-        process.execPath,
-        [remoteGenerator, fixture, rootVersion, licensesPath],
-        {
-          cwd: resolve("."),
+      const generate = () =>
+        execFileSync(process.execPath, [remoteGenerator, fixture, rootVersion, licensesPath], {
           encoding: "utf8",
           env: { ...process.env, GITHUB_SHA: "b".repeat(40) },
-        },
-      );
-      const regenerated = execFileSync(
-        process.execPath,
-        [remoteGenerator, fixture, rootVersion, licensesPath],
-        {
-          cwd: resolve("."),
-          encoding: "utf8",
-          env: { ...process.env, GITHUB_SHA: "b".repeat(40) },
-        },
-      );
-      // Publish byte-compares its regeneration against the candidate SBOM, so
-      // two runs over the same promoted inputs must be byte-identical.
-      expect(regenerated).toBe(generated);
-      const document = JSON.parse(generated);
-      expect(document.files).toHaveLength(4);
+        });
+      const generated = generate();
+      // Publish compares a fresh regeneration using only the promoted inputs.
+      expect(generate()).toBe(generated);
+      const { component, dependencies, files, packages, linkedIds } = inventory(generated);
+      expect(files).toHaveLength(4);
       expect(
-        document.packages.filter((pkg: any) => pkg.name.startsWith("Claudexor remote runtime (")),
+        packages.filter((pkg) => pkg.name.startsWith("Claudexor remote runtime (")),
       ).toHaveLength(4);
-      expect(
-        document.packages.filter((pkg: any) => pkg.name.startsWith("Node.js runtime (")),
-      ).toHaveLength(4);
-      expect(
-        document.packages.find((pkg: any) => pkg.name === "example-prod-dependency"),
-      ).toMatchObject({ versionInfo: "1.2.3", licenseDeclared: "MIT" });
-      const containedIds = new Set(
-        document.relationships
-          .filter((relationship: any) => relationship.relationshipType === "CONTAINS")
-          .map((relationship: any) => relationship.relatedSpdxElement),
-      );
-      for (const dependencyName of ["@playwright/mcp", "example-prod-dependency"]) {
-        const dependency = document.packages.find((pkg: any) => pkg.name === dependencyName);
-        expect(containedIds.has(dependency.SPDXID), dependencyName).toBe(true);
-      }
-      // Each target archive carries exactly its own platform's pinned scanner.
-      for (const target of targets) {
-        const scanner = document.packages.find(
-          (pkg: any) => pkg.name === `Betterleaks publication scanner (${target})`,
-        );
+      expect(packages.filter((pkg) => pkg.name.startsWith("Node.js runtime ("))).toHaveLength(4);
+      expect(component("example-prod-dependency")).toMatchObject({
+        versionInfo: "1.2.3",
+        licenseDeclared: "MIT",
+      });
+      const product = component("Claudexor remote runtime distribution");
+      const runtimes = targets.map((target) => component(`Claudexor remote runtime (${target})`));
+      expect(linkedIds(product, "CONTAINS")).toEqual(runtimes.map((pkg) => pkg.SPDXID).sort());
+      for (const { target, archiveName, sha256 } of assets) {
+        const runtime = component(`Claudexor remote runtime (${target})`);
+        const checksums = [{ algorithm: "SHA256", checksumValue: sha256 }];
+        expect(runtime).toMatchObject({ versionInfo: rootVersion, packageFileName: archiveName });
+        expect(runtime.checksums).toEqual(checksums);
+        const file = files.find((entry) => entry.fileName === archiveName)!;
+        expect(file, archiveName).toBeDefined();
+        expect(file.checksums).toEqual(checksums);
+        const node = component(`Node.js runtime (${target})`);
+        expect(node.versionInfo).toBe(nodeVersion);
+        const scanner = component(`Betterleaks publication scanner (${target})`);
         expect(scanner).toMatchObject({
           versionInfo: "1.10.1",
           licenseDeclared: "MIT",
@@ -227,17 +228,15 @@ describe("remote runtime SPDX SBOM", () => {
             { algorithm: "SHA256", checksumValue: BETTERLEAKS_RELEASES[target]!.binarySha256 },
           ],
         });
-        expect(containedIds.has(scanner.SPDXID), target).toBe(true);
+        expect(linkedIds(runtime, "CONTAINS"), target).toEqual(
+          [file, node, scanner, ...dependencies].map((pkg) => pkg.SPDXID).sort(),
+        );
       }
     } finally {
       rmSync(fixture, { recursive: true, force: true });
     }
   });
 });
-
-function generate(app: string) {
-  return JSON.parse(generateRaw(app, licenses));
-}
 
 function generateRaw(app: string, licenseInput: typeof licenses): string {
   return execFileSync(process.execPath, [generator, "--app-bundle", app], {
@@ -329,16 +328,4 @@ function appFixture(packagedBrowserVersion = browserVersion) {
       ]),
     ),
   };
-}
-
-function fakePe(): Buffer {
-  const bytes = Buffer.alloc(512);
-  bytes.write("MZ", 0, "ascii");
-  bytes.writeUInt32LE(0x80, 0x3c);
-  bytes.write("PE\0\0", 0x80, "ascii");
-  bytes.writeUInt16LE(0x8664, 0x84);
-  bytes.writeUInt16LE(0xf0, 0x94);
-  bytes.writeUInt16LE(0x0002, 0x96);
-  bytes.writeUInt16LE(0x020b, 0x98);
-  return bytes;
 }

@@ -41,9 +41,13 @@ function shellResult(status: "ok" | "error", commandOutcome?: unknown): HarnessE
   } as HarnessEvent;
 }
 
-function outcomeAfterDeliverable(events: HarnessEvent[]) {
+function observed(events: HarnessEvent[]) {
   const t = createAttemptTelemetry("auto", false);
   for (const event of events) observeAttemptTelemetry(t, event);
+  return t;
+}
+
+function deliver(t: ReturnType<typeof createAttemptTelemetry>) {
   setAttemptOutcome(t, {
     deliverablePresent: true,
     gatesPassed: null,
@@ -52,6 +56,15 @@ function outcomeAfterDeliverable(events: HarnessEvent[]) {
   });
   return t;
 }
+
+const outcomeAfterDeliverable = (events: HarnessEvent[]) => deliver(observed(events));
+
+const handoff = {
+  state: "backgrounded",
+  background_reason: "timeout",
+  timeout_ms: 30000,
+  shell_id: "3",
+};
 
 describe("command outcome and tool-error recovery (#450, INV-043)", () => {
   it.each([
@@ -81,13 +94,17 @@ describe("command outcome and tool-error recovery (#450, INV-043)", () => {
     expect(unrecoveredToolErrors(legacy)).toHaveLength(0);
   });
 
-  it("an unconfirmed command by itself is not a tool error and keeps the deliverable", () => {
-    const t = outcomeAfterDeliverable([
-      shellResult("ok", { state: "backgrounded", background_reason: "requested", pid: 4343 }),
-    ]);
-    expect(t.toolErrors).toHaveLength(0);
-    expect(t.outcome?.status).toBe("success");
-  });
+  it.each([{ state: "backgrounded", background_reason: "requested", pid: 4343 }, handoff])(
+    "keeps a $background_reason handoff free of errors or invented reports",
+    (outcome) => {
+      const t = outcomeAfterDeliverable([shellResult("ok", outcome)]);
+      expect(t.toolErrors).toHaveLength(0);
+      expect(t.outcome?.status).toBe("success");
+      const record = attemptTelemetryRecord("a01", "cursor", t);
+      expect(record.reported_command_outcomes).toBeUndefined();
+      expect(JSON.parse(JSON.stringify(record))).not.toHaveProperty("reported_command_outcomes");
+    },
+  );
 });
 
 /**
@@ -100,12 +117,6 @@ describe("command outcome and tool-error recovery (#450, INV-043)", () => {
  * an attempt, with an intentional `aborted` beside a real failed result.
  */
 describe("a reported background completion and telemetry (#546)", () => {
-  const handoff = {
-    state: "backgrounded",
-    background_reason: "timeout",
-    timeout_ms: 30000,
-    shell_id: "3",
-  };
   const refined = (completionStatus: string, useId = "c2", kind = "command"): HarnessEvent =>
     ({
       type: "status",
@@ -135,19 +146,15 @@ describe("a reported background completion and telemetry (#546)", () => {
       completion_status: completionStatus,
     },
   });
-  /** The same events observed without any outcome: what a lane's finalizer reads. */
-  const observed = (events: HarnessEvent[]) => {
-    const t = createAttemptTelemetry("auto", false);
-    for (const event of events) observeAttemptTelemetry(t, event);
-    return t;
-  };
   const stopped = [shellResult("ok", handoff), refined("aborted")];
   const failedResult = [shellResult("error")];
 
   it.each(["success", "error", "aborted"])(
     "keeps a reported %s as a command fact: no tool error, no warning, no exit code",
     (completionStatus) => {
-      const t = outcomeAfterDeliverable([shellResult("ok", handoff), refined(completionStatus)]);
+      const t = observed([shellResult("ok", handoff), refined(completionStatus)]);
+      expect(unrecoveredToolErrorFailure(unrecoveredToolErrors(t), false)).toBeNull();
+      deliver(t);
       expect(t.toolErrors).toEqual([]);
       expect(toolWarnings(t)).toEqual([]);
       expect(t.outcome?.status).toBe("success");
@@ -162,34 +169,20 @@ describe("a reported background completion and telemetry (#546)", () => {
     },
   );
 
-  it("adds no field to an attempt without a report", () => {
-    const t = outcomeAfterDeliverable([shellResult("ok", handoff)]);
-    expect(attemptTelemetryRecord("a01", "cursor", t).reported_command_outcomes).toBeUndefined();
-  });
-
   it("a reported success recovers no earlier real failure of the same command", () => {
-    const t = outcomeAfterDeliverable([
-      shellResult("error"),
-      shellResult("ok", handoff),
-      refined("success"),
-    ]);
+    const t = observed(failedResult);
+    expect(unrecoveredToolErrorFailure(unrecoveredToolErrors(t), false)).toBe(
+      "shell failed without recovery: 1 failing",
+    );
+    observeAttemptTelemetry(t, shellResult("ok", handoff));
+    observeAttemptTelemetry(t, refined("success"));
+    deliver(t);
     expect(unrecoveredToolErrors(t).map((e) => e.summary)).toEqual(["1 failing"]);
     expect(t.statuslessResults).toBe(0);
     // The real failure decides, exactly as without the report.
     expect(t.outcome?.status).toBe("success_with_warnings");
     expect(t.outcome?.toolWarningsCount).toBe(1);
     expect(unrecoveredToolErrorFailure(unrecoveredToolErrors(t), false)).toBe(
-      "shell failed without recovery: 1 failing",
-    );
-  });
-
-  it("the finalizer never escalates an intentional stop; a real failed result still does", () => {
-    // Both read-only lanes ask this of a deliverable-less attempt.
-    for (const completionStatus of ["success", "error", "aborted"]) {
-      const t = observed([shellResult("ok", handoff), refined(completionStatus)]);
-      expect(unrecoveredToolErrorFailure(unrecoveredToolErrors(t), false)).toBeNull();
-    }
-    expect(unrecoveredToolErrorFailure(unrecoveredToolErrors(observed(failedResult)), false)).toBe(
       "shell failed without recovery: 1 failing",
     );
   });
@@ -281,12 +274,7 @@ describe("a reported background completion and telemetry (#546)", () => {
   it("a report outlives a native retry of the attempt, as tool errors do", () => {
     const t = observed(stopped);
     beginNativeRetry(t);
-    setAttemptOutcome(t, {
-      deliverablePresent: true,
-      gatesPassed: null,
-      harnessErrored: false,
-      webRequiredUnsatisfied: false,
-    });
+    deliver(t);
     expect(attemptTelemetryRecord("a01", "cursor", t).reported_command_outcomes?.total).toBe(1);
   });
 

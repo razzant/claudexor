@@ -6,7 +6,7 @@ import {
   DurableJournal,
   journalPartitionDirectory,
 } from "../../daemon/src/store/test-support/fixtures/legacy/journal/index.js";
-import type { ControlSetupJob } from "@claudexor/schema";
+import { queuedSetupJob as job } from "./test-support/queued-setup-job.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SetupJobStore } from "../../daemon/src/store/test-support/fixtures/legacy/cli/setup-job-store.js";
 
@@ -22,41 +22,6 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
   rmSync(plainRoot, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
-
-const job = (jobId: string): ControlSetupJob & { harness: "codex" } => ({
-  jobId,
-  harness: "codex",
-  action: "login",
-  transport: "daemon",
-  state: "queued",
-  phase: "preparing",
-  command: null,
-  guideUrl: null,
-  message: "waiting",
-  createdAt: "2026-01-01T00:00:00.000Z",
-  startedAt: null,
-  finishedAt: null,
-  profileId: null,
-  authCapability: {
-    attemptId: `attempt-${jobId}`,
-    challengeDigest: "a".repeat(64),
-    requestDigest: "b".repeat(64),
-    disclosure: {
-      schemaVersion: 1,
-      protocolVersion: 1,
-      harness: "codex",
-      requested: "subscription",
-      requiredRoute: "vendor_native",
-      requiredSource: "native_session",
-      networkScope: "selected_harness_only",
-      billingKnowledge: "unknown",
-      incrementalCostKnowledge: "unknown",
-      mayConsumeQuota: true,
-      generatedAt: "2026-01-01T00:00:00.000Z",
-    },
-    state: "disclosed",
-  },
-});
 
 /** Open the same written partition twice through the REAL reader: once with
  * the daemon fold, once without, so the journal engine itself is under test. */
@@ -78,6 +43,8 @@ describe("journal fold policy over the setup lifecycle projection", () => {
     const store = new SetupJobStore(root);
     const idempotency = { key: "create-a", client: "test", request: { harness: "codex" } };
     store.create(job("setup-a"), idempotency);
+    const additional = { ...idempotency, key: "also-a" };
+    store.bindCreate("setup-a", additional);
     store.appendLog("setup-a", "launching");
     store.update("setup-a", {
       state: "waiting_for_input",
@@ -106,6 +73,7 @@ describe("journal fold policy over the setup lifecycle projection", () => {
     expect(types("setup.job.saved")).toHaveLength(
       full.filter((r) => r.type === "setup.job.saved").length,
     );
+    expect(types("setup.job.create_bound")).toHaveLength(1);
     expect(types("setup.job.create_bound")).toEqual(
       full.filter((r) => r.type === "setup.job.create_bound"),
     );
@@ -122,7 +90,10 @@ describe("journal fold policy over the setup lifecycle projection", () => {
       expect(replay.recoveryState().status).toBe("ready");
     expect(replayFolded.list()).toEqual(replayFull.list());
     expect(replayFolded.status("setup-a")).toEqual(replayFull.status("setup-a"));
-    expect(replayFolded.resolveCreate(idempotency)).toEqual(replayFull.resolveCreate(idempotency));
+    for (const binding of [idempotency, additional]) {
+      expect(replayFull.resolveCreate(binding)).toEqual(replayFull.status("setup-a"));
+      expect(replayFolded.resolveCreate(binding)).toEqual(replayFull.resolveCreate(binding));
+    }
     expect(replayFolded.events("setup-a")).toEqual(replayFull.events("setup-a"));
     expect(replayFolded.events("setup-b")).toEqual(replayFull.events("setup-b"));
     expect(replayFolded.snapshot("setup-b")).toEqual(replayFull.snapshot("setup-b"));

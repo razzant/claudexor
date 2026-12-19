@@ -9,7 +9,7 @@ import { legacyOracle } from "./test-support/legacy-oracle.js";
 import { runLegacyImport } from "./importer.js";
 import { readResourceRow, readUploadRow } from "./resource-rows.js";
 import { ImportContext } from "./import-context.js";
-import { uploadKeyDigest } from "./upload-binding-retention.js";
+import { lookupIdempotency } from "./idempotency.js";
 import { prepareImportResources } from "./import-resources.js";
 
 const reads = vi.hoisted(() => ({ forbidKeys: false, paths: [] as string[] }));
@@ -135,6 +135,16 @@ describe("legacy resource metadata import", () => {
     };
     const requestDigest = hashJson({ uploadId: upload.uploadId, expectedSha256: null });
     const binding = { operation: "finalize", key: "final", requestDigest, result };
+    const keyDigest = createHash("sha256").update("finalize\0final").digest("hex");
+    const key = { owner: "upload", pid: 0, keyDigest } as const;
+    const expected = {
+      ...key,
+      operation: "finalize",
+      targetId: upload.uploadId,
+      createdAt: time,
+      requestDigest,
+      result,
+    };
     const file = join(f.resources, "uploads", `${upload.uploadId}.json`);
     const original = JSON.parse(fs.readFileSync(file, "utf8"));
     fs.writeFileSync(file, JSON.stringify({ ...original, finalization: binding }));
@@ -148,11 +158,28 @@ describe("legacy resource metadata import", () => {
       expect(readUploadRow(sql, upload.uploadId)).toMatchObject({
         state: "finalizing",
         resourceId: result.resourceId,
-        finalization: { keyDigest: uploadKeyDigest("finalize", "final"), requestDigest, result },
+        finalization: { keyDigest, requestDigest, result },
       });
       expect(readResourceRow(sql, result.resourceId)?.state).toBe("publishing");
-      expect(db.prepare("SELECT state FROM effect_obligation").all()).toEqual([
-        { state: "pending" },
+      expect(lookupIdempotency(sql, key, requestDigest)).toEqual(expected);
+      const obligations = db
+        .prepare(
+          "SELECT kind,key,pid,state,CAST(payload AS TEXT) AS payload FROM effect_obligation",
+        )
+        .all();
+      expect(
+        obligations.map(({ payload, ...row }) => ({
+          ...row,
+          payload: JSON.parse(String(payload)),
+        })),
+      ).toEqual([
+        {
+          kind: "publish_blob",
+          key: upload.uploadId,
+          pid: 0,
+          state: "pending",
+          payload: { sha: result.sha256.slice("sha256:".length), resource_id: result.resourceId },
+        },
       ]);
     } finally {
       db.close();
@@ -160,7 +187,7 @@ describe("legacy resource metadata import", () => {
     // Legacy finalize already returned and resource metadata was subsequently released.
     // Its exact key receipt survives; importing must not recreate resource bytes.
     fs.writeFileSync(
-      join(f.resources, "idempotency", `${uploadKeyDigest("finalize", "final")}.json`),
+      join(f.resources, "idempotency", `${keyDigest}.json`),
       JSON.stringify(binding),
     );
     await runLegacyImport(f.options);
@@ -168,6 +195,7 @@ describe("legacy resource metadata import", () => {
     try {
       const sql = new ImportContext(db, join(f.resources, "blobs"));
       expect(readUploadRow(sql, upload.uploadId)?.state).toBe("published");
+      expect(lookupIdempotency(sql, key, requestDigest)).toEqual(expected);
       expect(readResourceRow(sql, result.resourceId)).toBeUndefined();
       expect(db.prepare("SELECT count(*) AS n FROM effect_obligation").get()).toEqual({ n: 0 });
     } finally {

@@ -35,20 +35,24 @@ const tele = (attempts: unknown[], extra: Record<string, unknown> = {}) =>
   ({ mode: "ask", final_attempt_id: null, attempts, ...extra }) as unknown as RunTelemetry;
 
 describe("controlRoute deciding try when the run left no final answer", () => {
-  it("binds the attempt a failure names (failed strict Ask that reached the adapter)", () => {
-    const t = tele([tryOn("a1", "codex", handed("asked", "served"), null, null)]);
-    expect(
-      controlRoute(t, { primaryHarness: "codex", model: "asked" }, { attemptId: "a1" }),
-    ).toMatchObject({
-      harnessId: "codex",
-      submittedModel: "asked",
-      observedModel: "served",
-      verified: true,
-      adapterHandoff: true,
-      harnessFallback: false,
-      soleHarness: null,
-    });
-  });
+  it.each([
+    { id: "a1", request: { primaryHarness: "codex", model: "asked" }, from: null, fallback: false },
+    { id: "a01", request: {}, from: undefined, fallback: null },
+  ])(
+    "binds a single failed attempt with its recorded handoff ($id)",
+    ({ id, request, from, fallback }) => {
+      const t = tele([tryOn(id, "codex", handed("asked", "served"), null, from)]);
+      expect(controlRoute(t, request, { attemptId: id })).toMatchObject({
+        harnessId: "codex",
+        submittedModel: "asked",
+        observedModel: "served",
+        verified: true,
+        adapterHandoff: true,
+        harnessFallback: fallback,
+        soleHarness: null,
+      });
+    },
+  );
 
   it("a pre-dispatch refusal reads adapter_handoff=false, not unknown", () => {
     const t = tele([tryOn("a1", "codex", null)]);
@@ -108,10 +112,12 @@ describe("controlRoute deciding try when the run left no final answer", () => {
       outcome: { status: "success_with_warnings", deliverable_present: true },
     }));
     const ended = { deep_scan_synthesis: { status: "skipped", reducer_attempt_id: null } };
-    expect(controlRoute(tele(scouts, ended), {}, null, "second")).toMatchObject({
-      harnessId: "second",
-      observedModel: "second-observed",
-    });
+    for (const attempts of [scouts, [...scouts].reverse()]) {
+      expect(controlRoute(tele(attempts, ended), {}, null, "second")).toMatchObject({
+        harnessId: "second",
+        observedModel: "second-observed",
+      });
+    }
     // A retained-but-incomplete scout can look successful even if it was the only one.
     expect(controlRoute(tele(scouts.slice(0, 1), ended), {})).toMatchObject({
       harnessId: null,
@@ -286,15 +292,18 @@ describe("controlRoute harness substitution follows the router, not the pool siz
     });
   });
 
-  it("a model-id effort carrier keeps the hint and the id it prepared", () => {
-    const carried = handed("family", "family-high", { native: "family-high" });
-    const t = tele([tryOn("a1", "cursor", carried)], { final_attempt_id: "a1" });
-    expect(controlRoute(t, { primaryHarness: "cursor", model: "family" })).toMatchObject({
-      submittedModel: "family",
-      submittedNativeModel: "family-high",
-      observedModel: "family-high",
-    });
-  });
+  it.each(["family-high", "observed-version"])(
+    "keeps the model hint and prepared id when the adapter reports %s",
+    (observed) => {
+      const carried = handed("family", observed, { native: "family-high" });
+      const t = tele([tryOn("a1", "cursor", carried)], { final_attempt_id: "a1" });
+      expect(controlRoute(t, { primaryHarness: "cursor", model: "family" })).toMatchObject({
+        submittedModel: "family",
+        submittedNativeModel: "family-high",
+        observedModel: observed,
+      });
+    },
+  );
 });
 
 describe("controlRoute native retries inside one attempt", () => {
@@ -413,16 +422,6 @@ describe("controlRoute binds a failure's attempt only to its proven author", () 
       adapterHandoff: null,
       soleHarness: null,
       verified: false,
-    });
-  });
-
-  it("an older record of a run with one recorded attempt keeps its real route", () => {
-    const t = tele([tryOn("a01", "codex", handed("asked", "served"))]);
-    expect(controlRoute(t, {}, { attemptId: "a01" })).toMatchObject({
-      harnessId: "codex",
-      observedModel: "served",
-      adapterHandoff: true,
-      verified: true,
     });
   });
 

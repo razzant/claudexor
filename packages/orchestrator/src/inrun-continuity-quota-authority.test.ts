@@ -135,37 +135,47 @@ describe("in-run rotation reads the current quota authority (#457)", () => {
     expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
   });
 
-  it("a stale but still live weekly limit keeps blocking after the short window reset", async () => {
-    const quota = authority();
-    const weeklyReset = 6 * 24 * HOUR;
-    observe(quota, "b", [
-      window("five_hour", 1, 60_000, 18_000),
-      window("seven_day", 1, weeklyReset, 604_800),
-    ]);
-    let limited = false;
-    const o = await run({
-      mode: "ask",
-      profiles: ["a", "b"],
-      deps: { quotaSnapshots: () => quota.read().snapshots },
-      onProbe: () => {
-        if (limited) vi.setSystemTime(t0 + 120_000);
-      },
-      script: function* ({ profile, emit, spec }) {
-        limited = true;
-        yield* progressThenLimit(emit, spec.cwd, profile);
-      },
-    });
-    expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
-    expect(o.rotated).toEqual([]);
-    expect(o.result.lifecycle).toBe("failed");
-    expect(exhausted(o)?.candidates).toContainEqual(
-      expect.objectContaining({
-        profile_id: "b",
-        rejected: "cooldown",
-        resets_at: at(weeklyReset),
-      }),
-    );
-  });
+  it.each([
+    ["display", 2, "cooldown"],
+    ["admission", 2, "headroom_exceeded"],
+    ["admission", 6, "cooldown"],
+  ] as const)(
+    "the weekly limit still blocks after the short window resets (%s after %i minutes)",
+    async (source, minutes, rejected) => {
+      const quota = authority();
+      const weeklyReset = 6 * 24 * HOUR;
+      observe(quota, "b", [
+        window("five_hour", 1, 60_000, 18_000),
+        window("seven_day", 1, weeklyReset, 604_800),
+      ]);
+      let limited = false;
+      const o = await run({
+        mode: "ask",
+        profiles: ["a", "b"],
+        deps: {
+          quotaSnapshots: () =>
+            (source === "display" ? quota.read() : quota.readAdmission()).snapshots,
+        },
+        onProbe: () => {
+          if (limited) vi.setSystemTime(t0 + minutes * 60_000);
+        },
+        script: function* ({ profile, emit, spec }) {
+          limited = true;
+          yield* progressThenLimit(emit, spec.cwd, profile);
+        },
+      });
+      expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
+      expect(o.rotated).toEqual([]);
+      expect(o.result.lifecycle).toBe("failed");
+      expect(exhausted(o)?.candidates).toContainEqual(
+        expect.objectContaining({
+          profile_id: "b",
+          rejected,
+          resets_at: at(weeklyReset),
+        }),
+      );
+    },
+  );
 
   it("an already-tried account stays excluded even after its own window reset", async () => {
     const quota = authority();

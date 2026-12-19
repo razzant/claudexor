@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   compareProcessBirth,
   executeWin32ProcessTimes,
@@ -139,6 +139,7 @@ describe("writer PID reuse", () => {
       read: (pid) => windowsIdentity(pid, "133000000000000002"),
       self: () => windowsIdentity(process.pid, "133000000000000003"),
     };
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
     try {
       expect(inspectDaemonWriterLease(socket, { identity })).toMatchObject({
         status: "owned",
@@ -150,7 +151,9 @@ describe("writer PID reuse", () => {
       );
       expect(lease.owner.identity).toEqual(identity.self());
       lease.release();
+      expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
     } finally {
+      kill.mockRestore();
       rmSync(root, { recursive: true, force: true });
     }
   });

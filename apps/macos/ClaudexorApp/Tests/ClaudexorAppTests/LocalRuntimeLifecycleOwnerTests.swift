@@ -188,8 +188,14 @@ struct LocalRuntimeLifecycleOwnerTests {
         default:
             #expect(mkfifo(leaf.path, 0o600) == 0)
         }
+        var before = stat(), after = stat()
+        try #require(lstat(leaf.path, &before) == 0)
         #expect(LocalRuntimeLifecycleOwner(serviceRoot: root).claim(.reconciliation)
             == .refused(.unsafeLockFile(path: leaf.path)))
+        try #require(lstat(leaf.path, &after) == 0)
+        #expect(after.st_ino == before.st_ino)
+        #expect(after.st_mode == before.st_mode)
+        if kind == "permissions" { #expect(try Data(contentsOf: leaf) == bytes) }
         #expect(try Data(contentsOf: target) == bytes)
     }
 
@@ -285,13 +291,14 @@ struct LocalRuntimeLifecycleOwnerTests {
         return helper.terminationStatus
     }
 
-    @Test func reconciliationUsesFreshIdentityAfterAnotherAppReleasesOwnership() async throws {
+    @Test(arguments: [true, false])
+    func reconciliationUsesTheCurrentBuildDespiteAStaleObservation(afterContention: Bool) async throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
         let otherCopy = LocalRuntimeLifecycleOwner(serviceRoot: root)
         let owner = LocalRuntimeLifecycleOwner(serviceRoot: root)
-        let lease = try #require(otherCopy.claim(.installation).lease)
-        let old = RuntimeClosureIdentity(version: "3.1.0", buildSha: String(repeating: "a", count: 40))
+        let old = RuntimeClosureIdentity(
+            version: afterContention ? "3.1.0" : "3.1.2", buildSha: String(repeating: "a", count: 40))
         let selected = RuntimeClosureIdentity(version: "3.2.0", buildSha: String(repeating: "b", count: 40))
         let newer = RuntimeClosureIdentity(version: "3.3.0", buildSha: String(repeating: "c", count: 40))
         let daemon = ReconciliationDaemonStub()
@@ -301,12 +308,23 @@ struct LocalRuntimeLifecycleOwnerTests {
             daemon: daemon, lifecycleOwner: owner,
             targetClosure: { LocalRuntimeClosureSelection(
                 scriptURL: URL(fileURLWithPath: "/fixtures/daemon"), authority: .installed(selected)) })
-        #expect(await sut.reconcile(serving: old) == .deferredForLifecycle)
-        daemon.servingIdentity = newer
-        otherCopy.release(lease)
-        #expect(await sut.reconcile(serving: old) == .deferred(.targetNotNewer, serving: newer, target: selected))
+        if afterContention {
+            let lease = try #require(otherCopy.claim(.installation).lease)
+            #expect(await sut.reconcile(serving: old) == .deferredForLifecycle)
+            otherCopy.release(lease)
+        }
+        daemon.setServingIdentity(newer)
+        daemon.setRunningIdentity(newer)
+        let result = await sut.reconcile(serving: old)
+        #expect(result == .deferred(.targetNotNewer, serving: newer, target: selected))
         #expect(daemon.stops == 0)
         #expect(daemon.starts == 0)
+        #expect(daemon.stoppedIdentities.isEmpty)
+        guard case let .useCompatible(notice) = LocalDaemonReconciliationPolicy(result) else {
+            Issue.record("Expected to keep the newer serving engine")
+            return
+        }
+        #expect(notice?.isEmpty == false)
     }
 
     @Test func refusalIsNotContentionAndNamesTheUnusableObject() throws {
@@ -542,35 +560,33 @@ struct LocalRuntimeLifecycleOwnerTests {
             let leaf = serviceRoot.appendingPathComponent("lifecycle.lock")
             try FileManager.default.createSymbolicLink(
                 at: leaf, withDestinationURL: serviceRoot.appendingPathComponent("elsewhere"))
-            // A temporary root behind a symlinked ancestor refuses the directory
-            // itself; a canonical one reaches the lock. Either is a real refusal.
-            guard case let .refused(refusal) = LocalRuntimeLifecycleOwner(serviceRoot: serviceRoot)
-                .claim(.installation) else {
-                Issue.record("The fixture lock must be refused")
-                return
+            // On macOS an alias can reject the directory before reaching the
+            // lock. Exercise the lock itself using its POSIX spelling as well.
+            let resolved = try #require(realpath(serviceRoot.path, nil))
+            defer { free(resolved) }
+            let canonical = URL(fileURLWithPath: String(cString: resolved))
+            let inputs = canonical.path == serviceRoot.path ? [canonical] : [serviceRoot, canonical]
+            for root in inputs {
+                let owner = LocalRuntimeLifecycleOwner(serviceRoot: root)
+                let refusal: LocalRuntimeLifecycleRefusal = root.path == canonical.path
+                    ? .unsafeLockFile(path: root.appendingPathComponent("lifecycle.lock").path)
+                    : .unsafeServiceDirectory(path: root.path)
+                try #require(owner.claim(.installation) == .refused(refusal))
+                let model = AppModel(requestNotificationAuthorization: false, lifecycleOwner: owner)
+                let connecting = Task { @MainActor in await model.connect() }
+                let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while model.localDaemonReconciliationNotice == nil, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let notice = "Claudexor did not start the engine: \(refusal.reason)."
+                #expect(model.localDaemonReconciliationNotice == notice)
+                #expect(model.health == .offline)
+                #expect(RootView.showsEnginePlaceholder(for: model))
+                #expect(UpdateChip.notice(for: model) == notice)
+                connecting.cancel()
+                await connecting.value
+                #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("elsewhere").path))
             }
-            if LocalRuntimeLifecycleOwner.hasCanonicalServiceDirectoryPath(serviceRoot) {
-                #expect(refusal == .unsafeLockFile(path: leaf.path))
-            }
-
-            let model = AppModel(
-                requestNotificationAuthorization: false,
-                lifecycleOwner: LocalRuntimeLifecycleOwner(serviceRoot: serviceRoot))
-            let connecting = Task { @MainActor in await model.connect() }
-            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-            while model.localDaemonReconciliationNotice == nil, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            let notice = "Claudexor did not start the engine: \(refusal.reason)."
-            #expect(model.localDaemonReconciliationNotice == notice)
-            #expect(model.health == .offline)
-            // No local connection, remote or cached thread: the placeholder is
-            // what this launch shows, and it carries the cause.
-            #expect(RootView.showsEnginePlaceholder(for: model))
-            #expect(UpdateChip.notice(for: model) == notice)
-            connecting.cancel()
-            await connecting.value
-            #expect(!FileManager.default.fileExists(atPath: serviceRoot.appendingPathComponent("elsewhere").path))
         }
     }
 }

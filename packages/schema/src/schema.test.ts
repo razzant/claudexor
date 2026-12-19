@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { EffortHint, mergeEffortLadders } from "./effort.js";
 import * as SetupLoginProtocol from "./setup-login-protocol.js";
@@ -71,20 +72,18 @@ describe("AuthSourceReadiness compatibility", () => {
       availability: "unknown",
       verification: "not_run",
     });
-    expect(() =>
-      ConformanceReport.parse({
-        harness_id: "codex",
-        status: "ok",
-        auth_sources: [
-          { source: "native_session", availability: "present", verification: "passed" },
-        ],
-      }),
-    ).toThrow();
+    for (const source of [
+      { source: "native_session", availability: "present", verification: "passed" },
+      { source: "native_session", availability: "available", verification: "pending" },
+    ])
+      expect(() =>
+        ConformanceReport.parse({ harness_id: "codex", status: "ok", auth_sources: [source] }),
+      ).toThrow();
   });
 });
 
 describe("Control credential next-up route compatibility", () => {
-  it("accepts both current route-aware and legacy native projections", () => {
+  it("accepts both route-aware and legacy native projections", () => {
     const base = {
       profiles: [],
       harnessAccounts: [
@@ -112,21 +111,23 @@ describe("Control credential next-up route compatibility", () => {
 });
 
 describe("TaskContract", () => {
+  const minimal = {
+    task_id: "t-1",
+    created_at: "2026-06-05T00:00:00Z",
+    repo: { root: "/repo", base_ref: "main" },
+    schema_version: 2,
+    mode: { kind: "agent" },
+    user_intent: { raw: "do the thing" },
+  };
   it("applies defaults from minimal input", () => {
-    const tc = TaskContract.parse({
-      task_id: "t-1",
-      created_at: "2026-06-05T00:00:00Z",
-      repo: { root: "/repo", base_ref: "main" },
-      schema_version: 2,
-      mode: { kind: "agent" },
-      user_intent: { raw: "do the thing" },
-    });
+    const tc = TaskContract.parse(minimal);
     expect(tc.access.requested_profile).toBe("workspace_write");
     expect(tc.access.effective_profile).toBe("workspace_write");
     expect(tc.external_context.effective_mode).toBe("auto");
     expect(tc.budget.routing_goal).toBe("auto");
     expect(tc.constraints.protected_path_approvals).toEqual([]);
     expect(tc.convergence.require_tests_pass).toBe(true);
+    expect(tc.convergence.require_no_accepted_needs_human_open).toBe(true);
     expect(tc).not.toHaveProperty("review_requested");
     expect(TaskContract.parse({ ...tc, review_requested: false }).review_requested).toBe(false);
     expect(ControlRunStartRequest.parse({ prompt: "hello" })).not.toHaveProperty("review");
@@ -178,6 +179,17 @@ describe("TaskContract", () => {
     };
     expect(TaskContract.safeParse(historical).success).toBe(true);
     expect(ActiveTaskContract.safeParse(historical).success).toBe(false);
+    const active = structuredClone(historical);
+    active.access = { requested_profile: "workspace_write", effective_profile: "workspace_write" };
+    active.tests.commands[0]!.trust_grant.accessProfile = "workspace_write";
+    expect(ActiveTaskContract.safeParse(active).success).toBe(true);
+    for (const field of ["requested_profile", "effective_profile"] as const) {
+      const access = { ...active.access, [field]: "external_sandbox_full" };
+      expect(ActiveTaskContract.safeParse({ ...active, access }).success).toBe(false);
+    }
+    expect(ActiveTaskContract.safeParse({ ...active, tests: historical.tests }).success).toBe(
+      false,
+    );
     expect(
       RecordedAppliedAttemptFacts.parse({
         harness_home_isolated: true,
@@ -193,14 +205,6 @@ describe("TaskContract", () => {
   });
 
   it("requires an explicit gate list only when decoding frozen task authority", () => {
-    const minimal = {
-      task_id: "t-1",
-      created_at: "2026-06-05T00:00:00Z",
-      repo: { root: "/repo", base_ref: "main" },
-      schema_version: 2,
-      mode: { kind: "agent" },
-      user_intent: { raw: "do the thing" },
-    };
     expect(TaskContract.parse(minimal).tests.commands).toEqual([]);
     expect(FrozenTaskContractArtifact.safeParse(minimal).success).toBe(false);
     expect(FrozenTaskContractArtifact.safeParse({ ...minimal, tests: {} }).success).toBe(false);
@@ -265,13 +269,10 @@ describe("runtime concurrency settings surface", () => {
 // by BOTH default sites, so the persisted-config and wire-snapshot literals
 // cannot drift. Absent-field semantics only: explicit values are never migrated.
 describe("harness inactivity watchdog default", () => {
-  it("defaults runtime.harness_inactivity_timeout_ms to the named constant", () => {
+  it("uses the named default in persisted config and on the settings wire", () => {
     expect(GlobalConfig.parse({}).runtime.harness_inactivity_timeout_ms).toBe(
       HARNESS_INACTIVITY_TIMEOUT_DEFAULT_MS,
     );
-  });
-
-  it("mirrors the same default on the ControlSettingsSnapshot wire schema", () => {
     expect(ControlSettingsSnapshot.parse({}).runtime.harnessInactivityTimeoutMs).toBe(
       HARNESS_INACTIVITY_TIMEOUT_DEFAULT_MS,
     );
@@ -368,6 +369,12 @@ describe("RouteProof + HarnessManifest", () => {
     });
     expect(rp.status).toBe("verified");
     expect(rp.requested.model_hint).toBeNull();
+    const fallback = {
+      ...rp,
+      status: "same_model_fallback",
+      requested: { ...rp.requested, model_hint: "gpt-5.5" },
+    };
+    expect(RouteProof.safeParse(fallback).data).toEqual(fallback);
   });
 
   it("parses a harness manifest with capabilities", () => {
@@ -648,128 +655,35 @@ describe("Control API schemas", () => {
         repoRoot: "/repo",
       }),
     ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerEfforts: { anthropic: 1 },
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerEfforts: { anthropic: "banana split" },
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerModels: { opneai: "gpt-4o" },
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        primaryHarness: "",
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        primaryHarness: "   ",
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        model: "",
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        model: "   ",
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerModels: { openai: "" },
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerModels: { openai: "   " },
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        harnesses: ["codex", "   "],
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
+    for (const fields of [
+      { reviewerEfforts: { anthropic: 1 } },
+      { reviewerEfforts: { anthropic: "banana split" } },
+      { reviewerModels: { opneai: "gpt-4o" } },
+      { primaryHarness: "" },
+      { primaryHarness: "   " },
+      { model: "" },
+      { model: "   " },
+      { reviewerModels: { openai: "" } },
+      { reviewerModels: { openai: "   " } },
+      { harnesses: ["codex", "   "] },
+      {
         tests: [
           { program: "pnpm", args: ["test"] },
           { program: "   ", args: [] },
         ],
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerPanel: [{ harness: "", model: "gpt" }],
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerPanel: [{ harness: "   ", model: "gpt" }],
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerPanel: [{ harness: "cursor", model: "   " }],
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        reviewerPanel: [{ harness: "cursor", effort: "TURBO BOOST" }],
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        protectedPathApprovals: [{ path: "   " }],
-      }),
-    ).toThrow();
-    expect(() =>
-      ControlRunStartRequest.parse({
-        prompt: "bad",
-        mode: "ask",
-        protectedPathApprovals: [{ path: "packages/**/*.test.ts", reason: "   " }],
-      }),
-    ).toThrow();
+      },
+      { reviewerPanel: [{ harness: "", model: "gpt" }] },
+      { reviewerPanel: [{ harness: "   ", model: "gpt" }] },
+      { reviewerPanel: [{ harness: "cursor", model: "   " }] },
+      { reviewerPanel: [{ harness: "cursor", effort: "TURBO BOOST" }] },
+      { protectedPathApprovals: [{ path: "   " }] },
+      { protectedPathApprovals: [{ path: "packages/**/*.test.ts", reason: "   " }] },
+    ]) {
+      expect(
+        () => ControlRunStartRequest.parse({ prompt: "bad", mode: "ask", ...fields }),
+        JSON.stringify(fields),
+      ).toThrow();
+    }
   });
 
   it("parses setup-job + spec contracts", () => {
@@ -974,6 +888,8 @@ describe("v0.9 threads / sessions / decision", () => {
     expect(t.auth_preference).toBe("auto");
     expect(t.repo).toBeNull();
     expect(t.run_ids).toEqual([]);
+    expect(t.workspace.mode).toBe("in_place");
+    expect(t.workspace.worktree_path).toBeNull();
   });
 
   it("parses a Session as a re-hostable cache pointer", () => {
@@ -988,18 +904,6 @@ describe("v0.9 threads / sessions / decision", () => {
     expect(s.last_observed_model).toBeNull();
     expect(s.resume_kind).toBe("none");
     expect(s.state).toBe("live");
-  });
-
-  it("defaults a Thread to an in-place workspace", () => {
-    const t = Thread.parse({
-      schema_version: 2,
-      id: "th-1",
-      created_at: "2026-06-12T00:00:00Z",
-      updated_at: "2026-06-12T00:00:00Z",
-    });
-    expect(t.workspace.mode).toBe("in_place");
-    expect(t.workspace.worktree_path).toBeNull();
-    expect(t.state).toBe("active");
   });
 
   it("parses a ThreadTurn with a null continuity disclosure by default", () => {
@@ -1077,6 +981,8 @@ describe("v0.9 threads / sessions / decision", () => {
     expect(d.findingIds).toEqual(["f-1"]);
     expect(() => ControlRunDecisionRequest.parse({ action: "bogus" })).toThrow();
     expect(() => ControlRunDecisionRequest.parse({ action: "apply", surprise: 1 })).toThrow();
+    expect(() => ControlRunDecisionRequest.parse({ action: "apply" })).toThrow();
+    expect(() => ControlRunDecisionRequest.parse({ ...d, surprise: 1 })).toThrow();
   });
 
   it("requires the captured_result reason only for the taken decision", () => {
@@ -1084,6 +990,9 @@ describe("v0.9 threads / sessions / decision", () => {
       ControlRunDecisionRequest.parse({ action: "taken", reason: "captured_result" }),
     ).toMatchObject({ action: "taken", reason: "captured_result" });
     expect(() => ControlRunDecisionRequest.parse({ action: "taken" })).toThrow(/reason/);
+    expect(() => ControlRunDecisionRequest.parse({ action: "taken", reason: "other" })).toThrow(
+      /reason/,
+    );
     expect(() =>
       ControlRunDecisionRequest.parse({ action: "discard", reason: "captured_result" }),
     ).toThrow(/reason/);
@@ -1099,18 +1008,6 @@ describe("v0.9 threads / sessions / decision", () => {
     expect(ct.needsHuman).toBe(true);
     expect(ct.authPreference).toBe("auto");
     expect(ct.state).toBe("active");
-  });
-
-  it("defaults the convergence fields on a TaskContract", () => {
-    const tc = TaskContract.parse({
-      task_id: "t-1",
-      created_at: "2026-06-12T00:00:00Z",
-      repo: { root: "/repo", base_ref: "main" },
-      schema_version: 2,
-      mode: { kind: "agent" },
-      user_intent: { raw: "do the thing" },
-    });
-    expect(tc.convergence.require_no_accepted_needs_human_open).toBe(true);
   });
 });
 
@@ -1144,24 +1041,18 @@ describe("CredentialProfile validation (INV-135)", () => {
   });
 
   it("secret-ref kinds require secret_ref and refuse isolation_locator", () => {
-    expect(
-      CredentialProfile.safeParse({
-        ...base,
-        credential_kind: "oauth_token",
-        secret_ref: "claude_oauth:work",
-      }).success,
-    ).toBe(true);
-    expect(CredentialProfile.safeParse({ ...base, credential_kind: "api_key" }).success).toBe(
-      false,
-    );
-    expect(
-      CredentialProfile.safeParse({
-        ...base,
-        credential_kind: "api_key",
-        secret_ref: "anthropic:work",
-        isolation_locator: "/abs/dir",
-      }).success,
-    ).toBe(false);
+    for (const [credential_kind, secret_ref] of [
+      ["oauth_token", "claude_oauth:work"],
+      ["api_key", "anthropic:work"],
+    ]) {
+      const profile = { ...base, credential_kind };
+      expect(CredentialProfile.safeParse({ ...profile, secret_ref }).success).toBe(true);
+      expect(CredentialProfile.safeParse(profile).success).toBe(false);
+      expect(
+        CredentialProfile.safeParse({ ...profile, secret_ref, isolation_locator: "/abs/dir" })
+          .success,
+      ).toBe(false);
+    }
   });
 
   it("secret_ref must be NAMESPACED — a bare engine-default slot is refused (round-15 #5)", () => {
@@ -1209,6 +1100,11 @@ describe("CredentialProfile validation (INV-135)", () => {
     };
     const dup = GlobalConfig.safeParse({ credential_profiles: [entry, entry] });
     expect(dup.success).toBe(false);
+    expect(() =>
+      GlobalConfig.parse({
+        credential_profiles: [entry, { ...entry, isolation_locator: "/abs/other" }],
+      }),
+    ).toThrow(/duplicate credential profile/);
     const distinct = GlobalConfig.safeParse({
       credential_profiles: [
         entry,
@@ -1324,5 +1220,15 @@ describe("SetupLoginAbsolutePath (cross-platform absolute paths)", () => {
     // silently accept relative paths; the regex is the shared contract.
     expect(SetupLoginProtocol.ABSOLUTE_PATH_PATTERN.test("C:\\x")).toBe(true);
     expect(SetupLoginProtocol.ABSOLUTE_PATH_PATTERN.test("C:x")).toBe(false);
+    const schema = JSON.parse(
+      readFileSync(new URL("../generated/ControlSetupJob.schema.json", import.meta.url), "utf8"),
+    );
+    const pattern =
+      schema.definitions.ControlSetupJob.properties.authorization.properties.executable.properties
+        .realpath.pattern;
+    expect(pattern).toEqual(expect.any(String));
+    const published = new RegExp(pattern);
+    for (const path of [...accepted, "C:\\x"]) expect(published.test(path)).toBe(true);
+    for (const path of [...refused, "C:x"]) expect(published.test(path)).toBe(false);
   });
 });

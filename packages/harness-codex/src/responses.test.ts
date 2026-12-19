@@ -1,13 +1,6 @@
-import { ReadableStream } from "node:stream/web";
+import { nativeItems, frame, stream } from "./test-support/responses-stream.js";
 import { describe, expect, it } from "vitest";
-import {
-  ModelCallRequest,
-  ModelCallResult,
-  type ModelCallOptions,
-  type ModelRoute,
-  type ProcessingReceipt,
-} from "@claudexor/schema";
-import { processingAdmissionProblem } from "./processing-refusal.js";
+import { ModelCallRequest, ModelCallResult, type ModelRoute } from "@claudexor/schema";
 import {
   buildResponsesRequest,
   CODEX_CONTINUATION_FORMAT,
@@ -32,49 +25,6 @@ const request = (changes: Record<string, unknown> = {}) =>
     ],
     ...changes,
   });
-const nativeItems = [
-  {
-    type: "reasoning",
-    id: "rs_native",
-    encrypted_content: "OPAQUE+/==",
-    summary: [{ type: "summary_text", text: "думать" }],
-    extra: { kept: true },
-  },
-  {
-    type: "message",
-    id: "msg_native",
-    role: "assistant",
-    phase: "commentary",
-    content: [{ type: "output_text", text: "готово 🐍" }],
-  },
-  {
-    type: "function_call",
-    id: "fc_native",
-    call_id: "call_original",
-    name: "inspect",
-    arguments: '{ "path": "a" }',
-    encrypted_function_args: ["opaque-args"],
-  },
-];
-const frame = (value: unknown, newline = "\n") =>
-  `data: ${JSON.stringify(value)}${newline}${newline}`;
-function stream(value: string, chunkSize = 5): Response {
-  const bytes = new TextEncoder().encode(value);
-  let offset = 0;
-  return new Response(
-    new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (offset >= bytes.length) {
-          controller.close();
-          return;
-        }
-        controller.enqueue(bytes.slice(offset, offset + chunkSize));
-        offset += chunkSize;
-      },
-    }),
-  );
-}
-
 describe("Codex model request translation", () => {
   it("preserves every instruction role, message order and literal content", () => {
     const value = request({
@@ -152,7 +102,12 @@ describe("Codex model request translation", () => {
       const body = buildResponsesRequest(
         request({
           toolChoice,
-          tools: [{ type: "function", function: { name: "inspect", parameters } }],
+          tools: [
+            {
+              type: "function",
+              function: { name: "inspect", parameters: structuredClone(parameters) },
+            },
+          ],
           options: {
             parallelToolCalls: false,
             reasoningEffort: "ultra",
@@ -249,7 +204,11 @@ describe("Codex model request translation", () => {
                 function: { name: "inspect", arguments: "{}" },
               },
             ],
-            nativeContinuation: { format: CODEX_CONTINUATION_FORMAT, route, payload: nativeItems },
+            nativeContinuation: {
+              format: CODEX_CONTINUATION_FORMAT,
+              route,
+              payload: structuredClone(nativeItems),
+            },
           },
           { role: "tool", tool_call_id: "call_original", content: "result" },
         ],
@@ -386,45 +345,6 @@ describe("Codex model request translation", () => {
       ).toThrow("exact account");
     },
   );
-  it("dispatches the requested model after a round this account served with another one", async () => {
-    const served = await readResponsesStream(
-      stream(
-        frame({
-          type: "response.completed",
-          response: { model: "model-two", output: nativeItems },
-        }),
-      ),
-      route,
-    );
-    // The stamp stays truthful: the turn is bound to the model that produced it.
-    expect(served.message?.nativeContinuation?.route).toEqual({ ...route, model: "model-two" });
-    const body = buildResponsesRequest(
-      request({
-        messages: [
-          { role: "user", content: "user" },
-          served.message!,
-          { role: "tool", tool_call_id: "call_original", content: "result" },
-        ],
-      }),
-      route,
-    );
-    expect(body.model).toBe("model-one");
-    const input = body.input as Array<Record<string, unknown>>;
-    expect(input.map((item) => item.type)).toEqual([
-      "message",
-      "message",
-      "function_call",
-      "function_call_output",
-    ]);
-    expect(input.some((item) => "id" in item || "encrypted_content" in item)).toBe(false);
-    expect(input.slice(2).map((item) => item.call_id)).toEqual(["call_original", "call_original"]);
-  });
-  it.each([{ maxOutputTokens: 1 }, { temperature: 0 }])(
-    "refuses unsupported options %j",
-    (options) => {
-      expect(() => buildResponsesRequest(request({ options }), route)).toThrow("does not support");
-    },
-  );
   it("refuses malformed images and tool outputs instead of dropping content", () => {
     expect(() =>
       buildResponsesRequest(
@@ -432,6 +352,16 @@ describe("Codex model request translation", () => {
         route,
       ),
     ).toThrow("tool_call_id");
+    expect(() =>
+      buildResponsesRequest(
+        request({
+          messages: [
+            { role: "user", content: [{ type: "image_url", image_url: { detail: "high" } }] },
+          ],
+        }),
+        route,
+      ),
+    ).toThrow("requires an image URL or data URL");
     expect(() =>
       buildResponsesRequest(
         request({ messages: [{ role: "user", content: [{ type: "audio", bytes: "AA==" }] }] }),
@@ -599,13 +529,15 @@ describe("Codex native SSE outcomes", () => {
     });
   });
 
-  it.each(["tool_choice.type", "input[3].output[1].image_url", "input[4].summary[0].text"])(
-    "names the field %s that the builder writes or replays",
-    (param) => {
-      const problem = providerProblem(400, { error: { code: "invalid_value", param } });
-      expect(problem.context.parameter).toBe(param);
-    },
-  );
+  it.each([
+    "tool_choice.type",
+    "input[3].output[1].image_url",
+    "input[4].summary[0].text",
+    "input[2].encrypted_content",
+  ])("names the field %s that the builder writes or replays", (param) => {
+    const problem = providerProblem(400, { error: { code: "invalid_value", param } });
+    expect(problem.context.parameter).toBe(param);
+  });
 
   it("names the vendor's own rejection of a replayed reasoning item", () => {
     const error = { code: "invalid_encrypted_content", param: "input[4].encrypted_content" };
@@ -671,6 +603,9 @@ describe("Codex native SSE outcomes", () => {
       vendorCode: "server_error",
       failure: { cause: "overload", scope: "unknown", generation: "unknown" },
     });
+    const privateCode = providerProblem(400, { error: { code: "lilac_napkins" } });
+    expect(privateCode.context).not.toHaveProperty("vendorCode");
+    expect(JSON.stringify(privateCode)).not.toContain("lilac_napkins");
     // Nothing recognized publishes nothing new, and unknown strings stay private.
     const unknown = providerProblem(400, {
       error: {
@@ -688,36 +623,6 @@ describe("Codex native SSE outcomes", () => {
     expect(unknown.message).not.toContain("opaque_backend_code");
     expect(unknown.message).not.toContain("picnic_class");
     expect(unknown.message).not.toContain("private refusal");
-  });
-
-  it("keeps Flex classification reading vendorCode, never the display key", () => {
-    const options: ModelCallOptions = { processingPreference: "economy" };
-    const submitted: ProcessingReceipt = {
-      requested: "economy",
-      submitted: "economy",
-      submittedNative: "flex",
-      observed: "economy",
-      observedNative: ["flex"],
-      reason: null,
-      source: "fixture",
-    };
-    // The documented Flex capacity refusal keeps its typed no-generation outcome and drops resetsAt.
-    const documented = providerProblem(429, {
-      error: { code: "resource_unavailable", resets_at: 1900000000 },
-    });
-    const flexCap = processingAdmissionProblem(documented, options, submitted);
-    expect(flexCap).toMatchObject({
-      code: "processing_unavailable",
-      context: { processingRefusal: "capacity", generationStarted: false },
-    });
-    expect(flexCap.context).not.toHaveProperty("resetsAt");
-    // The same class behind an unknown code rides only the display key: with no
-    // `vendorCode` the classifier returns the problem itself, so the new key
-    // cannot switch the Flex or tariff decision.
-    const hiddenCapacity = providerProblem(429, {
-      error: { code: "opaque_backend_code", type: "resource_unavailable" },
-    });
-    expect(processingAdmissionProblem(hiddenCapacity, options, submitted)).toBe(hiddenCapacity);
   });
 
   it("keeps incomplete and missing terminals distinct when they carry an error code", async () => {
@@ -839,14 +744,18 @@ describe("Codex native SSE outcomes", () => {
     );
     expect(result.outcome).toBe("completed");
   });
-  it("does not expose half-built or nameless tool calls", async () => {
+  it.each([
+    { name: "read", arguments: "{" },
+    { call_id: "call_one", arguments: "{}" },
+    { call_id: "call_one", name: "read" },
+  ])("rejects an incomplete function call at completion (%j)", async (call) => {
     const result = await readResponsesStream(
       stream(
         frame({
           type: "response.completed",
           response: {
             model: "model-one",
-            output: [{ type: "function_call", name: "read", arguments: "{" }],
+            output: [{ type: "function_call", ...call }],
           },
         }),
       ),
@@ -865,8 +774,14 @@ describe("Codex native SSE outcomes", () => {
       new Response(new Uint8Array([0xc3, 0x28])),
       route,
     );
-    expect(contradictory.outcome).toBe("unknown");
-    expect(invalidUtf8.outcome).toBe("unknown");
+    expect(contradictory).toMatchObject({
+      outcome: "unknown",
+      problem: { context: { stage: "terminal" } },
+    });
+    expect(invalidUtf8).toMatchObject({
+      outcome: "unknown",
+      problem: { context: { stage: "decode" } },
+    });
   });
   it("preserves typed quota reported inside a terminal failed stream", async () => {
     const result = await readResponsesStream(

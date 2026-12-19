@@ -513,6 +513,7 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       childGone = run.signal === null;
       expect(run.error, `${run.stdout}\n${run.stderr}`).toBeUndefined();
       const report = JSON.parse(readFileSync(join(scratch, "report.json"), "utf8"));
+      const timedOut = /Hook timed out in 1000ms|STACK_TRACE_ERROR\n\s+at afterEach/;
       const file = (name) =>
         report.testResults.find((r) => basename(r.name) === `${name}.test.mjs`);
       // A failing afterEach is reported on its test, an afterAll on its file.
@@ -574,9 +575,7 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       // registration (Vitest's STACK_TRACE_ERROR); the removal itself succeeded.
       const eachOld = file("each-old-shape");
       expect(eachOld.status).toBe("failed");
-      expect(failures(eachOld)).toMatch(
-        /Hook timed out in 1000ms|STACK_TRACE_ERROR\n\s+at afterEach/,
-      );
+      expect(failures(eachOld)).toMatch(timedOut);
       expect(failures(eachOld)).not.toMatch(/E(ACCES|NOTEMPTY|PERM)/);
       expect(existsSync(dirs("each-old-shape").local)).toBe(false);
 
@@ -588,34 +587,30 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 
       const promisesDeadline = file("promises-deadline");
       expect(promisesDeadline.status).toBe("failed");
-      expect(failures(promisesDeadline)).toMatch(
-        /Hook timed out in 1000ms|STACK_TRACE_ERROR\n\s+at afterEach/,
-      );
+      expect(failures(promisesDeadline)).toMatch(timedOut);
 
       // Two-phase afterEach: per-test results, its folders and the tail events.
       const test = (name, title) => file(name).assertionResults.find((a) => a.title === title);
-      const made = (name) => JSON.parse(readFileSync(join(out, `${name}.json`), "utf8"));
-      const timedOut = /Hook timed out in 1000ms|STACK_TRACE_ERROR\n\s+at afterEach/;
 
       expect(test("closed-slow-success", "t").status, failures(file("closed-slow-success"))).toBe(
         "passed",
       );
       expect(events("closed-slow-success")).toEqual(["tail t"]);
-      expect(existsSync(made("closed-slow-success").t)).toBe(false);
+      expect(existsSync(dirs("closed-slow-success").t)).toBe(false);
       // The old single async hook fails the same slow, successful removal.
       expect(test("closed-old-slow", "t").status).toBe("failed");
       expect(failures(file("closed-old-slow"))).toMatch(timedOut);
-      expect(existsSync(made("closed-old-slow").t)).toBe(false);
+      expect(existsSync(dirs("closed-old-slow").t)).toBe(false);
 
       expect(test("closed-close-reject", "t").status).toBe("failed");
       expect(failures(file("closed-close-reject"))).toContain("store close failed");
       expect(events("closed-close-reject")).toEqual([]);
-      expect(existsSync(made("closed-close-reject").t)).toBe(true);
+      expect(existsSync(dirs("closed-close-reject").t)).toBe(true);
 
       expect(test("closed-close-hang", "t").status).toBe("failed");
       expect(failures(file("closed-close-hang"))).toMatch(timedOut);
       expect(events("closed-close-hang")).toEqual([]);
-      expect(existsSync(made("closed-close-hang").t)).toBe(true);
+      expect(existsSync(dirs("closed-close-hang").t)).toBe(true);
 
       // Test n's close times out and settles during test n1: n keeps its folder,
       // n1 keeps its own until its own close settled, and only n1's tail runs.
@@ -624,8 +619,8 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
         "passed",
       );
       expect(events("closed-crossing")).toEqual(["late close n settled", "tail n1"]);
-      expect(existsSync(made("closed-crossing").n)).toBe(true);
-      expect(existsSync(made("closed-crossing").n1)).toBe(false);
+      expect(existsSync(dirs("closed-crossing").n)).toBe(true);
+      expect(existsSync(dirs("closed-crossing").n1)).toBe(false);
       // The old single async hook: n's late continuation removes n1's folder mid-test.
       expect(test("closed-old-crossing", "n").status).toBe("failed");
       expect(test("closed-old-crossing", "n1").failureMessages.join("\n")).toContain(
@@ -636,21 +631,21 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
         "remove n",
         "remove n1",
       ]);
-      expect(existsSync(made("closed-old-crossing").n1)).toBe(false);
+      expect(existsSync(dirs("closed-old-crossing").n1)).toBe(false);
 
       // A cleanup list: all closes, then all removals, slow ones included.
       expect(test("closed-list-success", "t").status, failures(file("closed-list-success"))).toBe(
         "passed",
       );
       expect(events("closed-list-success")).toEqual(["close b", "close a", "remove b", "remove a"]);
-      expect(existsSync(made("closed-list-success").a)).toBe(false);
-      expect(existsSync(made("closed-list-success").b)).toBe(false);
+      expect(existsSync(dirs("closed-list-success").a)).toBe(false);
+      expect(existsSync(dirs("closed-list-success").b)).toBe(false);
       // One failed close keeps all of this test's folders.
       expect(test("closed-list-reject", "t").status).toBe("failed");
       expect(failures(file("closed-list-reject"))).toContain("store close failed");
       expect(events("closed-list-reject")).toEqual(["close b"]);
-      expect(existsSync(made("closed-list-reject").a)).toBe(true);
-      expect(existsSync(made("closed-list-reject").b)).toBe(true);
+      expect(existsSync(dirs("closed-list-reject").a)).toBe(true);
+      expect(existsSync(dirs("closed-list-reject").b)).toBe(true);
       // A late close keeps its folder and leaves the next test's list alone.
       expect(test("closed-list-crossing", "n").status).toBe("failed");
       expect(
@@ -662,96 +657,115 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
         "close n1",
         "remove n1",
       ]);
-      expect(existsSync(made("closed-list-crossing").n)).toBe(true);
-      expect(existsSync(made("closed-list-crossing").n1)).toBe(false);
+      expect(existsSync(dirs("closed-list-crossing").n)).toBe(true);
+      expect(existsSync(dirs("closed-list-crossing").n1)).toBe(false);
       // The old list entry removes the timed-out test's folder when its close settles.
       expect(test("closed-old-list-crossing", "n").status).toBe("failed");
       expect(events("closed-old-list-crossing")).toContain("remove n");
-      expect(existsSync(made("closed-old-list-crossing").n)).toBe(false);
+      expect(existsSync(dirs("closed-old-list-crossing").n)).toBe(false);
 
       // A removal that waits for file end: n's rejected or late close keeps its folder.
       for (const name of ["closed-file-end-reject", "closed-file-end-late"]) {
         expect(test(name, "n").status, name).toBe("failed");
         expect(test(name, "n1").status, failures(file(name))).toBe("passed");
-        expect(existsSync(made(name).n), name).toBe(true);
-        expect(existsSync(made(name).n1), name).toBe(false);
+        expect(existsSync(dirs(name).n), name).toBe(true);
+        expect(existsSync(dirs(name).n1), name).toBe(false);
       }
       expect(events("closed-file-end-late")).toContain("late close n settled");
       // The old counter is back at zero by file end; the old reaper ignores the failed close.
       expect(test("closed-old-counter", "n").status).toBe("failed");
       expect(events("closed-old-counter")).toContain("late close n settled");
-      expect(existsSync(made("closed-old-counter").n)).toBe(false);
+      expect(existsSync(dirs("closed-old-counter").n)).toBe(false);
       expect(test("closed-old-reaper", "n").status).toBe("failed");
-      expect(existsSync(made("closed-old-reaper").n)).toBe(false);
+      expect(existsSync(dirs("closed-old-reaper").n)).toBe(false);
 
       // A later test's drain: n's failed close keeps its folder, unlike the old shapes.
       for (const name of ["next-drain-inner", "next-drain-sync"]) {
         expect(test(name, "n").status, name).toBe("failed");
         expect(test(name, "n1").status, failures(file(name))).toBe("passed");
-        expect(existsSync(made(name).n), name).toBe(true);
-        expect(existsSync(made(name).n1), name).toBe(false);
+        expect(existsSync(dirs(name).n), name).toBe(true);
+        expect(existsSync(dirs(name).n1), name).toBe(false);
       }
       for (const name of ["next-drain-old-inner", "next-drain-old-sync"]) {
         expect(test(name, "n").status, name).toBe("failed");
-        expect(existsSync(made(name).n), name).toBe(false);
+        expect(existsSync(dirs(name).n), name).toBe(false);
       }
       expect(events("next-drain-inner")).toEqual(["remove n1"]);
       expect(events("next-drain-old-inner")).toEqual(["remove n", "remove n1"]);
+
+      // Compare only the two events whose order matters. A missing first
+      // event must not win the comparison with index -1.
+      const before = (log, first, second) => {
+        const index = log.indexOf(first);
+        expect(index, first).toBeGreaterThanOrEqual(0);
+        expect(log.indexOf(second), second).toBeGreaterThan(index);
+      };
 
       // A late close takes only its own test's second list.
       expect(test("second-list", "n").status).toBe("failed");
       expect(test("second-list", "n1").status).toBe("passed");
       const late = events("second-list");
-      expect(late.indexOf("close store of n1")).toBeGreaterThan(late.indexOf("n1 body ended"));
-      expect(late.indexOf("close store of n")).toBeGreaterThan(late.indexOf("late stop n settled"));
-      const stolen = events("second-list-old");
-      expect(stolen.indexOf("close store of n1")).toBeLessThan(stolen.indexOf("n1 body ended"));
+      before(late, "n1 body ended", "close store of n1");
+      before(late, "late stop n settled", "close store of n");
+      before(events("second-list-old"), "close store of n1", "n1 body ended");
+
+      // Vitest's JSON can carry the registration stack instead of the message.
+      // An unrelated body error cannot stand in for either deadline.
+      const expectTimeouts = (name, title, ...phases) => {
+        const result = test(name, title);
+        expect(result.status, name).toBe("failed");
+        const actual = result.failureMessages.map((message) => {
+          if (timedOut.test(message)) return "hook";
+          if (/Test timed out in 200ms|STACK_TRACE_ERROR\n\s+at task\b/.test(message))
+            return "body";
+          return "other";
+        });
+        expect(actual, name).toEqual(phases);
+      };
 
       // An awaited tail over stops and fs/promises removals: n's late stop keeps n's root and
       // leaves n1 alone, also when n's own body had timed out first.
+      expectTimeouts("awaited-crossing", "n", "hook");
+      expectTimeouts("awaited-double-timeout", "n", "body", "hook");
       for (const name of ["awaited-crossing", "awaited-double-timeout"]) {
-        expect(test(name, "n").status, name).toBe("failed");
         expect(test(name, "n1").status, failures(file(name))).toBe("passed");
         expect(events(name), name).toEqual(["late stop n settled", "stop n1", "remove n1"]);
-        expect(existsSync(made(name).n), name).toBe(true);
-        expect(existsSync(made(name).n1), name).toBe(false);
+        expect(existsSync(dirs(name).n), name).toBe(true);
+        expect(existsSync(dirs(name).n1), name).toBe(false);
       }
       // A body that timed out before a timely stop: the stop and the removal still run, and the
       // body's timeout is the only failure.
-      const bodyOnly = test("awaited-body-timeout", "t");
-      expect(bodyOnly.status).toBe("failed");
-      expect(bodyOnly.failureMessages, failures(file("awaited-body-timeout"))).toHaveLength(1);
-      expect(bodyOnly.failureMessages[0]).not.toMatch(timedOut);
+      expectTimeouts("awaited-body-timeout", "t", "body");
       expect(events("awaited-body-timeout")).toEqual(["stop t", "remove t"]);
-      expect(existsSync(made("awaited-body-timeout").t)).toBe(false);
+      expect(existsSync(dirs("awaited-body-timeout").t)).toBe(false);
       // A stop that rejects or hangs keeps the root.
       expect(test("awaited-stop-reject", "t").status).toBe("failed");
       expect(failures(file("awaited-stop-reject"))).toContain("server stop failed");
       expect(events("awaited-stop-reject")).toEqual([]);
-      expect(existsSync(made("awaited-stop-reject").t)).toBe(true);
+      expect(existsSync(dirs("awaited-stop-reject").t)).toBe(true);
       expect(test("awaited-stop-hang", "t").status).toBe("failed");
       expect(failures(file("awaited-stop-hang"))).toMatch(timedOut);
       expect(events("awaited-stop-hang")).toEqual([]);
-      expect(existsSync(made("awaited-stop-hang").t)).toBe(true);
+      expect(existsSync(dirs("awaited-stop-hang").t)).toBe(true);
       // The awaited removal keeps a real deadline: one slower than it fails the test.
       expect(test("promises-awaited-slow", "t").status).toBe("failed");
       expect(failures(file("promises-awaited-slow"))).toMatch(timedOut);
       expect(events("promises-awaited-slow")).toEqual(["stop t", "remove t"]);
       // Run 7's signal check: once the body's timeout aborted the signal, the hook's own timeout
       // is invisible to it, and n's late stop goes on to remove n's root during n1.
-      expect(test("signal-double-timeout", "n").status).toBe("failed");
+      expectTimeouts("signal-double-timeout", "n", "body", "hook");
       expect(test("signal-double-timeout", "n1").status).toBe("passed");
       expect(events("signal-double-timeout")).toContain("remove n");
-      expect(existsSync(made("signal-double-timeout").n)).toBe(false);
+      expect(existsSync(dirs("signal-double-timeout").n)).toBe(false);
       // The same list without a check removes it after a single timeout.
-      expect(test("list-old-crossing", "n").status).toBe("failed");
+      expectTimeouts("list-old-crossing", "n", "hook");
       expect(events("list-old-crossing")).toContain("remove n");
-      expect(existsSync(made("list-old-crossing").n)).toBe(false);
+      expect(existsSync(dirs("list-old-crossing").n)).toBe(false);
 
       expect(test("closed-tail-error", "t").status).toBe("failed");
       expect(failures(file("closed-tail-error"))).toMatch(/E(ACCES|NOTEMPTY|PERM)/);
       expect(failures(file("closed-tail-error"))).not.toMatch(timedOut);
-      expect(existsSync(join(made("closed-tail-error").t, "locked", "file"))).toBe(true);
+      expect(existsSync(join(dirs("closed-tail-error").t, "locked", "file"))).toBe(true);
     } finally {
       vi.unstubAllEnvs();
       for (const name of ["remove-error", "each-remove-error"]) {

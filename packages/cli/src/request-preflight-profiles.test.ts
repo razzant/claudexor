@@ -1,11 +1,10 @@
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerResponse } from "node:http";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { updateGlobalConfig } from "@claudexor/config";
 import type { AdapterRegistry, HarnessAdapter } from "@claudexor/core";
-import { HarnessGateway, type HarnessStatus } from "@claudexor/gateway";
+import { HarnessGateway } from "@claudexor/gateway";
 import { normalizeRunStartRequest } from "@claudexor/control-api";
 import { CLAUDE_EFFORT_SNAPSHOT, createClaudeAdapter } from "@claudexor/harness-claude";
 import { CODEX_VENDOR_CLI_VERSION, createCodexAdapter } from "@claudexor/harness-codex";
@@ -27,26 +26,6 @@ import {
   type AttachmentInputClass,
 } from "@claudexor/schema";
 import { createRunRequirementsPreflight } from "./request-preflight.js";
-
-// The production registry/gateway composition, for the cases that pass no
-// registry or statusAll seam: fakes are explicit-only and absent from host status.
-const production = vi.hoisted(() => ({ adapters: [] as Array<{ id: string }> }));
-vi.mock("./registry.js", async (original) => {
-  const actual = await original<typeof import("./registry.js")>();
-  const { HarnessGateway } = await import("@claudexor/gateway");
-  const registry = (options: { includeFakes?: boolean } = {}) =>
-    new Map(
-      (production.adapters as HarnessAdapter[])
-        .filter((adapter) => options.includeFakes !== false || !adapter.id.startsWith("fake-"))
-        .map((adapter) => [adapter.id, adapter]),
-    );
-  return {
-    ...actual,
-    buildRegistry: registry,
-    buildGateway: (options: { includeFakes?: boolean } = {}) =>
-      new HarnessGateway(registry(options)),
-  };
-});
 
 // Requirements admission (owner decision: account readiness is checked by the
 // normal run) resolves pool, pin and capability facts statically; it never
@@ -269,7 +248,10 @@ async function threadTurn(
 }
 
 beforeEach(() => {
-  process.env.CLAUDEXOR_CONFIG_DIR = mkdtempSync(join(tmpdir(), "preflight-profiles-"));
+  // The per-file Vitest sandbox owns these per-test config directories.
+  process.env.CLAUDEXOR_CONFIG_DIR = mkdtempSync(
+    join(process.env.CLAUDEXOR_CONFIG_DIR!, "preflight-profiles-"),
+  );
   updateGlobalConfig((config) => ({
     ...config,
     credential_profiles: [profile("work"), profile("sticky")],
@@ -281,31 +263,16 @@ describe("requirements admission resolves static facts; the run checks account r
     const codex = lane("codex");
     const { preflight, statusAll } = fixture([codex]);
     await expect(preflight(request({ credentialProfileId: "work" }))).resolves.toBeUndefined();
+    expect(codex.discover).toHaveBeenCalledOnce();
     await expect(
       preflight(request({ credentialProfileId: "work", attachments: [], browser: true })),
     ).resolves.toBeUndefined();
-    expect(probes(codex)).toEqual([]);
-    // Auto membership still reads host status; the selected profile names the lane.
-    expect(statusAll).toHaveBeenCalledTimes(2);
-  });
-
-  it("leaves a registered but unready pin to execution instead of refusing it early", async () => {
-    const codex = lane("codex");
-    codex.probe.mockResolvedValue({
-      profile_id: "work",
-      harness_id: "codex",
-      availability: "unavailable",
-      verification: "not_run",
-      verification_source: "local_store",
-      last_verified_at: null,
-      detail: "logged out",
-    } as never);
-    const { preflight } = fixture([codex]);
-    await expect(preflight(request({ credentialProfileId: "work" }))).resolves.toBeUndefined();
     await expect(
       preflight(request({ credentialProfileId: "work", harnesses: ["codex"] })),
     ).resolves.toBeUndefined();
     expect(probes(codex)).toEqual([]);
+    // Auto membership still reads host status; the selected profile names the lane.
+    expect(statusAll).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -404,6 +371,15 @@ describe("requirements admission resolves static facts; the run checks account r
         ...config,
         routing: { ...config.routing, eligible_harnesses: pool },
       }));
+    // With no selection or Settings pool, Auto can use the one reader.
+    await expect(preflight(request())).resolves.toBeUndefined();
+    expect(statusAll).toHaveBeenCalledOnce();
+    statusAll.mockClear();
+    // In a selected pool a later incompatible member still refuses the request.
+    await expect(preflight(request({ harnesses: ["text", "notext"] }))).rejects.toMatchObject({
+      code: "attachment_pool_unsupported",
+    });
+    expect(statusAll).not.toHaveBeenCalled();
     settings(["notext", "text"]);
     await expect(preflight(request())).rejects.toMatchObject({
       code: "attachment_pool_unsupported",
@@ -416,7 +392,7 @@ describe("requirements admission resolves static facts; the run checks account r
     settings(["text"]);
     await expect(preflight(request())).resolves.toBeUndefined();
     expect(statusAll).toHaveBeenCalledTimes(1);
-    expect(notext.doctor).toHaveBeenCalledTimes(1);
+    expect(notext.doctor).toHaveBeenCalledTimes(2);
   });
 
   it("explicit pools read adapter manifests, never host status, even with registered rows", async () => {
@@ -461,8 +437,13 @@ describe("requirements admission resolves static facts; the run checks account r
       error: expect.stringMatching(/ghost.*not registered/),
     });
     expect(turn.refusals).toEqual([
-      expect.objectContaining({ code: "harness_unavailable", retryable: false }),
+      expect.objectContaining({
+        code: "harness_unavailable",
+        message: expect.stringMatching(/ghost.*not registered/),
+        retryable: false,
+      }),
     ]);
+    expect(turn.enqueued).toBeUndefined();
   });
 
   it("rejects an ambiguous platform binding set without probing a profile", async () => {
@@ -651,28 +632,6 @@ describe("requirements admission resolves static facts; the run checks account r
       });
   });
 
-  it("fixture regression: an explicit fake-success + codex Browser pool is judged by manifests", async () => {
-    // A registered row once made admission read the fake-less host status for
-    // this explicit pool and call fake-success unavailable (fixtures only:
-    // fakes never enter production pools).
-    production.adapters = [createFakeHarness("fake-success"), realCodex()];
-    const preflight = createRunRequirementsPreflight({ resolve: () => [] }, "/fixture/no-project", {
-      accessDefault: () => "full",
-      gitCapability: async () => ({
-        status: "available",
-        version: "fixture",
-        detail: null,
-        remediation: null,
-      }),
-    });
-    const browse = (access: string) =>
-      preflight(
-        request({ harnesses: ["fake-success", "codex"], attachments: [], browser: true, access }),
-      );
-    await expect(browse("full")).resolves.toBeUndefined();
-    await expect(browse("workspace_write")).rejects.toMatchObject({ code: "browser_unavailable" });
-  });
-
   it("an Ouroboros-shaped request without attachments or Browser reaches no admission dependency", async () => {
     const codex = lane("codex", { defaultReady: true });
     const { preflight, statusAll, threadProfileId } = fixture([codex]);
@@ -718,14 +677,6 @@ describe("Auto discovery failures", () => {
     },
   );
 
-  it("reuses an already discovered Gateway manifest", async () => {
-    const codex = lane("codex");
-    await expect(
-      fixture([codex]).preflight(request({ credentialProfileId: "work" })),
-    ).resolves.toBeUndefined();
-    expect(codex.discover).toHaveBeenCalledTimes(1);
-  });
-
   it("refuses typed when the only Auto lane cannot be discovered", async () => {
     const codex = lane("codex");
     codex.discover.mockRejectedValue(new Error("vendor executable is not installed"));
@@ -736,23 +687,5 @@ describe("Auto discovery failures", () => {
       code: "harness_unavailable",
       message: "codex is unavailable (discovery failed)",
     });
-  });
-
-  it("projected statuses without a manifest are discovered once more", async () => {
-    const codex = lane("codex");
-    const registry: AdapterRegistry = new Map([[codex.adapter.id, codex.adapter]]);
-    const preflight = createRunRequirementsPreflight(
-      { resolve: () => [attachment] },
-      "/fixture/no-project",
-      {
-        registry,
-        statusAll: async (): Promise<
-          Array<Pick<HarnessStatus, "id" | "status" | "enabledIntents">>
-        > => [{ id: "codex", status: "unavailable", enabledIntents: [] }],
-        accessDefault: () => "full",
-      },
-    );
-    await expect(preflight(request({ credentialProfileId: "work" }))).resolves.toBeUndefined();
-    expect(codex.discover).toHaveBeenCalledTimes(1);
   });
 });

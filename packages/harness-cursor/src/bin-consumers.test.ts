@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import { resolveHarnessBinary, type CliRunLoopOptions, type runCapture } from "@claudexor/core";
+import { resolveHarnessBinary, runCapture } from "@claudexor/core";
 import { probeCursorNativeAuth } from "./auth.js";
 import { createCursorAdapter } from "./index.js";
 import { smokeIsolatedApiKey } from "./smoke.js";
@@ -82,6 +82,17 @@ function stage(layout: "cursorFirst" | "unrelatedFirst"): Host {
       'case "$1" in',
       '  --version) echo "fixture-cursor 1.0" ;;',
       '  --list-models) echo "fixture-model - Fixture Model" ;;',
+      `  status) echo '{"authenticated":true,"email":"fixture@example.test"}' ;;`,
+      "  -p)",
+      '    if [ "$CURSOR_API_KEY" = "fixture-key" ]; then',
+      `      echo '{"type":"system","apiKeySource":"env"}'`,
+      `      echo '{"type":"result","result":"OK"}'`,
+      "    else",
+      "      /bin/cat >/dev/null",
+      `      echo '{"type":"system","subtype":"init"}'`,
+      `      echo '{"type":"result","result":"fixture reply"}'`,
+      "    fi ;;",
+      "  *) exit 2 ;;",
       "esac",
       "exit 0",
     ].join("\n"),
@@ -150,14 +161,24 @@ describe.skipIf(standDown)("Cursor consumers resolve the CLI through one lookup"
 
   it("the status probe and the API-key smoke spawn the verified launcher by absolute path", async () => {
     const host = stage("cursorFirst");
-    const spawned: string[] = [];
-    const capture: typeof runCapture = async (cmd) => {
-      spawned.push(cmd);
-      return { code: 0, signal: null, stdout: '{"authenticated":false}\n', stderr: "" };
+    const spawned: string[][] = [];
+    const capture: typeof runCapture = (cmd, args, opts) => {
+      spawned.push([cmd, ...args.slice(0, 2)]);
+      return runCapture(cmd, args, opts);
     };
-    await probeCursorNativeAuth({ AGENT_CLI_CREDENTIAL_STORE: "file" }, undefined, capture);
-    await smokeIsolatedApiKey("fixture-key", { runCapture: capture });
-    expect(spawned).toEqual([host.launcher, host.launcher]);
+    const status = await probeCursorNativeAuth(
+      { HOME: host.home, AGENT_CLI_CREDENTIAL_STORE: "file", CURSOR_API_KEY: null },
+      undefined,
+      capture,
+    );
+    const smoke = await smokeIsolatedApiKey("fixture-key", { runCapture: capture });
+    expect(spawned).toEqual([
+      [host.launcher, "--disable-auto-update", "status"],
+      [host.launcher, "--disable-auto-update", "-p"],
+    ]);
+    expect(status).toEqual({ kind: "authenticated", email: "fixture@example.test" });
+    expect(smoke.ok).toBe(true);
+    expect(existsSync(host.marker)).toBe(false);
   });
 
   it("the model listing reads the verified launcher's inventory", async () => {
@@ -173,15 +194,10 @@ describe.skipIf(standDown)("Cursor consumers resolve the CLI through one lookup"
     // A bare `agent` would be re-resolved on the patch PATH, which leads to
     // the unrelated one; the absolute launcher cannot be.
     const host = stage("cursorFirst");
-    let bin: string | undefined;
     const adapter = createCursorAdapter({
       ...noKey,
       nativeAuthOk: async () => ({ kind: "authenticated" }),
       listCursorModels: async () => [],
-      runCliHarness: async function* (opts: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
-        bin = opts.bin;
-        yield { type: "completed", session_id: opts.spec.session_id, ts: "2026-01-01T00:00:00Z" };
-      },
     });
     const spec = HarnessRunSpec.parse({
       session_id: "s-cursor-bin",
@@ -190,8 +206,11 @@ describe.skipIf(standDown)("Cursor consumers resolve the CLI through one lookup"
       cwd: host.home,
       env: { AGENT_CLI_CREDENTIAL_STORE: "file", PATH: host.inherited },
     });
-    for await (const ev of adapter.run(spec)) void ev;
-    expect(bin).toBe(host.launcher);
+    const events: HarnessEvent[] = [];
+    for await (const ev of adapter.run(spec)) events.push(ev);
     expect(existsSync(host.marker)).toBe(false);
+    expect(events.find((e) => e.type === "started")?.program?.path).toBe(host.launcher);
+    expect(events.filter((e) => e.type === "error")).toEqual([]);
+    expect(events.find((e) => e.type === "message" && e.final)?.text).toBe("fixture reply");
   });
 });

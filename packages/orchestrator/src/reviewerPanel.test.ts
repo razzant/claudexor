@@ -1,7 +1,7 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
 import {
   HarnessUnavailableError,
@@ -70,12 +70,21 @@ function reviewerAdapter(
   };
 }
 
-const deps = (adapters: HarnessAdapter[]) => ({
-  cwd: mkdtempSync(join(tmpdir(), "clawdexor-panel-")),
-  registry: new Map(adapters.map((a) => [a.id, a])),
-  harnessSettings: {},
-  authPreferenceFor: () => "auto" as const,
-});
+function deps(adapters: HarnessAdapter[]) {
+  const cwd = mkdtempSync(join(tmpdir(), "claudexor-panel-"));
+  onTestFinished(() => rmSync(cwd, { recursive: true, force: true }), 0);
+  return {
+    cwd,
+    registry: new Map(adapters.map((a) => [a.id, a])),
+    harnessSettings: {},
+    authPreferenceFor: () => "auto" as const,
+  };
+}
+
+function singleProfile(profile: CredentialProfile) {
+  return async ({ excludedProfileIds }: { excludedProfileIds?: ReadonlySet<string> }) =>
+    excludedProfileIds?.has(profile.profile_id) ? null : profile;
+}
 
 describe("reviewer effort gate", () => {
   const claude = () => reviewerAdapter("claude", "anthropic", ["low", "medium", "high", "max"]);
@@ -103,18 +112,16 @@ describe("reviewer effort gate", () => {
     ]);
   });
 
-  it("KEEPS a shared-vocabulary level this reviewer's ladder does not list — the route places it", async () => {
-    // `ultra` is not on this reviewer's advertised ladder, but the shared
-    // preference order places it (above max), so it is a preference the route
-    // can resolve downward — no longer dropped to null, which used to make the
-    // receipt read as if nothing had been requested (owner decision 2026-10-05).
+  // The shared order can place ultra above the advertised max. Keep the
+  // original preference in the receipt even when the route will lower it.
+  it.each(["ultra", "max", null])("keeps the auto reviewer effort at %s", async (effort) => {
     const ignored: string[] = [];
     const specs = await resolveAutoReviewerPanel(
       { ...deps([claude()]), onIgnoredSetting: (d) => ignored.push(d) },
-      { reviewerEfforts: { anthropic: "ultra" } },
+      effort ? { reviewerEfforts: { anthropic: effort } } : {},
     );
     expect(specs).toHaveLength(1);
-    expect(specs[0]?.requestedEffort).toBe("ultra");
+    expect(specs[0]?.requestedEffort).toBe(effort);
     expect(ignored).toEqual([]);
   });
 
@@ -139,19 +146,6 @@ describe("reviewer effort gate", () => {
     ).toHaveLength(1);
   });
 
-  it("accepts a legacy reviewer effort the reviewer advertises", async () => {
-    const specs = await resolveAutoReviewerPanel(deps([claude()]), {
-      reviewerEfforts: { anthropic: "max" },
-    });
-    expect(specs).toHaveLength(1);
-    expect(specs[0]?.requestedEffort).toBe("max");
-  });
-
-  it("leaves the reviewer effort unset when no override was given", async () => {
-    const specs = await resolveAutoReviewerPanel(deps([claude()]), {});
-    expect(specs[0]?.requestedEffort).toBeNull();
-  });
-
   it("discloses an unknown model inventory and continues to the next family", async () => {
     const cursor = reviewerAdapter("cursor", "cursor", ["high"]);
     cursor.models = async () => {
@@ -173,9 +167,16 @@ describe("reviewer effort gate", () => {
     ]);
   });
 
-  it("does not turn an empty fail-soft inventory into a model mismatch", async () => {
+  it.each([
+    { ids: [], reason: "reviewer family 'cursor' skipped: inventory unavailable" },
+    {
+      ids: ["other-model"],
+      reason: expect.stringContaining("requested model 'grok-4.6' is unavailable"),
+    },
+  ])("explains the auto skip for a Cursor inventory of $ids", async ({ ids, reason }) => {
     const cursor = reviewerAdapter("cursor", "cursor", ["high"]);
-    cursor.models = async () => [];
+    cursor.models = async () =>
+      ids.map((id) => ({ id, label: null, context_window: null, routes: null }));
     const ignored: string[] = [];
     const specs = await resolveAutoReviewerPanel(
       {
@@ -186,36 +187,17 @@ describe("reviewer effort gate", () => {
       {},
     );
     expect(specs).toEqual([]);
-    expect(ignored).toEqual(["reviewer family 'cursor' skipped: inventory unavailable"]);
-  });
-
-  it("discloses an automatic model mismatch instead of failing the run", async () => {
-    const cursor = reviewerAdapter("cursor", "cursor", ["high"]);
-    cursor.models = async () => [
-      { id: "other-model", label: null, context_window: null, routes: null },
-    ];
-    const ignored: string[] = [];
-    const specs = await resolveAutoReviewerPanel(
-      {
-        ...deps([cursor]),
-        harnessSettings: { cursor: { default_model: "grok-4.6" } },
-        onIgnoredSetting: (detail) => ignored.push(detail),
-      },
-      {},
-    );
-    expect(specs).toEqual([]);
-    expect(ignored).toEqual([expect.stringMatching(/requested model 'grok-4.6' is unavailable/)]);
+    expect(ignored).toEqual([reason]);
   });
 
   it("refuses an explicit reviewerPanel effort the reviewer does not advertise", async () => {
     // Explicit panel entries are precise owner statements — they keep the
     // HARD typed refusal (only the auto map above dropped to disclosure).
-    await expect(
-      resolveExplicitReviewerPanel(deps([cursor()]), [{ harness: "cursor", effort: "turbo" }]),
-    ).rejects.toThrow(HarnessUnavailableError);
-    await expect(
-      resolveExplicitReviewerPanel(deps([cursor()]), [{ harness: "cursor", effort: "turbo" }]),
-    ).rejects.toThrow(
+    const resolution = resolveExplicitReviewerPanel(deps([cursor()]), [
+      { harness: "cursor", effort: "turbo" },
+    ]);
+    await expect(resolution).rejects.toThrow(HarnessUnavailableError);
+    await expect(resolution).rejects.toThrow(
       /does not support requested effort 'turbo'.*harness-wide advertised ladder.*low, medium, high/,
     );
   });
@@ -320,7 +302,7 @@ describe("reviewer effort gate", () => {
     const specs = await resolveExplicitReviewerPanel(
       {
         ...deps([adapter]),
-        resolveReviewerProfile: async () => profile,
+        resolveReviewerProfile: singleProfile(profile),
       },
       [{ harness: "cursor", model: "grok-4.6", credentialProfileId: "review-a" }],
     );
@@ -362,7 +344,7 @@ describe("reviewer effort gate", () => {
         ...deps([adapter]),
         resolveReviewerProfile: async (input) => {
           resolverCalls.push(input.excludedProfileIds ?? new Set());
-          return input.excludedProfileIds?.has(first.profile_id) ? second : first;
+          return [first, second].find((p) => !input.excludedProfileIds?.has(p.profile_id)) ?? null;
         },
       },
       [{ harness: "cursor", model: "target-model" }],
@@ -387,14 +369,12 @@ describe("reviewer effort gate", () => {
     const adapter = reviewerAdapter("claude", "anthropic", ["high"], {
       knownModelEntries: [{ id: "subscription-model", routes: ["local_session"] }],
     });
-    const specs = await resolveExplicitReviewerPanel(
-      {
-        ...deps([adapter]),
-        resolveReviewerProfile: async () => oauth,
-      },
-      [{ harness: "claude", model: "subscription-model" }],
-    );
-    expect(specs[0]?.credentialProfile?.credential_kind).toBe("oauth_token");
+    await expect(
+      resolveExplicitReviewerPanel(
+        { ...deps([adapter]), resolveReviewerProfile: singleProfile(oauth) },
+        [{ harness: "claude", model: "subscription-model" }],
+      ),
+    ).resolves.toMatchObject([{ credentialProfile: { credential_kind: "oauth_token" } }]);
   });
 
   it("fails an explicit pin loudly and discloses an unavailable auto family", async () => {
@@ -487,33 +467,31 @@ describe("reviewer panel with an advisory live inventory", () => {
    * when one of these guards is removed. */
   const panelDeps = (adapter: HarnessAdapter, profile = nativeProfile("first")) => ({
     ...deps([adapter]),
-    resolveReviewerProfile: async (input: { excludedProfileIds?: ReadonlySet<string> }) =>
-      input.excludedProfileIds?.has(profile.profile_id) ? null : profile,
+    resolveReviewerProfile: singleProfile(profile),
   });
 
-  it("resolves an explicit reviewer the stale list lacks, instead of refusing it", async () => {
-    const calls: string[] = [];
-    const specs = await resolveExplicitReviewerPanel(
-      panelDeps(await liveAdapter("advisory", STALE, calls)),
-      [{ harness: "codex", model: "gpt-6-astra", effort: "xhigh" }],
-    );
-    expect(calls).toEqual(["first"]); // the LIVE branch really ran
-    expect(specs).toHaveLength(1);
-    expect(specs[0]?.requestedModel).toBe("gpt-6-astra");
-    expect(specs[0]?.requestedEffort).toBe("xhigh");
-  });
-
-  it("resolves it on an EMPTY live answer too, and asks the source only once", async () => {
-    const calls: string[] = [];
-    const specs = await resolveExplicitReviewerPanel(
-      panelDeps(await liveAdapter("advisory", [], calls)),
-      [{ harness: "codex", model: "gpt-6-astra" }],
-    );
-    expect(specs).toHaveLength(1);
-    // No second probe: the same source cannot answer a question it has already
-    // shown it cannot answer, and the retry would hit the same cache entry.
-    expect(calls).toEqual(["first"]);
-  });
+  it.each([
+    { name: "stale with effort", list: STALE, effort: "xhigh" },
+    { name: "empty", list: [], effort: null },
+    { name: "stale", list: STALE, effort: null },
+  ])(
+    "forwards the explicit model on the first account after an advisory miss ($name)",
+    async ({ list, effort }) => {
+      const calls: string[] = [];
+      const panel = panelDeps(await liveAdapter("advisory", list, calls));
+      const resolve = vi.fn(panel.resolveReviewerProfile);
+      const specs = await resolveExplicitReviewerPanel(
+        { ...panel, resolveReviewerProfile: resolve },
+        [{ harness: "codex", model: "gpt-6-astra", ...(effort ? { effort } : {}) }],
+      );
+      expect(resolve.mock.calls.map(([input]) => input.excludedProfileIds?.size ?? 0)).toEqual([0]);
+      expect(calls).toEqual(["first"]);
+      expect(specs).toHaveLength(1);
+      expect(specs[0]?.credentialProfile?.profile_id).toBe("first");
+      expect(specs[0]?.requestedModel).toBe("gpt-6-astra");
+      expect(specs[0]?.requestedEffort).toBe(effort);
+    },
+  );
 
   it("an AUTHORITATIVE reviewer still refuses both cases with today's exact text", async () => {
     await expect(
@@ -554,7 +532,7 @@ describe("reviewer panel with an advisory live inventory", () => {
       ...deps([await liveAdapter("authoritative", STALE)]),
       resolveReviewerProfile: async (input: { credentialProfileId: string | null }) => {
         resolved.push(input.credentialProfileId);
-        return nativeProfile("pinned");
+        return resolved.length === 1 ? nativeProfile("pinned") : null;
       },
     };
     await expect(
@@ -563,28 +541,6 @@ describe("reviewer panel with an advisory live inventory", () => {
       ]),
     ).rejects.toThrow(/does not support requested model 'gpt-6-astra'/);
     expect(resolved).toEqual(["pinned"]);
-  });
-
-  it("an advisory miss forwards on the selected account, without walking the pool", async () => {
-    const calls: string[] = [];
-    const resolverCalls: number[] = [];
-    const rotatingDeps = {
-      ...deps([await liveAdapter("advisory", STALE, calls)]),
-      resolveReviewerProfile: async (input: { excludedProfileIds?: ReadonlySet<string> }) => {
-        resolverCalls.push(input.excludedProfileIds?.size ?? 0);
-        return input.excludedProfileIds?.has("first") ? null : nativeProfile("first");
-      },
-    };
-    const specs = await resolveExplicitReviewerPanel(rotatingDeps, [
-      { harness: "codex", model: "gpt-6-astra" },
-    ]);
-    expect(specs[0]?.credentialProfile?.profile_id).toBe("first");
-    // One account asked once: forwarding IS the decision, so there is nothing
-    // to rotate away from. (An authoritative miss still excludes and retries —
-    // "continues the canonical pool when an unpinned selected profile lacks the
-    // model" above pins that path.)
-    expect(calls).toEqual(["first"]);
-    expect(resolverCalls).toEqual([0]);
   });
 
   it("leaves the AUTO panel's skip-at-zero-cost behaviour untouched", async () => {
@@ -631,7 +587,7 @@ describe("reviewer inventory route applicability", () => {
       credential_kind: "api_key",
       secret_ref: "openai:api",
     });
-    const d = { ...deps([adapter]), resolveReviewerProfile: async () => profile };
+    const d = { ...deps([adapter]), resolveReviewerProfile: singleProfile(profile) };
     const explicit = await resolveExplicitReviewerPanel(d, [
       { harness: "generic", model: "api-model", credentialProfileId: "api" },
     ]);
@@ -648,7 +604,7 @@ describe("reviewer inventory route applicability", () => {
       secret_ref: null,
       isolation_locator: "/profiles/native",
     });
-    const nativeDeps = { ...d, resolveReviewerProfile: async () => nativeProfile };
+    const nativeDeps = { ...d, resolveReviewerProfile: singleProfile(nativeProfile) };
     expect(
       await resolveAutoReviewerPanel(nativeDeps, { reviewerModels: { openai: "api-model" } }),
     ).toEqual([]);
@@ -698,17 +654,20 @@ describe("reviewer manifest truth under the harness's absence declaration (INV-1
     }
   });
 
-  it("the AUTO panel keeps skipping an unlisted family at zero cost, whatever the harness declares", async () => {
-    const ignored: string[] = [];
-    const specs = await resolveAutoReviewerPanel(
-      { ...deps([await manifestAdapter("advisory")]), onIgnoredSetting: (d) => ignored.push(d) },
-      { reviewerModels: { anthropic: "claude-opus-5-5" } },
-    );
-    expect(specs).toEqual([]);
-    expect(ignored).toEqual([
-      expect.stringContaining("requested model 'claude-opus-5-5' is unavailable"),
-    ]);
-  });
+  it.each(["advisory", "authoritative", undefined] as const)(
+    "the auto panel skips an unlisted family at zero cost (manifest policy %s)",
+    async (absence) => {
+      const ignored: string[] = [];
+      const specs = await resolveAutoReviewerPanel(
+        { ...deps([await manifestAdapter(absence)]), onIgnoredSetting: (d) => ignored.push(d) },
+        { reviewerModels: { anthropic: "claude-opus-5-5" } },
+      );
+      expect(specs).toEqual([]);
+      expect(ignored).toEqual([
+        expect.stringContaining("requested model 'claude-opus-5-5' is unavailable"),
+      ]);
+    },
+  );
 });
 
 it.each(["cursor-grok-4.6-xhigh", "gemini-3.7-flash-high"])(

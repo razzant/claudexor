@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
+  lstatSync,
+  readlinkSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -20,9 +22,17 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  publishedPid,
+  shellQuote,
+  startOf,
+  until,
+} from "../../core/src/test-support/process-fixtures.js";
+import { awaitFixtureEnd, trackScannerChild } from "../test-support/scanner-fixture.js";
+import {
   locateScanner,
+  bundledScannerLayout,
+  scannerRelease,
   provisionedScannerPath,
-  scannerArchiveUrl,
   type ScannerRelease,
 } from "./publication-scanner-pin.js";
 import {
@@ -43,12 +53,15 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // Synchronous removal: successful completion has no elapsed-time requirement (#376).
 
-/** A synthetic upstream archive (stand-in binary and license) with the release
- * record pinning it. The genuine pins are exercised by the staging builds and
- * the installed-CLI consumer run. */
-function fixture(options: { binary?: string; license?: string; key?: string } = {}) {
+function temporaryRoot() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "scanner-provision-")));
   roots.push(root);
+  return root;
+}
+
+/** A local tarball holding a test binary or this host's verified scanner. */
+function fixture(options: { binary?: string | Buffer; license?: string; key?: string } = {}) {
+  const root = temporaryRoot();
   const content = join(root, "content");
   mkdirSync(content);
   const binary = options.binary ?? SCANNER;
@@ -78,20 +91,32 @@ function fixture(options: { binary?: string; license?: string; key?: string } = 
 /** A failing async call as its typed error. */
 async function refusal(run: Promise<unknown>): Promise<ScannerProvisionError> {
   const error: unknown = await run.then(
-    (value) => {
-      throw new Error(`expected a refusal, got ${JSON.stringify(value)}`);
-    },
+    () => undefined,
     (rejected: unknown) => rejected,
   );
   expect(error).toBeInstanceOf(ScannerProvisionError);
   return error as ScannerProvisionError;
 }
 
-/** The target's bytes and identity, to prove a refusal or reuse left it alone. */
-function fingerprint(paths: string[]) {
+/** Cover the directory and every entry, including unexpected additions and mode changes. */
+function fingerprint(root: string) {
+  const paths = lstatSync(root).isDirectory()
+    ? [
+        root,
+        ...readdirSync(root)
+          .sort()
+          .map((name) => join(root, name)),
+      ]
+    : [root];
   return paths.map((path) => {
-    const stat = statSync(path);
-    return { path, ino: stat.ino, mtimeMs: stat.mtimeMs, digest: sha(readFileSync(path)) };
+    const stat = lstatSync(path);
+    return {
+      path,
+      ino: stat.ino,
+      mtimeMs: stat.mtimeMs,
+      mode: stat.mode,
+      digest: stat.isFile() ? sha(readFileSync(path)) : null,
+    };
   });
 }
 
@@ -99,37 +124,6 @@ function fakeCommand(root: string, name: string, body: string): string {
   const path = join(root, name);
   writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   return path;
-}
-
-async function waitFor(check: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-
-/** Await the end of an owned fixture on every path through its test. One still running after
- * 10 s keeps its root, so nothing is deleted under it, and adds a soft failure that is reported
- * alongside any failure of the test itself. */
-async function awaitFixtureEnd(root: string, what: string, ended: () => boolean): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (!ended() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-  const running = !ended();
-  if (running) {
-    const at = roots.indexOf(root);
-    if (at >= 0) roots.splice(at, 1);
-  }
-  expect.soft(running, `${what} was still running after 10 s, so ${root} was kept`).toBe(false);
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 const stagingLeft = (parent: string) =>
@@ -164,7 +158,7 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
     expect(stagingLeft(f.parent)).toEqual([]);
   });
 
-  it("fills the place the pin names, and the existing resolver then finds it", async () => {
+  it("resolves a prepared fixture without shadowing an explicit scanner path", async () => {
     const f = fixture();
     const configDir = join(f.root, "pin-config");
     const binary = provisionedScannerPath(configDir, f.release) as string;
@@ -184,10 +178,37 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
     ).toMatchObject({ ok: false, reason: expect.stringContaining("CLAUDEXOR_BETTERLEAKS_PATH") });
   });
 
+  // Only the explicit upstream build is itself an input to provisioning.
+  const pinned = locateScanner({ env: process.env, configDir: null, bundledNativeDir: null });
+  it.runIf(pinned.ok)(
+    "resolves the host payload by platform and refuses a bad bundle even when that payload works",
+    async () => {
+      if (!pinned.ok) throw new Error(pinned.reason);
+      const f = fixture({ binary: readFileSync(pinned.path) });
+      const configDir = join(f.root, "config");
+      const release = scannerRelease()!;
+      const expected = join(f.dir, "betterleaks");
+      expect(provisionedScannerPath(configDir)).toBe(expected);
+      // The archive is local. Keep the official pin for the host binary inside it.
+      const installed = await provisionScanner({
+        ...f.input,
+        release: { ...release, archiveSha256: f.release.archiveSha256 },
+      });
+      expect(installed.binary).toBe(expected);
+      const bundledNativeDir = join(f.root, "native");
+      const locate = () => locateScanner({ env: {}, configDir, bundledNativeDir });
+      expect(locate()).toEqual({ ok: true, path: expected });
+      const layout = bundledScannerLayout(bundledNativeDir, HOST_KEY);
+      mkdirSync(layout.dir, { recursive: true });
+      writeFileSync(layout.binary, "bad bundle");
+      expect(locate()).toMatchObject({ ok: false, reason: expect.stringContaining(layout.binary) });
+    },
+  );
+
   it("reuses a verified complete install without rewriting it or reading any source", async () => {
     const f = fixture();
     await provisionScanner(f.input);
-    const before = fingerprint([join(f.dir, "betterleaks"), join(f.dir, "LICENSE")]);
+    const before = fingerprint(f.dir);
     let fetched = 0;
     const result = await provisionScanner({
       ...f.input,
@@ -199,7 +220,7 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
     });
     expect(result).toMatchObject({ outcome: "reused", concurrent: false, archiveSha256: null });
     expect(fetched).toBe(0);
-    expect(fingerprint([join(f.dir, "betterleaks"), join(f.dir, "LICENSE")])).toEqual(before);
+    expect(fingerprint(f.dir)).toEqual(before);
     // An extra file left beside a complete payload is not a conflict.
     writeFileSync(join(f.dir, "betterleaks.partial"), "from an older provisioner\n");
     expect(
@@ -211,14 +232,13 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
   });
 
   describe("an existing target that is not the complete payload is a conflict, left untouched", () => {
-    const cases: Array<[string, (f: ReturnType<typeof fixture>) => string[]]> = [
+    const cases: Array<[string, (f: ReturnType<typeof fixture>) => void]> = [
       [
         "wrong binary bytes",
         (f) => {
           mkdirSync(f.dir, { recursive: true });
           writeFileSync(join(f.dir, "betterleaks"), "#!/bin/sh\necho other\n", { mode: 0o755 });
           writeFileSync(join(f.dir, "LICENSE"), LICENSE);
-          return [join(f.dir, "betterleaks"), join(f.dir, "LICENSE")];
         },
       ],
       [
@@ -226,7 +246,6 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
         (f) => {
           mkdirSync(f.dir, { recursive: true });
           writeFileSync(join(f.dir, "betterleaks"), SCANNER, { mode: 0o755 });
-          return [join(f.dir, "betterleaks")];
         },
       ],
       [
@@ -235,7 +254,6 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
           mkdirSync(f.dir, { recursive: true });
           writeFileSync(join(f.dir, "betterleaks"), SCANNER, { mode: 0o644 });
           writeFileSync(join(f.dir, "LICENSE"), LICENSE);
-          return [join(f.dir, "betterleaks")];
         },
       ],
       [
@@ -243,7 +261,6 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
         (f) => {
           mkdirSync(f.dir, { recursive: true });
           writeFileSync(join(f.dir, "betterleaks.partial"), "half");
-          return [join(f.dir, "betterleaks.partial")];
         },
       ],
       [
@@ -251,14 +268,13 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
         (f) => {
           mkdirSync(dirname(f.dir), { recursive: true });
           writeFileSync(f.dir, "a file\n");
-          return [f.dir];
         },
       ],
     ];
     it.each(cases)("%s", async (_name, arrange) => {
       const f = fixture();
-      const paths = arrange(f);
-      const before = fingerprint(paths);
+      arrange(f);
+      const before = fingerprint(f.dir);
       const error = await refusal(
         provisionScanner({
           ...f.input,
@@ -268,7 +284,7 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
       );
       expect(error.code).toBe("scanner_install_conflict");
       expect(error.context).toMatchObject({ path: f.dir });
-      expect(fingerprint(paths)).toEqual(before);
+      expect(fingerprint(f.dir)).toEqual(before);
       expect(stagingLeft(f.parent)).toEqual([]);
     });
 
@@ -276,8 +292,13 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
       const f = fixture();
       mkdirSync(dirname(f.dir), { recursive: true });
       symlinkSync(join(f.root, "gone"), f.dir);
+      const link = () =>
+        lstatSync(f.dir, { throwIfNoEntry: false })?.isSymbolicLink() ? readlinkSync(f.dir) : null;
+      const before = link();
+      expect(before).toBe(join(f.root, "gone"));
       const error = await refusal(provisionScanner(f.input));
       expect(error.code).toBe("scanner_install_conflict");
+      expect(link()).toEqual(before);
       expect(stagingLeft(f.parent)).toEqual([]);
     });
   });
@@ -324,20 +345,32 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
       expect(existsSync(f.dir)).toBe(false);
     });
 
+    const probe = (marker: string, command: string) =>
+      `#!/bin/sh\necho "$1" > ${shellQuote(marker)}\n${command}\n`;
     it.each([
-      ["answers another version", "#!/bin/sh\necho 1.8.0\n"],
-      ["exits nonzero", "#!/bin/sh\nexit 3\n"],
-    ])("a binary for this host that %s", async (_name, binary) => {
-      const f = fixture({ binary });
+      ["answers another version", "echo 1.8.0", "did not report version 1.10.1"],
+      ["exits nonzero", "exit 3", "does not run here: exit 3"],
+      [
+        "prints the right version but fails",
+        `echo ${VERSION}; exit 3`,
+        "does not run here: exit 3",
+      ],
+    ])("a binary for this host that %s", async (_name, command, reason) => {
+      const marker = join(temporaryRoot(), "probe");
+      const f = fixture({ binary: probe(marker, command) });
       const error = await refusal(provisionScanner(f.input));
       expect(error.code).toBe("scanner_payload_invalid");
+      expect(readFileSync(marker, "utf8")).toBe("version\n");
+      expect(error.message).toContain(reason);
       expect(existsSync(f.dir)).toBe(false);
       expect(stagingLeft(f.parent)).toEqual([]);
     });
 
     it("does not run another platform's binary, which cannot run here", async () => {
-      const f = fixture({ binary: "#!/bin/sh\nexit 3\n", key: "plan9-mips" });
+      const marker = join(temporaryRoot(), "probe");
+      const f = fixture({ binary: probe(marker, "exit 3"), key: "plan9-mips" });
       expect(await provisionScanner(f.input)).toMatchObject({ outcome: "prepared" });
+      expect(existsSync(marker)).toBe(false);
     });
 
     it.each([
@@ -387,6 +420,9 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
         outcome: "prepared",
         archiveSha256: f.release.archiveSha256,
       });
+      expect(readFileSync(join(f.dir, "betterleaks"), "utf8")).toBe(SCANNER);
+      expect(readFileSync(join(f.dir, "LICENSE"), "utf8")).toBe(LICENSE);
+      expect(stagingLeft(f.parent)).toEqual([]);
     });
 
     it("types an HTTP failure, a network failure and a body that is not the pin", async () => {
@@ -429,7 +465,7 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
       expect(stagingLeft(f.parent)).toEqual([]);
     });
 
-    it("stops an unbounded body", async () => {
+    it("stops a streamed body when it crosses the archive limit", async () => {
       const f = fixture();
       const chunk = new Uint8Array(16 * 1024 * 1024);
       let sent = 0;
@@ -439,17 +475,25 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
           source: download,
           fetchImpl: async () =>
             new Response(
-              new ReadableStream({
-                pull(controller) {
-                  sent += chunk.byteLength;
-                  controller.enqueue(chunk);
+              new ReadableStream(
+                {
+                  pull(controller) {
+                    // Remain bounded even if the production limit is lost.
+                    if (sent >= 12 * chunk.byteLength)
+                      throw new Error("archive read past the test guard");
+                    sent += chunk.byteLength;
+                    controller.enqueue(chunk);
+                  },
                 },
-              }),
+                { highWaterMark: 0 },
+              ),
             ),
         }),
       );
       expect(error.code).toBe("scanner_archive_mismatch");
-      expect(sent).toBeLessThan(256 * 1024 * 1024);
+      expect(error.message).toContain("over 134217728 bytes");
+      expect(sent).toBe(9 * chunk.byteLength);
+      expect(existsSync(f.dir)).toBe(false);
       expect(stagingLeft(f.parent)).toEqual([]);
     });
   });
@@ -479,12 +523,12 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
             mkdirSync(f.dir);
             writeFileSync(join(f.dir, "betterleaks"), "someone else's\n", { mode: 0o755 });
             writeFileSync(join(f.dir, "LICENSE"), LICENSE);
-            planted = fingerprint([join(f.dir, "betterleaks"), join(f.dir, "LICENSE")]);
+            planted = fingerprint(f.dir);
           },
         }),
       );
       expect(error.code).toBe("scanner_install_conflict");
-      expect(fingerprint([join(f.dir, "betterleaks"), join(f.dir, "LICENSE")])).toEqual(planted);
+      expect(fingerprint(f.dir)).toEqual(planted);
       expect(stagingLeft(f.parent)).toEqual([]);
     });
   });
@@ -531,68 +575,54 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
       expect(stagingLeft(f.parent)).toEqual([]);
     });
 
-    it("ends the extraction child and waits for it, then removes staging", async () => {
-      const f = fixture();
-      const pidFile = join(f.root, "tar.pid");
-      const tarCommand = fakeCommand(f.root, "slow-tar", `echo $$ > "${pidFile}"\nexec sleep 30`);
+    async function cancelRunning(root: string, input: ProvisionScannerInput, pidFile: string) {
       const controller = new AbortController();
-      const run = provisionScanner({ ...f.input, tarCommand, signal: controller.signal });
-      // Observed from the start: an early rejection is handled, and cleanup can tell it ended.
-      let ended = false;
-      run.then(
-        () => (ended = true),
-        () => (ended = true),
-      );
+      const run = provisionScanner({ ...input, signal: controller.signal });
+      const child = trackScannerChild(run, pidFile);
       try {
-        await waitFor(
-          () => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "",
-          "tar",
-        );
-        const pid = Number(readFileSync(pidFile, "utf8"));
-        expect(alive(pid)).toBe(true);
+        await child.waitForStart();
         controller.abort();
         const error = await refusal(run);
         expect(error.code).toBe("scanner_prepare_cancelled");
-        expect(alive(pid)).toBe(false);
+        expect(child.childEnded()).toBe(true);
+      } finally {
+        controller.abort();
+        await awaitFixtureEnd(
+          roots,
+          root,
+          "the cancelled preparation and its child",
+          child.finished,
+        );
+      }
+    }
+
+    it.each(["accepts TERM", "ignores TERM"])(
+      "waits for the extractor that %s and removes staging on cancellation",
+      async (behavior) => {
+        const f = fixture();
+        const pidFile = join(f.root, "tar.pid");
+        const signalFile = join(f.root, "tar.term");
+        // One process, no sleeping descendants. Report TERM but keep running until killed.
+        const stubborn = `
+        const {writeFileSync}=require("node:fs");
+        process.on("SIGTERM",()=>writeFileSync(${JSON.stringify(signalFile)},"TERM"));
+        writeFileSync(${JSON.stringify(pidFile)},String(process.pid));
+        setTimeout(()=>{},30000);
+      `;
+        const tarCommand = fakeCommand(
+          f.root,
+          "slow-tar",
+          behavior === "accepts TERM"
+            ? `echo $$ > ${shellQuote(pidFile)}\nexec sleep 30`
+            : `exec ${shellQuote(process.execPath)} -e ${shellQuote(stubborn)}`,
+        );
+        await cancelRunning(f.root, { ...f.input, tarCommand }, pidFile);
+        if (behavior === "ignores TERM") expect(existsSync(signalFile)).toBe(true);
         expect(existsSync(f.dir)).toBe(false);
         expect(stagingLeft(f.parent)).toEqual([]);
-      } finally {
-        controller.abort();
-        await awaitFixtureEnd(f.root, "the cancelled preparation", () => ended);
-      }
-    });
-
-    it("escalates when the child ignores the polite signal", async () => {
-      const f = fixture();
-      const pidFile = join(f.root, "tar.pid");
-      const tarCommand = fakeCommand(
-        f.root,
-        "stubborn-tar",
-        `trap '' TERM\necho $$ > "${pidFile}"\nwhile :; do sleep 1; done`,
-      );
-      const controller = new AbortController();
-      const run = provisionScanner({ ...f.input, tarCommand, signal: controller.signal });
-      let ended = false;
-      run.then(
-        () => (ended = true),
-        () => (ended = true),
-      );
-      try {
-        await waitFor(
-          () => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "",
-          "tar",
-        );
-        const pid = Number(readFileSync(pidFile, "utf8"));
-        controller.abort();
-        const error = await refusal(run);
-        expect(error.code).toBe("scanner_prepare_cancelled");
-        expect(alive(pid)).toBe(false);
-        expect(stagingLeft(f.parent)).toEqual([]);
-      } finally {
-        controller.abort();
-        await awaitFixtureEnd(f.root, "the cancelled preparation", () => ended);
-      }
-    }, 30_000); // Room for a failed readiness wait (15 s) and the cleanup after it (10 s).
+      },
+      30_000,
+    );
 
     it("accepted at the last moment never activates", async () => {
       const f = fixture();
@@ -612,17 +642,15 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
     });
 
     it("during the check of an existing install leaves it untouched", async () => {
-      const slow = `#!/bin/sh\nexec sleep 30\n`;
+      const pidFile = join(temporaryRoot(), "version.pid");
+      const slow = `#!/bin/sh\n[ "$1" = version ] || exit 1\necho $$ > ${shellQuote(pidFile)}\nexec sleep 30\n`;
       const f = fixture({ binary: slow });
       mkdirSync(f.dir, { recursive: true });
       writeFileSync(join(f.dir, "betterleaks"), slow, { mode: 0o755 });
       writeFileSync(join(f.dir, "LICENSE"), LICENSE);
-      const before = fingerprint([join(f.dir, "betterleaks"), join(f.dir, "LICENSE")]);
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(), 100);
-      const error = await refusal(provisionScanner({ ...f.input, signal: controller.signal }));
-      expect(error.code).toBe("scanner_prepare_cancelled");
-      expect(fingerprint([join(f.dir, "betterleaks"), join(f.dir, "LICENSE")])).toEqual(before);
+      const before = fingerprint(f.dir);
+      await cancelRunning(f.root, f.input, pidFile);
+      expect(fingerprint(f.dir)).toEqual(before);
     });
 
     it("settles while a descendant of the exited child still holds its pipes", async () => {
@@ -650,11 +678,12 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
       let outcome: { error: unknown } | { value: unknown } | "hung" = "hung";
       let holdingWhenSettled = false;
       try {
-        await waitFor(
-          () => existsSync(`${holder}.pid`) && readFileSync(`${holder}.pid`, "utf8").trim() !== "",
+        await until(
           "the pipe holder",
+          () => existsSync(`${holder}.pid`) && readFileSync(`${holder}.pid`, "utf8").trim() !== "",
+          15_000,
         );
-        const pid = Number(readFileSync(`${holder}.pid`, "utf8"));
+        const pid = publishedPid(readFileSync(`${holder}.pid`, "utf8").trim(), holder);
         // A hang guard, not a speed bound: an implementation that waits for the pipes
         // to close never settles while the holder holds them.
         let guard: NodeJS.Timeout | undefined;
@@ -663,32 +692,28 @@ describe.skipIf(process.platform === "win32")("explicit scanner preparation", ()
           new Promise<"hung">((resolve) => (guard = setTimeout(() => resolve("hung"), 20_000))),
         ]);
         clearTimeout(guard);
-        holdingWhenSettled = alive(pid) && !existsSync(`${holder}.exited`);
+        const state = startOf(pid);
+        holdingWhenSettled = state !== null && state !== "gone" && !existsSync(`${holder}.exited`);
       } finally {
         // Release whatever holder was started, seen or not, then join the preparation. That
         // ends only after the extractor exited, and the extractor records the holder before it
         // exits, so a missing record then means that no holder was started.
-        writeSync(release, "go\n");
-        await awaitFixtureEnd(f.root, "the preparation", () => ended);
-        const recorded = existsSync(`${holder}.pid`)
-          ? Number(readFileSync(`${holder}.pid`, "utf8"))
-          : null;
-        await awaitFixtureEnd(
-          f.root,
-          "the released pipe holder",
-          () => recorded === null || (existsSync(`${holder}.exited`) && !alive(recorded)),
-        );
-        closeSync(release);
+        try {
+          writeSync(release, "go\n");
+          await awaitFixtureEnd(roots, f.root, "the preparation", () => ended);
+          await awaitFixtureEnd(roots, f.root, "the released pipe holder", () => {
+            if (!existsSync(`${holder}.pid`)) return true;
+            if (!existsSync(`${holder}.exited`)) return false;
+            const recorded = publishedPid(readFileSync(`${holder}.pid`, "utf8").trim(), holder);
+            return startOf(recorded) === "gone";
+          });
+        } finally {
+          closeSync(release);
+        }
       }
       expect(outcome).not.toBe("hung");
       expect(holdingWhenSettled).toBe(true);
       expect(outcome).toMatchObject({ error: { code: "scanner_payload_invalid" } });
     }, 60_000);
-  });
-
-  it("the pin owns the archive URL", () => {
-    expect(
-      scannerArchiveUrl({ asset: "x.tar.gz", archiveSha256: "", binarySha256: "", binary: "" }),
-    ).toBe("https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/x.tar.gz");
   });
 });

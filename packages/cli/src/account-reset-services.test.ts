@@ -21,15 +21,21 @@ const binding = {
 };
 beforeEach(() => vi.clearAllMocks());
 describe("native reset transport recipes", () => {
-  it("sends the frozen cedar grant and request id, interpreting already_used without own success", async () => {
-    vi.mocked(claudeResourceRequest).mockResolvedValue({ result: "already_used" });
-    expect(await consumeNativeReset(binding)).toMatchObject({ outcome: "already_used" });
-    expect(claudeResourceRequest).toHaveBeenCalledExactlyOnceWith(
-      "/api/organizations/org-fixture/reset_rate_limits",
-      "fixture-only",
-      { body: { program: "cedar_ember", grant_id: "g-frozen", request_id: "native-key-frozen" } },
-    );
-  });
+  it.each([
+    [{ result: "already_used" }, "already_used"],
+    [{ outcome: "reset" }, "unknown"],
+  ] as const)(
+    "sends the frozen cedar grant and request id without claiming success for %j",
+    async (reply, outcome) => {
+      vi.mocked(claudeResourceRequest).mockResolvedValue(reply);
+      expect(await consumeNativeReset(binding)).toMatchObject({ outcome });
+      expect(claudeResourceRequest).toHaveBeenCalledExactlyOnceWith(
+        "/api/organizations/org-fixture/reset_rate_limits",
+        "fixture-only",
+        { body: { program: "cedar_ember", grant_id: "g-frozen", request_id: "native-key-frozen" } },
+      );
+    },
+  );
   it("uses juniper's native program-only body and does not invent a server request id", async () => {
     vi.mocked(claudeResourceRequest).mockResolvedValue({ result: "reset" });
     await consumeNativeReset({ ...binding, program: "juniper_tide", grant_id: null });

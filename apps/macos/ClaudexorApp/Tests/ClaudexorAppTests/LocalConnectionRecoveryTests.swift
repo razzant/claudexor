@@ -114,17 +114,6 @@ private final class LocalConnectionRecoveryHarness {
 
 @Suite(.serialized) struct LocalConnectionRecoveryTests {
     @MainActor
-    @Test func initialUnavailableConsumesAtMostOneLaunch() async {
-        let sut = LocalConnectionRecoveryHarness(
-            probes: [.unavailable, .unavailable, .unavailable])
-
-        await sut.run()
-
-        #expect(sut.startCount == 1)
-        #expect(sut.pauseCount == 3)
-    }
-
-    @MainActor
     @Test func startupOwnershipLastsUntilHandshakeThenReleasesBeforeConnectedPolling() async throws {
         let owner = LocalRuntimeLifecycleOwner()
         var generation = 1
@@ -202,42 +191,26 @@ private final class LocalConnectionRecoveryHarness {
     }
 
     @MainActor
-    @Test func confirmedConnectionThenPollLossGetsOneSuccessorAttempt() async {
-        let sut = LocalConnectionRecoveryHarness(
-            probes: [.unavailable, .connected, .unavailable, .unavailable],
-            polls: [.unavailable])
-
+    @Test(arguments: [3, 5])
+    func repeatedUnavailablePollsNeverAddAttemptsWithinOneOutage(_ failures: Int) async {
+        let sut = LocalConnectionRecoveryHarness(probes: Array(repeating: .unavailable, count: failures))
         await sut.run()
-
-        #expect(sut.startCount == 2)
-        #expect(sut.pollCount == 1)
-    }
-
-    @MainActor
-    @Test func repeatedUnavailablePollsNeverAddAttemptsWithinOneOutage() async {
-        let sut = LocalConnectionRecoveryHarness(
-            probes: Array(repeating: .unavailable, count: 5))
-
-        await sut.run()
-
         #expect(sut.startCount == 1)
-        #expect(sut.prepareCount == 6)
+        #expect(sut.pauseCount == failures)
+        #expect(sut.prepareCount == failures + 1)
     }
 
     @MainActor
-    @Test func everySecondConfirmedConnectionRearmsExactlyOneFurtherOutage() async {
+    @Test(arguments: [1, 2])
+    func eachConfirmedConnectionRearmsExactlyOneFurtherOutage(_ connections: Int) async {
+        let probes: [LocalConnectionProbeResult] = connections == 1
+            ? [.unavailable, .connected, .unavailable, .unavailable]
+            : [.unavailable, .connected, .unavailable, .connected, .unavailable, .unavailable]
         let sut = LocalConnectionRecoveryHarness(
-            probes: [
-                .unavailable,
-                .connected, .unavailable,
-                .connected, .unavailable, .unavailable,
-            ],
-            polls: [.unavailable, .unavailable])
-
+            probes: probes, polls: Array(repeating: .unavailable, count: connections))
         await sut.run()
-
-        #expect(sut.startCount == 3)
-        #expect(sut.pollCount == 2)
+        #expect(sut.startCount == connections + 1)
+        #expect(sut.pollCount == connections)
     }
 
     @MainActor
@@ -245,32 +218,13 @@ private final class LocalConnectionRecoveryHarness {
         let sut = LocalConnectionRecoveryHarness(
             probes: [.reconnect, .unavailable, .connected, .unavailable],
             polls: [.unavailable])
-
+        var startsBeforeConfirmation: Int?
+        sut.pauseActions[1] = { startsBeforeConfirmation = sut.startCount }
         await sut.run()
+        #expect(startsBeforeConfirmation == 0)
 
         #expect(sut.startCount == 1)
         #expect(sut.probeCount >= 4)
-    }
-
-    @MainActor
-    @Test func staleGenerationAfterAwaitedProbeCannotLaunchOrPublishOffline() async {
-        let gate = SuspendedRecoveryProbe()
-        let sut = LocalConnectionRecoveryHarness(probes: [])
-        sut.probeOverride = {
-            await gate.wait()
-            return .unavailable
-        }
-        let oldGeneration = sut.generation
-
-        let task = Task { await sut.run(generation: oldGeneration) }
-        await gate.waitUntilEntered()
-        sut.generation += 1
-        await gate.release()
-        await task.value
-
-        #expect(sut.startCount == 0)
-        #expect(sut.offlineCount == 0)
-        #expect(sut.pauseCount == 0)
     }
 
     @MainActor
@@ -280,10 +234,15 @@ private final class LocalConnectionRecoveryHarness {
         let sut = LocalConnectionRecoveryHarness(
             lifecycleOwner: owner,
             probes: [.unavailable, .unavailable, .unavailable])
-        sut.pauseActions[1] = { owner.release(busyLease) }
+        var starts: [Int] = []
+        sut.pauseActions[1] = {
+            starts.append(sut.startCount)
+            owner.release(busyLease)
+        }
+        sut.pauseActions[2] = { starts.append(sut.startCount) }
 
         await sut.run()
-
+        #expect(starts == [0, 1])
         #expect(sut.startCount == 1)
         #expect(sut.probeCount >= 3)
     }
@@ -346,6 +305,8 @@ private final class LocalConnectionRecoveryHarness {
         await gate.release()
         await oldTask.value
         #expect(sut.startCount == 0)
+        #expect(sut.offlineCount == 0)
+        #expect(sut.pauseCount == 0)
 
         sut.probeOverride = nil
         sut.probeResults = [.unavailable]
@@ -382,8 +343,12 @@ private final class LocalConnectionRecoveryHarness {
         let sut = LocalConnectionRecoveryHarness(
             probes: [.connected, .unavailable, .unavailable],
             polls: [.lifecycleFailed])
-
+        var offlineBeforeNextProbe = false
+        sut.pauseActions[2] = {
+            offlineBeforeNextProbe = sut.probeCount == 1 && sut.offlineCount == 1
+        }
         await sut.run()
+        #expect(offlineBeforeNextProbe)
 
         #expect(sut.pollCount == 1)
         #expect(sut.startCount == 0)
@@ -398,6 +363,8 @@ private final class LocalConnectionRecoveryHarness {
         await sut.run()
 
         #expect(sut.pollCount == 1)
+        #expect(sut.probeCount == 1)
+        #expect(sut.pauseCount == 1)
         #expect(sut.startCount == 0)
         #expect(sut.offlineCount == 0)
     }

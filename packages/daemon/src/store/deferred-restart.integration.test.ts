@@ -3,12 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 vi.mock("@claudexor/schema", () => import("../../../schema/src/index.js"));
-import {
-  ControlRunStartRequest,
-  RunFacts,
-  SCHEMA_VERSION,
-  makeOutcomeFacts,
-} from "@claudexor/schema";
+import { ControlRunStartRequest } from "@claudexor/schema";
+import { settleDeferredPredecessor } from "./test-support/deferred-terminal.js";
 import { sourceSqlFixture } from "./test-support/source-sql-fixture.js";
 import { DeferredMessages } from "../deferred-messages.js";
 import { admitCommandRequest } from "../command-rpc.js";
@@ -42,38 +38,12 @@ it.each(["before-promotion", "after-commit", "during-execution"] as const)(
     });
     const runDir = join(root, "predecessor");
     mkdirSync(join(runDir, "final"), { recursive: true });
-    commands.update("job-p", { state: "running", runId: "run-p", taskId: "task-p", runDir });
-    const facts = RunFacts.parse({
-      schema_version: SCHEMA_VERSION,
-      run_id: "run-p",
-      task_id: "task-p",
-      mode: "ask",
-      outcome: {
-        ...makeOutcomeFacts("succeeded"),
-        review_requested: false,
-        work_state: { state: "completed", source: "constrained" },
-      },
-      deliverable: { present: true, kind: "answer", path: "final/answer.md" },
-      presentation: { state: "ready", primary: { kind: "answer", path: "final/answer.md" } },
-      participants: { planners: 0, attempts: [] },
-      gates: { configured: false, required: 0, total: 0, executed: false, state: "not_configured" },
-      review: { state: "not_run", blockers: 0, blocker_ids: [] },
-      apply: { eligibility: null },
-      required_actions: [],
-      generated_at: new Date().toISOString(),
+    settleDeferredPredecessor(commands, "job-p", runDir);
+    expect(commands.get("job-p")).toMatchObject({
+      state: "succeeded",
+      runId: expect.any(String),
+      taskId: expect.any(String),
     });
-    commands.persistTerminal(
-      "job-p",
-      {
-        seq: 1,
-        ts: new Date().toISOString(),
-        run_id: "run-p",
-        task_id: "task-p",
-        type: "run.completed",
-        payload: { run_facts: facts, facts: facts.outcome, lifecycle: "succeeded", reason: null },
-      },
-      null,
-    );
     const owner = first.graph.commands.deferredFor("job-p")!;
     const input = {
       action: "create" as const,

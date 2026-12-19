@@ -1,40 +1,37 @@
 import Foundation
+import Synchronization
 import Testing
 import ClaudexorKit
 @testable import ClaudexorApp
 
-// M7 CHECK orchestration (offline, stubbed) + DaemonLauncher pointer resolution.
-// 3.0 ships the update CHECK only (owner-locked D1); the in-app auto-INSTALL
-// (download → verify → unpack → swap → handshake → rollback) and its
-// daemon-lifecycle process signalling are deferred to 3.1, so their tests are
-// gone with the code. What remains: the ETag-cached check, and DaemonLauncher
-// resolving the daemon script through `current.json` (the read side that stays,
-// forward-compatible with the 3.1 installer that will write the pointer).
+/// Only this serialized suite installs the protocol, on its own ephemeral
+/// session. Both conditional and unconditional second checks see a 304.
+private final class ReleaseURLProtocol: URLProtocol {
+    static let state = Mutex((requests: [URLRequest](), manifest: Data()))
+    static var requests: [URLRequest] { state.withLock { $0.requests } }
 
-// MARK: - Stubs
-
-private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable {
-    private let lock = NSLock()
-    var queuedFetches: [ReleaseFetchResult] = []
-    var receivedETags: [String?] = []
-    var downloadCount = 0
-    var assetData: [String: Data] = [:]
-    var downloadDefault = Data()
-
-    func fetchLatestRelease(etag: String?) async throws -> ReleaseFetchResult {
-        try lock.withLock {
-            receivedETags.append(etag)
-            guard !queuedFetches.isEmpty else { throw RuntimeUpdateError.transport("no queued fetch") }
-            return queuedFetches.removeFirst()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let (status, data) = Self.state.withLock { state -> (Int, Data) in
+            state.requests.append(request)
+            switch url.path {
+            case "/manifest": return (200, state.manifest)
+            case "/latest" where state.requests.count == 1:
+                let release = #"{"assets":[{"name":"runtime-manifest.json","browser_download_url":"https://release.invalid/manifest"}]}"#
+                return (200, Data(release.utf8))
+            case "/latest": return (304, Data())
+            default: return (404, Data())
+            }
         }
+        let reply = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                    headerFields: ["ETag": "\"etag-v1\""])!
+        client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
     }
-
-    func downloadAsset(from url: URL) async throws -> Data {
-        lock.withLock {
-            downloadCount += 1
-            return assetData[url.absoluteString] ?? downloadDefault
-        }
-    }
+    override func stopLoading() {}
 }
 
 // MARK: - Fixtures
@@ -72,69 +69,56 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
         return url
     }
 
-    /// Write a `current.json` pointer directly (the 3.1 installer will own this
-    /// write; 3.0 only READS it, so the test lays it down by hand).
+    /// Lay down an installed pointer directly for launch selection.
     private func writePointer(_ pointer: RuntimeCurrent, to installer: RuntimeInstaller) throws {
         let data = try JSONEncoder().encode(pointer)
         try data.write(to: installer.currentPointerURL, options: .atomic)
     }
 
-    // MARK: - ETag caching (the 3.0 CHECK path)
-
-    @Test func secondCheckSendsIfNoneMatchAnd304IsNoChange() async throws {
-        let transport = StubTransport()
-
-        let manifestURL = "https://example/runtime-manifest.json"
-        let releaseJSON = #"{"assets":[{"name":"runtime-manifest.json","browser_download_url":"\#(manifestURL)"}]}"#
-        // The CHECK is fail-closed (D-2): a SIGNED manifest is required.
-        let manifestData = try signedManifestData()
-        transport.assetData[manifestURL] = manifestData
-        // First fetch: 200 with an ETag + release body. Second: 304 (not modified).
-        transport.queuedFetches = [
-            ReleaseFetchResult(status: 200, etag: "\"etag-v1\"", data: Data(releaseJSON.utf8)),
-            ReleaseFetchResult(status: 304, etag: "\"etag-v1\"", data: nil),
-        ]
-        let updater = RuntimeUpdater(transport: transport, authority: try testAuthority())
-
-        let first = try await updater.check(runningEngineVersion: "3.1.0", appVersion: "dev")
-        #expect(first == .decided(.available(RuntimeManifest.verified(manifestData, authority: try testAuthority())!)))
-        let downloadsAfterFirst = transport.downloadCount
-        #expect(downloadsAfterFirst == 1)  // manifest downloaded once
-
-        let second = try await updater.check(runningEngineVersion: "3.1.0", appVersion: "dev")
-        #expect(second == .notModified)
-        // The stored ETag was sent as If-None-Match on the second fetch.
-        #expect(transport.receivedETags == [nil, "\"etag-v1\""])
-        // A 304 does NOT re-download the manifest.
-        #expect(transport.downloadCount == downloadsAfterFirst)
+    private func updater() throws -> RuntimeUpdater {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReleaseURLProtocol.self]
+        let bytes = try signedManifestData()
+        ReleaseURLProtocol.state.withLock { $0 = ([], bytes) }
+        let transport = GitHubRuntimeReleaseTransport(
+            session: URLSession(configuration: config),
+            latestReleaseURL: URL(string: "https://release.invalid/latest")!)
+        return RuntimeUpdater(transport: transport, authority: try testAuthority())
     }
 
-    /// Round-5 #2: a CONNECTED daemon OLDER than a freshly built app must be judged
-    /// by the HANDSHAKE-disclosed engine version, not the app/pointer version — else
-    /// a 3.1.0 daemon under a newer app falsely reads "Up to date". The model prefers
-    /// `engineIdentity.version`, so the updater sees 3.1.0 and reports the newer 3.1.5.
+    @Test(arguments: [false, true])
+    func secondCheckUsesTheETagUntilInstallationAndKeepsTheDecisionOn304(installed: Bool) async throws {
+        let updater = try updater()
+        let manifest = try #require(RuntimeManifest.verified(try signedManifestData(), authority: try testAuthority()))
+        let first = try await updater.check(runningEngineVersion: "3.1.0", appVersion: "dev")
+        #expect(first == .decided(.available(manifest)))
+        #expect(ReleaseURLProtocol.requests.map { $0.url?.path } == ["/latest", "/manifest"])
+
+        if installed {
+            await updater.recordObservedVersion("3.4.0", appVersion: "dev")
+            #expect(await updater.cachedDecision == .upToDate)
+        }
+        let second = try await updater.check(
+            runningEngineVersion: installed ? "3.4.0" : "3.1.0", appVersion: "dev")
+        #expect(second == .notModified)
+        #expect(await updater.cachedDecision == (installed ? .upToDate : .available(manifest)))
+        let requests = ReleaseURLProtocol.requests
+        #expect(requests.map { $0.url?.path } == ["/latest", "/manifest", "/latest"])
+        let tags = requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }
+        #expect(tags == [nil, nil, installed ? nil : "\"etag-v1\""])
+    }
+
+    /// The serving engine (3.1.0) is older than the release (3.4.0)
+    /// even though the app (4.2.0) is newer.
     @MainActor
     @Test func checkPrefersHandshakeEngineVersionOverAppVersion() async throws {
-        let transport = StubTransport()
-        let manifestURL = "https://example/runtime-manifest.json"
-        let releaseJSON = #"{"assets":[{"name":"runtime-manifest.json","browser_download_url":"\#(manifestURL)"}]}"#
-        // FAIL-CLOSED (D-2): the CHECK trusts only a SIGNED manifest, so this
-        // verdict rides the signed test vector (version 3.4.0) paired with its
-        // fixture authority — an unsigned hand-authored manifest is now refused.
-        transport.assetData[manifestURL] = try signedManifestData()
-        transport.queuedFetches = [ReleaseFetchResult(status: 200, etag: "\"e\"", data: Data(releaseJSON.utf8))]
-
-        let model = AppModel(requestNotificationAuthorization: false)
-        // The serving daemon disclosed 3.1.0 on the handshake; the app itself is newer.
-        // Preferring engineIdentity deterministically bypasses the on-disk pointer.
+        let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
+        model.appVersionOverrideForUpdates = "4.2.0"
         model.engineIdentity = EngineBuildIdentity(version: "3.1.0", sha: "deadbee", entry: "/x")
-        model.runtimeUpdater = RuntimeUpdater(transport: transport, authority: try testAuthority())
+        model.runtimeUpdater = try updater()
 
         await model.checkForRuntimeUpdate(force: true)
 
-        // 3.4.0 (signed manifest) > 3.1.0 (serving engine) → update available to
-        // 3.4.0. A version read from the app/pointer instead would not yield this
-        // verdict (the app reports "dev", which is unorderable → no update).
         #expect(model.updateAvailability?.version == "3.4.0")
     }
 
@@ -148,34 +132,27 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
     /// stores no availability.
     @MainActor
     @Test func devAppAutoCheckPresentsNoChipAndDoesNotFetch() async throws {
-        let transport = StubTransport()
-        let model = AppModel(requestNotificationAuthorization: false)
+        let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
         model.appVersionOverrideForUpdates = "dev"
         model.engineIdentity = EngineBuildIdentity(version: "3.1.0", sha: "deadbee", entry: "/x")
-        model.runtimeUpdater = RuntimeUpdater(transport: transport, authority: try testAuthority())
+        model.runtimeUpdater = try updater()
 
         await model.checkForRuntimeUpdate(force: false)
 
         #expect(model.updateAvailability == nil)
         #expect(model.runtimeUpdateStatus == "Dev build — update check not applicable")
         // The automatic check never ran: no release fetch was attempted.
-        #expect(transport.receivedETags.isEmpty)
+        #expect(ReleaseURLProtocol.requests.isEmpty)
     }
 
     /// A PACKAGED app version keeps the existing automatic behavior byte-for-byte:
     /// the auto check runs and the available chip is presented.
     @MainActor
     @Test func packagedAppAutoCheckStillPresentsTheAvailableChip() async throws {
-        let transport = StubTransport()
-        let manifestURL = "https://example/runtime-manifest.json"
-        let releaseJSON = #"{"assets":[{"name":"runtime-manifest.json","browser_download_url":"\#(manifestURL)"}]}"#
-        transport.assetData[manifestURL] = try signedManifestData()  // signed vector, 3.4.0
-        transport.queuedFetches = [ReleaseFetchResult(status: 200, etag: "\"e\"", data: Data(releaseJSON.utf8))]
-
-        let model = AppModel(requestNotificationAuthorization: false)
+        let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
         model.appVersionOverrideForUpdates = "3.3.0"  // packaged, satisfies minAppVersion 2.1.0
         model.engineIdentity = EngineBuildIdentity(version: "3.1.0", sha: "deadbee", entry: "/x")
-        model.runtimeUpdater = RuntimeUpdater(transport: transport, authority: try testAuthority())
+        model.runtimeUpdater = try updater()
 
         await model.checkForRuntimeUpdate(force: false)
 
@@ -187,54 +164,15 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
     /// its real result — suppression is automatic-path-only.
     @MainActor
     @Test func devAppManualForceCheckStillRunsAndShowsItsResult() async throws {
-        let transport = StubTransport()
-        let manifestURL = "https://example/runtime-manifest.json"
-        let releaseJSON = #"{"assets":[{"name":"runtime-manifest.json","browser_download_url":"\#(manifestURL)"}]}"#
-        transport.assetData[manifestURL] = try signedManifestData()
-        transport.queuedFetches = [ReleaseFetchResult(status: 200, etag: "\"e\"", data: Data(releaseJSON.utf8))]
-
-        let model = AppModel(requestNotificationAuthorization: false)
+        let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
         model.appVersionOverrideForUpdates = "dev"
         model.engineIdentity = EngineBuildIdentity(version: "3.1.0", sha: "deadbee", entry: "/x")
-        model.runtimeUpdater = RuntimeUpdater(transport: transport, authority: try testAuthority())
+        model.runtimeUpdater = try updater()
 
         await model.checkForRuntimeUpdate(force: true)
 
         #expect(model.updateAvailability?.version == "3.4.0")
         #expect(model.runtimeUpdateStatus == "Update available: v3.4.0")
-    }
-
-    /// Fix 3 (post-install truth): after a verified install, recording the
-    /// installed version must recompute the cached decision to `.upToDate` AND
-    /// clear the stored ETag — otherwise the next check reuses the stale
-    /// `.available` verdict on an HTTP 304 and keeps advertising Install over an
-    /// engine that already IS the target.
-    @Test func recordingTheInstalledVersionClearsTheStaleAvailableDecision() async throws {
-        let transport = StubTransport()
-        let manifestURL = "https://example/runtime-manifest.json"
-        let releaseJSON = #"{"assets":[{"name":"runtime-manifest.json","browser_download_url":"\#(manifestURL)"}]}"#
-        let manifestData = try signedManifestData()  // signed vector, version 3.4.0
-        transport.assetData[manifestURL] = manifestData
-        transport.queuedFetches = [
-            ReleaseFetchResult(status: 200, etag: "\"etag-v1\"", data: Data(releaseJSON.utf8)),
-            ReleaseFetchResult(status: 304, etag: "\"etag-v1\"", data: nil),
-        ]
-        let updater = RuntimeUpdater(transport: transport, authority: try testAuthority())
-
-        // Pre-install: the running 3.1.0 engine sees 3.4.0 as available.
-        let first = try await updater.check(runningEngineVersion: "3.1.0", appVersion: "dev")
-        #expect(first == .decided(.available(RuntimeManifest.verified(manifestData, authority: try testAuthority())!)))
-
-        // Install completes and is handshake-verified as 3.4.0.
-        await updater.recordObservedVersion("3.4.0", appVersion: "dev")
-        #expect(await updater.cachedDecision == .upToDate)
-
-        // The next check must NOT reuse the stale .available on a 304, and it must
-        // send NO If-None-Match (the ETag was cleared, forcing a fresh evaluation).
-        let second = try await updater.check(runningEngineVersion: "3.4.0", appVersion: "dev")
-        #expect(second == .notModified)
-        #expect(await updater.cachedDecision == .upToDate)
-        #expect(transport.receivedETags == [nil, nil])
     }
 
     // MARK: - DaemonLauncher resolution (the pointer READ side that stays)
@@ -259,8 +197,8 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
         #expect(resolved?.path == versionDir.appendingPathComponent("claudexord.bundle.cjs").path)
     }
 
-    @Test(arguments: ["3.1.2", "3.2.0"])
-    func daemonUsesBundleWhenCurrentIsOlderOrEqual(_ currentVersion: String) throws {
+    @Test(arguments: ["3.1.2", "3.2.0", "latest"])
+    func daemonUsesBundleUnlessCurrentIsProvablyNewer(_ currentVersion: String) throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let installer = RuntimeInstaller(root: root)
@@ -280,32 +218,20 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
             installer: installer, bundledDaemon: bundled, bundledVersion: "3.2.0") == bundled)
     }
 
-    @Test func daemonUsesBundleWhenCurrentVersionCannotBeOrdered() throws {
-        let root = tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let installer = RuntimeInstaller(root: root)
-        let bundled = root.appendingPathComponent("bundled.cjs")
+    private func expectBundledFallback(_ installer: RuntimeInstaller) throws {
+        // SwiftPM's default bundle may be absent. Supply a real older script as well.
+        #expect(DaemonLauncher.resolvedDaemon(installer: installer) == DaemonLauncher.bundledDaemon)
+        let bundled = installer.root.appendingPathComponent("bundled.cjs")
         try Data("// bundled".utf8).write(to: bundled)
-        let versionDir = root.appendingPathComponent("versions/latest", isDirectory: true)
-        try FileManager.default.createDirectory(at: versionDir, withIntermediateDirectories: true)
-        try Data("// current".utf8).write(
-            to: versionDir.appendingPathComponent("claudexord.bundle.cjs"))
-        try writePointer(
-            RuntimeCurrent(
-                version: "latest", path: "versions/latest",
-                sha256: String(repeating: "a", count: 64), installedAt: "x", engineSha: nil),
-            to: installer)
-
         #expect(DaemonLauncher.resolvedDaemon(
-            installer: installer, bundledDaemon: bundled, bundledVersion: "3.2.0") == bundled)
+            installer: installer, bundledDaemon: bundled, bundledVersion: "3.1.0") == bundled)
     }
 
     @Test func daemonFallsBackToBundledWhenPointerMissing() throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let installer = RuntimeInstaller(root: root)  // no current.json
-        // No installed runtime → resolve to the app-bundled script (nil in SwiftPM).
-        #expect(DaemonLauncher.resolvedDaemon(installer: installer) == DaemonLauncher.bundledDaemon)
+        try expectBundledFallback(installer)
     }
 
     @Test func daemonFallsBackWhenPointerReferencesMissingScript() throws {
@@ -317,7 +243,14 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
             version: "9.9.9", path: "versions/9.9.9",
             sha256: String(repeating: "a", count: 64), installedAt: "x", engineSha: nil),
             to: installer)
-        #expect(DaemonLauncher.resolvedDaemon(installer: installer) == DaemonLauncher.bundledDaemon)
+        try expectBundledFallback(installer)
+        let dir = installer.versionsDir.appendingPathComponent("9.9.9", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try expectBundledFallback(installer)
+        let script = dir.appendingPathComponent("claudexord.bundle.cjs")
+        try Data("// current".utf8).write(to: script)
+        #expect(DaemonLauncher.resolvedDaemon(installer: installer,
+            bundledDaemon: root.appendingPathComponent("bundled.cjs"), bundledVersion: "3.1.0") == script)
     }
 
     // MARK: - QA-073 containment (read side)
@@ -333,13 +266,19 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
         let outside = root.appendingPathComponent("evil", isDirectory: true)
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         try Data("// evil".utf8).write(to: outside.appendingPathComponent("claudexord.bundle.cjs"))
+        // A resolver that ignores the mismatched path would otherwise still
+        // reject the candidate merely because the normal directory is absent.
+        let dir = installer.versionsDir.appendingPathComponent("3.2.0", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("// current".utf8).write(to: dir.appendingPathComponent("claudexord.bundle.cjs"))
         try writePointer(
             RuntimeCurrent(
                 version: "3.2.0", path: "../evil",
                 sha256: String(repeating: "a", count: 64), installedAt: "x", engineSha: nil),
             to: installer)
-        #expect(installer.containedVersionDir(installer.readCurrent()!) == nil)
-        #expect(DaemonLauncher.resolvedDaemon(installer: installer) == DaemonLauncher.bundledDaemon)
+        let current = try #require(installer.readCurrent())
+        #expect(installer.containedVersionDir(current) == nil)
+        try expectBundledFallback(installer)
     }
 
     /// A version dir that is a SYMLINK pointing outside versions/ is refused
@@ -363,7 +302,7 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
                 sha256: String(repeating: "a", count: 64), installedAt: "x", engineSha: nil),
             to: installer)
         #expect(installer.containedVersionDir(installer.readCurrent()!) == nil)
-        #expect(DaemonLauncher.resolvedDaemon(installer: installer) == DaemonLauncher.bundledDaemon)
+        try expectBundledFallback(installer)
     }
 
     /// A daemon SCRIPT that is a symlink (even to a file inside the version dir)
@@ -385,6 +324,6 @@ private final class StubTransport: RuntimeReleaseTransport, @unchecked Sendable 
                 sha256: String(repeating: "a", count: 64), installedAt: "x", engineSha: nil),
             to: installer)
         #expect(installer.containedDaemonScript(installer.readCurrent()!) == nil)
-        #expect(DaemonLauncher.resolvedDaemon(installer: installer) == DaemonLauncher.bundledDaemon)
+        try expectBundledFallback(installer)
     }
 }
