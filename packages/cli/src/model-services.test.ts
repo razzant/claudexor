@@ -13,7 +13,11 @@ import {
   ModelCapabilityLedger,
   QuotaRegistry,
 } from "@claudexor/daemon";
-import { createCodexAdapter, createCodexModelAdapter } from "@claudexor/harness-codex";
+import {
+  createCodexAdapter,
+  createCodexModelAdapter,
+  describeCodexClientVersion,
+} from "@claudexor/harness-codex";
 import {
   ControlGcReceipt,
   ControlProblem,
@@ -54,7 +58,8 @@ import {
 beforeEach(() => accountObservations.invalidate());
 
 import { ModelLoginReadiness } from "./model-login-readiness.js";
-import { createModelServices } from "./model-services.js";
+import { createModelServices, defaultModelSources } from "./model-services.js";
+import { describeCatalogClient } from "./model-catalog-selection.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 import { requestBodyText } from "../../harness-codex/src/test-support/request-body.js";
 
@@ -90,6 +95,8 @@ async function fixture(
     adapter?: ModelAdapter;
     inventoryAbsence?: ModelInventoryAbsence;
     nativeAdapter?: HarnessAdapter;
+    /** Omit `sources` so the host's default model transports are composed. */
+    defaultSources?: boolean;
   } = {},
 ) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-ms-")));
@@ -230,18 +237,22 @@ async function fixture(
         },
       ],
     ]),
-    sources: [
-      {
-        adapter: options.adapter ?? {
-          id: "codex",
-          inventoryAbsence: options.inventoryAbsence,
-          catalog,
-          invoke,
-        },
-        label: "Codex",
-        credentialHarness: "codex",
-      },
-    ],
+    ...(options.defaultSources
+      ? {}
+      : {
+          sources: [
+            {
+              adapter: options.adapter ?? {
+                id: "codex",
+                inventoryAbsence: options.inventoryAbsence,
+                catalog,
+                invoke,
+              },
+              label: "Codex",
+              credentialHarness: "codex",
+            },
+          ],
+        }),
   });
   const agentRunner = vi.fn(async () => ({ lifecycle: "succeeded" }));
   const server = new DaemonServer({
@@ -745,6 +756,41 @@ describe("production model service composition", () => {
     await expect(f.services.routes.modelCatalog("claude")).rejects.toMatchObject({
       code: "model_source_unavailable",
     });
+  });
+
+  it("offers both Codex and Claude as default model sources", async () => {
+    const f = await fixture({ lazy: true, defaultSources: true });
+    expect(await f.services.routes.modelSources()).toEqual({
+      sources: [
+        { id: "codex", label: "Codex", credentialHarness: "codex" },
+        { id: "claude", label: "Claude", credentialHarness: "claude" },
+      ],
+    });
+    const accounts = await f.services.routes.modelSources("accounts");
+    expect(accounts.sources.map((source) => [source.id, source.accountCatalog])).toEqual([
+      ["codex", true],
+      ["claude", true],
+    ]);
+    // Composition alone probes nothing: no account read, no native program.
+    expect(f.probe).not.toHaveBeenCalled();
+    expect(f.resources).not.toHaveBeenCalled();
+    expect(
+      defaultModelSources().map(({ adapter, credentialHarness }) => [
+        adapter.id,
+        credentialHarness,
+        adapter.inventoryAbsence,
+      ]),
+    ).toEqual([
+      ["codex", "codex", "advisory"],
+      ["claude", "claude", "advisory"],
+    ]);
+  });
+
+  it("names the requested source, not Codex, in a non-Codex catalog miss", () => {
+    const catalog = { clientVersion: null, clientVersionSource: null } as const;
+    expect(describeCatalogClient("claude", catalog)).toBe("the claude model source");
+    expect(describeCatalogClient("claude", catalog)).not.toMatch(/codex/i);
+    expect(describeCatalogClient("codex", catalog)).toBe(describeCodexClientVersion(catalog));
   });
 
   it("catalog omission uses Auto and pin reads only its exact account, without a union", async () => {
