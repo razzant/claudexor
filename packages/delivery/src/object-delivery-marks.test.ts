@@ -182,6 +182,7 @@ for (const sparse of [false, true])
       const mark = git(f.repo, "ls-files", "-t", "near/f.txt");
       const applied = await f.deliver("apply");
       expect(applied).toMatchObject({ applied: true });
+      expect(read(f.repo, "near/f.txt")).toBe("f delivered\n");
       expect(await f.revert(applied.deliveryPair!)).toMatchObject({ reverted: true });
       expect(read(f.repo, "near/f.txt")).toBe("f\n");
       expect(git(f.repo, "ls-files", "-t", "near/f.txt")).toBe(mark);

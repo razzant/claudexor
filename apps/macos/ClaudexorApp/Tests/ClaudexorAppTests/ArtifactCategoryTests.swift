@@ -15,10 +15,11 @@ import ClaudexorKit
     }
 
     @Test func textLikeFormatsAreText() {
-        #expect(ArtifactCategory.of(mime: "text/markdown", path: "README.md") == .text)
-        #expect(ArtifactCategory.of(mime: "text/plain", path: "notes.txt") == .text)
-        #expect(ArtifactCategory.of(mime: "application/json", path: "data.json") == .text)
-        #expect(ArtifactCategory.of(mime: "application/x-yaml", path: "cfg.yaml") == .text)
+        for (mime, path) in [("text/markdown", "README.md"), ("text/plain", "notes.txt"),
+                             ("application/json", "data.json"), ("application/x-yaml", "cfg.yaml")] {
+            #expect(ArtifactCategory.of(mime: mime, path: path) == .text)
+            #expect(ArtifactCategory.of(mime: mime, path: "untyped") == .text)
+        }
     }
 
     @Test func absentMimeFallsBackToExtension() {
@@ -27,12 +28,17 @@ import ClaudexorKit
         #expect(ArtifactCategory.of(mime: "", path: "run.log") == .text)
         #expect(ArtifactCategory.of(mime: nil, path: "conf.yml") == .text)
         #expect(ArtifactCategory.of(mime: nil, path: "tbl.csv") == .text)
+        for path in ["app.ts", "main.py", "icon.svg", "q.sql"] {
+            #expect(ArtifactCategory.of(mime: nil, path: path) == .text)
+        }
     }
 
-    @Test func binariesOpenExternally() {
+    @Test func binariesAreClassifiedAsOther() {
         #expect(ArtifactCategory.of(mime: "application/pdf", path: "doc.pdf") == .other)
         #expect(ArtifactCategory.of(mime: "application/octet-stream", path: "a.bin") == .other)
-        #expect(ArtifactCategory.of(mime: nil, path: "archive.zip") == .other)
+        for path in ["archive.zip", "doc.pdf", "shot.png", "a.bin", "a.jpg"] {
+            #expect(ArtifactCategory.of(mime: nil, path: path) == .other)
+        }
     }
 
     // QA-067 parity: every extension the SERVER treats as semantic TEXT (redacts
@@ -49,23 +55,11 @@ import ClaudexorKit
         }
     }
 
-    @Test func semanticTextSetHasRepresentativeMembership() {
-        // The AUTHORITATIVE server↔Swift parity gate is scripts/artifact-text-parity-check.mjs
-        // (X102) — a THIRD hardcoded copy of the extension list here just drifted
-        // independently (round-3 #10). Keep only representative membership: a few
-        // known-in (source + config + markup) and a few known-out (truly binary).
-        for ext in ["ts", "py", "toml", "svg", "json5", "sql"] {
-            #expect(ArtifactCategory.semanticTextExtensions.contains(ext))
-        }
-        for ext in ["pdf", "png", "zip", "bin", "jpg"] {
-            #expect(!ArtifactCategory.semanticTextExtensions.contains(ext))
-        }
-    }
-
-    @Test func sizeTextIsHumanOrNilWhenUnknown() {
+    @Test func sizeTextIsHumanOrNilWhenUnknown() throws {
         #expect(artifactSizeText(nil) == nil)
-        #expect(artifactSizeText(0) != nil)
-        #expect(artifactSizeText(2048) != nil)
+        let zero = try #require(artifactSizeText(0))
+        let larger = try #require(artifactSizeText(2048))
+        #expect(!zero.isEmpty && !larger.isEmpty && zero != larger)
     }
 }
 
@@ -110,7 +104,8 @@ import ClaudexorKit
     @Test func duplicatePathsWithinARunAreDeDuplicated() {
         let byRun: [String: [ArtifactInfo]?] = ["run-A": listing(["x.md", "x.md", "y.md"])]
         let (combined, failed) = ArtifactGalleryView.aggregate(runIds: ["run-A"], byRun: byRun)
-        #expect(combined.count == 2)
+        #expect(combined.map(\.art.path) == ["x.md", "y.md"])
+        #expect(combined.map(\.runId) == ["run-A", "run-A"])
         #expect(failed.isEmpty)
     }
 

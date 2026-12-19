@@ -57,7 +57,7 @@ interface Scenario {
   script: Script;
   continuity?: HarnessContinuityCapability | null;
   pinned?: string;
-  limitAction?: "rotate" | "fail" | "ask";
+  limitAction?: "auto" | "rotate" | "fail" | "ask";
   /** The saved quota reserve (`profile_policy.headroom_threshold`; default 1). */
   headroomThreshold?: number;
   rotationEligible?: string[];

@@ -24,10 +24,11 @@ describe("fetchOutcomeBanner (CLI consumer of the server-owned banner, D18)", ()
     expect(await fetchOutcomeBanner(addr, "run-1")).toBe("Candidate ready — NOT APPLIED");
   });
 
-  it("returns null when the run is not terminal (no banner yet)", async () => {
+  it.each(["running", "succeeded"])("keeps an absent banner null for %s", async (state) => {
     mocks.controlApiFetch.mockResolvedValue({
       ok: true,
-      json: async () => detail({ outcomeBanner: null }),
+      json: async () =>
+        detail({ summary: { jobId: "job-1", runId: "run-1", state }, outcomeBanner: null }),
     });
     expect(await fetchOutcomeBanner(addr, "run-1")).toBeNull();
   });
@@ -36,17 +37,14 @@ describe("fetchOutcomeBanner (CLI consumer of the server-owned banner, D18)", ()
     mocks.controlApiFetch.mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
     expect(await fetchOutcomeBanner(addr, "run-1")).toBeNull();
   });
-
-  it("returns null for an empty run id without touching the network", async () => {
-    mocks.controlApiFetch.mockClear();
-    expect(await fetchOutcomeBanner(addr, "")).toBeNull();
-    expect(mocks.controlApiFetch).not.toHaveBeenCalled();
-  });
 });
 
 describe("fetchRunDetail three-state semantics (missing / unavailable / invalid)", () => {
-  it("soft-fails to null on a missing (404/legacy) detail and on transport unavailability", async () => {
+  it("returns null for an empty id, a missing (404/legacy) detail or transport unavailability", async () => {
+    mocks.controlApiFetch.mockClear();
     mocks.controlApiFetch.mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
+    expect(await fetchRunDetail(addr, "")).toBeNull();
+    expect(mocks.controlApiFetch).not.toHaveBeenCalled();
     expect(await fetchRunDetail(addr, "run-1")).toBeNull();
     mocks.controlApiFetch.mockRejectedValue(new Error("socket lost"));
     expect(await fetchRunDetail(addr, "run-1")).toBeNull();
@@ -69,7 +67,16 @@ describe("fetchRunDetail three-state semantics (missing / unavailable / invalid)
     });
   });
 
-  it("raises other typed non-404 problems through the same failure path", async () => {
+  it("keeps a non-404 problem's actions and salvages its code on an older body", async () => {
+    const problem = {
+      code: "journal_recovery_required",
+      message: "partition recovering",
+      retryable: true,
+      requiredActions: ["inspect_journal_recovery"],
+    };
+    mocks.controlApiFetch.mockResolvedValue({ ok: false, status: 503, json: async () => problem });
+    await expect(fetchRunDetail(addr, "run-1")).rejects.toMatchObject(problem);
+
     mocks.controlApiFetch.mockResolvedValue({
       ok: false,
       status: 503,

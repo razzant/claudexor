@@ -14,14 +14,22 @@ const preloadPath = join(here, "..", "c672", "c672-rename-capture.cjs");
 // The preload auto-installs at require time. Isolate that evaluation, then
 // immediately restore the caller's environment rather than waiting for hooks.
 const savedCaptureDir = process.env.C672_CAPTURE_DIR;
+const savedOptions = process.env.NODE_OPTIONS;
 const renameBeforeImport = fs.renameSync;
-let capture;
+let capture, atImport;
 try {
   delete process.env.C672_CAPTURE_DIR;
-  capture = require("../c672/c672-rename-capture.cjs");
+  capture = require(preloadPath);
+  atImport = {
+    dir: process.env.C672_CAPTURE_DIR,
+    options: process.env.NODE_OPTIONS,
+    rename: fs.renameSync,
+  };
 } finally {
   if (savedCaptureDir === undefined) delete process.env.C672_CAPTURE_DIR;
   else process.env.C672_CAPTURE_DIR = savedCaptureDir;
+  if (savedOptions === undefined) delete process.env.NODE_OPTIONS;
+  else process.env.NODE_OPTIONS = savedOptions;
 }
 
 const { matchesCopilotHide, sinceArg, installRenameCapture, loadTools, filesBelow } = capture;
@@ -37,11 +45,10 @@ function fixture() {
 }
 
 test("requiring the preload with no capture dir installs nothing and sets no NODE_OPTIONS", () => {
-  expect(process.env.NODE_OPTIONS ?? "").not.toContain("c672");
-  expect(fs.renameSync).toBe(renameBeforeImport);
-  expect(process.env.C672_CAPTURE_DIR).toBe(savedCaptureDir);
-  expect(typeof matchesCopilotHide).toBe("function");
-  expect(typeof installRenameCapture).toBe("function");
+  expect(atImport.dir).toBeUndefined();
+  expect(atImport.options).toBe(savedOptions);
+  expect(atImport.options ?? "").not.toContain("c672");
+  expect(atImport.rename).toBe(renameBeforeImport);
 });
 
 test("the --require preload does not propagate to a child Node process", () => {
@@ -90,68 +97,53 @@ test("only the exact node_modules/@github/copilot hide matches", () => {
   expect(matchesCopilotHide("C:\\tmp\\thing", "C:\\tmp\\thing.claudexor-converted")).toBe(false);
 });
 
-test("a successful watched rename passes through and never observes", () => {
-  const onFailure = vi.fn();
-  const fs = { renameSync: vi.fn(() => "ok") };
-  const hook = installRenameCapture({ fs, onFailure });
-  expect(
-    fs.renameSync(
-      "a\\node_modules\\@github\\copilot",
-      "a\\node_modules\\@github\\copilot.claudexor-converted",
-    ),
-  ).toBe("ok");
-  expect(onFailure).not.toHaveBeenCalled();
-  hook.uninstall();
-});
+function thrownBy(action) {
+  try {
+    action();
+  } catch (error) {
+    return error;
+  }
+}
 
-test("a watched failure observes once then re-throws the exact original error", () => {
+test("the first watched failure is observed once and all rename results pass through", () => {
   const original = Object.assign(new Error("EPERM: operation not permitted, rename"), {
     code: "EPERM",
     errno: -4048,
     syscall: "rename",
   });
-  const real = vi.fn(() => {
-    throw original;
-  });
+  const unrelated = Object.assign(new Error("EPERM"), { code: "EPERM" });
+  const real = vi
+    .fn(() => {
+      throw original;
+    })
+    .mockReturnValueOnce("ok")
+    .mockImplementationOnce(() => {
+      throw unrelated;
+    });
   const onFailure = vi.fn();
   const sync = vi.fn();
   const fs = { renameSync: real };
   const hook = installRenameCapture({ fs, onFailure, syncBuiltinESMExports: sync });
   expect(sync).toHaveBeenCalledTimes(1);
+  const ok = "a\\node_modules\\@github\\copilot";
+  expect(fs.renameSync(ok, `${ok}.claudexor-converted`)).toBe("ok");
+  expect(onFailure).not.toHaveBeenCalled();
+  expect(thrownBy(() => fs.renameSync("C:\\tmp\\unrelated", "C:\\tmp\\unrelated.tmp"))).toBe(
+    unrelated,
+  );
+  expect(onFailure).not.toHaveBeenCalled();
   const from = "C:\\p\\node_modules\\@github\\copilot";
-  let thrown;
-  try {
-    fs.renameSync(from, `${from}.claudexor-converted`);
-  } catch (error) {
-    thrown = error;
-  }
-  expect(thrown).toBe(original);
+  const watched = () => fs.renameSync(from, `${from}.claudexor-converted`);
+  expect(thrownBy(watched)).toBe(original);
   expect(onFailure).toHaveBeenCalledTimes(1);
   expect(onFailure.mock.calls[0][0].error).toBe(original);
   expect(hook.fired).toBe(true);
-
-  try {
-    fs.renameSync(from, `${from}.claudexor-converted`);
-  } catch {
-    /* expected */
-  }
+  expect(thrownBy(watched)).toBe(original);
+  expect(real).toHaveBeenCalledTimes(4);
   expect(onFailure).toHaveBeenCalledTimes(1);
   hook.uninstall();
+  expect(fs.renameSync).toBe(real);
   expect(sync).toHaveBeenCalledTimes(2);
-});
-
-test("an unwatched rename failure is re-thrown untouched with no observation", () => {
-  const original = Object.assign(new Error("EPERM"), { code: "EPERM" });
-  const fs = {
-    renameSync: () => {
-      throw original;
-    },
-  };
-  const onFailure = vi.fn();
-  const hook = installRenameCapture({ fs, onFailure });
-  expect(() => fs.renameSync("C:\\tmp\\unrelated", "C:\\tmp\\unrelated.tmp")).toThrow(original);
-  expect(onFailure).not.toHaveBeenCalled();
-  hook.uninstall();
 });
 
 test("an observer that throws is recorded and never replaces the product error", () => {
@@ -170,14 +162,15 @@ test("an observer that throws is recorded and never replaces the product error",
     recordObserverError,
   });
   const from = "C:\\p\\node_modules\\@github\\copilot";
-  expect(() => fs.renameSync(from, `${from}.claudexor-converted`)).toThrow(original);
+  expect(thrownBy(() => fs.renameSync(from, `${from}.claudexor-converted`))).toBe(original);
   expect(recordObserverError).toHaveBeenCalledTimes(1);
   expect(recordObserverError.mock.calls[0][0].message).toBe("observer blew up");
   hook.uninstall();
 });
 
 test("sinceArg builds a Windows FILETIME filter one second before the mark", () => {
-  expect(sinceArg(1000)).toBe(`--since=${(11644473600000n * 10000n).toString()}`);
+  expect(sinceArg(1000)).toBe("--since=116444736000000000");
+  expect(sinceArg(2000)).toBe("--since=116444736010000000");
   expect(sinceArg(Number.NaN)).toBe(null);
 });
 
@@ -282,11 +275,13 @@ test.each(["failed", "healthy"])("real source hide with live preload: %s", (mode
     original = JSON.parse(fs.readFileSync(receipt, "utf8"));
     expect(original.error.code).toBe("ENOENT");
     expect(fs.existsSync(evidence)).toBe(false);
+    rmSync(receipt); // The next child must publish its own result.
   }
   const child = run(true);
   expect(child.error).toBeUndefined();
   expect(child.status).toBe(0);
   expect(child.stdout).toBe("");
+  expect(fs.existsSync(receipt)).toBe(true);
   const observed = JSON.parse(fs.readFileSync(receipt, "utf8"));
   if (mode === "healthy") {
     expect(observed).toEqual({ ok: true, result: { removed: [source], limitations: [] } });

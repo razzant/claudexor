@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { GlobalConfig } from "@claudexor/schema";
-import type { DoctorSpec, HarnessAdapter, PreparedHarnessProcessing } from "@claudexor/core";
-import { DIAGNOSTIC_GENERATION_WITHHELD } from "@claudexor/core";
+import type { HarnessAdapter, PreparedHarnessProcessing } from "@claudexor/core";
+import type { HarnessStatus } from "@claudexor/gateway";
+import { DIAGNOSTIC_GENERATION_WITHHELD, HarnessUnavailableError } from "@claudexor/core";
 import type { RunInput, RoutedAdapter } from "./orchestrator.js";
 import { prepareRoutedProcessing } from "./processing-routing.js";
 import { effectivePaidBudget, probeCandidateStatuses, probeModeOf } from "./readiness-probe.js";
@@ -55,55 +56,71 @@ describe("automatic readiness probes carry the diagnostic mode", () => {
         config,
         harnesses,
       );
-    expect(await probe({ paidBudget: ZERO })).toMatchObject({ diagnosticGeneration: "forbidden" });
-    expect(statusAll).toHaveBeenLastCalledWith(
-      { cwd: "/repo", diagnosticGeneration: "forbidden" },
-      ["claude"],
-    );
-    expect(await probe({ paidBudget: UNLIMITED })).toMatchObject({
-      diagnosticGeneration: "allowed",
-    });
-    expect(statusAll).toHaveBeenLastCalledWith({ cwd: "/repo", diagnosticGeneration: "allowed" }, [
-      "claude",
-    ]);
-    // The same $0 beside any other mode or strategy keeps today's probes: Plan, Agent
-    // and an Ask's separate Deep Scan sweep are untouched.
-    for (const other of [
-      { mode: "plan" },
-      { mode: "agent" },
-      { mode: "ask", deepScan: true },
+    for (const [input, diagnosticGeneration] of [
+      [{ paidBudget: ZERO }, "forbidden"],
+      [{ paidBudget: UNLIMITED }, "allowed"],
+      [{ paidBudget: ZERO, mode: "plan" }, "allowed"],
+      [{ paidBudget: ZERO, mode: "agent" }, "allowed"],
+      [{ paidBudget: ZERO, mode: "ask", deepScan: true }, "allowed"],
     ] as const) {
-      expect(await probe({ paidBudget: ZERO, ...other })).toMatchObject({
-        diagnosticGeneration: "allowed",
-      });
-      expect(statusAll).toHaveBeenLastCalledWith(
-        { cwd: "/repo", diagnosticGeneration: "allowed" },
-        ["claude"],
-      );
+      expect(await probe(input)).toMatchObject({ diagnosticGeneration });
+      expect(statusAll).toHaveBeenCalledExactlyOnceWith({ cwd: "/repo", diagnosticGeneration }, [
+        "claude",
+      ]);
+      statusAll.mockClear();
     }
-    statusAll.mockClear();
     expect((await probe({}, ["codex"])).statuses).toEqual([]);
     expect(statusAll).not.toHaveBeenCalled();
   });
 
-  it("the scoped route probe forwards a forbidden mode and adds nothing when allowed", async () => {
-    const seen: DoctorSpec[] = [];
-    const gateway = {
-      routeStatus: async (_id: string, spec: DoctorSpec) => {
-        seen.push(spec);
-        return { id: "claude", status: "ok", manifest: { id: "claude" } } as never;
-      },
+  const hostStatus = () =>
+    ({ id: "claude", status: "ok", manifest: { id: "claude" } }) as HarnessStatus;
+  const scoped = { cwd: "/scoped", env: {}, dispose: async () => {} };
+
+  it("leaves host readiness intact but never admits a null scoped probe", async () => {
+    const host = hostStatus();
+    const statuses = new Map([["claude", host]]);
+    const routeStatus = vi.fn(async () => null);
+    const result = await candidateStatusInRouteContext(
+      { routeStatus },
+      scoped,
+      "claude",
+      "auto",
+      statuses,
+    );
+    expect(routeStatus).toHaveBeenCalledOnce();
+    expect(result).toBeUndefined();
+    expect(statuses.get("claude")).toBe(host);
+  });
+
+  it("forwards the probe mode and uses the lane HOME for scoped readiness", async () => {
+    const lane = hostStatus();
+    const statuses = new Map([["claude", hostStatus()]]);
+    const ctx = {
+      ...scoped,
+      env: { HOME: "/disposable" },
+      envForHarness: (id: string) => (id === "claude" ? { HOME: "/durable" } : null),
     };
-    const host = new Map([["claude", { id: "claude", status: "ok", manifest: {} } as never]]);
-    const ctx = { cwd: "/scoped", env: {} } as never;
-    await candidateStatusInRouteContext(gateway, ctx, "claude", "auto", host, "forbidden");
-    await candidateStatusInRouteContext(gateway, ctx, "claude", "auto", host);
-    expect(seen[0]).toMatchObject({
-      cwd: "/scoped",
-      fresh: true,
-      diagnosticGeneration: "forbidden",
-    });
-    expect(seen[1]).not.toHaveProperty("diagnosticGeneration");
+    const routeStatus = vi.fn(async () => hostStatus());
+    const gateway = { routeStatus };
+    await candidateStatusInRouteContext(gateway, scoped, "claude", "auto", statuses, "forbidden");
+    await candidateStatusInRouteContext(gateway, scoped, "claude", "auto", statuses);
+    routeStatus.mockResolvedValueOnce(lane);
+    const result = await candidateStatusInRouteContext(
+      gateway,
+      ctx,
+      "claude",
+      "subscription",
+      statuses,
+    );
+    const ordinary = { cwd: "/scoped", env: {}, authPreference: "auto", fresh: true };
+    expect(routeStatus.mock.calls).toStrictEqual([
+      ["claude", { ...ordinary, diagnosticGeneration: "forbidden" }],
+      ["claude", ordinary],
+      ["claude", { ...ordinary, authPreference: "subscription", env: { HOME: "/durable" } }],
+    ]);
+    expect(result).toBe(lane);
+    expect(statuses.get("claude")).toBe(lane);
   });
 
   it("an exhausted run ledger forbids, and the contract's own ledger outranks later Settings", () => {
@@ -184,26 +201,42 @@ describe("automatic readiness probes carry the diagnostic mode", () => {
 });
 
 describe("a withheld proof is not a missing route", () => {
-  it("names each unproven harness's own reasons in the Auto refusal", () => {
-    const config = GlobalConfig.parse({});
-    const refusal = () =>
+  function refusal(
+    statuses: Parameters<typeof resolveCandidateHarnessIds>[0]["statuses"],
+    diagnosticGeneration?: "forbidden",
+  ) {
+    try {
       resolveCandidateHarnessIds({
-        config,
-        registry: new Map([["claude", {} as HarnessAdapter]]),
+        config: GlobalConfig.parse({}),
+        registry: new Map(statuses.map(({ id }) => [id, {} as HarnessAdapter])),
         intent: "explain",
-        statuses: [
-          {
-            id: "claude",
-            status: "degraded",
-            enabledIntents: [],
-            reasons: [
-              "Claude API-key verification not run: paid diagnostic generation is disabled",
-            ],
-          },
-        ],
+        statuses,
+        ...(diagnosticGeneration ? { diagnosticGeneration } : {}),
       });
-    expect(refusal).toThrow(/no doctor-OK default route or enabled account row/);
-    expect(refusal).toThrow(/claude: Claude API-key verification not run/);
+    } catch (error) {
+      if (error instanceof HarnessUnavailableError) return error.message;
+      throw error;
+    }
+    throw new Error("expected a refusal");
+  }
+  it("names each unproven harness's own reasons in the Auto refusal", () => {
+    const message = refusal([
+      {
+        id: "claude",
+        status: "degraded",
+        enabledIntents: [],
+        reasons: ["Claude API-key verification not run: paid diagnostic generation is disabled"],
+      },
+      {
+        id: "codex",
+        status: "degraded",
+        enabledIntents: [],
+        reasons: ["Codex account needs verification"],
+      },
+    ]);
+    expect(message).toContain("no doctor-OK default route or enabled account row");
+    expect(message).toContain("claude: Claude API-key verification not run");
+    expect(message).toContain("codex: Codex account needs verification");
   });
 
   it("advises the paid limit, not the paid doctor, when the mode is forbidden", () => {
@@ -215,45 +248,26 @@ describe("a withheld proof is not a missing route", () => {
         reasons: [`Claude setup-token ${DIAGNOSTIC_GENERATION_WITHHELD}`],
       },
     ];
-    const messageOf = (diagnosticGeneration?: "forbidden") => {
-      try {
-        resolveCandidateHarnessIds({
-          config: GlobalConfig.parse({}),
-          registry: new Map([["claude", {} as HarnessAdapter]]),
-          intent: "explain",
-          statuses,
-          ...(diagnosticGeneration ? { diagnosticGeneration } : {}),
-        });
-        return "";
-      } catch (error) {
-        return error instanceof Error ? error.message : String(error);
-      }
-    };
-    expect(messageOf("forbidden")).toMatch(/no paid budget remains for this Ask/);
-    expect(messageOf("forbidden")).not.toMatch(/pass --harness explicitly/);
-    expect(messageOf()).toMatch(/pass --harness explicitly/);
+    const withheld = refusal(statuses, "forbidden");
+    expect(withheld).toContain("no paid budget remains for this Ask");
+    expect(withheld).toContain("raise the paid limit");
+    expect(withheld).not.toContain("claudexor doctor");
+    expect(withheld).not.toContain("pass --harness explicitly");
+    expect(refusal(statuses)).toContain("pass --harness explicitly");
   });
 
   it("does not promise that raising the paid limit fixes a route no withheld proof explains", () => {
-    let message = "";
-    try {
-      resolveCandidateHarnessIds({
-        config: GlobalConfig.parse({}),
-        registry: new Map([["claude", {} as HarnessAdapter]]),
-        intent: "explain",
-        statuses: [
-          {
-            id: "claude",
-            status: "unavailable" as const,
-            enabledIntents: [],
-            reasons: ["claude CLI not found"],
-          },
-        ],
-        diagnosticGeneration: "forbidden",
-      });
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
-    }
+    const message = refusal(
+      [
+        {
+          id: "claude",
+          status: "unavailable" as const,
+          enabledIntents: [],
+          reasons: ["claude CLI not found"],
+        },
+      ],
+      "forbidden",
+    );
     expect(message).toMatch(/claude CLI not found/);
     expect(message).toMatch(/pass --harness explicitly/);
     expect(message).not.toMatch(/raise the paid limit/);
@@ -275,16 +289,13 @@ describe("a withheld-mode read-only Ask pins only a vendor-verified native sessi
       sources,
     );
 
-  it("pins a verified native session on a read-only Ask", () => {
-    expect(pin(source("native_session", "passed"))).toEqual({ pinnedNative: true });
-  });
-
-  it("never pins an unverified or non-native source, an allowed mode, an account row or another route", () => {
+  it("pins only a verified native session on a withheld Ask without an account row", () => {
     expect(pin(source("oauth_token_env", "not_run"))).toEqual({});
     expect(pin(source("oauth_token_env", "passed"))).toEqual({});
     expect(pin(source("api_key_env", "passed"))).toEqual({});
     expect(pin(source("native_session", "not_run"))).toEqual({});
     const verified = source("native_session", "passed");
+    expect(pin(verified)).toEqual({ pinnedNative: true });
     expect(pin(verified, { mode: "allowed" })).toEqual({});
     expect(pin(verified, { route: "managed_api_key" })).toEqual({});
     expect(pin(verified, { profile: { profile_id: "acct" } as never })).toEqual({});

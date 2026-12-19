@@ -76,6 +76,12 @@ describe("GPT-6 Astra on the pinned Codex CLI", () => {
       });
       const events: HarnessEvent[] = [];
       for await (const event of adapter.run(spec)) events.push(event);
+      expect(events.find((event) => event.effort_resolution)?.effort_resolution).toMatchObject({
+        source: source === "live" ? "live_probe" : "versioned_snapshot",
+        requested: "ultra",
+        submitted: "ultra",
+        resolution: "exact",
+      });
       expect(cliArgs).toBeDefined();
       expect(cliArgs![cliArgs!.indexOf("-m") + 1]).toBe("gpt-6-astra");
       expect(cliArgs).toContain('model_reasoning_effort="ultra"');
@@ -126,31 +132,27 @@ describe("the codex adapter under a stale model/list (the gate itself: modelGove
     });
 
   it("declares its live inventory advisory, scoped to the native route", async () => {
-    const manifest = await staleAdapter().discover();
+    const adapter = staleAdapter();
+    const manifest = await adapter.discover();
     expect(manifest.capabilities.model_inventory_absence).toBe("advisory");
     expect(manifest.capabilities.model_inventory_routes).toEqual(["local_session"]);
     // The live list omits astra; the manifest (a different truth source, used on
     // other routes) still carries it. Neither is ever swapped for the other.
-    const adapter = staleAdapter();
-    expect(await adapter.models!({ cwd: "/repo" })).toEqual(
-      expect.not.arrayContaining([expect.objectContaining({ id: "gpt-6-astra" })]),
-    );
-    expect(knownModelIdsForRoute(manifest.capabilities.known_models, "local_session")).toContain(
-      "gpt-6-astra",
-    );
-  });
-
-  it("keeps UNSCOPED consumers on manifest truth (route scoping only; admission there follows the harness declaration)", async () => {
-    // settings-service (quality tiers + per-harness defaults), the doctor's
-    // configuredModelCheck and the capabilities catalog all call
-    // `harnessModels(id, cwd, true)` with NO route, so the live producer is not
-    // applicable to them and they judge against `known_models` — under codex's
-    // advisory declaration (cli/src/model-truth.test.ts pins the admission).
-    const adapter = staleAdapter();
-    const routes = (await adapter.discover()).capabilities.model_inventory_routes;
+    const listed = await adapter.models!({ cwd: "/repo" });
+    expect(listed.map((model) => model.id).sort()).toEqual([
+      "gpt-5.2",
+      "gpt-5.5",
+      "gpt-5.6-luna",
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+    ]);
+    const routes = manifest.capabilities.model_inventory_routes;
     expect(hasModelInventoryForRoute(adapter, routes, null)).toBe(false);
     expect(hasModelInventoryForRoute(adapter, routes, "api_key")).toBe(false);
     expect(hasModelInventoryForRoute(adapter, routes, "local_session")).toBe(true);
+    expect(knownModelIdsForRoute(manifest.capabilities.known_models, "local_session")).toContain(
+      "gpt-6-astra",
+    );
   });
 
   it.each([

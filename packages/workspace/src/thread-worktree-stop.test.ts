@@ -203,6 +203,7 @@ describe("Stop reaches the isolated-thread worktree (#694)", () => {
     await expect(
       ensureThreadWorktree(folder, "th-pre", { signal: stop.signal }),
     ).rejects.toBeInstanceOf(PreparationCancelled);
+    expect(readFileSync(join(folder, "data.txt"), "utf8")).toBe("user data\n");
     expect(existsSync(join(folder, ".git"))).toBe(false);
     expect(existsSync(join(projectRuntimeDir(folder), "threads", "th-pre"))).toBe(false);
   });
@@ -347,7 +348,6 @@ posixDescribe("Stop interrupts the isolated-thread worktree's Git (#694, POSIX)"
     const held = await identify(w.held());
     expect(await allAlive(held)).toBe(true);
     stop.abort();
-    stop.abort(); // a second Stop changes nothing
     const outcome = await settled(prepared);
     expect(outcome.error, why(outcome.error)).toBeInstanceOf(PreparationCancelled);
     await until("the stopped children to exit", () => allEnded(held), 10_000);

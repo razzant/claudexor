@@ -7,7 +7,7 @@ import { sqlFixture } from "./test-support/sql-fixture.js";
 import { currentGeneration } from "./partitions.js";
 import { diskRetentionReferences } from "../../dist/store/retention-references.js";
 
-it("parses each distinct params body once in the worker and zero times on main, reusing the memo across refreshes and passes", async () => {
+it("sends each distinct params digest once from the worker and reuses it on refresh and later passes", async () => {
   const root = mkdtempSync(join(tmpdir(), "retention-params-"));
   const sql = await sqlFixture(root);
   const body = JSON.stringify({ prompt: "Repeated immutable input", continueFrom: "predecessor" });
@@ -24,13 +24,27 @@ it("parses each distinct params body once in the worker and zero times on main, 
       );
       for (let n = 0; n < 20; n++) insert.run(`job-${n}`, pid, Buffer.from("{}"), digest);
     });
+    const maintenance = sql.graph.maintenance;
+    const step = maintenance.retentionInventoryStep.bind(maintenance);
+    const parsed: string[] = [];
+    const worker = vi
+      .spyOn(maintenance, "retentionInventoryStep")
+      .mockImplementation(async (...args) => {
+        const page = await step(...args);
+        for (const [sha] of page.parsedParams) parsed.push(sha);
+        return page;
+      });
     const spy = vi.spyOn(JSON, "parse");
-    restore = () => spy.mockRestore();
+    restore = () => {
+      spy.mockRestore();
+      worker.mockRestore();
+    };
     const count = () => spy.mock.calls.filter(([text]) => text === body).length;
 
     // 1. Worker-backed inventory parses off the main thread (0 parses on main),
     //    hydrates the main-thread memo, and main-thread refresh reuses it without re-parsing!
     const proof = await sql.graph.threads.retentionReferences();
+    expect(parsed).toEqual([digest]);
     expect(count()).toBe(0);
     expect(proof.referencedRunIds.has("predecessor")).toBe(true);
     sql.store.transaction(() =>
@@ -47,6 +61,15 @@ it("parses each distinct params body once in the worker and zero times on main, 
     expect(local.referencedRunIds.has("predecessor")).toBe(true);
     expect(count()).toBe(0);
     local.close!();
+
+    parsed.length = 0;
+    worker.mockClear();
+    const repeated = await sql.graph.threads.retentionReferences();
+    expect(worker).toHaveBeenCalled();
+    expect(repeated.referencedRunIds.has("predecessor")).toBe(true);
+    expect(parsed).toEqual([]);
+    expect(count()).toBe(0);
+    repeated.close!();
 
     // 3. A brand-new distinct params_sha parses once on first sight and 0 times on the next pass.
     const body2 = JSON.stringify({ prompt: "Second immutable input", continueFrom: "pred-2" });

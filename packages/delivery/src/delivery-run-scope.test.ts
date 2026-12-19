@@ -30,9 +30,10 @@ describe("in-run delivery launches", () => {
     try {
       await withinRunScope(marker, () => checkPatch(repo, ""));
       const inRun = seen.splice(0);
-      expect(inRun.length).toBeGreaterThan(0);
+      expect(inRun.some((entry) => entry.cmd === "git")).toBe(true);
       expect(inRun.every((entry) => entry.marker === marker)).toBe(true);
       await checkPatch(repo, "");
+      expect(seen.some((entry) => entry.cmd === "git")).toBe(true);
       expect(seen.some((entry) => entry.marker === marker)).toBe(false);
     } finally {
       stop();

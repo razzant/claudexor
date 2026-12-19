@@ -5,13 +5,14 @@ import {
   mkdtempSync,
   rmSync,
   realpathSync,
+  readFileSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   agyProfileKeychainPath,
   ensureAgyProfileKeychain,
@@ -24,6 +25,7 @@ describe("agy private profile keychain", () => {
   const previousConfig = process.env.CLAUDEXOR_CONFIG_DIR;
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     if (previousConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
     else process.env.CLAUDEXOR_CONFIG_DIR = previousConfig;
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -55,10 +57,12 @@ describe("agy private profile keychain", () => {
   it("creates one canonical private keychain and never touches preference commands", () => {
     const home = profileHome();
     const canonicalHome = realpathSync(home);
+    vi.stubEnv("GEMINI_API_KEY", "synthetic-gemini");
+    vi.stubEnv("GOOGLE_API_KEY", "synthetic-google");
     const security = fakeSecurity();
     prepareAgyProfileKeychain(home, { platform: "darwin", runSecurity: security.run });
 
-    const keychain = agyProfileKeychainPath(home);
+    const keychain = join(canonicalHome, "Library", "Keychains", "login.keychain-db");
     expect(existsSync(keychain)).toBe(true);
     expect(statSync(join(home, "Library")).mode & 0o777).toBe(0o700);
     expect(statSync(join(home, "Library", "Keychains")).mode & 0o777).toBe(0o700);
@@ -97,7 +101,14 @@ describe("agy private profile keychain", () => {
     ensureAgyProfileKeychain(first, { platform: "darwin", runSecurity: security.run });
     const callsAfterFirst = security.calls.length;
     ensureAgyProfileKeychain(first, { platform: "darwin", runSecurity: security.run });
-    expect(security.calls).toHaveLength(callsAfterFirst + 1);
+    expect(security.calls.slice(callsAfterFirst).map((call) => call.args)).toEqual([
+      [
+        "unlock-keychain",
+        "-p",
+        "",
+        join(realpathSync(first), "Library", "Keychains", "login.keychain-db"),
+      ],
+    ]);
     ensureAgyProfileKeychain(second, { platform: "darwin", runSecurity: security.run });
     expect(agyProfileKeychainPath(first)).not.toBe(agyProfileKeychainPath(second));
     expect(security.calls.filter((call) => call.args[0] === "create-keychain")).toHaveLength(2);
@@ -106,9 +117,15 @@ describe("agy private profile keychain", () => {
   it("accepts a concurrent already-exists result only after the file is present", () => {
     const home = profileHome();
     const security = fakeSecurity({ createStatus: 48 });
-    expect(() =>
-      ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: security.run }),
-    ).not.toThrow();
+    ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: security.run });
+    const keychain = join(home, "Library", "Keychains", "login.keychain-db");
+    expect(existsSync(keychain)).toBe(true);
+    expect(readFileSync(keychain, "utf8")).toBe("fake-keychain");
+    expect(security.calls.map((call) => call.args[0])).toEqual([
+      "create-keychain",
+      "unlock-keychain",
+      "set-keychain-settings",
+    ]);
   });
 
   it("keeps an unsafe raced target refusal instead of downgrading it", () => {
@@ -145,7 +162,13 @@ describe("agy private profile keychain", () => {
     const security = fakeSecurity();
     expect(() =>
       ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: security.run }),
-    ).toThrow(/canonical|keychain/i);
+    ).toThrow(
+      expect.objectContaining({
+        unsafe: true,
+        code: "agy_profile_keychain_unavailable",
+        message: expect.stringMatching(/canonical|keychain/i),
+      }),
+    );
     expect(security.calls).toHaveLength(0);
   });
 
@@ -176,9 +199,9 @@ describe("agy private profile keychain", () => {
     expect(existsSync(join(home, "Library"))).toBe(false);
   });
 
-  it("does not hide a failed create behind a missing target", () => {
+  it.each([1, 48])("does not hide a missing target behind create status %s", (createStatus) => {
     const home = profileHome();
-    const security = fakeSecurity({ createFile: false, createStatus: 1 });
+    const security = fakeSecurity({ createFile: false, createStatus });
     try {
       ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: security.run });
       throw new Error("expected missing target refusal");
@@ -189,50 +212,34 @@ describe("agy private profile keychain", () => {
     expect(existsSync(agyProfileKeychainPath(home))).toBe(false);
   });
 
-  it("does not memoize a failed unlock or settings call", () => {
-    const home = profileHome();
-    let failUnlock = true;
-    const security = fakeSecurity();
-    const run = (args: readonly string[], env: NodeJS.ProcessEnv) => {
-      const result = security.run(args, env);
-      if (args[0] === "unlock-keychain" && failUnlock) {
-        failUnlock = false;
-        return { status: 1 };
-      }
-      return result;
-    };
-    expect(() =>
-      ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: run }),
-    ).toThrow();
-    expect(() =>
-      ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: run }),
-    ).not.toThrow();
-    expect(security.calls.filter((call) => call.args[0] === "unlock-keychain")).toHaveLength(2);
-  });
-
-  it("retries settings after a recoverable first settings failure", () => {
-    const home = profileHome();
-    let failSettings = true;
-    const security = fakeSecurity();
-    const run = (args: readonly string[], env: NodeJS.ProcessEnv) => {
-      const result = security.run(args, env);
-      if (args[0] === "set-keychain-settings" && failSettings) {
-        failSettings = false;
-        return { status: 1 };
-      }
-      return result;
-    };
-    expect(() =>
-      ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: run }),
-    ).toThrow();
-    expect(() =>
-      ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: run }),
-    ).not.toThrow();
-    expect(security.calls.filter((call) => call.args[0] === "unlock-keychain")).toHaveLength(2);
-    expect(security.calls.filter((call) => call.args[0] === "set-keychain-settings")).toHaveLength(
-      2,
-    );
-  });
+  it.each(["unlock-keychain", "set-keychain-settings"])(
+    "retries after a recoverable %s failure",
+    (failed) => {
+      const home = profileHome();
+      const security = fakeSecurity();
+      let fail = true;
+      const runSecurity = (args: readonly string[], env: NodeJS.ProcessEnv) => {
+        const result = security.run(args, env);
+        if (fail && args[0] === failed) {
+          fail = false;
+          return { status: 1 };
+        }
+        return result;
+      };
+      const ensure = () => ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity });
+      expect(ensure).toThrow(
+        expect.objectContaining({ code: "agy_profile_keychain_unavailable", unsafe: false }),
+      );
+      expect(ensure).not.toThrow();
+      expect(security.calls.map((call) => call.args[0])).toEqual([
+        "create-keychain",
+        "unlock-keychain",
+        ...(failed === "set-keychain-settings" ? [failed] : []),
+        "unlock-keychain",
+        "set-keychain-settings",
+      ]);
+    },
+  );
 
   it("tightens an existing regular file without replacing it", () => {
     const home = profileHome();
@@ -240,9 +247,12 @@ describe("agy private profile keychain", () => {
     mkdirSync(dirname(keychain), { recursive: true, mode: 0o700 });
     writeFileSync(keychain, "existing", { mode: 0o644 });
     chmodSync(keychain, 0o644);
+    const { dev, ino } = statSync(keychain);
     const security = fakeSecurity();
     ensureAgyProfileKeychain(home, { platform: "darwin", runSecurity: security.run });
     expect(statSync(keychain).mode & 0o777).toBe(0o600);
+    expect(statSync(keychain)).toMatchObject({ dev, ino });
+    expect(readFileSync(keychain, "utf8")).toBe("existing");
     expect(security.calls.some((call) => call.args[0] === "create-keychain")).toBe(false);
   });
 });

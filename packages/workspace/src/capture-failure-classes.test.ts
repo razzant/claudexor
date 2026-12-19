@@ -12,12 +12,20 @@ import { gitObserved, GitOperationError } from "./git-observed.js";
 // `fakeFreeBytes` makes statfs report a nearly full filesystem (ESM namespaces
 // cannot be spied, so node:fs is wrapped once for this file).
 let fakeFreeBytes: number | null = null;
+let scratchAtPreflight: string[] | undefined;
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
     ...fs,
     statfsSync: (...args: Parameters<typeof fs.statfsSync>) => {
       const real = fs.statfsSync(...args);
+      if (fakeFreeBytes !== null && !scratchAtPreflight) {
+        // Capture may allocate private directories, but must not have written an index or objects.
+        scratchAtPreflight = fs
+          .readdirSync(String(args[0]), { recursive: true, withFileTypes: true })
+          .filter((entry) => !entry.isDirectory())
+          .map((entry) => entry.name);
+      }
       return fakeFreeBytes === null ? real : { ...real, bavail: 1, bsize: fakeFreeBytes };
     },
   };
@@ -25,6 +33,7 @@ vi.mock("node:fs", async (original) => {
 const roots: string[] = [];
 afterEach(() => {
   fakeFreeBytes = null;
+  scratchAtPreflight = undefined;
   for (const root of roots.splice(0)) {
     try {
       execFileSync("chmod", ["-R", "u+rwx", root]);
@@ -75,7 +84,7 @@ describe("typed Git failure classes on the object path", () => {
       stallMs: 400,
     }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(GitOperationError);
-    expect((error as GitOperationError).code).toBe("capture_git_stalled");
+    expect(error).toMatchObject({ code: "capture_git_stalled", stallMs: 400 });
     expect(captureFailureEvidence(error as Error)).toMatchObject({
       code: "capture_git_stalled",
       stallMs: 400,
@@ -105,6 +114,7 @@ describe("typed Git failure classes on the object path", () => {
     const failure = captureFailureEvidence(captured.captureFailure);
     expect(failure.code).toBe("capture_space_insufficient");
     expect(failure.availableBytes).toBe(4096);
-    expect(failure.requiredBytes).toBeGreaterThan(256 * 1024);
+    expect(failure.requiredBytes).toBe(256 * 1024 + 64 * 1024 * 1024);
+    expect(scratchAtPreflight).toEqual([]);
   });
 });

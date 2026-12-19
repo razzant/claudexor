@@ -549,19 +549,30 @@ describe("Codex selected Browser startup (claudexor#215)", () => {
 
   it("starts the turn at the deadline when no outcome arrives, and says so", async () => {
     const server = fakeAppServer({ afterThreadReply: [status("browser", "starting")] });
-    const events = await collect(
-      runCodexAppServer({
-        bin: "codex",
-        args: [],
-        spec: browserSpec(),
-        env: {},
-        spawn: server.spawn,
-        browserStartupDeadlineMs: 20,
-      }),
-    );
-    expect(methods(server.writes)).toContain("turn/start");
-    expect(startup(events)[0]?.payload).toMatchObject({ status: "starting" });
-    expect(startup(events)[0]?.text).toContain("reported no startup result");
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const run = collect(
+        runCodexAppServer({
+          bin: "codex",
+          args: [],
+          spec: browserSpec(),
+          env: {},
+          spawn: server.spawn,
+          browserStartupDeadlineMs: 20,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(methods(server.writes)).toContain("thread/start");
+      await vi.advanceTimersByTimeAsync(19);
+      expect(methods(server.writes)).not.toContain("turn/start");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(methods(server.writes)).toContain("turn/start");
+      const events = await run;
+      expect(startup(events)[0]?.payload).toMatchObject({ status: "starting", waited_ms: 20 });
+      expect(startup(events)[0]?.text).toContain("reported no startup result");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps what was known when the turn was allowed, whatever arrives after it", async () => {
@@ -805,40 +816,57 @@ describe("Codex selected Browser startup (claudexor#215)", () => {
     expect(startup(events)[0]?.text).toContain("reported no startup result");
   });
 
-  it("a required server's failure still fails the run while Browser is still starting", async () => {
-    const server = fakeAppServer({
-      afterThreadReply: [
-        status("browser", "starting"),
-        status("required_one", "starting"),
-        status("required_one", "failed", { error: "unavailable" }),
-      ],
-    });
-    const events = await collect(
-      runCodexAppServer({
-        bin: "codex",
-        args: [],
-        spec: browserSpec({
-          extra_mcp_servers: [
-            { name: "required_one", command: "/bin/echo", args: [], env: {}, required: true },
-          ],
+  it.each([true, false])(
+    "fails before turn/start when a required server fails (Browser starting: %s)",
+    async (browser) => {
+      const extra_mcp_servers = [
+        { name: "required_one", command: "/bin/echo", args: [], env: {}, required: true },
+      ];
+      // Exercise both omitted and explicitly null error fields.
+      const fields = browser ? {} : { error: undefined, failureReason: undefined };
+      const server = fakeAppServer({
+        afterThreadReply: [
+          ...(browser ? [status("browser", "starting")] : []),
+          status("required_one", "starting", fields),
+          status("required_one", "failed", { ...fields, error: "unavailable" }),
+        ],
+      });
+      const spec = browser
+        ? browserSpec({ extra_mcp_servers })
+        : HarnessRunSpec.parse({
+            session_id: "session-mcp-failure",
+            intent: "implement",
+            prompt: "work",
+            cwd: process.cwd(),
+            extra_mcp_servers,
+          });
+      const events = await collect(
+        runCodexAppServer({
+          bin: browser ? "codex" : "/fixture/codex",
+          args: [],
+          spec,
+          env: {},
+          spawn: server.spawn,
+          ...(browser ? { browserStartupDeadlineMs: 60_000 } : {}),
         }),
-        env: {},
-        spawn: server.spawn,
-        browserStartupDeadlineMs: 60_000,
-      }),
-    );
-    expect(methods(server.writes)).not.toContain("turn/start");
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "error",
-        payload: {
-          code: "required_mcp_startup_failed",
-          mcp_servers: [{ name: "required_one", status: "failed" }],
-        },
-      }),
-    );
-    expect(events.at(-1)?.payload?.["harness_reported_error"]).toBe(true);
-  });
+      );
+      expect(methods(server.writes)).not.toContain("turn/start");
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          payload: {
+            code: "required_mcp_startup_failed",
+            mcp_servers: [{ name: "required_one", status: "failed" }],
+          },
+        }),
+      );
+      expect(events.at(-1)).toMatchObject({
+        type: "completed",
+        payload: { harness_reported_error: true },
+      });
+      expect(events.at(-1)?.aborted).toBeUndefined();
+    },
+  );
 
   it("Stop during a required server's wait no longer hangs after the process stops", async () => {
     const server = fakeAppServer({ afterThreadReply: [status("required_one", "starting")] });
@@ -864,10 +892,13 @@ describe("Codex selected Browser startup (claudexor#215)", () => {
     await until(() => methods(server.writes).includes("thread/start"));
     await new Promise((resolve) => setTimeout(resolve, 20));
     await controller.cancel();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const events = await Promise.race([
       run,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000)),
-    ]);
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 3000);
+      }),
+    ]).finally(() => clearTimeout(timer));
     expect(events, "the run stayed parked in the required-server wait after Stop").not.toBeNull();
     expect(events?.at(-1)).toMatchObject({ aborted: true, payload: { code: "user_cancelled" } });
   });

@@ -42,9 +42,9 @@ describe("prunableCommandIds retention (A6)", () => {
     const now = Date.parse("2026-07-10T00:00:00.000Z");
     const records = [
       rec({
-        id: "old-1",
-        createdAt: "2026-07-01T00:00:00.000Z",
-        finishedAt: "2026-07-01T00:00:00.000Z",
+        id: "new-1",
+        createdAt: "2026-07-09T23:59:00.000Z",
+        finishedAt: "2026-07-09T23:59:00.000Z",
       }),
       rec({
         id: "old-2",
@@ -52,59 +52,40 @@ describe("prunableCommandIds retention (A6)", () => {
         finishedAt: "2026-07-02T00:00:00.000Z",
       }),
       rec({
-        id: "new-1",
-        createdAt: "2026-07-09T23:59:00.000Z",
-        finishedAt: "2026-07-09T23:59:00.000Z",
+        id: "old-1",
+        createdAt: "2026-07-01T00:00:00.000Z",
+        finishedAt: "2026-07-01T00:00:00.000Z",
       }),
     ];
     // cap 1, retention 1h: two of three are old enough; keep the newest 1.
     expect(prunableCommandIds(records, 1, HOUR, now)).toEqual(["old-1", "old-2"]);
+    expect(prunableCommandIds(records, 2, HOUR, now)).toEqual(["old-1"]);
   });
 
-  it("NEVER prunes a needs-decision run (succeeded + review blocked), keeping operator parity with old 'blocked'", () => {
+  const clean = (id: string, at: string, result?: JobRecord["result"]) =>
+    rec({ id, createdAt: at, finishedAt: at, result });
+  it.each([
+    [
+      "needs-decision",
+      { review: "blocked", checks: "passed" },
+      clean("clean-old", "2026-07-01T12:00:00.000Z", {
+        lifecycle: "succeeded",
+        facts: { review: "approved", checks: "passed" },
+      }),
+      clean("clean-new", "2026-07-09T23:59:00.000Z"),
+      ["clean-old"],
+    ],
+    [
+      "checks-failed",
+      { review: "approved", checks: "failed" },
+      clean("clean-old", "2026-07-01T06:00:00.000Z"),
+      clean("clean-old-2", "2026-07-02T06:00:00.000Z"),
+      ["clean-old", "clean-old-2"],
+    ],
+  ] as const)("preserves a pending operator decision (%s)", (id, facts, older, later, prunable) => {
     const now = Date.parse("2026-07-10T00:00:00.000Z");
-    const blocked = rec({
-      id: "needs-decision",
-      createdAt: "2026-07-01T00:00:00.000Z",
-      finishedAt: "2026-07-01T00:00:00.000Z",
-      result: { lifecycle: "succeeded", facts: { review: "blocked", checks: "passed" } },
-    });
-    const cleanOld = rec({
-      id: "clean-old",
-      createdAt: "2026-07-01T12:00:00.000Z",
-      finishedAt: "2026-07-01T12:00:00.000Z",
-      result: { lifecycle: "succeeded", facts: { review: "approved", checks: "passed" } },
-    });
-    const cleanNew = rec({
-      id: "clean-new",
-      createdAt: "2026-07-09T23:59:00.000Z",
-      finishedAt: "2026-07-09T23:59:00.000Z",
-    });
-    const prunable = prunableCommandIds([blocked, cleanOld, cleanNew], 1, HOUR, now);
-    expect(prunable).toContain("clean-old");
-    expect(prunable).not.toContain("needs-decision");
-  });
-
-  it("also exempts a checks-failed needs-decision run", () => {
-    const now = Date.parse("2026-07-10T00:00:00.000Z");
-    const checksFailed = rec({
-      id: "checks-failed",
-      createdAt: "2026-07-01T00:00:00.000Z",
-      finishedAt: "2026-07-01T00:00:00.000Z",
-      result: { lifecycle: "succeeded", facts: { review: "approved", checks: "failed" } },
-    });
-    const cleanOld = rec({
-      id: "clean-old",
-      createdAt: "2026-07-01T06:00:00.000Z",
-      finishedAt: "2026-07-01T06:00:00.000Z",
-    });
-    const cleanOld2 = rec({
-      id: "clean-old-2",
-      createdAt: "2026-07-02T06:00:00.000Z",
-      finishedAt: "2026-07-02T06:00:00.000Z",
-    });
-    const prunable = prunableCommandIds([checksFailed, cleanOld, cleanOld2], 1, HOUR, now);
-    expect(prunable).not.toContain("checks-failed");
+    const decision = rec({ id, result: { lifecycle: "succeeded", facts } });
+    expect(prunableCommandIds([decision, older, later], 1, HOUR, now)).toEqual(prunable);
   });
 });
 
@@ -121,12 +102,27 @@ describe("prunableCommandIds retained params byte budget (journal sprint D3)", (
 
   it("prunes the oldest terminal product commands past the budget regardless of age", () => {
     // Each record serializes to 60 + 13 chars; three exceed a 160-char budget.
-    const records = [sized("old", 1, 60), sized("mid", 2, 60), sized("new", 3, 60)];
+    let serialized = 0;
+    const params = {
+      toJSON() {
+        serialized += 1;
+        return { prompt: "x".repeat(60) };
+      },
+    };
+    const oldest = sized("old", 1, 60, { params });
+    for (let i = 0; i < 2; i++)
+      expect(prunableCommandIds([oldest], 500, 365 * 24 * HOUR, now, 1_000_000)).toEqual([]);
+    expect(serialized).toBe(1);
+    const records = [oldest, sized("mid", 2, 60), sized("new", 3, 60)];
     // Age/cap rule alone keeps everything (huge cap, huge retention)...
     expect(prunableCommandIds(records, 500, 365 * 24 * HOUR, now)).toEqual([]);
     // ...but the byte budget forgets oldest-first until the rest fits.
     expect(prunableCommandIds(records, 500, 365 * 24 * HOUR, now, 160)).toEqual(["old"]);
     expect(prunableCommandIds(records, 500, 365 * 24 * HOUR, now, 80)).toEqual(["old", "mid"]);
+    expect(prunableCommandIds(records, 1, HOUR, now, 80)).toEqual(["old", "mid"]);
+    expect(prunableCommandIds(records, 2, HOUR, now)).toEqual(["old"]);
+    expect(prunableCommandIds(records, 2, HOUR, now, 80)).toEqual(["old", "mid"]);
+    expect(serialized).toBe(1);
   });
 
   it("never byte-prunes a needs-decision run and never counts model receipts", () => {
@@ -196,11 +192,6 @@ describe("prunableCommandIds retained params byte budget (journal sprint D3)", (
     ]);
   });
 
-  it("combines with the age/cap rule and reports each id once", () => {
-    const records = [sized("old", 1, 60), sized("mid", 2, 60), sized("new", 3, 60)];
-    expect(prunableCommandIds(records, 1, HOUR, now, 80)).toEqual(["old", "mid"]);
-  });
-
   it("counts UTF-8 bytes, not UTF-16 units, against the budget", () => {
     // "€" is one UTF-16 unit but three UTF-8 bytes: 40 of them serialize to
     // 53 units yet 133 bytes; three such commands are 399 bytes against 300.
@@ -208,20 +199,6 @@ describe("prunableCommandIds retained params byte budget (journal sprint D3)", (
       sized(id, day, 0, { params: { prompt: "€".repeat(40) } });
     const records = [euro("old", 1), euro("mid", 2), euro("new", 3)];
     expect(prunableCommandIds(records, 500, 365 * 24 * HOUR, now, 300)).toEqual(["old"]);
-  });
-
-  it("serializes each command's params once across prune passes", () => {
-    let serialized = 0;
-    const params = {
-      toJSON() {
-        serialized += 1;
-        return { prompt: "x".repeat(60) };
-      },
-    };
-    const record = sized("once", 1, 0, { params });
-    prunableCommandIds([record], 500, 365 * 24 * HOUR, now, 1_000_000);
-    prunableCommandIds([record], 500, 365 * 24 * HOUR, now, 1_000_000);
-    expect(serialized).toBe(1);
   });
 
   it("holds three 100 MiB params under the real 256 MiB budget by forgetting the oldest", () => {

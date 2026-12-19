@@ -54,6 +54,8 @@ it("keeps an untouched copied workspace noChanges and Apply a no-op", async () =
   const after = await f.manager.captureFiles(env, f.run.root);
   expect(after.noChanges).toBe(true);
   expect(await applyWorkspaceFiles(f.source, after.manifest, f.run.root)).toMatchObject({
+    applied: true,
+    alreadyApplied: true,
     treeMutated: false,
     appliedPaths: [],
   });

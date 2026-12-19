@@ -32,28 +32,26 @@ function run(meta: Record<string, unknown>, attempt?: Record<string, unknown>) {
 }
 
 describe("the projected diff statistics of a run", () => {
-  it("an unrendered Git result has none, whatever its file count", () => {
-    const projected = controlRunResult(
-      run({
-        result_kind: "patch",
-        diffstat: { files: 3, additions: null, deletions: null },
-        patch_view: { available: false, reason: "exceeds_view_limit" },
-      }),
+  it("leaves incomplete line counts unknown on results and candidates", () => {
+    const record = run(
+      { diffstat: { files: 1, additions: 4, deletions: null } },
+      { diffstat: { files: 3, additions: null, deletions: null } },
     );
-    expect(projected.kind).toBe("patch");
-    expect(projected.diffStat).toBeNull();
+    expect(controlRunResult(record).diffStat).toBeNull();
+    expect(candidatesFor(record.runDir, null)[0]!.diffstat).toBeNull();
   });
 
-  it("one unknown side is enough", () => {
-    expect(
-      controlRunResult(run({ diffstat: { files: 1, additions: 4, deletions: null } })).diffStat,
-    ).toBeNull();
-  });
-
-  it("a rendered result keeps its numbers, zero included", () => {
-    expect(
-      controlRunResult(run({ diffstat: { files: 3, additions: 25, deletions: 0 } })).diffStat,
-    ).toEqual({ files: 3, additions: 25, deletions: 0 });
+  it("keeps separate rendered counts on results and candidates, zero included", () => {
+    const record = run(
+      { diffstat: { files: 3, additions: 25, deletions: 0 } },
+      { diffstat: { files: 3, additions: 25, deletions: 4 } },
+    );
+    expect(controlRunResult(record).diffStat).toEqual({ files: 3, additions: 25, deletions: 0 });
+    expect(candidatesFor(record.runDir, null)[0]!.diffstat).toEqual({
+      files: 3,
+      additions: 25,
+      deletions: 4,
+    });
   });
 
   it("a plan's explicit zero and a result with no statistics stay what they are", () => {
@@ -70,16 +68,5 @@ describe("the projected diff statistics of a run", () => {
     const record = run(counts, counts);
     expect(controlRunResult(record).diffStat).toBeNull();
     expect(candidatesFor(record.runDir, null)[0]!.diffstat).toBeNull();
-  });
-
-  it("a candidate of an unrendered Git result has none either; a rendered one keeps its numbers", () => {
-    const unknown = run({}, { diffstat: { files: 3, additions: null, deletions: null } });
-    expect(candidatesFor(unknown.runDir, null)[0]!.diffstat).toBeNull();
-    const known = run({}, { diffstat: { files: 3, additions: 25, deletions: 4 } });
-    expect(candidatesFor(known.runDir, null)[0]!.diffstat).toEqual({
-      files: 3,
-      additions: 25,
-      deletions: 4,
-    });
   });
 });

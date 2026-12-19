@@ -12,7 +12,8 @@ import {
 } from "node:http";
 import { connect, type Socket } from "node:net";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
 import {
   ControlOperationCatalog,
   ControlProblem,
@@ -37,6 +38,7 @@ import { RefusedBodies } from "./request-body.js";
 import type { RunObservationListener } from "./run-wait-many.js";
 
 const fixtureCleanups: Array<() => Promise<void>> = [];
+const sqlRoots: string[] = [];
 const clients = new Set<ClientRequest>();
 const token = "wait-many-http-fixture";
 const headers = {
@@ -68,14 +70,15 @@ async function bounded<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-afterEach(async () => {
+afterEachClosed(async () => {
+  const owned = sqlRoots.splice(0);
   for (const client of clients) client.destroy();
   clients.clear();
-  try {
-    for (const cleanup of fixtureCleanups.splice(0)) await cleanup();
-  } finally {
-    vi.restoreAllMocks();
-  }
+  vi.restoreAllMocks();
+  for (const cleanup of fixtureCleanups.splice(0)) await cleanup();
+  return () => {
+    for (const root of owned) rmSync(root, { recursive: true, force: true });
+  };
 });
 
 async function fixture(observationAvailable = true, pollMs = 1000) {
@@ -305,6 +308,10 @@ describe("POST /v2/runs/wait-many over real HTTP", () => {
       attention: [0, 2],
       summaries: await f.read(["a", "b", "run-a"]),
     });
+    expect(f.snapshot.mock.calls.map(([ids]) => ids)).toEqual([
+      ["a", "b", "run-a"],
+      ["a", "run-a"],
+    ]);
     expect(f.subscribe).toHaveBeenCalledOnce();
     expect(f.listeners.size).toBe(0);
     expect(getEventListeners(f.signals[0]!, "abort")).toHaveLength(0);
@@ -373,6 +380,11 @@ describe("POST /v2/runs/wait-many over real HTTP", () => {
     { targets: [{ runId: "a" }], waitMs: 50_001 },
     { targets: [{ runId: "a" }], progress: true },
     { targets: Array.from({ length: 1001 }, () => ({ runId: "a" })) },
+    ...["true", 1, null].map((includeBlocking) => ({
+      targets: [{ runId: "a" }],
+      waitMs: 0,
+      includeBlocking,
+    })),
   ])("refuses invalid input before discovery/subscription: %j", async (input) => {
     const f = await fixture();
     const response = await bounded(f.raw(JSON.stringify(input)).done);
@@ -584,23 +596,7 @@ describe("POST /v2/runs/wait-many over real HTTP", () => {
     },
   );
 
-  it("keeps a keep-alive connection after refusing a large JSON body, so the next request reuses it", async () => {
-    const f = await fixture();
-    f.seed("a", "succeeded");
-    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
-    const send = (body: Buffer) => agentSend(agent, `${f.base}/v2/runs/wait-many`, "POST", body);
-    try {
-      expect((await bounded(send(paddedBody(3 * 1024 * 1024)))).status).toBe(413);
-      const next = await bounded(
-        send(Buffer.from(JSON.stringify({ targets: [{ runId: "a" }], waitMs: 0 }))),
-      );
-      expect(next).toEqual({ status: 200, reused: true });
-    } finally {
-      agent.destroy();
-    }
-  });
-
-  it("leaves no socket listener behind across many requests on one keep-alive connection", async () => {
+  it("reuses a refused connection for POST and GET without leaking socket listeners", async () => {
     const f = await fixture();
     f.seed("a", "succeeded");
     let serverSocket: Socket | undefined;
@@ -609,16 +605,15 @@ describe("POST /v2/runs/wait-many over real HTTP", () => {
     });
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     const wait = Buffer.from(JSON.stringify({ targets: [{ runId: "a" }], waitMs: 0 }));
+    const post = (body: Buffer) =>
+      bounded(agentSend(agent, `${f.base}/v2/runs/wait-many`, "POST", body));
     try {
-      expect(
-        (await bounded(agentSend(agent, `${f.base}/v2/runs/wait-many`, "POST", wait))).status,
-      ).toBe(200);
+      expect((await post(paddedBody(3 * 1024 * 1024))).status).toBe(413);
+      expect(await post(wait)).toEqual({ status: 200, reused: true });
       const baseline = serverSocket!.listenerCount("close");
       for (let round = 0; round < 12; round++) {
         const refused = paddedBody(RUN_WAIT_MANY_REQUEST_BYTES + 1);
-        expect(
-          await bounded(agentSend(agent, `${f.base}/v2/runs/wait-many`, "POST", refused)),
-        ).toEqual({ status: 413, reused: true });
+        expect(await post(refused)).toEqual({ status: 413, reused: true });
         expect(await bounded(agentSend(agent, `${f.base}/healthz`, "GET"))).toEqual({
           status: 200,
           reused: true,
@@ -777,12 +772,12 @@ async function sqlServer() {
   const { host, port } = await server.start();
   const asked: Array<Promise<unknown>> = [];
   const runs = new Set<string>();
+  sqlRoots.push(root);
   fixtureCleanups.push(async () => {
     await bounded(server.stop());
     for (const runId of runs) registry.dropForRun(runId);
     await Promise.all(asked);
     await store.close();
-    rmSync(root, { recursive: true, force: true });
     expect(refuse).not.toHaveBeenCalled();
   });
   return {
@@ -863,7 +858,7 @@ describe("includeBlocking from the real SQL producer over real HTTP (#628)", () 
     expect(parsed.attention).toEqual([0, 1, 3]);
     const unasked = await f.post({ targets, waitMs: 0, includeBlocking: false });
     expect(unasked).toEqual(plain);
-    expect(f.snapshot.mock.calls.every((call) => call.length === 2)).toBe(true);
+    expect(f.snapshot.mock.calls.map((call) => call.length)).toEqual([2, 2]);
 
     const marked = await f.post({ targets, waitMs: 0, includeBlocking: true });
     expect(marked.status).toBe(200);
@@ -882,6 +877,7 @@ describe("includeBlocking from the real SQL producer over real HTTP (#628)", () 
     });
     // The opt-in shape is exactly what an older strict reader refuses.
     expect(readAs5_1_0(JSON.parse(marked.body))).toBe(false);
+    expect(f.snapshot).toHaveBeenCalledTimes(3);
     expect(f.snapshot.mock.calls.at(-1)![2]).toEqual({ includeBlocking: true });
   });
 
@@ -901,19 +897,16 @@ describe("includeBlocking from the real SQL producer over real HTTP (#628)", () 
     expect(woke.wakeReason).toBe("attention");
     expect(woke.attention).toEqual([2]);
     expect(woke.summaries[2]).toMatchObject({ status: "running", pending: true, blocking: false });
+    const all = targets.map(({ runId }) => runId);
+    expect(f.snapshot.mock.calls.map(([ids]) => ids)).toEqual([all, all, ["job-quiet"]]);
+    expect(f.snapshot.mock.calls.map(([, , options]) => options)).toEqual(
+      Array(3).fill({ includeBlocking: true }),
+    );
     const plain = RunWaitManyResult.parse(
       JSON.parse((await f.post({ targets: seen, waitMs: 0 })).body),
     );
     // One token per observation: a reader without the opt-in sees the same change.
     expect(plain.attention).toEqual([2]);
     expect(plain.summaries.map((row) => row.token)).toEqual(woke.summaries.map((row) => row.token));
-  });
-
-  it.each(["true", 1, null])("refuses includeBlocking %j before any read", async (value) => {
-    const { f, targets } = await asked();
-    const response = await f.post({ targets, waitMs: 0, includeBlocking: value });
-    expect(response.status).toBe(400);
-    ControlProblem.parse(JSON.parse(response.body));
-    expect(f.snapshot).not.toHaveBeenCalled();
   });
 });

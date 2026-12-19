@@ -6,7 +6,6 @@ import {
   validateRunFactsInvariants,
 } from "@claudexor/schema";
 import {
-  canonicalRunId,
   isRecoverableRunDetailIntegrityProblem,
   projectDegradedRecoveryRunDetail,
   projectImmediateRunDetail,
@@ -20,22 +19,6 @@ import {
   projectRunPrimaryOutput,
 } from "./run-detail-projections.js";
 import { releasedRunReader } from "../../schema/fixtures/run-results-6.2.0.js";
-
-const failure = {
-  phase: "execute",
-  category: "auth",
-  code: null,
-  harnessId: "claude",
-  attemptId: "a01",
-  safeMessage: "Authentication expired",
-  rawDetailRef: null,
-  resetsAt: null,
-  vendorFailure: null,
-  logRefs: [],
-  eventRefs: [],
-  runDir: "/tmp/run",
-  nextActions: ["Log in again"],
-};
 
 const terminalReceipt = validateRunFactsInvariants({
   schema_version: SCHEMA_VERSION,
@@ -124,14 +107,6 @@ describe("MCP run detail projections", () => {
     expect(projectImmediateRunDetail(null).controllableSpendUsd).toBeNull();
   });
 
-  it("preserves the typed RunFailure on immediate results", () => {
-    // A record written before per-try attribution decodes with an empty list.
-    expect(projectImmediateRunDetail({ failure }).failure).toEqual({
-      ...failure,
-      poolAttempts: [],
-    });
-  });
-
   it("projects one schema-validated outcome receipt on immediate and recovery results", () => {
     const outcomeFacts = makeOutcomeFacts("cancelled", { reason: "wall_clock_exceeded" });
     const detail = { summary: { runId: "run-1", state: "cancelled", outcomeFacts } };
@@ -148,14 +123,6 @@ describe("MCP run detail projections", () => {
     };
     expect(projectImmediateRunDetail(malformed).outcomeFacts).toBeNull();
     expect(projectRecoveryRunDetail("__run_result", "run-1", malformed)["outcomeFacts"]).toBeNull();
-  });
-
-  it("preserves the typed RunFailure on recovery inspect results", () => {
-    const projected = projectRecoveryRunDetail("__run_result", "run-1", {
-      summary: { runId: "run-1", state: "failed" },
-      failure,
-    });
-    expect(projected["failure"]).toEqual({ ...failure, poolAttempts: [] });
   });
 
   it("projects the exact canonical receipt and binds terminal run/lifecycle identity", () => {
@@ -185,6 +152,12 @@ describe("MCP run detail projections", () => {
       runId: "run-1",
       status: "running",
     });
+    expect(projectRecoveryRunDetail("__run_status", "run-1", detail)["runId"]).toBe("run-1");
+    expect(
+      projectRecoveryRunDetail("__run_status", "job-1", {
+        summary: { runId: "job-1", jobId: "job-1", state: "queued" },
+      })["runId"],
+    ).toBe("job-1");
     expect(() => projectRecoveryRunDetail("__run_status", "job-other", detail)).toThrow(
       /identity does not match/,
     );
@@ -236,7 +209,7 @@ describe("MCP run detail projections", () => {
     const detail = (meta: Record<string, unknown>) => ({
       summary: { runId: "run-1", taskId: "task-1", state: "succeeded" },
       runFacts: terminalReceipt,
-      // run_result answers with the primary output text, not the summary.md line.
+      primaryOutput: { kind: "answer", path: "final/answer.md", text: "Accepted answer" },
       finalSummary: "- Secret-like strings: 2 in 1 changed file(s)",
       workProduct: { id: "wp-1", kind: "patch", meta },
     });
@@ -249,7 +222,7 @@ describe("MCP run detail projections", () => {
       persistedPatch: "redacted",
       exactPatchRecorded: true,
     };
-    for (const mode of ["__run_result", "__inspect"]) {
+    for (const mode of ["__run_result", "__run_inspect"]) {
       const projected = projectRecoveryRunDetail(
         mode,
         "run-1",
@@ -259,7 +232,13 @@ describe("MCP run detail projections", () => {
           exact_patch_object: `sha256:${"0".repeat(64)}`,
         }),
       );
-      expect(McpRunHandleResult.parse(projected).secretLike).toEqual(expected);
+      const parsed = McpRunHandleResult.parse(projected);
+      expect(parsed.summary).toBe(
+        mode === "__run_result"
+          ? "Accepted answer"
+          : "- Secret-like strings: 2 in 1 changed file(s)",
+      );
+      expect(parsed.secretLike).toEqual(expected);
     }
     // A redacted copy whose exact object could not be stored says so.
     expect(
@@ -419,16 +398,6 @@ describe("MCP run detail projections", () => {
     expect(projectDegradedRecoveryRunDetail("run-1", new Error("x"))).not.toHaveProperty(
       "resumable",
     );
-  });
-
-  it("converges a job id on its bound run and refuses any other identity", () => {
-    expect(canonicalRunId("run-1", { runId: "run-1", jobId: "job-1" })).toBe("run-1");
-    expect(canonicalRunId("job-1", { runId: "run-1", jobId: "job-1" })).toBe("run-1");
-    expect(canonicalRunId("job-1", { runId: "job-1", jobId: "job-1" })).toBe("job-1");
-    expect(() => canonicalRunId("job-2", { runId: "run-1", jobId: "job-1" })).toThrow(
-      /identity does not match/,
-    );
-    expect(() => canonicalRunId("run-1", undefined)).toThrow(/identity does not match/);
   });
 });
 

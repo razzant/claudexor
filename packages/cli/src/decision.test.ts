@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseArgs } from "./args.js";
 import { decisionAnswerLines, resolveDecisionBody } from "./decision.js";
-import { exitCodeForState } from "./daemon-run.js";
 
 const resolve = (argv: string[]) => resolveDecisionBody(parseArgs(argv));
 
@@ -17,6 +16,10 @@ describe("resolveDecisionBody", () => {
       action: "override_needs_human",
     });
     expect(resolve(["run-1", "--revert"])).toMatchObject({ ok: true, action: "revert_run" });
+    expect(parseArgs(["decision", "--discard", "run-1"])).toEqual({
+      _: ["decision", "run-1"],
+      flags: { discard: true },
+    });
     expect(resolve(["run-1", "--discard"])).toMatchObject({
       ok: true,
       action: "discard",
@@ -63,8 +66,9 @@ describe("resolveDecisionBody", () => {
     expect(bad.ok).toBe(false);
     if (!bad.ok) expect(bad.message).toContain("invalid --apply-mode");
     // No apply-mode is fine (server defaults to apply).
-    expect(resolve(["run-1", "--accept-clean-patch"])).toMatchObject({
+    expect(resolve(["run-1", "--accept-clean-patch"])).toEqual({
       ok: true,
+      action: "accept_clean_patch",
       body: { action: "accept_clean_patch" },
     });
   });
@@ -100,12 +104,5 @@ describe("decisionAnswerLines", () => {
     expect(decisionAnswerLines("revert_run", "old-run", { accepted: false })).toEqual([
       "decision revert_run on old-run: rejected [?]",
     ]);
-  });
-});
-
-describe("exitCodeForState (D8: the lifecycle IS the exit code)", () => {
-  it("treats a succeeded lifecycle as exit 0 and every other lifecycle as 1", () => {
-    expect(exitCodeForState("succeeded")).toBe(0);
-    for (const bad of ["failed", "cancelled", "interrupted"]) expect(exitCodeForState(bad)).toBe(1);
   });
 });

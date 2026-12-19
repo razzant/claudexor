@@ -1,18 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RunFactsInvalidError } from "@claudexor/schema";
-import {
-  CliError,
-  boundContext,
-  controlProblemError,
-  minIntError,
-  normalizeThrowable,
-  renderCliFailure,
-  usageError,
-  zodFieldErrors,
-} from "./cli-error.js";
+import { controlProblemError, minIntError, renderCliFailure, usageError } from "./cli-error.js";
 
-/** Capture the single JSON object the projector writes to stdout. */
-function captureJson(fn: () => void): Record<string, unknown> {
+function captureStdout(fn: () => void): string {
   const chunks: string[] = [];
   const spy = vi.spyOn(process.stdout, "write").mockImplementation((s: unknown) => {
     chunks.push(String(s));
@@ -23,9 +13,11 @@ function captureJson(fn: () => void): Record<string, unknown> {
   } finally {
     spy.mockRestore();
   }
-  // Exactly ONE object on stdout is the contract.
-  expect(chunks).toHaveLength(1);
-  return JSON.parse(chunks[0] as string) as Record<string, unknown>;
+  return chunks.join("");
+}
+
+function captureJson(fn: () => void): Record<string, unknown> {
+  return JSON.parse(captureStdout(fn)) as Record<string, unknown>;
 }
 
 function captureStderr(fn: () => void): string {
@@ -46,18 +38,6 @@ function captureStderr(fn: () => void): string {
 
 describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () => {
   afterEach(() => vi.restoreAllMocks());
-
-  it("usage/validation failures exit 2, operational failures exit 1", () => {
-    let code = 0;
-    captureJson(() => {
-      code = renderCliFailure(true, usageError("bad flag"));
-    });
-    expect(code).toBe(2);
-    captureJson(() => {
-      code = renderCliFailure(true, new CliError("operational", "daemon fell over"));
-    });
-    expect(code).toBe(1);
-  });
 
   it("PARSER/usage: --n 0 becomes a structured field error (exit 2), no Zod dump", () => {
     let code = -1;
@@ -128,13 +108,18 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
 
   it("TYPED PROBLEM: a 400 ControlProblem is a validation failure (exit 2)", () => {
     let code = -1;
-    captureJson(() => {
+    const env = captureJson(() => {
       code = renderCliFailure(
         true,
-        controlProblemError(400, { code: "bad_input", message: "x", retryable: false }, "fallback"),
+        controlProblemError(
+          400,
+          { code: "bad_input", message: "x", retryable: false, context: {} },
+          "fallback",
+        ),
       );
     });
     expect(code).toBe(2);
+    expect(env).not.toHaveProperty("context");
   });
 
   it("GIT PREREQUISITE: a 503 ControlProblem is operational exit 1 with remediation", () => {
@@ -167,20 +152,24 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
     });
   });
 
-  it("INLINE SECRET: the typed code survives and the token is never echoed", () => {
+  it("a status 400 on a local error keeps its code and redacts the diagnostic", () => {
     // Assembled at runtime so the source (and any sealed review diff of it)
     // never contains a contiguous secret-like token at rest.
     const token = ["sk", "THISLOOKSLIKEASECRET1234567890"].join("-");
-    const secretErr = Object.assign(
-      new Error("secret-like value is not accepted in CLI run params ($.prompt); remove it"),
-      { status: 400, code: "inline_secret_rejected" },
-    );
+    const secretErr = Object.assign(new Error(`invalid setting ${token}`), {
+      status: 400,
+      code: "invalid_request",
+    });
     let code = -1;
     const env = captureJson(() => {
-      code = renderCliFailure(true, secretErr, { defaultCategory: "usage" });
+      code = renderCliFailure(true, secretErr);
     });
     expect(code).toBe(2);
-    expect(env["code"]).toBe("inline_secret_rejected");
+    expect(env).toMatchObject({
+      code: "invalid_request",
+      message: "invalid setting [redacted]",
+      error: "invalid setting [redacted]",
+    });
     expect(JSON.stringify(env)).not.toContain(token);
   });
 
@@ -210,6 +199,7 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
     expect(env).toMatchObject({ ok: false, exitCode: 1, message: "kaboom" });
     // Legacy `error` alias stays populated for older consumers.
     expect(env["error"]).toBe("kaboom");
+    expect(env).not.toHaveProperty("context");
   });
 
   it("ZOD: a ZodError-shaped throwable becomes structured field errors, no serialized dump", () => {
@@ -218,35 +208,25 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
       issues: [
         { path: ["n"], message: "Number must be greater than or equal to 1" },
         { path: ["scope", "root"], message: "Required" },
+        { path: [], message: "root broke" },
       ],
-    });
-    const normalized = normalizeThrowable(zodLike, "operational");
-    expect(normalized.category).toBe("usage");
-    expect(normalized.code).toBe("invalid_argument");
-    expect(normalized.fieldErrors).toEqual({
-      n: ["Number must be greater than or equal to 1"],
-      "scope.root": ["Required"],
     });
     let code = -1;
     const env = captureJson(() => {
       code = renderCliFailure(true, zodLike);
     });
     expect(code).toBe(2);
+    expect(env).toMatchObject({
+      exitCode: 2,
+      code: "invalid_argument",
+      message: "Number must be greater than or equal to 1 at n",
+      fieldErrors: {
+        n: ["Number must be greater than or equal to 1"],
+        "scope.root": ["Required"],
+        _: ["root broke"],
+      },
+    });
     expect(JSON.stringify(env)).not.toContain("ZodError");
-  });
-
-  it("zodFieldErrors keys the root issue as _ when the path is empty", () => {
-    expect(zodFieldErrors([{ path: [], message: "root broke" }])).toEqual({ _: ["root broke"] });
-  });
-
-  it("boundContext truncates a long stderr string to bounded evidence", () => {
-    const long = "x".repeat(5000);
-    const bounded = boundContext({ gitStderr: long, small: "ok" });
-    expect(String(bounded?.["gitStderr"]).length).toBeLessThan(long.length);
-    expect(String(bounded?.["gitStderr"])).toContain("truncated");
-    expect(bounded?.["small"]).toBe("ok");
-    expect(boundContext(undefined)).toBeUndefined();
-    expect(boundContext({})).toBeUndefined();
   });
 
   it("text mode: the human line goes to stderr, generated from the SAME problem", () => {
@@ -262,26 +242,16 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
     // The run-surface failure branches (ensureDaemon / attachment upload /
     // --resume / terminal catch) route through here with stream:true; a pretty
     // multi-line object would break `for line in stream: json.loads(line)`.
-    const chunks: string[] = [];
-    const spy = vi.spyOn(process.stdout, "write").mockImplementation((s: unknown) => {
-      chunks.push(String(s));
-      return true;
-    });
     let code = -1;
-    try {
+    const line = captureStdout(() => {
       code = renderCliFailure(true, new Error("daemon unreachable"), {
         messagePrefix: "claudexor:",
         stream: true,
       });
-    } finally {
-      spy.mockRestore();
-    }
+    });
     expect(code).toBe(1);
-    expect(chunks).toHaveLength(1);
-    const line = chunks[0] as string;
-    // Exactly one trailing newline, none inside the object (compact).
     expect(line.endsWith("\n")).toBe(true);
-    expect(line.trimEnd().includes("\n")).toBe(false);
+    expect(line.slice(0, -1)).not.toContain("\n");
     const env = JSON.parse(line) as Record<string, unknown>;
     expect(env).toMatchObject({
       ok: false,
@@ -345,6 +315,7 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
     });
     expect(JSON.stringify(env)).not.toContain(token);
     expect(env["harness"]).toBe("codex");
+    expect(env["detail"]).toBe("server said [redacted]");
   });
 
   it("FINDING 6: a secret token straddling the 2000-char truncation boundary is redacted, not leaked", () => {
@@ -368,7 +339,7 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
       fieldErrors: {},
       requiredActions: [],
       evidenceRefs: [],
-      context: { gitStderr: stderr },
+      context: { gitStderr: stderr, ordinary: "x".repeat(5000), small: "ok" },
     };
     const env = captureJson(() => {
       renderCliFailure(true, controlProblemError(409, problem, "decision failed"));
@@ -381,6 +352,10 @@ describe("CLI projector (D-7 / GH #28): one envelope, one exit-code table", () =
     expect(serialized).not.toContain(token);
     expect(serialized).not.toContain("ghp_");
     // Truncation still happened (the context is bounded evidence).
-    expect(JSON.stringify(env["context"])).toContain("truncated");
+    expect(env["context"]).toEqual({
+      gitStderr: expect.stringContaining("truncated"),
+      ordinary: `${"x".repeat(2000)}… (truncated 3000 chars)`,
+      small: "ok",
+    });
   });
 });

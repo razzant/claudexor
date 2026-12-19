@@ -2,8 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CONTROL_PROTOCOL_MAJOR, PlanQuestion } from "@claudexor/schema";
 import {
   collectPlanAnswers,
-  composePlanAnswerPrompt,
-  resolvePlanAnswer,
   runPlanQuestionLoop,
   type PlanAnswerIo,
 } from "./plan-question-loop.js";
@@ -45,53 +43,6 @@ const multi = q({
 });
 const text = q({ id: "notes", kind: "text", prompt: "Any constraints?", allow_text: true });
 
-describe("resolvePlanAnswer", () => {
-  it("single: a numeric pick resolves to ONE option label", () => {
-    expect(resolvePlanAnswer(single, "2")).toBe("SQLite");
-    expect(resolvePlanAnswer(single, "02")).toBe("SQLite");
-  });
-
-  it("single: multiple picks remain honest free text", () => {
-    expect(resolvePlanAnswer(single, "1,2")).toBe("1,2");
-  });
-
-  it("multi: comma-separated picks resolve to all labels", () => {
-    expect(resolvePlanAnswer(multi, "1,3")).toBe("Auth, Search");
-  });
-
-  it("text: takes the line verbatim", () => {
-    expect(resolvePlanAnswer(text, "must run offline")).toBe("must run offline");
-  });
-
-  it("choice question with prose falls back to honest free text", () => {
-    expect(resolvePlanAnswer(single, "whatever is cheapest")).toBe("whatever is cheapest");
-    expect(resolvePlanAnswer(single, "1Password is required")).toBe("1Password is required");
-  });
-
-  it("blank input skips the question (null)", () => {
-    expect(resolvePlanAnswer(single, "")).toBeNull();
-    expect(resolvePlanAnswer(single, "   ")).toBeNull();
-    expect(resolvePlanAnswer(text, "")).toBeNull();
-  });
-
-  it("out-of-range numeric is treated as free text, not a crash", () => {
-    expect(resolvePlanAnswer(single, "9")).toBe("9");
-  });
-});
-
-describe("composePlanAnswerPrompt", () => {
-  it("numbers each answered question with its resolved answer", () => {
-    const prompt = composePlanAnswerPrompt([
-      { prompt: "Which database?", answer: "SQLite" },
-      { prompt: "Any constraints?", answer: "offline" },
-    ]);
-    expect(prompt).toContain("1. Which database?");
-    expect(prompt).toContain("→ SQLite");
-    expect(prompt).toContain("2. Any constraints?");
-    expect(prompt).toContain("→ offline");
-  });
-});
-
 /** A scripted IO answering each prompt in sequence. */
 function scriptedIo(answers: string[]): PlanAnswerIo {
   let i = 0;
@@ -99,21 +50,53 @@ function scriptedIo(answers: string[]): PlanAnswerIo {
 }
 
 describe("collectPlanAnswers", () => {
-  it("single + multi + text: composes a follow-up prompt with every answer", async () => {
-    const prompt = await collectPlanAnswers(
-      [single, multi, text],
-      scriptedIo(["1", "2,3", "fast"]),
-    );
-    expect(prompt).not.toBeNull();
-    expect(prompt).toContain("→ Postgres");
-    expect(prompt).toContain("→ Billing, Search");
-    expect(prompt).toContain("→ fast");
+  it.each([
+    [
+      ["1", "2,3", "fast"],
+      "1. Which database?\n   → Postgres\n2. Which features?\n   → Billing, Search\n3. Any constraints?\n   → fast",
+    ],
+    [
+      ["2", "1,3", "must run offline"],
+      "1. Which database?\n   → SQLite\n2. Which features?\n   → Auth, Search\n3. Any constraints?\n   → must run offline",
+    ],
+    [["02", "", "offline"], "1. Which database?\n   → SQLite\n2. Any constraints?\n   → offline"],
+    [["1,2", "", ""], "1. Which database?\n   → 1,2"],
+    [["whatever is cheapest", "", ""], "1. Which database?\n   → whatever is cheapest"],
+    [["1Password is required", "", ""], "1. Which database?\n   → 1Password is required"],
+    [["9", "", ""], "1. Which database?\n   → 9"],
+  ] as const)("pairs each displayed plan question with its answer %#", async (answers, body) => {
+    let shown = "";
+    const prompts: string[][] = [];
+    const output = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      shown += String(chunk);
+      return true;
+    });
+    try {
+      const prompt = await collectPlanAnswers([single, multi, text], {
+        question: async () => {
+          prompts.push(shown.split("\n").filter((line) => line.startsWith("? ")));
+          shown = "";
+          return answers[prompts.length - 1] ?? "";
+        },
+      });
+      expect(prompts).toEqual([
+        ["? Which database?"],
+        ["? Which features?  (choose one or more)"],
+        ["? Any constraints?  (free text)"],
+      ]);
+      expect(prompt).toBe(
+        `Here are my answers to the plan's open questions:\n\n${body}\n\nPlease revise the plan with these answers and re-list any questions that remain open.`,
+      );
+    } finally {
+      output.mockRestore();
+    }
   });
-
-  it("skipping EVERY question returns null (nothing to submit)", async () => {
-    const prompt = await collectPlanAnswers([single, text], scriptedIo(["", ""]));
-    expect(prompt).toBeNull();
-  });
+  it.each(["", "   "])(
+    "skipping EVERY question returns null (nothing to submit) %#",
+    async (blank) => {
+      expect(await collectPlanAnswers([single, text], scriptedIo([blank, ""]))).toBeNull();
+    },
+  );
 
   it("partial answers: skipped questions are omitted, answered ones kept", async () => {
     const prompt = await collectPlanAnswers([single, multi, text], scriptedIo(["", "1", ""]));
@@ -121,12 +104,6 @@ describe("collectPlanAnswers", () => {
     expect(prompt).toContain("→ Auth");
     expect(prompt).not.toContain("Which database?");
     expect(prompt).not.toContain("Any constraints?");
-  });
-
-  it("prompts each question exactly once, in order", async () => {
-    const question = vi.fn().mockResolvedValue("");
-    await collectPlanAnswers([single, multi, text], { question });
-    expect(question).toHaveBeenCalledTimes(3);
   });
 });
 

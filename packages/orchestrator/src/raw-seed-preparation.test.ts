@@ -132,9 +132,11 @@ function scopeBarrier() {
   };
 }
 
-function editingHarness(seen: string[], raw = false): HarnessAdapter {
+function editingHarness(raw = false) {
+  const seen: string[] = [];
+  const membership: string[][] = [];
   const fake = createFakeHarness("fake-success");
-  return {
+  const harness: HarnessAdapter = {
     ...fake,
     discover: async () => {
       const manifest = await fake.discover();
@@ -152,11 +154,12 @@ function editingHarness(seen: string[], raw = false): HarnessAdapter {
     async *run(spec) {
       seen.push(spec.intent);
       if (raw) throw new Error("raw model must not start after failed seed");
-      expect(await rawAcceptedPaths(spec.cwd, "HEAD")).toEqual(["README.md"]);
+      membership.push(await rawAcceptedPaths(spec.cwd, "HEAD"));
       writeFileSync(join(spec.cwd, "edit.txt"), `${seen.length}\n`);
       yield* fake.run(spec);
     },
   };
+  return { harness, seen, membership };
 }
 
 const events = (result: OrchestratorResult): RunEvent[] =>
@@ -188,14 +191,14 @@ describe("raw seed stays under envelope preparation (A8)", () => {
   for (const ending of ["confirmed Stop", "unconfirmed Stop", "no-abort failure"] as const) {
     const confirmed = ending === "confirmed Stop";
     const stopped = ending !== "no-abort failure";
-    it.each(callers)(
+    // A confirmed stop holds nothing, so there is no delayed release to vary.
+    it.each(callers.filter((caller) => !confirmed || caller.proveAtBarrier))(
       `$name: ${ending} owns the base and discloses its state at each event`,
       async ({ target, raw, n, proveAtBarrier }) => {
         const w = world();
         const stop = new AbortController();
         const barrier = scopeBarrier();
-        const seen: string[] = [];
-        const harness = editingHarness(seen, raw);
+        const { harness, seen, membership } = editingHarness(raw);
         const reserve = vi.spyOn(BudgetLedger.prototype, "reserve");
         const cancel = vi.spyOn(BudgetLedger.prototype, "cancel");
         const settle = vi.spyOn(BudgetLedger.prototype, "settle");
@@ -279,6 +282,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
           expect(seen).toEqual(
             target === "synth" ? ["implement", "implement"] : stopped || raw ? [] : ["implement"],
           );
+          expect(membership).toEqual(seen.map(() => ["README.md"]));
           // The existing barrier receives proof of the end, then runs its queued release.
           if (confirmed || proveAtBarrier) quiet = { status: "quiet" };
         } finally {
@@ -314,22 +318,33 @@ describe("raw seed stays under envelope preparation (A8)", () => {
           expect(await releaseEnvelopeBase(base)).toBe(true); // later sweep's same owner
         }
         expect(existsSync(base)).toBe(false);
-        const completedEvent = all.find(
+        const completions = all.filter(
           (e) => e.type === "harness.completed" && e.payload["attempt_id"] === target,
-        )!;
+        );
+        expect(completions).toHaveLength(1);
+        const completedEvent = completions[0]!;
         const completed = completedEvent.payload;
         expect(completed).toMatchObject({
           status: stopped ? "cancelled" : "failed",
           phase: "workspace",
         });
         if (confirmed) {
-          expect(completed).not.toHaveProperty("held");
-          expect(completed).not.toHaveProperty("termination_unconfirmed");
+          expect(completed).toEqual({
+            status: "cancelled",
+            phase: "workspace",
+            attempt_id: target,
+            harness_id: harness.id,
+          });
         } else {
           expect(completed).toMatchObject({
             held: [base],
-            termination_unconfirmed: { reason: "output_held" },
+            termination_unconfirmed: {
+              survivors: [],
+              unresolved: [{ pgid: 4242, reason: "output_held" }],
+              reason: "output_held",
+            },
           });
+          if (stopped) expect(completed["harness_id"]).toBe(harness.id);
         }
         if (!stopped) {
           const message = "git update-ref was stopped at its time bound; its end is unconfirmed";
@@ -376,7 +391,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
           throw new Error("the stopped preparation had no granted lease");
         const leaseId = reserved.value.lease.lease_id;
         if (stopped) {
-          expect(cancel).toHaveBeenCalledWith(leaseId);
+          expect(cancel.mock.calls.filter(([id]) => id === leaseId)).toEqual([[leaseId]]);
           expect(settle.mock.calls.some(([id]) => id === leaseId)).toBe(false);
         } else {
           expect(cancel).not.toHaveBeenCalledWith(leaseId);
@@ -406,8 +421,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
 
   it("an ordinary seed error fails before the model and still cleans the base", async () => {
     const w = world();
-    const seen: string[] = [];
-    const harness = editingHarness(seen, true);
+    const { harness, seen } = editingHarness(true);
     const reserve = vi.spyOn(BudgetLedger.prototype, "reserve");
     const cancel = vi.spyOn(BudgetLedger.prototype, "cancel");
     const settle = vi.spyOn(BudgetLedger.prototype, "settle");
@@ -438,12 +452,15 @@ describe("raw seed stays under envelope preparation (A8)", () => {
     expect(result.lifecycle).toBe("failed");
     const all = events(result);
     expect(all.some((event) => event.type === "harness.started")).toBe(false);
-    expect(all.find((event) => event.type === "harness.completed")?.payload).toMatchObject({
-      attempt_id: "a01",
-      status: "failed",
-      phase: "workspace",
-      error: expect.stringContaining("injected seed error"),
-    });
+    expect(all.filter((e) => e.type === "harness.completed").map((e) => e.payload)).toMatchObject([
+      {
+        attempt_id: "a01",
+        harness_id: harness.id,
+        status: "failed",
+        phase: "workspace",
+        error: expect.stringContaining("injected seed error"),
+      },
+    ]);
     for (const event of all) {
       expect(event.payload).not.toHaveProperty("termination_unconfirmed");
       expect(event.payload).not.toHaveProperty("held");
@@ -455,7 +472,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
     const reserved = reserve.mock.results[0]!;
     if (reserved.type !== "return" || !reserved.value.lease) throw new Error("no granted lease");
     const leaseId = reserved.value.lease.lease_id;
-    expect(cancel).not.toHaveBeenCalledWith(leaseId);
+    expect(cancel).not.toHaveBeenCalled();
     expect(settle.mock.calls.filter(([id]) => id === leaseId)).toEqual([
       [
         leaseId,
@@ -473,8 +490,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
     "post-dispatch %s failure keeps settled usage and is not a preparation disclosure",
     async (target) => {
       const w = world();
-      const seen: string[] = [];
-      const fake = editingHarness(seen);
+      const { harness: fake, seen, membership } = editingHarness();
       const harness: HarnessAdapter = {
         ...fake,
         async *run(spec) {
@@ -528,6 +544,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
         synthesis: target === "synth" ? "always" : "never",
         paidBudget: { kind: "unlimited" },
       });
+      expect(membership).toEqual(seen.map(() => ["README.md"]));
       expect(base).not.toBe("");
       expect(existsSync(base)).toBe(false);
       expect(result.lifecycle).toBe("succeeded"); // a working candidate still stands
@@ -580,8 +597,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
 
   it("control: healthy candidates and synthesis inherit membership before running and are disposed", async () => {
     const w = world();
-    const seen: string[] = [];
-    const harness = editingHarness(seen);
+    const { harness, seen, membership } = editingHarness();
     const dispose = vi.spyOn(WorkspaceManager.prototype, "dispose");
     const barrier = scopeBarrier();
     barrier.release();
@@ -602,6 +618,7 @@ describe("raw seed stays under envelope preparation (A8)", () => {
       runScopes: barrier.owner,
     }).run(input);
     expect(seen).toEqual(["implement", "implement", "synthesize"]);
+    expect(membership).toEqual([["README.md"], ["README.md"], ["README.md"]]);
     expect(result.lifecycle).toBe("succeeded");
     const disposed = dispose.mock.calls.map(([env]) => env);
     expect(disposed.map((env) => env.attempt_id).sort()).toEqual(["a01", "a02", "synth"]);

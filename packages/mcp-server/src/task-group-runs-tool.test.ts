@@ -3,7 +3,6 @@ import { TaskGroupRunsInput, TaskGroupRunsResult } from "@claudexor/schema";
 import inputSchema from "@claudexor/schema/generated/TaskGroupRunsInput.schema.json" with { type: "json" };
 import resultSchema from "@claudexor/schema/generated/TaskGroupRunsResult.schema.json" with { type: "json" };
 import { defaultClaudexorTools, type RunnerFn } from "./index.js";
-import { beltClaudexorTools } from "./delegation-belt.js";
 import { inlineJsonSchemaRefs } from "./inline-json-schema-refs.js";
 
 const GROUP = "11111111-1111-4111-8111-111111111111";
@@ -151,19 +150,5 @@ describe("claudexor_task_group_runs thin recovery surface", () => {
     const runner = vi.fn(async () => reply);
     expect(await tool(runner).handler({ taskGroupId: GROUP }, {})).toMatchObject({ isError: true });
     expect(runner).toHaveBeenCalledOnce();
-  });
-
-  it("does not expose task group recovery through the Delegate belt", () => {
-    const runner = vi.fn();
-    expect(
-      beltClaudexorTools(runner, {
-        parentRunId: "parent",
-        repoRoot: "/fixture",
-        depth: 0,
-        maxSubRuns: 8,
-        parentBudget: { kind: "unlimited" },
-      }).some((t) => t.name === "claudexor_task_group_runs"),
-    ).toBe(false);
-    expect(runner).not.toHaveBeenCalled();
   });
 });

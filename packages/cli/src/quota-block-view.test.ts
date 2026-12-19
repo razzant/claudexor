@@ -88,7 +88,7 @@ describe("negotiated quota-block basis preserves the actual blocking owner", () 
           new Date(),
           requestKind,
         );
-        expect(result.snapshots[0]!.availability?.state !== "available").toBe(expected !== null);
+        expect(result.snapshots[0]!.availability?.state).toBe(expected?.kind ?? "available");
         expect(result).toHaveProperty("availability_scope", {
           basis: "quota_block",
           model,

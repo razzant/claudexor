@@ -126,7 +126,12 @@ it.each([
             probeAccountSwitch: switchProbe,
             runCliHarness: transport,
           });
-    const runs: Array<{ harness: string; profile: string | null; model: string | null }> = [];
+    const runs: Array<{
+      harness: string;
+      profile: string | null;
+      model: string | null;
+      effort: string | null;
+    }> = [];
     function ready(
       id: string,
     ): Pick<HarnessAdapter, "discover" | "doctor" | "probeCredentialProfile"> {
@@ -174,6 +179,7 @@ it.each([
         harness,
         profile: spec.credential_profile?.profile_id ?? null,
         model: spec.model_hint,
+        effort: spec.effort_hint,
       });
     const adapter: HarnessAdapter = {
       ...native,
@@ -197,7 +203,12 @@ it.each([
       id: "sibling",
       ...ready("sibling"),
       async *run(spec) {
-        runs.push({ harness: "sibling", profile: null, model: spec.model_hint });
+        runs.push({
+          harness: "sibling",
+          profile: null,
+          model: spec.model_hint,
+          effort: spec.effort_hint,
+        });
         generation();
         yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
       },
@@ -237,9 +248,10 @@ it.each([
       ...(mode === "agent" ? { inPlace: true, ...(attempts ? { attempts } : {}), n: 1 } : {}),
       onEvent: (event) => events.push(event.type),
     });
+    const effort = rejected ? "future-unplaced" : "high";
     expect(runs, result.summary).toEqual([
-      { harness, profile: "a", model: "fixture" },
-      ...(!rejected ? [{ harness, profile: "b", model: "fixture" }] : []),
+      { harness, profile: "a", model: "fixture", effort },
+      ...(!rejected ? [{ harness, profile: "b", model: "fixture", effort }] : []),
     ]);
     expect(generation).toHaveBeenCalledTimes(rejected ? 0 : 1);
     expect(switchProbe).not.toHaveBeenCalled();

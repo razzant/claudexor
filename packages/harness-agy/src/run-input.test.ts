@@ -193,6 +193,13 @@ describe("agy access notes in the child's instructions (#818)", () => {
   it.each([
     ["the terminal request", "workspace_write", {}, "1.5.14", AGY_WORKSPACE_WRITE_TERMINAL_NOTE],
     [
+      "the first supported terminal request",
+      "workspace_write",
+      {},
+      "1.5.8",
+      AGY_WORKSPACE_WRITE_TERMINAL_NOTE,
+    ],
+    [
       "a saved request-review",
       "workspace_write",
       { toolPermission: "request-review" },
@@ -211,6 +218,14 @@ describe("agy access notes in the child's instructions (#818)", () => {
       expect(
         events.some((event) => event.payload?.["code"] === "agy_workspace_write_access_note"),
       ).toBe(false);
+      const readonly = events.filter((event) => event.payload?.code === "agy_readonly_access_note");
+      expect(readonly).toMatchObject(
+        access === "readonly" ? [{ type: "status", payload: { note: AGY_READONLY_NOTE } }] : [],
+      );
+      expect(prepared!.terminalRequested).toBe(note === AGY_WORKSPACE_WRITE_TERMINAL_NOTE);
+      expect(events.some((e) => e.payload?.code === "agy_workspace_write_session_policy")).toBe(
+        false,
+      );
       const launch = prepared!.forLaunch(true);
       const notes = [
         AGY_WORKSPACE_WRITE_TERMINAL_NOTE,
@@ -221,23 +236,20 @@ describe("agy access notes in the child's instructions (#818)", () => {
       expect(launch.accessNote?.payload?.["note"] ?? null).toBe(
         access === "workspace_write" ? note : null,
       );
+      if (access === "workspace_write" && !prepared!.terminalRequested)
+        expect(launch.input).not.toContain("network");
       if (prepared!.terminalRequested) {
+        expect(launch.input).toContain("unless the profile's own rules allow them");
+        expect(launch.input).toContain("127.0.0.1");
         // Without written session settings, never claim the terminal sandbox.
         const fallback = prepared!.forLaunch(false);
         expect(fallback.input).toContain(AGY_WORKSPACE_WRITE_ASK_NOTE);
         expect(fallback.input).not.toContain(AGY_WORKSPACE_WRITE_TERMINAL_NOTE);
         expect(fallback.accessNote?.payload?.["note"]).toBe(AGY_WORKSPACE_WRITE_ASK_NOTE);
+        expect(fallback.input).not.toContain("network");
       }
     },
   );
-
-  it("claims no network limit outside the sandbox: the terminal note names the profile's own rules", () => {
-    expect(AGY_WORKSPACE_WRITE_TERMINAL_NOTE).toContain(
-      "unless the profile's own rules allow them",
-    );
-    expect(AGY_WORKSPACE_WRITE_TERMINAL_NOTE).toContain("127.0.0.1");
-    expect(AGY_WORKSPACE_WRITE_ASK_NOTE).not.toContain("network");
-  });
 
   it("reuses prepared input files when swapping the fallback note for unwritable optional settings", () => {
     const home = mkdtempSync(join(tmpdir(), "agy-run-input-large-"));
@@ -265,8 +277,27 @@ describe("agy access notes in the child's instructions (#818)", () => {
     expect(prepared).not.toBeNull();
     expect(prepared!.terminalRequested).toBe(true);
     const deliveryStatus = events.find((e) => e.payload?.["code"] === "agy_input_file_delivery");
-    const publishedDir = deliveryStatus?.payload?.["directory"] as string;
-    expect(publishedDir).toBeTruthy();
+    const entries = readdirSync(inputDir);
+    expect(entries).toEqual([expect.stringMatching(/^agy-input-[0-9a-f]{64}$/)]);
+    const publishedDir = join(inputDir, entries[0]!);
+    const parts = readdirSync(publishedDir).sort();
+    expect(parts).toEqual([
+      "task-001.txt",
+      "task-002.txt",
+      "task-003.txt",
+      "task-004.txt",
+      "task-005.txt",
+    ]);
+    expect(parts.map((name) => readFileSync(join(publishedDir, name), "utf8")).join("")).toBe(
+      spec.prompt,
+    );
+    expect(deliveryStatus).toMatchObject({
+      type: "status",
+      payload: {
+        directory: publishedDir,
+        sections: [{ role: "task", parts: 5, bytes: 140 * 1024, sha256: sha256(spec.prompt) }],
+      },
+    });
     // Remove the published directory after preparation: forLaunch(false) must NOT re-publish or touch disk.
     rmSync(publishedDir, { recursive: true, force: true });
     const fallback = prepared!.forLaunch(false);

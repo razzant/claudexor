@@ -25,14 +25,14 @@ const health = {
   windowDays: 7,
   from: "2026-10-21T12:00:00.000Z",
   generatedAt: "2026-10-28T12:00:00.000Z",
-  scannedRuns: 1234,
+  scannedRuns: 123,
   complete: true,
   incompleteReason: null,
   routes: [route],
 };
 
 describe("route health contract", () => {
-  it("accepts the documented answer and keeps it byte-identical", () => {
+  it("preserves every field of the documented answer", () => {
     expect(ControlRouteHealth.parse(health)).toEqual(health);
   });
 
@@ -57,14 +57,20 @@ describe("route health contract", () => {
   });
 
   it("never lets the failure groups count more runs than failed", () => {
-    expect(
-      ControlRouteHealthRoute.safeParse({ ...route, topFailures: [{ ...group, count: 64 }] })
-        .success,
-    ).toBe(true);
-    expect(
-      ControlRouteHealthRoute.safeParse({ ...route, topFailures: [{ ...group, count: 65 }] })
-        .success,
-    ).toBe(false);
+    const accepts = (...counts: number[]) =>
+      ControlRouteHealthRoute.safeParse({
+        ...route,
+        topFailures: counts.map((count, index) => ({
+          ...group,
+          message: index === 0 ? group.message : `issue ${index}`,
+          count,
+        })),
+      }).success;
+    expect(accepts(64)).toBe(true);
+    expect(accepts(65)).toBe(false);
+    expect(accepts(38, 20, 6)).toBe(true);
+    expect(accepts(38, 20, 7)).toBe(false);
+    expect(accepts(38, 20, 5, 1)).toBe(false);
     expect(
       ControlRouteHealthRoute.safeParse({
         ...route,
@@ -74,6 +80,7 @@ describe("route health contract", () => {
   });
 
   it("bounds the group message at 160 characters", () => {
+    expect(ROUTE_HEALTH_MESSAGE_MAX_CHARS).toBe(160);
     const exact = { ...group, message: "m".repeat(ROUTE_HEALTH_MESSAGE_MAX_CHARS) };
     expect(ControlRouteHealthRoute.safeParse({ ...route, topFailures: [exact] }).success).toBe(
       true,

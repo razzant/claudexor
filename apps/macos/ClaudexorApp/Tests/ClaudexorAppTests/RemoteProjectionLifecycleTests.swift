@@ -79,10 +79,17 @@ import Testing
         let locationB = ExecutionLocationID.remote(UUID())
         model.rememberRunCancelled("run-a", at: locationA)
         model.rememberRunCancelled("run-b", at: locationB)
+        model.rememberRunCancelled("shared", at: locationA)
+        model.rememberRunCancelled("shared", at: locationB)
+        #expect(model.wasRunCancelled("run-a", at: locationA))
+        #expect(model.wasRunCancelled("shared", at: locationA))
+        #expect(model.wasRunCancelled("shared", at: locationB))
         model.discardRemoteDaemonProjections(at: locationA)
 
         #expect(!model.wasRunCancelled("run-a", at: locationA))
         #expect(model.wasRunCancelled("run-b", at: locationB))
+        #expect(!model.wasRunCancelled("shared", at: locationA))
+        #expect(model.wasRunCancelled("shared", at: locationB))
     }
 
     @MainActor

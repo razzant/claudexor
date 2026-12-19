@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { holdsObject } from "../test-support/git.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { captureWorkingTreeTransient } from "./git-transient-capture.js";
 import { objectStorePath, pruneObjectStore } from "./object-store.js";
@@ -162,7 +163,7 @@ describe("materializeSavedFiles", () => {
     mkdirSync(owner);
     const captured = await captureWorkingTreeTransient(repo, "HEAD", [], { owner });
     expect(git(repo, "cat-file", "-t", captured.result!.base_tree)).toBe("tree");
-    expect(() => git(repo, "cat-file", "-t", captured.result!.candidate_tree)).toThrow();
+    expect(holdsObject(repo, captured.result!.candidate_tree)).toBe(false);
 
     const saved = await materializeSavedFiles({
       repo,
@@ -214,44 +215,29 @@ describe("materializeSavedFiles", () => {
   // filter configuration or the user's global settings: a gate that changed them
   // after the capture made review read bytes apply never writes.
   describe("nothing written after the capture reaches the copy", () => {
-    it("a filter the workspace's info attributes and configuration name", async () => {
+    it("ignores a filter and an encoding added to workspace info attributes after capture", async () => {
       const { repo, into } = repository();
       writeFileSync(join(repo, "edited.txt"), "after!\n");
+      writeFileSync(join(repo, "kept.txt"), "candidate\n");
       const captured = await captureWorkingTreeTransient(repo, "HEAD");
       git(repo, "config", "filter.upper.smudge", "tr a-z A-Z");
       git(repo, "config", "filter.upper.clean", "cat");
-      writeFileSync(join(repo, ".git/info/attributes"), "edited.txt filter=upper\n");
+      writeFileSync(
+        join(repo, ".git/info/attributes"),
+        "edited.txt filter=upper\nkept.txt working-tree-encoding=UTF-16LE\n",
+      );
 
       const saved = await materializeSavedFiles({
         repo,
         projectRoot: repo,
         result: captured.result!,
-        changedPaths: ["edited.txt"],
+        changedPaths: ["edited.txt", "kept.txt"],
         into,
       });
 
-      expect(saved).toEqual({ written: ["edited.txt"], unavailable: [] });
+      expect(saved).toEqual({ written: ["edited.txt", "kept.txt"], unavailable: [] });
       expect(readFileSync(join(into, "edited.txt"), "utf8")).toBe("after!\n");
-    });
-
-    it("an encoding the workspace's info attributes name", async () => {
-      const { repo, into } = repository();
-      writeFileSync(join(repo, "edited.txt"), "candidate\n");
-      const captured = await captureWorkingTreeTransient(repo, "HEAD");
-      writeFileSync(
-        join(repo, ".git/info/attributes"),
-        "edited.txt working-tree-encoding=UTF-16LE\n",
-      );
-
-      await materializeSavedFiles({
-        repo,
-        projectRoot: repo,
-        result: captured.result!,
-        changedPaths: ["edited.txt"],
-        into,
-      });
-
-      expect(readFileSync(join(into, "edited.txt"))).toEqual(Buffer.from("candidate\n"));
+      expect(readFileSync(join(into, "kept.txt"))).toEqual(Buffer.from("candidate\n"));
     });
 
     it("the user's global configuration and attributes file", async () => {

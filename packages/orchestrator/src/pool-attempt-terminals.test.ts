@@ -53,8 +53,13 @@ function* refuse(emit: Emit): Generator<HarnessEvent> {
 }
 
 /** The account edits the workspace and delivers a candidate. */
-function* edit(emit: Emit, spec: HarnessRunSpec, content: string): Generator<HarnessEvent> {
-  yield emit({ type: "started" });
+function* edit(
+  emit: Emit,
+  spec: HarnessRunSpec,
+  content: string,
+  observedModel?: string,
+): Generator<HarnessEvent> {
+  yield emit({ type: "started", ...(observedModel ? { observed_model: observedModel } : {}) });
   writeFileSync(join(spec.cwd, "edited.txt"), `${content}\n`);
   yield emit({ type: "file_change", payload: { path: "edited.txt" } });
   yield emit({ type: "message", text: "edited", final: true });
@@ -73,6 +78,12 @@ const inventory = async (profile: string | null) => {
   if (profile === "b") throw new Error("account model inventory unavailable");
   return [{ id: "m1", label: null, context_window: null, routes: null }];
 };
+
+function firstAttempt(o: Outcome) {
+  return new ArtifactStore(o.root).readYaml(
+    join(o.result.runDir, "attempts", "a01", "attempt.yaml"),
+  );
+}
 
 function terminal(o: Outcome) {
   const failure = RunFailure.parse(
@@ -310,6 +321,7 @@ describe("downstream failure terminals keep every earlier account refusal", () =
     });
     expect(o.result.lifecycle).toBe("failed");
     const t = terminal(o);
+    expect(t.failure).toMatchObject({ attemptId: "a01", attemptIsAuthor: true, harnessId: "fake" });
     expect(t.rows).toEqual([
       ["a", "a01", 0, "pre_progress"],
       ["b", "a01", 1, "pre_progress"],
@@ -325,11 +337,13 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
     ["convergence", { attempts: 1 }],
   ] as const)(
     "%s: a post-stream failure keeps the deciding handoff and earlier refusal",
-    async (_lane, input) => {
+    async (lane, input) => {
       // The tries settled; finishing the attempt (capsule relocation) then threw.
       const finish = vi
         .spyOn(InRunContinuity.prototype, "finish")
-        .mockRejectedValueOnce(new Error("fixture capsule relocation failed"));
+        .mockRejectedValueOnce(
+          Object.assign(new Error("fixture: finishing the attempt failed"), { code: "EIO" }),
+        );
       try {
         const o = await run({
           mode: "agent",
@@ -337,16 +351,22 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
           input,
           script: function* ({ profile, emit, spec }) {
             if (profile === "a") return yield* refuse(emit);
-            yield emit({ type: "started", observed_model: "m1" });
-            yield* edit(emit, spec, "candidate from b");
+            yield* edit(emit, spec, "candidate from b", "m1");
           },
         });
+        expect(finish).toHaveBeenCalledOnce();
         expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
         expect(o.result.lifecycle).toBe("failed");
         const t = terminal(o);
         expect(t.rows).toEqual([["a", "a01", 0, "pre_progress"]]);
         expect(t.event).toEqual(t.failure.poolAttempts);
-        expect(t.failure.safeMessage).toContain(OUT_OF_USAGE);
+        for (const text of [t.failure.safeMessage, t.summaryMd, o.result.summary]) {
+          expect(text).toContain("fixture: finishing the attempt failed");
+          if (lane === "convergence") expect(text).toMatch(/not_converged|failed after 1 attempt/);
+          expect(text.split("\n").filter((line) => line.startsWith("- fake/"))).toEqual([
+            `- fake/a · m1 · a01 try 1 · pre progress · unknown_harness_error: ${OUT_OF_USAGE}`,
+          ]);
+        }
         const telemetry = RunTelemetry.parse(
           new ArtifactStore(o.root).readYaml(join(o.result.runDir, "final", "telemetry.yaml")),
         );
@@ -448,6 +468,13 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
       },
     });
     expect(o.spawns).toHaveLength(2);
+    expect(firstAttempt(o)).toMatchObject({
+      attempt_id: "a01",
+      credential_profile_applied: "a",
+      errored: true,
+      errors: ["stream broke"],
+      diffstat: { files: 1 },
+    });
     expect(o.result.lifecycle).toBe("succeeded");
     expect(o.result.winner).toBe("a02");
     expect(existsSync(join(o.result.runDir, "final", "failure.yaml"))).toBe(false);
@@ -475,9 +502,13 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
   }
   const own = (n: number) => ({ code: `c${n}`, message: `words ${n}`, source: "x" });
 
-  it.each([false, true])(
-    "convergence: the errored last attempt owns its cause (failed check=%s)",
-    async (failedCheck) => {
+  it.each([
+    { hasRecord: true, failedCheck: false },
+    { hasRecord: true, failedCheck: true },
+    { hasRecord: false, failedCheck: false },
+  ])(
+    "convergence: a last attempt that failed after its work owns the cause (vendor record: $hasRecord, failed check: $failedCheck)",
+    async ({ hasRecord, failedCheck }) => {
       const o = await run({
         mode: "agent",
         profiles: ["a"],
@@ -491,7 +522,12 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
           }),
         },
         script: function* ({ emit, spec, tryOfProfile }) {
-          yield* failsAfterWork(emit, spec, tryOfProfile, own(tryOfProfile));
+          yield* failsAfterWork(
+            emit,
+            spec,
+            tryOfProfile,
+            tryOfProfile === 1 || hasRecord ? own(tryOfProfile) : null,
+          );
         },
       });
       expect(o.spawns).toHaveLength(2);
@@ -501,14 +537,21 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
         checks: failedCheck ? "failed" : "not_configured",
       });
       const t = terminal(o);
+      // The earlier record belongs in the history, never in the lead cause.
+      expect(t.failure.poolAttempts.map((row) => [row.attemptId, row.vendorFailure])).toEqual([
+        ["a01", own(1)],
+        ["a02", hasRecord ? own(2) : null],
+      ]);
       // The loop's own axes and remedy are unchanged; only the statement gains its cause.
       expect(t.failure).toMatchObject({
         phase: "convergence",
         category: "internal",
         attemptId: "a02",
-        vendorFailure: own(2),
+        vendorFailure: hasRecord ? own(2) : null,
       });
-      const cause = 'a02/fake: attempt 2 broke (vendor x: c2, "words 2")';
+      const cause = hasRecord
+        ? 'a02/fake: attempt 2 broke (vendor x: c2, "words 2")'
+        : "a02/fake: attempt 2 broke";
       expect(t.failure.safeMessage.split("\n").slice(0, 2)).toEqual([
         cause,
         "failed (not_converged) after 2 attempt(s)",
@@ -518,27 +561,12 @@ describe("an attempt rebuilt or superseded after its tries keeps their accounts"
         "failed after 2 attempt(s)",
       ]);
       expect(t.summaryMd).toContain(`\n- Failure: ${cause}\n`);
-      for (const text of [t.failure.safeMessage, o.result.summary, t.summaryMd])
+      for (const text of [t.failure.safeMessage, o.result.summary, t.summaryMd]) {
         expect(text).not.toContain('"words 1"');
+        expect(text).not.toContain("vendor x: c1");
+      }
     },
   );
-
-  it("convergence: an earlier attempt's record never speaks for a last attempt that has none", async () => {
-    const o = await run({
-      mode: "agent",
-      profiles: ["a"],
-      maxRetries: 0,
-      input: { attempts: 2 },
-      script: function* ({ emit, spec, tryOfProfile }) {
-        yield* failsAfterWork(emit, spec, tryOfProfile, tryOfProfile === 1 ? own(1) : null);
-      },
-    });
-    const t = terminal(o);
-    expect(t.failure.vendorFailure).toBeNull();
-    expect(t.failure.safeMessage.split("\n")[0]).toBe("a02/fake: attempt 2 broke");
-    expect(o.result.summary.split("\n")[0]).toBe("a02/fake: attempt 2 broke");
-    expect(t.summaryMd).toContain("\n- Failure: a02/fake: attempt 2 broke\n");
-  });
 
   it("convergence: a run that converged after a failed attempt names no failure", async () => {
     const o = await run({
@@ -680,6 +708,25 @@ function* fallbackServes(mode: "agent" | "ask", profile: string, emit: Emit, spe
   yield emit({ type: "completed" });
 }
 
+/** A child's settlement overshoots the family budget only after the drain. */
+function overshootAfterDrain() {
+  let drained = false;
+  const settled = BudgetLedger.prototype.terminal;
+  const overshoot = vi.spyOn(BudgetLedger.prototype, "terminal").mockImplementation(function (
+    this: BudgetLedger,
+  ) {
+    return drained ? "budget_overshoot" : settled.call(this);
+  });
+  return {
+    deps: {
+      delegationBudgetAuthority: drainAuthority(async () => {
+        drained = true;
+      }),
+    },
+    restore: () => overshoot.mockRestore(),
+  };
+}
+
 describe("the run's own terminal after its strategy keeps every account refusal", () => {
   it.each(["agent", "ask"] as const)(
     "%s: a Delegate child-drain failure after a fallback that served",
@@ -723,23 +770,13 @@ describe("the run's own terminal after its strategy keeps every account refusal"
   });
 
   it("a post-drain budget failure after a fallback that served", async () => {
-    let drained = false;
-    const settled = BudgetLedger.prototype.terminal;
-    const overshoot = vi.spyOn(BudgetLedger.prototype, "terminal").mockImplementation(function (
-      this: BudgetLedger,
-    ) {
-      return drained ? "budget_overshoot" : settled.call(this);
-    });
+    const budget = overshootAfterDrain();
     try {
       const o = await run({
         mode: "agent",
         profiles: ["a", "b"],
         maxRetries: 0,
-        deps: {
-          delegationBudgetAuthority: drainAuthority(async () => {
-            drained = true; // a child's settlement overshoots the family budget
-          }),
-        },
+        deps: budget.deps,
         script: function* ({ profile, emit, spec }) {
           yield* fallbackServes("agent", profile, emit, spec);
         },
@@ -752,7 +789,7 @@ describe("the run's own terminal after its strategy keeps every account refusal"
       for (const text of [t.failure.safeMessage, t.summaryMd, o.result.summary])
         expect(text).toContain(OUT_OF_USAGE);
     } finally {
-      overshoot.mockRestore();
+      budget.restore();
     }
   });
 });
@@ -808,8 +845,18 @@ describe("an incomplete capture after a try keeps only what that try observed", 
           yield* edit(emit, spec, "served");
         },
       });
+      expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
+      expect(readFileSync(join(o.root, "edited.txt"), "utf8")).toBe("served\n");
       expect(o.result.lifecycle).toBe("failed");
-      expect(terminal(o).rows).toEqual([]);
+      const t = terminal(o);
+      expect(t.failure).toMatchObject({
+        phase: "workspace",
+        captureFailure: {
+          code: "capture_failed",
+          message: expect.stringContaining("fixture git diff failed"),
+        },
+      });
+      expect(t.rows).toEqual([]);
     } finally {
       diff.mockRestore();
     }
@@ -893,21 +940,9 @@ describe("a synthesis attempt's accounts join the run's one attempt collection",
   });
 
   it("a completed synthesis whose accounts refused, then a post-drain budget failure", async () => {
-    let drained = false;
-    const settled = BudgetLedger.prototype.terminal;
-    const overshoot = vi.spyOn(BudgetLedger.prototype, "terminal").mockImplementation(function (
-      this: BudgetLedger,
-    ) {
-      return drained ? "budget_overshoot" : settled.call(this);
-    });
+    const budget = overshootAfterDrain();
     try {
-      const o = await synthesisRace(synthRefuses, {
-        deps: {
-          delegationBudgetAuthority: drainAuthority(async () => {
-            drained = true;
-          }),
-        },
-      });
+      const o = await synthesisRace(synthRefuses, { deps: budget.deps });
       expect(o.result.facts).toMatchObject({ lifecycle: "failed", reason: "budget_overshoot" });
       const t = terminal(o);
       expect(t.failure).toMatchObject({ phase: "budget", category: "budget" });
@@ -917,7 +952,7 @@ describe("a synthesis attempt's accounts join the run's one attempt collection",
       ]);
       expect(t.event).toEqual(t.failure.poolAttempts);
     } finally {
-      overshoot.mockRestore();
+      budget.restore();
     }
   });
 
@@ -1562,23 +1597,6 @@ describe("a succeeded lifecycle that still blocks keeps the earlier refusals", (
       for (const text of [summaryMd, o.result.summary]) expect(text).toContain(OUT_OF_USAGE);
     },
   );
-
-  it("control: a clean completion after a fallback that served names no list", async () => {
-    const o = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      maxRetries: 0,
-      script: function* ({ profile, emit, spec }) {
-        yield* fallbackServes("agent", profile, emit, spec);
-      },
-    });
-    expect(o.result.lifecycle).toBe("succeeded");
-    const event = terminalEvent(o);
-    expect(event?.type).toBe("run.completed");
-    expect(event?.payload).not.toHaveProperty("pool_attempts");
-    expect(existsSync(join(o.result.runDir, "final", "failure.yaml"))).toBe(false);
-    expect(o.result.summary).not.toContain("Account attempts:");
-  });
 });
 
 /** Cancel the run while the first post-try capture (git diff) runs. */
@@ -1595,39 +1613,6 @@ function cancelDuringFirstCapture(cancel: AbortController, reason: string) {
 }
 
 describe("a cancel or deadline that lands during the post-try capture stops the attempt", () => {
-  it.each(["user_cancelled", "wall_clock_exceeded"] as const)(
-    "%s: no rotation after it, and the refusal before it stays a row",
-    async (reason) => {
-      const cancel = new AbortController();
-      const capture = cancelDuringFirstCapture(cancel, reason);
-      try {
-        const o = await run({
-          mode: "agent",
-          profiles: ["a", "b"],
-          maxRetries: 0,
-          input: { signal: cancel.signal },
-          script: function* ({ profile, emit, spec }) {
-            yield* fallbackServes("agent", profile, emit, spec);
-          },
-        });
-        expect(o.result.facts).toMatchObject({ lifecycle: "cancelled", reason });
-        expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
-        expect(o.rotated).toEqual([]);
-        const attempt = new ArtifactStore(o.root).readYaml(
-          join(o.result.runDir, "attempts", "a01", "attempt.yaml"),
-        ) as Record<string, unknown>;
-        // The receipt names the account that ran and keeps its own error.
-        expect(attempt["credential_profile_applied"]).toBe("a");
-        expect(attempt["errors"]).toEqual([OUT_OF_USAGE]);
-        const c = cancelledTerminal(o);
-        expect(c.rows).toEqual([["a", "a01", 0, "pre_progress"]]);
-        expect(c.failureWritten).toBe(false);
-      } finally {
-        capture.mockRestore();
-      }
-    },
-  );
-
   it("schedules no transient retry for a try whose capture saw the cancel", async () => {
     const cancel = new AbortController();
     const capture = cancelDuringFirstCapture(cancel, "user_cancelled");
@@ -1703,11 +1688,15 @@ function refusalMemory() {
 }
 
 describe("a stop during the post-try capture keeps the try's own refusal note (#363)", () => {
-  it.each([false, true])(
-    "stopped during capture: %s — a's started-then-refused try is noted once",
-    async (stopped) => {
+  it.each([
+    { stop: null, remember: true },
+    { stop: "user_cancelled", remember: true },
+    { stop: "wall_clock_exceeded", remember: false },
+  ] as const)(
+    "capture stop $stop after a's refusal (memory: $remember)",
+    async ({ stop, remember }) => {
       const cancel = new AbortController();
-      const capture = stopped ? cancelDuringFirstCapture(cancel, "user_cancelled") : null;
+      const capture = stop ? cancelDuringFirstCapture(cancel, stop) : null;
       // The rotation step's probe and A7 wiring: never built after a stop.
       const rotation = vi.spyOn(OrchestratorCredentials.prototype, "rotationObservations");
       const { memory, recorded } = refusalMemory();
@@ -1717,22 +1706,38 @@ describe("a stop during the post-try capture keeps the try's own refusal note (#
           profiles: ["a", "b"],
           maxRetries: 0,
           input: { signal: cancel.signal },
-          deps: { preProgressRefusals: memory },
+          deps: remember ? { preProgressRefusals: memory } : {},
           script: function* ({ profile, emit, spec }) {
             yield* fallbackServes("agent", profile, emit, spec);
           },
         });
-        expect(recorded).toEqual(["a"]);
-        if (stopped) {
+        if (remember) expect(recorded).toEqual(["a"]);
+        if (stop) {
+          expect(o.result.facts).toMatchObject({ lifecycle: "cancelled", reason: stop });
           expect(o.result.lifecycle).toBe("cancelled");
           expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
           expect(o.rotated).toEqual([]);
           expect(rotation).not.toHaveBeenCalled();
           expect(o.events.map((e) => e.type)).not.toContain("route.transient.retry_scheduled");
-          expect(cancelledTerminal(o).rows).toEqual([["a", "a01", 0, "pre_progress"]]);
+          expect(firstAttempt(o)).toMatchObject({
+            credential_profile_applied: "a",
+            errors: [OUT_OF_USAGE],
+          });
+          expect(cancelledTerminal(o)).toMatchObject({
+            rows: [["a", "a01", 0, "pre_progress"]],
+            failureWritten: false,
+          });
         } else {
           expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
           expect(rotation).toHaveBeenCalledTimes(1);
+          expect(o.result.lifecycle).toBe("succeeded");
+          const terminals = o.events.filter((e) =>
+            ["run.failed", "run.blocked", "run.completed"].includes(e.type),
+          );
+          expect(terminals.map((e) => e.type)).toEqual(["run.completed"]);
+          expect(terminals[0]!.payload).not.toHaveProperty("pool_attempts");
+          expect(existsSync(join(o.result.runDir, "final", "failure.yaml"))).toBe(false);
+          expect(o.result.summary).not.toContain("Account attempts:");
         }
       } finally {
         capture?.mockRestore();

@@ -380,6 +380,7 @@ async function run(
     new ArtifactStore(root).readYaml(join(result.runDir, "final/telemetry.yaml")),
   );
   const answerPath = join(result.runDir, "final", "answer.md");
+  const planPath = join(result.runDir, "final", "plan.md");
   const read = readRunEventsWithIntegrity({ runDir: result.runDir });
   const stored = read.events
     .filter((row) => row["type"] === "harness.event")
@@ -388,6 +389,7 @@ async function run(
     result,
     attempt: telemetry?.attempts[0]!,
     answer: existsSync(answerPath) ? readFileSync(answerPath, "utf8").trim() : null,
+    plan: existsSync(planPath) ? readFileSync(planPath, "utf8") : null,
     read,
     stored,
     lateLive,
@@ -452,13 +454,10 @@ describe("Codex native warnings through the durable event log (#337)", () => {
         .filter((row) => texts.includes(row.title))
         .map((row) => [row.title, row.detail, row.severity, row.harnessId, row.errorSummary]),
     ).toEqual(texts.map((text) => [text, text, "info", "codex", null]));
-  });
-
-  it("leaves lifecycle, facts, answer and telemetry exactly as the same stream without warnings", async () => {
-    const [withWarnings, without] = [await run(fixture), await run(withoutWarnings(fixture))];
+    const without = await run(withoutWarnings(fixture));
     expect(without.warnings).toEqual([]);
-    expect(withWarnings.warnings).toHaveLength(3);
-    expect(outcome(withWarnings)).toEqual(outcome(without));
+    expect(out.warnings).toHaveLength(3);
+    expect(outcome(out)).toEqual(outcome(without));
   });
 
   it("masks a secret Codex quotes in its warnings at the producer, in every journaled copy, without changing the outcome", async () => {
@@ -541,6 +540,7 @@ describe("Codex native warnings through the durable event log (#337)", () => {
     ]);
     const failure = withWarning.stored.findIndex((row) => row["type"] === "error");
     expect(failure).toBeGreaterThan(withWarning.stored.indexOf(withWarning.warnings[0]!));
+    expect(withWarning.stored[failure]?.["error"]).toContain("thread/start refused");
     const rows = timelineEvents(
       { runDir: withWarning.result.runDir },
       withWarning.read.events,
@@ -693,6 +693,10 @@ describe("Codex native warnings received during an explicit Stop (#337)", () => 
       // the stopped attempt's tool-error verdict.
       expect(withWarnings.stored.some((row) => row["text"] === LATE_ANSWER)).toBe(true);
       expect(withWarnings.answer ?? "").not.toContain(LATE_ANSWER);
+      if (mode === "plan") {
+        expect(withWarnings.plan ?? "").not.toContain(LATE_ANSWER);
+        expect(without.plan ?? "").not.toContain(LATE_ANSWER);
+      }
       expect(withWarnings.lateLive.filter((row) => row["text"] === LATE_ANSWER)).toEqual([]);
       expect(withWarnings.stored.some((row) => row["type"] === "tool_result")).toBe(true);
       expect(withWarnings.attempt.tool_errors_total).toBe(0);

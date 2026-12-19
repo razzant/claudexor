@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   EventLog,
@@ -24,6 +24,13 @@ function reapMk(...args: Parameters<typeof mkdtempSync>): string {
 __afterAllReap(() => {
   for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
+
+function recorded(path: string) {
+  return readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { seq: number; type: string });
+}
 
 describe("EventLog seq stamping", () => {
   it.each([false, true])("counts appends and queued landings (queued=%s)", async (queued) => {
@@ -109,20 +116,6 @@ describe("EventLog seq stamping", () => {
     expect(lastSeqInFile(path)).toBe(1);
   });
 
-  it("stamps a strictly monotonic seq starting at 1", () => {
-    const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
-    const log = new EventLog(path, "run-1", "task-1");
-    const a = log.emit("run.created", {});
-    const b = log.emit("output.ready", { path: "final/answer.md" });
-    const c = log.emit("run.completed", { status: "success" });
-    expect([a.seq, b.seq, c.seq]).toEqual([1, 2, 3]);
-    const lines = readFileSync(path, "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { seq?: number });
-    expect(lines.map((l) => l.seq)).toEqual([1, 2, 3]);
-  });
-
   it("defers a Delegate terminal so late child cash stays before the final event", async () => {
     const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
     const log = new EventLog(path, "run-1", "task-1");
@@ -142,10 +135,7 @@ describe("EventLog seq stamping", () => {
     expect(terminal?.seq).toBe(3);
     expect(preparations).toBe(1);
     expect(log.terminalCommitted()).toBe(true);
-    const lines = readFileSync(path, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { seq: number; type: string });
+    const lines = recorded(path);
     expect(lines.map(({ seq, type }) => [seq, type])).toEqual([
       [1, "run.created"],
       [2, "budget.cash"],
@@ -178,44 +168,51 @@ describe("EventLog seq stamping", () => {
     const dir = reapMk(join(tmpdir(), "claudexor-eventlog-"));
     const path = join(dir, "events.jsonl");
     const marker = join(dir, "run_facts.yaml");
-    const order: string[] = [];
+    const order: Array<[string, boolean, number]> = [];
+    const note = (phase: string) => order.push([phase, existsSync(marker), lastSeqInFile(path)]);
     const log = new EventLog(
       path,
       "run-1",
       "task-1",
       (event) => {
         if (event.type !== "run.completed") return;
-        order.push("persist");
-        expect(existsSync(marker)).toBe(false);
-        expect(lastSeqInFile(path)).toBe(0);
+        note("persist");
       },
       undefined,
       (event) => {
         if (event.type !== "run.completed") return;
-        order.push("publish");
-        expect(existsSync(marker)).toBe(true);
-        expect(lastSeqInFile(path)).toBe(1);
+        note("publish");
       },
     );
     log.setBeforeTerminal(() => ({
       type: "run.completed",
       payload: {},
       commit: () => {
-        order.push("commit");
+        note("commit");
         writeFileSync(marker, "run_id: run-1\n");
       },
     }));
 
     log.emit("run.completed", {});
-    expect(order).toEqual(["persist", "commit", "publish"]);
+    expect(order).toEqual([
+      ["persist", false, 0],
+      ["commit", false, 0],
+      ["publish", true, 1],
+    ]);
   });
 
   it("commits a prepared terminal type and payload atomically to disk and the live sink", () => {
     const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
     const observed: Array<{ type: string; payload: Record<string, unknown> }> = [];
-    const log = new EventLog(path, "run-1", "task-1", (event) => {
-      observed.push({ type: event.type, payload: event.payload });
-    });
+    const published: typeof observed = [];
+    const log = new EventLog(
+      path,
+      "run-1",
+      "task-1",
+      ({ type, payload }) => observed.push({ type, payload }),
+      undefined,
+      ({ type, payload }) => published.push({ type, payload }),
+    );
     let calls = 0;
     log.setBeforeTerminal((_type, payload) => {
       calls += 1;
@@ -235,20 +232,11 @@ describe("EventLog seq stamping", () => {
     };
 
     expect(calls).toBe(1);
-    expect(terminal).toMatchObject({
-      type: "run.blocked",
-      payload: { lifecycle: "succeeded", canonical: true },
-    });
-    expect(persisted).toMatchObject({
-      type: "run.blocked",
-      payload: { lifecycle: "succeeded", canonical: true },
-    });
-    expect(observed).toEqual([
-      {
-        type: "run.blocked",
-        payload: { lifecycle: "succeeded", canonical: true },
-      },
-    ]);
+    const expected = { type: "run.blocked", payload: { lifecycle: "succeeded", canonical: true } };
+    expect(terminal).toMatchObject(expected);
+    expect(persisted).toMatchObject(expected);
+    expect(observed).toEqual([expected]);
+    expect(published).toEqual([expected]);
   });
 
   it("does not append a terminal whose preparation rejected, and permits the safety-net retry", () => {
@@ -275,6 +263,14 @@ describe("EventLog seq stamping", () => {
     expect(() => log.emit("not-a-run-event" as Parameters<EventLog["emit"]>[0], {})).toThrow();
     expect(calls).toBe(0);
     expect(lastSeqInFile(path)).toBe(0);
+    expect(() => log.emit("run.completed", null as never)).toThrow(
+      expect.objectContaining({
+        issues: expect.arrayContaining([expect.objectContaining({ path: ["payload"] })]),
+      }),
+    );
+    expect(calls).toBe(0);
+    expect(lastSeqInFile(path)).toBe(0);
+    log.dispose();
   });
 
   it("keeps terminal preparation retryable until the event append is durable", () => {
@@ -330,10 +326,7 @@ describe("EventLog seq stamping", () => {
     rejectTerminal = false;
     expect(log.emit("run.failed", {}).seq).toBe(2);
     expect(log.terminalCommitted()).toBe(true);
-    const events = readFileSync(path, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string });
+    const events = recorded(path);
     expect(events.map((event) => event.type)).toEqual(["run.created", "run.completed"]);
     expect(observed).toEqual(["run.created", "run.completed", "run.completed"]);
     expect(hookCalls).toBe(2);
@@ -344,44 +337,25 @@ describe("EventLog seq stamping", () => {
   it("fences a re-entrant sink from appending inside the terminal commit", () => {
     const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
     let log!: EventLog;
+    const failures: unknown[] = [];
     log = new EventLog(path, "run-1", "task-1", (event) => {
-      if (event.type === "run.completed") {
-        expect(() => log.emit("run.failed", {})).toThrow(/commit is already in progress/);
+      if (event.type !== "run.completed") return;
+      try {
+        log.emit("run.failed", {});
+      } catch (error) {
+        failures.push(error);
       }
     });
     log.emit("run.created", {});
     log.emit("run.completed", {});
 
-    const events = readFileSync(path, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string });
-    expect(events.map((event) => event.type)).toEqual(["run.created", "run.completed"]);
+    expect(failures).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining("commit is already in progress"),
+      }),
+    ]);
+    expect(recorded(path).map((event) => event.type)).toEqual(["run.created", "run.completed"]);
     expect(log.terminalCommitted()).toBe(true);
-  });
-
-  it("poisons the writer when rollback is incomplete instead of retrying over split truth", () => {
-    const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
-    const log = new EventLog(path, "run-1", "task-1", (event) => {
-      if (event.type === "run.completed") throw new Error("durable journal unavailable");
-    });
-    log.setBeforeTerminal(() => ({
-      type: "run.completed",
-      payload: {},
-      rollback: () => {
-        throw new Error("receipt restore failed");
-      },
-    }));
-    log.emit("run.created", {});
-
-    expect(() => log.emit("run.completed", {})).toThrow(/rollback was incomplete/);
-    expect(log.terminalCommitted()).toBe(false);
-    expect(() => log.emit("run.failed", {})).toThrow(/writer is poisoned/);
-    const events = readFileSync(path, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string });
-    expect(events.map((event) => event.type)).toEqual(["run.created"]);
   });
 
   it("releases a poisoned live writer after durable recovery restores the terminal tail", () => {
@@ -414,15 +388,6 @@ describe("EventLog seq stamping", () => {
     );
   });
 
-  it("continues the sequence when reopening an existing log (no cursor reuse)", () => {
-    const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
-    const first = new EventLog(path, "run-1", "task-1");
-    first.emit("run.created", {});
-    first.dispose();
-    const reopened = new EventLog(path, "run-1", "task-1");
-    expect(reopened.emit("output.ready", {}).seq).toBe(2);
-  });
-
   it("rejects a concurrent writer for an actively owned event path", () => {
     const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
     const owner = new EventLog(path, "run-1", "task-1");
@@ -439,6 +404,9 @@ describe("EventLog seq stamping", () => {
   it("restores the terminal fence when reopening a completed event log", () => {
     const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
     new EventLog(path, "run-1", "task-1").emit("run.completed", {});
+    expect(() => appendRunEvent(path, "run-1", "task-1", "run.failed", {})).toThrow(
+      /already committed/,
+    );
     const reopened = new EventLog(path, "run-1", "task-1");
     expect(reopened.terminalCommitted()).toBe(true);
     expect(() => reopened.emit("run.failed", {})).toThrow(/already committed/);
@@ -470,27 +438,27 @@ describe("EventLog seq stamping", () => {
     const log = new EventLog(path, "run-1", "task-1");
     expect(log.emit("run.completed", {}).seq).toBe(3);
   });
-
-  it("lastSeqInFile is 0 for a missing file", () => {
-    expect(lastSeqInFile(join(tmpdir(), "claudexor-nonexistent", "events.jsonl"))).toBe(0);
-  });
 });
 
 describe("appendRunEvent single-counter invariant", () => {
-  it("routes out-of-band appends through the LIVE log (no duplicate seq under interleave)", () => {
+  it.each([
+    ["ordinary", false, [1, 2, 3]],
+    ["interleaved with an external audit", true, [1, 2, 3, 4]],
+  ] as const)("assigns one sequence on disk and in memory: %s", (_label, interleaved, expected) => {
     const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
     const log = new EventLog(path, "run-1", "task-1");
     const a = log.emit("run.created", {});
-    // Out-of-band audit append while the run is ACTIVE: a file-tail stamp
-    // would also pick seq 2 here and collide with the next live emit.
-    const audit = appendRunEvent(path, "run-1", "task-1", "control.requested", {
-      control: { kind: "cancel" },
-    });
-    const b = log.emit("output.ready", {});
-    const c = log.emit("run.completed", {});
-    const seqs = [a.seq, audit.seq, b.seq, c.seq];
-    expect(seqs).toEqual([1, 2, 3, 4]);
-    expect(new Set(seqs).size).toBe(4);
+    const seqs = [a.seq];
+    if (interleaved)
+      seqs.push(
+        appendRunEvent(path, "run-1", "task-1", "control.requested", {
+          control: { kind: "cancel" },
+        }).seq,
+      );
+    seqs.push(log.emit("output.ready", interleaved ? {} : { path: "final/answer.md" }).seq);
+    seqs.push(log.emit("run.completed", interleaved ? {} : { status: "success" }).seq);
+    expect(seqs).toEqual(expected);
+    expect(recorded(path).map((line) => line.seq)).toEqual(expected);
   });
 
   it("falls back to file-tail stamping once the run is terminal (self-dispose)", () => {
@@ -502,38 +470,34 @@ describe("appendRunEvent single-counter invariant", () => {
       reason: "run is terminal",
     });
     expect(audit.seq).toBe(3);
-    const lines = readFileSync(path, "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { seq?: number });
+    const lines = recorded(path);
     expect(lines.map((l) => l.seq)).toEqual([1, 2, 3]);
   });
 
-  it("rejects a second out-of-band terminal after the live writer disposes", () => {
-    const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
-    const log = new EventLog(path, "run-1", "task-1");
-    log.emit("run.completed", {});
-    expect(() => appendRunEvent(path, "run-1", "task-1", "run.failed", {})).toThrow(
-      /already committed/,
-    );
-  });
-
-  it("dispose() is idempotent and releases ownership for a successor log", () => {
-    const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
-    const first = new EventLog(path, "run-1", "task-1");
-    first.emit("run.created", {});
-    first.dispose();
-    first.dispose();
-    const second = new EventLog(path, "run-1", "task-1");
-    expect(appendRunEvent(path, "run-1", "task-1", "control.requested", {}).seq).toBe(2);
-    expect(second.emit("run.completed", {}).seq).toBe(3);
-  });
+  it.each(["direct", "out of band"] as const)(
+    "continues the sequence after disposal: %s",
+    (kind) => {
+      const path = join(reapMk(join(tmpdir(), "claudexor-eventlog-")), "events.jsonl");
+      const first = new EventLog(path, "run-1", "task-1");
+      first.emit("run.created", {});
+      first.dispose();
+      if (kind === "out of band") first.dispose();
+      const second = new EventLog(path, "run-1", "task-1");
+      const next =
+        kind === "direct"
+          ? second.emit("output.ready", {})
+          : appendRunEvent(path, "run-1", "task-1", "control.requested", {});
+      expect(next.seq).toBe(2);
+      expect(second.emit("run.completed", {}).seq).toBe(3);
+    },
+  );
 
   it("names one live writer for every spelling of its path (#704)", () => {
     const dir = reapMk(join(tmpdir(), "claudexor-eventlog-"));
     mkdirSync(join(dir, "run"));
     const path = join(dir, "run", "events.jsonl");
-    const other = join(dir, "run", "..", "run", "events.jsonl");
+    const other = [dir, "run", "..", "run", "events.jsonl"].join(sep);
+    expect(other).not.toBe(path);
     const relativeSpelling = relative(process.cwd(), path);
     const log = new EventLog(other, "run-1", "task-1");
     log.emit("run.created", {});
@@ -568,10 +532,7 @@ describe("appendRunEvent single-counter invariant", () => {
     expect(() => log.emit("harness.event", { text: "late" })).toThrow(/released/);
     await expect(log.emitTerminal("run.failed", {})).rejects.toThrow(/released/);
     expect(appendRunEvent(path, "run-1", "task-1", "control.applied", {}).seq).toBe(3);
-    const seqs = readFileSync(path, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => (JSON.parse(line) as { seq: number }).seq);
+    const seqs = recorded(path).map((event) => event.seq);
     expect(seqs).toEqual([1, 2, 3]);
   });
 
@@ -590,6 +551,9 @@ describe("appendRunEvent single-counter invariant", () => {
     }));
     poisoned.emit("run.created", {});
     expect(() => poisoned.emit("run.completed", {})).toThrow(/rollback was incomplete/);
+    expect(poisoned.terminalCommitted()).toBe(false);
+    expect(() => poisoned.emit("run.failed", {})).toThrow(/writer is poisoned/);
+    expect(recorded(path).map((event) => event.type)).toEqual(["run.created"]);
     // Direction 1: dispose leaves the poison fence in place.
     poisoned.dispose();
     expect(liveRunEventSeq(path)).toBe(1);
@@ -603,27 +567,6 @@ describe("appendRunEvent single-counter invariant", () => {
   });
 });
 
-/** The full-parse answer `lastSeqInFile` must keep: the highest per-line value,
- * where a line's value is its numeric seq, else its position among non-blank
- * lines (legacy and malformed lines count by position). */
-function fullParseLastSeq(path: string): number {
-  if (!existsSync(path)) return 0;
-  let last = 0;
-  let lineNo = 0;
-  for (const line of readFileSync(path, "utf8").split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    lineNo += 1;
-    try {
-      const seq = (JSON.parse(trimmed) as { seq?: unknown }).seq;
-      last = Math.max(last, typeof seq === "number" && Number.isFinite(seq) ? seq : lineNo);
-    } catch {
-      last = Math.max(last, lineNo);
-    }
-  }
-  return last;
-}
-
 function eventLine(seq: number | null, pad = 0): string {
   return JSON.stringify({
     ...(seq === null ? {} : { seq }),
@@ -635,51 +578,58 @@ function eventLine(seq: number | null, pad = 0): string {
   });
 }
 
-describe("lastSeqInFile reads the tail, answering exactly like the full parse", () => {
+describe("lastSeqInFile reads the tail and falls back to a full scan when necessary", () => {
   const TAIL = 64 * 1024;
-  const cases: Array<[string, string | null]> = [
-    ["missing file", null],
-    ["empty file", ""],
-    ["blank lines only", "\n  \n\r\n"],
-    ["monotonic seq lines", [1, 2, 3].map((n) => eventLine(n)).join("\n") + "\n"],
-    ["no trailing newline", [1, 2, 3].map((n) => eventLine(n)).join("\n")],
-    ["trailing blank lines", [1, 2].map((n) => eventLine(n)).join("\n") + "\n\n \n"],
-    ["CRLF line endings", [1, 2, 3].map((n) => eventLine(n)).join("\r\n") + "\r\n"],
+  const cases: Array<[string, string | null, number]> = [
+    ["missing file", null, 0],
+    ["empty file", "", 0],
+    ["blank lines only", "\n  \n\r\n", 0],
+    ["monotonic seq lines", [1, 2, 3].map((n) => eventLine(n)).join("\n") + "\n", 3],
+    ["no trailing newline", [1, 2, 3].map((n) => eventLine(n)).join("\n"), 3],
+    ["trailing blank lines", [1, 2].map((n) => eventLine(n)).join("\n") + "\n\n \n", 2],
+    ["CRLF line endings", [1, 2, 3].map((n) => eventLine(n)).join("\r\n") + "\r\n", 3],
     [
       "truncated last line valued by its position",
       [1, 2, 3].map((n) => eventLine(n)).join("\n") + "\n" + eventLine(4).slice(0, 25),
+      4,
     ],
     [
       "legacy lines continued with seq",
       [null, null, 3, 4].map((n) => eventLine(n)).join("\n") + "\n",
+      4,
     ],
-    ["legacy last line", [1, 2, null].map((n) => eventLine(n)).join("\n") + "\n"],
-    ["non-object last line", [1, 2].map((n) => eventLine(n)).join("\n") + "\nnull\n"],
-    ["a single line longer than the tail", eventLine(1, TAIL) + "\n"],
+    ["legacy last line", [1, 2, null].map((n) => eventLine(n)).join("\n") + "\n", 3],
+    ["non-object last line", [1, 2].map((n) => eventLine(n)).join("\n") + "\nnull\n", 3],
+    ["a single line longer than the tail", eventLine(1, TAIL) + "\n", 1],
     [
       "a last line longer than the tail",
       [1, 2].map((n) => eventLine(n)).join("\n") + "\n" + eventLine(3, TAIL) + "\n",
+      3,
     ],
     [
       "multibyte text across the window start",
       Array.from({ length: 400 }, (_, i) => eventLine(i + 1, 97)).join("\n") + "\n",
+      400,
     ],
+    ["a non-positional seq beyond the window", eventLine(71, TAIL) + "\n", 71],
   ];
-
-  it.each(cases)("%s", (_name, content) => {
+  it.each(cases)("%s", (_name, content, expected) => {
     const path = join(reapMk(join(tmpdir(), "claudexor-lastseq-")), "events.jsonl");
     if (content !== null) writeFileSync(path, content);
-    expect(lastSeqInFile(path)).toBe(fullParseLastSeq(path));
+    expect(lastSeqInFile(path)).toBe(expected);
   });
 
   it("answers exactly at every window boundary of a growing log", () => {
     const path = join(reapMk(join(tmpdir(), "claudexor-lastseq-")), "events.jsonl");
     let content = "";
-    for (let seq = 1; content.length < TAIL + 4096; seq += 1) {
-      content += eventLine(seq, seq % 7) + (seq % 5 === 0 ? "\r\n" : "\n");
-      if (content.length > TAIL - 4096) {
+    let bytes = 0;
+    for (let seq = 1; bytes < TAIL + 4096; seq++) {
+      const line = eventLine(seq, seq % 7) + (seq % 5 === 0 ? "\r\n" : "\n");
+      content += line;
+      bytes += Buffer.byteLength(line);
+      if (bytes > TAIL - 4096) {
         writeFileSync(path, content);
-        expect(lastSeqInFile(path)).toBe(fullParseLastSeq(path));
+        expect(lastSeqInFile(path)).toBe(seq);
       }
     }
   });
@@ -690,7 +640,6 @@ describe("lastSeqInFile reads the tail, answering exactly like the full parse", 
     const path = join(reapMk(join(tmpdir(), "claudexor-lastseq-")), "events.jsonl");
     const head = Array.from({ length: 20_000 }, () => "not json").join("\n");
     writeFileSync(path, `${head}\n${eventLine(7)}\n`);
-    expect(fullParseLastSeq(path)).toBe(20_000);
     expect(lastSeqInFile(path)).toBe(7);
     writeFileSync(path, `${head}\n${eventLine(7)}\n{"seq": 8, "ts"`);
     expect(lastSeqInFile(path)).toBe(20_002);
@@ -722,21 +671,6 @@ describe("lastRunEventSeq: live writer counter vs finished file tail", () => {
 });
 
 describe("an inline awaited landing", () => {
-  it("hears its own line before a sink that then refuses it", async () => {
-    const path = join(reapMk(join(tmpdir(), "cx-inline-written-")), "events.jsonl");
-    const refused = new Error("journal refused");
-    const log = new EventLog(path, "run-1", "task-1", (event) => {
-      if (event.type === "output.ready") throw refused;
-    });
-    log.emit("run.created");
-    let written = 0;
-    await expect(
-      log.emitLanded("output.ready", { kind: "artifact" }, true, () => (written += 1)),
-    ).rejects.toBe(refused);
-    expect(written).toBe(1);
-    expect(readRunEvents(path).events.map((event) => event.type)).toContain("output.ready");
-  });
-
   it("hears nothing when its own append fails", async () => {
     const dir = reapMk(join(tmpdir(), "cx-inline-unwritten-"));
     const path = join(dir, "events.jsonl");

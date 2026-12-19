@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "vitest";
+import { publishedPid, startOf } from "../../packages/core/src/test-support/process-fixtures.ts";
 
 const helper = fileURLToPath(new URL("../../apps/macos/scripts/boot-smoke.sh", import.meta.url));
 const builder = fileURLToPath(new URL("../../apps/macos/scripts/build-app.sh", import.meta.url));
@@ -96,6 +97,12 @@ function events(f, name) {
     .filter(Boolean)
     .map((line) => JSON.parse(line))
     .filter((event) => event.event === name);
+}
+
+// Only proven absence counts as an exit. A failed ps query is inconclusive.
+function expectReaped(child) {
+  const pid = publishedPid(String(child.pid), "boot smoke");
+  expect(startOf(pid)).toBe("gone");
 }
 
 // Identity check before any signal: the pid must still run this fixture's stub.
@@ -195,7 +202,7 @@ function expectScrubbedBoot(f, result) {
   expect(child.root).toBe(join(child.env.HOME, ".claudexor", "v3"));
   // Darwin's sun_path holds 104 bytes.
   expect(Buffer.byteLength(child.socket)).toBeLessThan(100);
-  expect(stubAlive(child.pid, f.entry)).toBe(false);
+  expectReaped(child);
   expect(existsSync(child.env.HOME)).toBe(false);
   return child;
 }
@@ -281,7 +288,7 @@ shellTest(
     expect(result.stderr).toContain("did not exit within 10 s of SIGTERM and was killed");
     expect(events(f, "ignored-term")).toHaveLength(1);
     const [child] = events(f, "start");
-    expect(stubAlive(child.pid, f.entry)).toBe(false);
+    expectReaped(child);
     expect(existsSync(child.env.HOME)).toBe(false);
   },
   45_000,
@@ -289,7 +296,38 @@ shellTest(
 
 test("build-app.sh boots the packaged node and daemon entry only through this helper", () => {
   const source = readFileSync(builder, "utf8");
-  const call = 'bash "$HERE/boot-smoke.sh" "$APP/Contents/Resources/node" "$ENGINE_JS"';
-  expect(source.split(call)).toHaveLength(2);
+  const calls = source.match(/^[ \t]*bash [^\n]*\/boot-smoke\.sh"[^\n]*/gm) ?? [];
+  expect(calls).toHaveLength(1);
   expect(source).not.toContain("control-api.json");
+  const daemon = source.match(
+    /^[ \t]*(\w+)="\$APP\/Contents\/Resources\/claudexord\.bundle\.cjs"$/m,
+  );
+  expect(daemon).not.toBeNull();
+  if (!existsSync("/bin/bash")) {
+    expect(calls[0].trim()).toBe(
+      `bash "$HERE/boot-smoke.sh" "$APP/Contents/Resources/node" "$${daemon[1]}"`,
+    );
+    return;
+  }
+
+  // Run the builder's boot block with an observing helper. A failed smoke
+  // must stop packaging even when every input path contains spaces.
+  const here = mkdtempSync(join(tmpdir(), "builder scripts "));
+  cleanups.push(() => rmSync(here, { recursive: true, force: true }));
+  writeFileSync(join(here, "boot-smoke.sh"), 'printf "%s\\n" "$@" >> "$HERE/argv"\nexit 73\n');
+  const app = join(here, "Local Build.app");
+  const start = source.indexOf('echo "==> Bundle boot smoke"');
+  const end = source.indexOf('echo "==> Closure-buildability', start);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  const result = spawnSync("/bin/bash", ["-ec", `${daemon[0]}\n${source.slice(start, end)}\n:`], {
+    cwd: here,
+    env: { HERE: here, APP: app, HOME: here, PATH: "/usr/bin:/bin" },
+    encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(73);
+  expect(readFileSync(join(here, "argv"), "utf8").trimEnd().split("\n")).toEqual([
+    join(app, "Contents/Resources/node"),
+    join(app, "Contents/Resources/claudexord.bundle.cjs"),
+  ]);
 });

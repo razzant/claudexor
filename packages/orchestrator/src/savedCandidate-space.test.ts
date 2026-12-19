@@ -20,6 +20,7 @@ let cleanupFails = false;
 let removeFails = false;
 let recordFull = false;
 const recordWrites: string[] = [];
+const cleanupAttempts: string[] = [];
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
@@ -30,8 +31,10 @@ vi.mock("node:fs", async (original) => {
       return fs.mkdtempSync(...args);
     },
     rmSync: (...args: Parameters<typeof fs.rmSync>) => {
-      if (cleanupFails && String(args[0]).endsWith("prior.txt"))
+      if (cleanupFails && String(args[0]).endsWith("prior.txt")) {
+        cleanupAttempts.push(String(args[0]));
         throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+      }
       return fs.rmSync(...args);
     },
     statfsSync: (...args: Parameters<typeof fs.statfsSync>) => {
@@ -69,6 +72,7 @@ afterEach(() => {
   removeFails = false;
   recordFull = false;
   recordWrites.splice(0);
+  cleanupAttempts.splice(0);
   if (configDir === undefined) delete process.env["CLAUDEXOR_CONFIG_DIR"];
   else process.env["CLAUDEXOR_CONFIG_DIR"] = configDir;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -138,22 +142,6 @@ describe("a saved-file copy on a full disk", () => {
     }
   });
 
-  it("gives review each unavailable file with its cause", async () => {
-    const f = await unrenderedRun();
-    savedCopyFull = true;
-
-    const copy = await materializeUnrenderedCandidate(
-      f.run,
-      join(f.runDir, "a01-saved-files"),
-      f.repo,
-    );
-    try {
-      expect(copy!.unavailable).toEqual([{ path: "big.txt", reason: "space_insufficient" }]);
-    } finally {
-      await copy!.dispose();
-    }
-  });
-
   // #535 R15: the leftover is no file of the result, so it is not named as one; the copy
   // is a failed one, which no reader reads, and synthesis gets no directory for it.
   it("gives synthesis and review the typed cause, and no directory, when the directory cannot be emptied", async () => {
@@ -177,54 +165,42 @@ describe("a saved-file copy on a full disk", () => {
       expect(input.content).toContain(JSON.stringify(unavailable));
       expect(input.content).toContain("their content is unknown");
       expect(input.content).not.toContain(dir);
-      expect(existsSync(join(dir, "prior.txt"))).toBe(true);
+      expect(cleanupAttempts).toContain(join(dir, "prior.txt"));
+      expect(readFileSync(join(dir, "prior.txt"), "utf8")).toBe("prior\n");
     } finally {
       cleanupFails = false;
       await copy!.dispose();
     }
   });
 
-  it("stays, recorded beside it, when it cannot be removed afterwards; dispose never throws", async () => {
-    const f = await unrenderedRun();
-    const dir = join(f.runDir, "a01-saved-files");
-    allocFails = true;
-    const copy = await materializeUnrenderedCandidate(f.run, dir, f.repo);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "prior.txt"), "prior\n");
-    removeFails = true;
-
-    await copy!.dispose();
-
-    expect(existsSync(join(dir, "prior.txt"))).toBe(true);
-    const record = JSON.parse(readFileSync(`${dir}.cleanup-error.json`, "utf8"));
-    expect(record).toMatchObject({ saved_copy_cleanup: "failed", dir });
-    expect(record.error).toContain("EIO");
-    removeFails = false;
-    await copy!.dispose();
-    expect(existsSync(dir)).toBe(false);
-  });
-
-  it("stays with its cleanup unconfirmed and no record when even the record cannot be written; dispose never throws", async () => {
-    const f = await unrenderedRun();
-    const dir = join(f.runDir, "a01-saved-files");
-    allocFails = true;
-    const copy = await materializeUnrenderedCandidate(f.run, dir, f.repo);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "prior.txt"), "prior\n");
-    removeFails = true;
-    recordFull = true;
-
-    await expect(copy!.dispose()).resolves.toBeUndefined();
-
-    // The record was attempted and refused: the leftover stays, and nothing claims more.
-    expect(recordWrites).toEqual([`${dir}.cleanup-error.json`]);
-    expect(existsSync(join(dir, "prior.txt"))).toBe(true);
-    expect(existsSync(`${dir}.cleanup-error.json`)).toBe(false);
-    removeFails = false;
-    recordFull = false;
-    await copy!.dispose();
-    expect(existsSync(dir)).toBe(false);
-  });
+  it.each([false, true])(
+    "dispose leaves the failed copy after EIO and retries cleanup (record full: %s)",
+    async (full) => {
+      const f = await unrenderedRun();
+      const dir = join(f.runDir, "a01-saved-files");
+      allocFails = true;
+      const copy = await materializeUnrenderedCandidate(f.run, dir, f.repo);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "prior.txt"), "prior\n");
+      removeFails = true;
+      recordFull = full;
+      await expect(copy!.dispose()).resolves.toBeUndefined();
+      const recordPath = `${dir}.cleanup-error.json`;
+      expect(existsSync(join(dir, "prior.txt"))).toBe(true);
+      if (full) {
+        expect(recordWrites).toEqual([recordPath]);
+        expect(existsSync(recordPath)).toBe(false);
+      } else {
+        const record = JSON.parse(readFileSync(recordPath, "utf8"));
+        expect(record).toMatchObject({ saved_copy_cleanup: "failed", dir });
+        expect(record.error).toContain("EIO");
+      }
+      removeFails = false;
+      recordFull = false;
+      await copy!.dispose();
+      expect(existsSync(dir)).toBe(false);
+    },
+  );
 
   it("copies the file when it fits (the control)", async () => {
     const f = await unrenderedRun();
@@ -235,6 +211,8 @@ describe("a saved-file copy on a full disk", () => {
     );
     try {
       expect(copy!.unavailable).toEqual([]);
+      expect(copy!.failed).toBe(false);
+      expect(readFileSync(join(copy!.dir, "big.txt"), "utf8")).toBe("x".repeat(64 * 1024));
     } finally {
       await copy!.dispose();
     }

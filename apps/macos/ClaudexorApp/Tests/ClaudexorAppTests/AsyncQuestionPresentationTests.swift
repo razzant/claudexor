@@ -114,20 +114,6 @@ import Testing
         #expect(RunFacts.headerPrimary(task).isEmpty)
     }
 
-    /// Async-only questions raise no chip of their own, but they never hide a
-    /// louder fact: a failure-shaped terminal or unfinished work keeps its chip.
-    @Test func asyncQuestionsNeverHideAnotherAttentionState() {
-        #expect(TurnPresentation.attention(
-            phase: .running, reason: nil, reviewNeedsDecision: false, waitingOnUser: true,
-            asyncQuestionsOnly: true, unfinishedWork: nil) == nil)
-        #expect(TurnPresentation.attention(
-            phase: .running, reason: nil, reviewNeedsDecision: false, waitingOnUser: true,
-            asyncQuestionsOnly: true, unfinishedWork: "Incomplete")?.text == "Incomplete")
-        #expect(TurnPresentation.attention(
-            phase: .failed, reason: nil, reviewNeedsDecision: false, waitingOnUser: true,
-            asyncQuestionsOnly: true, unfinishedWork: nil)?.tone == .failure)
-    }
-
     @Test func cardCopySaysTheAgentKeepsWorkingAndNothingIsSentOnExpiry() throws {
         #expect(InteractionCard.title(delivery: .blocking) == "Needs your answer")
         #expect(InteractionCard.title(delivery: .async) == "The agent keeps working while you answer")
@@ -139,6 +125,7 @@ import Testing
         #expect(InteractionExpiryPresentation.label(timeoutAt: soon, delivery: .async, now: now) == "closes soon")
         #expect(InteractionExpiryPresentation.label(timeoutAt: inFive, now: now) == "auto-declines in 5 min")
         #expect(InteractionExpiryPresentation.label(timeoutAt: nil, delivery: .async) == "No automatic expiry")
+        #expect(InteractionExpiryPresentation.label(timeoutAt: nil) == "No automatic expiry")
 
         let asyncDeadline = InteractionExpiryPresentation.help(timeoutAt: inFive, delivery: .async)
         #expect(asyncDeadline.contains("nothing is sent to the agent"))
@@ -191,10 +178,15 @@ import Testing
         for delivery in ["async", "blocking"] {
             let model = AppModel(requestNotificationAuthorization: false)
             model.liveTasks = [Self.runningTask("run-end")]
+            let idle = model.liveTasks[0]
+            #expect(idle.openQuestions.isEmpty && !idle.waitingOnUser && !idle.awaitingAnswer)
             model.apply(Self.requested("int-1", delivery: delivery, seq: 1), to: "run-end")
             var task = model.liveTasks[0]
             // Control: while the run is live the question is open.
-            #expect(task.openQuestions.count == 1 && task.awaitingAnswer)
+            #expect(task.waitingOnUser && task.awaitingAnswer)
+            #expect(task.openQuestions.map(\.interactionId) == ["int-1"])
+            #expect(task.openQuestions.first?.questions.map(\.question) == ["Which store?"])
+            #expect(task.openQuestions.first?.questions.first?.options.map(\.label) == ["SQLite"])
             #expect(Self.questionFacts(task).count == 1)
 
             model.apply(Self.completed("succeeded", seq: 2), to: "run-end")
@@ -214,7 +206,7 @@ import Testing
     /// A summary or history row of a finished run may still carry the question
     /// flags; the terminal outranks them. Unknown is not terminal: a lost stream
     /// may still hold its question.
-    @Test func finishedRowFlagsRaiseNoQuestionState() {
+    @Test func finishedRowFlagsRaiseNoQuestionState() throws {
         var task = Self.runningTask("run-row")
         task.waitingOnUser = true
         for (phase, flag) in [(RunPhase.succeeded, true), (.succeeded, false), (.failed, false), (.cancelled, false)] {
@@ -227,6 +219,17 @@ import Testing
         task.phase = .unknown
         task.serverAsyncQuestionsOnly = false
         #expect(task.blockingQuestionPending)
+
+        // An async question cannot displace the row's own failure or unfinished work.
+        task.serverAsyncQuestionsOnly = true
+        #expect(task.asyncQuestionsOnly)
+        #expect(TurnPresentation.attention(for: task) == .init(text: "Unknown", tone: .failure))
+        task.phase = .failed
+        #expect(TurnPresentation.attention(for: task) == .init(text: "Failed", tone: .failure))
+        task.phase = .succeeded
+        task.outcomeFacts = try ProducerWire.decode(RunOutcomeFacts.self,
+            ProducerWire.value("outcome-facts-work-veto-review-blocked"))
+        #expect(TurnPresentation.attention(for: task) == .init(text: "Incomplete", tone: .warning))
     }
 
     /// The expiry label changes words at each minute boundary and at the deadline.
@@ -268,11 +271,11 @@ import Testing
     /// request per answer: nothing is resent.
     @Test func answerRefusalsReadAsPlainWords() async throws {
         defer { RefusingAnswerURLProtocol.reply = nil }
-        let model = AppModel(requestNotificationAuthorization: false)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [RefusingAnswerURLProtocol.self]
         let client = GatewayClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "test",
             session: URLSession(configuration: config))
+        let model = AppModel(client: client, requestNotificationAuthorization: false, loadPersistedState: false)
         let cases: [(Int, String, String)] = [
             (409, Self.problem(409, "request failed with status 409", context: #"{"accepted":false,"status":"already_resolved"}"#),
              "This question is already closed, so your answer was not sent."),
@@ -289,12 +292,14 @@ import Testing
         for (status, body, expected) in cases {
             RefusingAnswerURLProtocol.reply = (status, Data(body.utf8))
             RefusingAnswerURLProtocol.requests = 0
-            do {
-                _ = try await client.answerInteraction(runId: "r1", interactionId: "i1", answers: [])
-                Issue.record("HTTP \(status) must not read as delivered")
-            } catch {
-                #expect(model.answerFailureMessage(error) == expected)
+            await #expect(throws: GatewayError.http(status: status, body: body)) {
+                try await client.answerInteraction(runId: "r1", interactionId: "i1", answers: [])
             }
+            #expect(RefusingAnswerURLProtocol.requests == 1)
+
+            RefusingAnswerURLProtocol.requests = 0
+            let failure = await model.answerInteraction(runId: "r1", interactionId: "i1", answers: [])
+            #expect(failure == expected)
             #expect(RefusingAnswerURLProtocol.requests == 1)
         }
         #expect(model.answerFailureMessage(URLError(.networkConnectionLost)).hasPrefix("Delivery is unconfirmed"))

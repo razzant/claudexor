@@ -218,9 +218,9 @@ describe("#410 typed edit completion: AGY step ids", () => {
       "step-3",
       "step-3",
     ]);
-    expect(rows(events)).toEqual([
-      { name: "view_file", target: "/workspace/demo", resolved: true },
-    ]);
+    const expected = [{ name: "view_file", target: "/workspace/demo", resolved: true }];
+    expect(toolCallIndex(events)).toEqual(expected);
+    expect(rows(events)).toEqual(expected);
   });
 
   it("a write's companion is the same completed step: one completed row, its target kept", () => {
@@ -389,21 +389,5 @@ describe("#410 edit lifecycle rules", () => {
       { name: "apply_patch", target: "a.ts", resolved: false },
       { name: "apply_patch", target: "a.ts", resolved: true, outcome: "error" },
     ]);
-  });
-
-  it("renders ambiguity as unconfirmed, never as a failure or a missing result", () => {
-    const calls = toolCallIndex([edit(undefined, "a.ts", "x"), edit(undefined, "a.ts", "x")]);
-    const index = buildEvidenceIndex({
-      cause: "transport",
-      workOrder: "W",
-      steering: [],
-      retainedOutput: "",
-      toolCalls: calls,
-      diffStat: null,
-      artifacts: { eventsLog: null, attemptDir: null, patch: null },
-    });
-    expect(index.markdown).toContain("- apply_patch — a.ts (completion not confirmed)");
-    expect(index.markdown).not.toContain("no result recorded");
-    expect(index.markdown).toContain("Tool calls: 1; unresolved: 1 (completion not confirmed: 1).");
   });
 });

@@ -197,7 +197,11 @@ it("serves admission, inbox attention and control requests, then stops while a r
         post("/v2/handshake", { protocolMajor: 3, client: "worker-isolation" }),
       ]);
       expect(controls.map((response) => response.status)).toEqual([200, 200, 200]);
-      await Promise.all(controls.map((response) => response.arrayBuffer()));
+      expect(await Promise.all(controls.map((response) => response.json()))).toMatchObject([
+        { ok: true },
+        { ok: true, uptime_ms: 1 },
+        { compatible: true, protocolMajor: 3 },
+      ]);
       const admitted = await post("/v2/runs", {
         mode: "ask",
         prompt: "fixture",

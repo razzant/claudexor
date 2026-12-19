@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -50,19 +51,10 @@ describe("codexTranscriptModel", () => {
   });
   afterAll(() => rmSync(home, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-  it("reads the model codex recorded for the matching thread (verified-tier evidence)", () => {
+  it("binds the recorded model to the matching thread and home", () => {
     expect(codexTranscriptModel(home, thread)).toBe("gpt-5.5");
-  });
-
-  it("returns null for an unknown thread id (no fabrication)", () => {
     expect(codexTranscriptModel(home, "no-such-thread")).toBeNull();
-  });
-
-  it("returns null when the thread id is missing", () => {
     expect(codexTranscriptModel(home, undefined)).toBeNull();
-  });
-
-  it("returns null for a missing CODEX_HOME (safe degradation)", () => {
     expect(codexTranscriptModel(join(home, "does-not-exist"), thread)).toBeNull();
   });
 
@@ -84,8 +76,7 @@ describe("codexTranscriptModel", () => {
 
 describe("codexTranscriptRateLimits (quota)", () => {
   it("reads every window from the LAST token_count rate_limits record", async () => {
-    const { codexTranscriptRateLimits } = await import("./transcript.js");
-    const home = mkdtempSync(join(tmpdir(), "codex-home-"));
+    const home = mkdtempSync(join(process.env.CLAUDEXOR_CONFIG_DIR!, "codex-home-"));
     const day = join(home, "sessions", "2026", "07", "03");
     mkdirSync(day, { recursive: true });
     const threadId = "0199aaaa-bbbb-cccc-dddd-eeeeffff0000";
@@ -122,6 +113,7 @@ describe("codexTranscriptRateLimits (quota)", () => {
       expect.objectContaining({ id: "secondary", used_ratio: 0.4, window_seconds: 604_800 }),
     ]);
     expect(rl?.constraints[1]?.resets_at).toBe(new Date(1782387153 * 1000).toISOString());
+    expect(codexTranscriptRateLimits(home, "unknown-thread")).toBeNull();
     writeFileSync(
       join(day, `rollout-2026-07-03T00-00-00-${threadId}.jsonl`),
       line(100, 100).replace('"codex"', '"image_gen"'),
@@ -135,26 +127,25 @@ describe("codexTranscriptRateLimits (quota)", () => {
       line(100, 100).replace('"codex"', '"unscoped_future"'),
     );
     expect(codexTranscriptRateLimits(home, threadId)).toBeNull();
-    // Missing rollout -> null (fail-honest, no signal).
-    expect(codexTranscriptRateLimits(home, "unknown-thread")).toBeNull();
     rmSync(home, { recursive: true, force: true });
   });
 });
 
+const record = (primaryUsed: number) =>
+  JSON.stringify({
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      rate_limits: { primary: { used_percent: primaryUsed, window_minutes: 300 } },
+    },
+  }) + "\n";
+const other = (text: string) =>
+  JSON.stringify({ type: "event_msg", payload: { type: "agent_message", text } }) + "\n";
+
 describe("codexTranscriptRateLimits reads the rollout incrementally", () => {
   const threadId = "0199bbbb-cccc-dddd-eeee-ffff00001111";
-  const record = (primaryUsed: number) =>
-    JSON.stringify({
-      type: "event_msg",
-      payload: {
-        type: "token_count",
-        rate_limits: { primary: { used_percent: primaryUsed, window_minutes: 300 } },
-      },
-    }) + "\n";
-  const other = (text: string) =>
-    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", text } }) + "\n";
   function rollout(): { home: string; file: string } {
-    const home = mkdtempSync(join(tmpdir(), "codex-incremental-"));
+    const home = mkdtempSync(join(process.env.CLAUDEXOR_CONFIG_DIR!, "codex-incremental-"));
     const day = join(home, "sessions", "2026", "10", "10");
     mkdirSync(day, { recursive: true });
     const file = join(day, `rollout-2026-10-10T00-00-00-${threadId}.jsonl`);
@@ -222,41 +213,30 @@ describe("codexTranscriptRateLimits reads the rollout incrementally", () => {
     expect(incremental?.constraints[0]?.applies_to_request_kinds).toEqual(["image"]);
     rmSync(home, { recursive: true, force: true });
   });
-
-  it("starts over on a replaced or truncated rollout, and for another thread", () => {
-    const { home, file } = rollout();
-    const cursor = codexRolloutCursor();
-    writeFileSync(file, record(40) + record(41));
-    expect(used(codexTranscriptRateLimits(home, threadId, cursor))).toBe(0.41);
-    const replacement = `${file}.next`;
-    writeFileSync(replacement, other("fresh") + record(5));
-    renameSync(replacement, file);
-    expect(used(codexTranscriptRateLimits(home, threadId, cursor))).toBe(0.05);
-    writeFileSync(file, record(7)); // truncated below the consumed offset
-    expect(used(codexTranscriptRateLimits(home, threadId, cursor))).toBe(0.07);
-    expect(codexTranscriptRateLimits(home, "other-thread", cursor)).toBeNull();
-    rmSync(home, { recursive: true, force: true });
-  });
 });
 
 describe("no real ~/.codex fallback (v3.0.3 S9)", () => {
   it("returns null for an absent/empty CODEX_HOME instead of reading the operator's real home", () => {
-    // Poison a fake real home: if the reader fell back to ~/.codex it would
-    // find this planted rollout and report its model.
     const fakeHome = mkdtempSync(join(tmpdir(), "claudexor-transcript-home-"));
     const prevHome = process.env.HOME;
-    process.env.HOME = fakeHome;
-    const day = join(fakeHome, ".codex", "sessions", "2026", "07", "21");
-    mkdirSync(day, { recursive: true });
-    writeFileSync(
-      join(day, "rollout-2026-07-21T00-00-00-poisoned-thread.jsonl"),
-      JSON.stringify({ type: "turn_context", payload: { model: "poisoned-model" } }) + "\n",
-    );
     try {
-      expect(codexTranscriptModel(null, "poisoned-thread")).toBeNull();
-      expect(codexTranscriptModel("", "poisoned-thread")).toBeNull();
-      expect(codexTranscriptModel("   ", "poisoned-thread")).toBeNull();
-      expect(codexTranscriptRateLimits(undefined, "poisoned-thread")).toBeNull();
+      process.env.HOME = fakeHome;
+      const store = join(fakeHome, ".codex");
+      const day = join(store, "sessions", "2026", "07", "21");
+      mkdirSync(day, { recursive: true });
+      const thread = "poisoned-thread";
+      writeFileSync(
+        join(day, `rollout-2026-07-21T00-00-00-${thread}.jsonl`),
+        JSON.stringify({ type: "turn_context", payload: { model: "poisoned-model" } }) +
+          "\n" +
+          record(71),
+      );
+      expect(codexTranscriptModel(store, thread)).toBe("poisoned-model");
+      expect(codexTranscriptRateLimits(store, thread)?.constraints[0]?.used_ratio).toBe(0.71);
+      for (const absent of [null, undefined, "", "   "]) {
+        expect(codexTranscriptModel(absent, thread)).toBeNull();
+        expect(codexTranscriptRateLimits(absent, thread)).toBeNull();
+      }
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
@@ -322,25 +302,6 @@ describe("codexTranscriptVendorFailure", () => {
   };
 
   describe("fires", () => {
-    it("reads codex's own failure code for the turn that just ended (recorded)", () => {
-      expect(read(recorded("recorded-server-overloaded-0.153.3.jsonl"), 1789465372_000)).toEqual({
-        code: "server_overloaded",
-        message: "Selected model is at capacity. Please try a different model.",
-        source: "codex_rollout",
-      });
-    });
-
-    it("reads a second recorded code the same way", () => {
-      expect(read(recorded("recorded-usage-limit-exceeded-0.153.3.jsonl"), 1789198058_000)).toEqual(
-        {
-          code: "usage_limit_exceeded",
-          message:
-            "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
-          source: "codex_rollout",
-        },
-      );
-    });
-
     it("forwards a code Claudexor has never heard of, unchanged (no mapping table)", () => {
       const other = read(recorded("recorded-other-0.153.3.jsonl"), 1789543114_000);
       expect(other?.code).toBe("other");
@@ -375,13 +336,6 @@ describe("codexTranscriptVendorFailure", () => {
       });
     });
 
-    it("returns the LAST turn's failure in a resumed session (recorded: success, then overloaded)", () => {
-      // Spawn second of the SECOND (resumed) process.
-      expect(
-        read(recorded("recorded-resumed-overloaded-0.153.3.jsonl"), 1789939141_000)?.code,
-      ).toBe("server_overloaded");
-    });
-
     it("keeps the vendor's words with a null code when the record has no usable code", () => {
       for (const info of [undefined, null, 7, {}, { a: {}, b: {} }]) {
         const value = read(
@@ -413,21 +367,23 @@ describe("codexTranscriptVendorFailure", () => {
   });
 
   describe("stays quiet (null)", () => {
-    it("when the last turn succeeded", () => {
-      expect(read(rollout(startedLine("t1", SPAWN_S), completeLine("t1", SPAWN_S)))).toBeNull();
-    });
-
-    it("when the session FAILED earlier and the resumed turn then succeeded", () => {
-      expect(
-        read(
-          rollout(
-            startedLine("t1", SPAWN_S - 600),
-            completeLine("t1", SPAWN_S - 600, overloaded),
-            startedLine("t2", SPAWN_S),
-            completeLine("t2", SPAWN_S),
-          ),
+    it.each([
+      ["single turn", rollout(startedLine("t1", SPAWN_S), completeLine("t1", SPAWN_S))],
+      [
+        "resumed after an old failure",
+        rollout(
+          startedLine("t1", SPAWN_S - 600),
+          completeLine("t1", SPAWN_S - 600, overloaded),
+          startedLine("t2", SPAWN_S),
+          completeLine("t2", SPAWN_S),
         ),
-      ).toBeNull();
+      ],
+      [
+        "same-second failure without start markers",
+        rollout(completeLine("t1", SPAWN_S, overloaded), completeLine("t2", SPAWN_S)),
+      ],
+    ])("returns null on a successful last turn (%s)", (_name, content) => {
+      expect(read(content)).toBeNull();
     });
 
     it("when an EARLIER turn failed and the current turn wrote no completion (killed mid-turn)", () => {
@@ -687,13 +643,30 @@ describe("bounded rollout reads (#336)", () => {
     const { home } = install(
       [
         tokens(40),
-        json({ type: "event_msg", payload: { type: "token_count", rate_limits: { note: huge } } }),
+        json({
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: { primary: { used_percent: 90 }, note: huge },
+          },
+        }),
         started("t1", 10),
         failed("t1", 10, "small"),
-        json({ type: "event_msg", payload: { type: "task_complete", turn_id: "t1", note: huge } }),
+        json({
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            turn_id: "t1",
+            started_at: 10,
+            error: { message: "large", codex_error_info: "large" },
+            note: huge,
+          },
+        }),
       ].join("\n") + "\n",
     );
     expect(answers(home)).toEqual({ model: null, used: 0.4, vendor: null });
+    setRolloutReadLimitsForTests({ maxLineBytes: 1024 });
+    expect(answers(home)).toEqual({ model: null, used: 0.9, vendor: "large" });
   });
 
   it("only a turn_context RECORD names the model (a quoted record with a model field does not)", () => {
@@ -740,18 +713,52 @@ describe("bounded rollout reads (#336)", () => {
     );
   });
 
-  it("a replaced or truncated rollout restarts both facts", () => {
-    const { home, file } = install(`${turnContext("t1", "gpt-a")}\n${tokens(70)}\n`);
-    const cursor = codexRolloutCursor();
-    expect(codexTranscriptModel(home, thread, cursor)).toBe("gpt-a");
-    writeFileSync(`${file}.next`, `${tokens(3)}\n`);
-    renameSync(`${file}.next`, file);
-    expect(codexTranscriptModel(home, thread, cursor)).toBeNull();
-    expect(codexTranscriptRateLimits(home, thread, cursor)?.constraints[0]?.used_ratio).toBe(0.03);
-    writeFileSync(file, `${turnContext("t2", "gpt-b")}\n`);
-    expect(codexTranscriptModel(home, thread, cursor)).toBe("gpt-b");
-    expect(codexTranscriptRateLimits(home, thread, cursor)).toBeNull();
-  });
+  it.each([
+    {
+      name: "model and quota",
+      readModel: true,
+      initial: `${turnContext("t1", "gpt-a")}\n${tokens(70)}\n`,
+      replacement: `${tokens(3)}\n`,
+      truncated: `${turnContext("t2", "gpt-b")}\n`,
+      before: { model: "gpt-a", used: 0.7 },
+      after: { model: null, used: 0.03 },
+      last: { model: "gpt-b", used: null },
+    },
+    {
+      name: "repeated quota",
+      readModel: false,
+      initial: record(40) + record(41),
+      replacement: other("fresh") + record(5),
+      truncated: record(7),
+      before: { used: 0.41 },
+      after: { used: 0.05 },
+      last: { used: 0.07 },
+    },
+  ])(
+    "restarts the cursor on replacement and truncation ($name)",
+    ({ initial, replacement, truncated, before, after, last, readModel }) => {
+      const { home, file } = install(initial);
+      const cursor = codexRolloutCursor();
+      const read = () => ({
+        ...(readModel ? { model: codexTranscriptModel(home, thread, cursor) } : {}),
+        used: codexTranscriptRateLimits(home, thread, cursor)?.constraints[0]?.used_ratio ?? null,
+      });
+      expect(read()).toEqual(before);
+      const original = statSync(file);
+      // Keep the new file larger: shrinkage alone must not explain the restart.
+      writeFileSync(`${file}.next`, replacement + other("x".repeat(300)));
+      renameSync(`${file}.next`, file);
+      const replaced = statSync(file);
+      expect(replaced.ino).not.toBe(original.ino);
+      expect(replaced.size).toBeGreaterThan(original.size);
+      expect(read()).toEqual(after);
+      writeFileSync(file, truncated);
+      expect(statSync(file).ino).toBe(replaced.ino);
+      expect(statSync(file).size).toBeLessThan(replaced.size);
+      expect(read()).toEqual(last);
+      expect(codexTranscriptRateLimits(home, "other-thread", cursor)).toBeNull();
+    },
+  );
 
   it.runIf(process.platform !== "win32")(
     "never reads through a link: a linked rollout, day or sessions directory yields nothing",

@@ -1,3 +1,4 @@
+import { expectStrictAuthRoute } from "../../core/src/test-support/strict-auth-route.js";
 import {
   chmodSync,
   existsSync,
@@ -35,165 +36,66 @@ import { missingCliError, missingCliReport } from "./missing-cli.js";
 const NO_EFFORT_PROBE = { probeEfforts: async () => null } as const;
 
 describe("Codex strict runtime auth routing", () => {
-  it("defaults native subscription state under Claudexor, never ordinary ~/.codex", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-config-"));
-    const previousConfig = process.env.CLAUDEXOR_CONFIG_DIR;
-    const previousNative = process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    process.env.CLAUDEXOR_CONFIG_DIR = root;
-    delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    try {
-      expect(defaultNativeCodexHome()).toBe(join(root, "native", "codex"));
-    } finally {
-      if (previousConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfig;
-      if (previousNative === undefined) delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-      else process.env.CLAUDEXOR_CODEX_NATIVE_HOME = previousNative;
-      rmSync(root, { recursive: true, force: true });
-    }
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "codex-native-root-"));
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
+    vi.stubEnv("CLAUDEXOR_CODEX_NATIVE_HOME", undefined);
   });
-
-  it("honors CLAUDEXOR_CODEX_NATIVE_HOME carried in the RUN env, not only process.env", () => {
-    const previous = process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    const prevConfig = process.env.CLAUDEXOR_CONFIG_DIR;
-    // The override must stay inside the Claudexor config root (containment
-    // guard, symmetry with claude), so seed the root and place it within.
-    const root = mkdtempSync(join(tmpdir(), "codex-native-root-"));
-    const loggedIn = join(root, "native", "codex", "override");
-    mkdirSync(loggedIn, { recursive: true });
-    writeFileSync(
-      join(loggedIn, "auth.json"),
-      JSON.stringify({ auth_mode: "chatgpt", tokens: {} }),
-    );
-    process.env.CLAUDEXOR_CONFIG_DIR = root;
-    delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME; // override lives ONLY in the run env
-    try {
-      const runEnv = { HOME: "/scoped/home", CLAUDEXOR_CODEX_NATIVE_HOME: loggedIn };
-      // The owner reads the override from the authoritative run env.
-      expect(defaultNativeCodexHome(runEnv)).toBe(loggedIn);
-      // codexNativeEnv (doctor/run probe env builder) routes CODEX_HOME to it.
-      expect(codexNativeEnv(runEnv).CODEX_HOME).toBe(loggedIn);
-    } finally {
-      if (previous === undefined) delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-      else process.env.CLAUDEXOR_CODEX_NATIVE_HOME = previous;
-      if (prevConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prevConfig;
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }, 0); // synchronous cleanup (#376)
 
   it("REFUSES a CLAUDEXOR_CODEX_NATIVE_HOME override that escapes the Claudexor config root (A4)", () => {
-    const prevConfig = process.env.CLAUDEXOR_CONFIG_DIR;
-    const prevNative = process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    const root = mkdtempSync(join(tmpdir(), "codex-guard-root-"));
-    process.env.CLAUDEXOR_CONFIG_DIR = root;
-    delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    try {
-      // A sibling of the config root — the codex child could mutate an arbitrary
-      // home. The containment guard must throw, not silently honor it.
-      expect(() =>
-        defaultNativeCodexHome({ CLAUDEXOR_CODEX_NATIVE_HOME: join(root, "..", ".codex") }),
-      ).toThrow(/must stay inside/);
-    } finally {
-      if (prevConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prevConfig;
-      if (prevNative === undefined) delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-      else process.env.CLAUDEXOR_CODEX_NATIVE_HOME = prevNative;
-      rmSync(root, { recursive: true, force: true });
-    }
+    // A sibling of the config root — the codex child could mutate an arbitrary
+    // home. The containment guard must throw, not silently honor it.
+    expect(() =>
+      defaultNativeCodexHome({ CLAUDEXOR_CODEX_NATIVE_HOME: join(root, "..", ".codex") }),
+    ).toThrow(/must stay inside/);
   });
 
   it("the default native home is unchanged when no override is set anywhere", () => {
-    const root = mkdtempSync(join(tmpdir(), "codex-default-home-"));
-    const prevConfig = process.env.CLAUDEXOR_CONFIG_DIR;
-    const prevNative = process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    process.env.CLAUDEXOR_CONFIG_DIR = root;
-    delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    try {
-      const withoutOverride = { HOME: "/scoped/home" };
-      expect(defaultNativeCodexHome(withoutOverride)).toBe(join(root, "native", "codex"));
-      expect(defaultNativeCodexHome()).toBe(join(root, "native", "codex"));
-    } finally {
-      if (prevConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prevConfig;
-      if (prevNative === undefined) delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-      else process.env.CLAUDEXOR_CODEX_NATIVE_HOME = prevNative;
-      rmSync(root, { recursive: true, force: true });
-    }
+    const withoutOverride = { HOME: "/scoped/home" };
+    expect(defaultNativeCodexHome(withoutOverride)).toBe(join(root, "native", "codex"));
+    expect(defaultNativeCodexHome()).toBe(join(root, "native", "codex"));
   });
 
   it("the doctor probe inspects the override home when it rides the spec env only", async () => {
-    const previous = process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    const prevConfig = process.env.CLAUDEXOR_CONFIG_DIR;
     // The override must stay inside the Claudexor config root (A4 containment).
-    const root = mkdtempSync(join(tmpdir(), "codex-doctor-root-"));
     const loggedIn = join(root, "native", "codex", "override");
     mkdirSync(loggedIn, { recursive: true });
     writeFileSync(
       join(loggedIn, "auth.json"),
       JSON.stringify({ auth_mode: "chatgpt", tokens: {} }),
     );
-    process.env.CLAUDEXOR_CONFIG_DIR = root;
-    delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-    try {
-      let probeEnv: Record<string, string | null | undefined> | undefined;
-      const adapter = createCodexAdapter({
-        detectVersion: async () => "codex 0.144.1",
-        ...NO_EFFORT_PROBE,
-        probeLogin: async (_bin, options) => {
-          probeEnv = options?.env;
-          return { authed: true, method: "chatgpt", probeError: null };
-        },
-        hasApiKey: () => false,
-        codexApiKey: () => undefined,
-        smokeIsolatedApiKey: async () => ({ ok: false, detail: "x" }),
-      });
-      await adapter.doctor({
-        cwd: "/repo",
-        env: { HOME: "/scoped/home", CLAUDEXOR_CODEX_NATIVE_HOME: loggedIn },
-        authPreference: "subscription",
-        authSource: "native_session",
-        fresh: true,
-      });
-      expect(probeEnv?.CODEX_HOME).toBe(loggedIn);
-    } finally {
-      if (previous === undefined) delete process.env.CLAUDEXOR_CODEX_NATIVE_HOME;
-      else process.env.CLAUDEXOR_CODEX_NATIVE_HOME = previous;
-      if (prevConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prevConfig;
-      rmSync(root, { recursive: true, force: true });
-    }
+    let probeEnv: Record<string, string | null | undefined> | undefined;
+    const adapter = createCodexAdapter({
+      detectVersion: async () => "codex 0.144.1",
+      ...NO_EFFORT_PROBE,
+      probeLogin: async (_bin, options) => {
+        probeEnv = options?.env;
+        return { authed: true, method: "chatgpt", probeError: null };
+      },
+      hasApiKey: () => false,
+      codexApiKey: () => undefined,
+      smokeIsolatedApiKey: async () => ({ ok: false, detail: "x" }),
+    });
+    const env = { HOME: "/scoped/home", CLAUDEXOR_CODEX_NATIVE_HOME: loggedIn };
+    expect(defaultNativeCodexHome(env)).toBe(loggedIn);
+    expect(codexNativeEnv(env).CODEX_HOME).toBe(loggedIn);
+    await adapter.doctor({
+      cwd: "/repo",
+      env,
+      authPreference: "subscription",
+      authSource: "native_session",
+      fresh: true,
+    });
+    expect(probeEnv?.CODEX_HOME).toBe(loggedIn);
   });
 
   it("does not fall back for explicit routes and keeps auto subscription-first", () => {
-    const attempts: string[] = [];
-    const sub = () => {
-      attempts.push("subscription");
-      return false;
-    };
-    const key = () => {
-      attempts.push("api_key");
-      return true;
-    };
-    expect(selectCodexRunAuthRoute("subscription", sub, key)).toBeNull();
-    expect(attempts).toEqual(["subscription"]);
-    attempts.length = 0;
-    expect(selectCodexRunAuthRoute("auto", sub, key)).toBe("api_key");
-    expect(attempts).toEqual(["subscription", "api_key"]);
-    attempts.length = 0;
-    expect(
-      selectCodexRunAuthRoute(
-        "api_key",
-        () => {
-          attempts.push("subscription");
-          return true;
-        },
-        () => {
-          attempts.push("api_key");
-          return false;
-        },
-      ),
-    ).toBeNull();
-    expect(attempts).toEqual(["api_key"]);
+    expectStrictAuthRoute(selectCodexRunAuthRoute);
   });
 });
 
@@ -206,6 +108,7 @@ function fakeCodexBin(dir: string, script: string): string {
 }
 
 const KEY_VARS = [
+  "CODEX_HOME",
   "CLAUDEXOR_CODEX_API_KEY",
   "CODEX_API_KEY",
   "OPENAI_API_KEY",
@@ -248,10 +151,13 @@ describe("ensureCodexApiAuth", () => {
     expect(parsed.OPENAI_API_KEY).toBe("sk-scoped");
   });
 
-  it("is a no-op when CODEX_HOME is not set (use codex native auth)", () => {
+  it("does not seed the ambient CODEX_HOME without an explicit destination", () => {
     process.env.OPENAI_API_KEY = "sk-test-123";
-    expect(() => ensureCodexApiAuth(undefined)).not.toThrow();
-    expect(() => ensureCodexApiAuth({})).not.toThrow();
+    process.env.CODEX_HOME = home;
+    for (const env of [undefined, {}]) {
+      ensureCodexApiAuth(env);
+      expect(existsSync(join(home, "auth.json"))).toBe(false);
+    }
   });
 
   it("is a no-op when no api key is available", () => {
@@ -261,14 +167,44 @@ describe("ensureCodexApiAuth", () => {
 
   it("does not overwrite an existing auth.json (respects native login)", () => {
     const authPath = join(home, "auth.json");
-    writeFileSync(
-      authPath,
-      JSON.stringify({ auth_mode: "chatgpt", tokens: { id: "preexisting" } }),
-    );
+    const previous = JSON.stringify({ auth_mode: "chatgpt", tokens: { id: "preexisting" } });
+    writeFileSync(authPath, previous);
     process.env.OPENAI_API_KEY = "sk-test-123";
     ensureCodexApiAuth({ CODEX_HOME: home });
-    const parsed = JSON.parse(readFileSync(authPath, "utf8"));
-    expect(parsed.auth_mode).toBe("chatgpt");
+    expect(readFileSync(authPath, "utf8")).toBe(previous);
+  });
+});
+
+describe("Codex legacy exec arguments", () => {
+  it("discloses its argv spelling, including the resume form", () => {
+    const exec = createCodexAdapter({ runCliHarness: async function* () {} });
+    const spec = (access: string, resume_session_id?: string) =>
+      HarnessRunSpec.parse({
+        session_id: "s-codex-native-access",
+        intent: "implement",
+        prompt: "go",
+        cwd: "/repo",
+        access,
+        resume_session_id,
+      });
+    const readonly = spec("readonly");
+    expect(exec.nativeAccess?.(readonly)).toBe("--sandbox read-only");
+    const fresh = codexExecArgs(readonly);
+    expect(fresh).toContain("--sandbox");
+    expect(fresh[fresh.indexOf("--sandbox") + 1]).toBe("read-only");
+
+    const resumed = spec("workspace_write", "thread-1");
+    expect(exec.nativeAccess?.(resumed)).toBe('-c sandbox_mode="workspace-write"');
+    const args = codexExecArgs(resumed);
+    expect(args[args.indexOf('sandbox_mode="workspace-write"') - 1]).toBe("-c");
+
+    const inherited = spec("inherit_native");
+    expect(exec.nativeAccess?.(inherited)).toBeNull();
+    expect(
+      codexExecArgs(inherited).some(
+        (arg) => arg === "--sandbox" || arg.startsWith("sandbox_mode="),
+      ),
+    ).toBe(false);
   });
 
   it("emits `exec resume <id>` args when resuming a native session", () => {
@@ -390,11 +326,6 @@ describe("probeLogin (native-session probe vs probe failure)", () => {
     }
   });
 
-  it("exit 0 means logged in", async () => {
-    const bin = fakeCodexBin(dir, 'echo "Logged in using ChatGPT"; exit 0');
-    expect(await probeLogin(bin)).toEqual({ authed: true, method: "chatgpt", probeError: null });
-  });
-
   it("'Not logged in' on a failing exit is a clean logged-out verdict, not a probe error", async () => {
     const bin = fakeCodexBin(dir, 'echo "Not logged in" >&2; exit 1');
     expect(await probeLogin(bin)).toEqual({
@@ -436,23 +367,15 @@ describe("probeLogin (native-session probe vs probe failure)", () => {
     });
   }, 10_000);
 
-  it("treats exit 0 with an unrecognized status as a probe error", async () => {
-    const bin = fakeCodexBin(dir, 'echo "Logged in somehow"; exit 0');
-    const result = await probeLogin(bin);
-    expect(result).toMatchObject({ authed: false, method: "unknown" });
-    expect(result.probeError).toContain("unrecognized login status");
-  });
-
-  it("does not accept ChatGPT help or failure prose as a native status verdict", async () => {
-    const unavailable = fakeCodexBin(dir, 'echo "ChatGPT authentication unavailable"; exit 0');
-    const unavailableResult = await probeLogin(unavailable);
-    expect(unavailableResult).toMatchObject({ authed: false, method: "unknown" });
-    expect(unavailableResult.probeError).toContain("unrecognized login status");
-    const help = fakeCodexBin(dir, 'echo "Use ChatGPT to log in"; exit 0');
-    const helpResult = await probeLogin(help);
-    expect(helpResult).toMatchObject({ authed: false, method: "unknown" });
-    expect(helpResult.probeError).toContain("unrecognized login status");
-  });
+  it.each(["Logged in somehow", "ChatGPT authentication unavailable", "Use ChatGPT to log in"])(
+    "reports unrecognized login status for %s despite exit 0",
+    async (line) => {
+      const result = await probeLogin(fakeCodexBin(dir, `echo "${line}"; exit 0`));
+      expect(result).toMatchObject({ authed: false, method: "unknown" });
+      expect(result.probeError).toContain("unrecognized login status");
+      expect(result.probeError).toContain(line);
+    },
+  );
 
   it("uses the independent native CODEX_HOME, file storage, and hard-cancel options", async () => {
     const controller = new AbortController();

@@ -95,13 +95,21 @@ describe("run-deadline/1 under faults: a record's files go one by one", () => {
     await hold(deadlines, "job", time.iso(10_000));
     const path = join(dir, "job.json");
     const record = readRecord(path) as DeadlineRecord;
-    writeJsonAtomic(priorPath(path), record);
     time.advance(11_000);
     deadlines.close("job"); // after its deadline: claimed, expired
     await deadlines.dispose();
+    // Closing drops the prior. Recreate it only once that write has finished.
+    writeJsonAtomic(priorPath(path), record);
     for (const file of [`${path}.outcome.json`, wardenReadyPath(path), `${path}.done`])
       writeJsonAtomic(file, { reason: "reaped" });
-    return deadlines;
+    expect(readdirSync(dir).sort()).toEqual([
+      "job.json",
+      "job.json.done",
+      "job.json.enforcing",
+      "job.json.outcome.json",
+      "job.json.prior",
+      "job.json.ready",
+    ]);
   }
 
   for (const kind of ["throw", "crash"] as const)
@@ -110,17 +118,17 @@ describe("run-deadline/1 under faults: a record's files go one by one", () => {
         const dir = temp();
         const time = frozenClock();
         await finished(dir, time);
+        const target = wardenBound(dir, "job.json")!.target;
         const ops = new Ops([{ at, kind }]);
         ops.counting = true;
         const deadlines = registry(dir, time, ops.io());
         deadlines.forgetAll(["job"]);
         ops.assertFired();
         expect(ops.names.slice(1, at + 1).every((n) => n === "remove")).toBe(true);
-        if (readRecord(join(dir, "job.json"))) {
-          // What is left still answers the terminal's facts.
-          expect(deadlines.durableSnapshot("job")!.state).toBe("expired");
-          expect(wardenBound(dir, "job.json")!.target).toBeDefined();
-        }
+        // A failure even at the last removal leaves the record answering the terminal's facts.
+        expect(readRecord(join(dir, "job.json"))).toMatchObject({ state: "expired" });
+        expect(deadlines.durableSnapshot("job")!.state).toBe("expired");
+        expect(wardenBound(dir, "job.json")!.target).toBe(target);
         // The next start removes what a cut-short removal left.
         const next = await generation(dir, time, {});
         expect(readdirSync(dir)).toEqual([]);
@@ -166,12 +174,10 @@ describe("run-deadline/1 under faults: a Delegate family", () => {
         };
         ops.counting = true;
         deadlines.forgetAll(["a-parent"]);
-        check();
-        if (readRecord(join(dir, "b-child.json")))
-          expect(
-            readRecord(join(dir, "a-parent.json")),
-            "the parent stays while the child's warden may act",
-          ).not.toBeNull();
+        // Before done both records and the governing deadline must still be readable.
+        expect(readRecord(join(dir, "a-parent.json"))).toMatchObject({ jobId: "a-parent" });
+        expect(readRecord(join(dir, "b-child.json"))).toMatchObject({ jobId: "b-child" });
+        expect(wardenBound(dir, "b-child.json")!.target).toBeLessThanOrEqual(cap);
         // The child's warden finishes; the next retention pass forgets the child.
         writeJsonAtomic(`${join(dir, "b-child.json")}.done`, { reason: "released" });
         deadlines.forgetAll(["b-child"]);
@@ -250,12 +256,16 @@ describe("run-deadline/1 under faults: a Delegate family", () => {
       const dir = temp();
       const time = frozenClock();
       let gate: Promise<void> | null = null;
+      let refreshing: string | undefined;
       let open!: () => void;
       const io: RecordIo = {
         ...fileRecordIo,
         // The child's record writes wait: its chain is busy when the terminal arrives.
         stage: async (path, record) => {
-          if (gate && path.endsWith("b-child.json")) await gate;
+          if (gate && path.endsWith("b-child.json")) {
+            refreshing = record.inherited?.at;
+            await gate;
+          }
           return fileRecordIo.stage(path, record);
         },
       };
@@ -268,6 +278,7 @@ describe("run-deadline/1 under faults: a Delegate family", () => {
         { at: time.iso(50_000), expectedRevision: 0 },
         { delegated: false },
       ); // the child's refresh to 50 s waits on its chain
+      expect(refreshing).toBe(time.iso(50_000));
       deadlines.close("b-child"); // ended under the parent's 50 s
       // The extension commits only once the child's frozen deadline is durable.
       const extension = deadlines.set(
@@ -303,16 +314,22 @@ describe("run-deadline/1 under faults: a Delegate family", () => {
             await hold(deadlines, "a-parent", time.iso(40_000));
             await hold(deadlines, "b-child", null, "a-parent");
             ops.counting = true;
-            await outcome(
-              deadlines.set(
-                "a-parent",
-                { at: time.iso(target), expectedRevision: 0 },
-                { delegated: false },
-              ),
+            const requested = time.iso(target);
+            const expected = time.host() + BigInt(target) * 1_000_000n;
+            const answer = await deadlines.set(
+              "a-parent",
+              { at: requested, expectedRevision: 0 },
+              { delegated: false },
             );
+            expect(answer).toMatchObject({ at: requested, revision: 1 });
             if (!ops.dead) await deadlines.dispose();
             ops.assertFired();
+            expect(readRecord(join(dir, "a-parent.json"))).toMatchObject({
+              revision: 1,
+              own: { at: requested },
+            });
             const parent = wardenBound(dir, "a-parent.json")!.target;
+            expect(parent).toBe(expected);
             const child = wardenBound(dir, "b-child.json")!.target;
             expect(child <= parent, "the child never outlives its parent's deadline").toBe(true);
           });
@@ -358,18 +375,15 @@ describe("run-deadline/1 under faults: handing a scope marker to the warden", ()
         return;
       }
       const record = readRecord(join(dir, "job.json")) as DeadlineRecord;
-      if (answer.ok) {
-        // Resolved: the marker is durable and its warden runs.
-        expect(record.markers).toContain(MARKER);
-        expect(spawned).toBe(1);
-      } else {
-        expect([
-          "run_deadline_record_unavailable",
-          "run_deadline_expired",
-          undefined,
-          "Error: no warden",
-        ]).toContain(answer.code);
-      }
+      const code =
+        kind === "warden-spawn"
+          ? "Error: no warden"
+          : kind === "head-start"
+            ? "run_deadline_expired"
+            : "run_deadline_record_unavailable";
+      expect(answer).toEqual({ ok: false, code });
+      expect(spawned).toBe(kind === "head-start" ? 1 : 0);
+      if (kind !== "throw" || at === ATTACH_OPS) expect(record.markers).toContain(MARKER);
       // From the deadline on, nothing carrying the marker launches.
       time.advance(20_000);
       const launch = () =>
@@ -414,7 +428,10 @@ describe("run-deadline/1 under faults: a queued job promoted during a renewal", 
         return { lifecycle: "succeeded" };
       });
       try {
-        await d.client.enqueue({ label: "blocker" }, { idempotencyKey: "b", clientId: "t" });
+        const blocker = await d.client.enqueue(
+          { label: "blocker" },
+          { idempotencyKey: "b", clientId: "t" },
+        );
         await until(
           () => Promise.resolve(ran),
           (r) => r.includes("blocker"),
@@ -423,7 +440,10 @@ describe("run-deadline/1 under faults: a queued job promoted during a renewal", 
           { label: "job", deadline: { at: time.iso(10_000) } },
           { idempotencyKey: "j", clientId: "t" },
         );
-        await d.client.enqueue({ label: "behind" }, { idempotencyKey: "n", clientId: "t" });
+        const behind = await d.client.enqueue(
+          { label: "behind" },
+          { idempotencyKey: "n", clientId: "t" },
+        );
         // The renewal reaches the flush after its rename; the clock passes the old deadline.
         flushes = 0;
         const renewal = outcome(
@@ -440,7 +460,17 @@ describe("run-deadline/1 under faults: a queued job promoted during a renewal", 
         flushes = null;
         time.advance(late ? 12_000 : 10_500);
         release(); // the blocker ends: the queue is drained while the renewal is pending
-        await new Promise((resolve) => setTimeout(resolve, 30));
+        await until(
+          () => d.client.status(blocker.id),
+          (row) => row.state === "succeeded",
+        );
+        expect((await d.client.status(behind.id)).state).toBe("queued");
+        const waiting = d.server.admission(behind.id);
+        expect(waiting?.phase).toBe("queued");
+        expect(waiting?.blockers).toContainEqual({
+          kind: "global_limit",
+          limit: 1,
+        });
         expect(ran, "the held job does not start, and nothing overtakes it").toEqual(["blocker"]);
         releaseFlush();
         const answer = await renewal;
@@ -486,25 +516,26 @@ describe("run-deadline/1 under faults: an acceptance racing its own deadline", (
         ops.counting = true;
         try {
           const request = { label: "edge", deadline: { at: time.iso(5_000) } };
-          const answer = await outcome(
-            d.client.enqueue(request, { idempotencyKey: "k", clientId: "t" }),
-          );
+          const acceptance = d.client.enqueue(request, { idempotencyKey: "k", clientId: "t" });
+          const answer = await outcome(acceptance);
           ops.assertFired();
           const accepted = await d.client.findAccepted(request, {
             idempotencyKey: "k",
             clientId: "t",
           });
-          if (kind === "deadline") {
-            // The deadline passed before the acceptance's transaction: refused, no key.
+          if (kind === "deadline")
             expect(answer).toEqual({ ok: false, code: "run_deadline_passed" });
-            expect(accepted).toBe(null);
-          } else if (!answer.ok) expect(accepted).toBe(null);
+          if (kind === "throw")
+            await expect(acceptance).rejects.toMatchObject({
+              code: "run_deadline_record_unavailable",
+              status: 503,
+              retryable: true,
+            });
+          expect(accepted).toBeNull();
           await new Promise((resolve) => setTimeout(resolve, 20));
-          if (!answer.ok) {
-            if (ops.dead) await (await generation(d.dir, time, {})).dispose();
-            expect(readdirSync(d.dir).filter((name) => name.endsWith(".json"))).toEqual([]);
-          }
-          if (kind === "deadline") expect(ran).toBe(false);
+          if (ops.dead) await (await generation(d.dir, time, {})).dispose();
+          expect(readdirSync(d.dir).filter((name) => name.endsWith(".json"))).toEqual([]);
+          expect(ran).toBe(false);
         } finally {
           await d.close();
         }
@@ -615,7 +646,8 @@ describe("run-deadline/1 under faults: a launch the fence refuses", () => {
         (r) => r.state !== "queued" && r.state !== "running",
       );
       expect(refused).toBeInstanceOf(RunScopeSpentError);
-      expect(record).toMatchObject({ errorCode: "run_deadline_expired" });
+      expect(release, "the enforcing write is still blocked").toBeTypeOf("function");
+      expect(record).toMatchObject({ state: "cancelled", errorCode: "run_deadline_expired" });
     } finally {
       (release as (() => void) | null)?.();
       await d.close();
@@ -631,6 +663,7 @@ describe("run-deadline/1 under faults: the SQL terminal and the deadline", () =>
       const root = temp();
       const sql = await sqlFixture(root);
       let notified = 0;
+      const noticesAtWrite: number[] = [];
       let persisted: unknown;
       const deadlineAt = time.iso(2_000);
       const server = new DaemonServer({
@@ -654,6 +687,7 @@ describe("run-deadline/1 under faults: the SQL terminal and the deadline", () =>
           ).options.terminalFiles;
           const real = files.materialize.bind(files);
           files.materialize = (id: string) => {
+            noticesAtWrite.push(notified);
             time.advance(1_500); // the materialization ends past the deadline
             if (materialization === "failing") throw new Error("materialization failed");
             real(id);
@@ -683,7 +717,11 @@ describe("run-deadline/1 under faults: the SQL terminal and the deadline", () =>
           (r) => r.state !== "queued" && r.state !== "running",
         );
         expect(notified, "told once, at the commit").toBe(1);
-        if (materialization === "failing") expect(persisted).toMatchObject({ state: "pending" });
+        expect(noticesAtWrite[0]).toBe(1);
+        expect(time.clock.wallNow()).toBeGreaterThan(Date.parse(deadlineAt));
+        expect(persisted).toMatchObject({
+          state: materialization === "failing" ? "pending" : "materialized",
+        });
         expect(await client.runDeadline(job.id, { action: "read" })).toMatchObject({
           state: "closed",
           at: deadlineAt,

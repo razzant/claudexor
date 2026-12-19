@@ -177,7 +177,9 @@ describe("ordinary Codex Fast on subscription allowance", () => {
         billing_knowledge: "subscription_entitlement",
         eligible: true,
       });
-      expect(events.find((event) => event.type === "usage")?.usage?.cost_usd).toBeUndefined();
+      const usage = events.filter((event) => event.type === "usage").map((event) => event.usage);
+      expect(usage).toMatchObject([{ input_tokens: 100, output_tokens: 10 }]);
+      expect(usage[0]?.cost_usd).toBeUndefined();
       expect(events.find((event) => event.type === "started")?.processing_cost_basis).toMatchObject(
         { kind: "included", debit: "unobserved" },
       );

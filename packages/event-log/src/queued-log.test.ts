@@ -183,15 +183,8 @@ describe("a queued EventLog", () => {
     const log = queuedLog(path);
     await holding("before", async (calls) => {
       expect(log.emit("run.created", {}).seq).toBe(1);
-      let turned = false;
-      await new Promise<void>((resolve) =>
-        setImmediate(() => {
-          turned = true;
-          resolve();
-        }),
-      );
-      expect(turned).toBe(true);
       await until("the write starts", () => calls.length === 1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(onDisk(path)).toEqual([]);
       calls[0]!.release();
       await orderedAppender.settled(path);
@@ -229,15 +222,20 @@ describe("a queued EventLog", () => {
 
   it("runs onPersist when the event's line is in the file", async () => {
     const { path } = runDir();
-    const seen: boolean[] = [];
+    const seen: Array<[number | undefined, string] | undefined> = [];
     const log = queuedLog(path, {
-      onPersist: (event) => seen.push(readFileSync(path, "utf8").includes(`"seq":${event.seq},`)),
+      onPersist: (event) => {
+        seen.push(onDisk(path).find(([seq, type]) => seq === event.seq && type === event.type));
+      },
     });
     log.emit("run.created", {});
     log.emit("interaction.requested", { interaction_id: "q-1" });
     expect(seen).toEqual([]);
     await orderedAppender.settled(path);
-    expect(seen).toEqual([true, true]);
+    expect(seen).toEqual([
+      [1, "run.created"],
+      [2, "interaction.requested"],
+    ]);
   });
 
   it("commits the terminal only after every append under the run directory lands", async () => {
@@ -255,9 +253,14 @@ describe("a queued EventLog", () => {
       await quiet();
       expect(log.terminalCommitted()).toBe(false);
       calls.find((call) => call.path === path)!.release();
-      await quiet();
+      await orderedAppender.settled(path);
+      await new Promise<void>((resolve) => setImmediate(resolve));
       // The attempt journal under the run directory is still in flight.
       expect(log.terminalCommitted()).toBe(false);
+      expect(onDisk(path)).toEqual([
+        [1, "run.created"],
+        [2, "harness.event"],
+      ]);
       calls.find((call) => call.path === journal)!.release();
       await expect(committing).resolves.toMatchObject({ seq: 3, type: "run.completed" });
     });
@@ -607,10 +610,14 @@ describe("a queued EventLog", () => {
     const { path } = runDir();
     const lost = new Error("journal refused the run's line");
     const auditRefused = new Error("journal refused the audit");
+    const refused: Array<number | undefined> = [];
     const log = queuedLog(path, {
       onPersist: (event) => {
         if (event.type === "harness.event" && event.payload["text"] === "lost") throw lost;
-        if (event.type === "control.applied") throw auditRefused;
+        if (event.type === "control.applied") {
+          refused.push(event.seq);
+          throw auditRefused;
+        }
       },
     });
     log.emit("run.created", {});
@@ -618,6 +625,8 @@ describe("a queued EventLog", () => {
     // thrown one: it is never held for the run's next emit.
     expect(appendRunEvent(path, "run-1", "task-1", "control.applied", {}).seq).toBe(2);
     await orderedAppender.drained(path);
+    expect(refused).toEqual([2]);
+    expect(onDisk(path)).toContainEqual([2, "control.applied"]);
     expect(log.emit("harness.event", { text: "after the audit" }).seq).toBe(3);
     log.emit("harness.event", { text: "lost" });
     await orderedAppender.drained(path);
@@ -639,10 +648,14 @@ describe("a queued EventLog", () => {
   it("makes a best-effort line of the run's own aside: it leaves the run's failure held and drops its own", async () => {
     const { path } = runDir();
     const lost = new Error("journal refused the run's line");
+    const refused: Array<number | undefined> = [];
     const log = queuedLog(path, {
       onPersist: (event) => {
         if (event.payload["text"] === "lost") throw lost;
-        if (event.type === "workspace.settlement_failed") throw new Error("diagnostic refused");
+        if (event.type === "workspace.settlement_failed") {
+          refused.push(event.seq);
+          throw new Error("diagnostic refused");
+        }
       },
     });
     log.emit("run.created", {});
@@ -654,6 +667,8 @@ describe("a queued EventLog", () => {
     // Direction 2: its own failure at landing is dropped, never held for the run.
     emitBestEffort(log, "workspace.settlement_failed", { stage: "dispose" });
     await orderedAppender.drained(path);
+    expect(refused).toEqual([4]);
+    expect(onDisk(path)).toContainEqual([4, "workspace.settlement_failed"]);
     await expect(orderedAppender.settled(path)).resolves.toBeUndefined();
     await expect(log.emitTerminal("run.completed", {})).resolves.toMatchObject({
       type: "run.completed",
@@ -764,22 +779,37 @@ describe("a queued EventLog", () => {
   });
 
   describe("tells an awaited landing whether its own line was written", () => {
-    it("hears its line before a sink that then refuses it", async () => {
+    it.each(["inline", "queued"])("hears its line before a sink refuses it (%s)", async (mode) => {
       const { path } = runDir();
       const refused = new Error("journal refused");
-      const log = queuedLog(path, {
-        onPersist: (event) => {
-          if (event.type === "output.ready") throw refused;
-        },
-      });
-      log.emit("run.created", {});
       let written = 0;
+      const atRefusal: number[] = [];
+      const onPersist = (event: RunEvent) => {
+        if (event.type === "output.ready") {
+          atRefusal.push(written);
+          throw refused;
+        }
+      };
+      const log =
+        mode === "queued"
+          ? queuedLog(path, { onPersist })
+          : new EventLog(path, "run-1", "task-1", onPersist);
+      log.emit("run.created", {});
       await expect(
         log.emitLanded("output.ready", { kind: "artifact" }, true, () => (written += 1)),
       ).rejects.toBe(refused);
       expect(written).toBe(1);
+      expect(atRefusal).toEqual([1]);
       await orderedAppender.settled(path);
-      expect(onDisk(path).map(([, type]) => type)).toContain("output.ready");
+      expect(seqTypes(readRunEvents(path))).toEqual([
+        [1, "run.created"],
+        [2, "output.ready"],
+      ]);
+      expect(onDisk(path)).toEqual([
+        [1, "run.created"],
+        [2, "output.ready"],
+      ]);
+      log.dispose();
     });
 
     it("hears nothing when its own write fails", async () => {

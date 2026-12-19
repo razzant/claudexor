@@ -22,34 +22,44 @@ import {
 } from "./command-scope.js";
 import { commandHelpJson, findCommand, renderCommandHelp } from "./command-help.js";
 import { reviewCommand } from "./review-command.js";
-import { parseArgs, requiredStringFlagError } from "./args.js";
+import { parseArgs, requiredStringFlagError, type ParsedArgs } from "./args.js";
+import { captureText } from "./test-support/command-output.js";
+
+function displayedFlags(text: string, heading: "Flags" | "Options") {
+  const section = text.split(`\n${heading}:\n`)[1];
+  expect(section).toBeDefined();
+  return [...section!.matchAll(/^[ \t]+--([\w-]+)(?=\s|$)/gm)].map((match) => match[1]).sort();
+}
+
+async function reviewRefusal(args: ParsedArgs) {
+  const { code, text } = await captureText(() => reviewCommand(args, true));
+  expect(code).toBe(2);
+  return JSON.parse(text) as { code?: string; error?: string };
+}
 
 describe("command registry — the one owner of the CLI surface", () => {
   it("flag kinds partition KNOWN_FLAGS exactly (no orphan or double-classified flag)", () => {
-    // A retired value flag stays known only so its command refuses it.
-    const retired = CLI_FLAGS.filter((f) => f.kind === "value" && f.retired === true);
-    expect(VALUE_FLAGS.length + retired.length + BOOLEAN_FLAGS.size).toBe(KNOWN_FLAGS.size);
-    for (const f of retired) expect(VALUE_FLAGS).not.toContain(f.name);
-    for (const f of VALUE_FLAGS) expect(BOOLEAN_FLAGS.has(f)).toBe(false);
-    expect(new Set(CLI_FLAGS.map((f) => f.name)).size).toBe(CLI_FLAGS.length); // unique names
+    const names = CLI_FLAGS.map((f) => f.name);
+    expect(new Set(names).size).toBe(names.length);
+    expect(KNOWN_FLAGS).toEqual(new Set(names));
+    expect(new Set(VALUE_FLAGS).size).toBe(VALUE_FLAGS.length);
+    for (const { name, kind, retired } of CLI_FLAGS) {
+      expect(BOOLEAN_FLAGS.has(name), name).toBe(kind === "boolean");
+      expect(VALUE_FLAGS.includes(name), name).toBe(kind === "value" && !retired);
+    }
+    const retiredValues = CLI_FLAGS.filter((f) => f.kind === "value" && f.retired);
+    expect(BOOLEAN_FLAGS.size + VALUE_FLAGS.length + retiredValues.length).toBe(names.length);
   });
 
-  it("advertises review opt-in only for Agent commands", () => {
-    for (const name of ["agent", "best-of", "create"]) {
-      const command = CLI_COMMANDS.find((entry) => entry.id === name)!;
-      expect(command.flags).toEqual(expect.arrayContaining(["review", "no-review"]));
-    }
-    for (const mode of ["ask", "plan"] as const) {
-      expect(runModeFlagScopeError(mode, ["review"])).toContain("--review");
-      expect(runModeFlagScopeError(mode, ["no-review"])).toContain("--no-review");
-    }
-  });
-
-  it("every command references only declared flags", () => {
+  it("every command references only declared flags and every flag has a consumer", () => {
+    const consumed = new Set(["help", "version"]);
     for (const cmd of CLI_COMMANDS) {
-      for (const flag of cmd.flags)
+      for (const flag of cmd.flags) {
         expect(KNOWN_FLAGS.has(flag), `${cmd.id} -> --${flag}`).toBe(true);
+        consumed.add(flag);
+      }
     }
+    expect(consumed).toEqual(KNOWN_FLAGS);
   });
 
   it("every command owns at least one declarative positional shape", () => {
@@ -67,24 +77,26 @@ describe("command registry — the one owner of the CLI surface", () => {
     expect(remote?.usageArgs).toContain("stop <expectedVersion> <expectedBuildSha>");
     expect(remote?.usageArgs).toContain("activate <expectedTarget|-> <nextTarget|->");
     expect(remote?.usageArgs).toContain("rollback <expectedTarget|-> <nextTarget|->");
-  });
-
-  it("every declared flag is consumed by at least one command (no dead knobs)", () => {
-    const consumed = new Set(CLI_COMMANDS.flatMap((c) => [...c.flags]));
-    consumed.add("help").add("version"); // global preflight affordances
-    for (const name of KNOWN_FLAGS) expect(consumed.has(name), `--${name}`).toBe(true);
+    expect(remote?.usageArgs).toContain("preflight <ssh-destination>");
+    expect(remote?.usageArgs).toContain("install <ssh-destination> --digest <sha256> --json");
   });
 
   it("rendered help advertises every command verb and every documented flag", () => {
     const help = renderHelp("0.0.0-test");
     expect(help).toContain("v0.0.0-test");
-    for (const cmd of CLI_COMMANDS) {
-      expect(help).toContain(`claudexor ${cmd.id}`);
-      for (const alias of cmd.aliases ?? []) expect(help).toContain(alias);
-    }
-    for (const flag of CLI_FLAGS) {
-      if (flag.help !== null) expect(help).toContain(`--${flag.name}`);
-    }
+    const usage = help.split("\nUsage:\n")[1]?.split("\nOptions:\n")[0];
+    const commands = [
+      // Subcommand examples are indented under their top-level row.
+      ...(usage ?? "").matchAll(/^  claudexor[ \t]+([\w-]+(?:\s+\|\s+[\w-]+)*)/gm),
+    ].flatMap((match) => match[1]!.split(/\s+\|\s+/));
+    expect(commands.sort()).toEqual(
+      CLI_COMMANDS.flatMap((cmd) => [cmd.id, ...(cmd.aliases ?? [])]).sort(),
+    );
+    expect(displayedFlags(help, "Options")).toEqual(
+      CLI_FLAGS.filter((f) => f.help !== null)
+        .map((f) => f.name)
+        .sort(),
+    );
   });
 
   it("help --json is a complete machine catalog (commands, flags, repl)", () => {
@@ -92,11 +104,13 @@ describe("command registry — the one owner of the CLI surface", () => {
     expect(j.ok).toBe(true);
     expect(j.version).toBe("1.2.3");
     expect(j.commands.map((c) => c.id)).toEqual(CLI_COMMANDS.map((c) => c.id));
-    expect(j.flags.length).toBe(CLI_FLAGS.length);
+    expect(j.flags.map((f) => f.name).sort()).toEqual(CLI_FLAGS.map((f) => f.name).sort());
     const outputSchema = j.flags.find((flag) => flag.name === "output-schema");
     expect(outputSchema?.description).toContain("http://json-schema.org/draft-07/schema#");
     expect(outputSchema?.description).toContain("https://json-schema.org/draft/2020-12/schema");
-    expect(j.repl_commands.length).toBe(REPL_COMMANDS.length);
+    expect(j.repl_commands.map((c) => c.name).sort()).toEqual(
+      REPL_COMMANDS.map((c) => c.name).sort(),
+    );
     expect(j.commands.find((command) => command.id === "acp")?.stability).toBe("experimental");
     expect(j.commands.find((command) => command.id === "inspect")?.positional_patterns).toEqual([
       { prefix: [], min: 1, max: 1 },
@@ -108,15 +122,25 @@ describe("command registry — the one owner of the CLI surface", () => {
       expect(["read", "write", "delivery", "ops"]).toContain(c.mutability);
   });
 
-  it("every command restricts flags to its declared set (registry-enforced scope)", () => {
+  it("rejects each out-of-scope flag and defers unknown verbs to dispatch", () => {
     // A known flag outside the command's declared set fails loudly.
     expect(commandFlagScopeError("plugin", ["harness"])).toContain("--harness");
-    expect(commandFlagScopeError("review", ["model", "attach"])).toContain("--model");
+    const refusal = commandFlagScopeError("review", ["model", "attach"]);
+    expect(refusal).toMatch(/--model\b/);
+    expect(refusal).toMatch(/--attach\b/);
     expect(commandFlagScopeError("ask", ["force"])).toContain("--force");
-    // Declared flags plus the global affordances pass; aliases resolve.
+    expect(
+      CLI_COMMANDS.filter((command) => command.flags.includes("discard")).map(
+        (command) => command.id,
+      ),
+    ).toEqual(["decision"]);
+    expect(commandFlagScopeError("decision", ["discard"])).toBeNull();
+    expect(commandFlagScopeError("ask", ["discard"])).toContain("--discard");
+    // Declared flags plus the global affordances pass.
     expect(commandFlagScopeError("plugin", ["dry-run", "force", "json"])).toBeNull();
     expect(commandFlagScopeError("quota", ["refresh", "json"])).toBeNull();
-    expect(commandFlagScopeError("map", ["swarm"])).toBeNull(); // audit alias
+    expect(findCommand("map")).toBeUndefined();
+    expect(commandFlagScopeError("map", ["swarm"])).toBeNull();
     // Unknown/renamed verbs (incl. the retired `spec`) are dispatch's problem,
     // not the scope check's.
     expect(commandFlagScopeError("run", ["harness"])).toBeNull();
@@ -130,88 +154,81 @@ describe("command registry — the one owner of the CLI surface", () => {
           expect(cmd.flags.includes(flag), `${cmd.id} ${sub} -> --${flag}`).toBe(true);
       }
     }
-  });
-
-  it("a flag owned by the command but not the dispatched subcommand fails loudly (INV-021)", () => {
-    // `harness list --yes` / `harness install --all` must never be silently
-    // ignored — the error names the stray flag.
-    expect(subcommandFlagScopeError("harness", "list", ["yes"])).toContain("--yes");
-    expect(subcommandFlagScopeError("harness", "list", ["dry-run"])).toContain("--dry-run");
-    expect(subcommandFlagScopeError("harness", "install", ["all"])).toContain("--all");
     // The verb's own flags plus the global affordances still pass.
     expect(subcommandFlagScopeError("harness", "list", ["all", "json"])).toBeNull();
     expect(subcommandFlagScopeError("harness", "install", ["dry-run", "yes", "json"])).toBeNull();
-    // No ownership map declared = nothing for this check to say.
     expect(subcommandFlagScopeError("project", "list", ["json"])).toBeNull();
+    // An absent ownership map and an unknown subcommand both defer to dispatch.
+    expect(subcommandFlagScopeError("inspect", "run-1", ["json"])).toBeNull();
     expect(subcommandFlagScopeError("harness", "bogus", ["yes"])).toBeNull();
   });
 
+  const common = [
+    "harness",
+    "primary-harness",
+    "max-usd",
+    "max-seconds",
+    "time-limit-mode",
+    "max-turns",
+    "prompt-file",
+    "task-group-id",
+    "thread",
+    "resume",
+    "json-stream",
+    "access",
+    "web",
+    "model",
+    "effort",
+    "processing",
+    "prompt-cache-ttl",
+    "workspace-kind",
+    "scope-path",
+    "portfolio",
+    "routing-goal",
+    "profile",
+    "instructions",
+    "instructions-file",
+    "attach",
+    "attach-resource",
+    "image",
+    "json",
+  ];
+  const agentMode = [
+    "n",
+    "attempts",
+    "until-clean",
+    "create",
+    "delegate",
+    "synthesis",
+    "test",
+    "allow-protected-path",
+    "deny-path",
+    "output-schema",
+    "review",
+    "no-review",
+    "reviewer-panel",
+    "reviewer-panel-json",
+    "reviewer-model",
+    "reviewer-effort",
+    "in-place",
+    "auxiliary-writable-root",
+  ];
+  const askMode = ["n", "deep-scan", "output-schema", "no-project", "new-thread"];
+  const planMode = ["n", "council"];
+  const matrix: Record<string, string[]> = {
+    ask: [...common, ...askMode],
+    agent: [...new Set([...common, ...agentMode, ...askMode, ...planMode]), "mode"],
+    "best-of": [...common, ...agentMode],
+    plan: [...common, ...planMode],
+    create: [...common, ...agentMode],
+  };
+  const allRunFlags = new Set([...common, ...agentMode, ...askMode, ...planMode, "mode"]);
   it("projects the complete dedicated run-verb flag matrix into scoped help", () => {
-    const common = [
-      "harness",
-      "primary-harness",
-      "max-usd",
-      "max-seconds",
-      "time-limit-mode",
-      "max-turns",
-      "prompt-file",
-      "task-group-id",
-      "thread",
-      "resume",
-      "json-stream",
-      "access",
-      "web",
-      "model",
-      "effort",
-      "processing",
-      "prompt-cache-ttl",
-      "workspace-kind",
-      "scope-path",
-      "portfolio",
-      "routing-goal",
-      "profile",
-      "instructions",
-      "instructions-file",
-      "attach",
-      "attach-resource",
-      "image",
-      "json",
-    ];
-    const agentMode = [
-      "n",
-      "attempts",
-      "until-clean",
-      "create",
-      "delegate",
-      "synthesis",
-      "test",
-      "allow-protected-path",
-      "deny-path",
-      "output-schema",
-      "review",
-      "no-review",
-      "reviewer-panel",
-      "reviewer-panel-json",
-      "reviewer-model",
-      "reviewer-effort",
-      "in-place",
-      "auxiliary-writable-root",
-    ];
-    const askMode = ["n", "deep-scan", "output-schema", "no-project", "new-thread"];
-    const planMode = ["n", "council"];
-    const matrix: Record<string, string[]> = {
-      ask: [...common, ...askMode],
-      agent: [...new Set([...common, ...agentMode, ...askMode, ...planMode]), "mode"],
-      "best-of": [...common, ...agentMode],
-      plan: [...common, ...planMode],
-      create: [...common, ...agentMode],
-    };
-    const allRunFlags = new Set([...common, ...agentMode, ...askMode, ...planMode, "mode"]);
-
     for (const [command, expected] of Object.entries(matrix)) {
       const spec = findCommand(command) as CliCommandSpec;
       expect(new Set(spec.flags), command).toEqual(new Set(expected));
       const text = renderCommandHelp(spec);
+      expect(displayedFlags(text, "Flags"), command).toEqual([...expected, "help"].sort());
       const machine = commandHelpJson("0.0.0-test", spec);
       expect(new Set(machine.command.flags), command).toEqual(new Set(expected));
       expect(new Set(machine.flags.map((entry) => entry.name)), command).toEqual(
@@ -226,12 +243,33 @@ describe("command registry — the one owner of the CLI surface", () => {
       }
     }
 
+    expect(commandFlagScopeError("agent", ["auxiliary-writable-root"])).toBeNull();
+    expect(
+      parseArgs([
+        "agent",
+        "go",
+        "--auxiliary-writable-root",
+        "/srv/a",
+        "--auxiliary-writable-root",
+        "/srv/b",
+      ]).flags["auxiliary-writable-root"],
+    ).toEqual(["/srv/a", "/srv/b"]);
+
     // The cross-mode data controls that motivated the audit stay explicit.
     expect(findCommand("ask")?.flags).toEqual(expect.arrayContaining(["deep-scan", "n", "attach"]));
     expect(findCommand("plan")?.flags).toEqual(expect.arrayContaining(["council", "n", "attach"]));
   });
 
   it("applies the same matrix to the dynamic agent --mode entrypoint", () => {
+    for (const mode of ["agent", "ask", "plan"] as const) {
+      const allowed = mode === "agent" ? matrix["best-of"]! : matrix[mode]!;
+      for (const flag of allRunFlags) {
+        const error = runModeFlagScopeError(mode, [flag]);
+        if (flag === "mode" || allowed.includes(flag))
+          expect(error, `${mode} --${flag}`).toBeNull();
+        else expect(error, mode).toContain(`--${flag}`);
+      }
+    }
     expect(runModeFlagScopeError("agent", ["attempts", "reviewer-panel", "in-place"])).toBeNull();
     expect(runModeFlagScopeError("agent", ["deep-scan", "council"])).toContain("--deep-scan");
     expect(runModeFlagScopeError("ask", ["deep-scan", "n", "output-schema"])).toBeNull();
@@ -291,6 +329,19 @@ describe("command registry — the one owner of the CLI surface", () => {
     // would silently keep ignoring the flag.
     const verbs = profiles.positionalPatterns.flatMap((pattern) => pattern.prefix ?? []);
     expect(Object.keys(profiles.subcommandFlags ?? {}).sort()).toEqual([...verbs].sort());
+    expect([...verbs].sort()).toEqual([
+      "add",
+      "disable",
+      "enable",
+      "list",
+      "login",
+      "remove",
+      "rm",
+      "rollback-migration",
+    ]);
+    expect(commandPositionalError("profiles", ["add", "codex", "work"])).toBeNull();
+    expect(KNOWN_FLAGS.has("display-name")).toBe(true);
+    expect(profiles.flags).toContain("display-name");
     for (const verb of verbs) {
       const error = subcommandFlagScopeError("profiles", verb, ["display-name"]);
       if (verb === "add") expect(error).toBeNull();
@@ -329,52 +380,29 @@ describe("command registry — the one owner of the CLI surface", () => {
         "packet-manifest-digest",
       ]),
     );
-    const output: string[] = [];
-    const write = vi.spyOn(process.stdout, "write").mockImplementation(((
-      value: string | Uint8Array,
-    ) => {
-      output.push(String(value));
-      return true;
-    }) as typeof process.stdout.write);
-    try {
-      expect(
-        await reviewCommand({ _: ["review"], flags: { "evidence-dir": "/tmp/packet" } }, true),
-      ).toBe(2);
-      expect(JSON.parse(output.pop() ?? "{}").error).toContain("usage: claudexor review");
-
-      expect(
-        await reviewCommand(
-          {
-            _: ["review"],
-            flags: {
-              diff: "/tmp/diff",
-              "evidence-dir": "/tmp/packet",
-              "artifacts-dir": "/tmp/artifacts",
-              "candidate-sha": "a".repeat(40),
-              "candidate-tree": "b".repeat(40),
-              "packet-manifest-digest": "c".repeat(64),
-            },
-          },
-          true,
-        ),
-      ).toBe(2);
-      expect(JSON.parse(output.pop() ?? "{}").error).toContain("cannot be combined");
-    } finally {
-      write.mockRestore();
-    }
+    const partial = await reviewRefusal({
+      _: ["review"],
+      flags: { "evidence-dir": "/tmp/packet" },
+    });
+    expect(partial.error).toContain("usage: claudexor review");
+    const mixed = await reviewRefusal({
+      _: ["review"],
+      flags: {
+        diff: "/tmp/diff",
+        "evidence-dir": "/tmp/packet",
+        "artifacts-dir": "/tmp/artifacts",
+        "candidate-sha": "a".repeat(40),
+        "candidate-tree": "b".repeat(40),
+        "packet-manifest-digest": "c".repeat(64),
+      },
+    });
+    expect(mixed.error).toContain("cannot be combined");
   });
 
   it("refuses the retired --delta-scope before any review work, naming the replacement (#257)", async () => {
     const reviewDiff = vi
       .spyOn(Orchestrator.prototype, "reviewDiff")
       .mockRejectedValue(new Error("a retired invocation must not reach the review engine"));
-    const output: string[] = [];
-    const write = vi.spyOn(process.stdout, "write").mockImplementation(((
-      value: string | Uint8Array,
-    ) => {
-      output.push(String(value));
-      return true;
-    }) as typeof process.stdout.write);
     const sealedPacket = [
       ...["--evidence-dir", "/nonexistent/packet", "--artifacts-dir", "/nonexistent/artifacts"],
       ...["--candidate-sha", "a".repeat(40), "--candidate-tree", "b".repeat(40)],
@@ -392,15 +420,13 @@ describe("command registry — the one owner of the CLI surface", () => {
         const args = parseArgs(argv);
         // The generic value preflight leaves the retired flag to `review`, value or not.
         expect(requiredStringFlagError(args, VALUE_FLAGS)).toBeNull();
-        expect(await reviewCommand(args, true)).toBe(2);
-        const refusal = JSON.parse(output.pop() ?? "{}") as { code?: string; error?: string };
+        const refusal = await reviewRefusal(args);
         expect(refusal.code).toBe("invalid_argument");
         expect(refusal.error).toContain("--delta-scope was retired");
         expect(refusal.error).toContain("claudexor review --diff delta.patch");
       }
       expect(reviewDiff).not.toHaveBeenCalled();
     } finally {
-      write.mockRestore();
       reviewDiff.mockRestore();
     }
     const help = renderCommandHelp(findCommand("review") as CliCommandSpec);
@@ -409,21 +435,20 @@ describe("command registry — the one owner of the CLI surface", () => {
 
   it("REPL help lists every slash command", () => {
     const help = renderReplHelp();
-    for (const c of REPL_COMMANDS) expect(help).toContain(c.name);
+    const names = [...help.matchAll(/^[ \t]+(\/[\w-]+)(?=\s|$)/gm)].map((match) => match[1]);
+    expect(names.sort()).toEqual(REPL_COMMANDS.map((c) => c.name).sort());
   });
 });
 
 describe("scoped command help + registry completeness (GH #28 / QA-057/057b/059)", () => {
-  it("findCommand resolves by id and alias, undefined for a typo", () => {
-    expect(findCommand("inspect")?.id).toBe("inspect");
-    expect(findCommand("definitely-not-a-verb")).toBeUndefined();
-  });
-
   it("renderCommandHelp prints ONLY the resolved command's scoped usage, not the global list", () => {
     const inspect = findCommand("inspect");
-    expect(inspect).toBeDefined();
+    expect(inspect?.id).toBe("inspect");
+    expect(findCommand("definitely-not-a-verb")).toBeUndefined();
     const help = renderCommandHelp(inspect as CliCommandSpec);
-    expect(help).toContain("claudexor inspect <run_id>");
+    expect(
+      help.split("\n").filter((line) => /^(?:Usage: )?claudexor /.test(line.trimStart())),
+    ).toEqual(["Usage: claudexor inspect <run_id>"]);
     expect(help).toContain(inspect?.summary as string);
     // Scoped help must not dump every other verb (that is the QA-057 defect).
     expect(help).not.toContain("claudexor daemon");
@@ -436,14 +461,9 @@ describe("scoped command help + registry completeness (GH #28 / QA-057/057b/059)
     expect(j.ok).toBe(true);
     expect(j.version).toBe("9.9.9");
     expect(j.command.id).toBe("profiles");
-    // --display-name is now a registered, scoped flag (QA-059).
-    expect(j.flags.map((f) => f.name)).toContain("display-name");
-    expect(j.flags.map((f) => f.name)).toContain("json");
-  });
-
-  it("--display-name is a known flag consumed by the profiles command (QA-059)", () => {
-    expect(KNOWN_FLAGS.has("display-name")).toBe(true);
-    expect(findCommand("profiles")?.flags).toContain("display-name");
+    expect(j.flags.map((f) => f.name).sort()).toEqual(["display-name", "help", "json"]);
+    const mcp = commandHelpJson("9.9.9", findCommand("mcp")!);
+    expect(mcp.flags.map((f) => f.name).sort()).toEqual(["help", "json"]);
   });
 
   it("project help advertises the outputs sub-verb (QA-057b)", () => {

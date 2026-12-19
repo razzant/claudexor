@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
-import { type DaemonWriterLeaseStatus } from "@claudexor/daemon";
+import { describe, expect, it, vi } from "vitest";
+import {
+  type DaemonWriterLeaseStatus,
+  type AwaitDaemonTerminationOptions,
+} from "@claudexor/daemon";
 import { CLAUDEXOR_VERSION, daemonHeapLaunch } from "@claudexor/util";
 import { runProbeIfRequested } from "./claudexord-entry.js";
 import {
   admitAndAwaitRuntimeReplacementStop,
-  decideRuntimeReplacementWithoutControl,
   runStopIfRequested,
 } from "./runtime-replacement-stop.js";
 
@@ -85,19 +87,18 @@ describe("claudexord --probe (D-2 install probe)", () => {
 
   it("prints one additive setup_attach role on the built entry and starts nothing durable", () => {
     const dist = resolve(import.meta.dirname, "../dist/claudexord.js");
-    if (!existsSync(dist)) {
-      // The integration assertion needs the built daemon; `pnpm build` runs
-      // before `pnpm test` in the gate. Skip the exec when run pre-build.
-      return;
-    }
+    expect(existsSync(dist), "run pnpm build first").toBe(true);
+    const config = resolve(process.env.CLAUDEXOR_CONFIG_DIR!, "probe-must-not-start");
+    expect(existsSync(config)).toBe(false);
     const sha = "abcdef0123456789abcdef0123456789abcdef01";
     const out = execFileSync("node", [dist, "--probe"], {
       encoding: "utf8",
       timeout: 20_000,
-      env: { ...process.env, CLAUDEXOR_BUILD_SHA: sha },
+      env: { ...process.env, CLAUDEXOR_BUILD_SHA: sha, CLAUDEXOR_CONFIG_DIR: config },
     });
-    const lines = out.trim().split("\n");
-    expect(lines).toHaveLength(1);
+    expect(existsSync(config)).toBe(false);
+    const lines = out.split("\n");
+    expect(lines).toEqual([expect.any(String), ""]);
     const parsed = JSON.parse(lines[0]!) as {
       version: string;
       buildSha: string;
@@ -112,20 +113,6 @@ describe("claudexord --probe (D-2 install probe)", () => {
 });
 
 describe("claudexord --stop (runtime replacement admission)", () => {
-  it.each([
-    [false, ABSENT_LEASE, "already_stopped"],
-    [false, STALE_LEASE, "already_stopped"],
-    [false, CAPABLE_LEASE, "activity_unknown"],
-    [false, UNKNOWN_ACTIVITY_LEASE, "activity_unknown"],
-    [false, UNKNOWN_LEASE, "activity_unknown"],
-    [true, ABSENT_LEASE, "activity_unknown"],
-  ] satisfies readonly (readonly [boolean, DaemonWriterLeaseStatus, string])[])(
-    "shares the strict no-Control matrix for reachable=%s and lease=%s",
-    (reachable, lease, expected) => {
-      expect(decideRuntimeReplacementWithoutControl(reachable, lease).status).toBe(expected);
-    },
-  );
-
   it("projects a typed busy refusal without waiting for termination", async () => {
     const previousExitCode = process.exitCode;
     const output: string[] = [];
@@ -204,10 +191,16 @@ describe("claudexord --stop (runtime replacement admission)", () => {
     }
   });
 
-  it("fails closed without signalling when admission is ambiguous and the daemon stays alive", async () => {
+  it.each([
+    ["unknown method: claudexor.shutdownForRuntimeReplacement", "old daemon still owns its lease"],
+    ["admission response lost", "pinned daemon exited but successor owns the lease"],
+  ])("refuses ambiguous admission without signalling: %s", async (message, detail) => {
     const previousExitCode = process.exitCode;
     const output: string[] = [];
-    let allowSigkill: boolean | undefined;
+    const wait = vi.fn(async (_path: string, _options: AwaitDaemonTerminationOptions) => ({
+      outcome: "still_alive" as const,
+      detail,
+    }));
     try {
       process.exitCode = undefined;
       await runStopIfRequested(STOP_ARGS, {
@@ -217,17 +210,19 @@ describe("claudexord --stop (runtime replacement admission)", () => {
         inspectLease: () => CAPABLE_LEASE,
         client: () => ({
           shutdownForRuntimeReplacement: async () => {
-            throw new Error("unknown method: claudexor.shutdownForRuntimeReplacement");
+            throw new Error(message);
           },
         }),
-        awaitTermination: async (_path, options) => {
-          allowSigkill = options.allowSigkill;
-          return { outcome: "still_alive", detail: "old daemon still owns its lease" };
-        },
+        awaitTermination: wait,
         write: (line) => output.push(line),
       });
 
-      expect(allowSigkill).toBe(false);
+      expect(wait.mock.calls[0]?.[1].expectedOwner).toBe(LEASE_OWNER);
+      expect(wait).toHaveBeenCalledExactlyOnceWith("/tmp/test-daemon.sock", {
+        expectedOwner: LEASE_OWNER,
+        requireNoSuccessor: true,
+        allowSigkill: false,
+      });
       expect(process.exitCode).toBe(1);
       expect(JSON.parse(output.join(""))).toMatchObject({
         stopped: false,
@@ -275,11 +270,15 @@ describe("claudexord --stop (runtime replacement admission)", () => {
     }
   });
 
-  it("allows a legacy fenced receipt only to passively prove natural exit", async () => {
+  it.each([
+    { ok: true, fenced: true },
+    { ok: true, targetBound: true },
+    { fenced: true, targetBound: true },
+  ])("allows an incomplete receipt only to prove natural exit: %j", async (receipt) => {
     let allowSigkill: boolean | undefined;
     await expect(
       admitAndAwaitRuntimeReplacementStop(
-        async () => ({ ok: true, fenced: true }),
+        async () => receipt,
         async (options) => {
           allowSigkill = options.allowSigkill;
           return { outcome: "exited", detail: "legacy daemon exited naturally" };
@@ -291,241 +290,117 @@ describe("claudexord --stop (runtime replacement admission)", () => {
   });
 
   it("fails closed when a legacy fenced receipt outlives the passive deadline", async () => {
+    const wait = vi.fn(async () => ({
+      outcome: "still_alive" as const,
+      detail: "legacy daemon remained alive",
+    }));
     await expect(
       admitAndAwaitRuntimeReplacementStop(
         async () => ({ ok: true, fenced: true }),
-        async (options) => {
-          expect(options.allowSigkill).toBe(false);
-          return { outcome: "still_alive", detail: "legacy daemon remained alive" };
-        },
+        wait,
         LEASE_OWNER,
       ),
-    ).rejects.toMatchObject({ code: "runtime_activity_unknown", retryable: true });
+    ).rejects.toMatchObject({
+      code: "runtime_activity_unknown",
+      retryable: true,
+      message: expect.stringContaining("legacy daemon remained alive"),
+    });
+    expect(wait).toHaveBeenCalledExactlyOnceWith({
+      allowSigkill: false,
+      expectedOwner: LEASE_OWNER,
+      requireNoSuccessor: true,
+    });
   });
 
-  it("fails closed when the pinned daemon exits but a successor is already live", async () => {
-    await expect(
-      admitAndAwaitRuntimeReplacementStop(
-        async () => {
-          throw new Error("admission response lost");
-        },
-        async (options) => {
-          expect(options.expectedOwner).toBe(LEASE_OWNER);
-          expect(options.requireNoSuccessor).toBe(true);
-          return {
-            outcome: "still_alive",
-            detail: "pinned daemon exited but successor owns the lease",
-          };
-        },
-        LEASE_OWNER,
-      ),
-    ).rejects.toMatchObject({ code: "runtime_activity_unknown", retryable: true });
-  });
-
-  it("refuses a live socket with missing token without requesting shutdown or termination", async () => {
-    const previousExitCode = process.exitCode;
-    const output: string[] = [];
-    let clients = 0;
-    let terminationChecks = 0;
-    try {
-      process.exitCode = undefined;
-      await runStopIfRequested(STOP_ARGS, {
-        socketPath: () => "/tmp/test-daemon.sock",
-        readToken: () => null,
-        socketAlive: async () => true,
-        inspectLease: () => CAPABLE_LEASE,
-        client: () => {
-          clients += 1;
-          throw new Error("must not construct a client");
-        },
-        awaitTermination: async () => {
-          terminationChecks += 1;
-          return { outcome: "exited", detail: "must not be consulted" };
-        },
-        write: (line) => output.push(line),
+  it.each([
+    ["absent", false, null, ABSENT_LEASE, true],
+    ["stale", false, "unused", STALE_LEASE, true],
+    ["booting", false, "test-token", CAPABLE_LEASE, false],
+    ["unknown activity", false, "unused", UNKNOWN_ACTIVITY_LEASE, false],
+    ["malformed", false, "unused", UNKNOWN_LEASE, false],
+    ["reachable, no owner", true, null, ABSENT_LEASE, false],
+    ["reachable, no token", true, null, CAPABLE_LEASE, false],
+    ["reachable, stale", true, "test-token", STALE_LEASE, false],
+  ] as const)(
+    "checks stop without verified control: %s",
+    async (_name, alive, token, lease, stopped) => {
+      const previousExitCode = process.exitCode;
+      const output: string[] = [];
+      const client = vi.fn(() => {
+        throw new Error("must not construct a client");
       });
-
-      expect(clients).toBe(0);
-      expect(terminationChecks).toBe(0);
-      expect(process.exitCode).toBe(1);
-      expect(JSON.parse(output.join(""))).toMatchObject({
-        stopped: false,
-        code: "runtime_activity_unknown",
-        retryable: true,
-      });
-    } finally {
-      process.exitCode = previousExitCode;
-    }
-  });
-
-  it("keeps proven socket-and-lease absence as an idempotent already-stopped success", async () => {
-    const previousExitCode = process.exitCode;
-    const output: string[] = [];
-    try {
-      process.exitCode = undefined;
-      await runStopIfRequested(STOP_ARGS, {
-        socketPath: () => "/tmp/test-daemon.sock",
-        readToken: () => null,
-        socketAlive: async () => false,
-        inspectLease: () => ABSENT_LEASE,
-        client: () => {
-          throw new Error("must not construct a client");
-        },
-        awaitTermination: async () => ({ outcome: "still_alive", detail: "unused" }),
-        write: (line) => output.push(line),
-      });
-
-      expect(process.exitCode).toBeUndefined();
-      expect(JSON.parse(output.join(""))).toEqual({ stopped: true, alreadyStopped: true });
-    } finally {
-      process.exitCode = previousExitCode;
-    }
-  });
-
-  it("treats an unreachable proven-stale lease as idempotently stopped without targeting it", async () => {
-    const previousExitCode = process.exitCode;
-    const output: string[] = [];
-    let clients = 0;
-    try {
-      process.exitCode = undefined;
-      await runStopIfRequested(STOP_ARGS, {
-        socketPath: () => "/tmp/test-daemon.sock",
-        readToken: () => "unused",
-        socketAlive: async () => false,
-        inspectLease: () => STALE_LEASE,
-        client: () => {
-          clients += 1;
-          throw new Error("must not construct a client");
-        },
-        awaitTermination: async () => ({ outcome: "still_alive", detail: "unused" }),
-        write: (line) => output.push(line),
-      });
-
-      expect(clients).toBe(0);
-      expect(process.exitCode).toBeUndefined();
-      expect(JSON.parse(output.join(""))).toEqual({ stopped: true, alreadyStopped: true });
-    } finally {
-      process.exitCode = previousExitCode;
-    }
-  });
-
-  it("refuses malformed writer-lease authority while the socket is unreachable", async () => {
-    const previousExitCode = process.exitCode;
-    const output: string[] = [];
-    try {
-      process.exitCode = undefined;
-      await runStopIfRequested(STOP_ARGS, {
-        socketPath: () => "/tmp/test-daemon.sock",
-        readToken: () => "unused",
-        socketAlive: async () => false,
-        inspectLease: () => UNKNOWN_LEASE,
-        client: () => {
-          throw new Error("must not construct a client");
-        },
-        awaitTermination: async () => ({ outcome: "exited", detail: "unused" }),
-        write: (line) => output.push(line),
-      });
-
-      expect(process.exitCode).toBe(1);
-      expect(JSON.parse(output.join(""))).toMatchObject({
-        stopped: false,
-        code: "runtime_activity_unknown",
-        retryable: true,
-      });
-    } finally {
-      process.exitCode = previousExitCode;
-    }
-  });
-
-  it("refuses a booting daemon that owns the writer lease before its socket binds", async () => {
-    const previousExitCode = process.exitCode;
-    const output: string[] = [];
-    let clients = 0;
-    let terminationChecks = 0;
-    try {
-      process.exitCode = undefined;
-      await runStopIfRequested(STOP_ARGS, {
-        socketPath: () => "/tmp/test-daemon.sock",
-        readToken: () => "test-token",
-        socketAlive: async () => false,
-        inspectLease: () => CAPABLE_LEASE,
-        client: () => {
-          clients += 1;
-          throw new Error("must not construct a client");
-        },
-        awaitTermination: async () => {
-          terminationChecks += 1;
-          return { outcome: "exited", detail: "must not be consulted" };
-        },
-        write: (line) => output.push(line),
-      });
-
-      expect(clients).toBe(0);
-      expect(terminationChecks).toBe(0);
-      expect(process.exitCode).toBe(1);
-      expect(JSON.parse(output.join(""))).toMatchObject({
-        stopped: false,
-        code: "runtime_activity_unknown",
-        retryable: true,
-      });
-    } finally {
-      process.exitCode = previousExitCode;
-    }
-  });
-
-  it("refuses a reachable socket whose fresh strict writer owner is proven stale", async () => {
-    const previousExitCode = process.exitCode;
-    const output: string[] = [];
-    let clients = 0;
-    try {
-      process.exitCode = undefined;
-      await runStopIfRequested(STOP_ARGS, {
-        socketPath: () => "/tmp/test-daemon.sock",
-        readToken: () => "test-token",
-        socketAlive: async () => true,
-        inspectLease: () => STALE_LEASE,
-        client: () => {
-          clients += 1;
-          throw new Error("must not construct a client");
-        },
-        awaitTermination: async () => ({ outcome: "exited", detail: "unused" }),
-        write: (line) => output.push(line),
-      });
-
-      expect(clients).toBe(0);
-      expect(process.exitCode).toBe(1);
-      expect(JSON.parse(output.join(""))).toMatchObject({
-        stopped: false,
-        code: "runtime_activity_unknown",
-        retryable: true,
-      });
-    } finally {
-      process.exitCode = previousExitCode;
-    }
-  });
+      const wait = vi.fn(async () => ({
+        outcome: "exited" as const,
+        detail: "must not be consulted",
+      }));
+      try {
+        process.exitCode = undefined;
+        const handled = await runStopIfRequested(STOP_ARGS, {
+          socketPath: () => "/tmp/test-daemon.sock",
+          readToken: () => token,
+          socketAlive: async () => alive,
+          inspectLease: () => lease,
+          client,
+          awaitTermination: wait,
+          write: (line) => output.push(line),
+        });
+        expect(handled).toBe(true);
+        expect(client).not.toHaveBeenCalled();
+        expect(wait).not.toHaveBeenCalled();
+        const result = JSON.parse(output.join(""));
+        if (stopped) {
+          expect(process.exitCode).toBeUndefined();
+          expect(result).toEqual({ stopped: true, alreadyStopped: true });
+        } else {
+          expect(process.exitCode).toBe(1);
+          expect(result).toMatchObject({
+            stopped: false,
+            code: "runtime_activity_unknown",
+            retryable: true,
+          });
+        }
+      } finally {
+        process.exitCode = previousExitCode;
+      }
+    },
+  );
 
   it("rejects a stop invocation without exact identity before probing daemon state", async () => {
     const previousExitCode = process.exitCode;
     const output: string[] = [];
-    let socketChecks = 0;
+    const touched = vi.fn();
+    const client = vi.fn(() => {
+      throw new Error("must not construct a client");
+    });
     try {
       process.exitCode = undefined;
       await runStopIfRequested(["--stop"], {
-        socketPath: () => "/tmp/test-daemon.sock",
-        readToken: () => "unused",
+        socketPath: () => {
+          touched("path");
+          return "/tmp/test-daemon.sock";
+        },
+        readToken: () => {
+          touched("token");
+          return null;
+        },
         socketAlive: async () => {
-          socketChecks += 1;
+          touched("socket");
           return false;
         },
-        inspectLease: () => ABSENT_LEASE,
-        client: () => {
-          throw new Error("must not construct a client");
+        inspectLease: () => {
+          touched("lease");
+          return ABSENT_LEASE;
         },
-        awaitTermination: async () => ({ outcome: "still_alive", detail: "unused" }),
+        client,
+        awaitTermination: async () => {
+          touched("wait");
+          return { outcome: "exited", detail: "unused" };
+        },
         write: (line) => output.push(line),
       });
 
-      expect(socketChecks).toBe(0);
+      expect(touched).not.toHaveBeenCalled();
+      expect(client).not.toHaveBeenCalled();
       expect(process.exitCode).toBe(1);
       expect(JSON.parse(output.join(""))).toMatchObject({
         stopped: false,

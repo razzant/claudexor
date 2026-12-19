@@ -4,6 +4,7 @@
  * holds nothing. Failures are injected at the filesystem boundary, so this does
  * not depend on permissions the test user may bypass.
  */
+import { createHash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -16,6 +17,7 @@ import {
 import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CONTROL_PROTOCOL_MAJOR } from "@claudexor/schema";
 import { DaemonControlApiServer } from "./daemon-server.js";
@@ -197,33 +199,33 @@ function fixture(
 describe("the platform a recording was made on", () => {
   it("qualifies a copy only there; elsewhere its bytes export and it cannot retire", async () => {
     const elsewhere = fixture({ platforms: ["recorded-elsewhere"] });
-    const held = await buildInventory(elsewhere.deps, THREAD);
-    expect(held.manifest.gaps).toEqual([
+    const held = await elsewhere.service.threadExportManifest(THREAD);
+    expect(held.gaps).toEqual([
       expect.objectContaining({
         code: "native_format_unqualified",
         subject: SESSION,
         message: `h: no recording exercised a session on ${process.platform}`,
       }),
     ]);
-    expect(held.manifest.retirable).toBe(false);
-    expect(held.manifest.sessions[0]).toMatchObject({ status: "unqualified" });
-    expect(held.manifest.items.map((item) => item.path)).toContain(
-      `native/h/a/sessions/${SESSION}.jsonl`,
-    );
-    const here = await buildInventory(fixture().deps, THREAD);
-    expect(here.manifest.gaps).toEqual([]);
-    expect(here.manifest.sessions[0]).toMatchObject({ status: "exported" });
+    expect(held.retirable).toBe(false);
+    expect(held.sessions[0]).toMatchObject({ status: "unqualified" });
+    const item = held.items.find((entry) => entry.path === `native/h/a/sessions/${SESSION}.jsonl`);
+    expect(item).toBeDefined();
+    const api = await served(elsewhere);
+    expect(await api.call(`/export/${held.exportId}/items/${item!.itemId}`)).toEqual({
+      status: 200,
+      body: '{"type":"user","version":"1"}\n',
+    });
+
+    // The second declared store is absent. It holds no copy and cannot block retirement.
+    const here = await fixture().service.threadExportManifest(THREAD);
+    expect(here.retirable).toBe(true);
+    expect(here.gaps).toEqual([]);
+    expect(here.sessions[0]).toMatchObject({ status: "exported" });
   });
 });
 
 describe("a second store beside a complete readable copy", () => {
-  it("that does not exist holds nothing and blocks nothing", async () => {
-    const f = fixture();
-    const manifest = await f.service.threadExportManifest(THREAD);
-    expect(manifest.gaps).toEqual([]);
-    expect(manifest.retirable).toBe(true);
-  });
-
   it("names a transcript it cannot open instead of failing the whole export", async () => {
     const f = fixture();
     const transcript = join(f.storeA, "sessions", `${SESSION}.jsonl`);
@@ -387,6 +389,22 @@ describe("a journal and a transcript of many reads", () => {
   });
 });
 
+/** Observe successful reads on the real file handles. */
+function observeReads(paths: ReadonlySet<string>, observe: (file: string, bytes: number) => void) {
+  const open = actual.open as (...args: unknown[]) => Promise<fsp.FileHandle>;
+  vi.mocked(fsp.open).mockImplementation((async (file: string, ...rest: unknown[]) => {
+    const handle = await open(file, ...rest);
+    if (!paths.has(String(file))) return handle;
+    const read = handle.read.bind(handle) as (...args: unknown[]) => Promise<{ bytesRead: number }>;
+    handle.read = (async (...args: unknown[]) => {
+      const result = await read(...args);
+      if (result.bytesRead > 0) observe(String(file), result.bytesRead);
+      return result;
+    }) as never;
+    return handle;
+  }) as never);
+}
+
 /**
  * Every read of one file through the real filesystem, observed where this file
  * already injects: on the first read that returns bytes, `stop` is asked; what
@@ -394,24 +412,44 @@ describe("a journal and a transcript of many reads", () => {
  */
 function stopAtFirstRead(path: string, stop: () => void) {
   const watch = { stopAsked: false, bytesAfterStop: 0 };
-  const open = actual.open as (...args: unknown[]) => Promise<fsp.FileHandle>;
-  vi.mocked(fsp.open).mockImplementation((async (file: string, ...rest: unknown[]) => {
-    const handle = await open(file, ...rest);
-    if (String(file) !== path) return handle;
-    const read = handle.read.bind(handle) as (...args: unknown[]) => Promise<{ bytesRead: number }>;
-    handle.read = (async (...args: unknown[]) => {
-      const result = await read(...args);
-      if (watch.stopAsked) watch.bytesAfterStop += result.bytesRead;
-      else if (result.bytesRead > 0) {
-        watch.stopAsked = true;
-        stop();
-      }
-      return result;
-    }) as never;
-    return handle;
-  }) as never);
+  observeReads(new Set([path]), (_file, bytes) => {
+    if (watch.stopAsked) watch.bytesAfterStop += bytes;
+    else {
+      watch.stopAsked = true;
+      stop();
+    }
+  });
   return watch;
 }
+
+it("lets the event loop run admission turns while it inventories retained history", async () => {
+  const f = fixture();
+  const noise = `${JSON.stringify({ type: "message", text: "x".repeat(4096) })}\n`.repeat(4000);
+  const files = new Set(Array.from({ length: 8 }, (_, i) => join(f.runDir, `events-${i}.jsonl`)));
+  for (const file of files) writeFileSync(file, noise);
+  const turnsWithData = new Set<number>();
+  const received = new Map<string, number>();
+  let turns = 0;
+  observeReads(files, (file, bytes) => {
+    received.set(file, (received.get(file) ?? 0) + bytes);
+    turnsWithData.add(turns);
+  });
+  let reading = true;
+  const counting = (async () => {
+    while (reading) {
+      turns += 1;
+      await nextTurn();
+    }
+  })();
+  try {
+    await f.service.threadExportManifest(THREAD);
+  } finally {
+    reading = false;
+    await counting;
+  }
+  for (const file of files) expect(received.get(file)).toBe(Buffer.byteLength(noise));
+  expect(turnsWithData.size).toBeGreaterThan(8);
+});
 
 describe("Stop inside one journal or transcript read", () => {
   it.each([
@@ -470,7 +508,7 @@ async function currentRequest(f: ReturnType<typeof fixture>, operationId: string
 }
 
 /** The real control API server over this fixture's export service. */
-async function served(f: ReturnType<typeof fixture>) {
+async function served(f: Pick<ReturnType<typeof fixture>, "service">) {
   const server = new DaemonControlApiServer({
     token: "stores-token",
     daemon: {} as never,
@@ -504,7 +542,12 @@ describe("the server's Stop inside one journal or transcript read", () => {
     await stopped;
     expect(watch.stopAsked).toBe(true);
     expect(watch.bytesAfterStop).toBeLessThanOrEqual(CHUNK);
-    expect(answer.status).not.toBe(200);
+    expect(answer.status).toBe(503);
+    expect(JSON.parse(answer.body)).toMatchObject({
+      code: "daemon_stopping",
+      retryable: true,
+      requiredActions: ["reconnect"],
+    });
   });
 
   it("ends a retirement inside a session transcript, binding no outcome", async () => {
@@ -539,7 +582,7 @@ describe("attachments a delivery repeats from its run (#249)", () => {
       kind: "file" as const,
       mime: "text/plain",
       name: "note.txt",
-      sha256: `sha256:${"b".repeat(64)}`,
+      sha256: `sha256:${createHash("sha256").update("attached bytes").digest("hex")}`,
       size_bytes: "attached bytes".length,
       path,
     };
@@ -569,16 +612,26 @@ describe("attachments a delivery repeats from its run (#249)", () => {
         });
       },
     };
-    return deps;
+    return { ...deps, resolveAttachments: vi.fn(deps.resolveAttachments) };
   }
 
   it("is answered by the run's own command, never a false gap from the delivery's copy", async () => {
-    const inventory = await buildInventory(
-      repeated((holder) => holder.id === "job-1"),
-      THREAD,
+    const deps = repeated((holder) => holder.id === "job-1");
+    const service = createThreadExport(deps);
+    const manifest = await service.threadExportManifest(THREAD);
+    expect(deps.resolveAttachments.mock.calls).toEqual([
+      [[{ resourceId: "res-1" }], { owner: "command", id: "delivery-1" }],
+      [[{ resourceId: "res-1" }], { owner: "command", id: "job-1" }],
+    ]);
+    expect(manifest.gaps).toEqual([]);
+    const resources = manifest.items.filter((item) => item.plane === "resource");
+    expect(resources).toMatchObject([{ path: "resources/res-1/note.txt", sizeBytes: 14 }]);
+    const api = await served({ service });
+    const reply = await api.call(`/export/${manifest.exportId}/items/${resources[0]!.itemId}`);
+    expect(reply).toEqual({ status: 200, body: "attached bytes" });
+    expect(resources[0]!.sha256).toBe(
+      `sha256:${createHash("sha256").update(reply.body).digest("hex")}`,
     );
-    expect(inventory.manifest.gaps).toEqual([]);
-    expect(inventory.manifest.items.map((item) => item.path)).toContain("resources/res-1/note.txt");
   });
 
   it("still names a resource no document can read, once", async () => {

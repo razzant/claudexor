@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript-api";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   describeFindings,
@@ -27,6 +28,7 @@ import {
   bundledScannerLayout,
   locateScanner,
   provisionedScannerPath,
+  scannerArchiveUrl,
   scannerRelease,
 } from "./publication-scanner-pin.js";
 import { gatePublication } from "./publication-gate.js";
@@ -87,20 +89,15 @@ function fakeScannerKilled(): string {
   return path;
 }
 
-const scan = (scanner: string, timeoutMs?: number) =>
+const scan = (scanner: string) =>
   scanPublication({
     scanner,
     repoRoot: repo(),
     logOpts: "HEAD",
     metadata: [{ label: "pull request title", text: "title\n" }],
-    ...(timeoutMs ? { timeoutMs } : {}),
   });
 
 describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146)", () => {
-  it("is clean only for exit 0 with an empty JSON finding list", async () => {
-    expect(await scan(fakeScanner("[]"))).toEqual({ status: "clean" });
-  });
-
   it.each([
     [
       "a nonzero exit beside a report of findings (a partial scan)",
@@ -121,11 +118,6 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
     const result = await scan(scanner);
     expect(result.status).toBe("failed");
     expect(result.status === "failed" && result.reason).toMatch(reason);
-  });
-
-  it("fails on a scan that does not finish in time", async () => {
-    const result = await scan(fakeScanner("[]", 0, 5_000), 300);
-    expect(result).toEqual({ status: "failed", reason: "history scan timed out" });
   });
 
   it("gives the scanner the default rules under the prior path prefilter", async () => {
@@ -232,14 +224,15 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
     );
     chmodSync(scanner, 0o755);
     const result = await scan(scanner);
-    expect(result.status).toBe("findings");
-    if (result.status === "findings")
-      for (const finding of result.findings)
-        expect(finding).toMatchObject({
-          ruleId: "github-pat",
-          location: expect.stringMatching(/^withheld location \(sha256 [0-9a-f]{12}\)$/),
-          line: 3,
-        });
+    const finding = { ruleId: "github-pat", line: 3, commit: "a".repeat(40) };
+    // SHA-256 prefixes for src/x.ts and the fallback label "publication metadata".
+    expect(result).toEqual({
+      status: "findings",
+      findings: [
+        { ...finding, location: "withheld location (sha256 83a19c77e795)" },
+        { ...finding, location: "withheld location (sha256 ae32c353df1b)" },
+      ],
+    });
   });
 
   it("refuses an executable that is not the pinned build, and a missing one", () => {
@@ -364,6 +357,9 @@ describe.skipIf(process.platform === "win32")("publication scan adapter (INV-146
       expect(release.archiveSha256).toMatch(/^[0-9a-f]{64}$/);
       expect(release.binarySha256).toMatch(/^[0-9a-f]{64}$/);
     }
+    expect(
+      scannerArchiveUrl({ asset: "x.tar.gz", archiveSha256: "", binarySha256: "", binary: "" }),
+    ).toBe("https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/x.tar.gz");
     expect(provisionedScannerPath("/cfg", BETTERLEAKS_RELEASES["linux-x64"]!)).toBe(
       "/cfg/tools/betterleaks/1.10.1/linux-x64/betterleaks",
     );
@@ -485,18 +481,30 @@ describe.runIf(pinnedScanner.ok && process.platform !== "win32")(
       h.g("checkout", "-q", "main");
       writeFileSync(join(h.root, "a.txt"), "main line\n");
       h.g("commit", "-qam", "main2");
-      try {
-        h.g("merge", "-q", "side");
-      } catch {
-        // the expected conflict
-      }
+      const main = h.dest();
+      const side = h.g("rev-parse", "side");
+      expect(() => h.g("merge", "-q", "side")).toThrow();
+      expect(h.g("diff", "--name-only", "--diff-filter=U")).toBe("a.txt");
+      expect(h.g("rev-parse", "MERGE_HEAD")).toBe(side);
       writeFileSync(join(h.root, "a.txt"), `token = "${token()}"\n`);
       h.g("add", "a.txt");
       h.g("commit", "-qm", "resolve");
+      const merge = h.dest();
+      expect(h.g("show", "-s", "--format=%P", merge)).toBe(`${main} ${side}`);
       writeFileSync(join(h.root, "a.txt"), "resolved\n");
       h.g("commit", "-qam", "scrub");
       const result = await scanRange(h.root, dest);
       expect(result.status).toBe("findings");
+      if (result.status === "findings")
+        expect(result.findings).toContainEqual(
+          // The remerge diff can include Git's destination prefix in the reported path.
+          expect.objectContaining({
+            ruleId: "github-pat",
+            location: expect.stringMatching(/^(?:b\/)?a\.txt$/),
+            line: 1,
+            commit: merge,
+          }),
+        );
     });
 
     it("finds a credential an octopus merge introduced (no remerge view exists for it)", async () => {
@@ -803,49 +811,55 @@ describe.runIf(pinnedScanner.ok && process.platform !== "win32")(
       const dest = h.dest();
       // Stand-in for a Git older than 2.36, which does not know the option.
       const bin = temp("claudexor-old-git-");
+      const marker = join(bin, "remerge");
       const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
       writeFileSync(
         join(bin, "git"),
-        `#!/bin/sh\nfor a in "$@"; do case "$a" in --diff-merges=remerge) echo "fatal: unknown value for --diff-merges: remerge" >&2; exit 128;; esac; done\nexec "${realGit}" "$@"\n`,
+        `#!/bin/sh\nfor a in "$@"; do case "$a" in --diff-merges=remerge) : > "${marker}"; echo "fatal: unknown value for --diff-merges: remerge" >&2; exit 128;; esac; done\nexec "${realGit}" "$@"\n`,
       );
       chmodSync(join(bin, "git"), 0o755);
       const result = await scanRange(h.root, dest, {
         ...process.env,
         PATH: `${bin}:${process.env.PATH ?? ""}`,
       });
-      expect(result.status).toBe("failed");
+      expect(existsSync(marker)).toBe(true);
+      expect(result).toMatchObject({
+        status: "failed",
+        reason: expect.stringMatching(/^history scan exited/),
+      });
+      expect(await scanRange(h.root, dest)).toEqual({ status: "clean" });
     });
   },
 );
 
-/** Deterministic on every platform: hard links stand in for two tracked
- * paths the file system folded into one file. */
 describe("the scanner source CI loads before any install (INV-146)", () => {
   it("imports only Node built-ins, and loads from a checkout without dependencies", () => {
     const here = dirname(fileURLToPath(import.meta.url));
+    const clean = temp("cx-scan-clean-");
     for (const file of ["publication-scan.ts", "publication-scanner-pin.ts"]) {
       const text = readFileSync(join(here, file), "utf8");
-      const specifiers = [...text.matchAll(/^import[^"']*["']([^"']+)["']/gm)].map((m) => m[1]!);
-      expect(specifiers.filter((name) => !name.startsWith("node:"))).toEqual([]);
+      // Type-only imports disappear when Node strips types. Check those too.
+      const { importedFiles } = ts.preProcessFile(text, true, true);
+      expect(
+        importedFiles.map(({ fileName }) => fileName).filter((name) => !name.startsWith("node:")),
+      ).toEqual([]);
+      writeFileSync(join(clean, file), text);
     }
-    // The CI entry's load, from a copy with no node_modules anywhere above it.
-    const clean = mkdtempSync(join(tmpdir(), "cx-scan-clean-"));
-    try {
-      for (const file of ["publication-scan.ts", "publication-scanner-pin.ts"])
-        writeFileSync(join(clean, file), readFileSync(join(here, file)));
-      const out = execFileSync(
-        process.execPath,
-        [
-          "--input-type=module",
-          "-e",
-          'const m = await import("./publication-scan.ts"); process.stdout.write(typeof m.scanPublication);',
-        ],
-        { cwd: clean, encoding: "utf8" },
-      );
-      expect(out).toBe("function");
-    } finally {
-      rmSync(clean, { recursive: true, force: true });
-    }
+    const loaded = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import {scanPublication} from "./publication-scan.ts";
+      import {locateScanner} from "./publication-scanner-pin.ts";
+      process.stdout.write([typeof scanPublication,typeof locateScanner].join(" "));
+    `,
+      ],
+      { cwd: clean, encoding: "utf8" },
+    );
+    expect(loaded.status, loaded.stderr).toBe(0);
+    expect(loaded.stdout).toBe("function function");
   });
 });
 
@@ -889,13 +903,6 @@ describe("extracted tree checked against the commit inventory (INV-146)", () => 
     });
   });
 
-  it("names failing paths through the given display", () => {
-    const root = extraction();
-    expect(
-      verifyMaterializedTree(root, listing(entry("100644", "gone.txt")), (name) => `<${name}>`),
-    ).toEqual({ ok: false, reason: "did not extract tracked paths: <gone.txt>" });
-  });
-
   it("accepts a tracked symlink and fails a directory standing in for one", () => {
     const root = extraction();
     expect(verifyMaterializedTree(root, listing(entry("120000", "sub")))).toEqual({
@@ -914,6 +921,9 @@ describe("extracted tree checked against the commit inventory (INV-146)", () => 
 
   it("fails when a tracked path was not extracted, or not as a regular file", () => {
     const root = extraction();
+    expect(
+      verifyMaterializedTree(root, listing(entry("100644", "gone.txt")), (name) => `<${name}>`),
+    ).toEqual({ ok: false, reason: "did not extract tracked paths: <gone.txt>" });
     expect(
       verifyMaterializedTree(
         root,

@@ -160,10 +160,16 @@ describe("outcomeBanner (D18 server-owned headline)", () => {
 
 describe("D-16 work_state veto projections (INV-116)", () => {
   it("labels a needs_input succeeded run above review/checks, with locators", () => {
-    const facts = makeOutcomeFacts("succeeded", { work_state: needsInputState });
-    expect(runOutcomeLabel(facts)).toBe("Needs input: config.yaml");
-    expect(outcomeBanner(facts, answer)).toBe("Needs input: config.yaml");
-    expect(outcomeBanner(facts, patch)).toBe("Needs input: config.yaml — NOT APPLIED");
+    for (const other of [
+      {},
+      { review: "blocked", checks: "passed", reason: "review_blocked" },
+      { review: "approved", checks: "failed", reason: "checks_failed" },
+    ] as const) {
+      const facts = makeOutcomeFacts("succeeded", { ...other, work_state: needsInputState });
+      expect(runOutcomeLabel(facts)).toBe("Needs input: config.yaml");
+      expect(outcomeBanner(facts, answer)).toBe("Needs input: config.yaml");
+      expect(outcomeBanner(facts, patch)).toBe("Needs input: config.yaml — NOT APPLIED");
+    }
   });
 
   it("labels an incomplete succeeded run as Incomplete", () => {
@@ -172,7 +178,7 @@ describe("D-16 work_state veto projections (INV-116)", () => {
     expect(outcomeBanner(facts, answer)).toBe("Incomplete");
   });
 
-  it("a completed/unverified work_state never vetoes the banner", () => {
+  it("shows Done for completed work with approved review and passing checks", () => {
     const done = makeOutcomeFacts("succeeded", {
       checks: "passed",
       review: "approved",
@@ -180,6 +186,8 @@ describe("D-16 work_state veto projections (INV-116)", () => {
     });
     expect(runOutcomeLabel(done)).toBe("Done");
     expect(workStateVetoes(done)).toBe(false);
+    expect(outcomeBanner(done, answer)).toBe("Done");
+    expect(outcomeBanner(done, patch)).toBe("Candidate ready — NOT APPLIED");
   });
 
   it("outcomeExitCode: a needs_input succeeded run exits non-zero WITHOUT flipping lifecycle", () => {
@@ -231,19 +239,15 @@ describe("requiredActionsFor (GH #29 minimal typed required actions)", () => {
   const ids = (facts: RunOutcomeFacts, decided = false): string[] =>
     requiredActionsFor(facts, decided).map((a) => a.id);
 
-  it("(i)+(ii) review blocked, no decision → resolve_review_block + record_operator_decision", () => {
+  it("clears the review and decision actions only after a valid operator decision", () => {
     const facts = makeOutcomeFacts("succeeded", { checks: "passed", review: "blocked" });
     expect(ids(facts)).toEqual(["resolve_review_block", "record_operator_decision"]);
+    expect(ids(facts, true)).toEqual([]);
   });
 
   it("(iii) a failed gate yields fix_failed_checks + the operator-decision affordance", () => {
     const facts = makeOutcomeFacts("succeeded", { checks: "failed", review: "approved" });
     expect(ids(facts)).toEqual(["fix_failed_checks", "record_operator_decision"]);
-  });
-
-  it("a recorded valid operator decision clears the risk-overridable actions", () => {
-    const facts = makeOutcomeFacts("succeeded", { checks: "passed", review: "blocked" });
-    expect(ids(facts, true)).toEqual([]);
   });
 
   it("(iv) a work_state needs_input veto is NON-overridable: provide_required_input only", () => {
@@ -255,6 +259,8 @@ describe("requiredActionsFor (GH #29 minimal typed required actions)", () => {
     // The needs-input veto wins over review; no operator-decision affordance.
     expect(ids(facts)).toEqual(["provide_required_input"]);
     expect(requiredActionsFor(facts, false)[0]?.detail).toContain("config.yaml");
+    expect(ids(facts, true)).toEqual(["provide_required_input"]);
+    expect(requiredActionsFor(facts, true)[0]?.detail).toContain("config.yaml");
   });
 
   it("an incomplete work_state yields complete_incomplete_work", () => {

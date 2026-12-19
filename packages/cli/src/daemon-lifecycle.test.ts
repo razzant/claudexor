@@ -156,6 +156,7 @@ describe("armDaemonLifecycle", () => {
       const root = reapMk(join(tmpdir(), "claudexor-lifecycle-"));
       const signals = new EventEmitter() as EventEmitter & Pick<NodeJS.Process, "on" | "off">;
       const order: string[] = [];
+      const captureTick = vi.fn(async () => {});
       let settle!: () => void;
       const inflight = new Promise<void>((resolve) => {
         settle = resolve;
@@ -165,6 +166,7 @@ describe("armDaemonLifecycle", () => {
         logPath: join(root, "daemon.log"),
         signals,
         snapshot: () => order.push("final"),
+        scopeCapture: { captureTick },
         pidsWriter: {
           refresh: () => {
             order.push("refresh");
@@ -174,9 +176,14 @@ describe("armDaemonLifecycle", () => {
         },
         beginShutdown: async () => {},
       });
+      vi.advanceTimersByTime(5_000);
+      expect(order).toEqual([]);
+      expect(captureTick).not.toHaveBeenCalled();
       lifecycle.beginPidSnapshots();
       vi.advanceTimersByTime(4_000);
       expect(order).toEqual(["refresh", "refresh"]);
+      vi.advanceTimersByTime(100);
+      expect(captureTick).toHaveBeenCalledTimes(2);
       const finalized = lifecycle.finalize();
       await Promise.resolve();
       // The final synchronous snapshot waits for the periodic write in flight.
@@ -186,6 +193,7 @@ describe("armDaemonLifecycle", () => {
       expect(order).toEqual(["refresh", "refresh", "settled", "final"]);
       vi.advanceTimersByTime(4_000);
       expect(order).toHaveLength(4);
+      expect(captureTick).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
@@ -195,22 +203,25 @@ describe("armDaemonLifecycle", () => {
     const root = reapMk(join(tmpdir(), "claudexor-lifecycle-"));
     const signals = new EventEmitter() as EventEmitter & Pick<NodeJS.Process, "on" | "off">;
     let entered = false;
+    const snapshot = vi.fn(() => {
+      throw new Error("snapshot failed");
+    });
     const lifecycle = armDaemonLifecycle({
       daemonDir: root,
       // A directory cannot be append-opened as a log file.
       logPath: root,
       signals,
-      snapshot: () => {
-        throw new Error("snapshot failed");
-      },
+      snapshot,
       beginShutdown: async () => {
         entered = true;
       },
     });
 
+    lifecycle.beginPidSnapshots();
     signals.emit("SIGTERM");
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(entered).toBe(true);
     await expect(lifecycle.finalize()).resolves.toBeUndefined();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(join(root, "pids.json"));
   });
 });

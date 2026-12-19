@@ -143,16 +143,18 @@ describe("core.ignoreStat=true", () => {
   });
 });
 
-describe.each([
-  ["core.ignoreStat=true", IGNORE_STAT, () => {}],
+// The ignoreStat case above also commits after reverting.
+const hiddenByIndex = [
   ["a filesystem monitor that reports nothing", () => {}, lyingMonitor],
   [
     "an assume-unchanged entry",
     () => {},
     (repo: string) => git(repo, "update-index", "--assume-unchanged", "f.txt"),
   ],
-] as const)("%s", (_name, setup, after) => {
-  it("a revert takes the delivered bytes back instead of calling them gone", async () => {
+] as const;
+it.each(hiddenByIndex)(
+  "%s: a revert takes the delivered bytes back instead of calling them gone",
+  async (_name, setup, after) => {
     const f = await fixture(setup, editF, after);
     const delivered = await verifyAndDeliver(
       f.repo,
@@ -168,12 +170,21 @@ describe.each([
 
     expect(reverted).toMatchObject({ reverted: true });
     expect(readFileSync(join(f.repo, "f.txt"), "utf8")).toBe("hello\n");
-  });
+  },
+);
 
-  it("a commit never overwrites an edit the user's Git does not report", async () => {
+it.each([["core.ignoreStat=true", IGNORE_STAT, () => {}], ...hiddenByIndex] as const)(
+  "%s: a commit never overwrites an edit the user's Git does not report",
+  async (_name, setup, after) => {
     const f = await fixture(setup, editF, after);
     writeFileSync(join(f.repo, "f.txt"), "the user's own edit\n");
     const head = git(f.repo, "rev-parse", "HEAD");
+    // Observe what the user's Git would report without refreshing their index.
+    const status = execFileSync("git", ["-C", f.repo, "status", "--porcelain"], {
+      env: { ...ENV, GIT_OPTIONAL_LOCKS: "0" },
+      encoding: "utf8",
+    });
+    expect(status).toBe("");
 
     const delivered = await verifyAndDeliver(
       f.repo,
@@ -182,8 +193,15 @@ describe.each([
       [],
     );
 
-    expect(delivered).toMatchObject({ applied: false });
+    expect(delivered).toMatchObject({
+      applied: false,
+      refused: true,
+      treeMutated: false,
+      refusal: { code: "delivery_conflict", paths: ["f.txt"] },
+      finalVerify: { attempted: false },
+    });
+    expect(delivered.detail).toContain("local state Git does not report");
     expect(readFileSync(join(f.repo, "f.txt"), "utf8")).toBe("the user's own edit\n");
     expect(git(f.repo, "rev-parse", "HEAD")).toBe(head);
-  });
-});
+  },
+);

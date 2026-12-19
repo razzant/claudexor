@@ -224,11 +224,21 @@ describe("Council human CLI terminal display", () => {
       expect(output).toContain(
         `merged by ${allContradictory ? "planner-a" : "planner-b"}; ${allContradictory ? 0 : 1} of 2 contract-accepted draft(s) (degraded)`,
       );
-      expect(output).toContain(
-        "council failures: planner-a: work_report contract: a completed work_report must not list required_inputs",
-      );
-      expect(output).toContain(
-        "Unverified draft retained for the merge: council/draft-planner-a.md",
+      const failed = allContradictory ? ["planner-a", "planner-b"] : ["planner-a"];
+      const failures = output
+        .split("\n")
+        .filter(
+          (line) =>
+            line.includes("council failures:") || line.includes("Unverified draft retained"),
+        );
+      expect(failures.join("\n")).toBe(
+        "  council failures: " +
+          failed
+            .map(
+              (name) =>
+                `${name}: work_report contract: a completed work_report must not list required_inputs\nUnverified draft retained for the merge: council/draft-${name}.md`,
+            )
+            .join("; "),
       );
     },
   );

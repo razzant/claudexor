@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { attemptUsageCostSettlement, routeCostEvidence } from "@claudexor/budget";
 import { EventLog } from "@claudexor/event-log";
-import type { TaskContract } from "@claudexor/schema";
+import type { PaidBudget, TaskContract } from "@claudexor/schema";
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import type { RunInput } from "./orchestrator.js";
 import { createRootLedger } from "./root-ledger.js";
@@ -28,10 +28,10 @@ function log(runId: string, taskId: string): { eventLog: EventLog; path: string 
   return { eventLog, path };
 }
 
-function contract(taskId: string): TaskContract {
+function contract(taskId: string, paid: PaidBudget = { kind: "unlimited" }): TaskContract {
   return {
     task_id: taskId,
-    budget: { paid_budget: { kind: "unlimited" } },
+    budget: { paid_budget: paid },
   } as TaskContract;
 }
 
@@ -43,31 +43,36 @@ function events(path: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+function ledgerFamily(paid?: PaidBudget) {
+  const parentLog = log("run-parent", "task-parent");
+  const childLog = log("run-child", "task-child");
+  const authority = new DelegationBudgetAuthority({ cancelAdmission: () => {} });
+  const parent = createRootLedger({
+    input: { runId: "run-parent" } as RunInput,
+    contract: contract("task-parent", paid),
+    log: parentLog.eventLog,
+    authority,
+    quotaSnapshots: [],
+  });
+  authority.registerParent("run-parent", parent);
+  authority.noteChildAccepted("run-parent", "job-child");
+  const child = createRootLedger({
+    input: {
+      runId: "run-child",
+      delegatedFromRunId: "run-parent",
+      delegationAdmissionId: "job-child",
+    } as RunInput,
+    contract: contract("task-child"),
+    log: childLog.eventLog,
+    authority,
+    quotaSnapshots: [],
+  });
+  return { parent, child, parentLog, childLog };
+}
+
 describe("root ledger cash and valuation disclosure", () => {
   it("keeps estimated subscription valuation separate from exact family cash across a child", () => {
-    const parentLog = log("run-parent", "task-parent");
-    const childLog = log("run-child", "task-child");
-    const authority = new DelegationBudgetAuthority({ cancelAdmission: () => {} });
-    const parent = createRootLedger({
-      input: { runId: "run-parent" } as RunInput,
-      contract: contract("task-parent"),
-      log: parentLog.eventLog,
-      authority,
-      quotaSnapshots: [],
-    });
-    authority.registerParent("run-parent", parent);
-    authority.noteChildAccepted("run-parent", "job-child");
-    const child = createRootLedger({
-      input: {
-        runId: "run-child",
-        delegatedFromRunId: "run-parent",
-        delegationAdmissionId: "job-child",
-      } as RunInput,
-      contract: contract("task-child"),
-      log: childLog.eventLog,
-      authority,
-      quotaSnapshots: [],
-    });
+    const { parent, child, parentLog, childLog } = ledgerFamily();
 
     const subscription = parent.reserve({
       taskId: "task-parent",
@@ -143,35 +148,11 @@ describe("root ledger cash and valuation disclosure", () => {
       },
     ]);
     for (const event of [...events(parentLog.path), ...events(childLog.path)]) {
-      const payload = event["payload"] as Record<string, unknown>;
       expect(event["type"]).toBe("budget.cash");
-      expect(["exact", "estimated", "unknown"]).toContain(payload["valuation_knowledge"]);
     }
   });
   it("keeps unknown native Fast cash distinct from estimated zero across the family", () => {
-    const parentLog = log("run-parent", "task-parent");
-    const childLog = log("run-child", "task-child");
-    const authority = new DelegationBudgetAuthority({ cancelAdmission: () => {} });
-    const parent = createRootLedger({
-      input: { runId: "run-parent" } as RunInput,
-      contract: contract("task-parent"),
-      log: parentLog.eventLog,
-      authority,
-      quotaSnapshots: [],
-    });
-    authority.registerParent("run-parent", parent);
-    authority.noteChildAccepted("run-parent", "job-child");
-    const child = createRootLedger({
-      input: {
-        runId: "run-child",
-        delegatedFromRunId: "run-parent",
-        delegationAdmissionId: "job-child",
-      } as RunInput,
-      contract: contract("task-child"),
-      log: childLog.eventLog,
-      authority,
-      quotaSnapshots: [],
-    });
+    const { parent, child, parentLog, childLog } = ledgerFamily();
     const lease = child.reserve({
       taskId: "task-child",
       intent: "implement",
@@ -213,33 +194,7 @@ describe("root ledger cash and valuation disclosure", () => {
   });
 
   it("discloses an unobserved allowance debit without making a finite family unverifiable", () => {
-    const parentLog = log("run-parent", "task-parent");
-    const childLog = log("run-child", "task-child");
-    const authority = new DelegationBudgetAuthority({ cancelAdmission: () => {} });
-    const finite = {
-      task_id: "task-parent",
-      budget: { paid_budget: { kind: "finite", maxUsd: 0 } },
-    } as TaskContract;
-    const parent = createRootLedger({
-      input: { runId: "run-parent" } as RunInput,
-      contract: finite,
-      log: parentLog.eventLog,
-      authority,
-      quotaSnapshots: [],
-    });
-    authority.registerParent("run-parent", parent);
-    authority.noteChildAccepted("run-parent", "job-child");
-    const child = createRootLedger({
-      input: {
-        runId: "run-child",
-        delegatedFromRunId: "run-parent",
-        delegationAdmissionId: "job-child",
-      } as RunInput,
-      contract: contract("task-child"),
-      log: childLog.eventLog,
-      authority,
-      quotaSnapshots: [],
-    });
+    const { parent, child, parentLog, childLog } = ledgerFamily({ kind: "finite", maxUsd: 0 });
     const lease = child.reserve({
       taskId: "task-child",
       intent: "implement",
@@ -259,6 +214,7 @@ describe("root ledger cash and valuation disclosure", () => {
       source: "codex-subscription",
       provenance: ["fixture"],
     });
+    expect(parent.remainingUsd()).toBe(0);
     expect(parent.terminal()).toBeNull();
     for (const path of [parentLog.path, childLog.path])
       expect(events(path).at(-1)?.payload).toMatchObject({

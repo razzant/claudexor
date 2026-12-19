@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import type { CaptureResult } from "@claudexor/core";
 import { EventLog } from "@claudexor/event-log";
-import { GitBoundaryRootRefusedError, GitInitializationError } from "@claudexor/workspace";
+import { GitBoundaryRootRefusedError } from "@claudexor/workspace";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureWriteModeGitBoundary } from "./git-precondition.js";
 
@@ -111,112 +111,83 @@ describe("write-mode Git precondition", () => {
     }
   });
 
-  it("emits partial Git initialization evidence before the workspace failure", async () => {
-    const root = await mkdtemp(join(tmpdir(), "claudexor-git-precondition-"));
-    roots.push(root);
-    const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
-    const paths = store.createRun("run-partial-init");
-    const log = new EventLog(paths.eventsPath, "run-partial-init", "task-partial-init");
-
-    try {
-      await ensureWriteModeGitBoundary(
-        root,
-        log,
-        store,
-        paths,
-        "run-partial-init",
-        "agent",
-        undefined,
-        async () => {
-          throw new GitInitializationError("git add failed", {
+  // #694 V16: real init followed by an ordinary add failure or a time bound
+  // with no confirmed end. Both report partial progress before run.failed.
+  it.each(["failure", "unconfirmed timeout"] as const)(
+    "reports partial initialization on git add %s",
+    async (reason) => {
+      const root = await mkdtemp(join(tmpdir(), "claudexor-git-precondition-"));
+      roots.push(root);
+      const project = join(root, "project");
+      mkdirSync(project);
+      writeFileSync(join(project, "a.txt"), "a\n");
+      const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
+      const paths = store.createRun("run-bound-init");
+      const log = new EventLog(paths.eventsPath, "run-bound-init", "task-bound-init");
+      intercept = (args) =>
+        args.includes("add")
+          ? Promise.resolve<CaptureResult>(
+              reason === "failure"
+                ? { code: 1, signal: null, stdout: "", stderr: "injected add failure" }
+                : {
+                    code: null,
+                    signal: "SIGKILL",
+                    stdout: "",
+                    stderr: "",
+                    drain: "truncated",
+                    termination: {
+                      status: "unconfirmed",
+                      reason: "output_held",
+                      rootPid: 4242,
+                      groups: [4242],
+                      directExited: true,
+                      directExitObservedAt: Date.now(),
+                      directExit: Promise.resolve(),
+                    },
+                  },
+            )
+          : undefined;
+      try {
+        const failure = await ensureWriteModeGitBoundary(
+          project,
+          log,
+          store,
+          paths,
+          "run-bound-init",
+          "agent",
+        );
+        expect(existsSync(join(project, ".git"))).toBe(true);
+        const events = readFileSync(paths.eventsPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
+        expect(events[0]).toMatchObject({
+          type: "project.git.initialized",
+          payload: {
+            repo_root: project,
             initialized: true,
-            baselineCommitted: false,
-            gitignoreSeeded: false,
-            headSha: null,
-            failedStage: "add",
-          });
-        },
-      );
-      const events = readFileSync(paths.eventsPath, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
-      expect(events[0]).toMatchObject({
-        type: "project.git.initialized",
-        payload: { initialized: true, partial: true, failed_stage: "add" },
-      });
-      expect(events.at(-1)?.type).toBe("run.failed");
-    } finally {
-      log.dispose();
-    }
-  });
-
-  // #694 V16: the real initialization, its `add` cut by the 60 s bound with its end
-  // unproven and no stop taken. The run's boundary reports the partial progress
-  // before its failure, and the failure says the end is unconfirmed.
-  it("reports a first initialization cut at its time bound with an unproven end as partial", async () => {
-    const root = await mkdtemp(join(tmpdir(), "claudexor-git-precondition-"));
-    roots.push(root);
-    const project = join(root, "project");
-    mkdirSync(project);
-    writeFileSync(join(project, "a.txt"), "a\n");
-    const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
-    const paths = store.createRun("run-bound-init");
-    const log = new EventLog(paths.eventsPath, "run-bound-init", "task-bound-init");
-    intercept = (args) =>
-      args.includes("add")
-        ? Promise.resolve({
-            code: null,
-            signal: "SIGKILL",
-            stdout: "",
-            stderr: "",
-            drain: "truncated",
-            termination: {
-              status: "unconfirmed",
-              reason: "output_held",
-              rootPid: 4242,
-              groups: [4242],
-              directExited: true,
-              directExitObservedAt: Date.now(),
-              directExit: Promise.resolve(),
-            },
-          })
-        : undefined;
-    try {
-      const failure = await ensureWriteModeGitBoundary(
-        project,
-        log,
-        store,
-        paths,
-        "run-bound-init",
-        "agent",
-      );
-      expect(existsSync(join(project, ".git"))).toBe(true);
-      const events = readFileSync(paths.eventsPath, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
-      expect(events[0]).toMatchObject({
-        type: "project.git.initialized",
-        payload: {
-          repo_root: project,
-          initialized: true,
-          baseline_committed: false,
-          head_sha: null,
-          partial: true,
-          failed_stage: "add",
-        },
-      });
-      expect(events.at(-1)).toMatchObject({
-        type: "run.failed",
-        payload: { reason: "workspace_unavailable", phase: "workspace" },
-      });
-      expect(failure).toMatchObject({ reason: "workspace_unavailable" });
-      expect(failure?.message).toMatch(
-        /^Git repository initialization was cut at its time bound during add;.*its end is unconfirmed/,
-      );
-    } finally {
-      log.dispose();
-    }
-  });
+            baseline_committed: false,
+            head_sha: null,
+            partial: true,
+            failed_stage: "add",
+          },
+        });
+        expect(events.at(-1)).toMatchObject({
+          type: "run.failed",
+          payload: { reason: "workspace_unavailable", phase: "workspace" },
+        });
+        expect(failure).toMatchObject({ reason: "workspace_unavailable" });
+        if (reason === "failure") {
+          expect(failure?.message).toContain("injected add failure");
+          expect(failure?.message).not.toContain("unconfirmed");
+        } else {
+          expect(failure?.message).toMatch(
+            /^Git repository initialization was cut at its time bound during add;.*its end is unconfirmed/,
+          );
+        }
+      } finally {
+        log.dispose();
+      }
+    },
+  );
 });

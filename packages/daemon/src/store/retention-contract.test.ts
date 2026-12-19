@@ -18,8 +18,12 @@ import { runMutation } from "./mutation.js";
 import { createPartition } from "./partitions.js";
 import { RetentionReferenceReader } from "./retention-reference-reader.js";
 import { diskRetentionReferences } from "./retention-references.js";
-import { RETENTION_AGE_REVISIT_MS } from "./retention-pages.js";
-import { commandRetentionCandidates, MODEL_SETTLED_RECEIPT_RETENTION_MS } from "./retention.js";
+import { observeReads } from "./test-support/observed-reads.js";
+import {
+  commandRetentionCandidates,
+  MODEL_RECEIPT_PAGE_SQL,
+  MODEL_UPLOAD_PAGE_SQL,
+} from "./retention.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -344,74 +348,56 @@ describe("SQL command retention contract", () => {
     expect(f.pruner.pruneHistory(499, MONTH, NOW)).toEqual(["old-0000"]);
   });
 
-  it("holds only a candidate whose inspection addresses cannot be read and prunes the rest", async () => {
-    const f = await fixture();
-    const lines: string[] = [];
-    const pruner = new SqlCommandPruner(f.store, f.blobs, { log: (line) => lines.push(line) });
-    const runDir = join(f.root, "run-unreadable");
-    mkdirSync(runDir);
-    writeFileSync(join(runDir, "attempts"), "not a directory");
-    const rows = Array.from({ length: 502 }, (_, i) =>
-      prepareCommandRow(
-        {
-          id: `old-${String(i).padStart(4, "0")}`,
-          state: "succeeded",
-          params: {},
-          createdAt: new Date(Date.parse(OLD) + i).toISOString(),
-          finishedAt: OLD,
-          ...(i === 0 ? { runId: "run-unreadable", runDir } : {}),
-        },
-        { pid: f.generations[0]!.pid, live: true, operation: "run.create", clientId: null },
-        (bytes) => f.blobs.prepareBody(bytes),
-      ),
-    );
-    runMutation(f.store, (tx) => {
-      for (const row of rows) applyCommandInTx(tx, row, "accept");
-    });
-    expect(pruner.pruneHistory(500, MONTH, NOW)).toEqual(["old-0001", "old-0002"]);
-    expect(f.store.prepare("SELECT id FROM command WHERE run_id=?").get("run-unreadable")).toEqual({
-      id: "old-0000",
-    });
-    expect(lines).toEqual([expect.stringMatching(/old-0000\b.*run-unreadable.*ENOTDIR/)]);
-  });
-
-  it("holds a candidate whose inspection pointer is invalid and prunes the rest", async () => {
-    const f = await fixture();
-    const lines: string[] = [];
-    const pruner = new SqlCommandPruner(f.store, f.blobs, { log: (line) => lines.push(line) });
-    const runDir = join(f.root, "run-invalid-pointer");
-    mkdirSync(join(runDir, "attempts", "a01"), { recursive: true });
-    writeFileSync(join(runDir, "attempts", "a01", "retained-envelope.json"), "{");
-    const rows = Array.from({ length: 502 }, (_, i) =>
-      prepareCommandRow(
-        {
-          id: `old-${String(i).padStart(4, "0")}`,
-          state: "succeeded",
-          params: {},
-          createdAt: new Date(Date.parse(OLD) + i).toISOString(),
-          finishedAt: OLD,
-          ...(i === 0 ? { runId: "run-invalid-pointer", runDir } : {}),
-        },
-        { pid: f.generations[0]!.pid, live: true, operation: "run.create", clientId: null },
-        (bytes) => f.blobs.prepareBody(bytes),
-      ),
-    );
-    runMutation(f.store, (tx) => {
-      for (const row of rows) applyCommandInTx(tx, row, "accept");
-    });
-    expect(pruner.pruneHistory(500, MONTH, NOW)).toEqual(["old-0001", "old-0002"]);
-    expect(
-      f.store.prepare("SELECT id FROM command WHERE run_id=?").get("run-invalid-pointer"),
-    ).toEqual({ id: "old-0000" });
-    expect(lines).toEqual([
-      expect.stringMatching(
-        /old-0000\b.*run-invalid-pointer.*invalid retained-envelope pointer at .*a01[\\/]retained-envelope\.json/,
-      ),
-    ]);
-    // A readable, released address is legitimately nothing held: the row prunes.
-    rmSync(join(runDir, "attempts", "a01", "retained-envelope.json"));
-    expect(pruner.pruneHistory(499, MONTH, NOW)).toEqual(["old-0000"]);
-  });
+  it.each(["run-unreadable", "run-invalid-pointer"])(
+    "keeps %s while pruning its neighbors",
+    async (runId) => {
+      const f = await fixture();
+      const lines: string[] = [];
+      const pruner = new SqlCommandPruner(f.store, f.blobs, { log: (line) => lines.push(line) });
+      const runDir = join(f.root, runId);
+      const attempts = join(runDir, "attempts");
+      const pointer = join(attempts, "a01", "retained-envelope.json");
+      mkdirSync(runDir);
+      if (runId === "run-unreadable") writeFileSync(attempts, "not a directory");
+      else {
+        mkdirSync(join(attempts, "a01"), { recursive: true });
+        writeFileSync(pointer, "{");
+      }
+      const rows = Array.from({ length: 502 }, (_, i) =>
+        prepareCommandRow(
+          {
+            id: `old-${String(i).padStart(4, "0")}`,
+            state: "succeeded",
+            params: {},
+            createdAt: new Date(Date.parse(OLD) + i).toISOString(),
+            finishedAt: OLD,
+            ...(i === 0 ? { runId, runDir } : {}),
+          },
+          { pid: f.generations[0]!.pid, live: true, operation: "run.create", clientId: null },
+          (bytes) => f.blobs.prepareBody(bytes),
+        ),
+      );
+      runMutation(f.store, (tx) => {
+        for (const row of rows) applyCommandInTx(tx, row, "accept");
+      });
+      expect(pruner.pruneHistory(500, MONTH, NOW)).toEqual(["old-0001", "old-0002"]);
+      expect(f.store.prepare("SELECT id FROM command WHERE run_id=?").get(runId)).toEqual({
+        id: "old-0000",
+      });
+      if (runId === "run-unreadable") {
+        expect(lines).toEqual([expect.stringMatching(/old-0000\b.*run-unreadable.*ENOTDIR/)]);
+      } else {
+        expect(lines).toEqual([
+          expect.stringMatching(
+            /old-0000\b.*run-invalid-pointer.*invalid retained-envelope pointer at .*a01[\\/]retained-envelope\.json/,
+          ),
+        ]);
+        // A readable, released address is legitimately nothing held: the row prunes.
+        rmSync(pointer);
+        expect(pruner.pruneHistory(499, MONTH, NOW)).toEqual(["old-0000"]);
+      }
+    },
+  );
 
   it("keeps needs-decision, retained custody, continuation and recent rows; hides old generations", async () => {
     const f = await fixture(),
@@ -522,25 +508,26 @@ describe("SQL command retention contract", () => {
         pid,
       );
     });
-    f.store.transaction(() =>
+    for (const point of ["BEFORE DELETE ON command", "AFTER INSERT ON pruned_root"]) {
       f.store.exec(
-        "CREATE TRIGGER fail_prune BEFORE DELETE ON command BEGIN SELECT RAISE(ABORT,'prune failure'); END",
-      ),
-    );
-    expect(() => f.pruner.prune(["victim"])).toThrow(/prune failure/);
-    for (const table of [
-      "command",
-      "turn",
-      "interaction",
-      "operator_decision",
-      "run_terminal",
-      "event",
-    ])
-      expect(f.store.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 1 });
-    expect(f.store.prepare("SELECT count(*) AS n FROM idempotency").get()).toEqual({ n: 3 });
-    expect(f.store.prepare("SELECT count(*) AS n FROM pruned_root").get()).toEqual({ n: 0 });
-    f.store.transaction(() => f.store.exec("DROP TRIGGER fail_prune"));
+        `CREATE TRIGGER fail_prune ${point} BEGIN SELECT RAISE(ABORT,'prune failure'); END`,
+      );
+      expect(() => f.pruner.prune(["victim"])).toThrow(/prune failure/);
+      for (const table of [
+        "command",
+        "turn",
+        "interaction",
+        "operator_decision",
+        "run_terminal",
+        "event",
+      ])
+        expect(f.store.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 1 });
+      expect(f.store.prepare("SELECT count(*) AS n FROM idempotency").get()).toEqual({ n: 3 });
+      expect(f.store.prepare("SELECT count(*) AS n FROM pruned_root").get()).toEqual({ n: 0 });
+      f.store.transaction(() => f.store.exec("DROP TRIGGER fail_prune"));
+    }
     f.pruner.prune(["victim"]);
+    expect(f.store.prepare("SELECT root FROM pruned_root").all()).toEqual([{ root: "/fixture" }]);
     for (const table of ["command", "interaction", "operator_decision", "run_terminal", "event"])
       expect(f.store.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
     expect(f.store.prepare("SELECT owner FROM idempotency").all()).toEqual([{ owner: "turn" }]);
@@ -550,7 +537,7 @@ describe("SQL command retention contract", () => {
     ]);
   });
 
-  it("retires 30-day model receipts with their events and bindings, keeping account resets and only aging their event copies", async () => {
+  it("retires settled model receipts at 24 hours and only account-reset event copies at 30 days", async () => {
     const f = await fixture(),
       pid = f.generations[0]!.pid,
       events = new SqlEventLedger(f.store, f.blobs, f.generations[0]!);
@@ -592,17 +579,19 @@ describe("SQL command retention contract", () => {
     });
     const models = rows.filter((_, i) => i % 2 === 0).map(({ prepared }) => prepared.row.id);
     // Product cap/age are 0 here: settled model receipts follow only their own 24h rule (1A).
-    expect(
-      f.pruner.pruneHistory(0, 0, Date.parse(OLD) + MODEL_SETTLED_RECEIPT_RETENTION_MS - 1),
-    ).toEqual([]);
+    const day = 24 * 60 * 60 * 1000;
+    const pruneAt = (age: number) => f.pruner.pruneHistory(0, 0, Date.parse(OLD) + age);
+    expect(pruneAt(day - 1)).toEqual([]);
     expect(f.store.prepare("SELECT count(*) AS n FROM command").get()).toEqual({ n: 120 });
-    expect(
-      f.pruner.pruneHistory(0, 0, Date.parse(OLD) + MODEL_SETTLED_RECEIPT_RETENTION_MS),
-    ).toEqual(models);
-    // Account-reset stream copies stay until their own 30-day window (NOW).
-    expect(f.store.prepare("SELECT count(*) AS n FROM event").get()).toEqual({ n: 60 });
+    expect(pruneAt(day)).toEqual(models);
+    const eventCount = () => f.store.prepare("SELECT count(*) AS n FROM event").get();
+    expect(eventCount()).toEqual({ n: 60 });
+    expect(pruneAt(MONTH - 1)).toEqual([]);
+    expect(eventCount()).toEqual({ n: 60 });
+    expect(pruneAt(MONTH)).toEqual([]);
+    expect(eventCount()).toEqual({ n: 0 });
     expect(f.pruner.pruneHistory(0, 0, NOW)).toEqual([]);
-    expect(f.store.prepare("SELECT count(*) AS n FROM event").get()).toEqual({ n: 0 });
+    expect(eventCount()).toEqual({ n: 0 });
     expect(f.store.prepare("SELECT DISTINCT kind FROM command").all()).toEqual([
       { kind: "account_reset" },
     ]);
@@ -665,8 +654,10 @@ describe("SQL command retention contract", () => {
     expect(pruner.pruneHistory(500, MONTH, NOW + 5_000)).toEqual([]);
     expect(envelopeProbes).toBe(0);
 
-    // At the hourly revisit, the exempt prefix is re-probed once.
-    expect(pruner.pruneHistory(500, MONTH, NOW + RETENTION_AGE_REVISIT_MS)).toEqual([]);
+    const hour = 60 * 60 * 1000;
+    expect(pruner.pruneHistory(500, MONTH, NOW + hour - 1)).toEqual([]);
+    expect(envelopeProbes).toBe(0);
+    expect(pruner.pruneHistory(500, MONTH, NOW + hour)).toEqual([]);
     expect(envelopeProbes).toBe(15);
   });
 
@@ -877,13 +868,13 @@ describe("SQL command retention contract", () => {
     expect(f.store.prepare("SELECT count(*) AS n FROM resource").get()).toEqual({ n: 0 });
   });
 
-  it("stops each phase once per drain cycle without LCM restarts or slow-upload event-check loops (Astra Major #3)", async () => {
+  it("completes each retention phase once while a longer phase drains", async () => {
     const f = await fixture();
     const pid = f.generations[0]!.pid;
     const young = new Date(NOW - 60_000).toISOString();
 
     // Part 1: 401 young failed model receipts (5 calls) + 1,201 cancelled uploads (7 calls)
-    // + 201 aged product events under the 500 cap (3 calls) -> must settle idle in 7 calls, NOT LCM(5,7,3)=105!
+    // The event scan also has three pages, with an unowned event on its last page.
     f.store.transaction(() => {
       const sha = "d".repeat(64);
       f.store
@@ -915,17 +906,30 @@ describe("SQL command retention contract", () => {
         insProd.run(`kept-p-${i}`, pid, OLD, OLD, sha);
         insEv.run(pid, 10_000 + i, OLD, `c:kept-p-${i}:a`, sha);
       }
+      insEv.run(pid, 10_201, OLD, "c:gone:a", sha);
     });
 
     const pruner = new SqlCommandPruner(f.store, f.blobs, { maxCallMs: 10_000 });
+    const counts = { receipts: 0, uploads: 0, events: 0 };
+    const eventRead = (sql: string) => /^\s*SELECT\b[^;]*\bFROM\s+event\b/i.test(sql);
     let calls = 0;
     do {
-      calls += 1;
-      expect(pruner.pruneHistory(500, MONTH, NOW)).toEqual([]);
+      calls++;
+      const { result, reads } = observeReads(f.store, () => pruner.pruneHistory(500, MONTH, NOW));
+      expect(result).toEqual([]);
+      for (const { sql, rows } of reads) {
+        if (sql === MODEL_RECEIPT_PAGE_SQL) counts.receipts += rows;
+        if (sql === MODEL_UPLOAD_PAGE_SQL) counts.uploads += rows;
+        if (eventRead(sql)) counts.events += rows;
+      }
     } while (pruner.moreBacklogPending && calls < 20);
     expect(pruner.moreBacklogPending).toBe(false);
     expect(calls).toBe(7);
-
+    expect(counts).toEqual({ receipts: 401, uploads: 1201, events: 202 });
+    expect(f.store.prepare("SELECT count(*) AS n,max(seq) AS last FROM event").get()).toEqual({
+      n: 201,
+      last: 10200,
+    });
     // Part 2: Controlled slow-upload clock (31ms per upload read > 25ms budget) must NOT loop
     // indefinitely on deferred pendingEventsCheck: settles idle in 2 calls!
     const f2 = await fixture();
@@ -936,33 +940,21 @@ describe("SQL command retention contract", () => {
         )
         .run(Buffer.from(JSON.stringify({ sql: true, request: { purpose: "model" } })));
     });
-    let slowClock = 0;
-    const origPrep = f2.store.prepare.bind(f2.store);
-    vi.spyOn(f2.store, "prepare").mockImplementation((sql: string) => {
-      const stmt = origPrep(sql);
-      if (!sql.includes("FROM upload")) return stmt;
-      return new Proxy(stmt, {
-        get(target, key) {
-          const val = Reflect.get(target, key, target) as unknown;
-          if (typeof val !== "function") return val;
-          return (...args: unknown[]) => {
-            const out = (val as (...a: unknown[]) => unknown).apply(target, args);
-            if (key === "all" && Array.isArray(out) && out.length > 0) slowClock += 31;
-            return out;
-          };
-        },
+    const { reads } = observeReads(f2.store, (observed) => {
+      const slowPruner = new SqlCommandPruner(f2.store, f2.blobs, {
+        maxCallMs: 25,
+        nowPerf: () =>
+          31 * observed.filter((r) => r.sql === MODEL_UPLOAD_PAGE_SQL && r.rows > 0).length,
       });
+      let slowCalls = 0;
+      do {
+        slowCalls++;
+        slowPruner.pruneHistory(500, MONTH, NOW);
+      } while (slowPruner.moreBacklogPending && slowCalls < 8);
+      expect(slowPruner.moreBacklogPending).toBe(false);
+      expect(slowCalls).toBe(2);
     });
-    const slowPruner = new SqlCommandPruner(f2.store, f2.blobs, {
-      maxCallMs: 25,
-      nowPerf: () => slowClock,
-    });
-    let slowCalls = 0;
-    do {
-      slowCalls += 1;
-      slowPruner.pruneHistory(500, MONTH, NOW);
-    } while (slowPruner.moreBacklogPending && slowCalls < 8);
-    expect(slowPruner.moreBacklogPending).toBe(false);
-    expect(slowCalls).toBe(2);
+    expect(reads.filter((r) => r.sql === MODEL_UPLOAD_PAGE_SQL && r.rows > 0)).toHaveLength(1);
+    expect(reads.filter((r) => eventRead(r.sql))).toHaveLength(1);
   });
 });

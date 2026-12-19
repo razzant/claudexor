@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCapture, type CaptureResult } from "@claudexor/core";
 import { sha256 } from "@claudexor/util";
-import { DecisionRecord, makeOutcomeFacts } from "@claudexor/schema";
+import { DecisionRecord, FinalVerifyRecord, makeOutcomeFacts } from "@claudexor/schema";
 import {
   blockedDecisionOverride,
   checkPatch,
@@ -25,8 +25,13 @@ import {
   validateApplyGate,
   verifyAndDeliver,
 } from "./index.js";
+import * as publication from "./publication-gate.js";
+import * as scanner from "./publication-scan.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
+
+const gate = vi.spyOn(publication, "gatePublication");
+const scan = vi.spyOn(scanner, "scanPublication");
 
 let intercept: ((args: string[]) => CaptureResult | undefined) | null = null;
 vi.mock("@claudexor/core", async (original) => {
@@ -53,7 +58,9 @@ __afterAllReap(() => {
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 async function git(repo: string, args: string[]) {
-  return runCapture("git", ["-C", repo, ...args], { timeoutMs: 30_000 });
+  const result = await runCapture("git", ["-C", repo, ...args], { timeoutMs: 30000 });
+  expect(result.code, "Git fixture command failed").toBe(0);
+  return result;
 }
 
 async function makePatchRepo(): Promise<{ repo: string; patch: string }> {
@@ -83,14 +90,6 @@ async function makeModifyDeletePatchRepo(): Promise<{ repo: string; patch: strin
 }
 
 describe("delivery", () => {
-  it("fresh-verifies immediately before a protected mutation", async () => {
-    const { repo, patch } = await makePatchRepo();
-    const result = await verifyAndDeliver(repo, patch, { mode: "apply", protectedApply: true });
-    expect(result.applied).toBe(true);
-    expect(result.finalVerify).toMatchObject({ attempted: true, applied_cleanly: true });
-    expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("two\n");
-  });
-
   it("refuses mutation when a fresh deterministic gate fails", async () => {
     const { repo, patch } = await makePatchRepo();
     const result = await verifyAndDeliver(repo, patch, { mode: "apply", protectedApply: true }, [
@@ -154,26 +153,32 @@ describe("delivery", () => {
     const waitGate = [
       "const fs=require('fs')",
       `fs.writeFileSync(${JSON.stringify(started)},'started')`,
-      `while(!fs.existsSync(${JSON.stringify(release)})){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10)}`,
+      "const deadline=Date.now()+10000",
+      `while(!fs.existsSync(${JSON.stringify(release)})){if(Date.now()>deadline)process.exit(10);Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10)}`,
     ].join(";");
     const first = verifyAndDeliver(repo, patchA, { mode: "apply", protectedApply: true }, [
       { id: "hold-first", program: process.execPath, args: ["-e", waitGate] },
     ]);
-    for (let attempt = 0; attempt < 200 && !existsSync(started); attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    let second: typeof first | undefined;
+    try {
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), {
+        interval: 10,
+        timeout: 5000,
+      });
+      second = verifyAndDeliver(repo, patchB, { mode: "apply", protectedApply: true }, [
+        {
+          id: "observe-first",
+          program: process.execPath,
+          args: [
+            "-e",
+            "const fs=require('fs');process.exit(fs.readFileSync('a.txt','utf8')==='two\\n'?0:9)",
+          ],
+        },
+      ]);
+    } finally {
+      writeFileSync(release, "release\n");
+      await Promise.allSettled([first, second]);
     }
-    expect(existsSync(started)).toBe(true);
-    const second = verifyAndDeliver(repo, patchB, { mode: "apply", protectedApply: true }, [
-      {
-        id: "observe-first",
-        program: process.execPath,
-        args: [
-          "-e",
-          "const fs=require('fs');process.exit(fs.readFileSync('a.txt','utf8')==='two\\n'?0:9)",
-        ],
-      },
-    ]);
-    writeFileSync(release, "release\n");
     await expect(first).resolves.toMatchObject({ applied: true });
     await expect(second).resolves.toMatchObject({ applied: true });
     expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("two\n");
@@ -193,10 +198,15 @@ describe("delivery", () => {
   it("branch mode creates a branch with the commit", async () => {
     const { repo, patch } = await makePatchRepo();
     const res = await deliver(repo, patch, { mode: "branch", message: "x" });
+    expect(res.applied).toBe(true);
     expect(res.branch).toMatch(/^claudexor\//);
     expect(res.commit).toBeTruthy();
     const branch = (await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
     expect(branch).toBe(res.branch);
+    expect(res.commit).toBe((await git(repo, ["rev-parse", "HEAD"])).stdout.trim());
+    expect(execFileSync("git", ["-C", repo, "show", "HEAD:a.txt"], { encoding: "utf8" })).toBe(
+      "two\n",
+    );
   });
 
   it("commit delivery stages modified files and deletions from the patch", async () => {
@@ -223,6 +233,7 @@ describe("delivery", () => {
 
   it("never captures a path staged concurrently after preflight", async () => {
     const { repo, patch } = await makePatchRepo();
+    const head = (await git(repo, ["rev-parse", "HEAD"])).stdout.trim();
     const wrapperDir = reapMk(join(tmpdir(), "claudexor-git-wrapper-"));
     const marker = join(wrapperDir, "inject-on-live-write-tree");
     const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
@@ -267,7 +278,9 @@ describe("delivery", () => {
       expect((await git(repo, ["diff", "--cached", "--name-only"])).stdout.trim()).toBe(
         "concurrent.txt",
       );
-      expect((await git(repo, ["rev-parse", "HEAD"])).stdout.trim()).not.toBe(res.commit);
+      expect((await git(repo, ["rev-parse", "HEAD"])).stdout.trim()).toBe(head);
+      expect((await git(repo, ["branch", "--show-current"])).stdout.trim()).toBe("main");
+      expect(res.commit).toBeUndefined();
     } finally {
       process.execPath = oldExecPath;
       process.env.PATH = oldPath;
@@ -279,38 +292,22 @@ describe("delivery", () => {
   // into this gate, so a recorded non-succeeded terminal state is refused even
   // when decision.status=success — the convergence stale-diff + required-review case
   // where decision is success but the run terminal stayed not_converged.
-  it("refuses apply for a non-succeeded recorded lifecycle despite an applyable decision", () => {
+  it("checks the recorded lifecycle before requiring final verification", () => {
     const decision = DecisionRecord.parse({
       winner: "a01",
       facts: makeOutcomeFacts("succeeded", { review: "approved" }),
     });
-    const err = validateApplyGate({
-      state: "failed",
+    const input = {
       decision,
       workProduct: null,
       patch: "diff --git a/x b/x\n",
       originalRepoRoot: "/x",
       targetRepoRoot: "/x",
-    });
-    expect(err).toContain("the run is still failed");
-  });
-
-  it("a succeeded lifecycle with an approved decision is NOT refused by the lifecycle/decision checks", () => {
-    const decision = DecisionRecord.parse({
-      winner: "a01",
-      facts: makeOutcomeFacts("succeeded", { review: "approved" }),
-    });
-    // workProduct null trips a LATER check, not the state/decision gates — proving
-    // those two gates pass for a succeeded+success run (parity with the daemon).
-    const err = validateApplyGate({
-      state: "succeeded",
-      decision,
-      workProduct: null,
-      patch: "diff --git a/x b/x\n",
-      originalRepoRoot: "/x",
-      targetRepoRoot: "/x",
-    });
-    expect(err).toBe("This change needs a fresh final check before it can be applied.");
+    };
+    expect(validateApplyGate({ ...input, state: "failed" })).toContain("the run is still failed");
+    expect(validateApplyGate({ ...input, state: "succeeded" })).toBe(
+      "This change needs a fresh final check before it can be applied.",
+    );
   });
 });
 
@@ -330,15 +327,15 @@ async function initRepo(): Promise<string> {
 }
 
 describe("protected apply path", () => {
-  it.each(["before", "after", "both"])(
-    "branch cleanup survives a failed %s status observation after checkout",
+  it.each(["before", "after", "both", "neither"])(
+    "cleans up a rejected apply after checkout (status unavailable: %s)",
     async (unavailable) => {
       const { repo, patch } = await makePatchRepo();
       const branch = "claudexor/status-fault";
       const index = execFileSync("git", ["-C", repo, "write-tree"], { encoding: "utf8" });
       let onBranch = false;
       let reads = 0;
-      let applies = 0;
+      const branchesAtApply: string[] = [];
       intercept = (args) => {
         if (args[1] !== repo) return;
         if (args.includes("checkout") && args.includes("-b") && args.includes(branch))
@@ -359,17 +356,31 @@ describe("protected apply path", () => {
             };
         }
         if (args.includes("apply") && !args.includes("--check")) {
-          applies++;
+          branchesAtApply.push(
+            execFileSync("git", ["-C", repo, "branch", "--show-current"], {
+              encoding: "utf8",
+            }).trim(),
+          );
           return { code: 1, signal: null, stdout: "", stderr: "apply sentinel" };
         }
       };
       const result = await deliver(repo, patch, { mode: "branch", branch });
-      expect(result).toMatchObject({ applied: false, branch, treeMutated: true });
+      expect(result).toMatchObject({
+        applied: false,
+        branch,
+        treeMutated: unavailable !== "neither",
+      });
       expect(result.detail).toContain("apply sentinel");
-      expect(result.detail).toContain("target state is unknown");
-      expect(result.detail).not.toMatch(/remain at|target changed/);
+      if (unavailable === "neither") {
+        expect(result.detail).toContain(
+          "tree and index remain at the observed pre-operation state",
+        );
+      } else {
+        expect(result.detail).toContain("target state is unknown");
+        expect(result.detail).not.toMatch(/remain at|target changed/);
+      }
       expect(reads).toBe(2);
-      expect(applies).toBe(1);
+      expect(branchesAtApply).toEqual([branch]);
       expect((await git(repo, ["branch", "--show-current"])).stdout.trim()).toBe("main");
       expect((await git(repo, ["branch", "--list", branch])).stdout.trim()).toBe("");
       expect((await git(repo, ["write-tree"])).stdout).toBe(index);
@@ -413,9 +424,8 @@ describe("protected apply path", () => {
     },
   );
 
-  it("a conflicting 3way apply refuses cleanly with the tree RESTORED (adopted:false means unchanged)", async () => {
+  it("rejects a conflicting patch in the temporary index before touching the target", async () => {
     const repo = await initRepo();
-    // Patch built against content the tree no longer has -> --check refuses.
     writeFileSync(join(repo, "f.txt"), "original\n");
     gitq(repo, ["add", "-A"]);
     gitq(repo, ["commit", "-qm", "seed"]);
@@ -433,12 +443,13 @@ describe("protected apply path", () => {
     const res = await deliver(repo, patch, { mode: "apply" });
     expect(res.applied).toBe(false);
     expect(res.treeMutated).toBe(false); // the INV-114 guarantee
+    expect(res.detail).toContain("scratch git apply failed during patch materialization");
     const after = execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" });
     expect(after).toBe(before);
     expect(readFileSync(join(repo, "f.txt"), "utf8")).toBe("original\n");
   });
 
-  it("branch delivery on a FAILED apply returns to the original branch and deletes the scratch branch", async () => {
+  it("refuses an invalid branch patch during materialization and keeps main", async () => {
     const repo = await initRepo();
     writeFileSync(join(repo, "f.txt"), "original\n");
     gitq(repo, ["add", "-A"]);
@@ -455,16 +466,10 @@ describe("protected apply path", () => {
     const res = await deliver(repo, badPatch, { mode: "branch", branch: "claudexor/scratch-x" });
     expect(res.applied).toBe(false);
     expect(res.treeMutated).toBe(false);
-    const head = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-      cwd: repo,
-      encoding: "utf8",
-    }).trim();
-    expect(head).not.toBe("claudexor/scratch-x");
-    const branches = execFileSync("git", ["branch", "--list", "claudexor/scratch-x"], {
-      cwd: repo,
-      encoding: "utf8",
-    });
-    expect(branches.trim()).toBe("");
+    expect(res.detail).toContain("scratch git apply failed during patch materialization");
+    expect((await git(repo, ["branch", "--show-current"])).stdout.trim()).toBe("main");
+    expect((await git(repo, ["branch", "--list", "claudexor/scratch-x"])).stdout.trim()).toBe("");
+    expect(readFileSync(join(repo, "f.txt"), "utf8")).toBe("original\n");
   });
 
   it("treats repo-local .claudexor-review-evidence as user state and refuses to absorb it", async () => {
@@ -523,9 +528,20 @@ describe("final_verify apply-gate consumer (INV-115)", () => {
     });
   }
 
-  it("refuses apply when the patch failed to apply on the verify tree (no override possible)", () => {
-    const err = gateWith({ attempted: true, applied_cleanly: false, reason: "conflict vs base" });
-    expect(err).toContain("no longer applies onto a fresh copy");
+  it("refuses a mechanical conflict even with a hash-bound risk override", () => {
+    const conflict = { attempted: true, applied_cleanly: false, reason: "conflict vs base" };
+    expect(gateWith(conflict)).toContain("no longer applies onto a fresh copy");
+    const decision = {
+      facts: makeOutcomeFacts("succeeded", { review: "blocked", reason: "review_blocked" }),
+    };
+    const operatorDecision = { action: "accept_risk", patch_sha256: sha256(patch) };
+    const check = (verification: Record<string, unknown>) =>
+      gateWith(null, decision, {
+        operatorDecision,
+        finalVerify: FinalVerifyRecord.parse(verification),
+      });
+    expect(check({ attempted: true, applied_cleanly: true, gates_passed: false })).toBeNull();
+    expect(check(conflict)).toContain("no longer applies onto a fresh copy");
   });
 
   it("refuses apply when verify gates failed (override path exists for blocked runs)", () => {
@@ -570,25 +586,14 @@ describe("final_verify apply-gate consumer (INV-115)", () => {
     const errored = { attempted: true, applied_cleanly: null, reason: "worktree add failed" };
     const refusal = gateWith(errored);
     expect(refusal).toContain("confirm this change applies onto a fresh copy");
-    // A verifier error BLOCKS the run (fail-closed), so the reachable override
-    // combination is state=blocked + a typed accept_risk decision (INV-111:
-    // risk overrides unblock ONLY blocked runs — succeeded-state overrides
-    // are unreachable and the gate refuses them).
-    const blockedDecision = DecisionRecord.parse({
-      ...baseDecision,
-      facts: makeOutcomeFacts("succeeded", { checks: "failed", reason: "checks_failed" }),
-      final_verify: errored,
-    });
-    const overridden = validateApplyGate({
-      state: "succeeded",
-      decision: blockedDecision,
-      workProduct: { ...wp, meta: { patch_sha256: sha256(patch) } } as never,
-      patch,
-      originalRepoRoot: process.cwd(),
-      targetRepoRoot: process.cwd(),
-      operatorDecision: { action: "accept_risk", patch_sha256: sha256(patch) },
-    });
-    expect(overridden).toBeNull();
+    const facts = makeOutcomeFacts("succeeded", { checks: "failed", reason: "checks_failed" });
+    expect(
+      gateWith(
+        errored,
+        { facts },
+        { operatorDecision: { action: "accept_risk", patch_sha256: sha256(patch) } },
+      ),
+    ).toBeNull();
   });
 });
 
@@ -669,13 +674,10 @@ describe("D-16 work_state veto refuses apply even on a clean review (INV-116, B-
     workState: needsInputState,
   };
 
-  it("validateApplyGate refuses a needs_input winner despite an approved review + clean verify", () => {
+  it("refuses needs_input and directs the operator to the missing input", () => {
     const err = validateApplyGate(vetoInput);
     expect(err).not.toBeNull();
     expect(err).toMatch(/needs more input/i);
-  });
-
-  it("deriveApplyEligibility reports a typed needs_input disposition, not applyable", () => {
     const verdict = deriveApplyEligibility(vetoInput);
     expect(verdict.eligible).toBe(false);
     expect(verdict.state).toBe("needs_input");
@@ -691,6 +693,27 @@ describe("D-16 work_state veto refuses apply even on a clean review (INV-116, B-
     };
     expect(validateApplyGate(withOverride)).toMatch(/needs more input/i);
     expect(deriveApplyEligibility(withOverride).eligible).toBe(false);
+    const blocked = (workState: NonNullable<typeof cleanDecision.facts.work_state>) => ({
+      ...withOverride,
+      workState,
+      decision: DecisionRecord.parse({
+        ...cleanDecision,
+        facts: makeOutcomeFacts("succeeded", {
+          review: "blocked",
+          reason: "review_blocked",
+          work_state: workState,
+        }),
+      }),
+    });
+    const completed = blocked({ state: "completed", source: "constrained" });
+    expect(validateApplyGate(completed)).toBeNull();
+    expect(deriveApplyEligibility(completed).eligible).toBe(true);
+    const unfinished = blocked(needsInputState);
+    expect(validateApplyGate(unfinished)).toEqual(expect.stringMatching(/needs more input/i));
+    expect(deriveApplyEligibility(unfinished)).toMatchObject({
+      eligible: false,
+      state: "needs_input",
+    });
   });
 
   it("an incomplete work_state is a distinct typed disposition, also non-applyable", () => {
@@ -748,15 +771,12 @@ describe("authorized override unlocks the JIT final verify at apply (QA-032)", (
   };
 
   it("read-only projection of a hash-bound accept_risk is eligible (verify runs at apply)", () => {
+    expect(validateApplyGate(readOnlyInput)).toBeNull();
     const verdict = deriveApplyEligibility(readOnlyInput);
     expect(verdict.eligible).toBe(true);
     expect(verdict.state).toBe("verify_pending");
     // Not the dead-end 'fresh final check' refusal, and no loop back to a review.
     expect(verdict.requiredAction).toBeNull();
-  });
-
-  it("the read-only apply gate no longer dead-ends after a valid override", () => {
-    expect(validateApplyGate(readOnlyInput)).toBeNull();
   });
 
   it("WITHOUT an override the blocked run stays fail-closed (not eligible)", () => {
@@ -767,6 +787,8 @@ describe("authorized override unlocks the JIT final verify at apply (QA-032)", (
     const verdict = deriveApplyEligibility(noOverride);
     expect(verdict.eligible).toBe(false);
     expect(verdict.state).toBe("needs_review");
+    expect(verdict.requiredAction).not.toMatch(/run a review/i);
+    expect(verdict.requiredAction).toMatch(/accept the risk/i);
   });
 
   it("at APPLY time a supplied fresh verify is gated normally, not treated as pending", () => {
@@ -774,13 +796,6 @@ describe("authorized override unlocks the JIT final verify at apply (QA-032)", (
     expect(
       validateApplyGate({ ...readOnlyInput, finalVerify: { attempted: false } as never }),
     ).toContain("fresh final check");
-  });
-
-  it("the blocked-run hint no longer loops back to 'run a review first'", () => {
-    const { operatorDecision: _omit, ...noOverride } = readOnlyInput;
-    const verdict = deriveApplyEligibility(noOverride);
-    expect(verdict.requiredAction).not.toMatch(/run a review/i);
-    expect(verdict.requiredAction).toMatch(/accept the risk/i);
   });
 
   it.each([
@@ -1003,14 +1018,14 @@ describe("'pr' publishes only what the pinned publication scanner passes (INV-14
     }
   }
 
-  async function unchanged(repo: string, refs: () => string) {
+  async function unchanged(repo: string, refs: () => string, file = "NEW.txt") {
     const head = (await git(repo, ["rev-parse", "HEAD"])).stdout.trim();
     const branches = (await git(repo, ["branch", "--list"])).stdout;
     const remote = refs();
     return async () => {
       expect((await git(repo, ["rev-parse", "HEAD"])).stdout.trim()).toBe(head);
       expect((await git(repo, ["branch", "--list"])).stdout).toBe(branches);
-      expect(existsSync(join(repo, "NEW.txt"))).toBe(false);
+      expect(existsSync(join(repo, file))).toBe(false);
       expect(refs()).toBe(remote);
     };
   }
@@ -1068,6 +1083,9 @@ describe("'pr' publishes only what the pinned publication scanner passes (INV-14
         scannerConfigDir: reapMk(join(tmpdir(), "claudexor-no-scanner-")),
       });
       expect(res.applied).toBe(true);
+      expect(gate).not.toHaveBeenCalled();
+      expect(scan).not.toHaveBeenCalled();
+      expect(readFileSync(join(repo, "NEW.txt"), "utf8") === `token = "${token}"\n`).toBe(true);
       expect(refs()).toBe(remoteBefore);
     },
   );
@@ -1100,7 +1118,7 @@ describe("'pr' publishes only what the pinned publication scanner passes (INV-14
       const { repo, refs } = await repoWithRemote("ordinary line");
       const name = `cfg-${token}.txt`;
       const patch = `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+token = "${token}"\n`;
-      const check = await unchanged(repo, refs);
+      const check = await unchanged(repo, refs, name);
       const res = await deliver(repo, patch, { mode: "pr", message: "open pr" });
       expect(res.publicationRefusal?.code).toBe("publication_scan_findings");
       expect(res.detail).toMatch(
@@ -1286,6 +1304,7 @@ describe("'pr' publishes only what the pinned publication scanner passes (INV-14
         });
         expect(res).toMatchObject({ mode: "pr", applied: true, branch: "claudexor/pushurl" });
         expect(push.refs()).toContain(`${res.commit} commit\trefs/heads/claudexor/pushurl`);
+        expect(scan.mock.calls.map(([{ logOpts }]) => logOpts.split(" ")[0])).toEqual([res.commit]);
         expect(refs()).toBe(fetchBefore);
         expect((await git(repo, ["config", "branch.claudexor/pushurl.merge"])).stdout.trim()).toBe(
           "refs/heads/claudexor/pushurl",
@@ -1332,21 +1351,15 @@ describe("'pr' publishes only what the pinned publication scanner passes (INV-14
       writeFileSync(body, `Notes\n\ntoken = "${token}"\n`);
       const check = await unchanged(repo, refs);
       const res = await deliver(repo, patch, { mode: "pr", message: "open pr", prBodyFile: body });
+      expect(res).toMatchObject({
+        mode: "pr",
+        applied: false,
+        refused: true,
+        treeMutated: false,
+        publicationRefusal: { code: "publication_scan_findings" },
+      });
       expect(res.detail).toMatch(/github-pat in pull request body/);
       await check();
-    });
-
-    it("reports a failed push honestly after a clean scan; the local commit is kept", async () => {
-      const { repo, patch, refs } = await repoWithRemote("ordinary line");
-      const remote = (await git(repo, ["remote", "get-url", "origin"])).stdout.trim();
-      writeFileSync(join(remote, "hooks", "pre-receive"), "#!/bin/sh\nexit 1\n");
-      chmodSync(join(remote, "hooks", "pre-receive"), 0o755);
-      const remoteBefore = refs();
-      const res = await deliver(repo, patch, { mode: "pr", message: "open pr" });
-      expect(res.applied).toBe(false);
-      expect(res.commit).toBeTruthy();
-      expect(res.detail).toContain("push failed");
-      expect(refs()).toBe(remoteBefore);
     });
 
     /** A remote whose receive hook refuses every push, after the scan passed. */
@@ -1364,6 +1377,7 @@ describe("'pr' publishes only what the pinned publication scanner passes (INV-14
       const before = (await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
       const res = await deliver(repo, patch, { mode: "pr", message: "open pr" });
       expect(res).toMatchObject({ applied: false, treeMutated: false });
+      expect(res.commit).toBeTruthy();
       expect(res.detail).toContain("push failed");
       expect((await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()).toBe(before);
       expect((await git(repo, ["status", "--porcelain"])).stdout).toBe("");
@@ -1425,20 +1439,15 @@ describe("'pr' publishes only what the pinned publication scanner passes (INV-14
 });
 
 describe("idempotent replay is a typed no-op, divergence is a conflict (#26)", () => {
-  it("reverse-checks the exact postimage the tree already holds", async () => {
+  it("verifies and applies the patch once, then reports an idempotent replay", async () => {
     const { repo, patch } = await makePatchRepo();
-    // Apply once: the tree becomes the patch's postimage.
     const first = await verifyAndDeliver(repo, patch, { mode: "apply", protectedApply: true });
     expect(first.applied).toBe(true);
+    expect(first.finalVerify).toMatchObject({ attempted: true, applied_cleanly: true });
     expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("two\n");
     // Forward no longer applies; reverse applies cleanly -> tree IS the postimage.
     expect((await checkPatch(repo, patch)).ok).toBe(false);
     expect((await checkPatchReverse(repo, patch)).ok).toBe(true);
-  });
-
-  it("replaying apply on an already-delivered tree is applied:true with NO mutation", async () => {
-    const { repo, patch } = await makePatchRepo();
-    const first = await verifyAndDeliver(repo, patch, { mode: "apply", protectedApply: true });
     const replay = await verifyAndDeliver(repo, patch, { mode: "apply", protectedApply: true });
     expect(replay.applied).toBe(true);
     expect(replay.treeMutated).toBe(false);

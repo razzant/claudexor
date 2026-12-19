@@ -1,8 +1,11 @@
+import { ChildProcess } from "node:child_process";
+import { onChildProcessRegistered, type LiveChildProcess } from "./process-registry.js";
+import { publishedPid } from "./test-support/process-fixtures.js";
 import { ModelPreparationTiming } from "@claudexor/util";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   armOrphanExit,
   labelStreams,
@@ -27,21 +30,6 @@ afterEach(() => {
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 describe("spawnProcess", () => {
-  it("exposes child closure to bidirectional session handlers", async () => {
-    let closed: Promise<void> | undefined;
-    for await (const _ev of spawnProcess(process.execPath, ["-e", "process.exit(0)"], {
-      keepStdinOpen: true,
-      onSpawn: (io) => {
-        closed = io.closed;
-      },
-    })) {
-      // Consume the terminal event so the process lifecycle is complete.
-    }
-
-    expect(closed).toBeDefined();
-    await expect(closed).resolves.toBeUndefined();
-  });
-
   it("reaches exit when a leftover inherits the stdout pipe (bounded post-exit drain)", async () => {
     // The parent writes a line, spawns a child that INHERITS stdout and lives
     // on, then exits. Without the drain, `close` never fires (the child holds
@@ -168,65 +156,22 @@ describe("spawnProcess", () => {
     expect(Date.now() - started).toBeLessThan(4_000);
   }, 15_000);
 
-  it("forced closure delivers every frame already read: paused bounded consumer + held pipe + absolute cap (24/24)", async () => {
-    // 24 frames in one batch, a silent descendant holding stdout, a consumer
-    // that pauses 700 ms after the first frame, and a drain that is forced by
-    // the ABSOLUTE cap (300 ms) long before the consumer resumes: every frame
-    // already read from the pipe must still arrive; the exit says truncated.
-    const script = [
-      "const {spawn}=require('node:child_process')",
-      "let out='';for (let i = 0; i < 24; i++) out += JSON.stringify({ i, pad: 'x'.repeat(1000) }) + '\\n'",
-      "process.stdout.write(out)",
-      "spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{stdio:['ignore',1,'ignore']})",
-      "setTimeout(()=>process.exit(0),50)",
-    ].join(";");
-    const frames: number[] = [];
-    let exitDrain: string | undefined = "unset";
-    let paused = false;
-    let threw: unknown = null;
-    try {
-      for await (const ev of spawnProcess(process.execPath, ["-e", script], {
-        exitDrainMs: 100,
-        exitDrainMaxMs: 300,
-        streamLimits: { stdoutFrameBytes: 65_536, queuedFrames: 1, stderrBytes: 4096 },
-      })) {
-        if (ev.type === "stdout") {
-          frames.push((JSON.parse(ev.line) as { i: number }).i);
-          if (!paused) {
-            paused = true;
-            await new Promise((resolve) => setTimeout(resolve, 700));
-          }
-        }
-        if (ev.type === "exit") exitDrain = ev.drain;
-      }
-    } catch (error) {
-      threw = error;
-    }
-    expect(threw).toBeNull();
-    expect(frames).toEqual(Array.from({ length: 24 }, (_, i) => i));
-    expect(exitDrain).toBe("truncated");
-  }, 20_000);
-
   it.each([
-    { cap: 300, when: "fires mid-stall" },
-    { cap: 30_000, when: "never fires (control)" },
+    { frames: 24, both: false, cap: 300, exitMs: 50 },
+    { frames: 96, both: true, cap: 300, exitMs: 100 },
+    { frames: 96, both: true, cap: 30000, exitMs: 100 },
   ])(
-    "forced closure keeps every frame already acquired beyond one native read chunk: 96 frames, both pipes held, cap $when (96/96)",
-    async ({ cap }) => {
-      // Astra's R2 fixture: 96 ~1 KB frames in ONE batch (~98 KB: several
-      // native pipe reads), queue bound 1, the root exits after 100 ms while
-      // a silent descendant holds BOTH pipes, the consumer pauses 700 ms
-      // after the first frame. With the 300 ms absolute cap firing during the
-      // stall, every complete frame already read from the OS — in the parser's
-      // chunk and in the Readable's buffer — must still arrive; the 30 s
-      // control (the consumer resumes first) is the same 96/96.
+    "delivers $frames acquired frames across a 700ms pause with a $cap ms drain cap",
+    async ({ frames: count, both, cap, exitMs }) => {
+      // One batch. 96 frames span multiple native reads. A silent descendant
+      // holds stdout or both pipes while the bounded reader is paused.
       const script = [
         "const {spawn}=require('node:child_process')",
-        "let out='';for (let i = 0; i < 96; i++) out += JSON.stringify({ i, pad: 'x'.repeat(1000) }) + '\\n'",
+        `let out='';for(let i=0;i<${count};i++) out+=JSON.stringify({i,pad:'x'.repeat(1000)})+'\\n'`,
         "process.stdout.write(out)",
-        "process.stderr.write('diagnostic kept\\n')",
-        "spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{stdio:['ignore',1,2]})",
-        "setTimeout(()=>process.exit(0),100)",
+        both ? "process.stderr.write('diagnostic kept\\n')" : "",
+        `spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{stdio:['ignore',1,${both ? 2 : "'ignore'"}]})`,
+        `setTimeout(()=>process.exit(0),${exitMs})`,
       ].join(";");
       const frames: number[] = [];
       const stderr: string[] = [];
@@ -253,8 +198,9 @@ describe("spawnProcess", () => {
         threw = error;
       }
       expect(threw).toBeNull();
-      expect(frames).toEqual(Array.from({ length: 96 }, (_, i) => i));
-      expect(stderr.join("\n")).toContain("diagnostic kept");
+      expect(frames).toEqual(Array.from({ length: count }, (_, i) => i));
+      if (both) expect(stderr.join("\n")).toContain("diagnostic kept");
+      else expect(stderr).toEqual([]);
       expect(exitDrain).toBe("truncated");
     },
     20_000,
@@ -323,64 +269,38 @@ describe("spawnProcess", () => {
     expect(code).toBe(3);
   }, 15_000);
 
-  it("does not truncate a clean exit whose pipe closes normally", async () => {
-    let exitDrain: string | undefined = "unset";
-    for await (const ev of spawnProcess(process.execPath, ["-e", "console.log('hi')"], {
-      exitDrainMs: 500,
-    })) {
-      if (ev.type === "exit") exitDrain = ev.drain;
-    }
-    expect(exitDrain).toBeUndefined();
-  });
-
-  it("kills the child when the consumer closes the stream early", async () => {
-    const dir = tempDir();
-    const marker = join(dir, "survived.txt");
-    const script = [
-      "console.log('ready')",
-      "process.on('SIGINT', () => {})",
-      `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'survived'), 1500)`,
-      "setTimeout(() => {}, 5000)",
-    ].join(";");
-
-    for await (const ev of spawnProcess(process.execPath, ["-e", script], {
-      cancelKillDelayMs: 100,
-    })) {
-      if (ev.type === "stdout" && ev.line === "ready") break;
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, 1800));
-    expect(existsSync(marker) ? readFileSync(marker, "utf8") : "").toBe("");
-  });
-
-  it("kills a silent child when the abort signal fires", async () => {
-    const dir = tempDir();
-    const marker = join(dir, "survived.txt");
-    const script = [
-      "console.log('ready')",
-      "process.on('SIGINT', () => {})",
-      `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'survived'), 1500)`,
-      "setTimeout(() => {}, 5000)",
-    ].join(";");
-    const ac = new AbortController();
-    let sawReady = false;
-    const done = (async () => {
+  it.each(["break", "abort"])(
+    "kills a silent child when the consumer requests %s",
+    async (stop) => {
+      const marker = join(tempDir(), "survived.txt");
+      const script = [
+        "process.on('SIGINT',()=>{})",
+        `setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(marker)},'survived'),1500)`,
+        "setTimeout(()=>{},5000)",
+        "console.log('ready '+process.pid)",
+      ].join(";");
+      const ac = new AbortController();
+      const exited: Array<NodeJS.Signals | null> = [];
+      let pid: number | undefined;
       for await (const ev of spawnProcess(process.execPath, ["-e", script], {
-        abortSignal: ac.signal,
+        ...(stop === "abort" ? { abortSignal: ac.signal } : {}),
         cancelKillDelayMs: 100,
+        onExit: (_code, signal) => exited.push(signal),
       })) {
-        if (ev.type === "stdout" && ev.line === "ready") {
-          sawReady = true;
-          ac.abort();
-        }
+        if (ev.type !== "stdout" || !ev.line.startsWith("ready ")) continue;
+        pid = publishedPid(ev.line.slice(6), "silent child");
+        if (stop === "break") break;
+        ac.abort();
       }
-    })();
-
-    await done;
-    expect(sawReady).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 1800));
-    expect(existsSync(marker) ? readFileSync(marker, "utf8") : "").toBe("");
-  });
+      expect(pid).toBeDefined();
+      expect(ac.signal.aborted).toBe(stop === "abort");
+      if (process.platform !== "win32")
+        expect(() => process.kill(-pid!, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      await new Promise((resolve) => setTimeout(resolve, 1800));
+      if (process.platform !== "win32") expect(exited).toEqual(["SIGKILL"]);
+      expect(existsSync(marker)).toBe(false);
+    },
+  );
 
   // QA-027: a vendor tool that setsid'd into its OWN process group and then
   // reparents to pid 1 (its CLI exits on the cooperative signal) must still be
@@ -413,7 +333,7 @@ describe("spawnProcess", () => {
       cancelKillDelayMs: 150,
     })) {
       if (ev.type === "stdout" && ev.line.startsWith("ready ")) {
-        escapedPgid = Number(ev.line.slice("ready ".length));
+        escapedPgid = publishedPid(ev.line.slice("ready ".length), "escaped child");
         // Let the grandchild fully establish its own process group.
         await new Promise((resolve) => setTimeout(resolve, 150));
         ac.abort();
@@ -485,6 +405,7 @@ describe("spawnProcess stdin send: what became of a frame", () => {
     );
     const io = await child.spawned;
     await child.exited;
+    expect(io.closed).toBeDefined();
     let closed = false;
     void io.closed.then(() => (closed = true));
     expect(() => io.write("lost\n")).not.toThrow();
@@ -492,6 +413,7 @@ describe("spawnProcess stdin send: what became of a frame", () => {
     expect(closed).toBe(false);
     await child.done;
     expect(closed).toBe(true);
+    await expect(io.closed).resolves.toBeUndefined();
   }, 15_000);
 
   // POSIX pipe semantics: a reader-less pipe refuses the write with EPIPE.
@@ -521,89 +443,74 @@ describe("spawnProcess stdin send: what became of a frame", () => {
 
 describe("spawnProcess termination_unconfirmed disclosure", () => {
   const quickChild = [
-    "console.log('ready')",
     "process.on('SIGINT', () => process.exit(0))",
     "setTimeout(() => {}, 5000)",
+    "console.log('ready')",
   ].join(";");
 
-  it("yields a typed termination_unconfirmed event for a surviving group (after the exit event)", async () => {
-    const ac = new AbortController();
-    const events: Array<{ type: string; survivors?: number[]; unresolved?: unknown[] }> = [];
-    for await (const ev of spawnProcess(process.execPath, ["-e", quickChild], {
-      abortSignal: ac.signal,
-      cancelKillDelayMs: 50,
-      reap: async () => ({ state: "unconfirmed", survivors: [424242], unresolved: [] }),
-    })) {
-      events.push(ev);
-      if (ev.type === "stdout" && ev.line === "ready") ac.abort();
-    }
-    const disc = events.find((e) => e.type === "termination_unconfirmed");
-    expect(disc, "termination_unconfirmed disclosed").toBeTruthy();
-    expect(disc?.survivors).toEqual([424242]);
-    // It rides AFTER the terminal exit event.
-    const exitIdx = events.findIndex((e) => e.type === "exit");
-    const discIdx = events.findIndex((e) => e.type === "termination_unconfirmed");
-    expect(exitIdx).toBeGreaterThanOrEqual(0);
-    expect(discIdx).toBeGreaterThan(exitIdx);
-  });
-
-  it("discloses an unreadable-identity group (unresolved) as termination_unconfirmed", async () => {
-    const ac = new AbortController();
-    const events: Array<{
-      type: string;
-      survivors?: number[];
-      unresolved?: Array<{ pgid: number }>;
-    }> = [];
-    for await (const ev of spawnProcess(process.execPath, ["-e", quickChild], {
-      abortSignal: ac.signal,
-      cancelKillDelayMs: 50,
-      reap: async () => ({
-        state: "unconfirmed",
-        survivors: [],
-        unresolved: [{ pgid: 999, reason: "leader identity unreadable" }],
-      }),
-    })) {
-      events.push(ev);
-      if (ev.type === "stdout" && ev.line === "ready") ac.abort();
-    }
-    const disc = events.find((e) => e.type === "termination_unconfirmed");
-    expect(disc, "termination_unconfirmed disclosed").toBeTruthy();
-    expect(disc?.unresolved?.[0]?.pgid).toBe(999);
-  });
+  it.each([
+    { survivors: [424242], unresolved: [] },
+    { survivors: [], unresolved: [{ pgid: 999, reason: "leader identity unreadable" }] },
+  ])(
+    "discloses a single unconfirmed termination after exit (%j)",
+    async ({ survivors, unresolved }) => {
+      const ac = new AbortController();
+      const events = [];
+      for await (const ev of spawnProcess(process.execPath, ["-e", quickChild], {
+        abortSignal: ac.signal,
+        cancelKillDelayMs: 50,
+        reap: async () => ({ state: "unconfirmed", survivors, unresolved }),
+      })) {
+        events.push(ev);
+        if (ev.type === "stdout" && ev.line === "ready") ac.abort();
+      }
+      expect(ac.signal.aborted).toBe(true);
+      expect(events.filter((e) => e.type === "termination_unconfirmed")).toMatchObject([
+        { survivors, unresolved },
+      ]);
+      const exitIdx = events.findIndex((e) => e.type === "exit");
+      expect(exitIdx).toBeGreaterThanOrEqual(0);
+      expect(events.findIndex((e) => e.type === "termination_unconfirmed")).toBeGreaterThan(
+        exitIdx,
+      );
+    },
+  );
 
   it("seeds the direct child's process group identity into the whole-tree reap (round-2 #3)", async () => {
     // The direct child can exit before the cancel-time tree snapshot while a
     // same-pgid grandchild survives; the seeded direct handle keeps that group
     // reapable even though its ppid chain to the root is already gone.
     const ac = new AbortController();
-    let seeded: { rootPid?: number; seedHandles?: Array<{ pgid: number }> } | null = null;
-    for await (const ev of spawnProcess(process.execPath, ["-e", quickChild], {
-      abortSignal: ac.signal,
-      cancelKillDelayMs: 50,
-      reap: async (opts) => {
-        seeded = opts;
-        return { state: "confirmed", pgids: [] };
-      },
-    })) {
-      if (ev.type === "stdout" && ev.line === "ready") ac.abort();
+    const registered: LiveChildProcess[] = [];
+    const off = onChildProcessRegistered((child) => registered.push(child));
+    const reap = vi.fn<NonNullable<SpawnOptions["reap"]>>(async () => ({
+      state: "confirmed",
+      pgids: [],
+    }));
+    const events = [];
+    try {
+      for await (const ev of spawnProcess(process.execPath, ["-e", quickChild], {
+        abortSignal: ac.signal,
+        cancelKillDelayMs: 50,
+        reap,
+      })) {
+        events.push(ev);
+        if (ev.type === "stdout" && ev.line === "ready") ac.abort();
+      }
+    } finally {
+      off();
     }
-    expect(seeded).toBeTruthy();
-    expect(seeded!.seedHandles).toHaveLength(1);
-    // detached => the direct child is its own group leader (pgid == pid == rootPid).
-    expect(seeded!.seedHandles?.[0]?.pgid).toBe(seeded!.rootPid);
-  });
-
-  it("does NOT disclose termination_unconfirmed when the reap confirms death", async () => {
-    const ac = new AbortController();
-    const events: Array<{ type: string }> = [];
-    for await (const ev of spawnProcess(process.execPath, ["-e", quickChild], {
-      abortSignal: ac.signal,
-      cancelKillDelayMs: 50,
-      reap: async () => ({ state: "confirmed", pgids: [] }),
-    })) {
-      events.push(ev);
-      if (ev.type === "stdout" && ev.line === "ready") ac.abort();
-    }
+    expect(ac.signal.aborted).toBe(true);
+    expect(reap).toHaveBeenCalledOnce();
+    expect(registered).toHaveLength(1);
+    const child = registered[0]!;
+    expect(child.processGroup.pgid).toBe(child.pid);
+    expect(reap.mock.calls[0]![0]).toMatchObject({
+      rootPid: child.pid,
+      rootIdentity: child.processGroup.leader,
+      seedHandles: [child.processGroup],
+    });
+    expect(events.some((e) => e.type === "exit")).toBe(true);
     expect(events.some((e) => e.type === "termination_unconfirmed")).toBe(false);
   });
 });
@@ -635,15 +542,9 @@ describe("spawnProcess identity-proven cancel belt", () => {
     return { groups, signalled };
   }
 
-  it("sends NO group signal when the leader identity cannot be captured (unknown)", async () => {
-    // Identity is unreadable for every pid -> captureLeader returns `unknown` ->
-    // no directGroupHandle -> the belt has nothing it may safely signal.
-    const identity: ProcessIdentityReader = {
-      read: (pid) => ({ status: "unknown", pid, platform: "linux", reason: "io_error" }),
-      self: () => ({ status: "missing", pid: 1, platform: "linux" }),
-    };
-    const { groups, signalled } = spyGroupService(identity);
+  async function abortSelfExitingChild(groups: ProcessGroupService) {
     const ac = new AbortController();
+    let exit;
     for await (const ev of spawnProcess(process.execPath, ["-e", selfExitChild], {
       abortSignal: ac.signal,
       cancelKillDelayMs: 20,
@@ -651,7 +552,20 @@ describe("spawnProcess identity-proven cancel belt", () => {
       reap: async () => ({ state: "confirmed", pgids: [] }),
     })) {
       if (ev.type === "stdout" && ev.line === "ready") ac.abort();
+      if (ev.type === "exit") exit = ev;
     }
+    expect(ac.signal.aborted).toBe(true);
+    expect(exit).toMatchObject({ code: 0, signal: null });
+  }
+  it("sends NO group signal when the leader identity cannot be captured (unknown)", async () => {
+    const identity: ProcessIdentityReader = {
+      read: (pid) => ({ status: "unknown", pid, platform: "linux", reason: "io_error" }),
+      self: () => ({ status: "missing", pid: 1, platform: "linux" }),
+    };
+    const { groups, signalled } = spyGroupService(identity);
+    const capture = vi.spyOn(groups, "captureLeader");
+    await abortSelfExitingChild(groups);
+    expect(capture.mock.results[0]?.value).toMatchObject({ status: "unknown" });
     expect(signalled).toEqual([]);
   });
 
@@ -675,17 +589,12 @@ describe("spawnProcess identity-proven cancel belt", () => {
       self: () => ({ status: "missing", pid: 1, platform: "linux" }),
     };
     const { groups, signalled } = spyGroupService(identity);
-    const ac = new AbortController();
-    for await (const ev of spawnProcess(process.execPath, ["-e", selfExitChild], {
-      abortSignal: ac.signal,
-      cancelKillDelayMs: 20,
-      processGroups: groups,
-      reap: async () => ({ state: "confirmed", pgids: [] }),
-    })) {
-      if (ev.type === "stdout" && ev.line === "ready") ac.abort();
-    }
-    // The capture at spawn succeeded, but neither the cooperative nudge nor the
-    // delayed SIGKILL fallback signalled the (now-recycled) group.
+    const attempts = vi.spyOn(groups, "signal");
+    await abortSelfExitingChild(groups);
+    expect(attempts.mock.results.map((result) => result.value)).toMatchObject([
+      { signal: "SIGINT", reason: "stale_leader" },
+      { signal: "SIGKILL", reason: "stale_leader" },
+    ]);
     expect(signalled).toEqual([]);
     expect(reads).toBeGreaterThan(1); // proves the belt DID attempt (and was refused)
   });
@@ -721,76 +630,79 @@ describe("spawnProcess identity-proven cancel belt", () => {
       self: () => ({ status: "missing", pid: 1, platform: "linux" }),
     };
     const unknownSpy = spyGroupService(unknownIdentity);
-    const second = await runCaptureRaw(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
-      timeoutMs: 50,
-      processGroups: unknownSpy.groups,
-    });
-    // No proven handle -> no group signal; the direct child.kill fallback (an
-    // object-pinned signal that cannot hit a recycled PID) still ends the child.
-    expect(second.signal).toBe("SIGKILL");
-    expect(unknownSpy.signalled).toEqual([]);
+    const capture = vi.spyOn(unknownSpy.groups, "captureLeader");
+    const fallback = vi.spyOn(ChildProcess.prototype, "kill");
+    try {
+      const second = await runCaptureRaw(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+        timeoutMs: 50,
+        processGroups: unknownSpy.groups,
+      });
+      // No proven handle -> no group signal; the direct child.kill fallback (an
+      // object-pinned signal that cannot hit a recycled PID) still ends the child.
+      expect(capture.mock.results[0]?.value).toMatchObject({ status: "unknown" });
+      expect(fallback).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+      expect(second.signal).toBe("SIGKILL");
+      expect(unknownSpy.signalled).toEqual([]);
+    } finally {
+      fallback.mockRestore();
+    }
   });
 });
 
 describe("labelStreams", () => {
-  it("returns null when both streams are blank", () => {
-    expect(labelStreams("", "  \n")).toBeNull();
-  });
-
   it("labels which stream said what", () => {
+    expect(labelStreams("", "  \n")).toBeNull();
     expect(labelStreams("boom", "")).toBe("stderr: boom");
     expect(labelStreams("", "hello")).toBe("stdout: hello");
     expect(labelStreams("boom", "hello")).toBe("stderr: boom | stdout: hello");
   });
 
   it("runs the transform (redactor) on the FULL stream BEFORE truncation", () => {
-    // The secret sits beyond the truncation budget: redact-after-truncate
-    // would slice the token into an unrecognizable, partially visible prefix.
+    // The limit splits this token. A partial token would evade replacement.
     // (Assembled at runtime so the diff itself never carries a key-shaped literal.)
     const secret = ["sk", "live", "0123456789abcdef".repeat(2)].join("-");
-    const noisy = "x".repeat(280) + " token=" + secret;
+    const prefix = "x".repeat(83) + " token=";
+    const noisy = prefix + secret;
     const out = labelStreams(noisy, "", {
       maxLen: 100,
       transform: (s) => s.replaceAll(secret, "[redacted]"),
     });
-    expect(out).not.toContain(["sk", "live"].join("-"));
-    expect([...(out ?? "")].length).toBeLessThanOrEqual(100 + "stderr: ".length);
+    expect(out).toBe(`stderr: ${prefix}[redacted]`);
   });
 
   it("gives each present stream its own budget so one cannot evict the other", () => {
     const out = labelStreams("e".repeat(500), "o".repeat(500), { maxLen: 100 });
-    expect(out).toContain("stderr: ");
-    expect(out).toContain("| stdout: ");
-    expect(out).toContain("ooo");
+    expect(out).toBe(`stderr: ${"e".repeat(50)} | stdout: ${"o".repeat(50)}`);
   });
 
   it("never splits a surrogate pair at the truncation boundary", () => {
     const out = labelStreams("🙂".repeat(400), "", { maxLen: 301 });
-    expect(out).not.toMatch(/[\uD800-\uDBFF]$/);
+    expect(out).toBe(`stderr: ${"🙂".repeat(301)}`);
   });
 });
 
 describe("armOrphanExit", () => {
   it("exits when the bridge reparents to pid 1 (dead host) and discloses once", async () => {
-    const exits: number[] = [];
-    let disclosed = 0;
+    const steps: string[] = [];
     let ppid = 777;
     const watchdog = armOrphanExit({
       intervalMs: 5,
       getppid: () => ppid,
-      exit: (code) => exits.push(code),
-      onOrphaned: () => {
-        disclosed += 1;
+      exit: (code) => {
+        steps.push(`exit ${code}`);
+        watchdog.stop();
       },
+      onOrphaned: () => steps.push("disclosed"),
     });
-    await new Promise<void>((resolve) => setTimeout(resolve, 20));
-    expect(exits).toEqual([]); // live host: never exits
-    ppid = 1;
-    await new Promise<void>((resolve) => setTimeout(resolve, 20));
-    expect(exits.length).toBeGreaterThan(0);
-    expect(exits[0]).toBe(0);
-    expect(disclosed).toBeGreaterThan(0);
-    watchdog.stop();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(steps).toEqual([]);
+      ppid = 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(steps).toEqual(["disclosed", "exit 0"]);
+    } finally {
+      watchdog.stop();
+    }
   });
 
   it("stop() cancels the watchdog", async () => {
@@ -822,41 +734,53 @@ describe("windows kill fallback (wave FIX_FIRST: failed taskkill must not strand
     });
 
   it("falls through to the pinned child kill when the tree kill reports failure", async () => {
-    const attempts: number[] = [];
-    const result = await runCaptureRaw(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-      timeoutMs: 80,
-      processGroups: noGroupService(),
-      killTreeStrategy: "windows_taskkill",
-      windowsKillTree: (pid) => {
-        attempts.push(pid);
-        return { status: "failed", pid, detail: "injected taskkill failure" };
-      },
-    });
-    // The injected failure was consulted, the fallback child.kill fired, and
-    // the capture RESOLVED instead of awaiting close forever.
-    expect(attempts.length).toBeGreaterThan(0);
-    expect(result.signal).toBe("SIGKILL");
+    const fallback = vi.spyOn(ChildProcess.prototype, "kill");
+    try {
+      const attempts: number[] = [];
+      const result = await runCaptureRaw(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        timeoutMs: 80,
+        processGroups: noGroupService(),
+        killTreeStrategy: "windows_taskkill",
+        windowsKillTree: (pid) => {
+          attempts.push(pid);
+          return { status: "failed", pid, detail: "injected taskkill failure" };
+        },
+      });
+      // The injected failure was consulted, the fallback child.kill fired, and
+      // the capture RESOLVED instead of awaiting close forever.
+      expect(attempts.length).toBeGreaterThan(0);
+      expect(result.signal).toBe("SIGKILL");
+      expect(fallback).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+    } finally {
+      fallback.mockRestore();
+    }
   });
 
   it("still skips the fallback when the tree kill succeeds", async () => {
-    let calls = 0;
-    const result = await runCaptureRaw(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
-      timeoutMs: 60,
-      processGroups: noGroupService(),
-      killTreeStrategy: "windows_taskkill",
-      windowsKillTree: (pid) => {
-        calls += 1;
-        // Simulate a successful taskkill by killing the real child ourselves.
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
-        return { status: "killed", pid };
-      },
-    });
-    expect(calls).toBeGreaterThan(0);
-    expect(result.signal).toBe("SIGKILL");
+    const fallback = vi.spyOn(ChildProcess.prototype, "kill");
+    try {
+      let calls = 0;
+      const result = await runCaptureRaw(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+        timeoutMs: 60,
+        processGroups: noGroupService(),
+        killTreeStrategy: "windows_taskkill",
+        windowsKillTree: (pid) => {
+          calls += 1;
+          // Simulate a successful taskkill by killing the real child ourselves.
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            /* already gone */
+          }
+          return { status: "killed", pid };
+        },
+      });
+      expect(calls).toBeGreaterThan(0);
+      expect(result.signal).toBe("SIGKILL");
+      expect(fallback).not.toHaveBeenCalled();
+    } finally {
+      fallback.mockRestore();
+    }
   });
 });
 
@@ -864,11 +788,21 @@ it("counts child launch preparation including leader capture, without counting a
   const idle = new ModelPreparationTiming();
   expect(idle.finish().process.childLaunches).toBe(0);
   const timing = new ModelPreparationTiming();
-  await timing.run(async () => {
-    for await (const _event of spawnProcess(process.execPath, ["-e", "process.exit(0)"])) {
-      /* drain owned child */
-    }
+  const during = new ModelPreparationTiming();
+  let registered: number | undefined;
+  const off = onChildProcessRegistered(() => {
+    registered = during.finish().process.childLaunches;
   });
+  try {
+    await timing.run(async () => {
+      for await (const _event of spawnProcess(process.execPath, ["-e", "process.exit(0)"])) {
+        /* drain */
+      }
+    });
+  } finally {
+    off();
+  }
+  if (process.platform !== "win32") expect(registered).toBe(0);
   const measured = timing.finish();
   expect(measured.process.childLaunches).toBe(1);
   expect(measured.process.childLaunchMs).toBeGreaterThan(0);

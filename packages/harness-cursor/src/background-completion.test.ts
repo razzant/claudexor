@@ -39,9 +39,7 @@ const notificationFor = (task: string): Frame => {
   return structuredClone(frame!);
 };
 const resultFrame = frames.find((f) => f.type === "result")!;
-const handoffFrames = frames.filter(
-  (f) => f.type === "tool_call" && !isNotification(f) && f !== resultFrame,
-);
+const handoffFrames = frames.filter((f) => f.type === "tool_call");
 
 /** Replay frames through ONE stateful parser; `null` marks a frame the run loop counts as dropped. */
 function replay(input: Frame[]): { events: HarnessEvent[]; dropped: Frame[] } {
@@ -49,7 +47,7 @@ function replay(input: Frame[]): { events: HarnessEvent[]; dropped: Frame[] } {
   const events: HarnessEvent[] = [];
   const dropped: Frame[] = [];
   for (const frame of input) {
-    const out = parse(frame, "ses-fixture");
+    const out = parse(structuredClone(frame), "ses-fixture");
     if (out === null) dropped.push(frame);
     else events.push(...out);
   }
@@ -81,6 +79,8 @@ describe("Cursor background completion notifications (#546, native-shaped fixtur
     const stats = validateTypedStream(events);
     expect(stats.statuslessToolResults).toBe(0);
     expect(streamExpectationViolations(events, manifest.fixtures[NAME]!.expectations!)).toEqual([]);
+    for (const event of events)
+      expect(HarnessEvent.parse(JSON.parse(JSON.stringify(event)))).toEqual(event);
     // Before #546 both notifications were dropped_unrecognized_events.
     expect(dropped).toEqual([]);
   });
@@ -141,12 +141,6 @@ describe("Cursor background completion notifications (#546, native-shaped fixtur
       notificationFor("148478"),
     ]);
   });
-
-  it("round-trips every event through the HarnessEvent schema", () => {
-    for (const event of events) {
-      expect(HarnessEvent.parse(JSON.parse(JSON.stringify(event)))).toEqual(event);
-    }
-  });
 });
 
 describe("Cursor background completion edge frames (#546)", () => {
@@ -179,6 +173,7 @@ describe("Cursor background completion edge frames (#546)", () => {
     const refined = refinements(events);
     expect(refined.map((e) => e.tool?.use_id)).toEqual(["call-background-sleep"]);
     const finalAt = events.findIndex((e) => e.type === "message" && e.final === true);
+    expect(finalAt).toBeGreaterThanOrEqual(0);
     expect(events.indexOf(refined[0]!)).toBeGreaterThan(finalAt);
   });
 
@@ -260,21 +255,18 @@ describe("Cursor background completion edge frames (#546)", () => {
     ["a future word", "paused"],
     ["an empty word", ""],
     ["a number", 0],
+    ["no status", undefined],
   ])("leaves a report with %s unknown and its handoff pending", (_label, status) => {
-    const future = { ...notificationFor("148478"), status };
+    const future = notificationFor("148478");
+    if (status === undefined) delete future.status;
+    else future.status = status;
     const { events, dropped } = replay([...prefix, future]);
     expect(refinements(events)).toEqual([]);
     expect(dropped).toEqual([future]);
     // Nothing was consumed: a report the protocol defines still refines it.
     const later = replay([...prefix, future, notificationFor("148478")]);
+    expect(later.dropped).toEqual([future]);
     expect(refinements(later.events).map((e) => e.tool?.use_id)).toEqual(["call-foreground-sleep"]);
-  });
-
-  it("treats a notification without a status as unrecognized", () => {
-    const { status: _status, ...statusless } = notificationFor("148478");
-    const { events, dropped } = replay([...prefix, statusless, notificationFor("148478")]);
-    expect(dropped).toEqual([statusless]);
-    expect(refinements(events)).toHaveLength(1);
   });
 });
 
@@ -293,6 +285,8 @@ describe("Cursor negative completion reports (#546, synthetic fixture)", () => {
   it("keeps the stream conformant and counts only what it could not read", () => {
     expect(manifest.fixtures[NAME_FAILURES]?.source).toBe("synthetic");
     expect(validateTypedStream(events).statuslessToolResults).toBe(0);
+    for (const event of events)
+      expect(HarnessEvent.parse(JSON.parse(JSON.stringify(event)))).toEqual(event);
     expect(
       streamExpectationViolations(events, manifest.fixtures[NAME_FAILURES]!.expectations!),
     ).toEqual([]);
@@ -328,15 +322,14 @@ describe("Cursor negative completion reports (#546, synthetic fixture)", () => {
         "Completion reported (aborted); exit code unknown · handed off to background · shell 148510 · pid 148512",
       ],
     ]);
-    expect(events.filter((e) => e.tool?.use_id === "call-long-wait").map((e) => e.type)).toEqual([
-      "tool_call",
-      "tool_result",
-    ]);
-  });
-
-  it("round-trips every event through the HarnessEvent schema", () => {
-    for (const event of events) {
-      expect(HarnessEvent.parse(JSON.parse(JSON.stringify(event)))).toEqual(event);
-    }
+    const waiting = events.filter((e) => e.tool?.use_id === "call-long-wait");
+    expect(waiting.map((e) => e.type)).toEqual(["tool_call", "tool_result"]);
+    expect(waiting[1]?.tool?.command_outcome).toEqual({
+      state: "backgrounded",
+      background_reason: "requested",
+      shell_id: "148520",
+      pid: 148522,
+    });
+    expect(waiting[1]?.tool?.exit_code).toBeUndefined();
   });
 });

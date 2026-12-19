@@ -18,6 +18,7 @@ describe("scope marker grammar", () => {
   it("mints a run marker of the shared shape with 32 random hex digits", () => {
     const a = mintRunScopeMarker();
     const b = mintRunScopeMarker();
+    expect(a).toMatch(/^CLAUDEXOR_RUN_SCOPE_[0-9a-f]{32}$/);
     expect(a).toMatch(SCOPE_MARKER_NAME);
     expect(a.startsWith(RUN_SCOPE_MARKER_PREFIX)).toBe(true);
     expect(a.slice(RUN_SCOPE_MARKER_PREFIX.length)).toMatch(/^[0-9a-f]{32}$/);

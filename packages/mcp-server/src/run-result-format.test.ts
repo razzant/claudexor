@@ -117,9 +117,13 @@ it("mirrors an engine model fallback and the attempt's declared file boundary", 
   expect(formatRunResult(result)).toContain(
     "readonly — no OS file boundary declared (prepared; no native start reported)",
   );
-  const structured = McpRunToolResult.parse(structuredRunResult(result));
+  const structured = structuredRunResult(result);
   expect(structured).not.toHaveProperty("route");
   expect(structured).not.toHaveProperty("routeControls");
+  expect(McpRunToolResult.parse(structured)).toMatchObject({
+    runId: "run-1",
+    summary: "synthetic",
+  });
   expect(
     formatRunResult({
       ...result,

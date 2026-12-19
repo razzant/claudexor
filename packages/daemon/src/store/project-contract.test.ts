@@ -5,6 +5,7 @@ import { DurableJournal } from "./test-support/fixtures/legacy/journal/index.js"
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BlobFiles } from "./blob-files.js";
 import { setGlobalGenerationInTx } from "./generations.js";
+import { SqlEventLedger } from "./event-store.js";
 import { Obligations } from "./obligations.js";
 import { createPartition } from "./partitions.js";
 import { SqlProjectRouter } from "./project-router.js";
@@ -149,6 +150,10 @@ describe("SQL project registry parity", () => {
       workspace: "delegated",
       workspaceRoot: "/caller-workspace",
     });
+    const other = router.createThread({ repoRoot: first.root, workspace: "in_place" });
+    const changes = new SqlEventLedger(store, sql.blobs, sql.global());
+    const heads = () => changes.records(0, ["thread.head.updated"]).map((row) => row.payload);
+    const before = heads();
     const newRoot = path("two");
     store
       .prepare(
@@ -158,10 +163,20 @@ describe("SQL project registry parity", () => {
     expect(() => sql.relink(first.id, newRoot)).toThrow("head fault");
     expect(sql.get(first.id)).toEqual(first);
     expect(router.getThread(thread.id)).toEqual(thread);
+    expect(router.getThread(other.id)).toEqual(other);
+    expect(heads()).toEqual(before);
     store.prepare("DROP TRIGGER fail_head").run();
     sql.relink(first.id, newRoot);
     expect(router.getThread(thread.id)?.repo?.root).toBe(newRoot);
     expect(router.getThread(thread.id)?.workspace.workspace_root).toBe("/caller-workspace");
+    expect(router.getThread(other.id)?.repo?.root).toBe(newRoot);
+    expect(heads()).toEqual(
+      [thread, other].map((item) => ({
+        thread_id: item.id,
+        project_id: first.id,
+        revision: 2,
+      })),
+    );
   });
 
   it("remove discloses a logical archive and preserves its existing refusal paths", () => {

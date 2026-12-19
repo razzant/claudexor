@@ -31,50 +31,26 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0);
 
+const installed = { path: "/vendor/program", version: "1.2.3" };
+const missing = { ...installed, version: null };
+const newer = { ...installed, version: "2.0.0" };
+const other = { ...installed, path: "/another/program" };
 test.each([
-  {
-    first: { path: "/vendor/program", version: "1.2.3" },
-    secondVersion: "2.0.0",
-    asks: 1,
-    agrees: true,
-  },
-  {
-    first: { path: "/vendor/program", version: null },
-    secondVersion: "1.2.3",
-    asks: 2,
-    agrees: true,
-  },
-  {
-    first: { path: "/vendor/program", version: null },
-    secondVersion: null,
-    asks: 2,
-    agrees: false,
-  },
-  {
-    first: { path: "/vendor/program", version: "2.0.0" },
-    secondVersion: "1.2.3",
-    asks: 1,
-    agrees: false,
-  },
-  {
-    first: { path: "/another/program", version: "1.2.3" },
-    secondVersion: "1.2.3",
-    asks: 1,
-    agrees: false,
-  },
+  ["first version", installed, newer, 1, installed],
+  ["second version", missing, installed, 2, installed],
+  ["no version", missing, missing, 2, missing],
+  ["different version", newer, installed, 1, newer],
+  ["different path", other, installed, 1, other],
 ])(
-  "inspection repeats only a missing answer and keeps receipt comparison exact: $first",
-  ({ first, secondVersion, asks, agrees }) => {
-    const receipt = { path: "/vendor/program", version: "1.2.3" };
+  "inspection retries only a missing answer and preserves the selection (%s)",
+  (_, first, second, asks, expected) => {
     const inspect = vi
       .fn()
-      .mockReturnValueOnce({ selection: first })
-      .mockReturnValue({ selection: { path: receipt.path, version: secondVersion } });
+      .mockReturnValueOnce({ selection: { ...first } })
+      .mockReturnValue({ selection: { ...second } });
     const row = inspectProgramSelection(inspect);
     expect(inspect).toHaveBeenCalledTimes(asks);
-    expect(row.selection.path === receipt.path && row.selection.version === receipt.version).toBe(
-      agrees,
-    );
+    expect(row.selection).toEqual(expected);
   },
 );
 
@@ -114,33 +90,33 @@ test("maintenance proof reselects changed programs and compares the final receip
   expect(existsSync(marker)).toBe(false);
 });
 
-test.each([0, 1, null])(
-  "only a direct nonzero exit confirms a vendor refusal (direct exit %s)",
-  (status) => {
-    const command = { binary: "/vendor/codex", args: ["update"], env: {}, script: null };
-    const receipt = { commands: [command] };
-    const spawn = vi.fn(() => ({
-      status,
-      stdout: "direct vendor output",
-      stderr: "",
-      ...(status === null
-        ? { error: Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }) }
-        : {}),
-    }));
-    const env = {
-      OS: "Windows_NT",
-      PROCESSOR_ARCHITECTURE: "AMD64",
-      PATH: "/runner",
-      DYLD_LIBRARY_PATH: "/runner-libraries",
-    };
-    const run = () => verifyVendorUpdateRefusal(receipt, env, { cwd: fixture(), spawn });
-    if (status === 1) expect(run()).toEqual({ exitCode: 1, progress: "direct vendor output" });
-    else expect(run).toThrow("direct vendor refusal was not confirmed");
-    expect(spawn.mock.calls[0][0]).toBe(command.binary);
-    expect(spawn.mock.calls[0][1]).toEqual(command.args);
-    expect(spawn.mock.calls[0][2].env).toEqual(env);
-  },
-);
+test.each([
+  ["success", { status: 0 }, false],
+  ["vendor refusal", { status: 1 }, true],
+  [
+    "missing program",
+    { status: null, error: Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }) },
+    false,
+  ],
+  ["signal", { status: null, signal: "SIGTERM" }, false],
+  ["process error with a nonzero exit", { status: 1, error: new Error("child timed out") }, false],
+])("only a direct nonzero exit confirms a vendor refusal (%s)", (_, outcome, confirmed) => {
+  const command = { binary: "/vendor/codex", args: ["update"], env: {}, script: null };
+  const receipt = { commands: [command] };
+  const spawn = vi.fn(() => ({ ...outcome, stdout: "direct vendor output", stderr: "" }));
+  const env = {
+    OS: "Windows_NT",
+    PROCESSOR_ARCHITECTURE: "AMD64",
+    PATH: "/runner",
+    DYLD_LIBRARY_PATH: "/runner-libraries",
+  };
+  const run = () => verifyVendorUpdateRefusal(receipt, env, { cwd: fixture(), spawn });
+  if (confirmed) expect(run()).toEqual({ exitCode: 1, progress: "direct vendor output" });
+  else expect(run).toThrow("direct vendor refusal was not confirmed");
+  expect(spawn.mock.calls[0][0]).toBe(command.binary);
+  expect(spawn.mock.calls[0][1]).toEqual(command.args);
+  expect(spawn.mock.calls[0][2].env).toEqual(env);
+});
 
 test("the Git Bash control accepts only Git's GNU tar ahead of the Windows entries (#680)", () => {
   const gitRoot = join("/runner", "Git");
@@ -212,12 +188,21 @@ test("a real spawn failure reports its error instead of undefined output", () =>
 });
 
 test("POSIX keeps the npm command resolver and argument vector without a shell", () => {
-  const spawn = vi.fn(() => ({ status: 0, stdout: "[]", stderr: "" }));
+  const cwd = fixture();
+  const npm = join(cwd, "npm");
+  writeFileSync(npm, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
   const args = ["view", "fixture", "versions", "--json"];
-  expect(runProofNpm({ PATH: "" }, args, { cwd: fixture(), platform: "linux", spawn })).toBe("[]");
-  expect(spawn.mock.calls[0][0]).toBe("npm");
-  expect(spawn.mock.calls[0][1]).toEqual(args);
-  expect(spawn.mock.calls[0][2].shell).toBeUndefined();
+  for (const [path, binary] of [
+    ["", "npm"],
+    [cwd, npm],
+  ]) {
+    const spawn = vi.fn(() => ({ status: 0, stdout: "[]", stderr: "" }));
+    expect(runProofNpm({ PATH: path }, args, { cwd, platform: "linux", spawn })).toBe("[]");
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(spawn.mock.calls[0][0]).toBe(binary);
+    expect(spawn.mock.calls[0][1]).toEqual(args);
+    expect(spawn.mock.calls[0][2].shell).toBeUndefined();
+  }
 });
 
 test("runs Cursor's Windows installer only on a GitHub-hosted Windows runner", () => {

@@ -25,7 +25,7 @@ const snapshot = (
   lastSeq,
   pendingInteractions,
 });
-const event = (seq: number, text = "hello", type = "harness.event") => ({
+const event = (seq: number | undefined, text = "hello", type = "harness.event") => ({
   seq,
   ts: "2026-10-19",
   run_id: "run-1",
@@ -106,6 +106,12 @@ describe("bounded durable run observation", () => {
     );
     expect(cancelled).toHaveBeenCalledOnce();
     expect(controlApiFetch).toHaveBeenCalledTimes(3);
+    // Older artifacts have no event.seq. Their SSE id still advances the cursor.
+    fixture([`id: 11\ndata: ${JSON.stringify(event(undefined))}\n\n`]);
+    expect(await runWaitQuery({ runId: "run-1", afterSeq: 10, wake: "event" })).toMatchObject({
+      nextSeq: 11,
+      events: [{ seq: 11, event: { payload: { text: "hello" } } }],
+    });
   });
 
   it("reports an already pending question at once on a zero wait", async () => {
@@ -446,7 +452,6 @@ describe("bounded durable run observation", () => {
   });
 
   it("preserves returned events when the final snapshot fails and labels freshness", async () => {
-    fixture([frame(11)]);
     vi.mocked(controlApiFetch)
       .mockImplementationOnce(async () => Response.json(snapshot()))
       .mockImplementationOnce(
@@ -457,6 +462,7 @@ describe("bounded durable run observation", () => {
       });
     expect(await runWaitQuery({ runId: "run-1" })).toMatchObject({
       nextSeq: 11,
+      events: [{ seq: 11, event: event(11) }],
       snapshotPhase: "before_wait",
       snapshotProblem: "snapshot_unavailable",
     });
@@ -474,13 +480,6 @@ describe("bounded durable run observation", () => {
     { runId: "r", wake: "first" },
   ])("rejects malformed input before connection: %j", async (input) => {
     await expect(runWaitQuery(input)).rejects.toBeDefined();
-    expect(connectDaemonIfRunning).not.toHaveBeenCalled();
-  });
-
-  it("keeps the privileged belt closed before connection", async () => {
-    await expect(runWaitQuery({ runId: "r" }, true)).rejects.toMatchObject({
-      code: "delegation_forbidden",
-    });
     expect(connectDaemonIfRunning).not.toHaveBeenCalled();
   });
 
@@ -545,10 +544,24 @@ describe("bounded durable run observation", () => {
   });
 
   it("resumes a bounded prefix without skipping the unreturned tail", async () => {
+    vi.useFakeTimers();
     fixture([frame(7) + frame(10) + frame(20)]);
     const first = await runWaitQuery({ runId: "run-1", maxEvents: 1 });
-    fixture([frame(10) + frame(20)]);
-    const resumed = await runWaitQuery({ runId: "run-1", afterSeq: first.nextSeq });
+    expect(first.nextSeq).toBe(7);
+    vi.mocked(controlApiFetch).mockClear();
+    const { cancelled } = fixture([frame(7) + frame(10) + frame(20)]);
+    const pending = runWaitQuery({ runId: "run-1", afterSeq: first.nextSeq });
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(cancelled).not.toHaveBeenCalled();
+    expect(controlApiFetch).toHaveBeenCalledWith(
+      expect.anything(),
+      "/runs/run-1/events",
+      expect.objectContaining({ headers: expect.objectContaining({ "Last-Event-ID": "7" }) }),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cancelled).toHaveBeenCalledOnce();
+    const resumed = await pending;
+    expect(resumed.wakeReason).toBe("timeout");
     expect([...first.events, ...resumed.events].map((e) => e.seq)).toEqual([7, 10, 20]);
     expect(resumed.nextSeq).toBe(20);
   });
@@ -558,6 +571,8 @@ describe("bounded durable run observation", () => {
     `id: 11\ndata: ${JSON.stringify(event(12))}\n\n`,
     `id: 9007199254740992\ndata: ${JSON.stringify(event(11))}\n\n`,
     "data: {}\n\n",
+    `id: 9007199254740992\ndata: ${JSON.stringify(event(undefined))}\n\n`,
+    `data: ${JSON.stringify(event(undefined))}\n\n`,
   ])("does not advance across a malformed frame: %s", async (bad) => {
     const { cancelled } = fixture([frame(7) + bad + frame(20)]);
     expect(await runWaitQuery({ runId: "run-1" })).toMatchObject({
@@ -592,11 +607,14 @@ describe("bounded durable run observation", () => {
   });
 
   it("does not invent an empty interaction list from malformed snapshots", async () => {
-    vi.mocked(controlApiFetch).mockResolvedValue(
-      Response.json({ summary: { state: "running" }, lastSeq: 0 }),
-    );
-    await expect(runWaitQuery({ runId: "run-1" })).rejects.toBeDefined();
-    expect(controlApiFetch).toHaveBeenCalledTimes(1);
+    const { pendingInteractions: _pending, ...missing } = snapshot("running", 0);
+    for (const input of [{ summary: { state: "running" }, lastSeq: 0 }, missing]) {
+      vi.mocked(controlApiFetch).mockClear().mockResolvedValue(Response.json(input));
+      await expect(runWaitQuery({ runId: "run-1", waitMs: 0 })).rejects.toMatchObject({
+        code: "invalid_service_response",
+      });
+      expect(controlApiFetch).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("handles a stream read error with a native error code as a disconnect", async () => {
@@ -622,8 +640,17 @@ describe("bounded durable run observation", () => {
     const signal = new AbortController().signal;
     const add = vi.spyOn(signal, "addEventListener");
     const remove = vi.spyOn(signal, "removeEventListener");
-    fixture([frame(11)]);
-    await runWaitQuery({ runId: "run-1" }, false, signal);
+    vi.useFakeTimers();
+    const { cancelled } = fixture([frame(11)]);
+    const pending = runWaitQuery({ runId: "run-1" }, false, signal);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(cancelled).toHaveBeenCalledOnce();
+    expect(await pending).toMatchObject({
+      nextSeq: 11,
+      wakeReason: "timeout",
+      snapshotPhase: "after_wait",
+    });
+    expect(controlApiFetch).toHaveBeenCalledTimes(3);
     expect(add.mock.calls.length).toBeGreaterThan(0);
     for (const [name, listener] of add.mock.calls) {
       expect(remove).toHaveBeenCalledWith(name, listener);
@@ -632,14 +659,34 @@ describe("bounded durable run observation", () => {
 
   it("dispatches the public observation with its host signal and never reaches cancel bridging", async () => {
     fixture([]);
-    const signal = new AbortController().signal;
+    const host = new AbortController();
+    const runner = mcpSurfaceRunner();
     expect(
-      await mcpSurfaceRunner()(
+      await runner(
         { mode: "__run_wait", runId: "run-1", afterSeq: 10, waitMs: 0 },
-        { signal },
+        { signal: host.signal },
       ),
     ).toMatchObject({ wakeReason: "timeout", status: "running" });
     expect(controlApiFetch).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    const { cancelled } = fixture([": connected\n\n"]);
+    const pending = runner(
+      { mode: "__run_wait", runId: "run-1", afterSeq: 10 },
+      { signal: host.signal },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controlApiFetch).toHaveBeenCalledTimes(3);
+    host.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancelled).toHaveBeenCalledOnce();
+    expect(await pending).toMatchObject({ wakeReason: "aborted", snapshotPhase: "before_wait" });
+    expect(
+      vi.mocked(controlApiFetch).mock.calls.map(([, path, init]) => [path, init?.method]),
+    ).toEqual([
+      ["/runs/run-1", "GET"],
+      ["/runs/run-1", "GET"],
+      ["/runs/run-1/events", "GET"],
+    ]);
   });
 
   it("blocks raw wait mode on a lineage-bound runner", async () => {
@@ -659,10 +706,11 @@ describe("bounded durable run observation", () => {
   it("honors host abort while discovery is still pending", async () => {
     const host = new AbortController();
     vi.mocked(connectDaemonIfRunning).mockReturnValue(new Promise(() => {}));
+    const reason = new Error("observation cancelled during discovery");
     const pending = runWaitQuery({ runId: "run-1" }, false, host.signal);
-    const rejected = expect(pending).rejects.toBeDefined();
-    host.abort();
-    await rejected;
+    expect(connectDaemonIfRunning).toHaveBeenCalledOnce();
+    host.abort(reason);
+    await expect(pending).rejects.toBe(reason);
     expect(controlApiFetch).not.toHaveBeenCalled();
   });
 

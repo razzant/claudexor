@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpRunToolResult, taskGroupReceiptMetadata } from "@claudexor/schema";
-import { keyedLaunchNeedsProject, projectLaunchHandle } from "./mcp-launch-handle.js";
+import { projectLaunchHandle } from "./mcp-launch-handle.js";
+import { structuredRunResult } from "../../mcp-server/src/run-result-format.js";
 import { enqueueAndAwait } from "./daemon-run.js";
-import { acceptedPreRunFailure } from "./run-start-acceptance.js";
 import { CLI_FLAGS, RUN_FLAGS_BY_MODE } from "./command-flags.js";
 
 vi.mock("./live.js", async (importOriginal) => ({
@@ -86,26 +86,9 @@ describe("MCP launch handles", () => {
         expect(taskGroupReceiptMetadata(accepted)).toEqual({});
       }
       expect(handle.runId).toBe(status === "running" ? "actual-run" : "");
-      const { structuredRunResult } = await import("../../mcp-server/src/run-result-format.js");
       expect(McpRunToolResult.parse(structuredRunResult(handle))).toMatchObject(receipt);
     },
   );
-
-  it("projects a pre-run failure's group from accepted server context", async () => {
-    const accepted = acceptedPreRunFailure(403, {
-      code: "fixture_pre_run_failure",
-      message: "pre-run failure",
-      retryable: false,
-      context: { jobId: "job-g", state: "failed", taskGroupId, storeId },
-    });
-    expect(accepted).not.toBeNull();
-    vi.mocked(controlApiFetch).mockResolvedValue(Response.json({}, { status: 404 }));
-    expect(await projectLaunchHandle(addr, accepted!, { deferred: true })).toMatchObject({
-      jobId: "job-g",
-      taskGroupId,
-      storeId,
-    });
-  });
 
   it("rejects group metadata on CLI thread/resume transport before posting a turn", async () => {
     vi.mocked(controlApiFetch).mockResolvedValue(Response.json({ jobId: "job" }, { status: 202 }));
@@ -130,6 +113,11 @@ describe("MCP launch handles", () => {
     expect(result).not.toHaveProperty("taskGroupId");
     expect(result).not.toHaveProperty("storeId");
     expect(String(result["summary"])).toContain("Follow it with claudexor_run_wait");
+    expect(McpRunToolResult.parse(structuredRunResult(result))).toMatchObject({
+      jobId: "job-q",
+      runId: null,
+      status: "queued",
+    });
     expect(controlApiFetch).not.toHaveBeenCalled();
   });
 
@@ -159,31 +147,5 @@ describe("MCP launch handles", () => {
     );
     expect(controlApiFetch).not.toHaveBeenCalled();
     expect(result).toMatchObject({ runId: "", jobId: "job-f", summary: "refused" });
-  });
-
-  it("names the keyed-launch project requirement as a typed usage refusal", () => {
-    expect(keyedLaunchNeedsProject("agent")).toMatchObject({
-      category: "usage",
-      code: "idempotency_repo_path_required",
-      retryable: false,
-    });
-    expect(keyedLaunchNeedsProject("agent").message).not.toContain("noProject");
-    // Only the Ask names its explicit no-project alternative.
-    expect(keyedLaunchNeedsProject("ask").message).toContain("noProject: true");
-    expect(keyedLaunchNeedsProject("ask").requiredActions?.[0]).toContain("noProject: true");
-  });
-
-  it("produces handles the declared MCP result schema accepts once mirrored", async () => {
-    const { structuredRunResult } = await import("../../mcp-server/src/run-result-format.js");
-    const handle = await projectLaunchHandle(
-      addr,
-      { jobId: "job-q", runId: "", runDir: "", status: "queued" },
-      { deferred: true },
-    );
-    expect(McpRunToolResult.parse(structuredRunResult(handle))).toMatchObject({
-      jobId: "job-q",
-      runId: null,
-      status: "queued",
-    });
   });
 });

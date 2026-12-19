@@ -310,11 +310,13 @@ describe("final messages (#307) through the run terminal", () => {
   });
 
   it("agent: finals of two sessions of one attempt keep their order and their own sessions", async () => {
+    const sessions: string[] = [];
     const o = await run({
       mode: "agent",
       profiles: ["a"],
       maxRetries: 2,
       script: function* ({ spec, emit, tryOfProfile }) {
+        sessions.push(spec.session_id);
         if (tryOfProfile === 1) {
           seedSession(spec.cwd, "a", "sid-A");
           yield emit({ type: "started", payload: { native_session_id: "sid-A" } });
@@ -350,8 +352,10 @@ describe("final messages (#307) through the run terminal", () => {
       "Both parts are written.",
     ]);
     expect(rows[0].seq).toBeLessThan(rows[1].seq);
-    expect(rows[0].payload.attempt_id).toBe(rows[1].payload.attempt_id);
-    expect(rows[0].payload.session_id).not.toBe(rows[1].payload.session_id);
+    expect(rows.map((row) => row.payload.attempt_id)).toEqual(["a01", "a01"]);
+    expect(sessions).toEqual([expect.stringMatching(/\S/), expect.stringMatching(/\S/)]);
+    expect(sessions[0]).not.toBe(sessions[1]);
+    expect(rows.map((row) => row.payload.session_id)).toEqual(sessions);
     expect(header).toMatchObject({ state: "complete", count: 2 });
   });
 

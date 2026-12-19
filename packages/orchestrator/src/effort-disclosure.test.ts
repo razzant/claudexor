@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { HarnessEvent, HarnessModel, HarnessRunSpec } from "@claudexor/schema";
 import { orderedAppender } from "@claudexor/util";
 import { createCursorAdapter } from "../../harness-cursor/src/index.js";
@@ -17,12 +17,15 @@ it.each(["grok-4.7-high", "grok-4.7-xhigh"])(
   async (model) => {
     const root = mkdtempSync(join(tmpdir(), "effort-disclosure-"));
     try {
+      const modelArgs: string[][] = [];
       const adapter = createCursorAdapter({
         cursorApiKey: () => "fixture-key",
         smokeIsolatedApiKey: async () => ({ ok: true, detail: "fixture" }),
         listCursorModels: async () =>
           ["grok-4.7-high", "grok-4.7-xhigh"].map((id) => HarnessModel.parse({ id })),
-        runCliHarness: async function* ({ spec }) {
+        runCliHarness: async function* ({ spec, args }) {
+          const flag = args.indexOf("--model");
+          modelArgs.push(args.slice(flag, flag + 2));
           yield { type: "completed", session_id: spec.session_id, ts: new Date(0).toISOString() };
         },
       });
@@ -36,6 +39,7 @@ it.each(["grok-4.7-high", "grok-4.7-xhigh"])(
         effort_hint: "xhigh",
       });
       const events: HarnessEvent[] = [];
+      const onHandoff = vi.fn();
       for await (const event of runModelGovernedRoute(
         {
           adapter,
@@ -46,8 +50,19 @@ it.each(["grok-4.7-high", "grok-4.7-xhigh"])(
           settings: null,
         },
         spec,
+        { onHandoff },
       ))
         events.push(event);
+      expect(onHandoff.mock.calls).toStrictEqual([
+        [
+          {
+            submitted: model,
+            native: model === "grok-4.7-high" ? "grok-4.7-xhigh" : null,
+            modelFallback: false,
+          },
+        ],
+      ]);
+      expect(modelArgs).toEqual([["--model", "grok-4.7-xhigh"]]);
       const receipts = events.filter((event) => event.effort_resolution);
       expect(receipts).toHaveLength(1);
 

@@ -293,13 +293,17 @@ struct AccountRowRefusalRenderingTests {
                 let filename = "\(scene)-\(name).png"
                 let recognized = try recognizedText(png)
                 let pixels = recognized.lowercased().filter { $0.isLetter || $0.isNumber }
-                if evidence == .optIn {
-                    // The ordinary row states the model, the reason and the age
-                    // in its pixels, not only in hover help.
-                    for fact in ["claudeopus55modelnotfound12mago",
-                                 "claudesonnet4520250929modelnotfound40mago"] {
-                        #expect(pixels.contains(fact), "\(filename) does not show \(fact)")
-                    }
+                let facts: [String]
+                switch evidence {
+                case .optIn:
+                    facts = ["claudeopus55modelnotfound12mago", "claudesonnet4520250929modelnotfound40mago"]
+                case .olderEngine:
+                    facts = ["recentrefusaldefaultmodel"]
+                case .readFailed:
+                    facts = ["http500", "accountrowsarecurrent"]
+                }
+                for fact in facts {
+                    #expect(pixels.contains(fact), "\(filename) does not show \(fact)")
                 }
                 records.append([
                     "file": filename,

@@ -43,37 +43,39 @@ describe("Git initialization progress", () => {
         return { code: 1, stdout: "", stderr: "commit refused" };
       };
 
-      await expect(
-        ensureGitRepository("/project", {
-          probeCapability: availableGit,
-          runGit,
-          rootPolicy: {
-            userHomeDir: () => "/home/tester",
-            realpath: (path) => path,
-          },
-        }),
-      ).rejects.toMatchObject({
+      const error: unknown = await ensureGitRepository("/project", {
+        probeCapability: availableGit,
+        runGit,
+        rootPolicy: {
+          userHomeDir: () => "/home/tester",
+          realpath: (path) => path,
+        },
+      }).catch((thrown: unknown) => thrown);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toBeInstanceOf(GitInitializationError);
+      expect(error).toMatchObject({
         name: "GitInitializationError",
         progress: {
           initialized: failedStage !== "init",
           baselineCommitted: false,
+          gitignoreSeeded: false,
+          headSha: null,
           failedStage,
+        },
+        context: {
+          project_git_initialization: {
+            partial: true,
+            initialized: failedStage !== "init",
+            baseline_committed: false,
+            gitignore_seeded: false,
+            head_sha: null,
+            failed_stage: failedStage,
+          },
         },
       });
       expect(calls.some((args) => args[0] === "init")).toBe(true);
     },
   );
-
-  it("uses a typed error class for partial-mutation consumers", () => {
-    const error = new GitInitializationError("failed", {
-      initialized: true,
-      baselineCommitted: false,
-      gitignoreSeeded: false,
-      headSha: null,
-      failedStage: "add",
-    });
-    expect(error).toBeInstanceOf(Error);
-  });
 });
 
 describe("Git boundary root guard (INV-075 refusal exception)", () => {
@@ -150,37 +152,16 @@ describe("Git boundary root guard (INV-075 refusal exception)", () => {
     expect(mutations(calls)).toEqual([]);
   });
 
-  it("fails CLOSED when no safe home resolves, naming that cause distinctly", async () => {
+  it.each(["lookup", "physical resolution"])("fails closed on HOME %s failure", async (failure) => {
     const calls: string[][] = [];
     const error: unknown = await ensureGitRepository("/some/project", {
       probeCapability: availableGit,
       runGit: recordingGit(calls),
       rootPolicy: {
         userHomeDir: () => {
-          throw new Error("Unable to resolve a safe user home directory");
+          if (failure === "lookup") throw new Error("Unable to resolve a safe user home directory");
+          return "/home/dangling-link";
         },
-        realpath: (path) => path,
-      },
-    }).catch((thrown: unknown) => thrown);
-    expect(error).toBeInstanceOf(GitBoundaryRootRefusedError);
-    const refusal = error as GitBoundaryRootRefusedError;
-    expect(refusal.context).toEqual({ root: "/some/project", cause: "unresolvable_home" });
-    expect(refusal.message).toContain("could not be resolved");
-    expect(refusal.requiredActions.join("\n")).toContain("HOME");
-    expect(mutations(calls)).toEqual([]);
-  });
-
-  it("fails CLOSED when the home itself cannot be PHYSICALLY resolved", async () => {
-    // The home operand must go through the same strict physical resolver as
-    // the root side. A canonicalizer that swallows realpath failures would
-    // silently degrade this case to a lexical comparison against the
-    // physically resolved root — the guard must refuse instead.
-    const calls: string[][] = [];
-    const error: unknown = await ensureGitRepository("/some/project", {
-      probeCapability: availableGit,
-      runGit: recordingGit(calls),
-      rootPolicy: {
-        userHomeDir: () => "/home/dangling-link",
         realpath: (path) => {
           if (path === "/home/dangling-link") throw new Error("ENOENT: dangling home");
           return path;
@@ -195,29 +176,28 @@ describe("Git boundary root guard (INV-075 refusal exception)", () => {
     expect(mutations(calls)).toEqual([]);
   });
 
-  it("refuses when the HOME is spelled through a symlink (symmetric-physical pin)", async () => {
-    // Mirror of the symlinked-ROOT test below: here the home is REPORTED
-    // through a link spelling while the root arrives as the real path. Both
-    // operands go through the same physical resolver, so the spellings unify
-    // and the refusal is user_home — not a silent pass on unequal strings.
-    const base = mkdtempSync(join(tmpdir(), "claudexor-boundary-homespell-"));
-    tempDirs.push(base);
-    const realHome = join(base, "real-home");
-    mkdirSync(realHome);
-    const linkedHome = join(base, "home-link");
-    symlinkSync(realHome, linkedHome);
-    const calls: string[][] = [];
-    const error: unknown = await ensureGitRepository(realHome, {
-      probeCapability: availableGit,
-      runGit: recordingGit(calls),
-      rootPolicy: { userHomeDir: () => linkedHome },
-    }).catch((thrown: unknown) => thrown);
-    expect(error).toBeInstanceOf(GitBoundaryRootRefusedError);
-    const refusal = error as GitBoundaryRootRefusedError;
-    expect(refusal.context.cause).toBe("user_home");
-    expect(refusal.context.root).toBe(realpathSync.native(realHome));
-    expect(mutations(calls)).toEqual([]);
-  });
+  it.each(["home", "root"])(
+    "refuses a symlink spelling of the %s leading to the same physical home",
+    async (alias) => {
+      const base = mkdtempSync(join(tmpdir(), "claudexor-boundary-homespell-"));
+      tempDirs.push(base);
+      const realHome = join(base, "real-home");
+      mkdirSync(realHome);
+      const linkedHome = join(base, "home-link");
+      symlinkSync(realHome, linkedHome);
+      const calls: string[][] = [];
+      const error: unknown = await ensureGitRepository(alias === "root" ? linkedHome : realHome, {
+        probeCapability: availableGit,
+        runGit: recordingGit(calls),
+        rootPolicy: { userHomeDir: () => (alias === "home" ? linkedHome : realHome) },
+      }).catch((thrown: unknown) => thrown);
+      expect(error).toBeInstanceOf(GitBoundaryRootRefusedError);
+      const refusal = error as GitBoundaryRootRefusedError;
+      expect(refusal.context.cause).toBe("user_home");
+      expect(refusal.context.root).toBe(realpathSync.native(realHome));
+      expect(mutations(calls)).toEqual([]);
+    },
+  );
 
   it("leaves a home directory that IS a healthy repository untouched (dotfiles users)", async () => {
     const calls: string[][] = [];
@@ -238,26 +218,6 @@ describe("Git boundary root guard (INV-075 refusal exception)", () => {
       gitignoreSeeded: false,
       headSha: "abc123",
     });
-    expect(mutations(calls)).toEqual([]);
-  });
-
-  it("refuses a symlinked spelling of the home directory (realpath on both sides)", async () => {
-    const base = mkdtempSync(join(tmpdir(), "claudexor-boundary-home-"));
-    tempDirs.push(base);
-    const realHome = join(base, "real-home");
-    mkdirSync(realHome);
-    const linkedHome = join(base, "home-link");
-    symlinkSync(realHome, linkedHome);
-    const calls: string[][] = [];
-    // Root spelled through the symlink, home reported as the real path; the
-    // DEFAULT canonicalizer (realpath) must unify the two spellings.
-    const error: unknown = await ensureGitRepository(linkedHome, {
-      probeCapability: availableGit,
-      runGit: recordingGit(calls),
-      rootPolicy: { userHomeDir: () => realHome },
-    }).catch((thrown: unknown) => thrown);
-    expect(error).toBeInstanceOf(GitBoundaryRootRefusedError);
-    expect((error as GitBoundaryRootRefusedError).context.cause).toBe("user_home");
     expect(mutations(calls)).toEqual([]);
   });
 
@@ -332,43 +292,27 @@ describe("Git boundary root guard (INV-075 refusal exception)", () => {
     expect(mutations(calls)).toEqual([]);
   });
 
-  it("still auto-initializes an ordinary non-git folder (guard passes)", async () => {
-    const calls: string[][] = [];
-    const result = await ensureGitRepository("/home/tester/project", {
-      probeCapability: availableGit,
-      runGit: recordingGit(calls),
-      rootPolicy: {
-        userHomeDir: () => "/home/tester",
-        realpath: (path) => path,
-      },
-    });
-    expect(result).toEqual({
-      initialized: true,
-      baselineCommitted: true,
-      gitignoreSeeded: false,
-      headSha: "abc123",
-    });
-    expect(calls.some((args) => args[0] === "init")).toBe(true);
-    expect(calls.some((args) => args[0] === "add")).toBe(true);
-  });
-
-  it("still gives an ordinary unborn-HEAD repository its baseline commit", async () => {
-    const calls: string[][] = [];
-    const result = await ensureGitRepository("/home/tester/project", {
-      probeCapability: availableGit,
-      runGit: recordingGit(calls, true),
-      rootPolicy: {
-        userHomeDir: () => "/home/tester",
-        realpath: (path) => path,
-      },
-    });
-    expect(result).toEqual({
-      initialized: false,
-      baselineCommitted: true,
-      gitignoreSeeded: false,
-      headSha: "abc123",
-    });
-    expect(calls.some((args) => args[0] === "init")).toBe(false);
-    expect(calls.some((args) => args[0] === "add")).toBe(true);
-  });
+  it.each([false, true])(
+    "commits the baseline inside a home subfolder (unborn HEAD: %s)",
+    async (unborn) => {
+      const calls: string[][] = [];
+      const result = await ensureGitRepository("/home/tester/project", {
+        probeCapability: availableGit,
+        runGit: recordingGit(calls, unborn),
+        rootPolicy: {
+          userHomeDir: () => "/home/tester",
+          realpath: (path) => path,
+        },
+      });
+      expect(result).toEqual({
+        initialized: !unborn,
+        baselineCommitted: true,
+        gitignoreSeeded: false,
+        headSha: "abc123",
+      });
+      expect(calls.filter((args) => args[0] === "init")).toHaveLength(unborn ? 0 : 1);
+      expect(calls.filter((args) => args[0] === "add")).toHaveLength(1);
+      expect(calls.filter((args) => args.includes("commit"))).toHaveLength(1);
+    },
+  );
 });

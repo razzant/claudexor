@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { assert, afterAll, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,21 +21,20 @@ afterAll(() => {
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 describe("delegation belt descriptor — exact daemon self-entry", () => {
+  const env = {
+    CLAUDEXOR_CONFIG_DIR: "/real/root",
+    CLAUDEXOR_DAEMON_SOCK: "/real/root/daemon/x.sock",
+  };
   it("uses the exact running daemon entry for the belt in dev, npm, and app layouts", () => {
     for (const name of ["claudexord.js", "claudexord-wrapper.js", "claudexord.bundle.cjs"]) {
       const dir = tempDir("cdx-belt-entry-");
       const daemonEntry = join(dir, name);
       writeFileSync(daemonEntry, "// self-dispatching daemon entry\n");
-      expect(resolveDaemonEntry(daemonEntry)).toBe(resolve(daemonEntry));
-
-      const descriptor = buildDelegationBeltDescriptor(
-        { kind: "unlimited" },
-        resolveDaemonEntry(daemonEntry),
-        {
-          CLAUDEXOR_CONFIG_DIR: "/real/root",
-          CLAUDEXOR_DAEMON_SOCK: "/real/root/daemon/x.sock",
-        },
-      );
+      const entry = resolveDaemonEntry(daemonEntry);
+      expect(entry).toBe(resolve(daemonEntry));
+      expect(delegationBeltForRun(false, { kind: "unlimited" }, entry, env)).toBeNull();
+      const descriptor = delegationBeltForRun(true, { kind: "unlimited" }, entry, env);
+      assert.isNotNull(descriptor);
       expect(descriptor.name).toBe("claudexor");
       expect(descriptor.required).toBe(true);
       expect(descriptor.command).toBe(process.execPath);
@@ -69,29 +68,14 @@ describe("delegation belt descriptor — exact daemon self-entry", () => {
   });
 
   it("fails typed when the exact running entry is absent instead of guessing cli.js", () => {
-    const missing = join(tempDir("cdx-belt-missing-"), "claudexord.bundle.cjs");
+    const dir = tempDir("cdx-belt-missing-");
+    writeFileSync(join(dir, "cli.js"), "// operator CLI");
+    const missing = join(dir, "claudexord.bundle.cjs");
     expect(resolveDaemonEntry(missing)).toBeUndefined();
-    expect(() =>
-      buildDelegationBeltDescriptor({ kind: "unlimited" }, null, {
-        CLAUDEXOR_CONFIG_DIR: "/real/root",
-        CLAUDEXOR_DAEMON_SOCK: "/real/root/daemon/x.sock",
-      }),
-    ).toThrow(DelegationBeltUnavailableError);
-  });
-
-  it("composes known pre-start absence into an ordinary-Agent null belt", () => {
-    const env = {
-      CLAUDEXOR_CONFIG_DIR: "/real/root",
-      CLAUDEXOR_DAEMON_SOCK: "/real/root/daemon/x.sock",
-    };
     expect(delegationBeltForRun(false, { kind: "unlimited" }, null, env)).toBeNull();
     expect(delegationBeltForRun(true, { kind: "unlimited" }, null, env)).toBeNull();
-    const entry = join(tempDir("cdx-belt-composition-"), "claudexord.bundle.cjs");
-    writeFileSync(entry, "// self-dispatching daemon entry\n");
-    expect(delegationBeltForRun(true, { kind: "unlimited" }, entry, env)).toMatchObject({
-      name: "claudexor",
-      required: true,
-      args: [entry, "mcp", "serve-belt"],
-    });
+    expect(() => buildDelegationBeltDescriptor({ kind: "unlimited" }, null, env)).toThrow(
+      DelegationBeltUnavailableError,
+    );
   });
 });

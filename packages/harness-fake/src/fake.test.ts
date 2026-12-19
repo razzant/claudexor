@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runDoctor } from "@claudexor/core";
-import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
+import { HarnessRunSpec, type HarnessEvent, type InteractionRequest } from "@claudexor/schema";
 import { createFakeHarness, FAKE_KINDS } from "./index.js";
-import { FAKE_INTERACTIVE_FIRST_OPTIONS, FAKE_INTERACTIVE_FIRST_QUESTION } from "./interactive.js";
+import { FAKE_INTERACTIVE_FIRST_QUESTION } from "./interactive.js";
 
 function registry() {
   const m = new Map();
@@ -27,32 +27,31 @@ async function collect(events: AsyncIterable<HarnessEvent>): Promise<HarnessEven
 // The fake adapters are the conformance fixtures for the typed event contract:
 // every adapter must emit usage with cost, file changes, and a terminal completed.
 describe("fake harness adapters", () => {
-  it("fake-success emits file_change, exact usage cost, and a terminal completed", async () => {
-    const events = await collect(createFakeHarness("fake-success").run(spec()));
-    expect(
-      events.some((e) => e.type === "file_change" && e.payload?.["path"] === "FAKE_CHANGE.txt"),
-    ).toBe(true);
-    const usage = events.find((e) => e.type === "usage");
-    expect(usage?.usage?.cost_usd).toBeCloseTo(0.01);
-    expect(events[events.length - 1]?.type).toBe("completed");
-  });
-
-  it("forwards access profile and model hint through the run spec", async () => {
-    const s = HarnessRunSpec.parse({
-      session_id: "ses-fwd",
-      intent: "implement",
-      prompt: "x",
-      cwd: "/tmp",
-      access: "full",
-      model_hint: "some-model",
-    });
-    // The spec object IS the adapter contract: what the orchestrator sets is
-    // exactly what the adapter receives (no engine middleman since v0.7).
-    expect(s.access).toBe("full");
-    expect(s.model_hint).toBe("some-model");
-    const events = await collect(createFakeHarness("fake-success").run(s));
-    expect(events.some((e) => e.type === "completed")).toBe(true);
-  });
+  it.each(["default", "full"])(
+    "fake-success emits file_change, exact usage cost and a terminal completed with %s access",
+    async (access) => {
+      const request =
+        access === "full"
+          ? HarnessRunSpec.parse({
+              session_id: "ses-fwd",
+              intent: "implement",
+              prompt: "x",
+              cwd: "/tmp",
+              access: "full",
+              model_hint: "some-model",
+            })
+          : spec();
+      if (access === "full")
+        expect(request).toMatchObject({ access: "full", model_hint: "some-model" });
+      const events = await collect(createFakeHarness("fake-success").run(request));
+      expect(
+        events.some((e) => e.type === "file_change" && e.payload?.["path"] === "FAKE_CHANGE.txt"),
+      ).toBe(true);
+      const usage = events.find((e) => e.type === "usage");
+      expect(usage?.usage?.cost_usd).toBe(0.01);
+      expect(events[events.length - 1]?.type).toBe("completed");
+    },
+  );
 
   it("fake-fail-tests still terminates with completed (failure is gate truth, not stream truth)", async () => {
     const events = await collect(createFakeHarness("fake-fail-tests").run(spec()));
@@ -68,11 +67,14 @@ describe("fake harness adapters", () => {
     expect(events[events.length - 1]?.type).toBe("completed");
   });
 
-  it("doctor reports fake-invalid-json as degraded with disabled review", async () => {
+  it("doctor disables review for fake-invalid-json and enables creation for fake-implement", async () => {
     const reports = await runDoctor(registry(), { cwd: "/tmp" });
     const degraded = reports.find((r) => r.harness_id === "fake-invalid-json");
     expect(degraded?.status).toBe("degraded");
     expect(degraded?.disabled_intents).toContain("review");
+    const impl = reports.find((r) => r.harness_id === "fake-implement");
+    expect(impl?.status).toBe("ok");
+    expect(impl?.enabled_intents).toContain("create_from_scratch");
   });
 
   it("fake-implement writes a REAL file for producing intents WITHOUT leaking the prompt into the artifact", async () => {
@@ -91,7 +93,7 @@ describe("fake harness adapters", () => {
       // BIBLE §6: the raw prompt must NEVER land in a worktree file / diff artifact
       // NOR in any emitted event (events persist into the run transcript/artifacts).
       expect(readFileSync(file, "utf8")).not.toContain(promptCanary);
-      expect(events.map((e) => e.text ?? "").join("\n")).not.toContain(promptCanary);
+      expect(JSON.stringify(events)).not.toContain(promptCanary);
       expect(events[events.length - 1]?.type).toBe("completed");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -144,13 +146,6 @@ describe("fake harness adapters", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("fake-implement doctor enables create_from_scratch", async () => {
-    const reports = await runDoctor(registry(), { cwd: "/tmp" });
-    const impl = reports.find((r) => r.harness_id === "fake-implement");
-    expect(impl?.status).toBe("ok");
-    expect(impl?.enabled_intents).toContain("create_from_scratch");
   });
 });
 
@@ -243,11 +238,21 @@ describe("fake-interactive (supervision fixture)", () => {
     const manifest = await adapter.discover();
     expect(manifest.capabilities.interactive).toBe(true);
     expect(manifest.capability_profile.live_input).toBe("mid_turn");
-    const asked: Array<{ interaction_id: string; questions: Array<{ question: string }> }> = [];
+    const asked: InteractionRequest[] = [];
     const channel = {
-      request: async (request: (typeof asked)[number]) => {
+      request: async (request: InteractionRequest) => {
         asked.push(request);
-        return { interaction_id: request.interaction_id, answers: [] };
+        const answers =
+          asked.length === 1
+            ? [
+                {
+                  question_id: request.questions[0]!.id,
+                  selected_labels: [],
+                  free_text: "steerTextCanary answer",
+                },
+              ]
+            : [];
+        return { interaction_id: request.interaction_id, answers };
       },
     };
     const iterator = adapter.run(interactiveSpec(channel))[Symbol.asyncIterator]();
@@ -255,7 +260,8 @@ describe("fake-interactive (supervision fixture)", () => {
     // Run until the fixture parks for its live message.
     for (;;) {
       const next = await iterator.next();
-      events.push(next.value as HarnessEvent);
+      if (next.done) throw new Error("Missing live message wait");
+      events.push(next.value);
       if (events.at(-1)?.text === "waiting for a live message (fake)") break;
     }
     expect(asked.map((r) => r.interaction_id)).toEqual(["fake-q1-ses-ask"]);
@@ -264,16 +270,25 @@ describe("fake-interactive (supervision fixture)", () => {
     // Larger than a 32 KiB pending page, still inside one 64 KiB event page.
     expect(Buffer.byteLength(first)).toBeGreaterThan(32_768);
     expect(Buffer.byteLength(JSON.stringify(asked[0]))).toBeLessThan(60_000);
-    expect(FAKE_INTERACTIVE_FIRST_OPTIONS).toContain("Продолжить 🚀");
+    expect(asked[0]!.questions[0]!.options.map((option) => option.label)).toEqual([
+      "Продолжить 🚀",
+      "Stop",
+    ]);
     const parked = iterator.next();
     await expect(
       adapter.message?.("ses-ask", { messageId: "m-1", text: "steerTextCanary message" }),
     ).resolves.toEqual({ outcome: "accepted", nativeTurnId: "fake-turn-1" });
     events.push((await parked).value as HarnessEvent);
-    for (;;) {
-      const next = await iterator.next();
-      if (next.done) break;
-      events.push(next.value);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const remaining = collect({ [Symbol.asyncIterator]: () => iterator });
+      await vi.advanceTimersByTimeAsync(1_499);
+      expect(asked).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(asked).toHaveLength(2);
+      events.push(...(await remaining));
+    } finally {
+      vi.useRealTimers();
     }
     expect(events).toContainEqual(
       expect.objectContaining({

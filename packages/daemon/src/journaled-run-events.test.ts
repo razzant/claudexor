@@ -75,6 +75,7 @@ describe("journaled run events (owner decision D1: no per-token deltas in the jo
         message_id: "msg-1",
         attempt_id: "a01",
         outcome: "delivered",
+        text_sha256: createHash("sha256").update(text, "utf8").digest("hex"),
         text_bytes: Buffer.byteLength(text, "utf8"),
       });
       expect(copy).toMatchObject({ seq: 1, run_id: "run-1", type });
@@ -95,20 +96,16 @@ describe("journaled run events (owner decision D1: no per-token deltas in the jo
         "message.refused",
       ].sort(),
     );
-    for (const type of ["harness.event", "interaction.requested", "run.completed"]) {
-      expect(POST_TERMINAL_AUDIT_EVENT_TYPES.has(type)).toBe(false);
-    }
   });
 
-  it("leaves a prompt-less or non-string-prompt run.created and every other type untouched", () => {
-    const bare = event("run.created", { mode: "ask" });
-    expect(journaledRunEventCopy(bare)).toBe(bare);
-    const odd = event("run.created", { mode: "ask", prompt: 42 });
-    expect(journaledRunEventCopy(odd)).toBe(odd);
-    const terminal = event("run.completed", {
-      lifecycle: "succeeded",
-      prompt: "not a run.created",
-    });
-    expect(journaledRunEventCopy(terminal)).toBe(terminal);
+  it.each([
+    ["run.created", { mode: "ask" }],
+    ["run.created", { mode: "ask", prompt: 42 }],
+    ["run.completed", { lifecycle: "succeeded", prompt: "not a run.created" }],
+  ] as const)("preserves %s with payload %j", (type, payload) => {
+    const original = event(type, payload);
+    const before = structuredClone(original);
+    expect(journaledRunEventCopy(original)).toBe(original);
+    expect(original).toStrictEqual(before);
   });
 });

@@ -6,7 +6,7 @@ import { codexProcessingCost, legacyCodexProcessing } from "./processing.js";
 
 describe("Codex Fast allowance is not an observed debit receipt", () => {
   it.each(["tokens", "none", "valuation", "cash"])(
-    "keeps actual cash honest for %s evidence without failing the cap",
+    "tracks cash, valuation and unobserved allowance debit for %s evidence",
     (evidence) => {
       const processing = legacyCodexProcessing("fast");
       const context: CodexEventDecoration = {

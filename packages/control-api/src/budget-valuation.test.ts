@@ -30,22 +30,26 @@ describe("cash certainty projection", () => {
 describe("budgetValuationFromEvents (QA-023c)", () => {
   it("projects a known subscription valuation (last-wins) beside exact $0 cash", () => {
     const v = budgetValuationFromEvents([
-      { type: "budget.observation", payload: { kind: "spend", usd: 0.022058, estimated: true } },
+      { type: "budget.observation", payload: { kind: "spend", usd: 0.004, estimated: true } },
       { type: "budget.cash", payload: { cash_spend_usd: 0, valuation_usd: 0 } },
+      { type: "budget.cash", payload: { cash_spend_usd: 0, valuation_usd: 0.016 } },
       { type: "budget.cash", payload: { cash_spend_usd: 0, valuation_usd: 0.022058 } },
     ]);
     expect(v.valuationUsd).toBeCloseTo(0.022058, 6);
     expect(v.valuationKnowledge).toBe("estimated");
   });
 
-  it("preserves exact valuation knowledge independently from cash certainty", () => {
+  it.each([
+    { estimated: false },
+    { estimated: true, cash_knowledge: "unknown", controllable_cash_knowledge: "exact" },
+  ])("preserves exact valuation independently from cash (estimated=$estimated)", (cash) => {
     const v = budgetValuationFromEvents([
       {
         type: "budget.cash",
         payload: {
           cash_spend_usd: 0,
           valuation_usd: 0.37,
-          estimated: false,
+          ...cash,
           valuation_knowledge: "exact",
         },
       },

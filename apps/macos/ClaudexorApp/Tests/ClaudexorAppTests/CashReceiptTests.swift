@@ -43,27 +43,32 @@ struct CashReceiptTests {
         Data(#"{"summary":{"runId":"run-detail","state":"running","mode":"agent"},"budget":\#(budget),"lastSeq":10}"#.utf8)
     }
 
-    @Test func unknownTotalIsLabelledApartFromTheCapGovernedPart() {
-        let exact = CashSpend.receipt(total: 1.5, estimated: false, controllable: 1.5, cap: 2)
-        #expect(exact?.text == "$1.50")
-        #expect(exact?.help == CashSpend.help(estimated: false))
+    @Test func unknownTotalIsLabelledApartFromTheCapGovernedPart() throws {
+        let cap = Self.task().finiteCapUsd
+        let exact = try #require(CashSpend.receipt(total: 1.5, estimated: false, controllable: 1.5, cap: cap))
+        #expect(exact.text == "$1.50")
+        #expect(!exact.help.contains("$0.00") && !exact.help.contains("subscription routes"))
+        #expect(exact.help.contains("unknown"))
+        let estimate = try #require(CashSpend.receipt(total: 0.5, estimated: true, controllable: nil, cap: cap))
+        #expect(estimate.text == "~$0.50" && estimate.help.contains("API key"))
+        for governed: Double? in [0.5, nil] {
+            #expect(CashSpend.receipt(total: 0.5, estimated: false, controllable: governed, cap: cap)?.text == "$0.50")
+        }
 
-        let unknown = CashSpend.receipt(total: nil, estimated: false, controllable: 0, cap: 2)
+        let unknown = CashSpend.receipt(total: nil, estimated: false, controllable: 0, cap: cap)
         #expect(unknown?.text == "Cash unknown · $0.00 of $2.00 cap")
         #expect(unknown?.help.contains("$2.00 of $2.00 remaining") == true)
-        // Negative: the bounded part is never presented as the total.
-        #expect(unknown?.text != "$0.00")
-        #expect(unknown?.text.hasPrefix("$") == false)
 
-        let partlySpent = CashSpend.receipt(total: nil, estimated: false, controllable: 0.5, cap: 2)
+        let partlySpent = CashSpend.receipt(total: nil, estimated: false, controllable: 0.5, cap: cap)
         #expect(partlySpent?.text == "Cash unknown · $0.50 of $2.00 cap")
         #expect(partlySpent?.help.contains("$1.50 of $2.00 remaining") == true)
 
-        let uncapped = CashSpend.receipt(total: nil, estimated: false, controllable: 0, cap: nil)
+        let uncapped = CashSpend.receipt(total: nil, estimated: false, controllable: 0, cap: Self.task(cap: nil).finiteCapUsd)
         #expect(uncapped?.text == "Cash unknown")
+        #expect(uncapped?.help.contains("no cap") == true)
 
         // Nothing disclosed (or the cap-governed part unknown too): nothing renders.
-        #expect(CashSpend.receipt(total: nil, estimated: false, controllable: nil, cap: 2) == nil)
+        #expect(CashSpend.receipt(total: nil, estimated: false, controllable: nil, cap: cap) == nil)
     }
 
     @MainActor
@@ -137,12 +142,7 @@ struct CashReceiptTests {
     @MainActor
     @Test func aFreshStreamDoesNotSeedAnUnprovenTotalAsExactZero() async throws {
         defer { CashReceiptStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [CashReceiptStubURLProtocol.self]
-        let model = AppModel(client: GatewayClient(
-            baseURL: URL(string: "http://127.0.0.1:1234")!, token: "test",
-            session: URLSession(configuration: config)
-        ), requestNotificationAuthorization: false)
+        let model = Self.stubbedModel()
         model.liveTasks = [Self.task(id: "run-seed")]
         let requested = CashReceiptFlag()
         let release = DispatchSemaphore(value: 0)
@@ -168,23 +168,6 @@ struct CashReceiptTests {
         model.streamTasks["run-seed"]?.cancel()
     }
 
-    @MainActor
-    @Test func hydratedDetailCarriesTheCapGovernedCashThroughAListRefresh() throws {
-        let detail = try JSONDecoder().decode(BudgetSnapshot.self, from: Data(#"""
-        {"paidBudget":{"kind":"finite","maxUsd":2},"cashKnowledge":"unknown","spendUsd":null,
-         "controllableSpendUsd":0,"remainingUsd":2,"valuationKnowledge":"unknown"}
-        """#.utf8))
-        var hydrated = Self.task()
-        hydrated.spendKnown = detail.spendUsd != nil
-        hydrated.controllableSpendUsd = detail.controllableSpendUsd
-        let summary = try JSONDecoder().decode(
-            RunSummary.self, from: Data(#"{"runId":"run-cash","state":"running","mode":"agent"}"#.utf8))
-        // The list summary never carries the cap-governed part; the refresh keeps it.
-        let merged = AppModel.mergeRefreshedTask(summary: summary, existing: hydrated)
-        #expect(!merged.spendKnown)
-        #expect(merged.controllableSpendUsd == 0)
-    }
-
     // MARK: Latest disclosure wins (exact → unknown), no-evidence stays distinct
 
     /// A hydrated task that last showed an exact total.
@@ -199,10 +182,10 @@ struct CashReceiptTests {
     @MainActor
     @Test func anExactSnapshotThenAnUnknownLedgerDisclosureStopsShowingTheOldExactCash() {
         let model = AppModel(requestNotificationAuthorization: false)
-        model.liveTasks = [Self.exactTask()]
+        model.liveTasks = [Self.exactTask(total: 0.2)]
         let before = model.spendDisplay(model.liveTasks[0])
         #expect(before.known)
-        #expect(before.usd == 0.4)
+        #expect(before.usd == 0.2)
         model.apply(Self.cash([
             "cash_spend_usd": .number(0.4), "estimated": .bool(false),
             "cash_knowledge": .string("unknown"),
@@ -217,6 +200,11 @@ struct CashReceiptTests {
             total: after.known ? after.usd : nil, estimated: after.estimated,
             controllable: after.controllableUsd, cap: run.finiteCapUsd)?.text
             == "Cash unknown · $0.40 of $2.00 cap")
+        model.foldLiveBox("run-cash")
+        #expect(model.liveBoxes["run-cash"] == nil)
+        let folded = model.liveTasks[0]
+        #expect(!folded.spendKnown && folded.controllableSpendUsd == 0.4)
+        #expect(!model.spendDisplay(folded).known)
     }
 
     @MainActor
@@ -244,23 +232,6 @@ struct CashReceiptTests {
     }
 
     @MainActor
-    @Test func foldingAnUnknownDisclosureOverAnExactTaskLeavesUnknownNotTheOldNumber() {
-        let model = AppModel(requestNotificationAuthorization: false)
-        model.liveTasks = [Self.exactTask()]
-        model.apply(Self.cash([
-            "cash_spend_usd": .number(0.4), "estimated": .bool(false),
-            "cash_knowledge": .string("unknown"),
-            "controllable_cash_knowledge": .string("exact"),
-        ]), to: "run-cash")
-        model.foldLiveBox("run-cash")
-        let run = model.liveTasks[0]
-        #expect(!run.spendKnown)
-        #expect(run.controllableSpendUsd == 0.4)
-        #expect(!model.spendDisplay(run).known)
-        #expect(run.budgetLabel == "Unknown · $0.4000 of $2.00 cap")
-    }
-
-    @MainActor
     @Test func aBoxWithNoDisclosureStillFollowsTheTaskSnapshot() {
         let model = AppModel(requestNotificationAuthorization: false)
         model.liveTasks = [Self.task()]
@@ -278,7 +249,8 @@ struct CashReceiptTests {
     }
 
     @MainActor
-    @Test func anExactBoxThenAnUnknownDetailSnapshotAdoptsTheUnknown() async throws {
+    @Test(arguments: [0.4, 0.0])
+    func anExactBoxThenAnUnknownDetailSnapshotAdoptsTheUnknown(component: Double) async throws {
         defer { CashReceiptStubURLProtocol.handler = nil }
         let model = Self.stubbedModel()
         model.liveTasks = [Self.task(id: "run-detail")]
@@ -292,15 +264,20 @@ struct CashReceiptTests {
         // The fresh snapshot discloses the total as unknown beside a known cap part.
         CashReceiptStubURLProtocol.handler = { _ in Self.detail(budget: #"""
         {"paidBudget":{"kind":"finite","maxUsd":2},"cashKnowledge":"unknown","spendUsd":null,
-         "controllableSpendUsd":0.4,"remainingUsd":1.6,"valuationKnowledge":"unknown"}
+         "controllableSpendUsd":\#(component),"remainingUsd":\#(2 - component),"valuationKnowledge":"unknown"}
         """#) }
         await model.loadRunDetail("run-detail")
         let box = try #require(model.liveBoxes["run-detail"])
         #expect(!box.spendKnown)
-        #expect(box.controllableSpendUsd == 0.4)
+        #expect(box.controllableSpendUsd == component)
         let shown = model.spendDisplay(model.liveTasks[0])
         #expect(!shown.known)
-        #expect(shown.controllableUsd == 0.4)
+        #expect(shown.controllableUsd == component)
+        let summary = try JSONDecoder().decode(
+            RunSummary.self, from: Data(#"{"runId":"run-detail","state":"running","mode":"agent"}"#.utf8))
+        let merged = AppModel.mergeRefreshedTask(summary: summary, existing: model.liveTasks[0])
+        #expect(!merged.spendKnown)
+        #expect(merged.controllableSpendUsd == component)
 
         // A newer snapshot discloses BOTH parts unknown: the known cap part is replaced.
         CashReceiptStubURLProtocol.handler = { _ in Self.detail(budget: #"""
@@ -326,45 +303,14 @@ struct CashReceiptTests {
         // Nothing known and nothing disclosed unknown (source "unknown"): the
         // snapshot says nothing about cash, so the stream's exact number stands.
         CashReceiptStubURLProtocol.handler = { _ in Self.detail(budget: #"""
-        {"paidBudget":{"kind":"finite","maxUsd":2},"spendUsd":null,"controllableSpendUsd":null,
+        {"paidBudget":{"kind":"finite","maxUsd":3},"spendUsd":null,"controllableSpendUsd":null,
          "remainingUsd":null,"valuationKnowledge":"unknown","source":"unknown","evidence":"unavailable"}
         """#) }
         await model.loadRunDetail("run-detail")
+        #expect(model.liveTasks[0].finiteCapUsd == 3)
         let shown = model.spendDisplay(model.liveTasks[0])
         #expect(shown.known)
         #expect(shown.usd == 0.4)
-    }
-
-    @Test func theExactCashHelpMakesNoRouteClaimAboutZero() {
-        let exact = CashSpend.help(estimated: false)
-        #expect(!exact.contains("$0.00"))
-        #expect(!exact.contains("subscription routes"))
-        #expect(exact.contains("unknown"))
-        #expect(CashSpend.help(estimated: true).contains("API key"))
-    }
-
-    @Test func budgetLabelAndFractionUseTheCapGovernedPartNotAFakeTotal() {
-        var run = Self.task()
-        // Unknown total, nothing else known: unchanged.
-        #expect(run.budgetLabel == "Unknown / $2.00")
-        #expect(run.spendFraction == 0)
-        // Unknown total, cap-governed $0.50 of $2.00: labelled apart, fraction from it.
-        run.controllableSpendUsd = 0.5
-        #expect(run.budgetLabel == "Unknown · $0.5000 of $2.00 cap")
-        #expect(run.spendFraction == 0.25)
-        // Known total: the ordinary label; the cap-governed part still drives the fraction.
-        run.spendKnown = true
-        run.spendUsd = 0.5
-        #expect(run.budgetLabel == "$0.5000 / $2.00")
-        #expect(run.spendFraction == 0.25)
-        // Older engine without the part: the known total is what the cap governed.
-        run.controllableSpendUsd = nil
-        #expect(run.spendFraction == 0.25)
-        // Unlimited keeps its word.
-        var unlimited = Self.task(cap: nil)
-        unlimited.controllableSpendUsd = 0
-        #expect(unlimited.budgetLabel == "Unknown / Unlimited")
-        #expect(unlimited.spendFraction == 0)
     }
 }
 

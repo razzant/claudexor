@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { RunFailure, type HarnessEvent } from "@claudexor/schema";
-import { RESET, limit, run, seedSession } from "./inrun-continuity.test-support.js";
+import { RESET, limit, run, seedSession, tempStoreRoot } from "./inrun-continuity.test-support.js";
 
 /**
  * #558 / #414 through the real orchestrator, the in-run continuation owner and
@@ -104,12 +104,15 @@ describe("typed usage refusal: never a same-account retry (#558)", () => {
   });
 
   it("pinned after progress: the typed terminal at once, with no reset and the vendor's own cause", async () => {
+    const stores = tempStoreRoot();
     const o = await run({
+      storeRoot: stores,
       mode: "agent",
       profiles: ["a", "b"],
       pinned: "a",
       script: function* ({ emit, spec }) {
-        seedSession(spec.cwd, "a", "sid-usage");
+        seedSession(stores, "a", "sid-usage");
+        writeFileSync(join(spec.cwd, "part1.txt"), "half done\n");
         yield emit({ type: "started", payload: { native_session_id: "sid-usage" } });
         yield progress(emit);
         yield* appServerFailure(emit, CREDITS, REFUSAL);
@@ -117,7 +120,7 @@ describe("typed usage refusal: never a same-account retry (#558)", () => {
     });
     expect(o.spawns.map((s) => [s.profile, s.resume])).toEqual([["a", null]]);
     const failure = failureOf(o);
-    // This run changed the tree (its session store), so the arbitration record speaks.
+    // The edit reaches arbitration even though this attempt failed.
     expect(failure).toMatchObject({
       phase: "arbitration",
       code: null,
@@ -161,17 +164,30 @@ describe("typed usage refusal: never a same-account retry (#558)", () => {
     },
   );
 
-  it.each([true, false])(
-    "Auto (limit_action auto) moves to the next account (after progress=%s)",
-    async (acted) => {
+  it.each([
+    ["auto", "clean", null],
+    ["auto", "tool", "sid-usage"],
+    ["auto", "edit", "sid-usage"],
+    ["rotate", "clean", null],
+    ["rotate", "edit", "sid-usage"],
+    ["rotate", "edit and tool", "sid-usage"],
+  ] as const)(
+    "%s switches accounts after a usage refusal (work=%s)",
+    async (limitAction, work, resume) => {
+      // The session store itself must never make a clean attempt look like work.
+      const stores = tempStoreRoot();
       const o = await run({
         mode: "agent",
         profiles: ["a", "b"],
+        storeRoot: stores,
+        limitAction,
         script: function* ({ emit, profile, spec }) {
-          if (profile === "a") seedSession(spec.cwd, "a", "sid-usage");
+          if (profile === "a") seedSession(stores, "a", "sid-usage");
           yield emit({ type: "started", payload: { native_session_id: "sid-usage" } });
           if (profile === "a") {
-            if (acted) yield progress(emit);
+            if (work === "edit" || work === "edit and tool")
+              writeFileSync(join(spec.cwd, "part1.txt"), "half done\n");
+            if (work === "tool" || work === "edit and tool") yield progress(emit);
             yield* appServerFailure(emit, CREDITS, REFUSAL);
           } else {
             yield emit({ type: "message", text: "done", final: true });
@@ -180,25 +196,42 @@ describe("typed usage refusal: never a same-account retry (#558)", () => {
         },
       });
       expect(o.result.lifecycle).toBe("succeeded");
-      expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
-      if (acted) expect(o.receipts).toEqual([expect.objectContaining({ cause: "vendor_limit" })]);
+      expect(o.spawns.map((s) => [s.profile, s.resume])).toEqual([
+        ["a", null],
+        ["b", resume],
+      ]);
+      expect(o.rotated).toMatchObject([
+        {
+          from_profile_id: "a",
+          to_profile_id: "b",
+          reason: "vendor_limit_rejected",
+          resets_at: null,
+        },
+      ]);
+      expect(o.receipts).toMatchObject(
+        resume === null ? [] : [{ carrier: "native_moved", cause: "vendor_limit" }],
+      );
     },
   );
 });
 
 describe("an errored winner keeps its typed refusal on the arbitration failure record", () => {
   it("a pinned typed limit after a file change keeps its code, known reset and remedy", async () => {
+    const stores = tempStoreRoot();
     const o = await run({
+      storeRoot: stores,
       mode: "agent",
       profiles: ["a", "b"],
       pinned: "a",
       script: function* ({ emit, spec }) {
+        seedSession(stores, "a", "sid-edit");
         yield emit({ type: "started", payload: { native_session_id: "sid-edit" } });
         writeFileSync(join(spec.cwd, "part1.txt"), "half done\n");
         yield emit({ type: "file_change", payload: { path: "part1.txt" } });
         yield* limit(emit);
       },
     });
+    expect(o.result.lifecycle).toBe("failed");
     expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
     const failure = failureOf(o);
     expect(failure).toMatchObject({
@@ -210,7 +243,12 @@ describe("an errored winner keeps its typed refusal on the arbitration failure r
     });
     expect(failure.nextActions).toContain("Inspect candidate artifacts");
     expect(failure.nextActions.join("\n")).not.toMatch(/narrower prompt|wait for the window/);
-    expect(o.resumable).toMatchObject({ cause: "pinned_limit", resetsAt: RESET });
+    expect(o.resumable).toMatchObject({
+      cause: "pinned_limit",
+      resetsAt: RESET,
+      limitCode: "subscription_window_exhausted",
+      carriers: ["native", "native_moved", "packet"],
+    });
   });
 });
 
@@ -272,10 +310,6 @@ describe("vendor failure without OS exit evidence (#414)", () => {
 });
 
 describe("a later typed non-quota failure retires the try's earlier quota signal", () => {
-  const nativeFailure = (emit: Emit) => [
-    emit({ type: "error", error: "upstream failed", payload: { api_error_status: 500 } }),
-    emit({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } }),
-  ];
   const quotaFrame = (emit: Emit) => limit(emit)[0]!;
   const afterProgress = (finish: (emit: Emit) => HarnessEvent[]) =>
     run({
@@ -290,24 +324,23 @@ describe("a later typed non-quota failure retires the try's earlier quota signal
       },
     });
 
-  it("an HTTP 500 after the quota frame is not explained by that quota's reset", async () => {
-    const o = await afterProgress((emit) => [quotaFrame(emit), ...nativeFailure(emit)]);
-    expect(o.resumable?.cause).toBe("transport");
-    expect(o.resumable?.resetsAt ?? null).toBeNull();
-  });
-
-  it("an HTTP 500 after a quota frame classifies the voiced exit as unknown_harness_error, not rate_limited", async () => {
+  it.each([
+    { exit_code: 1, harness_reported_error: true },
+    { exit_code: 3, harness_reported_error: true, vendor_failure: OVERLOADED },
+  ])("retires the earlier quota signal after HTTP 500 and exit $exit_code", async (payload) => {
     const o = await afterProgress((emit) => [
       quotaFrame(emit),
       emit({ type: "error", error: "upstream failed", payload: { api_error_status: 500 } }),
-      emit({
-        type: "completed",
-        payload: { exit_code: 3, harness_reported_error: true, vendor_failure: OVERLOADED },
-      }),
+      emit({ type: "completed", payload }),
     ]);
     expect(o.resumable?.cause).toBe("transport");
-    expect(o.resumable?.resetsAt ?? null).toBeNull();
-    expect(failureOf(o).poolAttempts.map((row) => row.category)).toEqual(["unknown_harness_error"]);
+    expect(o.resumable?.resetsAt).toBeNull();
+    const attempts = failureOf(o).poolAttempts;
+    expect(attempts.map((row) => row.vendorFailure)).toEqual([
+      payload.exit_code === 1 ? null : OVERLOADED,
+    ]);
+    if (payload.exit_code === 3)
+      expect(attempts.map((row) => row.category)).toEqual(["unknown_harness_error"]);
   });
 
   it("a rotated second try that ends on a non-quota refusal does not inherit the first try's vendor_limit", async () => {

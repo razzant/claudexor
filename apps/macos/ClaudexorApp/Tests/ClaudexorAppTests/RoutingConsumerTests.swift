@@ -5,8 +5,7 @@ import Testing
 
 /// #133/#146/#147/#393 consumers: the composer pool lanes and the request bytes
 /// they emit, the diverged-primary receipt, the image-input note, the failed
-/// catalog read and the refused-request facts. Pure presentation plus one
-/// stubbed GatewayClient: no AppModel instance, window, network or saved state.
+/// catalog read and refused requests. Real payload builders use a private URLSession fixture.
 @Suite(.serialized)
 struct RoutingConsumerTests {
     private static let degradedReason = "key present but route unproven (no isolated smoke)"
@@ -36,6 +35,7 @@ struct RoutingConsumerTests {
         entries.first { $0.family == family }?.lane
     }
 
+    @MainActor
     @Test func degradedHarnessIsManualOnlyAndJoinsTheEmittedPool() async throws {
         let entries = Self.entries(intent: "implement", projectScoped: true)
         #expect(Self.lane(.openrouter, entries) == .manualOnly(reason: Self.degradedReason))
@@ -51,12 +51,15 @@ struct RoutingConsumerTests {
 
         // The bytes the app PATCHes for the thread's sticky pool: exactly that
         // explicit subset and nothing about the primary.
-        let body = try await Self.capturedBody { client in
-            _ = try await client.updateThread(id: "th-1", body: UpdateThreadRequest(eligibleHarnesses: next))
-        }
+        let body = try await Self.capturedBody { await $0.setEligiblePool(next) }
         #expect(body.method == "PATCH" && body.path == "/v2/threads/th-1")
         #expect(body.json["eligibleHarnesses"] as? [String] == next)
         #expect(Set(body.json.keys) == ["eligibleHarnesses"])
+        let auto = HarnessPoolPresentation.selectingAuto()
+        #expect(auto.isEmpty)
+        let reset = try await Self.capturedBody { await $0.setEligiblePool(auto) }
+        #expect(reset.json["eligibleHarnesses"] as? [String] == [])
+        #expect(Set(reset.json.keys) == ["eligibleHarnesses"])
 
         // Deselecting it returns to Auto's members, still explicit.
         #expect(HarnessPoolPresentation.toggling("openrouter", pool: next, available: available) == available)
@@ -65,17 +68,19 @@ struct RoutingConsumerTests {
         #expect(turn["harnesses"] as? [String] == next)
     }
 
+    @MainActor
     @Test func autoPreferredPrimaryStaysAPreferenceOnTheWire() async throws {
         // The composer's primary chip inside Auto PATCHes only the preference: no
         // pool is sent, so the engine keeps the Auto pool and may route around it.
-        let body = try await Self.capturedBody { client in
-            _ = try await client.updateThread(id: "th-1", body: UpdateThreadRequest(primaryHarness: .some("openrouter")))
-        }
+        let body = try await Self.capturedBody { await $0.setPrimaryHarness("openrouter") }
+        #expect(body.method == "PATCH" && body.path == "/v2/threads/th-1")
         #expect(body.json["primaryHarness"] as? String == "openrouter")
         #expect(body.json["eligibleHarnesses"] == nil)
         // A draft's first turn creates the thread the same way.
-        let create = try Self.json(CreateThreadRequest(scope: .project(root: "/work/billing-worker"),
-                                                       primaryHarness: "openrouter"))
+        let draft = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        draft.projectRoot = "/work/billing-worker"
+        await draft.setPrimaryHarness("openrouter")
+        let create = try Self.json(#require(draft.composerTurnStartTarget.createRequest))
         #expect(create["primaryHarness"] as? String == "openrouter")
         #expect(create["eligibleHarnesses"] == nil)
     }
@@ -202,8 +207,7 @@ struct RoutingConsumerTests {
         // Decision A: only a missing or rejected key still refuses on a failed catalog read.
         #expect(RunFacts.refusal(code: "model_catalog_unavailable")?.fact == "Not sent: API key missing or rejected")
         // The receipt chip says what happened instead of the generic failed reason.
-        #expect(TurnPresentation.attention(phase: .failed, reason: "harness_failed", reviewNeedsDecision: false,
-                                           waitingOnUser: false, unfinishedWork: nil, refusal: RunFacts.refusal(run)?.chip)
+        #expect(TurnPresentation.attention(for: run)
             == TurnPresentation.Attention(text: "Not sent", tone: .failure))
         // An earlier try failed after dispatch: only this retry was refused.
         run.failureRecord = try! JSONDecoder().decode(RunFailureInfo.self, from: Data(#"""
@@ -214,6 +218,7 @@ struct RoutingConsumerTests {
             fact: "Retry not sent: over the context window", chip: "Retry not sent"))
         #expect(RunFacts.headerDetails(run).first { $0.id == "request_refused" }?.text
             == "Retry not sent: over the context window")
+        #expect(TurnPresentation.attention(for: run) == TurnPresentation.Attention(text: "Retry not sent", tone: .failure))
         run.failureRecord = nil
         run.failureCode = "harness_failed"
         #expect(RunFacts.refusal(code: run.failureCode) == nil)
@@ -283,7 +288,10 @@ struct RoutingConsumerTests {
         #expect(refusal.title == "Not sent: the request doesn't fit the model's context window")
         let record = try #require(task.failureRecord)
         let typed = try #require(record.rawContextShortfall)
-        #expect(typed.neededTokens == typed.mandatoryTokens + typed.otherRequestTokens + typed.outputAllowanceTokens)
+        #expect(typed.neededTokens == 331_418)
+        #expect(typed.mandatoryTokens == 313_444)
+        #expect(typed.otherRequestTokens == 1_590)
+        #expect(typed.outputAllowanceTokens == 16_384)
         #expect(typed.neededTokens > typed.contextWindow)
         let shortfall = RunFacts.shortfall(typed, earlierFailedTries: record.poolAttempts.count)
         #expect(shortfall.summary == "openai/gpt-4o-mini has a 128k-token context window; this request needs about 331k: mandatory files ≈313k, the rest of the request ≈1.6k and 16k kept for the answer. This request was not sent.")
@@ -434,74 +442,24 @@ struct RoutingConsumerTests {
         try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
     }
 
-    /// Runs one client call against a stub that records the request and answers
-    /// with a thread row, so the captured bytes are what GatewayClient sent.
-    private static func capturedBody(_ call: (GatewayClient) async throws -> Void) async throws -> Captured {
-        let recorder = RoutingRequestRecorder()
-        RoutingRequestStubURLProtocol.handler = { request in
-            recorder.record(request)
+    @MainActor
+    private static func capturedBody(_ call: (AppModel) async -> Void) async throws -> Captured {
+        let fixture = ResourceAppFixture()
+        let recorder = ResourceAppRecorder()
+        fixture.handler = { request in
+            await recorder.record(request)
             let row = #"{"id":"th-1","title":"Retry flaky invoice sync","repoRoot":"/work/billing-worker","mode":"agent","workspaceMode":"in_place","authPreference":"auto","primaryHarness":null,"eligibleHarnesses":[],"state":"active","trashedAt":null,"purgeAfter":null,"runIds":[],"headRunId":null,"needsHuman":false,"createdAt":"2026-10-29T00:00:00Z","updatedAt":"2026-10-29T00:00:00Z"}"#
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
-                                           headerFields: ["Content-Type": "application/json"])!
-            return (response, Data(row.utf8))
+            return (200, Data(row.utf8))
         }
-        defer { RoutingRequestStubURLProtocol.handler = nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [RoutingRequestStubURLProtocol.self]
-        try await call(GatewayClient(baseURL: URL(string: "http://127.0.0.1:1234")!, token: "t",
-                                     session: URLSession(configuration: config)))
-        let request = try #require(recorder.last)
+        let model = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false, loadPersistedState: false)
+        model.selectedThreadId = "th-1"
+        await call(model)
+        let requests = await recorder.requests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.method == "PATCH" && request.url.path == "/v2/threads/th-1")
         return Captured(
-            method: request.method, path: request.path,
+            method: request.method, path: request.url.path,
             json: try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any]))
     }
-}
-
-private final class RoutingRequestRecorder: @unchecked Sendable {
-    struct Request {
-        let method: String
-        let path: String
-        let body: Data
-    }
-
-    private let lock = NSLock()
-    private var requests: [Request] = []
-
-    func record(_ request: URLRequest) {
-        var body = request.httpBody ?? Data()
-        if body.isEmpty, let stream = request.httpBodyStream {
-            stream.open()
-            defer { stream.close() }
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while stream.hasBytesAvailable {
-                let count = stream.read(&buffer, maxLength: buffer.count)
-                guard count > 0 else { break }
-                body.append(buffer, count: count)
-            }
-        }
-        let entry = Request(method: request.httpMethod ?? "", path: request.url?.path ?? "", body: body)
-        lock.withLock { requests.append(entry) }
-    }
-
-    var last: Request? { lock.withLock { requests.last } }
-}
-
-private final class RoutingRequestStubURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var handler: ((URLRequest) -> (HTTPURLResponse, Data))?
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        guard let handler = Self.handler else {
-            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
-            return
-        }
-        let (response, data) = handler(request)
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
 }

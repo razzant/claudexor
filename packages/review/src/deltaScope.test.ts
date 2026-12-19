@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
 import { createHash } from "node:crypto";
 import { sha256 } from "@claudexor/util";
@@ -12,8 +12,7 @@ import { reviewCandidate, type ReviewCandidateInput } from "./reviewEngine.js";
  * narrowed to a sealed delta any more. A sealed packet may still carry generic
  * delta evidence (DELTA.patch, FINGERPRINTS delta fields); every lane, Cursor
  * included, reviews the complete DIFF.patch with that evidence as context. */
-type DeltaScopeInputWasRemoved = "deltaScope" extends keyof ReviewCandidateInput ? false : true;
-const deltaScopeInputWasRemoved: DeltaScopeInputWasRemoved = true;
+expectTypeOf<ReviewCandidateInput>().not.toHaveProperty("deltaScope");
 
 const reaped: string[] = [];
 afterEach(() => {
@@ -79,7 +78,8 @@ function fixture() {
   return { cwd, evidenceDir, artifactsDir, headSha, deltaText, fullDiff };
 }
 
-function adapterFor(id: string, prompts: Map<string, string>): HarnessAdapter {
+type Dispatch = { cwd: string; prompt: string; patch: string };
+function adapterFor(id: string, sent: Map<string, Dispatch>): HarnessAdapter {
   return {
     id,
     async discover() {
@@ -88,8 +88,10 @@ function adapterFor(id: string, prompts: Map<string, string>): HarnessAdapter {
     async doctor() {
       throw new Error("not used");
     },
-    async *run(spec: { session_id: string; prompt: string }) {
-      prompts.set(id, spec.prompt);
+    async *run(spec: { session_id: string; prompt: string; cwd: string }) {
+      const { cwd, prompt } = spec;
+      const patch = readFileSync(join(cwd, ".claudexor-review-evidence", "DIFF.patch"), "utf8");
+      sent.set(id, { cwd, prompt, patch });
       yield {
         type: "message",
         session_id: spec.session_id,
@@ -101,13 +103,9 @@ function adapterFor(id: string, prompts: Map<string, string>): HarnessAdapter {
 }
 
 describe("retired sealed delta scope (#257)", () => {
-  it("has no delta-scope input on the review engine", () => {
-    expect(deltaScopeInputWasRemoved).toBe(true);
-  });
-
   it("reviews a packet carrying delta evidence in full on every lane, Cursor included", async () => {
     const f = fixture();
-    const prompts = new Map<string, string>();
+    const sent = new Map<string, Dispatch>();
     await reviewCandidate({
       candidateLabel: "Frozen candidate",
       diff: f.fullDiff,
@@ -122,8 +120,8 @@ describe("retired sealed delta scope (#257)", () => {
       artifactsDir: f.artifactsDir,
       cwd: f.cwd,
       reviewers: [
-        { adapter: adapterFor("claude", prompts), providerFamily: "anthropic" },
-        { adapter: adapterFor("cursor", prompts), providerFamily: "cursor" },
+        { adapter: adapterFor("claude", sent), providerFamily: "anthropic" },
+        { adapter: adapterFor("cursor", sent), providerFamily: "cursor" },
       ],
     });
     const fullDigest = sha256(f.fullDiff);
@@ -131,8 +129,15 @@ describe("retired sealed delta scope (#257)", () => {
       ["01-claude", "claude"],
       ["02-cursor", "cursor"],
     ] as const) {
-      const prompt = prompts.get(id) ?? "";
-      expect(prompt).toContain("Review Frozen candidate's change from the file-backed patch");
+      expect(sent.has(id)).toBe(true);
+      const { cwd, prompt, patch } = sent.get(id)!;
+      expect(patch).toBe(f.fullDiff);
+      expect(prompt).toContain(
+        "Review Frozen candidate's change from the file-backed patch artifact",
+      );
+      expect(prompt).toContain(
+        `Full patch: ${join(cwd, ".claudexor-review-evidence", "DIFF.patch")}`,
+      );
       expect(prompt).toContain(`Patch digest: ${fullDigest}.`);
       expect(prompt).not.toContain("DELTA");
       const metadata = JSON.parse(

@@ -229,6 +229,15 @@ describe("payloads glued on the chosen line (a draft and its answer, `[][...]`)"
     expect(claims(`[]\n${"[x] ".repeat(65)}`).malformed).toBe(1);
   });
 
+  function expectEmptyAnswer(text: string) {
+    // No answer and a valid empty array both produce zero findings.
+    expect(extractJsonBlocks(text), text).toEqual([[]]);
+    expect(parseFindingsDetailed(text, { harness_id: "r" }), text).toEqual({
+      findings: [],
+      malformed: 0,
+    });
+  }
+
   it("keeps the latest line, bracketed prose and exact copies of the answer clean", () => {
     for (const text of [
       `${B}\n[]`,
@@ -240,7 +249,7 @@ describe("payloads glued on the chosen line (a draft and its answer, `[][...]`)"
       "```json\n[]\n```\nNo further notes.",
       `${"[x] ".repeat(64)}\n[]`,
     ])
-      expect(claims(text), text).toEqual({ claims: [], malformed: 0 });
+      expectEmptyAnswer(text);
     // The newest line-start array still wins, and an earlier one is not counted.
     expect(claims(`[]\n${B}`)).toEqual({ claims: ["BLOCK:glued blocker"], malformed: 0 });
     // Array lines are still preferred over object lines, but a later object line
@@ -261,7 +270,7 @@ describe("payloads glued on the chosen line (a draft and its answer, `[][...]`)"
       claims: ["BLOCK:glued blocker"],
       malformed: 0,
     });
-    expect(claims(`Config:\n${config}${fenced("[]")}`)).toEqual({ claims: [], malformed: 0 });
+    expectEmptyAnswer(`Config:\n${config}${fenced("[]")}`);
     expect(claims(`Looking at the config:\n${config}Findings:\n${B}\n`)).toEqual({
       claims: ["BLOCK:glued blocker"],
       malformed: 0,
@@ -482,39 +491,26 @@ describe("parseSealedReviewEnvelopeDetailed", () => {
 
 describe("dedupeFindings", () => {
   it("preserves separate insufficient-evidence diagnostics per reviewer", () => {
-    const base = {
-      id: "f-1",
-      severity: "INSUFFICIENT_EVIDENCE",
-      category: "correctness",
-      claim: "Reviewer produced no parseable JSON findings.",
-      evidence: { files: [], logs: [], commands: [], diff_hunks: [] },
-      status: "insufficient_evidence",
-    } satisfies Partial<ReviewFinding>;
-    const findings = [
+    const diagnostic = (id: string, harness_id: string) =>
       ReviewFinding.parse({
-        ...base,
-        id: "f-1",
+        id,
+        severity: "INSUFFICIENT_EVIDENCE",
+        category: "correctness",
+        claim: "Reviewer produced no parseable JSON findings.",
+        evidence: { files: [], logs: [], commands: [], diff_hunks: [] },
+        status: "insufficient_evidence",
         reviewer: {
-          harness_id: "claude",
+          harness_id,
           requested_model: null,
           requested_effort: null,
           observed_model: null,
           route_proof_status: "verified",
         },
-      }),
-      ReviewFinding.parse({
-        ...base,
-        id: "f-2",
-        reviewer: {
-          harness_id: "cursor",
-          requested_model: null,
-          requested_effort: null,
-          observed_model: null,
-          route_proof_status: "verified",
-        },
-      }),
-    ];
-
-    expect(dedupeFindings(findings)).toHaveLength(2);
+      });
+    const findings = dedupeFindings([diagnostic("f-1", "claude"), diagnostic("f-2", "cursor")]);
+    expect(findings.map((f) => [f.id, f.reviewer.harness_id])).toEqual([
+      ["f-1", "claude"],
+      ["f-2", "cursor"],
+    ]);
   });
 });

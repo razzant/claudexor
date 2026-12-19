@@ -99,6 +99,24 @@ describe("run-command pre-daemon machine contract", () => {
     }
   });
 
+  it("refuses conflicting output flags for runs-wait", async () => {
+    const result = await runCli([
+      "runs-wait",
+      "--targets-json",
+      '[{"runId":"r"}]',
+      "--json",
+      "--json-stream",
+    ]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      ok: false,
+      exitCode: 2,
+      code: "invalid_argument",
+      message: expect.stringMatching(/--json\b.*--json-stream\b.*pass one/),
+    });
+  });
+
   it("advertises only mode-applicable controls in dedicated Ask/Plan help", async () => {
     const cases = [
       {
@@ -136,7 +154,11 @@ describe("run-command pre-daemon machine contract", () => {
       const result = await runCli([fixture.verb, "--help"]);
       expect(result.code, `${fixture.verb}: ${result.stderr}`).toBe(0);
       expect(result.stderr, fixture.verb).toBe("");
-      for (const flag of fixture.present) expect(result.stdout, fixture.verb).toContain(flag);
+      const lines = result.stdout.split("\n");
+      const heading = lines.indexOf("Flags:");
+      expect(heading, fixture.verb).toBeGreaterThan(-1);
+      const flags = lines.slice(heading + 1).map((line) => line.trim().split(/\s+/)[0]);
+      for (const flag of fixture.present) expect(flags, fixture.verb).toContain(flag);
       for (const flag of fixture.absent) expect(result.stdout, fixture.verb).not.toContain(flag);
     }
   });
@@ -360,6 +382,7 @@ describe("run-command pre-daemon machine contract", () => {
           {
             attempt_id: "a-command",
             harness_id: "codex",
+            native_context_window: { requested_tokens: 872_000, observed_tokens: 828_400 },
             web: {},
             tool_errors: [
               {
@@ -375,6 +398,12 @@ describe("run-command pre-daemon machine contract", () => {
               tool_warnings_count: 1,
               status: "failed",
             },
+          },
+          {
+            attempt_id: "a-unconfirmed",
+            harness_id: "codex",
+            native_context_window: { requested_tokens: null, observed_tokens: null },
+            web: {},
           },
           {
             attempt_id: "a-required-web",
@@ -441,7 +470,19 @@ describe("run-command pre-daemon machine contract", () => {
     const result = await runCli(["inspect", "run-tool-outcomes", "--json"], project, config);
     expect(result.code, result.stderr).toBe(0);
     expect(result.stderr).toBe("");
-    expect(JSON.parse(result.stdout)).toMatchObject({
+    const inspected = JSON.parse(result.stdout);
+    expect(inspected.telemetry.attempts[0]).not.toHaveProperty("native_context_window");
+    expect(inspected.telemetry.attempts.slice(1, 3)).toMatchObject([
+      {
+        attempt_id: "a-command",
+        native_context_window: { requested_tokens: 872_000, observed_tokens: 828_400 },
+      },
+      {
+        attempt_id: "a-unconfirmed",
+        native_context_window: { requested_tokens: null, observed_tokens: null },
+      },
+    ]);
+    expect(inspected).toMatchObject({
       toolWarnings: [{ attemptId: "a-web", tool: "WebFetch", summary: "web denied" }],
       toolErrors: [
         { attemptId: "a-command", tool: "command", summary: "command failed" },
@@ -465,6 +506,10 @@ describe("run-command pre-daemon machine contract", () => {
 
     const human = await runCli(["inspect", "run-tool-outcomes"], project, config);
     expect(human.code, human.stderr).toBe(0);
+    expect(human.stdout.split("\n").filter((line) => line.startsWith("context window:"))).toEqual([
+      "context window: attempt=a-command requested_raw=872000 observed_usable=828400",
+      "context window: attempt=a-unconfirmed requested_raw=unconfirmed observed_usable=unknown",
+    ]);
     expect(human.stdout).toContain("tool warnings (non-blocking):");
     expect(human.stdout).toContain("a-web WebFetch: web denied");
     expect(human.stdout).toContain("tool errors (unrecovered):");

@@ -51,17 +51,6 @@ describe("resolveLocalAttachment", () => {
     });
   });
 
-  it("accepts a regular text file", () => {
-    const root = reapMk(join(tmpdir(), "claudexor-local-attachment-"));
-    const path = join(root, "note.txt");
-    writeFileSync(path, "sentinel");
-    expect(resolveLocalAttachment(path, false)).toMatchObject({
-      kind: "file",
-      mime: "text/plain",
-      sizeBytes: 8,
-    });
-  });
-
   it("rejects symlinks and non-regular sources before upload", () => {
     const root = reapMk(join(tmpdir(), "claudexor-local-attachment-bad-"));
     const target = join(root, "target.txt");
@@ -80,6 +69,7 @@ describe("resolveLocalAttachment", () => {
     const moved = join(root, "original.txt");
     writeFileSync(path, "original");
     const selected = resolveLocalAttachment(path, false);
+    expect(selected).toMatchObject({ kind: "file", mime: "text/plain", sizeBytes: 8 });
     renameSync(path, moved);
     writeFileSync(path, "replaced");
     expect(() => openLocalAttachment(selected)).toThrow(/changed before upload/);

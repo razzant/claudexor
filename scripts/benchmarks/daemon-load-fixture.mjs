@@ -1,5 +1,5 @@
 /** Isolated daemon composition for daemon-load-bench.mjs; never a managed daemon. */
-import { isMainThread } from "node:worker_threads";
+import { isMainThread, parentPort } from "node:worker_threads";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHistogram } from "node:perf_hooks";
@@ -16,6 +16,13 @@ import { measureSyncSection, syncWindows } from "../lib/daemon-load-observer.mjs
 
 // Worker modules embedded by the store self-start in this same bundle.
 if (isMainThread) await main();
+else {
+  // The benchmark bundle also runs as the projection worker. Send only timings,
+  // with no job id, before the worker replies to its real caller.
+  syncWindows.record = (operation, durationMs, endedAt = Date.now()) => {
+    parentPort.postMessage({ type: "benchmark:section", operation, durationMs, endedAt });
+  };
+}
 
 async function main() {
   const { root, token, seconds, rate } = JSON.parse(process.argv[2]);
@@ -44,11 +51,20 @@ async function main() {
     sql === "BEGIN IMMEDIATE"
       ? measureSyncSection("store.begin_immediate", () => nativeExec(sql))
       : nativeExec(sql);
+  const workerSections = [];
+  process.on("worker", (worker) => {
+    worker.on("message", (message) => {
+      if (message?.type === "benchmark:section") workerSections.push(message);
+    });
+  });
   const nativeRoll = LoopFactsWindow.prototype.roll;
   LoopFactsWindow.prototype.roll = function () {
     const window = nativeRoll.call(this);
     // Roll at the SAME boundary as the status facts, not the polling boundary.
-    process.send?.({ loopWindow: syncWindows.roll(window) });
+    process.send?.({
+      loopWindow: syncWindows.roll(window),
+      workerSections: workerSections.splice(0),
+    });
     return window;
   };
   // Only the benchmark's base status contract needs the additive percentile keys.

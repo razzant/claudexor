@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ScopeReapOptions, ScopeReapOutcome } from "@claudexor/core";
+import { reapScopeMembers, type ScopeReapOptions, type ScopeReapOutcome } from "@claudexor/core";
 import { afterAll, describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
 import {
@@ -208,7 +208,8 @@ describe("runWarden", () => {
 
   it("kills the run's cgroup and waits until cgroup.events reports it unpopulated", async () => {
     const path = join(temp(), "job.json");
-    writeJsonAtomic(path, record({ cgroup: "/sys/fs/cgroup/x/claudexor-runs/job" }));
+    const cgroup = "/sys/fs/cgroup/x/claudexor-runs/job";
+    writeJsonAtomic(path, record({ cgroup }));
     const kills: string[] = [];
     // A nested subgroup keeps the cgroup populated although its own procs list is empty.
     let populated = 3;
@@ -227,6 +228,8 @@ describe("runWarden", () => {
     });
     expect(result).toBe("reaped");
     expect(kills.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(kills)).toEqual(new Set([cgroup]));
+    expect(populated, "observed an empty group before leaving").toBeLessThan(0);
   });
 
   it("after the terminal leaves at once when the boundary is confirmed empty, without signalling", async () => {
@@ -289,27 +292,33 @@ describe("runWarden", () => {
   });
 
   it("on Linux after a normal terminal, a marker warden leaves once the recorded tree is empty and no readable environment carries the marker, though unrelated environments are unreadable", async () => {
-    for (const coverage of ["marker+capture", "marker"] as const) {
+    for (const recorded of [true, false]) {
       const dir = temp();
       const path = join(dir, "job.json");
+      const runScopes = join(dir, "run-scopes.json");
+      if (recorded) writeIndex(runScopes);
       writeJsonAtomic(
         path,
         record({
           state: "closed",
           frozen: { ...point(3_600_000_000_000n), inheritedFrom: null, successorOf: null },
-          runScopes: join(dir, "run-scopes.json"),
+          runScopes,
         }),
       );
       const time = clockDeps();
       const result = await runWarden(path, {
         ...time,
         platform: "linux",
-        // A non-dumpable agent of the same user: the census cannot prove completeness.
-        reap: async () =>
-          outcome({
-            coverage,
-            completeness: "not_provable",
-            completenessReason: "1 same-uid process environment unreadable",
+        // A non-dumpable peer obscures the census. Only the index can supply the tree.
+        reap: (options) =>
+          reapScopeMembers({
+            ...options,
+            platform: "linux",
+            census: {
+              census: async () => ({ status: "ok", members: new Map(), unreadable: 1 }),
+              confirm: async () => false,
+            },
+            table: { snapshot: async () => [], row: async () => null },
           }),
         // Stop a warden that would stay: its clock reaching an hour means it never left.
         sleep: async (ms) => {
@@ -317,7 +326,7 @@ describe("runWarden", () => {
           return time.sleep(ms);
         },
       });
-      if (coverage === "marker+capture") {
+      if (recorded) {
         expect(result).toBe("released");
         expect(time.now()).toBeLessThan(60_000_000_000n);
         expect(readWardenOutcome(path)).toMatchObject({
@@ -367,33 +376,14 @@ describe("runWarden", () => {
     expect(firstStopAt!).toBeLessThan(40_000_000_000n);
   });
 
-  it("follows a rewritten target and exits when its record is removed", async () => {
-    const path = join(temp(), "job.json");
-    writeJsonAtomic(path, record());
-    let polls = 0;
-    const result = await runWarden(path, {
-      now: () => 0n,
-      sleep: async () => {
-        polls += 1;
-        if (polls === 1) writeJsonAtomic(path, record({ own: point(60_000_000_000n) }));
-        if (polls === 2) writeFileSync(path, "{torn");
-        if (polls === 4) rmSync(path);
-      },
-      reap: async () => {
-        throw new Error("must not reap");
-      },
-    });
-    expect(result).toBe("removed");
-  });
-
   it("never decides on a record it read before its clock reading (an unreadable read waits for the next one)", async () => {
     const path = join(temp(), "job.json");
     writeJsonAtomic(path, record()); // due at 1 s (+1 s head start)
-    let clockReads = 0;
+    let stops = 0;
     let sleeps = 0;
     const result = await runWarden(path, {
-      // The first reading is before the deadline; every later one is long past it.
-      now: () => (++clockReads === 1 ? 0n : 10_000_000_000n),
+      // The first read sees 1 s. Each later clock reading is past it.
+      now: () => BigInt(sleeps) * 10_000_000_000n,
       sleep: async () => {
         sleeps += 1;
         // The next read fails; the read after it shows the extension that was
@@ -401,13 +391,19 @@ describe("runWarden", () => {
         if (sleeps === 1) writeFileSync(path, "{torn");
         if (sleeps === 2)
           writeJsonAtomic(path, record({ revision: 1, own: point(60_000_000_000n) }));
-        if (sleeps === 3) rmSync(path);
+        // Two more unreadable polls after the renewal, both past the old deadline.
+        if (sleeps === 3) writeFileSync(path, "{torn");
+        if (sleeps === 5) rmSync(path);
       },
       reap: async () => {
-        throw new Error("must not act on the revision read before the clock");
+        stops++;
+        return outcome();
       },
     });
     expect(result).toBe("removed");
+    expect(stops).toBe(0);
+    expect(sleeps).toBe(5);
+    expect(existsSync(claimPath(path))).toBe(false);
   });
 
   for (const change of ["extension", "shortening"] as const)
@@ -431,14 +427,15 @@ describe("runWarden", () => {
           if (time.now() > 70_000_000_000n) rmSync(path);
         },
       });
+      expect(result).toBe("reaped");
+      expect(firstStopAt).not.toBeNull();
       if (change === "extension") {
         // The replaced 1 s deadline governs (+1 s head start), not the 60 s one.
-        expect(result).toBe("reaped");
         expect(firstStopAt!).toBeGreaterThanOrEqual(2_000_000_000n);
         expect(firstStopAt!).toBeLessThan(3_000_000_000n);
       } else {
         // Nothing stops the run at the 1 s instant of a shortening that never committed.
-        expect(firstStopAt === null || firstStopAt >= 61_000_000_000n).toBe(true);
+        expect(firstStopAt!).toBeGreaterThanOrEqual(61_000_000_000n);
       }
     });
 
@@ -480,9 +477,7 @@ describe("runWarden", () => {
     expect(firstStopAt!).toBeLessThan(4_000_000_000n);
   });
 
-  it("feeds the run's recorded process groups and descendants from the run-scope index", async () => {
-    const dir = temp();
-    const index = join(dir, "run-scopes.json");
+  function writeIndex(index: string) {
     writeFileSync(
       index,
       JSON.stringify({
@@ -501,6 +496,12 @@ describe("runWarden", () => {
         ],
       }),
     );
+  }
+
+  it("feeds the run's recorded process groups and descendants from the run-scope index", async () => {
+    const dir = temp();
+    const index = join(dir, "run-scopes.json");
+    writeIndex(index);
     const path = join(dir, "job.json");
     writeJsonAtomic(path, record({ runScopes: index }));
     const reaps: ScopeReapOptions[] = [];
@@ -521,25 +522,23 @@ describe("runWarden", () => {
   });
 
   it("on Linux confirms only with evidence for every expected group: unread recorded groups stay unknown; a kept copy or a proven-empty cgroup still confirms", async () => {
+    const scopes: DeadlineRecord["scopes"] = [
+      {
+        marker: MARKER,
+        run_id: "run-1",
+        owner: null,
+        state: "open",
+        opened_at: "2026-11-20T10:00:00.000Z",
+        scope_start: null,
+        root_groups: [],
+        captured: [],
+      },
+    ];
+    const other = `CLAUDEXOR_RUN_SCOPE_${"b".repeat(32)}`;
     const cases: Array<[Partial<DeadlineRecord>, string]> = [
       [{}, "unresolved"],
-      [
-        {
-          scopes: [
-            {
-              marker: MARKER,
-              run_id: "run-1",
-              owner: null,
-              state: "open",
-              opened_at: "2026-11-20T10:00:00.000Z",
-              scope_start: null,
-              root_groups: [],
-              captured: [],
-            },
-          ],
-        },
-        "reaped",
-      ],
+      [{ scopes }, "reaped"],
+      [{ scopes, markers: [MARKER, other] }, "unresolved"],
       [{ cgroup: "/sys/fs/cgroup/x/run" }, "reaped"],
       [{ markers: [], runScopes: null }, "unresolved"],
     ];
@@ -556,10 +555,10 @@ describe("runWarden", () => {
         cgroup: { kill: async () => true, populated: async () => false, remove: async () => {} },
       });
       expect(result, JSON.stringify(patch)).toBe(expected);
-      if (expected === "unresolved" && patch.markers === undefined)
+      if (expected === "unresolved" && patch.markers?.length !== 0)
         expect(enforcementOf(readWardenOutcome(path))).toMatchObject({
           outcome: "unresolved",
-          detail: expect.stringContaining("no kept copy"),
+          detail: expect.stringMatching(/of 1 scope.*no kept copy/),
         });
     }
   });
@@ -645,9 +644,12 @@ describe("wardenCommand", () => {
     expect(wardenCommand(url("pkg", "dist", "run-deadline-warden.js")).args).toEqual([
       join(tmpdir(), "pkg", "dist", "run-deadline-warden-main.js"),
     ]);
-    expect(wardenCommand(url("app", "claudexord.bundle.cjs"), () => true).args).toEqual([
-      join(tmpdir(), "app", WARDEN_BUNDLE),
-    ]);
+    expect(WARDEN_BUNDLE).toBe("run-deadline-warden.cjs");
+    expect(WARDEN_ENTRY_ROLE).toBe("--run-deadline-warden");
+    const small = join(tmpdir(), "app", "run-deadline-warden.cjs");
+    expect(
+      wardenCommand(url("app", "claudexord.bundle.cjs"), (file) => file === small).args,
+    ).toEqual([small]);
     expect(wardenCommand(url("app", "claudexord.bundle.cjs"), () => false).args).toEqual([
       join(tmpdir(), "app", "claudexord.bundle.cjs"),
       WARDEN_ENTRY_ROLE,

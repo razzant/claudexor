@@ -57,6 +57,12 @@ it.each([
       }),
     );
     const order: string[] = [];
+    const launches: Array<{
+      profile: string;
+      model: string | null;
+      effort: string | null;
+      processing: unknown;
+    }> = [];
     const original = BudgetLedger.prototype.repriceReservedLease;
     vi.spyOn(BudgetLedger.prototype, "repriceReservedLease").mockImplementation(function (
       this: BudgetLedger,
@@ -133,8 +139,12 @@ it.each([
       async *run(spec) {
         const profile = spec.credential_profile!.profile_id;
         order.push("run:" + profile);
-        expect(spec.model_hint).toBe("same-model");
-        expect(spec.effort_hint).toBe("high");
+        launches.push({
+          profile,
+          model: spec.model_hint,
+          effort: spec.effort_hint,
+          processing: spec.processing?.submitted,
+        });
         const common = {
           session_id: spec.session_id,
           ts: new Date().toISOString(),
@@ -155,7 +165,6 @@ it.each([
           yield { ...common, type: "completed" };
           return;
         }
-        expect(spec.processing?.submitted).toBe("fast");
         yield {
           ...common,
           type: "usage",
@@ -203,6 +212,10 @@ it.each([
       paidBudget: { kind: "finite", maxUsd: cap },
       web: "off",
     });
+    const first = { profile: "a", model: "same-model", effort: "high", processing: "standard" };
+    expect(launches).toEqual(
+      cap === 0 ? [first] : [first, { ...first, profile: "b", processing: "fast" }],
+    );
     expect(order, JSON.stringify({ summary: result.summary, facts: result.facts })).toEqual(
       cap === 0
         ? ["admit:profile:a", "run:a", "admit:profile:b"]

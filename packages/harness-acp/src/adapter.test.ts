@@ -2,17 +2,20 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { parse } from "yaml";
 import {
   AccessProfileIncompatibleError,
   EffortPreferenceRejectedError,
   HarnessUnavailableError,
+  invalidateProgramObservations,
+  observeRunOwnedLaunches,
   streamExpectationViolations,
   validateTypedStream,
 } from "@claudexor/core";
-import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
+import { type ConformanceReport, HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import { processTiming } from "@claudexor/util";
+import { publishedPid } from "../../core/src/test-support/process-fixtures.js";
 import { createAcpAdapter, copilot } from "./index.js";
 
 const secrets = vi.hoisted(() => ({ token: "fixture-managed-token" as string | null }));
@@ -36,6 +39,8 @@ const adapter = (mode = "replay", fixture = basic) => {
       program: {
         ...copilot.program,
         launchers: [{ name: process.execPath }],
+        // Ask the offline agent for its version. Node itself does not accept Copilot flags.
+        childUpdateArgs: [join(fixtures, "agent.mjs")],
         overrideEnv: "CLAUDEXOR_TEST_ACP_BIN",
       },
       flags: [join(fixtures, "agent.mjs"), mode, fixture, log],
@@ -61,6 +66,8 @@ const commands = (path: string) =>
     .split("\n")
     .map((line) => JSON.parse(line) as Record<string, any>);
 beforeEach(() => {
+  // The SDK server and the recorded peer share a Node launcher but report different versions.
+  invalidateProgramObservations(copilot.program.id);
   secrets.token = "fixture-managed-token";
 });
 afterAll(() => rmSync(root, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
@@ -111,6 +118,13 @@ describe("ACP adapter over stdio", () => {
     async (mode) => {
       const events = await collect(adapter(mode).adapter.run(spec()));
       expect(validateTypedStream(events)).toMatchObject({ started: 1, completed: 1, errors: 0 });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "message",
+          text: "Implemented by the fake harness.",
+          payload: expect.objectContaining({ delta: true }),
+        }),
+      );
       expect(
         streamExpectationViolations(events, {
           final_messages: 1,
@@ -136,50 +150,64 @@ describe("ACP adapter over stdio", () => {
     },
   );
 
-  it.each(["disconnect", "oversize", "malformed"])(
-    "fails %s after dispatch without resending",
-    async (mode) => {
-      const peer = adapter(mode);
-      const events = await collect(peer.adapter.run(spec()));
-      expect(events.filter((e) => e.type === "completed")).toHaveLength(1);
-      expect(events.find((e) => e.type === "error")).toMatchObject({
-        payload: { prompt_delivery: "possibly_delivered", retryable: false },
-      });
-      expect(commands(peer.log).filter((c) => c["method"] === "session/prompt")).toHaveLength(1);
-    },
-  );
-
+  const failedDispatch = async (mode: string) => {
+    const peer = adapter(mode);
+    const events = await collect(peer.adapter.run(spec()));
+    expect(events.filter((e) => e.type === "completed")).toHaveLength(1);
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      payload: { prompt_delivery: "possibly_delivered", retryable: false },
+    });
+    expect(commands(peer.log).filter((c) => c["method"] === "session/prompt")).toHaveLength(1);
+    const completed = events.at(-1);
+    expect(completed?.type).toBe("completed");
+    return completed?.payload?.["output_drain"];
+  };
+  it.each(["oversize", "malformed"])("fails %s after dispatch without resending", async (mode) => {
+    await failedDispatch(mode);
+  });
   it.each([
     ["held-exit", "truncated"],
     ["disconnect", undefined],
-  ])(
+  ] as const)(
     "discloses a forced post-exit drain on the completed event: %s",
     async (mode, drain) => {
-      const events = await collect(adapter(mode).adapter.run(spec()));
-      expect(events.find((e) => e.type === "error")).toMatchObject({
-        payload: { prompt_delivery: "possibly_delivered", retryable: false },
-      });
-      const completed = events.at(-1);
-      expect(completed?.type).toBe("completed");
-      expect(completed?.payload?.["output_drain"]).toBe(drain);
+      expect(await failedDispatch(mode)).toBe(drain);
     },
     20_000,
   );
+
+  const expectGone = (pid: number) =>
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+  const livePeer = async (log: string) => {
+    const record = await vi.waitFor(
+      () => {
+        const row = commands(log).find((line) => "pid" in line);
+        if (!row) throw new Error("Waiting for the peer and its child");
+        return row;
+      },
+      { timeout: 10_000 },
+    );
+    const pids = ["pid", "child"].map((key) => publishedPid(String(record[key]), log));
+    expect(pids[0]).not.toBe(pids[1]);
+    for (const pid of pids) expect(() => process.kill(pid, 0)).not.toThrow();
+    return pids;
+  };
 
   // The client stops reading at the prompt result and only then ends the agent,
   // so a pipe a descendant keeps afterwards cuts nothing that was being read.
   it("claims no forced drain after a successful answer while a descendant still holds stdout", async () => {
     const peer = adapter("reply-held");
-    const events = await collect(peer.adapter.run(spec()));
-    const holder = Number(readFileSync(`${peer.log}.holder`, "utf8"));
+    let holder: number | undefined;
     try {
-      expect(() => process.kill(holder, 0)).not.toThrow(); // closing our side is not its death
+      const events = await collect(peer.adapter.run(spec()));
+      holder = publishedPid(readFileSync(`${peer.log}.holder`, "utf8"), peer.log);
+      expect(() => process.kill(holder!, 0)).not.toThrow(); // closing our side is not its death
       expect(validateTypedStream(events)).toMatchObject({ started: 1, completed: 1, errors: 0 });
       expect(events.filter((e) => e.final)).toHaveLength(1);
       expect(events.at(-1)?.payload).toEqual({ aborted: false });
     } finally {
       writeFileSync(`${peer.log}.stop`, "stop only this fixture\n");
-      await vi.waitFor(() => expect(() => process.kill(holder, 0)).toThrow(), { timeout: 5_000 });
+      if (holder !== undefined) await vi.waitFor(() => expectGone(holder!), { timeout: 5_000 });
     }
   }, 20_000);
 
@@ -187,21 +215,12 @@ describe("ACP adapter over stdio", () => {
     const peer = adapter("hang");
     const request = spec();
     const result = collect(peer.adapter.run(request));
-    let pids: Record<string, any> | undefined;
     try {
-      // Budget offline peer startup within the existing 30s test deadline.
-      await vi.waitFor(
-        () => {
-          pids = commands(peer.log).find((line) => line["pid"]);
-          expect(pids).toBeDefined();
-        },
-        { timeout: 10_000 },
-      );
+      const pids = await livePeer(peer.log);
       await peer.adapter.cancel!(request.session_id);
       const events = await result;
       expect(events.at(-1)).toMatchObject({ type: "completed", payload: { aborted: true } });
-      for (const pid of [pids!["pid"], pids!["child"]])
-        expect(() => process.kill(pid, 0)).toThrow();
+      pids.forEach(expectGone);
       expect(commands(peer.log).some((line) => line["method"] === "session/cancel")).toBe(true);
     } finally {
       try {
@@ -281,12 +300,19 @@ describe("ACP adapter over stdio", () => {
     expect(JSON.stringify(failure)).not.toContain(vendor);
   });
 
+  function watchLaunches() {
+    const launch = vi.fn();
+    onTestFinished(observeRunOwnedLaunches(launch));
+    return launch;
+  }
   it("honors an already-aborted signal without starting a process", async () => {
+    const launch = watchLaunches();
     const abort = new AbortController();
     abort.abort();
     const events = await collect(
       adapter().adapter.run(spec({ extra: { abortSignal: abort.signal } })),
     );
+    expect(launch).not.toHaveBeenCalled();
     expect(events).toEqual([
       expect.objectContaining({ type: "completed", payload: { aborted: true } }),
     ]);
@@ -295,18 +321,19 @@ describe("ACP adapter over stdio", () => {
   it("reaps the peer when the consumer stops reading", async () => {
     const peer = adapter("hang");
     const stream = peer.adapter.run(spec())[Symbol.asyncIterator]();
-    // Advance through the prompt transcript; the peer then parks with a child.
-    for (;;) {
-      const event = await stream.next();
-      if (JSON.stringify(event.value).includes("session/prompt")) break;
+    try {
+      // Advance through the prompt transcript; the peer then parks with a child.
+      for (;;) {
+        const event = await stream.next();
+        if (event.done) throw new Error("Missing session/prompt");
+        if (JSON.stringify(event.value).includes("session/prompt")) break;
+      }
+      const pids = await livePeer(peer.log);
+      await stream.return?.();
+      pids.forEach(expectGone);
+    } finally {
+      await stream.return?.();
     }
-    let pids: Record<string, any> | undefined;
-    await vi.waitFor(() => {
-      pids = commands(peer.log).find((line) => line["pid"]);
-      expect(pids).toBeDefined();
-    });
-    await stream.return?.();
-    for (const pid of [pids!["pid"], pids!["child"]]) expect(() => process.kill(pid, 0)).toThrow();
   });
 
   it("throws typed pre-spawn refusals and keeps the session id reusable", async () => {
@@ -315,43 +342,67 @@ describe("ACP adapter over stdio", () => {
       access: "full",
       tool_permission_policy: { web: "auto", allow: ["bash"], deny: ["bash"] },
     });
-    await expect(collect(peer.adapter.run(request))).rejects.toMatchObject({
-      code: "access_profile_incompatible",
-    });
-    await expect(collect(peer.adapter.run(request))).rejects.toBeInstanceOf(
-      AccessProfileIncompatibleError,
-    );
+    const launch = watchLaunches();
+    const refused = collect(peer.adapter.run(request));
+    await expect(refused).rejects.toMatchObject({ code: "access_profile_incompatible" });
+    await expect(refused).rejects.toBeInstanceOf(AccessProfileIncompatibleError);
+    expect(launch).not.toHaveBeenCalled();
     secrets.token = null;
     await expect(collect(peer.adapter.run(spec()))).rejects.toBeInstanceOf(HarnessUnavailableError);
+    expect(launch).not.toHaveBeenCalled();
     expect(existsSync(peer.log)).toBe(false);
     secrets.token = "fixture-managed-token";
     request.tool_permission_policy.deny = [];
     const events = await collect(peer.adapter.run(request));
     expect(validateTypedStream(events)).toMatchObject({ started: 1, completed: 1, errors: 0 });
+    expect(launch).toHaveBeenCalledTimes(1);
   });
 
-  it("resolves effort once: the receipt's submitted value is the --effort the child receives", async () => {
-    // `ultra` is not on the entry's ladder (it stops at max): the shared
-    // preference order places it and the run resolves downward, disclosed.
-    const events = await collect(adapter("argv").adapter.run(spec({ effort_hint: "ultra" })));
-    const receipt = events.find((event) => event.effort_resolution);
-    expect(receipt?.effort_resolution).toMatchObject({
-      requested: "ultra",
-      submitted: "max",
-      resolution: "downward",
-      source: "adapter",
-      parameter: "--effort",
-    });
-    expect(receipt?.text).toContain("shared preference order");
-    // The receipt precedes the start, like the other knob adapters.
-    expect(events.indexOf(receipt!)).toBeLessThan(events.findIndex((e) => e.type === "started"));
-    const frame = events
-      .map((e) => e.payload?.["acp_frame"] as { line?: string } | undefined)
-      .find((f) => f?.line?.includes('"method":"fixture/argv"'));
-    const argv = JSON.parse(frame!.line!).params.argv as string[];
-    expect(argv[argv.indexOf("--effort") + 1]).toBe("max");
-    expect(validateTypedStream(events)).toMatchObject({ started: 1, completed: 1, errors: 0 });
-  });
+  it.each([
+    { requested: "ultra", resolution: "downward", options: {} },
+    {
+      requested: "max",
+      resolution: "exact",
+      options: { access: "readonly", intent: "review", model_hint: "opaque model" },
+    },
+  ])(
+    "dispatches $requested effort once and reports the submitted value before start",
+    async ({ requested, resolution, options }) => {
+      const events = await collect(
+        adapter("argv").adapter.run(spec({ effort_hint: requested, ...options })),
+      );
+      const receipts = events.filter((event) => event.effort_resolution);
+      expect(receipts).toHaveLength(1);
+      const [receipt] = receipts;
+      expect(receipt?.effort_resolution).toMatchObject({
+        requested,
+        submitted: "max",
+        resolution,
+        source: "adapter",
+        parameter: "--effort",
+      });
+      if (resolution === "downward") expect(receipt?.text).toContain("shared preference order");
+      // The receipt precedes the start, like the other knob adapters.
+      expect(events.indexOf(receipt!)).toBeLessThan(events.findIndex((e) => e.type === "started"));
+      const frame = events
+        .map((e) => e.payload?.["acp_frame"] as { line?: string } | undefined)
+        .find((f) => f?.line?.includes('"method":"fixture/argv"'));
+      const argv = JSON.parse(frame!.line!).params.argv as string[];
+      expect(argv.filter((arg) => arg === "--effort")).toHaveLength(1);
+      expect(argv[argv.indexOf("--effort") + 1]).toBe("max");
+      // The fixture never asks permission. The child must already be restricted.
+      if (options.access === "readonly") {
+        expect(argv).toEqual([
+          "--model",
+          "opaque model",
+          "--effort",
+          "max",
+          "--available-tools=view,glob,grep",
+        ]);
+      }
+      expect(validateTypedStream(events)).toMatchObject({ started: 1, completed: 1, errors: 0 });
+    },
+  );
 
   it("records an omitted receipt and sends no --effort when nothing was requested", async () => {
     const events = await collect(adapter("argv").adapter.run(spec()));
@@ -373,13 +424,16 @@ describe("ACP adapter over stdio", () => {
     const run = async () => {
       for await (const event of peer.adapter.run(request)) events.push(event);
     };
+    const launch = watchLaunches();
     await expect(run()).rejects.toBeInstanceOf(EffortPreferenceRejectedError);
+    expect(launch).not.toHaveBeenCalled();
     expect(events).toEqual([
       expect.objectContaining({
         effort_resolution: expect.objectContaining({
           requested: "ulta",
           submitted: null,
           resolution: "rejected",
+          reason: expect.stringContaining("(advertised: low, medium, high, xhigh, max)"),
         }),
       }),
     ]);
@@ -390,6 +444,7 @@ describe("ACP adapter over stdio", () => {
       completed: 1,
       errors: 0,
     });
+    expect(launch).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -397,18 +452,24 @@ describe("ACP adapter over stdio", () => {
     [{ auth_preference: "subscription" }, "auth_profile_incompatible"],
     [{ external_context_policy: "off" }, "web_policy_incompatible"],
     [{ extra_mcp_servers: [{ name: "test", command: "/missing" }] }, "mcp_unsupported"],
-  ])("refuses unsupported requests before spawn", async (patch, code) => {
+  ])("refuses unsupported requests before spawn: %s", async (patch, code) => {
+    const launch = watchLaunches();
     const events = await collect(adapter().adapter.run(spec(patch)));
+    expect(launch).not.toHaveBeenCalled();
     expect(events.find((e) => e.type === "error")?.payload?.["code"]).toBe(code);
     expect(events.some((e) => e.type === "started")).toBe(false);
   });
 });
 
 describe("ACP discovery and free/explicit probes", () => {
+  const checks = (report: ConformanceReport) =>
+    report.checks.map((c) => [c.id, c.status, c.detail]);
+
   it("declares conservative capabilities and no native account login", async () => {
     const manifest = await adapter().adapter.discover();
     expect(manifest).toMatchObject({
       id: "copilot",
+      version: "1.0.91",
       provider_family: "unknown",
       auth_modes: ["api_key"],
       capabilities: {
@@ -430,7 +491,14 @@ describe("ACP discovery and free/explicit probes", () => {
     const peer = adapter();
     const report = await peer.adapter.doctor({ cwd: root });
     expect(report.status).toBe("degraded");
+    expect(report.sourceProgram?.version).toBe("1.0.91");
     expect(report.auth_sources[0]?.verification).toBe("not_run");
+    expect(checks(report)).toEqual([
+      ["installed", "pass", undefined],
+      ["api_key", "pass", undefined],
+      ["acp_session", "pass", expect.any(String)],
+      ["write_conformance", "skip", expect.any(String)],
+    ]);
     expect(commands(peer.log).map((c) => c["method"])).toEqual(["initialize", "session/new"]);
     expect(await peer.adapter.models!({ cwd: root })).toEqual([
       expect.objectContaining({ id: "fixture-model", origin: "live" }),
@@ -457,15 +525,9 @@ describe("ACP discovery and free/explicit probes", () => {
   // Remote install reads the `installed` check after the installer exits; the
   // shared readiness table maps it (and `api_key`) for every surface.
   it("keeps the installed check when a later doctor step fails", async () => {
-    const checks = async (target: ReturnType<typeof createAcpAdapter>) =>
-      (await target.doctor({ cwd: root })).checks.map((c) => [c.id, c.status, c.detail]);
-    expect(await checks(adapter().adapter)).toEqual([
-      ["installed", "pass", undefined],
-      ["api_key", "pass", undefined],
-      ["acp_session", "pass", expect.any(String)],
-      ["write_conformance", "skip", expect.any(String)],
-    ]);
-    expect(await checks(adapter("auth").adapter)).toEqual([
+    const auth = await adapter("auth").adapter.doctor({ cwd: root });
+    expect(auth.reasons.join()).toContain("not_logged_in");
+    expect(checks(auth)).toEqual([
       ["installed", "pass", undefined],
       ["api_key", "pass", undefined],
       ["not_logged_in", "fail", expect.stringContaining("not logged in")],
@@ -478,37 +540,23 @@ describe("ACP discovery and free/explicit probes", () => {
         overrideEnv: "CLAUDEXOR_TEST_ACP_BIN",
       },
     });
-    expect(await checks(missing)).toEqual([
+    const absent = await missing.doctor({ cwd: root });
+    expect(absent.status).toBe("unavailable");
+    expect(checks(absent)).toEqual([
       ["installed", "fail", expect.stringContaining("not installed")],
     ]);
-    secrets.token = null;
-    expect(await checks(adapter().adapter)).toEqual([
-      ["installed", "pass", undefined],
-      ["api_key", "fail", expect.stringContaining("store the copilot secret")],
-    ]);
-  });
-
-  it("types auth-required, missing binary/token, protocol mismatch and hint fallback", async () => {
-    expect((await adapter("auth").adapter.doctor({ cwd: root })).reasons.join()).toContain(
-      "not_logged_in",
-    );
     expect((await adapter("protocol").adapter.doctor({ cwd: root })).reasons.join()).toContain(
       "protocol_version",
     );
-    const missing = createAcpAdapter({
-      ...copilot,
-      program: {
-        ...copilot.program,
-        launchers: [{ name: join(root, "missing") }],
-        overrideEnv: "CLAUDEXOR_TEST_ACP_BIN",
-      },
-    });
-    expect((await missing.doctor({ cwd: root })).status).toBe("unavailable");
     secrets.token = null;
-    expect((await adapter().adapter.doctor({ cwd: root })).reasons.join()).toContain(
-      "not logged in",
-    );
-    expect(await adapter().adapter.models!({ cwd: root })).toEqual(
+    const offline = adapter().adapter;
+    const token = await offline.doctor({ cwd: root });
+    expect(token.reasons.join()).toContain("not logged in");
+    expect(checks(token)).toEqual([
+      ["installed", "pass", undefined],
+      ["api_key", "fail", expect.stringContaining("store the copilot secret")],
+    ]);
+    expect(await offline.models!({ cwd: root })).toEqual(
       copilot.modelHints.map((id) => expect.objectContaining({ id, origin: "hint" })),
     );
   });

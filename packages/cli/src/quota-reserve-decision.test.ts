@@ -224,9 +224,15 @@ describe("#457 per-window freshness at the decision instant", () => {
       profileHeadroomBreach([unknown], "codex", "a", 0.1, null, "text", T0 + 60_000),
     ).toBeNull();
     // The display read keeps its aggregate freshness contract.
-    expect(registry.read().snapshots.every((snapshot) => snapshot.freshness === "stale")).toBe(
-      true,
-    );
+    expect(
+      registry
+        .read()
+        .snapshots.map((s) => [s.subject.subject_id, s.freshness])
+        .sort(),
+    ).toEqual([
+      ["a", "stale"],
+      ["b", "stale"],
+    ]);
   });
 });
 

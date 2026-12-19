@@ -10,13 +10,17 @@ struct HistoryHonestyTests {
             throw GatewayError.http(status: 404, body: #"{"error":"not found"}"#)
         }
         await store.open()
-        #expect(store.state == .failed(ThreadHistoryStore.olderEngineMessage))
-        #expect(store.errorMessage == ThreadHistoryStore.olderEngineMessage && store.rows.isEmpty)
+        let explanation = try #require(store.errorMessage)
+        #expect(store.state == .failed(explanation) && store.rows.isEmpty)
+        #expect(explanation.contains("older") && explanation.contains("conversation history"))
+        #expect(explanation.contains("update") && explanation.contains("Retry"))
         let typed = ThreadHistoryStore(locationID: .local, threadID: "th-gone") { _, _, _ in
             throw GatewayError.http(status: 404, body: #"{"code":"thread_not_found","message":"gone"}"#)
         }
         await typed.open()
-        #expect(typed.errorMessage != ThreadHistoryStore.olderEngineMessage)
+        let reason = try #require(typed.errorMessage)
+        #expect(!reason.isEmpty && reason != explanation)
+        #expect(typed.state == .failed(reason))
     }
 
     @Test func prunedRunsNeverReuseAnUnrelatedCachedReceipt() async throws {

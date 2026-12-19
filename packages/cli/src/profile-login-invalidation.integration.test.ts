@@ -1,3 +1,4 @@
+import { identify, publishedPid, allEnded } from "../../core/src/test-support/process-fixtures.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { execFileSync, spawn } from "node:child_process";
 import {
@@ -102,14 +103,8 @@ const statusCalls = (): number =>
   existsSync(vendorFile("status-calls"))
     ? readFileSync(vendorFile("status-calls"), "utf8").split("\n").filter(Boolean).length
     : 0;
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+const vendorIdentity = () =>
+  identify([publishedPid(readFileSync(vendorFile("login-pid"), "utf8").trim(), "login vendor")]);
 async function until(label: string, predicate: () => boolean, ms = 10_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!predicate()) {
@@ -173,7 +168,7 @@ interface Daemon {
   job: () => ControlSetupJob;
   artifact: (name: string) => string;
   /** The runner worker (process-group leader) the job's permit was issued to. */
-  workerGroup: () => number;
+  workerGroup: () => ReturnType<typeof parseProcessGroupHandle>;
   restart: (options?: { beforeStart?: () => void | Promise<void> }) => Promise<void>;
 }
 
@@ -237,11 +232,9 @@ async function withDaemon<T>(
     job: () => manager.list({ harness: "cursor" }).slice(-1)[0]!,
     artifact,
     workerGroup: () =>
-      (
-        JSON.parse(readFileSync(artifact("runner-state.json"), "utf8")) as {
-          processGroup: { pgid: number };
-        }
-      ).processGroup.pgid,
+      parseProcessGroupHandle(
+        JSON.parse(readFileSync(artifact("runner-state.json"), "utf8")).processGroup,
+      ),
     restart: async ({ beforeStart } = {}) => {
       // Logins survive an ordinary daemon stop (v3.0.3 S5).
       bound = null;
@@ -399,8 +392,9 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
     await withDaemon({}, async (daemon) => {
       scriptVendor("old@example.com", "complete");
       // A positive answer from BEFORE the login is live and reused.
-      expect(await cursor.probeCredentialProfile!(profile)).toMatchObject({
-        verification: "passed",
+      expect(await cursor.probeCredentialAccount!(profile)).toMatchObject({
+        status: { verification: "passed" },
+        identity: { email: "old@example.com" },
       });
       await cursor.probeCredentialProfile!(profile);
       expect(statusCalls()).toBe(1);
@@ -420,8 +414,9 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
       expect(accountObservationLedger.generation("cursor", "a")).toBeGreaterThan(boundBefore);
       // After the window: the new store is read and reused as usual.
       const calls = statusCalls();
-      expect(await cursor.probeCredentialProfile!(profile)).toMatchObject({
-        verification: "passed",
+      expect(await cursor.probeCredentialAccount!(profile)).toMatchObject({
+        status: { verification: "passed" },
+        identity: { email: "new@example.com" },
       });
       expect(statusCalls()).toBe(calls); // the post-login re-read already asked it
     });
@@ -459,12 +454,19 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
       scriptVendor("old@example.com", "hang");
       const login = cliLogin(daemon);
       await until("the vendor login to run", permitted(daemon));
-      const vendorPid = Number(readFileSync(vendorFile("login-pid"), "utf8"));
-      const bootstrap = Number(
-        execFileSync("ps", ["-o", "ppid=", "-p", String(daemon.workerGroup())])
+      const vendorProcess = await vendorIdentity();
+      const bootstrap = publishedPid(
+        execFileSync("ps", ["-o", "ppid=", "-p", String(daemon.workerGroup().pgid)])
           .toString()
           .trim(),
+        "attached bootstrap",
       );
+      const parent = execFileSync("ps", ["-ww", "-o", "ppid=,command=", "-p", String(bootstrap)], {
+        encoding: "utf8",
+      }).trim();
+      expect(parent.split(/\s+/)[0]).toBe(String(process.pid));
+      expect(parent).toContain(RUNNER);
+      expect(parent).toContain(daemon.artifact("runner-manifest.json"));
       // The terminal's SIGINT reaches its foreground group: this client and the
       // attached bootstrap runner. The detached worker and vendor never see it.
       process.kill(bootstrap, "SIGINT");
@@ -474,7 +476,7 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
         state: "cancelled",
         outcome: { reason: "cancelled_by_user" },
       });
-      expect(alive(vendorPid)).toBe(false);
+      expect(allEnded(vendorProcess)).toBe(true);
       expect(daemon.bumps).toEqual(["cursor", "cursor"]);
       expect(credentialMutationWindowOpen("cursor")).toBe(false);
     });
@@ -490,13 +492,15 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
         ),
       );
       await until("the vendor login to run", permitted(daemon));
-      const vendorPid = Number(readFileSync(vendorFile("login-pid"), "utf8"));
-      process.kill(-daemon.workerGroup(), "SIGKILL");
+      const vendorProcess = await vendorIdentity();
+      expect(defaultProcessGroupService.signal(daemon.workerGroup(), "SIGKILL").status).toBe(
+        "sent",
+      );
       expect(await login).toBe(1);
       const job = daemon.job();
       expect(job).toMatchObject({ state: "failed", outcome: { reason: "interrupted" } });
       expect(job.nativeCommand).toBeUndefined();
-      expect(alive(vendorPid)).toBe(false);
+      expect(allEnded(vendorProcess)).toBe(true);
       expect(daemon.bumps).toEqual(["cursor", "cursor"]);
       expect(credentialMutationWindowOpen("cursor")).toBe(false);
     });
@@ -547,13 +551,13 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
       scriptVendor("old@example.com", "hang");
       // Reconciliation owns this scenario; hold the client's automatic cancel
       // until the restarted manager has recorded its terminal evidence.
+      const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      let reconciled = false;
       const login = cliLogin(daemon, () =>
-        until("restart disposition before client cleanup", () =>
-          TERMINAL.includes(daemon.job().state),
-        ),
+        until("restart disposition before client cleanup", () => reconciled),
       );
       await until("the vendor login to run", permitted(daemon));
-      const vendorPid = Number(readFileSync(vendorFile("login-pid"), "utf8"));
+      const vendorProcess = await vendorIdentity();
       // Between generations the lifecycle is unbound: observers read it open.
       await daemon.restart({
         beforeStart: () => expect(credentialMutationWindowOpen("cursor")).toBe(true),
@@ -568,7 +572,7 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
       const handle = parseProcessGroupHandle(daemon.job().execution!.processGroup);
       await daemon.restart({
         beforeStart: async () => {
-          process.kill(-handle.pgid, "SIGKILL");
+          expect(defaultProcessGroupService.signal(handle, "SIGKILL").status).toBe("sent");
           await until(
             "runner group dead while daemon is down",
             () => defaultProcessGroupService.probeEmpty(handle).status === "empty",
@@ -576,14 +580,18 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
         },
       });
       await until("the successor to settle", () => TERMINAL.includes(daemon.job().state));
+      reconciled = true;
       expect(daemon.job()).toMatchObject({
         state: "cancelled",
         outcome: { reason: "cancelled_on_restart" },
       });
-      expect(alive(vendorPid)).toBe(false);
+      expect(allEnded(vendorProcess)).toBe(true);
       expect(daemon.bumps).toEqual(["cursor", "cursor"]);
       expect(credentialMutationWindowOpen("cursor")).toBe(false);
       expect(await login).toBe(1);
+      expect(output.mock.calls.map(([chunk]) => String(chunk)).join("")).toContain(
+        "cursor/a login cancelled:",
+      );
     });
   });
 
@@ -599,7 +607,7 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
         scriptVendor("old@example.com", "stubborn");
         const login = cliLogin(daemon);
         await until("the vendor login to run", permitted(daemon));
-        const vendorPid = Number(readFileSync(vendorFile("login-pid"), "utf8"));
+        const vendorProcess = await vendorIdentity();
         // The deadline tests termination, not how quickly a loaded host starts Node.
         nowMs = Date.parse(daemon.job().deadlineAt!);
         // Past the deadline the daemon is TERMinating a vendor that ignores it.
@@ -612,7 +620,7 @@ describe("profiles login as a daemon setup job: credential-mutation window over 
           state: "timed_out",
           outcome: { reason: "timed_out" },
         });
-        expect(alive(vendorPid)).toBe(false);
+        expect(allEnded(vendorProcess)).toBe(true);
         expect(daemon.bumps).toEqual(["cursor", "cursor"]);
         expect(credentialMutationWindowOpen("cursor")).toBe(false);
       },

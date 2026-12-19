@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CredentialProfile, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import type { CliRunLoopOptions } from "@claudexor/core";
 import { createClaudeAdapter, probeAuthStatus } from "./index.js";
@@ -55,7 +55,12 @@ const ownedTmp = join(process.env.CLAUDEXOR_CONFIG_DIR as string, "test-tmp");
 mkdirSync(ownedTmp, { recursive: true });
 
 const dirs: string[] = [];
+beforeEach(() => {
+  vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", undefined);
+  vi.stubEnv("CLAUDEXOR_CLAUDE_BIN", join(ownedTmp, "not-installed"));
+});
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
@@ -76,7 +81,14 @@ describe("canonicalProfileConfigDir (INV-135)", () => {
     // `claude-default` row without moving bytes (Claude Code keys its Keychain
     // item by this exact path), so the exact dir is a legal locator now.
     const dir = defaultNativeClaudeConfigDir();
-    expect(canonicalProfileConfigDir(dir)).toBe(canonicalProfileConfigDir(`${dir}/`));
+    const expected = join(
+      realpathSync(process.env.CLAUDEXOR_CONFIG_DIR!),
+      "native",
+      "claude",
+      "default",
+    );
+    expect(canonicalProfileConfigDir(dir)).toBe(expected);
+    expect(canonicalProfileConfigDir(`${dir}/`)).toBe(expected);
   });
 
   it("under a CLAUDEXOR_CONFIG_DIR override, the override IS the root — the host's real ~/.claudexor is rejected (round-18 #4)", () => {
@@ -91,24 +103,51 @@ describe("canonicalProfileConfigDir (INV-135)", () => {
   it("resolves symlinked existing dirs to one canonical path", () => {
     const dir = mkdtempSync(join(ownedTmp, "claudexor-profile-"));
     dirs.push(dir);
-    expect(canonicalProfileConfigDir(`${dir}/`)).toBe(canonicalProfileConfigDir(dir));
+    const target = join(dir, "target");
+    const link = join(dir, "alias");
+    mkdirSync(target);
+    symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+    for (const entry of [dir, target, link]) {
+      expect(canonicalProfileConfigDir(entry)).toBe(realpathSync(entry));
+      expect(canonicalProfileConfigDir(`${entry}/`)).toBe(realpathSync(entry));
+    }
   });
 });
+
+// Capture the directory selected on entry and the one the normalized child sees.
+function observedProbe() {
+  const requested: unknown[] = [];
+  const child: unknown[] = [];
+  const probe: typeof probeAuthStatus = (bin, options) => {
+    requested.push(options?.env?.CLAUDE_CONFIG_DIR);
+    return probeAuthStatus(bin, {
+      ...options,
+      runCapture: async (_cmd, _args, opts) => {
+        child.push(opts?.env?.CLAUDE_CONFIG_DIR);
+        return {
+          code: 0,
+          signal: null,
+          stdout: '{"loggedIn":true,"authMethod":"claude.ai"}',
+          stderr: "",
+        };
+      },
+    });
+  };
+  return { probe, requested, child };
+}
 
 describe("Claude strict profile routing (INV-135)", () => {
   it("config_dir_login runs with CLAUDE_CONFIG_DIR = the profile dir and stamps the profile on events", async () => {
     const dir = mkdtempSync(join(ownedTmp, "claudexor-profile-"));
     dirs.push(dir);
-    let probedEnv: Record<string, string | null | undefined> | undefined;
+    const { probe, requested, child } = observedProbe();
     let runEnv: Record<string, string | null | undefined> | undefined;
     let stamped: HarnessEvent | undefined;
     const adapter = createClaudeAdapter({
       detectVersion: async () => "2.1.165",
       probeReadonlyProfile: readonlySupported,
-      probeAuthStatus: async (_bin, options) => {
-        probedEnv = options?.env;
-        return { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
-      },
+      probeAuthStatus: probe,
+      probeEffortLevels: async () => ({ levels: [], live: true }),
       anthropicApiKey: () => {
         throw new Error("default key ladder must not run under a profile");
       },
@@ -135,8 +174,10 @@ describe("Claude strict profile routing (INV-135)", () => {
     ))
       events.push(ev);
     expect(events.some((e) => e.type === "error")).toBe(false);
-    expect(probedEnv?.CLAUDE_CONFIG_DIR).toBe(canonicalProfileConfigDir(dir));
-    expect(runEnv?.CLAUDE_CONFIG_DIR).toBe(canonicalProfileConfigDir(dir));
+    const expected = realpathSync(dir);
+    expect(requested).toEqual([expected]);
+    expect(child).toEqual([expected]);
+    expect(runEnv?.CLAUDE_CONFIG_DIR).toBe(expected);
     expect(stamped?.credential_profile_id).toBe("work");
     expect(stamped?.credential_route).toBe("vendor_native");
   });
@@ -144,7 +185,9 @@ describe("Claude strict profile routing (INV-135)", () => {
   it("uses a stale last-known-good profile session and emits typed disclosure", async () => {
     const dir = mkdtempSync(join(ownedTmp, "claudexor-profile-"));
     dirs.push(dir);
+    const sent: unknown[] = [];
     const adapter = createClaudeAdapter({
+      probeEffortLevels: async () => ({ levels: [], live: true }),
       detectVersion: async () => "2.1.165",
       probeReadonlyProfile: readonlySupported,
       probeAuthStatus: async () => ({
@@ -163,6 +206,7 @@ describe("Claude strict profile routing (INV-135)", () => {
       },
       resolveProfileSecret: () => null,
       runCliHarness: async function* (options: CliRunLoopOptions): AsyncGenerator<HarnessEvent> {
+        sent.push(options.env?.CLAUDE_CONFIG_DIR);
         yield {
           type: "completed",
           session_id: options.spec.session_id,
@@ -183,6 +227,7 @@ describe("Claude strict profile routing (INV-135)", () => {
       }),
     );
     expect(events.some((event) => event.type === "error")).toBe(false);
+    expect(sent).toEqual([realpathSync(dir)]);
   });
 
   it("config_dir_login with no verified login refuses typed — no fallback to the default ladder", async () => {
@@ -325,63 +370,14 @@ describe("Claude strict profile routing (INV-135)", () => {
 });
 
 describe("the REAL auth probe inspects the profile's own store (round-17 BLOCK)", () => {
-  // Integration through the PRODUCTION probeAuthStatus (runCapture seam):
-  // the probe re-normalizes its env, so only the CHILD env proves which
-  // store was actually inspected — a stubbed probe cannot.
-  const realProbe: typeof probeAuthStatus = (bin, options) =>
-    probeAuthStatus(bin, {
-      ...options,
-      runCapture: async (_cmd, _args, opts) => {
-        childEnvs.push((opts?.env ?? {}) as Record<string, string | null | undefined>);
-        return {
-          code: 0,
-          signal: null,
-          stdout: '{"loggedIn":true,"authMethod":"claude.ai"}',
-          stderr: "",
-        };
-      },
-    });
-  const childEnvs: Array<Record<string, string | null | undefined>> = [];
-
   it("a config_dir_login profile probe reaches the child with the PROFILE dir, not the default", async () => {
     const dir = mkdtempSync(join(ownedTmp, "claudexor-profile-"));
     dirs.push(dir);
-    childEnvs.length = 0;
+    const { probe, requested, child } = observedProbe();
     const adapter = createClaudeAdapter({
       detectVersion: async () => "2.1.165",
       probeReadonlyProfile: readonlySupported,
-      probeAuthStatus: realProbe,
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      resolveProfileSecret: () => null,
-    });
-    const status = await adapter.probeCredentialProfile!(profile({ isolation_locator: dir }));
-    expect(status).toMatchObject({ availability: "available", verification: "passed" });
-    expect(childEnvs).toHaveLength(1);
-    expect(childEnvs[0]?.CLAUDE_CONFIG_DIR).toBe(canonicalProfileConfigDir(dir));
-  });
-
-  it("without an explicit configDir the probe still normalizes to the DEFAULT native dir", async () => {
-    childEnvs.length = 0;
-    await realProbe("claude-test-bin", { env: { SOME_VAR: "x" } });
-    expect(childEnvs).toHaveLength(1);
-    expect(childEnvs[0]?.CLAUDE_CONFIG_DIR).toBeDefined();
-    expect(childEnvs[0]?.CLAUDE_CONFIG_DIR).not.toContain("claudexor-profile-");
-  });
-});
-
-describe("Claude credential-profile doctor probe (INV-135)", () => {
-  it("reports a verified config-dir login as available/passed against the profile env", async () => {
-    const dir = mkdtempSync(join(ownedTmp, "claudexor-profile-"));
-    dirs.push(dir);
-    let probedEnv: Record<string, string | null | undefined> | undefined;
-    const adapter = createClaudeAdapter({
-      detectVersion: async () => "2.1.165",
-      probeReadonlyProfile: readonlySupported,
-      probeAuthStatus: async (_bin, options) => {
-        probedEnv = options?.env;
-        return { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
-      },
+      probeAuthStatus: probe,
       anthropicApiKey: () => null,
       claudeOAuthToken: () => null,
       resolveProfileSecret: () => null,
@@ -392,11 +388,20 @@ describe("Claude credential-profile doctor probe (INV-135)", () => {
       harness_id: "claude",
       availability: "available",
       verification: "passed",
+      last_verified_at: expect.any(String),
     });
-    expect(status.last_verified_at).not.toBeNull();
-    expect(probedEnv?.CLAUDE_CONFIG_DIR).toBe(canonicalProfileConfigDir(dir));
+    expect(requested).toEqual([realpathSync(dir)]);
+    expect(child).toEqual([realpathSync(dir)]);
   });
 
+  it("without an explicit configDir the probe still normalizes to the DEFAULT native dir", async () => {
+    const { probe, child } = observedProbe();
+    await probe("claude-test-bin", { env: { SOME_VAR: "x" } });
+    expect(child).toEqual([defaultNativeClaudeConfigDir()]);
+  });
+});
+
+describe("Claude credential-profile doctor probe (INV-135)", () => {
   it("projects a stale profile session as unknown/not_run until refreshed", async () => {
     const dir = mkdtempSync(join(ownedTmp, "claudexor-profile-"));
     dirs.push(dir);

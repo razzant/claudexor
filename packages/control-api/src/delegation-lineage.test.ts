@@ -7,23 +7,6 @@ function run(id: string, params: Record<string, unknown>, state = "running"): Da
 }
 
 describe("Delegate lineage projection and cancellation graph", () => {
-  it("walks only persisted delegatedFromRunId edges and ignores ordinary parentRunId", () => {
-    const child = run("run-child", {
-      parentRunId: "run-parent",
-      delegatedFromRunId: "run-parent",
-    });
-    const grandchild = run("run-grandchild", {
-      parentRunId: "run-child",
-      delegatedFromRunId: "run-child",
-    });
-    const ordinaryFollowup = run("run-followup", { parentRunId: "run-parent" });
-    expect(
-      delegatedDescendantsFromRecords("run-parent", [child, grandchild, ordinaryFollowup]).map(
-        (record) => record.runId,
-      ),
-    ).toEqual(["run-child", "run-grandchild"]);
-  });
-
   it("breaks malformed cycles instead of looping forever", () => {
     const a = run("run-a", { delegatedFromRunId: "run-parent" });
     const b = run("run-b", { delegatedFromRunId: "run-a" });
@@ -51,8 +34,12 @@ describe("Delegate lineage projection and cancellation graph", () => {
       ...run(`run-c${index}`, { delegatedFromRunId: "run-parent" }),
       createdAt: `2026-07-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
     })).reverse();
-    children.push({ ...children[0]!, id: "duplicate-job" });
-    children.push(run("ordinary", { parentRunId: "run-parent" }));
+    // Both would displace a visible child if admitted before the eight-row limit.
+    children.push({ ...children.at(-1)!, id: "duplicate-job" });
+    children.push({
+      ...run("ordinary", { parentRunId: "run-parent" }),
+      createdAt: "2026-06-30T00:00:00.000Z",
+    });
     expect(
       directDelegatedChildrenFromRecords("run-parent", children).map((record) => record.runId),
     ).toEqual(["run-c0", "run-c1", "run-c2", "run-c3", "run-c4", "run-c5", "run-c6", "run-c7"]);

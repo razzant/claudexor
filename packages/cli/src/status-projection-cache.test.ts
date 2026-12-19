@@ -16,7 +16,9 @@ describe("status projection cache (daemon poll-surface load fix, 2026-08-04)", (
     // A 5s UI poll inside the TTL must not pay another sweep.
     nowMs += 5_000;
     expect(await cache.read(compute)).toBe(1);
-    nowMs += STATUS_PROJECTION_TTL_MS;
+    nowMs = 14_999;
+    expect(await cache.read(compute)).toBe(1);
+    nowMs = 15_000;
     expect(await cache.read(compute)).toBe(2);
   });
 
@@ -141,24 +143,27 @@ describe("a held window answers past the TTL while one recompute refreshes (2026
     };
   };
 
-  it("answers the held value at once and runs one recompute for every reader past the TTL", async () => {
-    const clock = { at: 0 };
-    const cache = held(clock);
-    const sweep = gated();
-    sweep.release();
-    expect(await cache.read(sweep.compute)).toBe(1);
-    sweep.rearm();
-    clock.at += STATUS_PROJECTION_TTL_MS;
-    // Three readers after a quiet spell: none waits, one recompute runs.
-    const readers = Promise.all([1, 2, 3].map(() => cache.read(sweep.compute)));
-    const tick = new Promise((resolve) => setTimeout(() => resolve("waited for the sweep"), 0));
-    expect(await Promise.race([readers, tick])).toEqual([1, 1, 1]);
-    expect(sweep.computes()).toBe(2);
-    sweep.release();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(await cache.read(sweep.compute)).toBe(2);
-    expect(sweep.computes()).toBe(2);
-  });
+  it.each([15_000, 314_999])(
+    "answers the held value at %i ms and runs one recompute for all readers",
+    async (age) => {
+      const clock = { at: 0 };
+      const cache = held(clock);
+      const sweep = gated();
+      sweep.release();
+      expect(await cache.read(sweep.compute)).toBe(1);
+      sweep.rearm();
+      clock.at = age;
+      // Three readers after a quiet spell: none waits, one recompute runs.
+      const readers = Promise.all([1, 2, 3].map(() => cache.read(sweep.compute)));
+      const tick = new Promise((resolve) => setTimeout(() => resolve("waited for the sweep"), 0));
+      expect(await Promise.race([readers, tick])).toEqual([1, 1, 1]);
+      expect(sweep.computes()).toBe(2);
+      sweep.release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(await cache.read(sweep.compute)).toBe(2);
+      expect(sweep.computes()).toBe(2);
+    },
+  );
 
   it("past TTL + hold the reader waits for the recompute, as without a hold", async () => {
     vi.useFakeTimers();
@@ -167,7 +172,7 @@ describe("a held window answers past the TTL while one recompute refreshes (2026
       const cache = held(clock);
       let computes = 0;
       expect(await cache.read(async () => ++computes)).toBe(1);
-      clock.at += STATUS_PROJECTION_TTL_MS + CATALOG_HOLD_MS;
+      clock.at = 315_000;
       expect(await cache.read(async () => ++computes)).toBe(2);
       // No read, no sweep: no timer is armed, and time alone starts nothing.
       expect(vi.getTimerCount()).toBe(0);

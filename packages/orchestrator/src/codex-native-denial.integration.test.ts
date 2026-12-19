@@ -305,6 +305,14 @@ const harnessCodes = (events: Array<{ type: string; payload: Record<string, unkn
     .map((event) => (event.payload?.["payload"] as Record<string, unknown> | undefined)?.["code"])
     .filter(Boolean);
 
+function expectOneApproval(writes: Frame[]) {
+  const approvals = writes.filter(
+    (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
+  );
+  expect(approvals).toMatchObject([{ params: { threadId: "root", event: { id: "review-1" } } }]);
+  return writes.indexOf(approvals[0]!);
+}
+
 describe("orchestrator outcome for Codex native automatic-review denials", () => {
   it("keeps the worker's WorkReport, answer and declined-tool evidence when a denial cannot be offered", async () => {
     const f = fixture([
@@ -338,7 +346,7 @@ describe("orchestrator outcome for Codex native automatic-review denials", () =>
     const f = fixture([
       { text: envelope("completed", "Done; the extra check was declined"), denial: "command" },
     ]);
-    const { result, asked, answer } = await f.run((ctx) => choose(ctx, "Decline"));
+    const { result, asked, answer, telemetry } = await f.run((ctx) => choose(ctx, "Decline"));
     expect(asked).toHaveLength(1);
     expect(asked[0]?.request.questions[0]?.options.map((option) => option.label)).toEqual([
       "Authorize one retry",
@@ -348,20 +356,22 @@ describe("orchestrator outcome for Codex native automatic-review denials", () =>
     expect(result.facts.work_state?.state).toBe("completed");
     expect(answer).toBe("Done; the extra check was declined");
     expect(f.peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
+    expect(telemetry.attempts[0]?.outcome.status).toBe("success");
+    expect(
+      f.peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
+    ).toBe(false);
   }, 30_000);
 
   it("uses the authorized retry turn's WorkReport and answer, without a second authorization loop", async () => {
     const f = fixture([
-      { text: envelope("incomplete", "Blocked: node --test needs permission"), denial: "command" },
+      { text: envelope("completed", "Blocked: node --test needs permission"), denial: "command" },
       { text: envelope("incomplete", "Native review refused the retry again"), denial: "command" },
     ]);
     const { result, asked, events, answer } = await f.run((ctx) =>
       choose(ctx, "Authorize one retry"),
     );
     expect(asked).toHaveLength(1);
-    expect(
-      f.peer.writes.filter((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toHaveLength(1);
+    expectOneApproval(f.peer.writes);
     expect(f.peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(2);
     expect(harnessCodes(events)).toContain("codex_auto_review_not_offered");
     expect(result.lifecycle, result.summary).toBe("succeeded");
@@ -380,6 +390,7 @@ describe("orchestrator outcome for Codex native automatic-review denials", () =>
     const { result, telemetry, answer, retained } = await f.run((ctx) =>
       choose(ctx, "Authorize one retry"),
     );
+    expectOneApproval(f.peer.writes);
     expect(result.lifecycle, result.summary).toBe("failed");
     expect(result.facts.reason).toBe("harness_failed");
     expect(f.specs).toHaveLength(1);
@@ -405,7 +416,10 @@ describe("orchestrator outcome for Codex native automatic-review denials", () =>
     const { result, events, answer } = await f.run((ctx) => choose(ctx, "Authorize one retry"));
     expect(f.specs).toHaveLength(2);
     expect(f.specs[1]?.resume_session_id).toBe("root");
-    expect(f.peer.writes.some((frame) => frame["method"] === "thread/resume")).toBe(true);
+    const approval = expectOneApproval(f.peer.writes);
+    expect(f.peer.writes.findIndex((frame) => frame["method"] === "thread/resume")).toBeGreaterThan(
+      approval,
+    );
     expect(events.some((event) => event.type === "run.continuity")).toBe(true);
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(answer).toBe("Resumed and finished without the denied check");

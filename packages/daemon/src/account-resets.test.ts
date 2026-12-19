@@ -16,11 +16,6 @@ afterEachClosed(async () => {
     for (const remove of ownedRemovals) remove();
   };
 });
-const request = {
-  target: { harness: "claude", profile_id: "claude-default" },
-  offer_id: "claude_granted",
-  grant_id: "grant-one",
-};
 async function fixture(harness = "claude") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "account-reset-test-")));
   let sql = await sqlFixture(root);
@@ -33,7 +28,7 @@ async function fixture(harness = "claude") {
     harness,
     locator: "/fixture/native",
     fingerprint: "identity-one",
-    program: "cedar_ember",
+    program: harness === "codex" ? "rate_limit_reset_credit" : "cedar_ember",
     grant_id: "grant-one",
     native_request_id: "native-key-one",
   };
@@ -48,7 +43,11 @@ async function fixture(harness = "claude") {
     }),
   };
   const input = {
-    request: { ...request, target: { ...request.target, harness } },
+    request: {
+      target: { harness, profile_id: `${harness}-default` },
+      offer_id: harness === "codex" ? "codex_granted" : "claude_granted",
+      grant_id: "grant-one",
+    },
     idempotencyKey: "key-one",
     clientId: "test",
   };
@@ -117,6 +116,7 @@ describe("direct durable account resets", () => {
 
   it("recovers Codex with the same native key and distinguishes already_redeemed", async () => {
     const f = await fixture("codex");
+    const expected = { ...f.binding };
     const consume = vi
       .fn()
       .mockRejectedValueOnce(new Error("response lost"))
@@ -126,7 +126,7 @@ describe("direct durable account resets", () => {
     const b = await (await f.restart()).create(f.input);
     expect(a.id).toBe(b.id);
     expect(b.outcome).toBe("already_redeemed");
-    expect(consume.mock.calls[0]![0]).toEqual(consume.mock.calls[1]![0]);
+    expect(consume.mock.calls).toEqual([[expected], [expected]]);
   });
 
   it.each(["no_credit", "nothing_to_reset", "not_eligible", "cooldown", "unavailable"] as const)(

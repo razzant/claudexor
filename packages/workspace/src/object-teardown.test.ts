@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { GitObjectResult } from "@claudexor/schema";
 import { captureWorkingTreeTransient } from "./git-transient-capture.js";
@@ -31,7 +31,7 @@ import {
 // the moment a given Git child starts, or stand in for one Git child that fails.
 const originalSpawn = child.spawn;
 type Spawned = { args: string[]; env: Record<string, string | undefined> };
-let onSpawn: ((spawned: Spawned) => { failWith: string } | void) | null = null;
+let onSpawn: ((spawned: Spawned) => { failWith: string } | (() => void) | void) | null = null;
 const roots: string[] = [];
 const unlock: string[] = [];
 let configDir: string | undefined;
@@ -41,14 +41,16 @@ beforeEach(() => {
   child.spawn = function (this: unknown, command: string, args: string[], options: never) {
     const env = (options as { env?: Record<string, string> } | undefined)?.env ?? {};
     const acted = onSpawn?.({ args, env });
-    if (acted)
+    if (acted && typeof acted !== "function")
       return originalSpawn.call(
         this,
         "/bin/sh",
         ["-c", `printf '%s\\n' "$0" >&2; exit 128`, acted.failWith],
         options,
       );
-    return originalSpawn.call(this, command, args, options);
+    const child = originalSpawn.call(this, command, args, options);
+    if (typeof acted === "function") child.once("exit", acted);
+    return child;
   } as typeof child.spawn;
   syncBuiltinESMExports();
 });
@@ -72,11 +74,16 @@ function lock(dir: string): void {
   chmodSync(dir, 0o500);
 }
 
-/** A repository whose worktree and index hold `base` (f.txt "before"), and `candidate` (f.txt "after!"). */
-function trees() {
+function isolatedRoot() {
   const root = mkdtempSync(join(tmpdir(), "cx-teardown-"));
   roots.push(root);
   process.env["CLAUDEXOR_CONFIG_DIR"] = join(root, "config");
+  return root;
+}
+
+/** A repository whose worktree and index hold `base` (f.txt "before"), and `candidate` (f.txt "after!"). */
+function trees() {
+  const root = isolatedRoot();
   const repo = join(root, "repo");
   mkdirSync(repo);
   git(repo, ["init", "-q", "-b", "main"]);
@@ -93,16 +100,45 @@ const removalFault = (outcome: object) =>
   (outcome as { cleanupError?: { code?: string } }).cleanupError;
 const DENIED = ["EACCES", "ENOTEMPTY", "EPERM"];
 
+/** Track only the temporary index of Git children running on this test's repository. */
+function watchScratch(repo: string, fault?: "proof" | "index lock" | "user edit") {
+  let scratch: string | undefined;
+  onSpawn = ({ args, env }) => {
+    const index = env.GIT_INDEX_FILE;
+    if (!index || !args.includes(repo)) return;
+    const dir = dirname(index);
+    if (dirname(dir) !== tmpdir()) return;
+    if (basename(dir).startsWith("claudexor-materialize-")) {
+      if (!roots.includes(dir)) roots.push(dir);
+      scratch = dir;
+      if (args.includes("read-tree") && args.includes("-u")) {
+        if (fault === "index lock") lock(dir);
+        // Wait for Git to reject the user's edit before denying cleanup.
+        if (fault === "user edit") return () => lock(dir);
+      }
+    } else if (
+      fault === "proof" &&
+      basename(dir).startsWith("claudexor-proof-") &&
+      scratch &&
+      !unlock.includes(scratch)
+    ) {
+      lock(scratch);
+    }
+  };
+  return () => {
+    onSpawn = null;
+    expect(scratch).toBeDefined();
+    if (fault) expect(unlock).toContain(scratch);
+    expect(existsSync(scratch!)).toBe(fault !== undefined);
+  };
+}
+
 describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   "teardown never replaces what an object operation answered (#535)",
   () => {
     it("control: a temporary-index write proves its content and removes its scratch", async () => {
       const { repo, base, candidate } = trees();
-      let scratch: string | undefined;
-      onSpawn = ({ env }) => {
-        if (env["GIT_INDEX_FILE"]?.includes("claudexor-materialize-"))
-          scratch = dirname(env["GIT_INDEX_FILE"]);
-      };
+      const check = watchScratch(repo);
       const written = await materializeTree({
         worktree: repo,
         from: base,
@@ -112,18 +148,12 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(written).toEqual({ ok: true, changed: 1, treeMutated: true });
       expect(removalFault(written)).toBeUndefined();
       expect(readFileSync(join(repo, "f.txt"), "utf8")).toBe("after!\n");
-      expect(scratch && existsSync(scratch)).toBe(false);
+      check();
     });
 
     it("a scratch that cannot be removed after a proven write keeps the write's result", async () => {
       const { repo, base, candidate } = trees();
-      let scratch: string | undefined;
-      onSpawn = ({ env }) => {
-        const index = env["GIT_INDEX_FILE"];
-        if (index?.includes("claudexor-materialize-")) scratch = dirname(index);
-        // The content proof runs in its own scratch, after the checkout wrote.
-        if (index?.includes("claudexor-proof-") && scratch) lock(scratch);
-      };
+      const check = watchScratch(repo, "proof");
       const written = await materializeTree({
         worktree: repo,
         from: base,
@@ -141,32 +171,37 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(readFileSync(join(repo, "f.txt"), "utf8")).toBe("after!\n");
       // The user's index is untouched; the scratch stays in the temp dir.
       expect(git(repo, ["write-tree"])).toBe(base);
-      expect(scratch && existsSync(scratch)).toBe(true);
+      check();
     });
 
-    it("a scratch that cannot be removed after a typed refusal keeps the refusal", async () => {
-      const { repo, base, candidate } = trees();
-      writeFileSync(join(repo, "f.txt"), "the user's edit\n");
-      let scratch: string | undefined;
-      onSpawn = ({ args, env }) => {
-        const index = env["GIT_INDEX_FILE"];
-        if (index?.includes("claudexor-materialize-")) scratch = dirname(index);
-        if (args.includes("read-tree") && args.includes("-u") && scratch) lock(scratch);
-      };
-      const written = await materializeTree({
-        worktree: repo,
-        from: base,
-        to: candidate,
-        index: "temporary",
-      });
-      expect(written).toMatchObject({
-        ok: false,
-        treeMutated: false,
-        refusal: { code: "delivery_target_changed" },
-      });
-      expect(DENIED).toContain(removalFault(written)?.code);
-      expect(readFileSync(join(repo, "f.txt"), "utf8")).toBe("the user's edit\n");
-    });
+    it.each(["index lock", "user edit"] as const)(
+      "a scratch that cannot be removed keeps the typed refusal (%s)",
+      async (fault) => {
+        const { repo, base, candidate } = trees();
+        writeFileSync(join(repo, "f.txt"), "the user's edit\n");
+        const check = watchScratch(repo, fault);
+        const written = await materializeTree({
+          worktree: repo,
+          from: base,
+          to: candidate,
+          index: "temporary",
+        });
+        expect(written).toMatchObject({
+          ok: false,
+          treeMutated: false,
+          refusal: { code: "delivery_target_changed" },
+        });
+        expect(DENIED).toContain(removalFault(written)?.code);
+        check();
+        if (!written.ok) {
+          expect(written.refusal.message).toMatch(
+            fault === "index lock" ? /index\.lock/ : /f\.txt.*not uptodate/i,
+          );
+        }
+        expect(git(repo, ["write-tree"])).toBe(base);
+        expect(readFileSync(join(repo, "f.txt"), "utf8")).toBe("the user's edit\n");
+      },
+    );
   },
 );
 
@@ -207,62 +242,56 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(readdirSync(pending)).toEqual([]);
     });
 
-    it("control: a saved copy that runs out of space answers space_insufficient and releases its lease", async () => {
-      const { repo, result, pending, root } = leasedProject();
-      const into = join(root, "saved");
-      onSpawn = ({ args }) => {
-        if (args.includes("checkout-index"))
-          return { failWith: "error: unable to write file f.txt: No space left on device" };
-      };
-      const saved = await materializeSavedFiles({
-        repo,
-        projectRoot: repo,
-        result,
-        changedPaths: ["f.txt"],
-        into,
-      });
-      expect(saved).toEqual({
-        written: [],
-        unavailable: [{ path: "f.txt", reason: "space_insufficient" }],
-      });
-      expect(readdirSync(pending)).toEqual([]);
-    });
-
-    it("a saved copy's lease that cannot be released keeps space_insufficient, and its scratch still goes", async () => {
-      const { repo, result, store, pending, root } = leasedProject();
-      const into = join(root, "saved");
-      let scratch: string | undefined;
-      onSpawn = ({ args, env }) => {
-        const gitDir = env["GIT_DIR"];
-        if (gitDir?.includes("claudexor-saved-files-")) scratch = dirname(gitDir);
-        if (args.includes("checkout-index")) {
-          lock(pending);
-          return { failWith: "error: unable to write file f.txt: No space left on device" };
+    it.each(["released", "locked"])(
+      "a saved copy keeps space_insufficient and removes its scratch with its lease %s",
+      async (state) => {
+        const { repo, result, store, pending, root } = leasedProject();
+        const into = join(root, "saved");
+        let scratch: string | undefined;
+        onSpawn = ({ args, env }) => {
+          const gitDir = env["GIT_DIR"];
+          if (
+            gitDir &&
+            args.includes(dirname(gitDir)) &&
+            dirname(dirname(gitDir)) === tmpdir() &&
+            basename(dirname(gitDir)).startsWith("claudexor-saved-files-")
+          ) {
+            scratch = dirname(gitDir);
+            if (!roots.includes(scratch)) roots.push(scratch);
+          }
+          if (args.includes("checkout-index")) {
+            if (state === "locked") lock(pending);
+            return { failWith: "error: unable to write file f.txt: No space left on device" };
+          }
+        };
+        const saved = await materializeSavedFiles({
+          repo,
+          projectRoot: repo,
+          result,
+          changedPaths: ["f.txt"],
+          into,
+        });
+        expect(saved).toEqual({
+          written: [],
+          unavailable: [{ path: "f.txt", reason: "space_insufficient" }],
+        });
+        expect(scratch).toBeDefined();
+        expect(existsSync(scratch!)).toBe(false);
+        if (state === "released") {
+          expect(readdirSync(pending)).toEqual([]);
+          return;
         }
-      };
-      const saved = await materializeSavedFiles({
-        repo,
-        projectRoot: repo,
-        result,
-        changedPaths: ["f.txt"],
-        into,
-      });
-      expect(saved).toEqual({
-        written: [],
-        unavailable: [{ path: "f.txt", reason: "space_insufficient" }],
-      });
-      expect(scratch).toBeDefined();
-      expect(existsSync(scratch!)).toBe(false);
-      // Not released: the record stays and a prune still yields to it.
-      expect(readdirSync(pending)).toHaveLength(1);
-      expect(await pruneObjectStore({ store, graceMs: 0, objectFormat: "sha1" })).toEqual({
-        freedBytes: 0,
-        yielded: true,
-      });
-    });
+        // Not released: the record stays and a prune still yields to it.
+        expect(readdirSync(pending)).toHaveLength(1);
+        expect(await pruneObjectStore({ store, graceMs: 0, objectFormat: "sha1" })).toEqual({
+          freedBytes: 0,
+          yielded: true,
+        });
+      },
+    );
 
     it("a capture whose lease cannot be released keeps its result and still removes its scratch", async () => {
-      const { root } = trees();
+      const root = isolatedRoot();
       const repo = join(root, "work");
       mkdirSync(repo);
       git(repo, ["init", "-q", "-b", "main"]);
@@ -281,7 +310,8 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       mkdirSync(owner);
       writeFileSync(join(repo, "f.txt"), "first\n");
       // The first capture makes the store, so the second leases it.
-      expect((await captureWorkingTreeTransient(repo, "HEAD", [], { owner })).result).toBeTruthy();
+      const first = await captureWorkingTreeTransient(repo, "HEAD", [], { owner });
+      expect(first.result).toBeTruthy();
       const pending = join(objectStorePath(repo), "claudexor", "pending");
       writeFileSync(join(repo, "f.txt"), "second\n");
       let scratch: string | undefined;
@@ -295,6 +325,14 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       const captured = await captureWorkingTreeTransient(repo, "HEAD", [], { owner });
       expect(captured.captureIncomplete).toBe(false);
       expect(captured.result?.candidate_tree).toBeTruthy();
+      expect(captured.result?.candidate_tree).not.toBe(first.result?.candidate_tree);
+      expect(
+        execFileSync(
+          "git",
+          ["-C", objectStorePath(repo), "show", `${captured.result!.candidate_tree}:f.txt`],
+          { env: GIT_ENV, encoding: "utf8" },
+        ),
+      ).toBe("second\n");
       expect(unlock).toContain(pending);
       expect(readdirSync(pending)).toHaveLength(1);
       expect(scratch && existsSync(scratch)).toBe(false);

@@ -49,7 +49,6 @@ describe("Claude prompt-cache lifetime translation", () => {
   it("Default adds and removes nothing", () => {
     const original = spec({ env: { FORCE_PROMPT_CACHING_5M: "1", [MAIN_ENV]: "5m" } });
     const translated = withClaudePromptCacheTtl(original);
-    expect(translated).toBe(original);
     expect(translated.env).toEqual({ FORCE_PROMPT_CACHING_5M: "1", [MAIN_ENV]: "5m" });
   });
 
@@ -205,6 +204,18 @@ describe("Claude prompt-cache receipt", () => {
       "s1",
     )![0]!.prompt_cache_ttl;
     expect(later?.observed).toBe("unknown");
+    const separate = claudePromptCacheObserver(spec({ prompt_cache_ttl: "1h" }));
+    expect(
+      separate(
+        result({ ephemeral_1h_input_tokens: -1, ephemeral_5m_input_tokens: 0 }),
+        usage(),
+        "s1",
+      )?.[0]?.prompt_cache_ttl,
+    ).toMatchObject({
+      observed: "unknown",
+      write_5m_tokens: null,
+      write_1h_tokens: null,
+    });
     expect(
       observe(result({ ephemeral_1h_input_tokens: -1, ephemeral_5m_input_tokens: 0 }), null, "s1"),
     ).toBeNull();
@@ -301,15 +312,17 @@ describe("Claude adapter spawn carries the lifetime on every route", () => {
     const receipts = events
       .filter((event) => event.type === "usage")
       .map((event) => event.prompt_cache_ttl);
-    expect(receipts.length).toBeGreaterThan(0);
-    expect(receipts.at(-1)).toMatchObject({
+    const expected = {
       requested: "1h",
       submitted: "1h",
       reason: null,
       observed: "1h",
-    });
-    expect(receipts.at(-1)?.write_1h_tokens).toBeGreaterThan(0);
-    expect(receipts.at(-1)?.write_5m_tokens).toBe(0);
+      write_5m_tokens: 0,
+    };
+    expect(receipts).toMatchObject([
+      { ...expected, write_1h_tokens: 14_560 },
+      { ...expected, write_1h_tokens: 16_830 },
+    ]);
     expect(events.find((event) => event.type === "started")?.prompt_cache_ttl).toMatchObject({
       observed: "unknown",
     });

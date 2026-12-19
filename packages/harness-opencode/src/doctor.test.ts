@@ -2,24 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   resolveSecret: vi.fn(),
-  runCapture: vi.fn(),
+  resolveSelectedProgramAsync: vi.fn(),
 }));
 
 vi.mock("@claudexor/secrets", () => ({ resolveSecret: mocks.resolveSecret }));
-vi.mock("@claudexor/core", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@claudexor/core")>();
-  return {
-    ...actual,
-    resolveSelectedProgramAsync: async () => {
-      try {
-        const value = await mocks.runCapture();
-        return { versionOutput: value.stdout.trim() };
-      } catch {
-        return { versionOutput: null };
-      }
-    },
-  };
-});
+vi.mock("@claudexor/core", async (original) => ({
+  ...(await original<object>()),
+  resolveSelectedProgramAsync: mocks.resolveSelectedProgramAsync,
+}));
 
 import { createOpenCodeAdapter } from "./index.js";
 
@@ -31,9 +21,9 @@ describe("opencode doctor exact auth-source readiness", () => {
   beforeEach(() => {
     for (const name of KEY_ENV) delete process.env[name];
     mocks.resolveSecret.mockReset().mockReturnValue(null);
-    mocks.runCapture
+    mocks.resolveSelectedProgramAsync
       .mockReset()
-      .mockResolvedValue({ stdout: "opencode 1.2.3\n", stderr: "", code: 0 });
+      .mockResolvedValue({ versionOutput: "opencode 1.2.3" });
   });
 
   afterEach(() => {
@@ -77,30 +67,39 @@ describe("opencode doctor exact auth-source readiness", () => {
     ]);
   });
 
-  it("returns exact unsupported-source evidence without reading any API-key source", async () => {
-    process.env.OPENCODE_API_KEY = `sk-${"x".repeat(48)}`;
+  it.each([true, false])(
+    "returns unsupported-source evidence without consulting keys (ambient key: %s)",
+    async (present) => {
+      if (present) process.env.OPENCODE_API_KEY = `sk-${"x".repeat(48)}`;
+      const read = vi.fn(() => (present ? "fixture-key" : undefined));
+      const report = await createOpenCodeAdapter().doctor({
+        cwd: "/repo",
+        authSource: "native_session",
+        env: {
+          get OPENCODE_API_KEY() {
+            return read();
+          },
+        },
+      });
+      expect(read).not.toHaveBeenCalled();
 
-    const report = await createOpenCodeAdapter().doctor({
-      cwd: "/repo",
-      authSource: "native_session",
-    });
-
-    expect(report.enabled_intents).toEqual([]);
-    expect(report.auth_sources).toEqual([
-      {
-        source: "native_session",
-        availability: "unavailable",
-        verification: "not_run",
-        detail: "opencode does not support native_session",
-      },
-    ]);
-    expect(mocks.resolveSecret).not.toHaveBeenCalled();
-    expect(JSON.stringify(report)).not.toContain("api_key_env");
-  });
+      expect(report.enabled_intents).toEqual([]);
+      expect(report.auth_sources).toEqual([
+        {
+          source: "native_session",
+          availability: "unavailable",
+          verification: "not_run",
+          detail: "opencode does not support native_session",
+        },
+      ]);
+      expect(mocks.resolveSecret).not.toHaveBeenCalled();
+      expect(JSON.stringify(report)).not.toContain("api_key_env");
+    },
+  );
 
   it("preserves exact key availability evidence when the CLI itself is missing", async () => {
     process.env.OPENAI_API_KEY = `sk-${"m".repeat(48)}`;
-    mocks.runCapture.mockRejectedValueOnce(new Error("ENOENT"));
+    mocks.resolveSelectedProgramAsync.mockResolvedValueOnce({ versionOutput: null });
 
     const report = await createOpenCodeAdapter().doctor({
       cwd: "/repo",
@@ -124,10 +123,8 @@ describe("opencode doctor exact auth-source readiness", () => {
   it("redacts secret-like vendor output before it enters doctor evidence", async () => {
     const leakedSecret = `ghp_${"z".repeat(36)}`;
     process.env.OPENCODE_API_KEY = `sk-${"r".repeat(48)}`;
-    mocks.runCapture.mockResolvedValueOnce({
-      stdout: `opencode 1.2.3 ${leakedSecret}\n`,
-      stderr: "",
-      code: 0,
+    mocks.resolveSelectedProgramAsync.mockResolvedValueOnce({
+      versionOutput: `opencode 1.2.3 ${leakedSecret}`,
     });
 
     const report = await createOpenCodeAdapter().doctor({
@@ -143,9 +140,9 @@ describe("opencode doctor exact auth-source readiness", () => {
 describe("opencode manifest access profiles", () => {
   beforeEach(() => {
     mocks.resolveSecret.mockReset().mockReturnValue(null);
-    mocks.runCapture
+    mocks.resolveSelectedProgramAsync
       .mockReset()
-      .mockResolvedValue({ stdout: "opencode 1.2.3\n", stderr: "", code: 0 });
+      .mockResolvedValue({ versionOutput: "opencode 1.2.3" });
   });
 
   it("declares only trusted full and inherit-native", async () => {

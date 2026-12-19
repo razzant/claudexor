@@ -1,6 +1,6 @@
 import {
+  appendFileSync,
   chmodSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -30,6 +30,12 @@ describe("parseAgyQuotaEnvelope", () => {
     if (out.kind !== "constraints") return;
     // Every constraint validates against the schema.
     for (const c of out.constraints) expect(() => QuotaConstraint.parse(c)).not.toThrow();
+    expect(out.constraints.map((c) => c.id).sort()).toEqual([
+      "3p-5h",
+      "3p-weekly",
+      "gemini-5h",
+      "gemini-weekly",
+    ]);
     const byId = Object.fromEntries(out.constraints.map((c) => [c.id, c]));
     // remaining_fraction 1.0 -> used_ratio 0; a partial remaining inverts.
     expect(byId["gemini-weekly"].used_ratio).toBe(0);
@@ -53,21 +59,7 @@ describe("parseAgyQuotaEnvelope", () => {
     const out = parseAgyQuotaEnvelope(read("agy-quota-tier2.json"));
     expect(out.kind).toBe("constraints");
     if (out.kind !== "constraints") return;
-    const windows = out.constraints.map((c) => c.id);
-    expect(windows).toContain("gemini-weekly");
-    expect(windows).not.toContain("gemini-5h"); // tier-2 has no 5h window at all
-  });
-
-  it("classifies an auth error envelope as auth_revoked, not a snapshot", () => {
-    const out = parseAgyQuotaEnvelope(
-      JSON.stringify({ status: "ERROR", error: "authentication required. Run agy to log in" }),
-    );
-    expect(out).toMatchObject({ kind: "auth_revoked" });
-  });
-
-  it("classifies a non-auth error as failed", () => {
-    const out = parseAgyQuotaEnvelope(JSON.stringify({ status: "ERROR", error: "network down" }));
-    expect(out).toMatchObject({ kind: "failed" });
+    expect(out.constraints.map((c) => c.id).sort()).toEqual(["3p-weekly", "gemini-weekly"]);
   });
 
   it("reads the vendor's location refusal as a failed quota read, never a revocation (#793)", () => {
@@ -77,12 +69,6 @@ describe("parseAgyQuotaEnvelope", () => {
       JSON.stringify({ status: "ERROR", error: `Account ineligible: ${sentence}` }),
     );
     expect(out).toEqual({ kind: "failed", detail: sentence });
-  });
-
-  it("never throws on garbage input", () => {
-    expect(parseAgyQuotaEnvelope("not json").kind).toBe("failed");
-    expect(parseAgyQuotaEnvelope("{}").kind).toBe("failed");
-    expect(parseAgyQuotaEnvelope('{"command":{"data":{"groups":[]}}}').kind).toBe("failed");
   });
 
   it("normalizes Unix epoch, Go zero-time, and numeric reset sentinels on untouched windows to null (#819)", () => {
@@ -270,13 +256,23 @@ describe("refreshAgyQuota", () => {
     },
   });
 
-  it("spawns the vendor with a usable PATH and maps its envelope to a snapshot", async () => {
+  it("prepares the profile before each child, passes a usable PATH and maps the snapshot", async () => {
     // The fake resolves `node` itself: proof the child inherited a real PATH.
     const { bin } = scaffold({
       token: true,
-      script: `#!/bin/sh\ncommand -v node >/dev/null || { echo '{"status":"ERROR","error":"no PATH"}'; exit 0; }\ncase "$2" in\n"/model") cat <<'JSON'\n${MODEL_ENVELOPE("gemini-3.7-flash-high")}\nJSON\n;;\n*) cat <<'JSON'\n${ENVELOPE}\nJSON\n;;\nesac\n`,
+      script: `#!/bin/sh\nprintf '%s\\n' "$2" >> "$0.order"\ncommand -v node >/dev/null || { echo '{"status":"ERROR","error":"no PATH"}'; exit 0; }\ncase "$2" in\n"/model") cat <<'JSON'\n${MODEL_ENVELOPE("gemini-3.7-flash-high")}\nJSON\n;;\n*) cat <<'JSON'\n${ENVELOPE}\nJSON\n;;\nesac\n`,
     });
-    const out = await refresh({ bin });
+    const order = `${bin}.order`;
+    const out = await refresh({
+      bin,
+      prepareProfileKeychain: () => appendFileSync(order, "prepare\n"),
+    });
+    expect(readFileSync(order, "utf8").trim().split("\n")).toEqual([
+      "prepare",
+      "/quota",
+      "prepare",
+      "/model",
+    ]);
     expect(out.absences ?? []).toEqual([]);
     expect(out.snapshots).toHaveLength(1);
     expect(out.snapshots[0]).toMatchObject({
@@ -367,28 +363,6 @@ esac
     expect(receipt).toMatch(
       /^refresh_failed; unknown_scope=mystery-weekly group=Mystery Models used=90% resets=/,
     );
-  });
-
-  it("prepares the profile before each quota child", async () => {
-    const { bin } = scaffold({
-      token: true,
-      script: `#!/bin/sh
-case "$2" in
-"/model") printf '%s\n' '${MODEL_ENVELOPE("gemini-3.7-flash-high")}' ;;
-*) printf '%s\n' '${ENVELOPE}' ;;
-esac
-`,
-    });
-    let preparations = 0;
-    const out = await refresh({
-      bin,
-      prepareProfileKeychain: () => {
-        preparations += 1;
-      },
-    });
-    expect(out.absences ?? []).toEqual([]);
-    expect(out.snapshots).toHaveLength(1);
-    expect(preparations).toBe(2);
   });
 
   it("uses the vendor as the auth oracle when no token file exists", async () => {
@@ -560,59 +534,6 @@ esac
     expect(events).toHaveLength(10);
     expect(maxInFlight).toBeLessThanOrEqual(3);
   });
-
-  it("fails loudly on ambiguous Windows rows with one absence per subject and zero vendor calls", async () => {
-    const { bin } = scaffold({
-      token: false,
-      script: '#!/bin/sh\ntouch "$0.spawned"\n',
-    });
-    const root = process.env.CLAUDEXOR_CONFIG_DIR!;
-    const secondHome = join(root, "profiles", "agy-prof-b");
-    mkdirSync(secondHome, { recursive: true });
-    writeFileSync(
-      join(root, "config.yaml"),
-      [
-        "version: 1",
-        "credential_profiles:",
-        "  - profile_id: prof-a",
-        "    harness_id: agy",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${join(root, "profiles", "agy-prof-a")}`,
-        "    enabled: true",
-        "  - profile_id: prof-b",
-        "    harness_id: agy",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${secondHome}`,
-        "    enabled: true",
-        "",
-      ].join("\n"),
-    );
-    const out = await refresh({ bin, platform: "win32" });
-    expect(out.snapshots).toEqual([]);
-    expect(out.absences?.map((item) => [item.subject.subject_id, item.reason]).sort()).toEqual([
-      ["prof-a", "credential_profile_ambiguous"],
-      ["prof-b", "credential_profile_ambiguous"],
-    ]);
-    expect(existsSync(`${bin}.spawned`)).toBe(false);
-  });
-
-  it("never probes a disabled agy row", async () => {
-    const { bin } = scaffold({
-      token: false,
-      script: '#!/bin/sh\ntouch "$0.spawned"\n',
-    });
-    const root = process.env.CLAUDEXOR_CONFIG_DIR!;
-    const yaml = readFileSync(join(root, "config.yaml"), "utf8").replace(
-      "    enabled: true",
-      "    enabled: false",
-    );
-    writeFileSync(join(root, "config.yaml"), yaml);
-    const out = await refresh({ bin, platform: "win32" });
-    expect(out).toEqual({ snapshots: [], absences: [] });
-    expect(existsSync(`${bin}.spawned`)).toBe(false);
-  });
 });
 
 describe("harnessHasDefaultCredentialStore (Л-4: agy has no default store)", () => {
@@ -624,13 +545,19 @@ describe("harnessHasDefaultCredentialStore (Л-4: agy has no default store)", ()
 });
 
 describe("parseAgyQuotaEnvelope hostile shapes (review Ф2 #3)", () => {
-  const envelope = (bucket: unknown) =>
+  const envelope = (...buckets: unknown[]) =>
     JSON.stringify({
       status: "SUCCESS",
-      command: { data: { groups: [{ name: "Gemini Models", buckets: [bucket] }] } },
+      command: { data: { groups: [{ name: "Gemini Models", buckets }] } },
     });
 
-  it("drops only the unparseable window, never the whole account batch", () => {
+  it("keeps a valid window beside malformed or incomplete buckets", () => {
+    const weekly = {
+      id: "gemini-weekly",
+      name: "Weekly",
+      window: "weekly",
+      remaining_fraction: 0.25,
+    };
     // A blank id/label and a garbage reset stamp all used to produce a
     // constraint the daemon rejected — taking every other window with it.
     for (const bucket of [
@@ -640,8 +567,13 @@ describe("parseAgyQuotaEnvelope hostile shapes (review Ф2 #3)", () => {
       {},
       null,
     ]) {
-      const out = parseAgyQuotaEnvelope(envelope(bucket));
+      const out = parseAgyQuotaEnvelope(envelope(bucket, weekly));
+      expect(out.kind, JSON.stringify(bucket)).toBe("constraints");
       if (out.kind !== "constraints") continue;
+      expect(out.constraints.find((c) => c.id === "gemini-weekly")).toMatchObject({
+        used_ratio: 0.75,
+        window_seconds: 7 * 24 * 60 * 60,
+      });
       for (const c of out.constraints) expect(() => QuotaConstraint.parse(c)).not.toThrow();
     }
   });

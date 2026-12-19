@@ -89,6 +89,10 @@ import Testing
         var coordinator = ComposerSubmissionCoordinator()
         let token = coordinator.begin(from: draft)
         let transition = coordinator.classifySelection(from: draft, to: existing)
+        #expect(ComposerCompletionStatus.resolving(
+            current: "New selection status", completion: "Old create failed",
+            ownsCompletion: coordinator.ownsCompletion(token, current: existing)
+        ) == "New selection status")
         let registered = coordinator.registerMaterializedThread(
             "created-later", for: token, current: existing
         )
@@ -124,52 +128,13 @@ import Testing
         let token = coordinator.begin(from: original)
         let transition = coordinator.classifySelection(from: original, to: switched)
         #expect(transition == .explicitSelection)
-        #expect(!coordinator.ownsCompletion(token, current: switched))
-    }
-
-    @Test func delayedCreateFailureCannotReplaceTheNewSelectionStatus() async {
-        let draft = ComposerSelectionContext(
-            locationID: "local", threadID: nil, repoRoot: "/repo"
-        )
-        let switched = ComposerSelectionContext(
-            locationID: "local", threadID: "existing", repoRoot: "/repo"
-        )
-        var coordinator = ComposerSubmissionCoordinator()
-        let token = coordinator.begin(from: draft)
-        var status: String? = "New selection status"
-        await Task.yield()
-        _ = coordinator.classifySelection(from: draft, to: switched)
-        status = ComposerCompletionStatus.resolving(
-            current: status,
-            completion: "Old create failed",
-            ownsCompletion: coordinator.ownsCompletion(token, current: switched)
-        )
-        #expect(status == "New selection status")
-    }
-
-    @Test func delayedSendFailureAndSuccessCannotMutateTheNewSelectionStatus() async {
-        let original = ComposerSelectionContext(
-            locationID: "local", threadID: "one", repoRoot: "/repo"
-        )
-        let switched = ComposerSelectionContext(
-            locationID: "local", threadID: "two", repoRoot: "/repo"
-        )
-        var coordinator = ComposerSubmissionCoordinator()
-        let token = coordinator.begin(from: original)
-        var status: String? = "New selection status"
-        await Task.yield()
-        _ = coordinator.classifySelection(from: original, to: switched)
         let ownsCompletion = coordinator.ownsCompletion(token, current: switched)
-        status = ComposerCompletionStatus.resolving(
-            current: status, completion: "Old send failed",
-            ownsCompletion: ownsCompletion
-        )
-        #expect(status == "New selection status")
-        status = ComposerCompletionStatus.resolving(
-            current: status, completion: nil,
-            ownsCompletion: ownsCompletion
-        )
-        #expect(status == "New selection status")
+        #expect(!ownsCompletion)
+        for completion in ["Old send failed", nil] {
+            #expect(ComposerCompletionStatus.resolving(
+                current: "New selection status", completion: completion, ownsCompletion: ownsCompletion
+            ) == "New selection status")
+        }
     }
 
     @Test func ownedCreateAndSendCompletionsStillPublishStatus() {
@@ -194,6 +159,7 @@ import Testing
         #expect(transition == .sameSelection)
         #expect(coordinator.ownsCompletion(first, current: hydrated))
         coordinator.finish(first)
+        #expect(!coordinator.ownsCompletion(first, current: hydrated))
 
         let resend = coordinator.begin(from: hydrated)
         #expect(coordinator.ownsCompletion(resend, current: hydrated))

@@ -12,11 +12,13 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { ConfigParseError } from "@claudexor/config";
 import { createAccountEvidence, type QuotaRegistry } from "@claudexor/daemon";
 import { clearCodexEffortCache, createCodexAdapter } from "@claudexor/harness-codex";
-import { CredentialProfile } from "@claudexor/schema";
+import { observedUpdate } from "./setup-credential-window.js";
+import { CredentialProfile, type ControlSetupJob } from "@claudexor/schema";
 import { nativeHarnessStateRoot } from "@claudexor/util";
 import { accountObservations } from "./account-observations.js";
 import {
   bustCredentialStatusCaches,
+  setupLoginObserver,
   bustGlobalCredentialStatusCaches,
   bustLoginCredentialState,
 } from "./credential-status-invalidation.js";
@@ -144,17 +146,16 @@ beforeEach(() => {
 describe.skipIf(process.platform === "win32")(
   "a credential change the daemon observes voids the cached Codex catalog (#610)",
   () => {
+    const login = setupLoginObserver({ quota: failingQuota(), accounts }, readiness, () => {});
     it.each([
-      [
-        "a setup-job login window opening or closing, a re-login into the same profile included",
-        () => bustLoginCredentialState(failingQuota, accounts, readiness, "codex"),
-      ],
+      ["a re-login into the same profile", () => login("codex", work.profile_id, true)],
+      ["a login into the default store", () => login("codex", null, true)],
       [
         "another harness's login window, because the clear has no scope",
-        () => bustLoginCredentialState(failingQuota, accounts, readiness, "claude"),
+        () => login("claude", null, true),
       ],
       [
-        "a daemon-observed login lifecycle",
+        "the global credential reset",
         () => bustGlobalCredentialStatusCaches(failingQuota, accounts),
       ],
       [
@@ -222,15 +223,40 @@ describe.skipIf(process.platform === "win32")(
     });
 
     it("a child started inside an open login window keeps no answer past its close", async () => {
+      // The store boundary supplies job facts. The real window observer decides
+      // when the app-server answer has crossed a credential change.
+      let job = {
+        harness: "codex",
+        profileId: work.profile_id,
+        state: "waiting_for_input",
+      } as ControlSetupJob;
+      const update = observedUpdate(
+        { status: () => job, update: (_id, patch) => (job = { ...job, ...patch }) },
+        {
+          onCredentialStateMayHaveChanged: setupLoginObserver(
+            { quota: quota(), accounts },
+            readiness,
+            () => {},
+          ),
+        },
+        () => {},
+      );
+      const epoch = () => accounts.observations.generation("codex", work.profile_id);
+      const before = epoch();
+      update("login", {
+        execution: { permitIssuedAt: new Date().toISOString() } as ControlSetupJob["execution"],
+      });
+      expect(epoch()).not.toBe(before);
       signIn(homeOf(work), "first-account");
-      bustLoginCredentialState(quota, accounts, readiness, "codex");
       holdNextChild(homeOf(work));
       const during = listed(work);
-      await childStarted(homeOf(work));
-      // The vendor login writes the store while that child waits.
-      signIn(homeOf(work), "second-account");
-      bustLoginCredentialState(quota, accounts, readiness, "codex");
-      releaseHeldChild(homeOf(work));
+      try {
+        await childStarted(homeOf(work));
+        signIn(homeOf(work), "second-account");
+        update("login", { state: "cancelled", outcome: { reason: "cancelled_by_user" } });
+      } finally {
+        releaseHeldChild(homeOf(work));
+      }
       expect(await during).toEqual(["first-account"]);
       expect(await listed(work)).toEqual(["second-account"]);
       expect(spawns(homeOf(work))).toBe(2);

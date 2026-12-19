@@ -215,14 +215,11 @@ it("Run Again decodes a production-accepted successor and discloses omitted priv
   expect(ControlRunStartRequest.safeParse(r.response().body.request).success).toBe(true);
 });
 
-it("Exact Retry reconstructs frozen defaults from the accepted owner and retains fresh continuation refusal", async () => {
+it("Exact Retry submits only public inputs and retains fresh continuation refusal", async () => {
   const f = await fixture(),
     source = await f.promote();
-  const { request: original, deferredDefaults } = decodeAcceptedRunStart(source.params);
   vi.mocked(loadConfig).mockReturnValue(config(99));
-  let rebuilt: unknown;
   const enqueue = vi.fn(async (request, options) => {
-    rebuilt = restoreExactRetryDefaults(f.router, request, options.operation);
     return enqueueCommand(
       { request, ...options },
       {
@@ -238,12 +235,14 @@ it("Exact Retry reconstructs frozen defaults from the accepted owner and retains
   const r = responseContext(source, { enqueue, findAccepted: async () => null } as never);
   await handleRunRetryRoute(r.ctx, "POST", `/runs/${source.id}/retry`, req, res);
   expect(enqueue).toHaveBeenCalledTimes(1);
-  expect(rebuilt).toMatchObject({
-    deferredDefaults,
-    prompt: original.prompt,
+  const [submitted, options] = enqueue.mock.calls[0]!;
+  expect(submitted).toMatchObject({
+    prompt: "next",
     retryOf: "run-successor",
     parentRunId: "run-successor",
   });
+  expect(submitted).not.toHaveProperty("deferredDefaults");
+  expect(options.operation).toBe("run.retry");
   expect(r.response()).toMatchObject({ status: 409, body: { code: "continuation_superseded" } });
   expect(f.router.queries.count()).toBe(2);
 });

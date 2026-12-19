@@ -2,8 +2,11 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
+import { createCodexAdapter, defaultNativeCodexHome } from "@claudexor/harness-codex";
+import { SqlPartitionRecovery } from "@claudexor/daemon";
+import { createNativeHomeRetention } from "./native-home-retention.js";
 import { WorkProduct } from "@claudexor/schema";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
@@ -98,21 +101,12 @@ it("retires old runs after completed global journal recovery", async () => {
   const fresh = journalRecovery(oldGlobal, "global-recovery");
   expect(isServedPid(sql.store, fresh.pid)).toBe(true); // recovery finished; global is healthy again
   const status = sql.store.prepare("SELECT status FROM partition WHERE id=?").get(oldGlobal);
-  console.log("PROBE-Q1 old global status after recovery:", JSON.stringify(status));
+  expect(status).toEqual({ status: "quarantined" });
   const after = oldRun(noProject, "old-after-recovery", { kind: "none" });
-  let outcome: unknown;
-  try {
-    const receipt = await runner()({ dry_run: false });
-    outcome = { deleted: receipt.deleted_runs.map((r) => r.run_id), errors: receipt.errors };
-  } catch (error) {
-    outcome = { threw: error instanceof Error ? error.message : String(error) };
-  }
-  console.log("PROBE-Q1 outcome:", JSON.stringify(outcome));
-  console.log(
-    "PROBE-Q1 old run answer still on disk:",
-    existsSync(join(after.finalDir, "answer.md")),
-  );
-  expect(outcome).toEqual({ deleted: ["old-after-recovery"], errors: [] });
+  const receipt = await runner()({ dry_run: false });
+  expect(receipt.deleted_runs.map((r) => r.run_id)).toEqual(["old-after-recovery"]);
+  expect(receipt.errors).toEqual([]);
+  expect(existsSync(join(after.finalDir, "answer.md"))).toBe(false);
 });
 
 it("retires pre- and post-recovery terminal runs after completed project recovery", async () => {
@@ -130,26 +124,9 @@ it("retires pre- and post-recovery terminal runs after completed project recover
   expect(isServedPid(sql.store, fresh.pid)).toBe(true);
   expect(sql.graph.threads.healthyProjectRoots()).toContain(repo);
   const afterRecovery = oldRun(repo, "old-after-recovery", scope);
-  const snapshot = await sql.graph.threads.retentionReferences();
-  console.log(
-    "PROBE-Q2 protectedProjectRoots:",
-    JSON.stringify([...snapshot.protectedProjectRoots]),
-  );
-  snapshot.close?.();
   const receipt = await runner()({ dry_run: false });
-  console.log(
-    "PROBE-Q2 receipt:",
-    JSON.stringify({
-      deleted: receipt.deleted_runs.map((r) => r.run_id),
-      kept: receipt.kept,
-      errors: receipt.errors,
-    }),
-  );
-  console.log(
-    "PROBE-Q2 answers on disk:",
-    existsSync(join(beforeRecovery.finalDir, "answer.md")),
-    existsSync(join(afterRecovery.finalDir, "answer.md")),
-  );
+  expect(existsSync(join(beforeRecovery.finalDir, "answer.md"))).toBe(false);
+  expect(existsSync(join(afterRecovery.finalDir, "answer.md"))).toBe(false);
   expect(receipt.deleted_runs.map((r) => r.run_id).sort()).toEqual([
     "old-after-recovery",
     "old-before-recovery",
@@ -180,20 +157,18 @@ it("ignores malformed quarantined references while retiring unrelated old runs",
   journalRecovery(pid, "corrupt-project-recovery");
   // An unrelated old orphan-free no-project run elsewhere.
   const other = oldRun(noProjectRepoRoot(), "unrelated-old", { kind: "none" });
-  let outcome: unknown;
-  try {
-    const receipt = await runner()({ dry_run: false });
-    outcome = { deleted: receipt.deleted_runs.map((r) => r.run_id), errors: receipt.errors };
-  } catch (error) {
-    outcome = { threw: (error instanceof Error ? error.message : String(error)).slice(0, 160) };
-  }
-  console.log(
-    "PROBE-Q3 outcome:",
-    JSON.stringify(outcome),
-    "unrelated answer on disk:",
-    existsSync(join(other.finalDir, "answer.md")),
-  );
-  expect(outcome).toEqual({ deleted: ["unrelated-old"], errors: [] });
+  const receipt = await runner()({ dry_run: false });
+  expect(receipt.deleted_runs.map((r) => r.run_id)).toEqual(["unrelated-old"]);
+  expect(receipt.errors).toEqual([]);
+  expect(existsSync(join(other.finalDir, "answer.md"))).toBe(false);
+  expect(
+    sql.store
+      .prepare("SELECT pid,CAST(body AS TEXT) AS body FROM thread WHERE id='th-corrupt'")
+      .get(),
+  ).toEqual({
+    pid,
+    body: '{"id":"th-corrupt","state":"active"}',
+  });
 });
 
 it.each(["recovery_required", "repairing"])(
@@ -223,9 +198,17 @@ it.each(["recovery_required", "repairing"])(
       clientId: "fixture",
     }).project;
     const paths = oldRun(repo, "pending-project-old", { kind: "project", root: repo });
+    const preview = await runner()({ dry_run: true });
+    expect(preview.examined_runs).toBe(1);
+    expect(preview.deleted_runs.map((row) => row.run_id)).toEqual(["pending-project-old"]);
+    expect(existsSync(join(paths.finalDir, "answer.md"))).toBe(true);
     oldRun(noProjectRepoRoot(), "unrelated-old", { kind: "none" });
     const pid = sql.graph.projects.partition(project.id)!.pid;
     sql.store.transaction(() => setGenerationStatusInTx(sql.store, pid, status));
+    const pending = await runner()({ dry_run: true });
+    expect(pending.examined_runs).toBe(0);
+    expect(pending.deleted_runs).toEqual([]);
+    expect(pending.holds).toContainEqual(expect.objectContaining({ class: "recovery_pending" }));
     const receipt = await runner()({ dry_run: false });
     expect(receipt.deleted_runs).toEqual([]);
     expect(receipt.errors.join("\n")).toContain("all namespaces kept:");
@@ -271,4 +254,174 @@ it("holds a pending owner's cross-project source at default policy, then release
   journalRecovery(pid, "foreign-owner-recovery");
   const released = await runner()({ dry_run: false });
   expect(released.deleted_runs.map((run) => run.run_id)).toEqual(["foreign-source"]);
+});
+
+it.each([
+  ["delivery", "project"],
+  ["product", "project"],
+  ["delivery", "global"],
+  ["product", "global"],
+  ["pending-child", "global"],
+])("ignores a hidden %s after completed %s recovery and SQL reopen", async (kind, owner) => {
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  const project = sql.graph.projects.register({
+    root: repo,
+    idempotencyKey: "repo",
+    clientId: "fixture",
+  }).project;
+  const scope = { kind: "project", root: repo };
+  if (kind === "delivery")
+    sql.graph.commands.beginDelivery(
+      { mode: "agent", prompt: "apply", scope },
+      {
+        key: "apply-1",
+        client: "fixture",
+        operation: "run.apply",
+        request: { runId: "some-run" },
+      },
+    );
+  else if (kind === "product") {
+    const commands = sql.graph.commands.forRequest({ scope });
+    commands.accept({
+      id: "abandoned",
+      params: { mode: "ask", prompt: "continue", scope },
+      idempotencyKey: "abandoned",
+      clientId: "fixture",
+    });
+    commands.update("abandoned", { state: "running" });
+  }
+  const pid = sql.graph.projects.partition(project.id)!.pid;
+  if (kind === "pending-child")
+    sql.store.transaction(() => setGenerationStatusInTx(sql.store, pid, "recovery_required"));
+  if (owner === "global") {
+    const globalPid = globalGeneration(sql.store)!.pid;
+    sql.store.transaction(() => setGenerationStatusInTx(sql.store, globalPid, "recovery_required"));
+    const recovery = new SqlPartitionRecovery(
+      sql.store,
+      sql.graph.blobs,
+      sql.graph.maintenance,
+      "global",
+      { projections: () => [] },
+    );
+    recovery.quarantineAndStartFresh({
+      confirmation: "quarantine_and_start_fresh",
+      expectedFingerprint: recovery.inspect().fingerprint,
+      idempotencyKey: "global-recovery",
+    });
+  } else journalRecovery(pid, "project-recovery");
+  await sql.close();
+  sql = await sqlFixture(join(root, "sql"));
+  await sql.graph.recoverAfterStartup();
+  // Startup settles served generations only. Hidden rows still exist.
+  expect(isServedPid(sql.store, pid)).toBe(false);
+  if (kind === "pending-child") {
+    expect(sql.store.prepare("SELECT status FROM partition WHERE id=?").get(pid)).toEqual({
+      status: "recovery_required",
+    });
+  } else {
+    expect(
+      sql.store.prepare("SELECT state,live FROM command WHERE pid=? AND kind=?").all(pid, kind),
+    ).toEqual([{ state: "running", live: 0 }]);
+  }
+  const paths = oldRun(noProjectRepoRoot(), "unrelated-old", { kind: "none" });
+  const receipt = await runner()({ dry_run: false });
+  expect(receipt.deleted_runs.map((row) => row.run_id)).toEqual(["unrelated-old"]);
+  expect(receipt.errors).toEqual([]);
+  expect(existsSync(join(paths.finalDir, "answer.md"))).toBe(false);
+  const proof = await sql.graph.threads.retentionReferences();
+  try {
+    expect(proof.hasActiveCommands!()).toBe(false);
+    expect(proof.nativeCurrent!()).toBe(true);
+  } finally {
+    proof.close?.();
+  }
+  let pruneCalls = 0;
+  const native = createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => false,
+    profiles: () => [],
+    registry: () =>
+      new Map([
+        [
+          "codex",
+          {
+            nativeHomeLifetime: {
+              status: "managed",
+              preserves: "fixture",
+              home: () => join(root, "engine", "native"),
+              prune: async () => {
+                pruneCalls++;
+                return {
+                  deleted_files: [],
+                  errors: [],
+                  freed_bytes: 0,
+                  kept_referenced: 0,
+                  kept_recent: 0,
+                  kept_unknown: 0,
+                  truncated: false,
+                };
+              },
+            },
+          },
+        ],
+      ]) as never,
+  });
+  const nativeReceipt = await native({
+    dryRun: false,
+    olderThan: Date.now(),
+    ignoredRunIds: new Set(),
+    ignoredThreadIds: new Set(),
+  });
+  expect(nativeReceipt.errors).toEqual([]);
+  expect(pruneCalls).toBe(1);
+});
+
+it("resumes native pruning after pending project recovery completes", async () => {
+  const home = defaultNativeCodexHome();
+  expect(home).toBe(join(root, "engine", "native", "codex"));
+  mkdirSync(home, { recursive: true });
+  const adapter = createCodexAdapter();
+  const lifetime = adapter.nativeHomeLifetime!;
+  if (lifetime.status !== "managed") throw new Error("missing native owner");
+  const prune = vi.fn(lifetime.prune);
+  adapter.nativeHomeLifetime = { ...lifetime, prune };
+  const native = createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => false,
+    registry: () => new Map([["codex", adapter]]),
+    profiles: () => [],
+  });
+  const request = {
+    dryRun: false,
+    olderThan: Date.now(),
+    ignoredRunIds: new Set<string>(),
+    ignoredThreadIds: new Set<string>(),
+  };
+  expect((await native(request)).errors).toEqual([]);
+  expect(prune).toHaveBeenCalledTimes(1);
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  const project = sql.graph.projects.register({
+    root: repo,
+    idempotencyKey: "r",
+    clientId: "f",
+  }).project;
+  const pid = sql.graph.projects.partition(project.id)!.pid;
+  sql.store.transaction(() => setGenerationStatusInTx(sql.store, pid, "recovery_required"));
+  const pending = await native(request);
+  expect(prune).toHaveBeenCalledTimes(1);
+  expect(pending.errors.join("\n")).toContain("awaits journal recovery");
+  expect(pending.errors.join("\n")).toContain(`(${pid}, recovery_required)`);
+  quarantineGeneration(sql.store, sql.graph.blobs, {
+    oldPid: pid,
+    keyDigest: "k",
+    requestDigest: "k",
+    operationId: "o",
+    payload: { operationId: "o" },
+  });
+  const afterRecovery = await native(request);
+  expect(prune).toHaveBeenCalledTimes(2);
+  expect(afterRecovery.errors).toEqual([]);
+  expect(afterRecovery.reports[0]).toMatchObject({ home, status: "checked" });
 });

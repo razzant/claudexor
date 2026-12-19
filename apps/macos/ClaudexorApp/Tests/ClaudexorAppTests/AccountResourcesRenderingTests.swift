@@ -105,6 +105,15 @@ struct AccountResourcesRenderingTests {
                 #expect(host.frame.width == 400 && host.frame.height == height)
                 #expect(!window.isVisible && !window.isKeyWindow)
                 #expect(rootEnabled == true)
+                if scenario == "unconfirmed" || scenario == "applied-readback-failed" {
+                    let labels = hostedAccessibilityText(host)
+                    #expect(labels.contains("Retry refresh"), "\(filename)")
+                    #expect(labels.contains("Check result") == (scenario == "unconfirmed"), "\(filename)")
+                    #expect(labels.contains("Reset applied") == (scenario == "applied-readback-failed"), "\(filename)")
+                } else if scenario == "disabled" {
+                    let labels = hostedAccessibilityText(host)
+                    #expect(labels.contains { $0.hasPrefix("Excluded from routing.") }, "\(filename)")
+                }
                 if scenario.hasSuffix("full-details") {
                     let nodes = accessibilityNodes(host)
                     // Unshown SwiftUI hosts omit button AX actions. Record the
@@ -149,15 +158,19 @@ struct AccountResourcesRenderingTests {
         let codexQuota = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(#"""
         {"snapshots":[{"subject":{"harness":"codex","credential_route":"local_session","subject_id":"work","plan_label":"Pro"},"constraints":[{"id":"five_hour","label":"5-hour session","used_ratio":1,"resets_at":"2026-12-15T04:00:00Z"}],"source":"codex_app_server","observed_at":"2026-12-15T00:00:00Z","freshness":"fresh"}],"resources":[{"target":{"harness":"codex","profile_id":"work"},"balances":{"value":[{"id":"credits","label":"Credits","amount":"24","unit":"credits","currency":null,"decimal_places":0,"has_balance":true,"unlimited":false}],"source":"codex_app_server","observed_at":"2026-12-15T00:00:00Z","freshness":"fresh","last_attempt_at":"2026-12-15T00:00:00Z","last_error":null},"spending":\#(creditAbsentFacet),"resets":\#(creditAbsentFacet),"diagnostics":\#(creditAbsentFacet)}]}
         """#.utf8))
-        let modes = [
-            ("off", AccountCreditFixture.native()),
-            ("allowed", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: nil, eligible: true)),
-            ("positive-balance-unavailable", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: "credits_unavailable")),
-            ("previous-payer", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: "payer_changed")),
-            ("unknown-payer", AccountCreditFixture.unknownPayer),
-            ("provider-managed", AccountCreditFixture.providerManaged),
+        let modes: [(String, String, String, String?)] = [
+            ("off", AccountCreditFixture.native(), "Credits off", "Allow credits"),
+            ("allowed", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: nil, eligible: true),
+             "Available after included usage", "Revoke credits"),
+            ("positive-balance-unavailable", AccountCreditFixture.native(
+                revision: "on-alpha", enabled: true, reason: "credits_unavailable"),
+             "The conditions for using credits are not met", "Revoke credits"),
+            ("previous-payer", AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: "payer_changed"),
+             "This permission cannot be used for the current sign-in", "Revoke credits"),
+            ("unknown-payer", AccountCreditFixture.unknownPayer, "The current payer has not been confirmed", nil),
+            ("provider-managed", AccountCreditFixture.providerManaged, "Extra usage is managed by the provider", nil),
         ]
-        for (name, wire) in modes {
+        for (name, wire, explanation, action) in modes {
             let credit = try AccountCreditFixture.row(wire)
             let quota = credit.mode == .providerManaged ? claudeQuota : codexQuota
             let snapshot = try #require(quota.resources?.first)
@@ -197,6 +210,13 @@ struct AccountResourcesRenderingTests {
                 let png = try #require(bitmap.representation(using: .png, properties: [:]))
                 #expect(bitmap.pixelsWide >= 400 && !png.isEmpty)
                 #expect(!window.isVisible && !window.isKeyWindow)
+                let labels = hostedAccessibilityText(host)
+                let sample = "\(name)-\(theme)"
+                #expect(labels.contains("After included usage"), "\(sample)")
+                #expect(labels.contains { $0.hasPrefix(explanation) }, "\(sample)")
+                let actions = labels.filter { $0.hasPrefix("Allow credits for ") || $0.hasPrefix("Revoke credits for ") }
+                #expect(Set(actions) == Set(action.map { ["\($0) for \(row.displayName)"] } ?? []), "\(sample)")
+                #expect(labels.contains("Open Claude usage settings") == (name == "provider-managed"), "\(sample)")
                 if let root = ProcessInfo.processInfo.environment["CX_RESOURCE_RENDER_OUTPUT"] {
                     let dir = URL(fileURLWithPath: root, isDirectory: true)
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

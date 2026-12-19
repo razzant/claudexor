@@ -60,33 +60,36 @@ const FENCE: WorkReportEnvelopeMode = {
 };
 
 describe("resolveWorkReportEnvelope (D-16 spec-build decision)", () => {
-  it("wraps a caller schema on a constrained final_message route", () => {
-    const { outputSchema, mode } = resolveWorkReportEnvelope({
-      transport: "constrained",
-      channel: "final_message",
-      supportsJsonSchemaOutput: true,
-      interactive: false,
-      callerSchema: { type: "object", properties: { x: { type: "string" } } },
-    });
-    expect(mode).toEqual({
-      active: true,
-      source: "constrained",
-      hasCallerSchema: true,
-      channel: "constrained_json",
-      instruction: null,
-    });
-    expect(outputSchema).toMatchObject({
-      type: "object",
-      required: ["work_report", "output"],
-      additionalProperties: false,
-    });
-    // The output half is the strictified caller schema, nested (still the
-    // conformance authority for the caller lives on the contract, not here).
-    expect((outputSchema?.["properties"] as Record<string, unknown>)["output"]).toMatchObject({
-      type: "object",
-      additionalProperties: false,
-    });
-  });
+  it.each([
+    { channel: "final_message", withField: true },
+    { channel: "side_tool", withField: true },
+    { channel: "side_tool", withField: false },
+  ] as const)(
+    "wraps a caller schema on $channel (optional field: $withField)",
+    ({ channel, withField }) => {
+      const { outputSchema, mode } = resolveWorkReportEnvelope({
+        transport: "constrained",
+        channel,
+        supportsJsonSchemaOutput: true,
+        interactive: false,
+        callerSchema: { type: "object", properties: withField ? { x: { type: "string" } } : {} },
+      });
+      expect(mode).toEqual(ACTIVE_SCHEMA);
+      expect(outputSchema).toMatchObject({
+        type: "object",
+        required: ["work_report", "output"],
+        additionalProperties: false,
+        properties: {
+          output: {
+            type: "object",
+            additionalProperties: false,
+            properties: withField ? { x: { type: ["string", "null"] } } : {},
+            required: withField ? ["x"] : [],
+          },
+        },
+      });
+    },
+  );
 
   it("wraps the markdown as output:string on a no-caller final_message route", () => {
     const { outputSchema, mode } = resolveWorkReportEnvelope({
@@ -117,17 +120,6 @@ describe("resolveWorkReportEnvelope (D-16 spec-build decision)", () => {
     // message stays the deliverable.
     expect(outputSchema?.["required"]).toEqual(["work_report"]);
     expect(outputSchema?.["properties"]).not.toHaveProperty("output");
-  });
-
-  it("activates side_tool WITH a caller schema (claude enveloped answer)", () => {
-    const { mode } = resolveWorkReportEnvelope({
-      transport: "constrained",
-      channel: "side_tool",
-      supportsJsonSchemaOutput: true,
-      interactive: false,
-      callerSchema: { type: "object", properties: {} },
-    });
-    expect(mode.active).toBe(true);
   });
 
   it("discloses unsupported for a claude interactive stream-json lane", () => {
@@ -265,6 +257,7 @@ describe("unwrapWorkReportEnvelope", () => {
     const r = unwrapWorkReportEnvelope("not json at all", ACTIVE);
     expect(r.contractViolation).toMatch(/not the JSON work_report envelope/);
     expect(r.workReport).toBeNull();
+    expect(r.unverified).toBeUndefined();
   });
 
   it("keeps required_inputs locator+description exactly as the model wrote them (INV-146)", () => {
@@ -295,11 +288,14 @@ describe("unwrapWorkReportEnvelope", () => {
     });
   });
 
-  it("flags a missing/malformed work_report as a contract violation", () => {
-    const text = JSON.stringify({ output: "x", work_report: { state: "bogus" } });
-    const r = unwrapWorkReportEnvelope(text, ACTIVE);
-    expect(r.contractViolation).toMatch(/work_report missing or malformed/);
-  });
+  it.each([{ output: "x" }, { output: "x", work_report: { state: "bogus" } }])(
+    "rejects a missing or malformed native report %j",
+    (envelope) => {
+      const result = unwrapWorkReportEnvelope(JSON.stringify(envelope), ACTIVE);
+      expect(result.contractViolation).toMatch(/work_report missing or malformed/);
+      expect(result.unverified).toBeUndefined();
+    },
+  );
 
   it("enforces completed ⇒ no required_inputs (finalizer, not Zod)", () => {
     const bad = {
@@ -334,6 +330,7 @@ describe("unwrapWorkReportEnvelope", () => {
       const result = unwrapWorkReportEnvelope(raw, ACTIVE);
       expect(result.contractViolation).not.toBeNull();
       expect(result.reportProblem).toBeUndefined();
+      expect(result.unverified).toBeUndefined();
     }
   });
 
@@ -383,6 +380,7 @@ describe("unwrapWorkReportEnvelope", () => {
     expect(r.contractViolation).toMatch(/StructuredOutput tool did not carry a work_report/);
     // The markdown deliverable is still preserved for inspection.
     expect(r.deliverable).toBe("# answer");
+    expect(r.unverified).toBeUndefined();
   });
 
   it("side_tool: a malformed tool report is a typed contract violation", () => {
@@ -390,12 +388,13 @@ describe("unwrapWorkReportEnvelope", () => {
       sideToolReport: { state: "bogus" },
     });
     expect(r.contractViolation).toMatch(/work_report missing or malformed/);
+    expect(r.unverified).toBeUndefined();
   });
 
   // D-16c instructed_fence (cursor): the LAST fenced JSON block is metadata;
   // the complete Markdown before it is the canonical deliverable.
   it("instructed_fence: preserves rich Markdown and treats the last fence as metadata", () => {
-    const answer = [
+    const body = [
       "# Plan",
       "",
       "## Steps",
@@ -411,12 +410,11 @@ describe("unwrapWorkReportEnvelope", () => {
       "",
       "## Open Questions",
       "- [single] Which rollout? :: staged :: immediate",
-      "```json",
-      JSON.stringify({ work_report: completed }),
-      "```",
     ].join("\n");
+    const answer = body + "\n" + fenceEnvelope({ work_report: completed });
     const r = unwrapWorkReportEnvelope(answer, FENCE);
-    expect(r.deliverable).toBe(answer.slice(0, answer.lastIndexOf("```json")).trimEnd());
+    expect(r.deliverable).toBe(body);
+    expect(r.unverified).toBeUndefined();
     expect(r.workReport).toEqual(completed);
     expect(r.source).toBe("validated");
     expect(r.contractViolation).toBeNull();
@@ -549,29 +547,6 @@ describe("unwrapWorkReportEnvelope", () => {
     expect(emptyNeedsInput.reportProblem).toBeUndefined();
   });
 
-  it("instructed_fence: a VALID footer keeps the full contract (no unverified marker)", () => {
-    const r = unwrapWorkReportEnvelope(
-      ["# Done", fenceEnvelope({ work_report: completed })].join("\n"),
-      FENCE,
-    );
-    expect(r.unverified).toBeUndefined();
-    expect(r.workReport).toEqual(completed);
-    expect(r.deliverable).toBe("# Done");
-  });
-
-  it("the native channels stay strict: no unverified marker, a violation instead", () => {
-    for (const r of [
-      unwrapWorkReportEnvelope("just prose", ACTIVE),
-      unwrapWorkReportEnvelope("[]", ACTIVE),
-      unwrapWorkReportEnvelope(JSON.stringify({ output: "x" }), ACTIVE),
-      unwrapWorkReportEnvelope("# answer", SIDE_TOOL, {}),
-      unwrapWorkReportEnvelope("# answer", SIDE_TOOL, { sideToolReport: { state: "bogus" } }),
-    ]) {
-      expect(r.contractViolation).not.toBeNull();
-      expect(r.unverified).toBeUndefined();
-    }
-  });
-
   it("instructed_fence: a needs_input envelope carries required_inputs", () => {
     const answer = "```json\n" + JSON.stringify({ work_report: needsInput }) + "\n```";
     const r = unwrapWorkReportEnvelope(answer, FENCE);
@@ -590,10 +565,18 @@ describe("finalizeAttempt (the unified finalizer matrix)", () => {
     interruption: null as AttemptInterruption | null,
   };
 
-  it("clean completed report ⇒ completed work_state, no reason", () => {
-    const r = finalizeAttempt({ ...base, workReport: completed, workReportSource: "constrained" });
+  it.each([
+    { source: "constrained", marker: undefined },
+    { source: "validated", marker: { reason: "footer_missing", detail: "stale" } },
+  ] as const)("keeps completed $source work free of stale warnings", ({ source, marker }) => {
+    const r = finalizeAttempt({
+      ...base,
+      workReport: completed,
+      workReportSource: source,
+      ...(marker ? { workReportUnverified: marker } : {}),
+    });
     expect(r.outcomeClass).toBe("clean");
-    expect(r.workState).toEqual({ state: "completed", source: "constrained" });
+    expect(r.workState).toEqual({ state: "completed", source });
     expect(r.reason).toBeNull();
     expect(r.harnessErrored).toBe(false);
   });
@@ -632,11 +615,13 @@ describe("finalizeAttempt (the unified finalizer matrix)", () => {
       ...base,
       workReportViolation: "final answer is not the JSON work_report envelope",
       workReportSource: "constrained",
+      workReportUnverified: null,
     });
     expect(r.outcomeClass).toBe("contract_failure");
     expect(r.reason).toBe("work_report_contract");
     expect(r.harnessErrored).toBe(true);
     expect(r.deliverablePresent).toBe(false);
+    expect(r.workState).toEqual({ state: "unverified", source: "constrained" });
   });
 
   it("terminal context exhaustion with no completed report ⇒ interrupted", () => {
@@ -695,24 +680,6 @@ describe("finalizeAttempt (the unified finalizer matrix)", () => {
       source: "validated",
       unverified_reason: "footer_missing",
     });
-  });
-
-  it("a valid report outranks a stale unverified marker; a native violation still fails", () => {
-    const completedRun = finalizeAttempt({
-      ...base,
-      workReport: completed,
-      workReportSource: "validated",
-      workReportUnverified: { reason: "footer_missing", detail: "stale" },
-    });
-    expect(completedRun.workState).toEqual({ state: "completed", source: "validated" });
-    const strict = finalizeAttempt({
-      ...base,
-      workReportSource: "constrained",
-      workReportViolation: "final answer is not the JSON work_report envelope",
-      workReportUnverified: null,
-    });
-    expect(strict.outcomeClass).toBe("contract_failure");
-    expect(strict.workState).toEqual({ state: "unverified", source: "constrained" });
   });
 
   it("a completed claim NEVER invents deliverable evidence", () => {

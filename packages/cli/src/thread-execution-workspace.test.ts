@@ -5,7 +5,6 @@ import { SCHEMA_VERSION, Thread as ThreadSchema, type Thread } from "@claudexor/
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   resolveThreadExecutionWorkspace,
-  threadExecutionRequiresWorktree,
   threadRunStartRequiresGit,
   type ThreadWorkspaceAuthority,
 } from "./thread-execution-workspace.js";
@@ -121,7 +120,7 @@ describe("resolveThreadExecutionWorkspace", () => {
     expect(ensureWorktree).not.toHaveBeenCalled();
   });
 
-  it("does not promote or spawn when isolated-worktree creation fails", async () => {
+  it("reports isolated-worktree creation failure without recording a promotion", async () => {
     const threads = authority(thread());
     const ensureWorktree = vi.fn(async () => {
       throw new Error("worktree creation failed");
@@ -193,7 +192,20 @@ describe("resolveThreadExecutionWorkspace", () => {
   it.each(["ask", "plan"] as const)(
     "reads the stable repo for an isolated %s turn that has no materialized worktree",
     async (mode) => {
-      const threads = authority(thread("isolated"));
+      const isolated = thread("isolated");
+      const threads = authority(isolated);
+      expect(
+        threadRunStartRequiresGit(
+          {
+            prompt: "read",
+            mode,
+            scope: { kind: "project", root: "/repo", context: "auto", ephemeral: false },
+            execution: { isolation: "envelope", delegated: false },
+          },
+          isolated,
+          [],
+        ),
+      ).toBe(false);
       const ensureWorktree = vi.fn();
       await expect(
         resolveThreadExecutionWorkspace({
@@ -344,70 +356,6 @@ describe("thread workspace Git admission", () => {
     untilClean: true,
     execution: { isolation: "live" as const, delegated: false },
   };
-
-  it("uses the same worktree predicate for isolated and protected-path turns", () => {
-    const isolated = thread("isolated");
-    const inPlace = thread("in_place");
-    expect(
-      threadExecutionRequiresWorktree({
-        thread: isolated,
-        mode: "agent",
-        protectedPaths: [],
-      }),
-    ).toBe(true);
-    expect(threadRunStartRequiresGit(liveConvergence, isolated, [])).toBe(true);
-
-    expect(
-      threadExecutionRequiresWorktree({
-        thread: inPlace,
-        mode: "agent",
-        protectedPaths: ["protected/**"],
-      }),
-    ).toBe(true);
-    expect(threadRunStartRequiresGit(liveConvergence, inPlace, ["protected/**"])).toBe(true);
-  });
-
-  it("preserves the implemented non-Git live convergence path", () => {
-    const inPlace = thread("in_place");
-    expect(
-      threadExecutionRequiresWorktree({
-        thread: inPlace,
-        mode: "agent",
-        protectedPaths: [],
-      }),
-    ).toBe(false);
-    expect(threadRunStartRequiresGit(liveConvergence, inPlace, [])).toBe(false);
-  });
-
-  it("never promotes a read-only turn solely because protected paths exist", () => {
-    const inPlace = thread("in_place");
-    expect(
-      threadExecutionRequiresWorktree({
-        thread: inPlace,
-        mode: "plan",
-        protectedPaths: ["protected/**"],
-      }),
-    ).toBe(false);
-  });
-
-  it.each(["ask", "plan"] as const)("does not require Git for an isolated %s turn", (mode) => {
-    const isolated = thread("isolated");
-    const request = {
-      prompt: "read",
-      mode,
-      scope: {
-        kind: "project" as const,
-        root: "/repo",
-        context: "auto" as const,
-        ephemeral: false,
-      },
-      execution: { isolation: "envelope" as const, delegated: false },
-    };
-    expect(threadExecutionRequiresWorktree({ thread: isolated, mode, protectedPaths: [] })).toBe(
-      false,
-    );
-    expect(threadRunStartRequiresGit(request, isolated, [])).toBe(false);
-  });
 
   it("does not promote an explicit readonly agent turn for protected paths", async () => {
     const inPlace = thread("in_place");

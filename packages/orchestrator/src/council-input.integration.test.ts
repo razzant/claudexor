@@ -177,6 +177,20 @@ async function runCouncil(members: Member[], extra: Partial<RunInput> = {}) {
   };
 }
 
+function expectPlanGuidance(prompt: string) {
+  expect(prompt).toContain(PLAN_WORK_REPORT_GUIDANCE);
+  expect(prompt).toContain("completion means preparing this assigned draft or unified plan");
+  expect(prompt).toContain("required_inputs lists only real inputs");
+}
+
+function expectUnverifiedDraft(prompt: string, runDir: string, planner: string, attempt: string) {
+  const path = join(runDir, "council", `draft-${planner}.md`);
+  const evidence = join(runDir, "attempts", attempt, "council-input.yaml");
+  expect(prompt).toContain(
+    `${planner} (UNVERIFIED): ${path}\n  Attempt evidence: ${evidence}\n  Original error: ${originalError}`,
+  );
+}
+
 describe("Council retains contradictory input through real planner attempts (#214)", () => {
   it("keeps successful drafts while projecting the merge attempt's typed input refusal", async () => {
     const refusal: HarnessRequestRefusal = {
@@ -259,11 +273,16 @@ describe("Council retains contradictory input through real planner attempts (#21
         meta: { planners: 2 },
       });
       expect(run.calls).toHaveLength(3);
-      expect(run.calls.every((call) => call.prompt.includes(PLAN_WORK_REPORT_GUIDANCE))).toBe(true);
-      const mergeCall = run.calls.find((call) => call.intent === "synthesize");
-      expect(mergeCall?.prompt).toContain("planner-1 (UNVERIFIED)");
-      expect(mergeCall?.prompt).toContain("attempts/p01/council-input.yaml");
-      expect(mergeCall?.prompt).not.toContain(draft);
+      for (const call of run.calls) expectPlanGuidance(call.prompt);
+      const prompt = run.calls.find((call) => call.intent === "synthesize")!.prompt;
+      expectUnverifiedDraft(prompt, run.result.runDir, "planner-1", "p01");
+      expect(prompt).toContain(
+        `planner-2 (ordinary): ${join(run.result.runDir, "council/draft-planner-2.md")}`,
+      );
+      expect(prompt).toContain("Prepare the current plan");
+      expect(prompt).toContain("## Open Questions");
+      expect(prompt).toContain("[single]");
+      expect(prompt).not.toContain(draft);
       expect(run.text("final/summary.md")).toContain(
         "1 contract-accepted draft(s), 1 unverified draft(s)",
       );
@@ -348,7 +367,10 @@ describe("Council retains contradictory input through real planner attempts (#21
       mergedBy: "planner-1",
       members: [{ status: "failed" }, { status: "failed" }],
     });
-    expect(run.calls.filter((c) => c.intent === "synthesize")).toHaveLength(1);
+    const merges = run.calls.filter((c) => c.intent === "synthesize");
+    expect(merges).toHaveLength(1);
+    expectUnverifiedDraft(merges[0]!.prompt, run.result.runDir, "planner-1", "p01");
+    expectUnverifiedDraft(merges[0]!.prompt, run.result.runDir, "planner-2", "p02");
     expect(run.events.some((e) => e.type === "council.draft")).toBe(false);
     expect(run.facts.participants.planners).toBe(2);
     expect(run.facts.participants.attempts.map((a) => a.status)).toEqual([
@@ -363,9 +385,10 @@ describe("Council retains contradictory input through real planner attempts (#21
     const output = `${draft}\n${"Detailed repository analysis stays available.\n".repeat(12_000)}FINAL SOURCE LINE\n`;
     const run = await runCouncil([{ draft: { report: contradiction, output } }]);
     expect(run.text("council/draft-planner-1.md")).toBe(output);
-    expect(run.calls.find((call) => call.intent === "synthesize")?.prompt).not.toContain(
-      "FINAL SOURCE LINE",
-    );
+    const prompt = run.calls.find((call) => call.intent === "synthesize")!.prompt;
+    expect(prompt).toContain(join(run.result.runDir, "council/draft-planner-1.md"));
+    expect(prompt).not.toContain("Detailed repository analysis stays available.");
+    expect(prompt).not.toContain("FINAL SOURCE LINE");
     expect(run.read("attempts/p01/council-input.yaml")).not.toHaveProperty("text");
   });
 
@@ -406,14 +429,18 @@ describe("Council retains contradictory input through real planner attempts (#21
     "preserves genuine %s inputs and the final merger veto",
     async (state) => {
       const report = { ...contradiction, state };
-      const run = await runCouncil([{ draft: { report }, merge: { report } }]);
+      const finalReport = {
+        state,
+        required_inputs: [{ ...report.required_inputs[0]!, locator: "merge.md" }],
+      };
+      const run = await runCouncil([{ draft: { report }, merge: { report: finalReport } }]);
       expect(run.result.lifecycle).toBe("succeeded");
-      expect(run.result.facts.work_state).toMatchObject(report);
+      expect(run.result.facts.work_state).toMatchObject(finalReport);
       expect(run.read("attempts/p01/council-input.yaml")).toMatchObject({
         status: "success",
         work_state: report,
       });
-      expect(run.facts.outcome.work_state).toMatchObject(report);
+      expect(run.facts.outcome.work_state).toMatchObject(finalReport);
       expect(run.events.some((e) => e.type === "run.blocked")).toBe(true);
       expect(run.calls).toHaveLength(2);
     },
@@ -478,7 +505,7 @@ describe("Council retains contradictory input through real planner attempts (#21
   it("a failed nominal primary uses the first remaining admitted lane", async () => {
     const run = await runCouncil([
       { draft: { error: "primary process crashed" } },
-      { draft: { report: contradiction } },
+      { draft: { report: contradiction }, merge: { output: "# Plan from planner-2" } },
     ]);
     expect(run.result.lifecycle).toBe("succeeded");
     expect(CouncilProjection.parse(run.read("council/membership.yaml"))).toMatchObject({
@@ -486,6 +513,7 @@ describe("Council retains contradictory input through real planner attempts (#21
       mergedBy: "planner-2",
     });
     expect(run.calls).toHaveLength(3);
+    expect(run.text("final/plan.md")).toBe("# Plan from planner-2\n");
   });
 
   it("a metadata write failure excludes only that input after every sibling has finished", async () => {
@@ -554,7 +582,7 @@ describe("Council retains contradictory input through real planner attempts (#21
   it("solo planning receives the same completion guidance and still fails a contradictory report", async () => {
     const run = await runCouncil([{ draft: { report: contradiction } }], { council: false });
     expect(run.calls).toHaveLength(1);
-    expect(run.calls[0]?.prompt).toContain(PLAN_WORK_REPORT_GUIDANCE);
+    expectPlanGuidance(run.calls[0]!.prompt);
     expect(run.result.lifecycle).toBe("failed");
     expect(run.exists("final/plan.md")).toBe(false);
   });

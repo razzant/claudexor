@@ -115,12 +115,17 @@ describe("apply, anchor and revert when a file kept its size and mtime", () => {
   it("a file already back to what the delivery replaced reverts as a no-op (control)", async () => {
     const t = await fixture();
     const applied = await t.apply();
+    expect(applied.applied).toBe(true);
+    expect(t.f()).toBe("after!\n");
     t.hide("before\n");
+    const file = join(t.repo, "f.txt");
+    const { ino, mtimeNs } = statSync(file, { bigint: true });
 
     const reverted = await t.revert(applied.deliveryPair!);
 
     expect(reverted).toMatchObject({ reverted: true });
     expect(t.f()).toBe("before\n");
+    expect(statSync(file, { bigint: true })).toMatchObject({ ino, mtimeNs });
   });
 
   it("an ordinary apply and revert, times untouched, still revert (control)", async () => {
@@ -152,21 +157,20 @@ describe("apply and its check onto an edit the stat cache cannot see", () => {
 
   it("is no idempotent 'already applied': the edit is refused and kept", async () => {
     const t = await committedThenHidden();
+    const index = join(t.repo, ".git", "index");
+    const before = readFileSync(index);
+    const checked = await checkResultOnTarget(t.repo, t.delivery.result, t.repo);
+
+    expect(checked.ok).toBe(false);
+    expect(checked.alreadyApplied).not.toBe(true);
+    expect(t.f()).toBe("other!\n");
+    expect(readFileSync(index)).toEqual(before);
+    expect(userStatus(t.repo)).toBe("");
 
     const applied = await t.apply();
 
     expect(applied).toMatchObject({ applied: false, treeMutated: false });
     expect(applied.alreadyApplied).not.toBe(true);
-    expect(t.f()).toBe("other!\n");
-  });
-
-  it("and apply/check says the same", async () => {
-    const t = await committedThenHidden();
-
-    const checked = await checkResultOnTarget(t.repo, t.delivery.result, t.repo);
-
-    expect(checked.ok).toBe(false);
-    expect(checked.alreadyApplied).not.toBe(true);
     expect(t.f()).toBe("other!\n");
   });
 

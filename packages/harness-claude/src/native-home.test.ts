@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -42,6 +42,10 @@ describe("Claude-only macOS Keychain bridge (INV-067)", () => {
     expect(defaultNativeClaudeConfigDir({ HOME: "/scoped/home" })).toBe(
       join(config, "native", "claude", "default"),
     );
+    vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", undefined);
+    const ordinary = defaultNativeClaudeConfigDir();
+    expect(ordinary).toBe(join(config, "native", "claude", "default"));
+    expect(ordinary).not.toBe(join(homedir(), ".claude"));
     // The config-root containment guard still applies to a run-env override.
     expect(() =>
       defaultNativeClaudeConfigDir({ CLAUDEXOR_CLAUDE_NATIVE_DIR: join(config, "..", ".claude") }),

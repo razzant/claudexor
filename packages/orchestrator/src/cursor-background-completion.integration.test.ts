@@ -1,14 +1,16 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
-  runCliHarness,
-  type CliRunLoopOptions,
-  type HarnessAdapter,
-  type spawnProcess,
-} from "@claudexor/core";
+  COMPLETION,
+  FAILURES,
+  OUTCOMES,
+  linesOf,
+  runFixture,
+  storedRun,
+  expectTranscript,
+  isRefinement,
+} from "../test-support/cursor-shell.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import {
   AcpClosedHandoffs,
@@ -16,12 +18,9 @@ import {
   acpToolOwner,
   toolResultUpdate,
 } from "../../acp-server/src/tool-update.js";
-import { readRunEventsWithIntegrity, timelineEvents } from "../../control-api/src/run-timeline.js";
-import { createCursorAdapter } from "../../harness-cursor/src/index.js";
-import { createAttemptTelemetry, observeAttemptTelemetry } from "./attemptTelemetry.js";
+import { timelineEvents } from "../../control-api/src/run-timeline.js";
 import { buildEvidenceIndex } from "./continuation-evidence.js";
 import { collectEvidenceIndexInput } from "./continuation-evidence-io.js";
-import { Orchestrator } from "./orchestrator.js";
 
 /**
  * #546 end to end: the NATIVE-SHAPED Cursor frames of a timeout handoff, a
@@ -33,99 +32,10 @@ import { Orchestrator } from "./orchestrator.js";
  * frame shape stays a hypothesis until a sanitized recording exists
  * (fixtures/manifest.yaml); the negative fixture has weaker provenance still.
  */
-const COMPLETION = "background-completion";
-const FAILURES = "background-completion-failures";
-const linesOf = (fixture: string): string[] =>
-  readFileSync(
-    fileURLToPath(new URL(`../../harness-cursor/fixtures/shell/${fixture}.jsonl`, import.meta.url)),
-    "utf8",
-  )
-    .split("\n")
-    .filter(Boolean);
 const notification = (fixture: string, task: string): unknown =>
   linesOf(fixture)
     .map((line) => JSON.parse(line) as Record<string, unknown>)
     .find((frame) => frame["subtype"] === "task_notification" && frame["task_id"] === task);
-
-const temporaryDirectories: string[] = [];
-function temporaryDirectory(prefix: string): string {
-  const path = mkdtempSync(join(tmpdir(), prefix));
-  temporaryDirectories.push(path);
-  return path;
-}
-afterAll(() => {
-  for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
-});
-
-/** The vendor process, replaced: the fixture's stdout lines, then a clean exit. */
-const fixtureProcess = (lines: string[]) =>
-  async function* () {
-    for (const line of lines) yield { type: "stdout" as const, line };
-    yield { type: "exit" as const, code: 0, signal: null };
-  } as unknown as typeof spawnProcess;
-
-type FixtureRun = { lines?: string[]; mode?: "agent" | "ask" };
-
-async function runFixture(fixture: string, { lines, mode = "agent" }: FixtureRun = {}) {
-  const repo = temporaryDirectory("claudexor-cursor-completion-");
-  writeFileSync(join(repo, "README.md"), "fixture\n");
-  const configDir = temporaryDirectory("claudexor-cursor-completion-config-");
-  const profileHome = join(configDir, "profiles", "cursor-work");
-  mkdirSync(profileHome, { recursive: true });
-  writeFileSync(
-    join(configDir, "config.yaml"),
-    [
-      "credential_profiles:",
-      "  - profile_id: work",
-      "    harness_id: cursor",
-      "    display_name: Work",
-      "    credential_kind: config_dir_login",
-      `    isolation_locator: '${profileHome}'`,
-      "",
-    ].join("\n"),
-  );
-  const adapter = createCursorAdapter({
-    detectVersion: async () => "cursor-test",
-    nativeAuthOk: async () => ({ kind: "authenticated" }),
-    cursorApiKey: () => null,
-    listCursorModels: async () => [],
-    smokeIsolatedApiKey: async () => ({ ok: false, detail: "not needed" }),
-    runCliHarness: (opts: CliRunLoopOptions) =>
-      runCliHarness({ ...opts, spawn: fixtureProcess(lines ?? linesOf(fixture)) }),
-  });
-  const previousConfig = process.env.CLAUDEXOR_CONFIG_DIR;
-  process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-  try {
-    return await new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([["cursor", adapter]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      workspaceKind: "directory",
-      inPlace: true,
-      prompt: "Run both sleeps.",
-      mode,
-      harnesses: ["cursor"],
-      credentialProfileId: "work",
-      review: false,
-    });
-  } finally {
-    if (previousConfig === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-    else process.env.CLAUDEXOR_CONFIG_DIR = previousConfig;
-  }
-}
-
-const fixtureRuns = new Map<string, ReturnType<typeof runFixture>>();
-async function storedRun(fixture = COMPLETION) {
-  const run = fixtureRuns.get(fixture) ?? runFixture(fixture);
-  fixtureRuns.set(fixture, run);
-  const result = await run;
-  const read = readRunEventsWithIntegrity({ runDir: result.runDir });
-  const harness = read.events
-    .filter((row) => row["type"] === "harness.event")
-    .map((row) => row["payload"] as Record<string, any>);
-  return { result, read, harness };
-}
 
 /** The attempt record the run itself wrote to its telemetry artifact. */
 const telemetryArtifact = (runDir: string): Record<string, any> =>
@@ -158,29 +68,6 @@ async function acpCalls(events: ReadonlyArray<Record<string, any>>) {
 const acpText = (call: Record<string, any> | undefined): string =>
   call?.["content"]?.[0]?.["content"]?.["text"];
 
-const swiftRows = (fixture: string, target: string) => {
-  const stored = JSON.parse(
-    readFileSync(
-      fileURLToPath(
-        new URL(
-          `../../../apps/macos/ClaudexorApp/Tests/ClaudexorAppTests/Fixtures/${target}.json`,
-          import.meta.url,
-        ),
-      ),
-      "utf8",
-    ),
-  ) as { source: string; rows: Array<{ payload: Record<string, any> }> };
-  expect(stored.source).toBe(`packages/harness-cursor/fixtures/shell/${fixture}.jsonl`);
-  return stored.rows.map((row) => row.payload);
-};
-const toolRows = (payloads: Array<Record<string, any>>) =>
-  payloads
-    .filter((p) => p["type"] === "tool_call" || p["type"] === "tool_result" || isRefinement(p))
-    .map((p) => ({ type: p["type"], text: p["text"], tool: p["tool"], payload: p["payload"] }));
-
-const isRefinement = (payload: Record<string, any>): boolean =>
-  payload["type"] === "status" && payload["payload"]?.["code"] === "command_outcome_refined";
-
 describe("Cursor background completions through the durable event log (#546)", () => {
   it("stores one refinement per shell beside the unchanged handoff results", async () => {
     const { result, read, harness } = await storedRun();
@@ -212,8 +99,28 @@ describe("Cursor background completions through the durable event log (#546)", (
       notification(COMPLETION, "148478"),
     ]);
     // The run loop no longer counts the notifications as unrecognized frames.
-    const completed = harness.find((p) => p["type"] === "completed");
-    expect(completed?.["payload"]?.["dropped_unrecognized_events"]).toBeUndefined();
+    const completed = harness.filter((p) => p["type"] === "completed");
+    expect(completed).toHaveLength(1);
+    expect(completed[0]?.["payload"]?.["dropped_unrecognized_events"]).toBeUndefined();
+    expect(results.map((p) => p["tool"]["status"])).toEqual(["ok", "ok"]);
+    const attempt = telemetryArtifact(result.runDir);
+    expect(attempt).toMatchObject({
+      tool_errors: [],
+      tool_errors_total: 0,
+      unrecovered_tool_errors: 0,
+      statusless_tool_results: 0,
+      dropped_events: 0,
+      outcome: { status: "success", tool_warnings_count: 0 },
+    });
+    expect(
+      attempt["reported_command_outcomes"]["recent"].map((row: Record<string, any>) => [
+        row["tool_use_id"],
+        row["command_outcome"]["completion_status"],
+      ]),
+    ).toEqual([
+      ["call-background-sleep", "success"],
+      ["call-foreground-sleep", "success"],
+    ]);
   });
 
   it("replays the same facts on the Control timeline: warnings named by the engine's label", async () => {
@@ -242,28 +149,6 @@ describe("Cursor background completions through the durable event log (#546)", (
         "warning",
         "sleep 45",
       ],
-    ]);
-  });
-
-  it("keeps telemetry on the results: no error, no recovery, no dropped frame", async () => {
-    const { result, harness } = await storedRun();
-    const t = createAttemptTelemetry("auto", false);
-    for (const payload of harness) observeAttemptTelemetry(t, payload as never);
-    expect(t.toolErrors).toEqual([]);
-    expect(t.statuslessResults).toBe(0);
-    expect(t.droppedEvents).toBe(0);
-    const attempt = telemetryArtifact(result.runDir);
-    expect(attempt["tool_errors"]).toEqual([]);
-    expect(attempt["dropped_events"]).toBe(0);
-    expect(attempt["outcome"]["status"]).toBe("success");
-    expect(
-      attempt["reported_command_outcomes"]["recent"].map((row: Record<string, any>) => [
-        row["tool_use_id"],
-        row["command_outcome"]["completion_status"],
-      ]),
-    ).toEqual([
-      ["call-background-sleep", "success"],
-      ["call-foreground-sleep", "success"],
     ]);
   });
 
@@ -306,11 +191,12 @@ describe("Cursor background completions through the durable event log (#546)", (
     expect(packet).toContain("Tool calls: 2; unresolved: 0.");
   });
 
-  it("gives the macOS transcript fixture exactly the tool and refinement rows the run stored", async () => {
-    const { harness } = await storedRun();
-    const fixture = swiftRows(COMPLETION, "cursor-background-completion-transcript");
-    expect(toolRows(fixture)).toEqual(toolRows(harness));
-    expect(toolRows(harness)).toHaveLength(6);
+  it.each([
+    [COMPLETION, "cursor-background-completion-transcript", 6],
+    [FAILURES, "cursor-background-completion-failures-transcript", 8],
+  ] as const)("matches the macOS transcript for %s", async (fixture, target, count) => {
+    const { harness } = await storedRun(fixture);
+    expectTranscript(harness, fixture, target, count);
   });
 });
 
@@ -421,13 +307,6 @@ describe("Cursor negative reports through the durable event log (#546)", () => {
       ["failed", UNREAD],
     ]);
   });
-
-  it("gives the macOS transcript fixture exactly the rows the run stored", async () => {
-    const { harness } = await storedRun(FAILURES);
-    const fixture = swiftRows(FAILURES, "cursor-background-completion-failures-transcript");
-    expect(toolRows(fixture)).toEqual(toolRows(harness));
-    expect(toolRows(harness)).toHaveLength(8);
-  });
 });
 
 /**
@@ -479,7 +358,6 @@ describe("a deliverable-less read-only attempt and a reported command (#546)", (
   });
 
   it("control: a real failed result of the same attempt still fails it without recovery", async () => {
-    const OUTCOMES = "command-outcomes";
     const result = await runFixture(OUTCOMES, {
       mode: "ask",
       lines: [

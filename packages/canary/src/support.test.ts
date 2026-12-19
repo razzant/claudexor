@@ -59,13 +59,25 @@ function cleanupReceipt() {
   return JSON.parse(String(call![1]));
 }
 
+function thrownReceipt(sb: ReturnType<typeof makeSandbox>) {
+  try {
+    sb.dispose();
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    const prefix = `Canary cleanup incomplete at ${BASE}: `;
+    expect(error.message.startsWith(prefix)).toBe(true);
+    return JSON.parse(error.message.slice(prefix.length));
+  }
+  expect.fail("cleanup unexpectedly succeeded");
+}
+
 beforeEach(() => {
   vi.mocked(mkdtempSync).mockReturnValue(BASE);
   vi.mocked(rmSync).mockReset();
   vi.mocked(writeFileSync).mockReset();
   vi.mocked(spawnSync).mockReset().mockReturnValue(leaseResult(ABSENT));
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => vi.unstubAllEnvs(), 0);
 
 describe("canary candidate and endpoint ownership", () => {
   it("binds the built candidate and removes only the inherited socket override", () => {
@@ -92,7 +104,7 @@ describe("canary candidate and endpoint ownership", () => {
 describe("canary cleanup custody", () => {
   it.each([
     ["win32", 1],
-    ["win32", 2], // mcp-task-groups disposes its source and target in one hook.
+    ["win32", 2], // Keep the configured headroom for two sequential disposals.
     ["linux", 1],
     ["darwin", 1],
   ] as const)(
@@ -193,12 +205,17 @@ describe("canary cleanup custody", () => {
     ["missing exit", { status: null }],
     ["signal", { status: 0, signal: "SIGTERM" as const }],
     ["timeout", { status: 0, error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }) }],
+    [
+      "missing-token refusal",
+      { status: 1, stdout: JSON.stringify({ ok: false, message: "daemon not initialized" }) },
+    ],
   ])("retains the root and stop facts on %s, regardless of CLI prose", (_label, stop) => {
+    const stdout = "stdout" in stop ? stop.stdout : "claudexord stopped";
     vi.mocked(spawnSync)
       .mockReturnValueOnce(leaseResult(ACTIVE))
-      .mockReturnValueOnce(processResult({ ...stop, stdout: "claudexord stopped" }));
+      .mockReturnValueOnce(processResult({ ...stop, stdout }));
     const sb = makeSandbox();
-    expect(() => sb.dispose()).toThrow(`Canary cleanup incomplete at ${BASE}`);
+    expect(thrownReceipt(sb).failure.message).toBe("daemon stop did not complete successfully");
     expect(rmSync).not.toHaveBeenCalled();
     expect(cleanupReceipt()).toMatchObject({
       base: BASE,
@@ -207,6 +224,7 @@ describe("canary cleanup custody", () => {
       before: ACTIVE,
       stop: {
         status: stop.status,
+        stdout,
         signal: "signal" in stop ? stop.signal : null,
         ...("error" in stop ? { error: { code: "ETIMEDOUT", message: "timed out" } } : {}),
       },
@@ -250,20 +268,6 @@ describe("canary cleanup custody", () => {
     }
   });
 
-  it("does not treat a missing-token CLI refusal as proof that the live lease is unused", () => {
-    const output = JSON.stringify({ ok: false, message: "daemon not initialized" });
-    vi.mocked(spawnSync)
-      .mockReturnValueOnce(leaseResult(ACTIVE))
-      .mockReturnValueOnce(processResult({ status: 1, stdout: output }));
-    const sb = makeSandbox();
-    expect(() => sb.dispose()).toThrow("daemon stop did not complete successfully");
-    expect(rmSync).not.toHaveBeenCalled();
-    expect(cleanupReceipt()).toMatchObject({
-      before: ACTIVE,
-      stop: { status: 1, stdout: output },
-    });
-  });
-
   it("retains the root and records a thrown stop-launch error", () => {
     vi.mocked(spawnSync)
       .mockReturnValueOnce(leaseResult(ACTIVE))
@@ -298,20 +302,40 @@ describe("canary cleanup custody", () => {
     expect(rmSync).toHaveBeenCalledOnce();
   });
 
+  // Even well-formed "absent" output cannot clear a failed inspection.
   it.each([
-    processResult({ status: 1 }),
-    processResult({ status: null, signal: "SIGKILL" }),
-    processResult({ status: 0, error: Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }) }),
-    processResult({ stdout: "unreadable observation" }),
-    leaseResult({ status: "absent" }),
-  ])("retains the root when lease inspection cannot prove ownership: %j", (inspection) => {
-    vi.mocked(spawnSync).mockReturnValue(inspection);
-    const sb = makeSandbox();
-    expect(() => sb.dispose()).toThrow(`Canary cleanup incomplete at ${BASE}`);
-    expect(spawnSync).toHaveBeenCalledOnce();
-    expect(rmSync).not.toHaveBeenCalled();
-    expect(cleanupReceipt().failure.message).toBeTruthy();
-  });
+    ["nonzero exit", { status: 1 }, /inspection failed: .*"status":1/],
+    ["missing exit", { status: null }, /inspection failed: .*"status":null/],
+    [
+      "killed",
+      { status: null, signal: "SIGKILL" as const },
+      /inspection failed: .*"signal":"SIGKILL"/,
+    ],
+    [
+      "signal with exit zero",
+      { signal: "SIGKILL" as const },
+      /inspection failed: .*"signal":"SIGKILL"/,
+    ],
+    [
+      "timeout",
+      { error: Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }) },
+      /inspection failed: .*ETIMEDOUT/,
+    ],
+    ["invalid JSON", { stdout: "unreadable observation" }, /\S/],
+    ["no path", { stdout: JSON.stringify({ status: "absent" }) }, /invalid observation/],
+  ])(
+    "retains the root when lease inspection cannot prove ownership: %s",
+    (_label, inspection, reason) => {
+      vi.mocked(spawnSync).mockReturnValue(
+        processResult({ stdout: JSON.stringify(ABSENT), ...inspection }),
+      );
+      const sb = makeSandbox();
+      expect(() => sb.dispose()).toThrow(`Canary cleanup incomplete at ${BASE}`);
+      expect(spawnSync).toHaveBeenCalledOnce();
+      expect(rmSync).not.toHaveBeenCalled();
+      expect(cleanupReceipt().failure.message).toMatch(reason);
+    },
+  );
 
   it("keeps successful stop evidence when the final ownership observation fails", () => {
     vi.mocked(spawnSync)
@@ -340,9 +364,10 @@ describe("canary cleanup custody", () => {
     vi.mocked(writeFileSync).mockImplementation(() => {
       throw Object.assign(new Error("no space"), { code: "ENOSPC" });
     });
-    expect(() => sb.dispose()).toThrow(
-      '"receiptWriteFailure":{"message":"no space","code":"ENOSPC"}',
-    );
+    expect(thrownReceipt(sb)).toMatchObject({
+      failure: { message: expect.stringContaining("writer-lease inspection failed") },
+      receiptWriteFailure: { message: "no space", code: "ENOSPC" },
+    });
     expect(rmSync).not.toHaveBeenCalled();
   });
 });

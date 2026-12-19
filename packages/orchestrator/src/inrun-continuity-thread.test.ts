@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  run,
-  seedSession,
-  crash,
-  limit,
-  fileStoreContinuity,
-} from "./inrun-continuity.test-support.js";
+import { run, seedSession, crash, limit } from "./inrun-continuity.test-support.js";
 
 describe("thread continuity across in-run tries", () => {
   it.each(["agent", "ask"] as const)(
@@ -48,7 +42,8 @@ describe("thread publication and disclosure", () => {
       const observed: string[] = [];
       const o = await run({
         mode,
-        profiles: ["a"],
+        profiles: ["a", "b"],
+        maxRetries: 3,
         input: { threadId: "thread-fixture", onSessionObserved: (_h, id) => observed.push(id) },
         script: function* ({ emit, spec, tryOfProfile }) {
           if (tryOfProfile === 1) {
@@ -69,7 +64,16 @@ describe("thread publication and disclosure", () => {
           yield emit({ type: "completed" });
         },
       });
-      expect(o.spawns).toHaveLength(3);
+      expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+      expect(o.spawns.map((s) => [s.profile, s.resume])).toEqual([
+        ["a", null],
+        ["a", "sid-good"],
+        ["a", null],
+      ]);
+      expect(o.receipts.map((r) => [r["carrier"], r["identityCheck"]])).toEqual([
+        ["native", "mismatch_before_effects"],
+        ["packet", "not_applicable"],
+      ]);
       expect(observed).toEqual(["sid-good"]);
       expect(o.spawns[2]!.prompt).toContain("first try finding");
       expect(o.spawns[2]!.prompt).not.toContain("stranger");
@@ -130,9 +134,6 @@ it("a rejected move's final thread disclosure is packet, and neither rejected no
   const o = await run({
     mode: "ask",
     profiles: ["a", "b"],
-    continuity: fileStoreContinuity({
-      rejectsCarriedState: (ev) => ev.payload?.["code"] === "fixture_rejected",
-    }),
     input: {
       threadId: "thread-fixture",
       threadContinuity: {

@@ -93,7 +93,7 @@ const refusal = (code: string, extra: Record<string, unknown> = {}) =>
   expect.objectContaining({ code, ...extra });
 
 describe("start claims of one-shot runs", () => {
-  it("issues one claim per key and request, binding the digest the create records", async () => {
+  it("binds one claim per key and request, then settles to the accepting job", async () => {
     const f = await fixture();
     const claim = issueRun(f);
     expect(claim).toMatchObject({
@@ -110,11 +110,6 @@ describe("start claims of one-shot runs", () => {
       refusal("idempotency_conflict", { status: 409 }),
     );
     expect(count(f, "start_claim")).toBe(1);
-  });
-
-  it("is consumed by the acceptance that records its request, and settle answers that job", async () => {
-    const f = await fixture();
-    const claim = issueRun(f);
     expect(acceptRun(f, "job-1", { startClaim: claim.claimId }).reused).toBe(false);
     expect(claimRow(f, claim.claimId)).toEqual({
       state: "consumed",
@@ -325,7 +320,13 @@ describe("start claims of thread turns", () => {
       idempotencyParams: request,
     };
     const store = f.graph.commands.current();
+    const flushed = vi.spyOn(f.store, "flushed");
+    expect(f.graph.threads.proveClaimedStart("job-unknown")).toBeNull();
+    expect(flushed).not.toHaveBeenCalled();
     store.accept({ ...input, startClaim: claim.claimId });
+    await f.graph.threads.proveClaimedStart(input.id);
+    expect(flushed).toHaveBeenCalledTimes(1);
+    flushed.mockRestore();
     store.update(input.id, { state: "cancelled", finishedAt: new Date().toISOString() });
     store.prune([input.id]);
     expect(settle(f, claim)).toMatchObject({
@@ -347,6 +348,10 @@ describe("start claims of thread turns", () => {
       operation: "thread.turn.retry",
       idempotencyKey: "retry",
     });
+    expect(next.get("explicit-retry")?.id).toBe("explicit-retry");
+    const retryFlush = vi.spyOn(restored.store, "flushed");
+    expect(restored.graph.threads.proveClaimedStart("explicit-retry")).toBeNull();
+    expect(retryFlush).not.toHaveBeenCalled();
     expect(settle(restored, claim)).toMatchObject({
       commandId: input.id,
       availability: "unretained",
@@ -691,6 +696,7 @@ describe("start claim retention", () => {
     pruneClaims(f, farFuture);
     expect(kept()).toEqual([queued.claimId, runless.claim.claimId, running.claim.claimId].sort());
     expect(f.graph.commands.hasMoreBacklog()).toBe(false);
+    commands.update("job-running", { state: "running", runId: "run-running" });
     // The history router also prunes command events. Count only claim-page transactions.
     const pruner = new StartClaimPruner(f.store);
     const prune = (now: number) => pruner.prune(now, 30 * DAY);
@@ -700,6 +706,7 @@ describe("start claim retention", () => {
     expect(reads.mock.calls.filter(([sql]) => sql.includes("FROM start_claim c"))).toHaveLength(1);
     expect(transaction).not.toHaveBeenCalled();
     reads.mockRestore();
+    expect(kept()).toEqual([queued.claimId, runless.claim.claimId, running.claim.claimId].sort());
 
     // So the queued job still finds its claim when it starts, and waits for the barrier.
     const flushed = vi.spyOn(f.store, "flushed");
@@ -783,37 +790,5 @@ describe("start claim barrier", () => {
       code: "store_closed",
       status: 503,
     });
-  });
-
-  it("governs a turn's job through the turn its claim consumed", async () => {
-    const f = await fixture();
-    const thread = f.graph.threads.createThread({});
-    const request = { threadId: thread.id, body: { prompt: "Check" } };
-    const claim = f.graph.threads.issueStartClaim({
-      operation: "thread.turn.create",
-      threadId: thread.id,
-      key: KEY,
-      request,
-    });
-    const turn = f.graph.threads.createTurn(thread.id, "Check", {
-      idempotency: { key: KEY, client: "control-api", request, startClaim: claim.claimId },
-    });
-    const flushed = vi.spyOn(f.store, "flushed");
-    expect(f.graph.threads.proveClaimedStart("job-unknown")).toBeNull();
-    const command = {
-      params: { ...RUN, threadId: thread.id, turnId: turn.id },
-      clientId: "control-api",
-    };
-    f.graph.commands.current().accept({
-      ...command,
-      id: "original",
-      idempotencyKey: KEY,
-      operation: "thread.turn.create",
-      idempotencyParams: request,
-      startClaim: claim.claimId,
-    });
-    await f.graph.threads.proveClaimedStart("original");
-    expect(flushed).toHaveBeenCalledTimes(1);
-    expect(f.graph.threads.proveClaimedStart("explicit-retry")).toBeNull();
   });
 });

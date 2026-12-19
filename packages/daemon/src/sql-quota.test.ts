@@ -490,22 +490,19 @@ describe("QuotaRegistry over SQL EventLedger", () => {
     const sql = new QuotaRegistry(ledger, [refresh], () => new Date(time));
     const old = new QuotaRegistry(legacy, [refresh], () => new Date(time));
     const seen = new Set<string>();
-    const originalAppend = ledger.append.bind(ledger);
-    const originalBatch = ledger.appendBatch.bind(ledger);
-    vi.spyOn(ledger, "append").mockImplementation((type, payload) => {
-      seen.add(type);
-      return originalAppend(type, payload);
-    });
-    vi.spyOn(ledger, "appendBatch").mockImplementation((rows) => {
-      rows.forEach((r) => seen.add(r.type));
-      return originalBatch(rows);
-    });
+    // Later mutations intentionally fold out earlier events. Sample the retained SQL rows at each step.
+    const remember = () => {
+      const rows = store.prepare("SELECT DISTINCT type FROM event WHERE pid=?").all(generation.pid);
+      for (const row of rows) seen.add(String(row["type"]));
+    };
     const compare = () => {
+      remember();
       expect(sql.read()).toEqual(old.read());
       expect(sql.readResources()).toEqual(old.readResources());
       expect(sql.readConstraintFreshness()).toEqual(old.readConstraintFreshness());
     };
     for (const registry of [sql, old]) registry.upsert(snapshot());
+    compare();
     time += 1000;
     const partial: QuotaSnapshot = {
       ...snapshot(),
@@ -534,11 +531,18 @@ describe("QuotaRegistry over SQL EventLedger", () => {
     for (const registry of [sql, old])
       registry.invalidateAccountResources({ harness: "claude", profile_id: "fixture" });
     compare();
-    expect(
-      sql
-        .readConstraintFreshness()
-        .snapshots.every((s) => s.constraints.every((c) => c.freshness === "stale")),
-    ).toBe(true);
+    const cutoff = new QuotaRegistry(ledger, [], () => new Date(time));
+    expect(cutoff.readResources()).toEqual(sql.readResources());
+    expect(cutoff.readResources()).toMatchObject([{ spending: { value: [], freshness: "stale" } }]);
+    expect(cutoff.readConstraintFreshness()).toEqual(sql.readConstraintFreshness());
+    expect(sql.readConstraintFreshness().snapshots).toMatchObject([
+      {
+        constraints: [
+          { id: "five_hour", freshness: "stale" },
+          { id: "weekly", freshness: "stale" },
+        ],
+      },
+    ]);
     const response = await sql.refreshWithCursor();
     const sequence = decodeJournalCursor(
       response.quotaEventCursor,
@@ -552,6 +556,7 @@ describe("QuotaRegistry over SQL EventLedger", () => {
     expect(replay.read()).toEqual(sql.read());
     expect(replay.readResources()).toEqual(sql.readResources());
     for (const registry of [sql, old]) registry.removeSubject("claude", "fixture");
+    remember();
     expect([...seen].sort()).toEqual([...TYPES].sort());
     expect(sql.read().snapshots).toEqual([]);
     expect(new QuotaRegistry(ledger, [], () => new Date(time)).read().snapshots).toEqual([]);

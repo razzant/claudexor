@@ -37,9 +37,9 @@ struct RetainedOutputRenderingTests {
         task.primaryOutputTruncated = true
         task.capturedArtifactPaths = ["attempts/a01/produced/screenshot.png"]
         #expect(task.hasRetainedOutput)
-        var opened = false
+        var opened: [String] = []
         let host = NSHostingView(rootView: AnyView(
-            RetainedOutputContent(task: task) { _ in opened = true }
+            RetainedOutputContent(task: task) { opened.append($0) }
                 .padding(24).frame(width: 760, alignment: .topLeading)
                 .background(Color(nsColor: .windowBackgroundColor))))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
@@ -53,6 +53,14 @@ struct RetainedOutputRenderingTests {
             host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(150))
             host.displayIfNeeded()
+            let labels = hostedAccessibilityText(host, pressing: "Open saved output")
+            #expect(!window.isVisible && !window.isKeyWindow)
+            #expect(labels.contains("The native connection closed before completion."))
+            #expect(labels.contains("Unverified retained output"))
+            #expect(labels.contains { $0.contains("Checked four of six files.") && $0.contains("await save(result);") })
+            #expect(labels.contains("Open saved output"))
+            #expect(opened == ["final/retained-output.md"])
+            opened.removeAll()
             let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
             let png = try #require(bitmap.representation(using: .png, properties: [:]))
@@ -62,14 +70,5 @@ struct RetainedOutputRenderingTests {
                 try png.write(to: directory.appendingPathComponent("retained-\(name).png"))
             }
         }
-        func buttons(_ view: NSView) -> [NSButton] {
-            (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons)
-        }
-        if let open = buttons(host).first(where: { $0.title == "Open saved output" }) {
-            open.performClick(nil)
-            #expect(opened)
-        }
-        // Visual PNG inspection qualifies layout. Some unshown SwiftUI hosts
-        // omit native buttons; do not claim that case exercised the click.
     }
 }

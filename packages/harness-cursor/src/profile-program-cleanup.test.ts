@@ -1,5 +1,6 @@
 import {
   chmodSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -78,8 +79,13 @@ it("removes an independent vendor-shaped program copy and its links, preserving 
   const f = fixture(),
     before = f.observe(),
     plan = planCursorProfileProgramCleanup([f.profile], before);
-  expect(plan.paths).toEqual([join(f.bin, "agent"), join(f.bin, "cursor-agent"), f.tree]);
-  expect(plan.execute(f.observe).removed.sort()).toEqual([...plan.paths].sort());
+  expect(before).toMatchObject({ path: f.selected, version: "2026.11.10-731fb78" });
+  const links = [join(f.bin, "agent"), f.old];
+  expect(plan.paths).toEqual([...links, f.tree]);
+  const result = plan.execute(f.observe);
+  expect(result.removed.sort()).toEqual([...links, f.tree].sort());
+  // existsSync also returns false for a dangling launcher.
+  for (const path of links) expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined();
   expect(f.observe()).toEqual(before);
   expect(existsSync(f.tree)).toBe(false);
   expect(existsSync(f.hidden)).toBe(false);
@@ -130,6 +136,7 @@ it("does not follow redirected parents or remove paths replaced after planning",
   rmSync(join(f.bin, "agent"));
   writeFileSync(join(f.bin, "agent"), "replacement");
   expect(plan.execute(f.observe).removed).toEqual([]);
+  expect(readFileSync(join(f.bin, "agent"), "utf8")).toBe("replacement");
   expect(existsSync(f.old)).toBe(true);
   const share = dirname(f.tree),
     elsewhere = join(f.root, "elsewhere");
@@ -147,6 +154,11 @@ it.each([false, true])(
     if (override) f.sourceEnv.CLAUDEXOR_CURSOR_BIN = f.selected;
     const before = f.observe(),
       plan = planCursorProfileProgramCleanup([f.profile], before);
+    expect(before).toMatchObject({
+      path: f.selected,
+      version: "2026.11.10-731fb78",
+      overrideEnv: override ? "CLAUDEXOR_CURSOR_BIN" : null,
+    });
     const result = plan.execute(f.observe);
     expect(result.removed).toEqual([]);
     expect(result.limitations.join(" ")).toContain("in use");
@@ -161,6 +173,7 @@ it.each([false, true])(
     const f = fixture();
     if (dependent) writeFileSync(realpathSync(f.selected), `#!/bin/sh\nexec '${f.old}' "$@"\n`);
     const before = f.observe();
+    expect(before).toMatchObject({ path: f.selected, version: "2026.11.10-731fb78" });
     renameSync(f.tree, f.hidden); // process died after hiding
     expect(f.observe().version).toBe(dependent ? null : before.version);
     const plan = planCursorProfileProgramCleanup([f.profile], f.observe(), { recoverOnly: true });
@@ -175,23 +188,19 @@ it.each([false, true])(
   },
 );
 
-it.each([false, true])(
-  "records a retired tree even if removing its launcher link fails (%s)",
-  (locked) => {
-    const f = fixture(),
-      plan = planCursorProfileProgramCleanup([f.profile], f.observe());
-    if (locked) chmodSync(f.bin, 0o555);
-    try {
-      const result = plan.execute(f.observe);
-      expect(result.removed).toContain(f.tree);
-      expect(existsSync(f.tree)).toBe(false);
-      expect(f.observe().version).toBe("2026.11.10-731fb78");
-      if (locked) {
-        expect(result.limitations.length).toBeGreaterThan(0);
-        expect(result.removed).not.toContain(f.old);
-      } else expect(result.removed).toContain(f.old);
-    } finally {
-      chmodSync(f.bin, 0o755);
-    }
-  },
-);
+it("records a retired tree even if removing its launcher link fails", () => {
+  const f = fixture(),
+    plan = planCursorProfileProgramCleanup([f.profile], f.observe());
+  chmodSync(f.bin, 0o555);
+  try {
+    const result = plan.execute(f.observe);
+    expect(result.removed).toContain(f.tree);
+    expect(existsSync(f.tree)).toBe(false);
+    expect(f.observe().version).toBe("2026.11.10-731fb78");
+    expect(result.limitations.length).toBeGreaterThan(0);
+    expect(result.removed).not.toContain(f.old);
+    expect(lstatSync(f.old, { throwIfNoEntry: false })?.isSymbolicLink()).toBe(true);
+  } finally {
+    chmodSync(f.bin, 0o755);
+  }
+});

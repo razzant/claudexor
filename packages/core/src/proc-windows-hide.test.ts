@@ -33,14 +33,17 @@ describe("background spawn shape", () => {
 
   it("starts streamed children with piped stdio in that shape", async () => {
     const stdout: string[] = [];
-    let exitCode: number | null | undefined;
-    for await (const ev of spawnProcess(process.execPath, ["-e", "console.log('probe-ok')"])) {
+    let exit: { code: number | null; drain?: string } | undefined;
+    for await (const ev of spawnProcess(process.execPath, ["-e", "console.log('probe-ok')"], {
+      exitDrainMs: 500,
+    })) {
       if (ev.type === "stdout") stdout.push(ev.line);
-      if (ev.type === "exit") exitCode = ev.code;
+      if (ev.type === "exit") exit = ev;
     }
 
     expect(stdout).toEqual(["probe-ok"]);
-    expect(exitCode).toBe(0);
+    expect(exit?.code).toBe(0);
+    expect(exit?.drain).toBeUndefined();
     expect(spawnSpy).toHaveBeenCalledOnce();
     expect(spawnSpy.mock.calls[0]?.[2]).toMatchObject({ ...backgroundSpawnShape(), ...PIPED });
   });
@@ -52,6 +55,8 @@ describe("background spawn shape", () => {
     ]);
 
     expect(result).toMatchObject({ code: 0, signal: null, stdout: "a\r\nb" });
+    expect(result.termination).toBeUndefined();
+    expect(result.drain).toBeUndefined();
     expect(spawnSpy).toHaveBeenCalledOnce();
     expect(spawnSpy.mock.calls[0]?.[2]).toMatchObject({ ...backgroundSpawnShape(), ...PIPED });
   });

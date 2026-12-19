@@ -48,17 +48,16 @@ describe("defaultSocketPath", () => {
 
   it("derives distinct pipe names for distinct config dirs (concurrent daemons)", () => {
     const first = defaultSocketPath("win32");
+    expect(defaultSocketPath("win32")).toBe(first);
     const other = mkdtempSync(join(tmpdir(), "claudexor-token-test-other-"));
     try {
       process.env.CLAUDEXOR_CONFIG_DIR = other;
       expect(defaultSocketPath("win32")).not.toBe(first);
+      process.env.CLAUDEXOR_CONFIG_DIR = base;
+      expect(defaultSocketPath("win32")).toBe(first);
     } finally {
       rmSync(other, { recursive: true, force: true });
     }
-  });
-
-  it("is stable for the same config dir", () => {
-    expect(defaultSocketPath("win32")).toBe(defaultSocketPath("win32"));
   });
 
   it("honors the CLAUDEXOR_DAEMON_SOCK override verbatim on every platform", () => {
@@ -86,8 +85,8 @@ describe("writerLeasePath", () => {
   it("anchors a named-pipe lease in the daemon dir (nothing can live in \\\\.\\pipe\\)", () => {
     const pipe = defaultSocketPath("win32");
     const lease = writerLeasePath(pipe);
-    expect(lease.startsWith(daemonDir())).toBe(true);
-    expect(lease.endsWith(".writer")).toBe(true);
+    const name = pipe.split("\\").at(-1);
+    expect(lease).toBe(join(daemonDir(), `${name}.writer`));
     expect(isWindowsPipePath(lease)).toBe(false);
   });
 });

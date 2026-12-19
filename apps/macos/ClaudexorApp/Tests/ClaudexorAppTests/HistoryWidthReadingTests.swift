@@ -80,12 +80,14 @@ struct HistoryWidthReadingTests {
         let passage = try #require(state.readingPosition.passage)
         #expect(passage.turnID == "mock-turn-1" && passage.documentID == prose.shownID)
         #expect(passage.character > (duplicateReplies ? 0 : 1_000))
-        let before = try #require(state.readingPosition.lineOffset(for: passage))
+        let before = try #require(lineOffset(prose, at: passage.character, in: feed))
         for (width, scene) in [(680.0, "19-width-change-before"), (420.0, "19-width-change-after"), (680.0, "19-width-change-restored")] {
             window.setContentSize(NSSize(width: width, height: 700))
             host.setFrameSize(NSSize(width: width, height: 700))
             await settle(host)
-            let y = try #require(state.readingPosition.lineOffset(for: passage))
+            // Measure the selected native view, even when two replies have identical text.
+            #expect(prose.window === window && prose.shownID == passage.documentID)
+            let y = try #require(lineOffset(prose, at: passage.character, in: feed))
             #expect(abs(host.bounds.width - width) <= 1)
             #expect(abs(y - before) <= line.height)
             #expect(!history.following && history.readingAnchor == passage.turnID)

@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,7 +26,9 @@ let faults: {
   scratch?: Error;
   into?: string;
   intoError?: Error;
-  cleanup?: Error;
+  created?: string;
+  cleanup?: (dir: string) => never;
+  attempts?: string[];
   list?: Error;
   remove?: Error;
 } = {};
@@ -33,20 +43,30 @@ vi.mock("node:fs", async (original) => {
     },
     mkdtempSync: (...args: Parameters<typeof fs.mkdtempSync>) => {
       if (faults.scratch && String(args[0]).includes(SCRATCH)) throw faults.scratch;
-      return fs.mkdtempSync(...args);
+      const created = fs.mkdtempSync(...args);
+      if (faults.cleanup && args[0] === join(tmpdir(), SCRATCH)) {
+        faults.created = String(created);
+        dirs.push(faults.created);
+      }
+      return created;
     },
     mkdirSync: (...args: Parameters<typeof fs.mkdirSync>) => {
       if (faults.intoError && String(args[0]) === faults.into) throw faults.intoError;
       return fs.mkdirSync(...args);
     },
     readdirSync: ((...args: Parameters<typeof fs.readdirSync>) => {
-      if (faults.list && String(args[0]) === faults.into) throw faults.list;
+      if (faults.list && String(args[0]) === faults.into) {
+        faults.attempts?.push("list");
+        throw faults.list;
+      }
       return (fs.readdirSync as (...a: unknown[]) => unknown)(...args);
     }) as typeof fs.readdirSync,
     rmSync: (...args: Parameters<typeof fs.rmSync>) => {
-      if (faults.remove && faults.into && String(args[0]).startsWith(faults.into))
+      if (faults.remove && faults.into && String(args[0]).startsWith(faults.into)) {
+        if (String(args[0]) === faults.into) faults.attempts?.push("remove");
         throw faults.remove;
-      if (faults.cleanup && String(args[0]).includes(SCRATCH)) throw faults.cleanup;
+      }
+      if (faults.cleanup && String(args[0]) === faults.created) faults.cleanup(String(args[0]));
       return fs.rmSync(...args);
     },
   };
@@ -128,6 +148,8 @@ describe("a saved-file copy and free space", () => {
     });
 
     expect(saved).toEqual({ written: ["big.txt", "small.txt"], unavailable: [] });
+    expect(readFileSync(join(into, "big.txt"), "utf8")).toBe("x".repeat(64 * 1024));
+    expect(readFileSync(join(into, "small.txt"), "utf8")).toBe("small\n");
   });
 });
 
@@ -157,7 +179,10 @@ describe("a saved-file copy whose own allocation fails", () => {
 
   it("a scratch that cannot be removed afterwards does not replace that answer", async () => {
     const { repo, into, result } = await savedResult();
-    faults = { into, intoError: errno("ENOSPC"), cleanup: errno("EBUSY") };
+    const cleanup = vi.fn((_dir: string): never => {
+      throw errno("EBUSY");
+    });
+    faults = { into, intoError: errno("ENOSPC"), cleanup };
 
     const saved = await materializeSavedFiles({
       repo,
@@ -168,6 +193,8 @@ describe("a saved-file copy whose own allocation fails", () => {
     });
 
     expect(saved.unavailable).toEqual([{ path: "big.txt", reason: "space_insufficient" }]);
+    expect(faults.created).toBeDefined();
+    expect(cleanup).toHaveBeenCalledWith(faults.created);
   });
 
   it("any other fault there is no absence: it is thrown as before (control)", async () => {
@@ -242,12 +269,21 @@ describe("a saved-file copy whose own allocation fails", () => {
 
     it("EIO listing it and removing it keeps the typed cause", async () => {
       const f = await withPriorFile();
-      faults = { scratch: errno("ENOSPC"), into: f.into, list: errno("EIO"), remove: errno("EIO") };
+      const attempts: string[] = [];
+      faults = {
+        attempts,
+        scratch: errno("ENOSPC"),
+        into: f.into,
+        list: errno("EIO"),
+        remove: errno("EIO"),
+      };
 
       expect(await copy(f)).toEqual({
         written: [],
         unavailable: [{ path: "big.txt", reason: "space_insufficient" }],
       });
+      expect(attempts).toEqual(expect.arrayContaining(["list", "remove"]));
+      expect(readFileSync(join(f.into, "prior.txt"), "utf8")).toBe("prior task-owned scratch\n");
     });
   });
 });

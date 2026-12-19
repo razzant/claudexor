@@ -71,6 +71,7 @@ describe.skipIf(asRoot || process.platform === "win32")(
         inPlace,
         scopePaths: ["."],
       });
+      if (inPlace) expect(envelope.worktree_path).toBe(source);
       unreadable(join(envelope.worktree_path, "out.bin"));
       return { source, manager, envelope, artifactRoot: temp("cx-dir-cleanup-run-") };
     }

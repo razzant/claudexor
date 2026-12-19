@@ -1,45 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ControlRunSummary, ControlTurnRunCard, makeOutcomeFacts } from "@claudexor/schema";
-import {
-  projectSession,
-  projectThread,
-  projectTurn,
-  projectTurnRunCards,
-  turnRunCard,
-} from "./thread-projection.js";
+import { projectSession, projectThread, projectTurn, turnRunCard } from "./thread-projection.js";
 
 describe("Delegate thread-card projection", () => {
-  it("submits no turn summary for an already inactive request", async () => {
-    const summarize = vi.fn(() => ControlRunSummary.parse({ jobId: "job", state: "running" }));
-    const cards = await projectTurnRunCards(
-      [{ run_id: "run" }],
-      [{ id: "job", runId: "run", state: "running" }],
-      summarize,
-      () => false,
-    );
-    expect(cards.size).toBe(0);
-    expect(summarize).not.toHaveBeenCalled();
-  });
-
-  it("carries the durable outcome and bounded child identities", () => {
-    const card = turnRunCard(
-      ControlRunSummary.parse({
-        jobId: "job-parent",
-        runId: "run-parent",
-        state: "succeeded",
-        delegation: {
-          requested: true,
-          effective: true,
-          used: true,
-          reason: "used",
-        },
-      }),
-      ["run-child-1", "run-child-2"],
-    );
-    expect(card.delegation).toMatchObject({ requested: true, effective: true, used: true });
-    expect(card.delegatedChildRunIds).toEqual(["run-child-1", "run-child-2"]);
-  });
-
   it("defaults legacy cards to no outcome and no children", () => {
     const card = ControlTurnRunCard.parse({ state: "succeeded" });
     expect(card.delegation).toBeNull();

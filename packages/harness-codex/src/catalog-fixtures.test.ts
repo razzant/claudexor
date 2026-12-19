@@ -13,16 +13,28 @@ import { CODEX_HTTP_CLIENT_VERSION } from "./http-client-version.js";
 import { parseCodexModelCatalog } from "./model.js";
 
 const PREVIOUS = "0.153.3";
-const read = (version: string): unknown =>
+const read = (
+  version: string,
+): { models: Array<{ slug: string; minimal_client_version: string }> } =>
   JSON.parse(
     readFileSync(new URL(`../fixtures/models-http-${version}.json`, import.meta.url), "utf8"),
   );
 
 describe(`Codex HTTP catalog at client_version ${PREVIOUS} vs ${CODEX_HTTP_CLIENT_VERSION}`, () => {
-  const before = parseCodexModelCatalog(read(PREVIOUS));
-  const after = parseCodexModelCatalog(read(CODEX_HTTP_CLIENT_VERSION));
+  const previous = read(PREVIOUS);
+  const current = read(CODEX_HTTP_CLIENT_VERSION);
+  const before = parseCodexModelCatalog(structuredClone(previous));
+  const after = parseCodexModelCatalog(structuredClone(current));
 
   it("keeps every shared row identical (efforts, tiers, windows, modalities, default)", () => {
+    for (const [fixture, rows] of [
+      [previous, before],
+      [current, after],
+    ] as const) {
+      expect(rows.map((row) => row.id).sort()).toEqual(
+        fixture.models.map((row) => row.slug).sort(),
+      );
+    }
     const byId = new Map(after.map((entry) => [entry.id, entry]));
     for (const entry of before) {
       expect(byId.get(entry.id), `${entry.id} disappeared at ${CODEX_HTTP_CLIENT_VERSION}`).toEqual(
@@ -34,21 +46,17 @@ describe(`Codex HTTP catalog at client_version ${PREVIOUS} vs ${CODEX_HTTP_CLIEN
   it("only adds the models the backend floors at a newer client version, and keeps the default", () => {
     const added = after.filter((entry) => !before.some((old) => old.id === entry.id));
     expect(added.map((entry) => entry.id).sort()).toEqual(["gpt-6-luna", "gpt-6-sol"]);
-    expect(before.find((entry) => entry.isDefault)?.id).toBe("gpt-6-astra");
-    expect(after.find((entry) => entry.isDefault)?.id).toBe("gpt-6-astra");
+    for (const rows of [before, after]) {
+      expect(rows.filter((entry) => entry.isDefault).map((entry) => entry.id)).toEqual([
+        "gpt-6-astra",
+      ]);
+    }
     for (const entry of added) {
       expect(entry.contextWindow).toBe(272000);
       expect(entry.reasoningEfforts).toContain("xhigh");
+      expect(current.models.find((row) => row.slug === entry.id)?.minimal_client_version).toBe(
+        "0.155.0",
+      );
     }
-  });
-
-  it("records the floor the backend applies, so the refusal can name it when the row is visible", () => {
-    const raw = read(CODEX_HTTP_CLIENT_VERSION) as { models: Array<Record<string, unknown>> };
-    const floors = Object.fromEntries(
-      raw.models
-        .filter((model) => ["gpt-6-sol", "gpt-6-luna"].includes(String(model.slug)))
-        .map((model) => [model.slug, model.minimal_client_version]),
-    );
-    expect(floors).toEqual({ "gpt-6-sol": "0.155.0", "gpt-6-luna": "0.155.0" });
   });
 });

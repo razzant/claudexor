@@ -29,11 +29,13 @@ describe("OpenRouter key allowance source", () => {
       ["work", "bbbbbbbbbbbbbbbb"],
     ]);
     expect(options.request.mock.calls.map((call) => call[1])).toEqual(keys.map((k) => k.key));
+    options.request.mockClear();
     const exact = await refreshOpenRouterKeyAllowance(options, {
       foreground: true,
       target: { harness: "openrouter", profile_id: null },
     });
     expect(exact.resources?.map((r) => r.target.profile_id)).toEqual([null]);
+    expect(options.request.mock.calls.map((call) => call[1])).toEqual([keys[0]!.key]);
   });
 
   it("drops a read whose key was replaced while it was in flight", async () => {

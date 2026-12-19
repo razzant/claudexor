@@ -15,11 +15,20 @@
 import { build } from "esbuild";
 import { fork, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { loadavg, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { withWorkerSections } from "./lib/daemon-load-observer.mjs";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   benchmarkOptions,
@@ -27,6 +36,7 @@ import {
   instrumentSyncFunction,
   loopTail,
   runSummary,
+  sameModulePath,
   trialOrder,
 } from "./lib/daemon-load-bench.mjs";
 
@@ -49,7 +59,7 @@ const results = {
   readsPerSecond: 60,
   rounds,
   instrumentation:
-    "identical post-COMMIT histogram, BEGIN wait, external-write and run-detail timers on both builds; per-window maxima captured at the native loop roll via IPC",
+    "identical post-COMMIT histogram, BEGIN wait, external-write and run-detail timers on both builds; main-thread maxima at each loop roll, worker sections separately by completion time",
   attribution:
     "worst labelled synchronous section in each loop window; temporal association, not proof of the exact cause of its maximum delay",
   trials: [],
@@ -80,6 +90,10 @@ async function bundle(tree, label) {
     loop: "daemon/src/loop-facts.ts",
   }))
     aliases[`@fixture/${name}`] = join(tree, "packages", path);
+  // Older trees kept detailFor in daemon-server before bulk projection moved.
+  const projection = join(tree, "packages/control-api/src/run-projection.ts");
+  const detailSource = existsSync(projection) ? projection : aliases["@fixture/http"];
+  let detailInstrumented = false;
   const outfile = join(scratch, `claudexord-${label}.mjs`);
   await build({
     entryPoints: [join(repo, "scripts/benchmarks/daemon-load-fixture.mjs")],
@@ -97,22 +111,33 @@ async function bundle(tree, label) {
       {
         name: "benchmark-sync-labels",
         setup(builder) {
-          builder.onLoad({ filter: /[\\/](external-files|daemon-server)\.ts$/ }, ({ path }) => {
-            const external = path.endsWith("external-files.ts");
-            return {
-              contents: instrumentSyncFunction(
-                readFileSync(path, "utf8"),
-                external ? "writeExternalFile" : "detailFor",
-                external ? "store.external_write" : "control.run_detail",
-              ),
-              loader: "ts",
-            };
-          });
+          builder.onLoad(
+            { filter: /[\\/](external-files|daemon-server|run-projection)\.ts$/ },
+            ({ path }) => {
+              const external = path.endsWith("external-files.ts");
+              // esbuild reports the physical path: a tree spelled through a
+              // symlinked tmpdir must not silently skip the chosen module.
+              if (!external && !sameModulePath(path, detailSource)) return;
+              if (!external) detailInstrumented = true;
+              return {
+                contents: instrumentSyncFunction(
+                  readFileSync(path, "utf8"),
+                  external ? "writeExternalFile" : "detailFor",
+                  external ? "store.external_write" : "control.run_detail",
+                ),
+                loader: "ts",
+              };
+            },
+          );
         },
       },
     ],
     logLevel: "warning",
   });
+  // Pin the module choice: the detail source must actually be part of this
+  // bundle, or the trial would later fail with an unexplained zero count.
+  if (!detailInstrumented)
+    throw new Error(`run-detail module was never instrumented: ${detailSource}`);
   return outfile;
 }
 
@@ -148,8 +173,12 @@ async function trial(bundlePath, label, round) {
   });
   owned.add(child);
   const loops = [];
+  const workerSections = [];
   child.on("message", (value) => {
-    if (value.loopWindow) loops.push(value.loopWindow);
+    if (value.loopWindow) {
+      loops.push(value.loopWindow);
+      workerSections.push(...value.workerSections);
+    }
   });
   let stderr = "";
   child.stderr.on("data", (data) => {
@@ -204,6 +233,7 @@ async function trial(bundlePath, label, round) {
     const began = performance.now();
     const done = message((value) => value.done);
     child.send("start");
+    let reads = 0;
     const clients = Array.from({ length: 4 }, (_, client) =>
       (async () => {
         for (let i = 0; i < (seconds * results.readsPerSecond) / 4; i++) {
@@ -213,6 +243,7 @@ async function trial(bundlePath, label, round) {
           const detail = await get(`/v2/runs/run-${(i + client) % 9}`);
           if (detail.lastSeq !== 100)
             throw new Error("run-detail projection did not read its event fixture");
+          reads++;
         }
       })(),
     );
@@ -243,7 +274,30 @@ async function trial(bundlePath, label, round) {
     const captured = loops[capturedIndex];
     if (!captured || JSON.stringify(captured.delay) !== JSON.stringify(last.loop.delay))
       throw new Error("loop attribution does not match the status window");
-    const completedLoops = loops.slice(0, capturedIndex + 1);
+    const completedLoops = withWorkerSections(loops.slice(0, capturedIndex + 1), workerSections);
+    if (reads !== seconds * results.readsPerSecond)
+      throw new Error(`incomplete workload: ${reads} detail reads`);
+    const count = (field, operation) =>
+      completedLoops.reduce(
+        (n, window) => n + (window[field].find((s) => s.operation === operation)?.count ?? 0),
+        0,
+      );
+    for (const operation of ["store.begin_immediate", "store.commit"]) {
+      const actual = count("syncSections", operation);
+      if (actual !== work.writes)
+        throw new Error(`${operation} timings: ${actual} for ${work.writes} writes`);
+    }
+    const external = count("syncSections", "store.external_write");
+    if (external !== Math.ceil(work.writes / 20))
+      throw new Error(`missing external write timings: ${external} for ${work.writes} writes`);
+    const workerReads = count("workerSections", "control.run_detail");
+    const measured = workerReads + count("syncSections", "control.run_detail");
+    const projected = last.timing?.bulk?.find((s) => s.kind === "detail")?.projection.count;
+    if (measured !== reads || (projected !== undefined && projected !== workerReads))
+      throw new Error(
+        `run-detail timings: ${measured} for ${reads} reads (worker ${workerReads}, projected ${projected})`,
+      );
+
     const eventLoop = loopTail(completedLoops);
     const passes = samples.map((sample) => sample.store.flusher?.last_pass).filter(Boolean);
     const row = {
@@ -252,7 +306,7 @@ async function trial(bundlePath, label, round) {
       pid: child.pid,
       pragmas: ready.pragmas,
       writes: work.writes,
-      reads: seconds * results.readsPerSecond,
+      reads,
       elapsedMs: work.elapsedMs,
       loadStart,
       loadEnd: loadavg()[0],

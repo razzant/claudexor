@@ -1078,5 +1078,15 @@ describe("the runner's start-claim barrier", () => {
       run_id: null,
       enqueue_error: expect.objectContaining({ code: "store_flush_unavailable" }),
     });
+    expect(
+      f.sql.graph.threads.settleStartClaim({
+        claimId: claim.claimId,
+        operation: claim.operation,
+        threadId: thread.id,
+        key: KEY,
+        requestDigest: claim.requestDigest,
+        observeOnly: true,
+      }),
+    ).toMatchObject({ state: "consumed", target: { kind: "turn", id: turn.id }, commandId: id });
   });
 });

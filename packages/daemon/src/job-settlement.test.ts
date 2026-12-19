@@ -43,31 +43,46 @@ describe("settleJobError", () => {
     expect(JSON.stringify(settled)).not.toContain(secret);
   });
 
-  it("keeps a failed immediate terminal recovery provisional and redacts both errors", () => {
-    const secret = `sk-${"a".repeat(32)}`;
-    const settled = settleJobError({
-      thrown: Object.assign(new Error(`local finalization failed ${secret}`), {
-        code: "terminal_recovery_required",
-        status: 503,
-        retryable: false,
-      }),
-      record: runningRecord,
-      aborted: true,
-      commands: {},
-      update,
-    });
+  it.each(["missing", "failed"])(
+    "keeps immediate terminal recovery provisional and redacts both errors (%s)",
+    (failure) => {
+      const secret = `sk-${"a".repeat(32)}`;
+      const diagnostic = `sk-${"b".repeat(32)}`;
+      const settled = settleJobError({
+        thrown: Object.assign(new Error(`local finalization failed ${secret}`), {
+          code: "terminal_recovery_required",
+          status: 503,
+          retryable: false,
+        }),
+        record: runningRecord,
+        aborted: true,
+        commands:
+          failure === "missing"
+            ? {}
+            : {
+                findById: () => {
+                  throw new Error(`read failed ${diagnostic}`);
+                },
+              },
+        update,
+      });
 
-    expect(settled).toMatchObject({
-      state: "interrupted",
-      errorCode: "terminal_recovery_required",
-      errorStatus: 503,
-      errorRetryable: false,
-    });
-    expect(settled.error).toContain(
-      "immediate terminal recovery failed: durable terminal event was not found",
-    );
-    expect(settled.error).not.toContain(secret);
-  });
+      expect(settled).toMatchObject({
+        state: "interrupted",
+        errorCode: "terminal_recovery_required",
+        errorStatus: 503,
+        errorRetryable: false,
+      });
+      expect(settled.error).toContain("local finalization failed [redacted]");
+      expect(settled.error).toContain(
+        failure === "missing"
+          ? "immediate terminal recovery failed: durable terminal event was not found"
+          : "immediate terminal recovery failed: read failed [redacted]",
+      );
+      expect(settled.error).not.toContain(secret);
+      expect(settled.error).not.toContain(diagnostic);
+    },
+  );
 
   it("attests manual replay only for an accepted turn that failed before run binding", () => {
     const settle = (record: JobRecord, thrown: Error, aborted = false) =>

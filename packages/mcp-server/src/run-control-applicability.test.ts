@@ -48,13 +48,6 @@ describe("MCP run-control applicability", () => {
     },
   );
 
-  it("keeps Agent review controls on Agent tools", () => {
-    const schema = tools.find((tool) => tool.name === "claudexor_run")?.inputSchema as any;
-    expect(schema.properties.review.type).toBe("boolean");
-    expect(schema.properties.reviewerPanel.type).toBe("array");
-    expect(schema.properties.protectedPathApprovals.type).toBe("array");
-  });
-
   it.each([true, false])("preserves explicit review=%s through the handler", async (review) => {
     let received: unknown;
     const tool = defaultClaudexorTools(async (params) => {

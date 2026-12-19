@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -159,6 +159,12 @@ describe("preimage-bound protected Git mutation", () => {
       expect(await run(repo, PATCH)).toMatchObject({ ok: true, treeMutated: !reverse });
       expect(reads).toBe(1);
       expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe(reverse ? "one\n" : "two\n");
+      expect(readFileSync(join(repo, reverse ? "b.txt" : "c.txt"), "utf8")).toBe(
+        reverse ? "delete me\n" : "created\n",
+      );
+      expect(() => lstatSync(join(repo, reverse ? "c.txt" : "b.txt"))).toThrow(
+        expect.objectContaining({ code: "ENOENT" }),
+      );
       expect(git(repo, ["diff", "--cached", "--name-only"])).toBe(
         run === applyPatchAndIndexProtected ? "a.txt\nb.txt\nc.txt\n" : "",
       );
@@ -182,7 +188,9 @@ describe("preimage-bound protected Git mutation", () => {
     expect(reversed.treeMutated).toBe(false);
     expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one\n");
     expect(readFileSync(join(repo, "b.txt"), "utf8")).toBe("delete me\n");
-    expect(() => readFileSync(join(repo, "c.txt"), "utf8")).toThrow();
+    expect(() => lstatSync(join(repo, "c.txt"))).toThrow(
+      expect.objectContaining({ code: "ENOENT" }),
+    );
     expect(readFileSync(join(repo, "keep.txt"), "utf8")).toBe("concurrent user edit\n");
     expect(readFileSync(join(repo, "untracked-user.txt"), "utf8")).toBe("preserve me\n");
     expect(git(repo, ["diff", "--cached", "--name-only"])).toBe("");

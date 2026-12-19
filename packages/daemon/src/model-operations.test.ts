@@ -38,6 +38,14 @@ afterEachClosed(async () => {
   };
 });
 
+function holdOperation() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { gate, release };
+}
+
 const request = (content = "own conversation") =>
   ModelCallRequest.parse({
     source: "codex",
@@ -298,15 +306,24 @@ describe("model operations over the existing daemon command substrate", () => {
       };
     });
     const ref = f.upload();
-    vi.spyOn(f.resources, "publishModel").mockImplementation(() => {
+    const publish = vi.spyOn(f.resources, "publishModel").mockImplementation(() => {
       throw new Error("fixture publication unavailable");
     });
     const created = await f.operations.create(ref, "proof-not-published");
     const done = await f.terminal(created.id);
+    expect(publish).toHaveBeenCalledOnce();
+    expect(JSON.parse(Buffer.from(publish.mock.calls[0]![0]).toString()).problem).toMatchObject({
+      code: "transport_not_delivered",
+      context: {
+        generationStarted: false,
+        requestDelivery: { state: "not_delivered", basis: "incomplete_upload" },
+      },
+    });
     expect(done).toMatchObject({
       state: "interrupted",
       dispatch: { state: "unknown", startedAt: expect.any(String) },
       response: { state: "absent" },
+      problem: { message: "fixture publication unavailable" },
     });
   });
 
@@ -1001,6 +1018,8 @@ describe("model operations over the existing daemon command substrate", () => {
       f.operations.acknowledge(created.id, f.operations.readResult(created.id).sha256);
       const replacement = f.upload();
       f.resources.releaseModel(replacement);
+      const syncRead = vi.spyOn(f.resources, "readModel");
+      const asyncRead = vi.spyOn(f.resources, "readModelAsync");
       const replay = await fetch(endpoint, {
         method: "POST",
         headers,
@@ -1011,6 +1030,8 @@ describe("model operations over the existing daemon command substrate", () => {
         id: created.id,
         response: { state: "acknowledged" },
       });
+      expect(syncRead).not.toHaveBeenCalled();
+      expect(asyncRead).not.toHaveBeenCalled();
       expect(f.records()).toHaveLength(1);
       expect(f.sends).toHaveBeenCalledTimes(1);
     },
@@ -1066,15 +1087,13 @@ describe("model operations over the existing daemon command substrate", () => {
   });
 
   it("does not report model jobs as Agent Runs while normal capacity sees them", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { gate, release } = holdOperation();
     const f = await fixture(async (_input, ctx) => {
       await ctx.onDispatch(route);
       await gate;
       return result();
     });
+    cleanup.push(async () => release());
     const first = await f.operations.create(f.upload(), "first");
     const secondRef = f.upload(request("second"));
     const second = await f.operations.create(secondRef, "second");
@@ -1100,11 +1119,8 @@ describe("model operations over the existing daemon command substrate", () => {
     expect((await f.operations.cancel(first.id)).state).toBe("succeeded");
   });
 
-  it("expires model receipts 30 days after terminal, after result custody and outside the product cap", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+  it("retires settled receipts after 24 hours and preserves 30-day result pickup outside the product cap", async () => {
+    const { gate, release } = holdOperation();
     const posts = vi.fn();
     const f = await fixture(
       async (input, context) => {
@@ -1155,7 +1171,12 @@ describe("model operations over the existing daemon command substrate", () => {
     );
     const tornRef = f.upload(request("torn"));
     const torn = await f.terminal((await f.operations.create(tornRef, "torn")).id);
-    expect(torn).toMatchObject({ state: "interrupted", dispatch: { state: "unknown" } });
+    expect(torn).toMatchObject({
+      state: "interrupted",
+      dispatch: { state: "unknown" },
+      cost: null,
+      usage: { input_tokens: null },
+    });
     const held = await f.operations.create(f.upload(request("hold")), "hold");
     await vi.waitFor(() => expect(posts).toHaveBeenCalledWith("hold"), { timeout: 10_000 });
     f.store.accept({
@@ -1176,6 +1197,8 @@ describe("model operations over the existing daemon command substrate", () => {
     f.server.pruneHistory();
     expect(f.records()).toHaveLength(5);
     expect((await f.operations.create(ackRef, "acked")).id).toBe(acked.id);
+    const saved = ModelOperationParams.parse(f.store.get(torn.id)!.params).request;
+    expect((await f.operations.create(saved, "torn")).id).toBe(torn.id);
     expect(posts).toHaveBeenCalledTimes(4);
 
     // At 24h (1A), acknowledged and unknown-outcome receipts go, while unacknowledged `ready` keeps its 30d custody window!
@@ -1202,15 +1225,14 @@ describe("model operations over the existing daemon command substrate", () => {
     ] as const) {
       const replay = await http("", { request: ref }, key);
       expect(replay).toMatchObject({ status: 404, body: { code: "resource_not_found" } });
-      expect(replay.body.code).not.toBe("model_request_invalid");
     }
     expect(posts).toHaveBeenCalledTimes(4);
 
     // At 30d, `ready` expires; unreconciled it stays, then 24h after recorded expiry it retires.
-    const readyExpiresAt = Date.parse(
-      (ready.response as { state: "ready"; expiresAt: string }).expiresAt,
-    );
-    f.setNow(new Date(terminalAt + DAYS_30));
+    if (ready.response.state !== "ready") throw new Error("expected ready result");
+    const readyExpiresAt = Date.parse(ready.response.readyAt) + DAYS_30;
+    expect(Date.parse(ready.response.expiresAt)).toBe(readyExpiresAt);
+    f.setNow(new Date(readyExpiresAt));
     f.server.pruneHistory();
     expect(f.operations.inspect(ready.id).response.state).toBe("expired");
     expect(f.operations.reconcileResources().errors).toEqual([]);
@@ -1250,7 +1272,7 @@ describe("model operations over the existing daemon command substrate", () => {
       commands: sql.graph.commands,
       resourceQueries: sql.graph.commands.queries,
       resources: () => resources,
-      now: () => new Date(terminalAt + DAYS_30 + HOURS_24),
+      now: () => new Date(readyExpiresAt + HOURS_24),
       enqueue: async () => {
         throw new Error("replay cannot enqueue");
       },
@@ -1273,13 +1295,15 @@ describe("model operations over the existing daemon command substrate", () => {
   });
 
   it("does not report a provider response when the durable dispatch write fails", async () => {
+    let dispatchError: unknown;
     const sends = vi.fn();
     const f = await fixture(async (_request, ctx) => {
       try {
         await ctx.onDispatch(route);
         sends();
         return result();
-      } catch {
+      } catch (error) {
+        dispatchError = error;
         return { ...result(), outcome: "failed", message: null };
       }
     });
@@ -1290,39 +1314,21 @@ describe("model operations over the existing daemon command substrate", () => {
     );
     const created = await f.operations.create(f.upload(), "dispatch-write-failed");
     const done = await f.terminal(created.id);
+    expect(dispatchError).toMatchObject({
+      message: expect.stringContaining("fixture SQL write failed"),
+    });
     expect(done.state).toBe("failed");
     expect(done.dispatch.state).toBe("not_started");
     expect(sends).not.toHaveBeenCalled();
   });
 
-  it("marks an interrupted physical send unknown rather than never-sent or free", async () => {
-    const f = await fixture(async (_input, context) => {
-      await context.onDispatch(route);
-      throw new Error("upstream disappeared");
-    });
-    const created = await f.operations.create(f.upload(), "torn");
-    const done = await f.terminal(created.id);
-    expect(done.state).toBe("interrupted");
-    expect(done.dispatch.state).toBe("unknown");
-    expect(done.cost).toBeNull();
-    expect(done.usage.input_tokens).toBeNull();
-    expect(
-      (
-        await f.operations.create(
-          ModelOperationParams.parse(f.store.get(created.id)!.params).request,
-          "torn",
-        )
-      ).id,
-    ).toBe(created.id);
-  });
-
   it("refuses malformed UTF-8 and ordinary attachment refs before admission", async () => {
     const f = await fixture();
-    const bytes = Buffer.concat([
-      Buffer.from('{"source":"'),
-      Buffer.from([255]),
-      Buffer.from('"}'),
-    ]);
+    // Non-fatal decoding would leave a valid request containing the replacement character.
+    const bytes = Buffer.from(JSON.stringify(request("UTF8_SENTINEL")));
+    const offset = bytes.indexOf("UTF8_SENTINEL");
+    expect(offset).toBeGreaterThanOrEqual(0);
+    bytes[offset] = 0xff;
     await expect(
       f.operations.create(f.resources.publishModel(bytes), "utf8"),
     ).rejects.toMatchObject({
@@ -1374,10 +1380,7 @@ describe("model operations over the existing daemon command substrate", () => {
   it("reads a new request off the thread and keeps result GET synchronous", async () => {
     const f = await fixture();
     const ref = f.upload();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { gate, release } = holdOperation();
     const original = f.resources.readModelAsync.bind(f.resources);
     let entered = false;
     let settled = false;
@@ -1387,6 +1390,7 @@ describe("model operations over the existing daemon command substrate", () => {
       return original(raw);
     });
     const syncRead = vi.spyOn(f.resources, "readModel");
+    cleanup.push(async () => release());
     const creating = f.operations.create(ref, "off-thread").finally(() => {
       settled = true;
     });
@@ -1397,7 +1401,7 @@ describe("model operations over the existing daemon command substrate", () => {
     const created = await creating;
     expect(syncRead).not.toHaveBeenCalled();
     await f.terminal(created.id);
-    syncRead.mockClear();
+    expect(syncRead).not.toHaveBeenCalled();
     expect(f.operations.readResult(created.id).bytes.length).toBeGreaterThan(0);
     expect(syncRead).toHaveBeenCalledTimes(1);
   });
@@ -1405,16 +1409,14 @@ describe("model operations over the existing daemon command substrate", () => {
   it("answers a same-key create whose read lost to an accepted overlap with that accepted handle", async () => {
     const f = await fixture();
     const ref = f.upload();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { gate, release } = holdOperation();
     const original = f.resources.readModelAsync.bind(f.resources);
     let reads = 0;
     vi.spyOn(f.resources, "readModelAsync").mockImplementation(async (raw) => {
       if (reads++ === 0) await gate;
       return original(raw);
     });
+    cleanup.push(async () => release());
     const slow = f.operations.create(ref, "overlap");
     await vi.waitFor(() => expect(reads).toBe(1));
     const fast = await f.operations.create(ref, "overlap");
@@ -1438,25 +1440,7 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(f.sends).not.toHaveBeenCalled();
   });
 
-  it("replays accepted authority before validating an already released replacement upload", async () => {
-    const f = await fixture();
-    const created = await f.operations.create(f.upload(), "accepted-before-validation");
-    await f.terminal(created.id);
-    f.operations.acknowledge(created.id, f.operations.readResult(created.id).sha256);
-    const replacement = f.upload();
-    f.resources.releaseModel(replacement);
-    const syncRead = vi.spyOn(f.resources, "readModel");
-    const asyncRead = vi.spyOn(f.resources, "readModelAsync");
-    const replay = await f.operations.create(replacement, "accepted-before-validation");
-    expect(replay.id).toBe(created.id);
-    expect(replay.response.state).toBe("acknowledged");
-    expect(syncRead).not.toHaveBeenCalled();
-    expect(asyncRead).not.toHaveBeenCalled();
-    expect(f.records()).toHaveLength(1);
-    expect(f.sends).toHaveBeenCalledTimes(1);
-  });
-
-  it("a malformed raw model command cannot poison another operation's cleanup", async () => {
+  it("isolates a malformed command, rejects a wrong ACK and reclaims only the expired response after preview", async () => {
     const f = await fixture();
     f.store.accept({
       id: "malformed",
@@ -1464,16 +1448,10 @@ describe("model operations over the existing daemon command substrate", () => {
       idempotencyKey: "malformed",
       clientId: "fixture",
     });
-    const created = await f.operations.create(f.upload(), "valid-after-malformed");
-    await f.terminal(created.id);
-    f.store.update("malformed", { state: "failed" });
-    expect(f.operations.reconcileResources().errors).toEqual([]);
-  });
-
-  it("a wrong ACK cannot release content; expiry is 30 days from ready, with dry-run cleanup", async () => {
-    const f = await fixture();
     const created = await f.operations.create(f.upload(), "expiry");
     const done = await f.terminal(created.id);
+    f.store.update("malformed", { state: "failed" });
+    expect(f.operations.reconcileResources().errors).toEqual([]);
     if (done.response.state !== "ready") throw new Error("expected ready result");
     const ready = done.response;
     expect(Date.parse(ready.expiresAt) - Date.parse(ready.readyAt)).toBe(30 * 24 * 60 * 60 * 1000);
@@ -1487,44 +1465,60 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(() => f.operations.readResult(created.id)).toThrowError(
       expect.objectContaining({ status: 410 }),
     );
-    expect(f.operations.reconcileResources(true).released).toContain(ready.ref.resourceId);
+    const expected = { released: [ready.ref.resourceId], errors: [] };
+    expect(f.operations.reconcileResources(true)).toEqual(expected);
     expect(f.resources.readModel(ready.ref).length).toBeGreaterThan(0);
-    expect(f.operations.reconcileResources().errors).toEqual([]);
-    expect(() => f.resources.readModel(ready.ref)).toThrow();
+    expect(f.operations.reconcileResources()).toEqual(expected);
+    expect(() => f.resources.readModel(ready.ref)).toThrow(
+      expect.objectContaining({ code: "resource_not_found" }),
+    );
     expect(f.operations.inspect(created.id).response.state).toBe("expired");
   });
 
   it("retains an input shared with another live command until both settle", async () => {
-    let release!: () => void;
+    const firstSend = holdOperation(),
+      secondSend = holdOperation();
     let count = 0;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
     const f = await fixture(async (_input, context) => {
       await context.onDispatch(route);
-      if (++count === 1) await gate;
+      await (++count === 1 ? firstSend : secondSend).gate;
       return result();
+    });
+    cleanup.push(async () => {
+      firstSend.release();
+      secondSend.release();
     });
     const ref = f.upload();
     const first = await f.operations.create(ref, "shared-first");
     const second = await f.operations.create(ref, "shared-second");
-    release();
+    firstSend.release();
     await f.terminal(first.id);
+    await vi.waitFor(
+      () =>
+        expect(
+          count === 2 || !["queued", "running"].includes(f.operations.inspect(second.id).state),
+        ).toBe(true),
+      { timeout: 10_000 },
+    );
+    expect(count).toBe(2);
+    expect(f.operations.inspect(second.id).state).toBe("running");
+    expect(f.resources.readModel(ref)).toEqual(Buffer.from(JSON.stringify(request())));
+    secondSend.release();
     await f.terminal(second.id);
     expect(count).toBe(2);
-    expect(() => f.resources.readModel(ref)).toThrow();
+    expect(() => f.resources.readModel(ref)).toThrow(
+      expect.objectContaining({ code: "resource_not_found" }),
+    );
   });
 
   it("a redundant replay preserves a different command's live input resource", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { gate, release } = holdOperation();
     const f = await fixture(async (_input, context) => {
       await context.onDispatch(route);
       await gate;
       return result();
     });
+    cleanup.push(async () => release());
     const first = await f.operations.create(f.upload(), "shared-copy-first");
     const secondRef = f.upload();
     const second = await f.operations.create(secondRef, "shared-copy-second");
@@ -1771,10 +1765,7 @@ describe("the requested model on failed operations (#649)", () => {
   });
 
   it("keeps the name create validated through a queued cancel and a restart while queued, over HTTP and SQL", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { gate, release } = holdOperation();
     const posts = vi.fn();
     const f = await fixture(async (_input, context) => {
       await context.onDispatch(route);
@@ -1907,10 +1898,7 @@ describe("the requested model on failed operations (#649)", () => {
   });
 
   it("keeps the name create validated when execution cannot read the request bytes", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { gate, release } = holdOperation();
     const posts = vi.fn();
     const f = await fixture(async (_input, context) => {
       await context.onDispatch(route);
@@ -2020,10 +2008,8 @@ describe("the requested model on failed operations (#649)", () => {
 });
 
 it("publishes optional preparation timings at dispatch and freezes them before inference", async () => {
-  let release!: () => void, entered!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { gate, release } = holdOperation();
+  let entered!: () => void;
   const dispatched = new Promise<void>((resolve) => {
     entered = resolve;
   });
@@ -2037,6 +2023,7 @@ it("publishes optional preparation timings at dispatch and freezes them before i
     await measureModelPreparation("adapterBody", async () => {});
     return result();
   });
+  cleanup.push(async () => release());
   const started = await f.operations.create(f.upload(), "timing");
   await dispatched;
   const during = f.operations.inspect(started.id, true).preparation!;

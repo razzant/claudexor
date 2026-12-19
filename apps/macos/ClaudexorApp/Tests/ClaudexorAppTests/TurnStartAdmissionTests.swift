@@ -6,27 +6,17 @@ import ClaudexorKit
 @Suite(.serialized)
 struct TurnStartAdmissionTests {
     @Test func auxiliaryCardProjectionKeepsRoutingAndDropsHiddenControls() {
-        var options = TurnOptions()
-        options.maxUsd = 12
-        options.access = "full"
-        options.web = "live"
-        options.untilClean = true
-        options.delegate = true
-        options.council = true
-        options.models = ["codex": "gpt-5.6-terra", "claude": "claude-opus-5"]
-        options.authRoute = "subscription"
-        options.effort = "high"
+        let models = ["codex": "gpt-5.6-terra", "claude": "claude-opus-5"]
+        let options = TurnOptions(
+            maxUsd: 12, access: "full", web: "live", untilClean: true, maxAttempts: 7,
+            delegate: true, council: true, councilN: 4, browser: true, models: models,
+            review: true, reviewerPanel: [.init(harness: "claude")],
+            protectedPathApprovals: [.init(path: "notes.txt")],
+            tests: [.init(program: "pnpm", args: ["test"])],
+            authRoute: "subscription", effort: "high", overridePlanReadiness: true)
 
-        let projected = options.routingOverridesOnly
-        #expect(projected.models == options.models)
-        #expect(projected.authRoute == "subscription")
-        #expect(projected.effort == "high")
-        #expect(projected.maxUsd == nil)
-        #expect(projected.access == nil)
-        #expect(projected.web == nil)
-        #expect(!projected.untilClean)
-        #expect(!projected.delegate)
-        #expect(!projected.council)
+        #expect(options.routingOverridesOnly == TurnOptions(
+            maxAttempts: 3, models: models, authRoute: "subscription", effort: "high"))
     }
 
     @MainActor
@@ -54,6 +44,7 @@ struct TurnStartAdmissionTests {
             target: target)
 
         #expect(!sent)
+        #expect(model.threadStatus == "Git is unavailable. Install Git and recheck.")
         #expect(requests.count == 0)
     }
 
@@ -131,11 +122,13 @@ struct TurnStartAdmissionTests {
             target: target)
 
         #expect(!sent)
+        #expect(model.threadStatus == "Git is unavailable. Install Git and recheck.")
         #expect(requests.count == 0)
     }
 
     @MainActor
-    @Test func inPlacePlanAnswerWithoutGitPassesButIsolatedPlanFailsClosed() async throws {
+    @Test(arguments: [nil, "plan-source"])
+    func inPlacePlanWithoutGitPassesButIsolatedPlanFailsClosed(answersPlanRunId: String?) async throws {
         defer { TurnStartStubURLProtocol.handler = nil }
         let model = turnStartModel(port: 12_343)
         let root = "/tmp/plan-answer"
@@ -173,15 +166,19 @@ struct TurnStartAdmissionTests {
             eligibleHarnesses: [])
 
         #expect(await model.composerSend(
-            prompt: "Answers", mode: .plan, target: inPlace))
-        let expected = ["GET /v2/operations", "POST /v2/threads/thread-plan/turns", "GET /v2/runs"]
-        #expect(requests.methodPaths == expected)
+            prompt: "Answers", mode: .plan, answersPlanRunId: answersPlanRunId, target: inPlace))
+        let expected = ["GET 12343 /v2/operations", "POST 12343 /v2/threads/thread-plan/turns",
+                        "GET 12343 /v2/runs"]
+        #expect(requests.routes == expected)
         let post = try #require(requests.first(method: "POST", path: "/v2/threads/thread-plan/turns"))
         let body = try #require(try turnStartRequestObject(post))
-        #expect(body["mode"] as? String == "plan" && body["creditApproval"] == nil)
+        #expect(body["mode"] as? String == "plan")
+        #expect(body["answersPlanRunId"] as? String == answersPlanRunId)
+        #expect(body["creditApproval"] == nil)
         #expect(!(await model.composerSend(
-            prompt: "Answers", mode: .plan, target: isolated)))
-        #expect(requests.methodPaths == expected)
+            prompt: "Answers", mode: .plan, answersPlanRunId: answersPlanRunId, target: isolated)))
+        #expect(model.threadStatus == "Git is unavailable. Install Git and recheck.")
+        #expect(requests.routes == expected)
     }
 
     @MainActor
@@ -248,9 +245,12 @@ struct TurnStartAdmissionTests {
         let blocked = model.turnStartAdmission(
             target: localTarget, mode: .agent, options: .init())
         let reason = try #require(blocked.interactionBlocker)
+        #expect(reason == "Git is unavailable. Install Git and recheck.")
         #expect(blocked.finalBlocker == reason)
-        #expect(ComposerSendAvailability.resolve(
-            message: "Send", blockers: [.applicability(reason)]).disabledReason == reason)
+        let availability = ComposerSendAvailability.resolve(
+            message: "Send", blockers: [.applicability(reason)])
+        #expect(!availability.enabled && availability.disabledReason == reason)
+        #expect(availability.help == reason)
     }
 
     @MainActor
@@ -275,7 +275,7 @@ struct TurnStartAdmissionTests {
             switch (request.httpMethod, request.url?.path) {
             case ("POST", "/v2/threads"):
                 createStarted.record(request)
-                _ = releaseCreate.wait(timeout: .now() + 5)
+                try #require(releaseCreate.wait(timeout: .now() + 5) == .success)
                 return turnStartResponse(request, body: testThreadJSON(
                     id: "thread-frozen", root: "/remote/original",
                     workspace: "isolated", eligible: ["claude", "cursor"]))
@@ -355,6 +355,9 @@ struct TurnStartAdmissionTests {
                 body: #"{"jobId":"job-retry","state":"queued","error":null}"#)
         }
 
+        #expect(!(await model.retryTurn(
+            locationID: .local, threadId: "same-id", turnId: "refused")))
+        #expect(requests.count == 0)
         #expect(await model.retryTurn(
             locationID: remote, threadId: "same-id", turnId: "refused"))
         #expect(requests.count == 1)
@@ -414,10 +417,11 @@ struct TurnStartAdmissionTests {
                 onMaterializedThread: { _ in false })
         }
         let connectDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !(await connectGate.isWaiting) {
-            try #require(ContinuousClock.now <= connectDeadline, "connect never started")
+        while !(await connectGate.isWaiting) || !model.turnSubmitting {
+            try #require(ContinuousClock.now <= connectDeadline, "turn did not reach reconnect")
             await Task.yield()
         }
+        #expect(model.remoteClients[locationID] == nil && requests.count == 0)
         model.draftExecutionLocation = .local
         model.projectRoot = "/local/replacement"
         model.draftRemoteProjectRoot = "/remote/replacement"
@@ -463,7 +467,7 @@ struct TurnStartAdmissionTests {
                   request.url?.path == "/v2/threads"
             else { throw TurnStartTestError.unexpectedRequest }
             createStarted.record(request)
-            _ = releaseCreate.wait(timeout: .now() + 5)
+            try #require(releaseCreate.wait(timeout: .now() + 5) == .success)
             return turnStartResponse(request, body: testThreadJSON(
                 id: "thread-client-a", root: target.repoRoot,
                 workspace: "in_place"))
@@ -510,9 +514,13 @@ struct TurnStartAdmissionTests {
             let root = TurnStartRequestParsing.queryValue(
                 "repoRoot", in: request)
             switch (request.httpMethod, request.url?.path, root) {
+            case ("GET", "/v2/run-applicability", "/remote/root-b"):
+                let response = try testRunApplicabilityResponse(root: "/remote/root-b", inPlaceAgentConvergence: false)
+                return turnStartResponse(request, body: String(
+                    decoding: try JSONEncoder().encode(response), as: UTF8.self))
             case ("GET", "/v2/run-applicability", "/remote/root-a"):
                 rootAStarted.record(request)
-                _ = releaseRootA.wait(timeout: .now() + 5)
+                try #require(releaseRootA.wait(timeout: .now() + 5) == .success)
                 let response = try testRunApplicabilityResponse(root: "/remote/root-a")
                 return turnStartResponse(request, body: String(
                     decoding: try JSONEncoder().encode(response), as: UTF8.self))
@@ -544,12 +552,15 @@ struct TurnStartAdmissionTests {
             try #require(ContinuousClock.now <= rootADeadline, "root A probe never started")
             await Task.yield()
         }
-        model.runApplicabilityProjections[locationID] = .ready(
-            try testRunApplicabilityResponse(root: "/remote/root-b"))
-        #expect(model.runApplicabilityProjections[locationID]?.repoRoot == "/remote/root-b")
+        // A later view refresh for B is authoritative for display, not for the pending turn on A.
+        let other = try testRunApplicabilityResponse(root: "/remote/root-b", inPlaceAgentConvergence: false)
+        await model.refreshRunApplicability(repoRoot: other.repoRoot, locationID: locationID)
+        #expect(model.runApplicabilityProjections[locationID] == .ready(other))
         releaseRootA.signal()
 
         #expect(await send.value)
+        #expect(model.runApplicabilityProjections[locationID] == .ready(other))
+        #expect(requests.first(method: "POST", path: "/v2/threads/thread-root-a/turns") != nil)
         let create = try #require(requests.first(method: "POST", path: "/v2/threads"))
         let body = try #require(try turnStartRequestObject(create))
         #expect((body["scope"] as? [String: Any])?["root"] as? String == "/remote/root-a")
@@ -581,13 +592,14 @@ struct TurnStartAdmissionTests {
             }
             switch (request.httpMethod, request.url?.path) {
             case ("POST", "/v2/uploads"):
+                guard finalizeStarted.count == 0 else { throw TurnStartTestError.unexpectedRequest }
                 return turnStartResponse(request, status: 201,
                     body: #"{"uploadId":"upload-a"}"#)
             case ("PUT", "/v2/uploads/upload-a/bytes"):
                 return turnStartResponse(request, body: "{}")
             case ("POST", "/v2/uploads/upload-a/finalize"):
                 finalizeStarted.record(request)
-                _ = releaseFinalize.wait(timeout: .now() + 5)
+                try #require(releaseFinalize.wait(timeout: .now() + 5) == .success)
                 return turnStartResponse(request, status: 201,
                     body: #"{"resourceId":"resource-a"}"#)
             default:
@@ -599,9 +611,10 @@ struct TurnStartAdmissionTests {
             await model.composerSend(
                 prompt: "Do not cross daemons",
                 mode: .plan,
-                attachments: [PendingAttachment(
-                    kind: "file", mime: "text/plain", name: "lease.txt",
-                    data: Data("lease".utf8))],
+                attachments: [
+                    PendingAttachment(kind: "file", mime: "text/plain", name: "lease.txt", data: Data("lease".utf8)),
+                    PendingAttachment(kind: "file", mime: "text/plain", name: "next.txt", data: Data("next".utf8)),
+                ],
                 target: target)
         }
         let uploadDeadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -613,8 +626,12 @@ struct TurnStartAdmissionTests {
         releaseFinalize.signal()
 
         #expect(!(await send.value))
-        #expect(requests.first(
-            method: "POST", path: "/v2/threads/thread-upload/turns") == nil)
+        #expect(model.threadStatus == "The engine connection changed while preparing this turn. Try again.")
+        #expect(requests.routes == [
+            "POST 12355 /v2/uploads",
+            "PUT 12355 /v2/uploads/upload-a/bytes",
+            "POST 12355 /v2/uploads/upload-a/finalize",
+        ])
     }
 
     @MainActor
@@ -657,45 +674,67 @@ struct TurnStartAdmissionTests {
         #expect(requests.count == 1)
     }
 
+    // A changed thread and a changed execution location independently retire
+    // the selection. Keep the remote registered so a stray refresh reaches HTTP.
+    enum SelectionChange: CaseIterable { case thread, location, both }
+
     @MainActor
-    @Test func exactRetryDoesNotOpenAThreadSelectedDuringTheRequest() async throws {
+    @Test(arguments: ["retry", "apply"], SelectionChange.allCases)
+    func remoteActionKeepsTheNewSelection(_ action: String, _ change: SelectionChange) async throws {
         defer { TurnStartStubURLProtocol.handler = nil }
-        let locationID = ExecutionLocationID.remote(UUID())
+        let connection = RemoteConnection(sshAlias: "selected-host")
+        let location = ExecutionLocationID.remote(connection.id)
         let model = turnStartModel(port: 12_357)
-        model.remoteClients[locationID] = turnStartClient(port: 12_358)
-        model.selectedExecutionLocation = locationID
+        model.remoteConnections = [connection]
+        model.remoteClients[location] = turnStartClient(port: 12_358)
+        model.selectedExecutionLocation = location
         model.selectedThreadId = "thread-original"
-        let retryStarted = TurnStartRecorder()
-        let releaseRetry = DispatchSemaphore(value: 0)
+        model.route = .threads
+
         let requests = TurnStartRecorder()
+        let release = DispatchSemaphore(value: 0)
+        let route = "/v2/runs/run-old/\(action)"
         TurnStartStubURLProtocol.handler = { request in
             requests.record(request)
-            guard request.url?.port == 12_358,
-                  request.httpMethod == "POST",
-                  request.url?.path == "/v2/runs/run-old/retry"
+            guard request.url?.port == 12_358, request.httpMethod == "POST", request.url?.path == route,
+                  release.wait(timeout: .now() + 5) == .success
             else { throw TurnStartTestError.unexpectedRequest }
-            retryStarted.record(request)
-            _ = releaseRetry.wait(timeout: .now() + 5)
-            return turnStartResponse(request, status: 202,
-                body: #"{"retryOf":"run-old","jobId":"job-new","runId":"run-new","turnId":null,"state":"queued"}"#)
+            if action == "retry" {
+                return turnStartResponse(request, status: 202,
+                    body: #"{"retryOf":"run-old","jobId":"job-new","runId":"run-new","turnId":null,"state":"queued"}"#)
+            }
+            return turnStartResponse(request, body: #"""
+            {
+                "mode":"apply","applied":true,"branch":null,"commit":null,
+                "prUrl":null,"detail":null,"treeMutated":true,"refused":false,
+                "finalVerify":{"attempted":false,"base_sha":null,
+                "applied_cleanly":null,"gates_passed":null,"gates":[],
+                "duration_ms":null,"reason":null},
+                "targetPreimageSha":"sha256:test"
+            }
+            """#)
         }
 
-        let retry = Task { @MainActor in
-            await model.retryRunExact("run-old", locationID: locationID)
+        let pending = Task { @MainActor in
+            if action == "retry" { return await model.retryRunExact("run-old", locationID: location) }
+            return await model.applyRun(runId: "run-old", locationID: location)
         }
-        let retryDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while retryStarted.count == 0 {
-            try #require(ContinuousClock.now <= retryDeadline, "retry never started")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while requests.count == 0 {
+            try #require(ContinuousClock.now <= deadline, "remote action never started")
             await Task.yield()
         }
-        model.selectedExecutionLocation = .local
-        model.selectedThreadId = "thread-new-selection"
-        releaseRetry.signal()
+        let nextLocation: ExecutionLocationID = change == .thread ? location : .local
+        let nextThread = change == .location ? "thread-original" : "thread-new-selection"
+        model.selectedExecutionLocation = nextLocation
+        model.selectedThreadId = nextThread
+        release.signal()
 
-        #expect(await retry.value == nil)
-        #expect(requests.count == 1)
-        #expect(model.selectedExecutionLocation == .local)
-        #expect(model.selectedThreadId == "thread-new-selection")
+        #expect(await pending.value == nil)
+        #expect(requests.routes == ["POST 12358 \(route)"])
+        #expect(model.selectedExecutionLocation == nextLocation)
+        #expect(model.selectedThreadId == nextThread)
+        #expect(model.route == .threads)
     }
 
     @MainActor
@@ -715,7 +754,7 @@ struct TurnStartAdmissionTests {
                   request.url?.path == "/v2/threads/thread-a/history"
             else { throw TurnStartTestError.unexpectedRequest }
             detailStarted.record(request)
-            _ = releaseDetail.wait(timeout: .now() + 5)
+            try #require(releaseDetail.wait(timeout: .now() + 5) == .success)
             throw URLError(.networkConnectionLost)
         }
 
@@ -760,7 +799,7 @@ struct TurnStartAdmissionTests {
                     body: #"{"retryOf":"run-old","jobId":"job-new","runId":"run-new","turnId":null,"state":"queued"}"#)
             case ("GET", "/v2/runs"):
                 refreshStarted.record(request)
-                _ = releaseRefresh.wait(timeout: .now() + 5)
+                try #require(releaseRefresh.wait(timeout: .now() + 5) == .success)
                 return turnStartResponse(request, body: #"{"runs":[]}"#)
             default:
                 throw TurnStartTestError.unexpectedRequest
@@ -785,55 +824,6 @@ struct TurnStartAdmissionTests {
     }
 
     @MainActor
-    @Test func applyRunDoesNotOpenAThreadSelectedDuringTheRequest() async throws {
-        defer { TurnStartStubURLProtocol.handler = nil }
-        let locationID = ExecutionLocationID.remote(UUID())
-        let model = turnStartModel(port: 12_359)
-        model.remoteClients[locationID] = turnStartClient(port: 12_360)
-        model.selectedExecutionLocation = locationID
-        model.selectedThreadId = "thread-original"
-        let applyStarted = TurnStartRecorder()
-        let releaseApply = DispatchSemaphore(value: 0)
-        let requests = TurnStartRecorder()
-        TurnStartStubURLProtocol.handler = { request in
-            requests.record(request)
-            guard request.url?.port == 12_360,
-                  request.httpMethod == "POST",
-                  request.url?.path == "/v2/runs/run-old/apply"
-            else { throw TurnStartTestError.unexpectedRequest }
-            applyStarted.record(request)
-            _ = releaseApply.wait(timeout: .now() + 5)
-            return turnStartResponse(request, body: #"""
-            {
-                "mode":"apply","applied":true,"branch":null,"commit":null,
-                "prUrl":null,"detail":null,"treeMutated":true,"refused":false,
-                "finalVerify":{"attempted":false,"base_sha":null,
-                "applied_cleanly":null,"gates_passed":null,"gates":[],
-                "duration_ms":null,"reason":null},
-                "targetPreimageSha":"sha256:test"
-            }
-            """#)
-        }
-
-        let apply = Task { @MainActor in
-            await model.applyRun(runId: "run-old", locationID: locationID)
-        }
-        let applyDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while applyStarted.count == 0 {
-            try #require(ContinuousClock.now <= applyDeadline, "apply never started")
-            await Task.yield()
-        }
-        model.selectedExecutionLocation = .local
-        model.selectedThreadId = "thread-new-selection"
-        releaseApply.signal()
-
-        #expect(await apply.value == nil)
-        #expect(requests.count == 1)
-        #expect(model.selectedExecutionLocation == .local)
-        #expect(model.selectedThreadId == "thread-new-selection")
-    }
-
-    @MainActor
     @Test func trustRetryUsesCapturedLocationAndRepoRoot() async throws {
         defer { TurnStartStubURLProtocol.handler = nil }
         let remote = ExecutionLocationID.remote(UUID())
@@ -847,9 +837,6 @@ struct TurnStartAdmissionTests {
             }
             switch (request.httpMethod, request.url?.path) {
             case ("POST", "/v2/trust"):
-                let decodedBody = try turnStartRequestObject(request)
-                let body = try #require(decodedBody)
-                #expect(body["repoRoot"] as? String == "/remote/captured")
                 return turnStartResponse(request, body:
                     #"{"repoRoot":"/remote/captured","path":"/trust/file","allowFullAccess":true,"accessDefault":"workspace_write"}"#)
             case ("GET", "/v2/trust"):
@@ -867,7 +854,15 @@ struct TurnStartAdmissionTests {
             threadId: "thread",
             turnId: "refused",
             repoRoot: "/remote/captured"))
-        #expect(requests.count == 3)
+        #expect(requests.routes == [
+            "POST 12349 /v2/trust",
+            "GET 12349 /v2/trust",
+            "POST 12349 /v2/threads/thread/turns/refused/retry",
+        ])
+        let grant = try #require(requests.first(method: "POST", path: "/v2/trust"))
+        let body = try #require(try turnStartRequestObject(grant))
+        #expect(body["repoRoot"] as? String == "/remote/captured")
+        #expect(body["allowFullAccess"] as? Bool == true)
     }
 
     @MainActor
@@ -888,7 +883,7 @@ struct TurnStartAdmissionTests {
                   request.url?.path == "/v2/trust"
             else { throw TurnStartTestError.unexpectedRequest }
             trustStarted.record(request)
-            _ = releaseTrust.wait(timeout: .now() + 5)
+            try #require(releaseTrust.wait(timeout: .now() + 5) == .success)
             return turnStartResponse(request, body:
                 #"{"repoRoot":"/remote/trust-lease","path":"/trust/file","allowFullAccess":true,"accessDefault":"workspace_write"}"#)
         }
@@ -922,7 +917,7 @@ struct TurnStartAdmissionTests {
         model.remoteClients[remote] = turnStartClient(port: 12_351)
         let draft = try JSONDecoder().decode(
             RunAgainDraft.self,
-            from: Data(#"{"sourceRunId":"run-old","request":{"prompt":"old","mode":"ask"},"accessChoice":{"required":false},"differences":[]}"#.utf8))
+            from: Data(#"{"sourceRunId":"run-old","request":{"prompt":"old","mode":"ask","creditApproval":{"client":"old","revisions":["previous"]}},"accessChoice":{"required":false},"differences":[]}"#.utf8))
         let requests = TurnStartRecorder()
         TurnStartStubURLProtocol.handler = { request in
             requests.record(request)
@@ -939,9 +934,11 @@ struct TurnStartAdmissionTests {
 
         #expect(await model.startRunAgain(
             draft, prompt: "new", locationID: remote) == nil)
-        #expect(requests.methodPaths == ["GET /v2/operations", "POST /v2/runs"])
+        #expect(requests.routes == ["GET 12351 /v2/operations", "POST 12351 /v2/runs"])
         let posted = try #require(requests.first(method: "POST", path: "/v2/runs"))
-        #expect(try turnStartRequestObject(posted)?["creditApproval"] == nil)
+        let body = try #require(try turnStartRequestObject(posted))
+        #expect(body["prompt"] as? String == "new" && body["mode"] as? String == "ask")
+        #expect(body["creditApproval"] == nil)
     }
 
     @MainActor
@@ -974,7 +971,7 @@ struct TurnStartAdmissionTests {
 
         #expect(await model.startRunAgain(
             draft, prompt: "new", access: .workspaceWrite, locationID: .local) == nil)
-        #expect(requests.methodPaths == ["GET /v2/operations", "POST /v2/runs", "GET /v2/runs"])
+        #expect(requests.routes == ["GET 12365 /v2/operations", "POST 12365 /v2/runs", "GET 12365 /v2/runs"])
         #expect(model.successfulRunsRefreshes == 1)
         let request = try #require(requests.first(method: "POST", path: "/v2/runs"))
         let object = try #require(try turnStartRequestObject(request))
@@ -985,12 +982,60 @@ struct TurnStartAdmissionTests {
     }
 
     @MainActor
-    @Test func clientReplacementAfterRunAgainPostCannotRouteOldRunID() async throws {
+    @Test(arguments: ["start", "turn", "again"])
+    func connectionRetiredDuringCreditReadCannotSend(_ action: String) async throws {
+        defer { TurnStartStubURLProtocol.handler = nil }
+        let client = turnStartClient(port: 12_368)
+        let model = AppModel(client: client, requestNotificationAuthorization: false, loadPersistedState: false)
+        model.settingsSnapshot = try JSONDecoder().decode(SettingsSnapshot.self, from: AccountCreditFixture.settings)
+        let requests = TurnStartRecorder()
+        let release = DispatchSemaphore(value: 0)
+        TurnStartStubURLProtocol.handler = { request in
+            requests.record(request)
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/v2/operations"):
+                return turnStartResponse(request, body: String(decoding: AccountCreditFixture.catalog, as: UTF8.self))
+            case ("GET", "/v2/account-credits"):
+                try #require(release.wait(timeout: .now() + 5) == .success)
+                let grant = AccountCreditFixture.native(revision: "old-on", enabled: true, reason: nil, eligible: true)
+                return turnStartResponse(request, body: String(decoding: AccountCreditFixture.response(grant), as: UTF8.self))
+            default: throw TurnStartTestError.unexpectedRequest
+            }
+        }
+        let send = Task { @MainActor in
+            switch action {
+            case "turn":
+                return try await model.sendNewTurn(ThreadTurnRequest(prompt: "Next"), threadId: "t",
+                                                   using: client, at: .local)
+            case "again":
+                return try await model.sendNewRunAgain(.object(["prompt": .string("Old")]), prompt: "Fresh",
+                                                      access: nil, using: client, at: .local)
+            default:
+                return try await model.startNewRun(StartRunRequest(prompt: "New"), using: client)
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while requests.first(method: "GET", path: "/v2/account-credits") == nil {
+            try #require(ContinuousClock.now <= deadline, "permission was never requested")
+            await Task.yield()
+        }
+        model.adoptClientForReconnect(turnStartClient(port: 12_369))
+        release.signal()
+        await #expect(throws: GatewayError.transport(AppModel.turnStartConnectionChangedMessage)) {
+            try await send.value
+        }
+        #expect(requests.routes == ["GET 12368 /v2/operations", "GET 12368 /v2/account-credits"])
+    }
+
+    @MainActor
+    @Test(arguments: [200, 202])
+    func clientReplacementAfterRunAgainPostCannotRouteOldRunID(status: Int) async throws {
         defer { TurnStartStubURLProtocol.handler = nil }
         let firstClient = turnStartClient(port: 12_366)
         let replacementClient = turnStartClient(port: 12_367)
         let model = AppModel(
             client: firstClient, requestNotificationAuthorization: false)
+        model.route = .threads
         let draft = try JSONDecoder().decode(
             RunAgainDraft.self,
             from: Data(#"{"sourceRunId":"run-old","request":{"prompt":"old","mode":"ask"},"accessChoice":{"required":false},"differences":[]}"#.utf8))
@@ -1007,9 +1052,11 @@ struct TurnStartAdmissionTests {
                   request.url?.path == "/v2/runs"
             else { throw TurnStartTestError.unexpectedRequest }
             start.record(request)
-            _ = release.wait(timeout: .now() + 5)
-            return turnStartResponse(request, status: 202,
-                body: #"{"jobId":"job-again-a","state":"queued","error":null}"#)
+            try #require(release.wait(timeout: .now() + 5) == .success)
+            let reply = status == 202
+                ? #"{"jobId":"job-again-a","state":"queued","error":null}"#
+                : #"{"jobId":"job-again-a","runId":"run-a","runDir":"/tmp/run-a"}"#
+            return turnStartResponse(request, status: status, body: reply)
         }
 
         let runAgain = Task { @MainActor in
@@ -1025,7 +1072,10 @@ struct TurnStartAdmissionTests {
         release.signal()
 
         #expect(await runAgain.value == nil)
-        #expect(requests.methodPaths == ["GET /v2/operations", "POST /v2/runs"])
+        #expect(model.route == .threads)
+        #expect(model.threadStatus == "Run Again was accepted, but the engine connection changed before it could be refreshed.")
+        #expect(requests.routes == ["GET 12366 /v2/operations", "POST 12366 /v2/runs"])
+        #expect(model.client === replacementClient && model.streamTasks["run-a"] == nil)
     }
 }
 
@@ -1197,10 +1247,10 @@ private final class TurnStartRecorder: @unchecked Sendable {
         return requests.count
     }
 
-    var methodPaths: [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return requests.map { "\($0.httpMethod ?? "?") \($0.url?.path ?? "?")" }
+    var routes: [String] {
+        lock.withLock {
+            requests.map { "\($0.httpMethod ?? "") \($0.url?.port ?? 0) \($0.url?.path ?? "")" }
+        }
     }
 
     func first(method: String, path: String) -> URLRequest? {

@@ -16,8 +16,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintRunScopeMarker } from "@claudexor/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { statusPorcelain } from "./git.js";
-import { scopedGitArgs, STAT_TRUST_OFF, withScopeMarker } from "./git-run.js";
+import { git, statusPorcelain } from "./git.js";
+import { withScopeMarker } from "./git-run.js";
 
 import { shellQuote } from "../../core/src/test-support/process-fixtures.js";
 
@@ -59,22 +59,33 @@ function repoWithFsmonitorHook() {
 describe.runIf(process.platform !== "win32")(
   "a scoped Git step never starts the user's fsmonitor (#694 r12)",
   () => {
-    it("an unscoped status calls the user's fsmonitor; a scoped one does not, and the config is unchanged", async () => {
+    it("disables fsmonitor and stat shortcuts for scoped Git only, without changing config", async () => {
       const w = repoWithFsmonitorHook();
-      expect(await statusPorcelain(w.repo)).toContain("?? b");
+      w.git("config", "core.ignoreStat", "true");
+      const configPath = join(w.repo, ".git", "config");
+      const config = readFileSync(configPath);
+      const ignoreStat = async (signal?: AbortSignal) => {
+        const result = await git(
+          w.repo,
+          ["config", "--bool", "core.ignoreStat"],
+          undefined,
+          signal,
+        );
+        expect(result.code).toBe(0);
+        return result.stdout.trim();
+      };
+      for (const signal of [undefined, new AbortController().signal]) {
+        const before = w.calls();
+        expect(await statusPorcelain(w.repo, signal)).toContain("?? b");
+        expect(w.calls()).toBeGreaterThan(before);
+        expect(await ignoreStat(signal)).toBe("true");
+      }
       const control = w.calls();
-      expect(control).toBeGreaterThan(0);
       const scoped = withScopeMarker(undefined, mintRunScopeMarker());
       expect(await statusPorcelain(w.repo, scoped)).toContain("?? b");
       expect(w.calls()).toBe(control);
-      expect(w.git("config", "core.fsmonitor").trim()).toContain("fsmonitor-hook.sh");
-    });
-
-    it("only a scoped step's arguments carry the override", () => {
-      const scoped = withScopeMarker(undefined, mintRunScopeMarker());
-      expect(scopedGitArgs(scoped, ["status"])).toEqual([...STAT_TRUST_OFF, "status"]);
-      expect(scopedGitArgs(undefined, ["status"])).toEqual(["status"]);
-      expect(scopedGitArgs(new AbortController().signal, ["status"])).toEqual(["status"]);
+      expect(await ignoreStat(scoped)).toBe("false");
+      expect(readFileSync(configPath)).toEqual(config);
     });
   },
 );

@@ -8,53 +8,41 @@ const denial = (code: BudgetDenial["code"], harnessId: string | null = "cursor")
   attemptId: harnessId ? "a01" : null,
 });
 
-/** Every budget remediation must name a budget/route control and NEVER auth or
- * setup (the core QA-050 bug: a correct budget refusal recommended
- * authentication). */
+/** QA-050: neither a budget denial nor an uncertain settlement calls for authentication. */
 const AUTH_WORDS = /auth|authenticat|log ?in|log ?out|sign ?in|setup|credential/i;
 
 describe("classifyBudgetFailure (QA-050 shared budget-denial classifier)", () => {
-  it("maps a finite_zero pre-spawn denial to a typed budget failure that names the route and the budget remedy, never auth", () => {
-    const m = classifyBudgetFailure({ denial: denial("finite_zero"), terminal: null });
-    expect(m.phase).toBe("budget");
-    expect(m.category).toBe("budget");
-    expect(m.code).toBe("finite_zero");
-    expect(m.reason).toBe("budget_exhausted");
-    expect(m.harnessId).toBe("cursor");
-    expect(m.attemptId).toBe("a01");
-    // The refused route is named so the identifiers are not misread as a harness failure.
-    expect(m.safeMessage).toContain("cursor");
-    expect(m.nextActions.length).toBeGreaterThan(0);
-    for (const action of m.nextActions) expect(action).not.toMatch(AUTH_WORDS);
-    // Names the actual budget control and warns Exact Retry is doomed.
-    expect(m.nextActions.join("\n")).toMatch(/--max-usd|Budget/);
-    expect(m.nextActions.join("\n")).toMatch(/Exact Retry/i);
+  it.each([
+    ["hard_cap", /budget cap|--max-usd/i],
+    ["estimate_headroom", /estimate|cheaper/i],
+    ["unknown_paid_in_flight", /wait .*settle/i],
+  ] as const)("gives %s its own budget remedy", (code, remedy) => {
+    const failure = classifyBudgetFailure({ denial: denial(code), terminal: null });
+    expect(failure).toMatchObject({
+      code,
+      phase: "budget",
+      category: "budget",
+      reason: "budget_exhausted",
+    });
+    const actions = failure.nextActions.join("\n");
+    expect(actions).toMatch(remedy);
+    expect(actions).not.toMatch(AUTH_WORDS);
   });
 
-  it("gives each denial code a distinct typed code + non-auth remediation", () => {
-    for (const code of ["hard_cap", "estimate_headroom", "unknown_paid_in_flight"] as const) {
-      const m = classifyBudgetFailure({ denial: denial(code), terminal: null });
-      expect(m.code).toBe(code);
-      expect(m.phase).toBe("budget");
-      expect(m.reason).toBe("budget_exhausted");
-      for (const action of m.nextActions) expect(action).not.toMatch(AUTH_WORDS);
-    }
-  });
-
-  it("falls back to the settled ledger terminal (overshoot / cost_unverifiable) when there is no captured denial", () => {
-    const overshoot = classifyBudgetFailure({ denial: null, terminal: "budget_overshoot" });
-    expect(overshoot.code).toBe("budget_overshoot");
-    expect(overshoot.reason).toBe("budget_overshoot");
-    expect(overshoot.phase).toBe("budget");
-    for (const action of overshoot.nextActions) expect(action).not.toMatch(AUTH_WORDS);
-
-    const unverifiable = classifyBudgetFailure({ denial: null, terminal: "cost_unverifiable" });
-    expect(unverifiable.code).toBe("cost_unverifiable");
-    expect(unverifiable.reason).toBe("cost_unverifiable");
-
-    const exhausted = classifyBudgetFailure({ denial: null, terminal: "budget_exhausted" });
-    expect(exhausted.code).toBe("hard_cap");
-    expect(exhausted.reason).toBe("budget_exhausted");
+  it.each([
+    ["budget_overshoot", "budget_overshoot", /settled spend|budget cap/i],
+    [
+      "cost_unverifiable",
+      "cost_unverifiable",
+      /^inspect .*retained output.*\ncheck .*provider's usage before deciding/i,
+    ],
+    ["budget_exhausted", "hard_cap", /budget cap|--max-usd/i],
+  ] as const)("reports %s from the settled ledger without a denial", (terminal, code, remedy) => {
+    const failure = classifyBudgetFailure({ denial: null, terminal });
+    expect(failure).toMatchObject({ phase: "budget", code, reason: terminal });
+    const actions = failure.nextActions.join("\n");
+    expect(actions).toMatch(remedy);
+    expect(actions).not.toMatch(AUTH_WORDS);
   });
 
   it("keeps a null route when the denial did not name one", () => {

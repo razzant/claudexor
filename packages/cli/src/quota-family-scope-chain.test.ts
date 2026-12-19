@@ -78,18 +78,23 @@ describe("#394 Claude family scope through producers, registry and admission", (
         ledger.observe({ ...observation, subject_id: "work", credential_route: "vendor_native" });
     }
     const snapshots = registry.read().snapshots;
-    for (const snapshot of snapshots) ledger.observeQuotaSnapshot(snapshot);
-
+    const rejected = snapshots.filter((s) => s.source === "claude_api_retry");
     const ledgerBlocks = (model: string | null) =>
       ledger.cooldownActive("claude", "vendor_native", "work", NOW, model);
+    // A later measured snapshot must not mask a lost family on the rejection.
+    expect(ledgerBlocks(MODELS.futureOpus)).toBe(true);
+    expect(blocks(rejected, MODELS.futureOpus)).toBe(true);
+    for (const model of [MODELS.otherFamily, MODELS.best, null]) {
+      expect(ledgerBlocks(model)).toBe(false);
+      expect(blocks(rejected, model)).toBe(false);
+    }
+    for (const snapshot of snapshots) ledger.observeQuotaSnapshot(snapshot);
     expect(blocks(snapshots, MODELS.futureOpus)).toBe(true);
     expect(ledgerBlocks(MODELS.futureOpus)).toBe(true);
-    // Negative controls: another family, unresolved `best`, the bare default.
     for (const model of [MODELS.otherFamily, MODELS.best, null]) {
       expect(blocks(snapshots, model)).toBe(false);
       expect(ledgerBlocks(model)).toBe(false);
     }
-    // The same scope is what profile headroom reads.
     expect(
       profileHeadroomBreach(snapshots, "claude", "work", 0.9, MODELS.futureOpus)?.constraint_id,
     ).toBe("seven_day_opus");

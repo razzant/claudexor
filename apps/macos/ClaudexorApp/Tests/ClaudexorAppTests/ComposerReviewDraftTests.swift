@@ -9,19 +9,13 @@ import Testing
         #expect(draft.hasIncompleteRows)
     }
 
-    @Test func incompleteApprovalRemainsParentOwnedAndInvalid() {
-        let draft = ComposerReviewDraft(
-            approvals: [ComposerApprovalDraft(path: "", reason: "needed")]
-        )
-        #expect(draft.approvalRowsInvalid)
-        #expect(draft.approvalWireText.isEmpty)
-        #expect(draft.hasIncompleteRows)
-    }
-
-    @Test func newlyAddedBlankApprovalIsStillAnIncompleteOwnedRow() {
-        let draft = ComposerReviewDraft(approvals: [ComposerApprovalDraft()])
-        #expect(draft.approvalRowsInvalid)
-        #expect(draft.hasIncompleteRows)
+    @Test func incompleteApprovalsStayInvalidWithOrWithoutAReason() {
+        for row in [ComposerApprovalDraft(), ComposerApprovalDraft(path: "", reason: "needed")] {
+            let draft = ComposerReviewDraft(approvals: [row])
+            #expect(draft.approvalRowsInvalid)
+            #expect(draft.approvalWireText.isEmpty)
+            #expect(draft.hasIncompleteRows)
+        }
     }
 
     @Test func completeRowsSerializeWithoutLosingTheDraft() {
@@ -36,13 +30,19 @@ import Testing
         #expect(!draft.hasIncompleteRows)
     }
 
-    @Test func structuredPinnedReviewerRemainsTheRawSourceOfTruth() {
-        let draft = ComposerReviewDraft(
-            reviewerText: "[{\"credentialProfileId\":\"review-cursor\",\"harness\":\"cursor\"}]",
-            pickerHarness: "claude",
-            pickerModel: "opus"
-        )
-        #expect(draft.hasStructuredOnlyReviewerJSON)
+    @Test func structuredPinsOverrideCompleteAndStalePickerState() {
+        let drafts = [
+            ComposerReviewDraft(
+                reviewerText: #"[{"credentialProfileId":"review-cursor","harness":"cursor"}]"#,
+                pickerHarness: "claude", pickerModel: "opus"),
+            ComposerReviewDraft(
+                reviewerText: #"[{"harness":"claude","model":"claude-opus-5","credentialProfileId":"review-a"}]"#,
+                pickerModel: "stale-picker-value"),
+        ]
+        for draft in drafts {
+            #expect(draft.hasValidReviewerJSON)
+            #expect(draft.hasStructuredOnlyReviewerJSON)
+        }
     }
 
     /// #571: a processing preference, like a pin, has no compact spelling, so a
@@ -60,13 +60,5 @@ import Testing
         let outOfContract = ComposerReviewDraft(reviewerText: #"[{"harness":"codex","processingPreference":"turbo"}]"#)
         #expect(!outOfContract.hasValidReviewerJSON)
         #expect(!outOfContract.hasStructuredOnlyReviewerJSON)
-    }
-
-    @Test func validPinnedReviewerJSONOwnsSendValidityDespiteCommas() {
-        let draft = ComposerReviewDraft(
-            reviewerText: "[{\"harness\":\"claude\",\"model\":\"claude-opus-5\",\"credentialProfileId\":\"review-a\"}]",
-            pickerModel: "stale-picker-value"
-        )
-        #expect(draft.hasValidReviewerJSON)
     }
 }

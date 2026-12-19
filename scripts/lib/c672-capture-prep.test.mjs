@@ -1,36 +1,25 @@
 import { expect, test, vi } from "vitest";
-import { windowsPowerShellEnv, powershellFacts, fetchHandle64 } from "./c672-capture-prep.mjs";
-
-test("windowsPowerShellEnv removes PSModulePath case-insensitively and preserves everything else", () => {
-  const source = {
-    PSModulePath: "C:\\PS7\\Modules",
-    Path: "C:\\Windows",
-    SystemRoot: "C:\\Windows",
-  };
-  const { env, removed } = windowsPowerShellEnv(source);
-  expect("PSModulePath" in env).toBe(false);
-  expect(env.Path).toBe("C:\\Windows");
-  expect(env.SystemRoot).toBe("C:\\Windows");
-  expect(removed).toEqual({ PSModulePath: "C:\\PS7\\Modules" });
-  // Source is never mutated.
-  expect(source.PSModulePath).toBe("C:\\PS7\\Modules");
-
-  // Windows compares names without case: a lower/odd-case key is still removed.
-  const odd = windowsPowerShellEnv({ psmodulepath: "a", PSMODULEPATH: "b", Keep: "c" });
-  expect(Object.keys(odd.env)).toEqual(["Keep"]);
-  expect(odd.removed).toEqual({ psmodulepath: "a", PSMODULEPATH: "b" });
-});
+import { fetchHandle64 } from "./c672-capture-prep.mjs";
 
 test("fetchHandle64 spawns powershell with PSModulePath removed and admits only a valid Microsoft signature", () => {
-  const source = { PSModulePath: "C:\\PS7\\Modules", Path: "C:\\Windows" };
+  const kept = { Path: "C:\\Windows", SystemRoot: "C:\\Windows", Keep: "c" };
+  const removed = { PSModulePath: "C:\\PS7\\Modules", psmodulepath: "a", PSMODULEPATH: "b" };
+  const source = { ...kept, ...removed };
+  const modulePath = "x".repeat(1000);
   const spawn = vi.fn(() => ({
     status: 0,
     stdout: JSON.stringify({
       status: "Valid",
       subject: "CN=Microsoft Corporation, O=Microsoft Corporation",
     }),
-    stderr:
-      "c672-ps version=5.1.26100.0\nc672-ps edition=Desktop\nc672-ps PSModulePath=C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules\nc672-ps securityModule=3.0.0.0 C:\\...\\Microsoft.PowerShell.Security.psd1",
+    stderr: [
+      "noise",
+      "c672-ps version=5.1",
+      "c672-ps edition=Desktop",
+      "c672-ps other=ignored",
+      `c672-ps PSModulePath=${modulePath}y`,
+      "c672-ps securityModule=3.0.0.0 C:\\...\\Microsoft.PowerShell.Security.psd1",
+    ].join("\n"),
   }));
   const result = fetchHandle64({
     toolsDir: "T",
@@ -44,61 +33,42 @@ test("fetchHandle64 spawns powershell with PSModulePath removed and admits only 
   const [binary, , options] = spawn.mock.calls[0];
   expect(binary).toBe("powershell.exe");
   // The actually invoked env must NOT carry PSModulePath — the regression guard.
-  expect(Object.keys(options.env).some((k) => k.toUpperCase() === "PSMODULEPATH")).toBe(false);
-  expect(options.env.Path).toBe("C:\\Windows");
+  expect(options.env).toStrictEqual(kept);
+  expect(source).toStrictEqual({ ...kept, ...removed });
 
   expect(result.handle).toEqual({
     path: "T\\handle64.exe",
     signer: "CN=Microsoft Corporation, O=Microsoft Corporation",
   });
   expect(result.gap).toBe(null);
-  expect(result.evidence.removedPsModulePath).toEqual({ PSModulePath: "C:\\PS7\\Modules" });
-  expect(result.evidence.facts.securityModule).toMatch(/Microsoft\.PowerShell\.Security/);
+  expect(result.evidence.removedPsModulePath).toStrictEqual(removed);
+  expect(result.evidence.facts).toEqual({
+    version: "5.1",
+    edition: "Desktop",
+    PSModulePath: modulePath + "…[+1 chars]",
+    securityModule: expect.stringMatching(/Microsoft\.PowerShell\.Security/),
+  });
 });
 
-test("fetchHandle64 returns a gap, not a throw, on a non-Microsoft or failed signature", () => {
-  const unsigned = fetchHandle64({
+const microsoft = "CN=Microsoft Corporation, O=Microsoft Corporation";
+test.each([
+  ["unsigned", 0, "NotSigned", null],
+  ["invalid Microsoft signature", 0, "NotSigned", microsoft],
+  ["wrong signer", 0, "Valid", "CN=Someone Else"],
+  ["download failure", 1, null, null],
+  ["nonzero exit with a valid-looking signature", 1, "Valid", microsoft],
+])("fetchHandle64 records a gap for %s", (_, exit, status, subject) => {
+  const result = fetchHandle64({
     toolsDir: "T",
     zip: "T\\z",
     exe: "T\\h.exe",
     source: {},
     spawn: () => ({
-      status: 0,
-      stdout: JSON.stringify({ status: "NotSigned", subject: null }),
-      stderr: "",
+      status: exit,
+      stdout: status ? JSON.stringify({ status, subject }) : "",
+      stderr: exit ? "download failed" : "",
     }),
   });
-  expect(unsigned.handle).toBe(null);
-  expect(unsigned.gap).toMatch(/not Microsoft-signed|unavailable/);
-
-  const wrongSigner = fetchHandle64({
-    toolsDir: "T",
-    zip: "T\\z",
-    exe: "T\\h.exe",
-    source: {},
-    spawn: () => ({
-      status: 0,
-      stdout: JSON.stringify({ status: "Valid", subject: "CN=Someone Else" }),
-      stderr: "",
-    }),
-  });
-  expect(wrongSigner.handle).toBe(null);
-  expect(wrongSigner.gap).toMatch(/not Microsoft-signed|unavailable/);
-
-  const failed = fetchHandle64({
-    toolsDir: "T",
-    zip: "T\\z",
-    exe: "T\\h.exe",
-    source: {},
-    spawn: () => ({ status: 1, stdout: "", stderr: "download failed" }),
-  });
-  expect(failed.handle).toBe(null);
-  expect(failed.gap).toMatch(/unavailable/);
-});
-
-test("powershellFacts parses bounded c672-ps lines only", () => {
-  const facts = powershellFacts(
-    "noise\nc672-ps version=5.1\nc672-ps edition=Desktop\nc672-ps other=ignored",
-  );
-  expect(facts).toEqual({ version: "5.1", edition: "Desktop" });
+  expect(result.handle).toBeNull();
+  expect(result.gap).toContain("unavailable");
 });

@@ -22,14 +22,15 @@ const lifecycle = vi.hoisted(() => ({
   pruneOf: null as string | null,
   atPrune: null as (() => Promise<void>) | null,
   homeOf: null as string | null,
-  ownerAtHome: [] as boolean[],
+  ownerAtHome: [] as unknown[],
   /** Runs in place of the next mkdir of `makeOf`. */
   makeOf: null as string | null,
   atMake: null as (() => Promise<unknown>) | null,
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  const { existsSync: exists } = await vi.importActual<typeof import("node:fs")>("node:fs");
+  const { existsSync: exists, readFileSync: read } =
+    await vi.importActual<typeof import("node:fs")>("node:fs");
   const { join: joinPath } = await vi.importActual<typeof import("node:path")>("node:path");
   const prune = async (path: unknown): Promise<void> => {
     const during = lifecycle.atPrune;
@@ -50,8 +51,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     }) as typeof actual.rmdir,
     mkdir: (async (...args: Parameters<typeof actual.mkdir>) => {
       const home = lifecycle.homeOf;
-      if (home && String(args[0]).startsWith(joinPath(home, "home")))
-        lifecycle.ownerAtHome.push(exists(joinPath(home, "owner.json")));
+      if (home && String(args[0]).startsWith(joinPath(home, "home"))) {
+        const path = joinPath(home, "owner.json");
+        lifecycle.ownerAtHome.push(exists(path) ? JSON.parse(read(path, "utf8")) : null);
+      }
       const make = lifecycle.atMake;
       if (make && String(args[0]) === lifecycle.makeOf) {
         lifecycle.atMake = null;
@@ -234,7 +237,11 @@ describe(
         // Direction 1: the crash sweeper's liveness marker was on disk, whole,
         // when the first directory of the scoped home was made.
         expect(lifecycle.ownerAtHome.length).toBeGreaterThan(0);
-        expect(lifecycle.ownerAtHome[0]).toBe(true);
+        expect(lifecycle.ownerAtHome[0]).toMatchObject({
+          pid: process.pid,
+          envelope_id: envelope.id,
+          preparation: { preparing: true },
+        });
         // Direction 2: the envelope is whole when `create` returns.
         const owner = JSON.parse(readFileSync(join(lifecycle.homeOf, "owner.json"), "utf8")) as {
           pid: number;

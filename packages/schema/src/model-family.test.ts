@@ -45,13 +45,11 @@ describe("family/<key> selector grammar", () => {
     };
     expect(HarnessModelFamily.parse(family)).toEqual(family);
     expect(HarnessModelFamily.safeParse({ ...family, extra: 1 }).success).toBe(false);
-    expect(
-      HarnessModelFamily.safeParse({
-        ...family,
-        effortLevels: ["low"],
-        members: [family.members[0]],
-      }).success,
-    ).toBe(false);
+    const effortLevels = ["low"];
+    const members = [family.members[0]];
+    for (const short of [{ effortLevels }, { members }, { effortLevels, members }]) {
+      expect(HarnessModelFamily.safeParse({ ...family, ...short }).success).toBe(false);
+    }
   });
 });
 

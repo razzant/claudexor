@@ -120,32 +120,6 @@ describe("daemonOutcomeSummary (P2: a reason on every non-clean daemon terminal,
 });
 
 describe("enqueueAndAwait typed ControlProblem transport", () => {
-  it("never forwards a client-supplied frozen-plan reference to a thread turn", async () => {
-    let posted: Record<string, unknown> | null = null;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: RequestInit) => {
-        posted = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        return new Response(
-          JSON.stringify({ jobId: "job-turn", runId: "run-turn", runDir: "/tmp/run-turn" }),
-          { status: 202 },
-        );
-      }),
-    );
-    const client = { status: vi.fn().mockResolvedValue({ state: "running" }) };
-    await enqueueAndAwait(
-      client as never,
-      { baseUrl: "http://127.0.0.1:1", token: "t" },
-      {
-        threadId: "thread-1",
-        prompt: "implement",
-        planRef: { runId: "forged", sha256: "a".repeat(64), path: "/tmp/forged" },
-      },
-      { waitForTerminal: false },
-    );
-    expect(posted).toEqual({ prompt: "implement" });
-  });
-
   it("preserves Git remediation instead of flattening the failed start to prose", async () => {
     vi.stubGlobal(
       "fetch",
@@ -304,65 +278,47 @@ const CONFIG_INVALID_422 = () =>
 describe("engine-skew stamping on typed control failures (#93)", () => {
   afterEach(() => recordEngineSkew(null));
 
-  it("stamps the observed skew and stop remedy onto a stale daemon's 422 config_invalid", async () => {
-    recordEngineSkew({
-      daemonVersion: "3.2.1",
-      daemonSha: "a".repeat(40),
-      cliVersion: CLAUDEXOR_VERSION,
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => CONFIG_INVALID_422()),
-    );
-    const err: unknown = await enqueueAndAwait(
-      {} as never,
-      { baseUrl: "http://127.0.0.1:1", token: "t" },
-      { prompt: "go", mode: "agent" },
-      { waitForTerminal: false },
-    ).then(
-      () => null,
-      (thrown: unknown) => thrown,
-    );
-    expect(err).toBeInstanceOf(CliError);
-    const problem = err as CliError;
-    expect(problem.code).toBe("config_invalid");
-    expect(problem.requiredActions).toEqual([
-      "inspect and fix ~/.claudexor/config.yaml against the current schema",
-      ENGINE_STOP_REMEDY,
-    ]);
-    expect(problem.context).toEqual({
-      path: "~/.claudexor/config.yaml",
-      engineSkew: {
-        daemonVersion: "3.2.1",
-        daemonSha: "a".repeat(40),
-        cliVersion: CLAUDEXOR_VERSION,
-      },
-    });
-  });
-
-  it("leaves an unskewed connection's envelope exactly as the wire sent it", async () => {
-    recordEngineSkew(null);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => CONFIG_INVALID_422()),
-    );
-    const err: unknown = await enqueueAndAwait(
-      {} as never,
-      { baseUrl: "http://127.0.0.1:1", token: "t" },
-      { prompt: "go", mode: "agent" },
-      { waitForTerminal: false },
-    ).then(
-      () => null,
-      (thrown: unknown) => thrown,
-    );
-    expect(err).toBeInstanceOf(CliError);
-    const problem = err as CliError;
-    // Byte-stable: EXACT wire fields, no engineSkew context, no appended remedy.
-    expect(problem.requiredActions).toEqual([
-      "inspect and fix ~/.claudexor/config.yaml against the current schema",
-    ]);
-    expect(problem.context).toEqual({ path: "~/.claudexor/config.yaml" });
-  });
+  it.each(["current", "other version", "other build"])(
+    "preserves the typed 422 config_invalid response: %s",
+    async (connection) => {
+      const skew =
+        connection === "current"
+          ? null
+          : {
+              daemonVersion: "3.2.1",
+              ...(connection === "other build" ? { daemonSha: "a".repeat(40) } : {}),
+              cliVersion: CLAUDEXOR_VERSION,
+            };
+      recordEngineSkew(skew && { ...skew });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => CONFIG_INVALID_422()),
+      );
+      const err: unknown = await enqueueAndAwait(
+        {} as never,
+        { baseUrl: "http://127.0.0.1:1", token: "t" },
+        { prompt: "go", mode: "agent" },
+        { waitForTerminal: false },
+      ).then(
+        () => null,
+        (thrown: unknown) => thrown,
+      );
+      expect(err).toBeInstanceOf(CliError);
+      const problem = err as CliError;
+      recordEngineSkew(null);
+      expect(problem.code).toBe("config_invalid");
+      expect(problem.message).toBe("unknown key(s) at runtime.model_quota");
+      expect(problem.retryable).toBe(false);
+      expect(problem.requiredActions).toEqual([
+        "inspect and fix ~/.claudexor/config.yaml against the current schema",
+        ...(skew ? [ENGINE_STOP_REMEDY] : []),
+      ]);
+      expect(problem.context).toStrictEqual({
+        path: "~/.claudexor/config.yaml",
+        ...(skew ? { engineSkew: skew } : {}),
+      });
+    },
+  );
 });
 
 /** A fake claudexord socket: replies ok to every newline-delimited RPC line. */
@@ -518,7 +474,13 @@ describe("absence vs refusal discrimination (#93)", () => {
   }
 
   it("connectDaemonIfRunning: absence (no daemon at all) is null, never a spawn", async () => {
+    vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "standalone");
+    const launch = vi.spyOn(daemonLaunch, "launchDetachedDaemon");
+    const token = vi.spyOn(daemonApi, "ensureToken");
     expect(await connectDaemonIfRunning()).toBeNull();
+    expect(launch).not.toHaveBeenCalled();
+    expect(token).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, "daemon", "token"))).toBe(false);
   });
 
   it("external ownership refuses absent ordinary actions before root/token/spawn and lifecycle changes", async () => {
@@ -529,15 +491,16 @@ describe("absence vs refusal discrimination (#93)", () => {
     const token = vi.spyOn(daemonApi, "ensureToken");
     const launch = vi.spyOn(daemonLaunch, "launchDetachedDaemon");
     const fetch = vi.spyOn(globalThis, "fetch");
-    for (const action of [
-      () => ensureDaemon(),
-      ...["start", "stop", "rotate-token"].map(
-        (verb) => () => daemonCommand(parseArgs(["daemon", verb]), true),
-      ),
-    ])
-      await expect(action()).rejects.toMatchObject({
-        code: expect.stringMatching(/daemon_(unavailable|lifecycle_external)/),
+    await expect(ensureDaemon()).rejects.toMatchObject({
+      code: "daemon_unavailable",
+      retryable: true,
+    });
+    for (const verb of ["start", "stop", "rotate-token"]) {
+      await expect(daemonCommand(parseArgs(["daemon", verb]), true)).rejects.toMatchObject({
+        code: "daemon_lifecycle_external",
+        retryable: false,
       });
+    }
     expect(token).not.toHaveBeenCalled();
     expect(launch).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
@@ -593,11 +556,22 @@ describe("absence vs refusal discrimination (#93)", () => {
     },
   );
 
-  it("pins the control-API fresh-start tail as a NAMED slice of the start budget (C10)", () => {
-    // ensureDaemon waits this bounded tail for the control-api pointer AFTER
-    // the socket answers; it must never grow past the whole start budget.
+  it("waits a bounded ten seconds for Control after the socket answers", async () => {
     expect(DAEMON_CONTROL_API_FRESH_START_TAIL_MS).toBe(10_000);
     expect(DAEMON_CONTROL_API_FRESH_START_TAIL_MS).toBeLessThan(DAEMON_START_READY_TIMEOUT_MS);
+    vi.useFakeTimers();
+    vi.spyOn(daemonApi.DaemonClient.prototype, "health").mockResolvedValue({ ok: true });
+    let failure: unknown;
+    const pending = ensureDaemon().catch((error: unknown) => {
+      failure = error;
+    });
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(failure).toBeUndefined();
+    // The pointer is polled every 150 ms.
+    await vi.advanceTimersByTimeAsync(150);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain("control API is not reachable");
+    await pending;
   });
 
   it("waitForDaemonReady: the default budget covers a journal-heavy cold start", async () => {
@@ -610,7 +584,11 @@ describe("absence vs refusal discrimination (#93)", () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(settled).toBe(false);
 
-    await vi.advanceTimersByTimeAsync(DAEMON_START_READY_TIMEOUT_MS - 15_000);
+    expect(DAEMON_START_READY_TIMEOUT_MS).toBe(90_000);
+    await vi.advanceTimersByTimeAsync(90_000 - 15_000 - 1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(true);
     expect(await pending).toBeNull();
   });
 

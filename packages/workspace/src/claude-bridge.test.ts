@@ -13,6 +13,12 @@ import {
   writeBridgeCreatedMarker,
 } from "./claude-bridge.js";
 
+// Compatibility fixtures for the pre-CX590 and envelope writers.
+const legacy =
+  "@AGENTS.md\n\n<!-- claudexor:generated claude-bridge v1 — safe to edit; delete to stop bridging -->\n";
+const current =
+  "@AGENTS.md\n\n<!-- claudexor:generated envelope claude-bridge v1 — disposable compatibility file; reading not confirmed -->\n";
+
 describe("ensureClaudeBridge (D-14 layer 3)", () => {
   let dir: string;
 
@@ -36,21 +42,14 @@ describe("ensureClaudeBridge (D-14 layer 3)", () => {
     expect(res.created).toBe(true);
     expect(res.reason).toBe("created");
     const body = readFileSync(join(dir, "CLAUDE.md"), "utf8");
-    expect(body).toBe(CLAUDE_BRIDGE_CONTENT);
-    expect(body).toContain("@AGENTS.md");
+    expect(body).toBe(current);
+    expect(CLAUDE_BRIDGE_CONTENT).toBe(current);
     expect(body).toContain(CLAUDE_BRIDGE_MARKER);
-    // Exactly one @-import line so the file stays a pure bridge.
-    expect(body.split("\n").filter((l) => l.startsWith("@AGENTS.md"))).toHaveLength(1);
-  });
 
-  it("is idempotent: a second run sees the file and does nothing (no overwrite)", async () => {
-    writeFileSync(join(dir, "AGENTS.md"), "# instructions\n");
-    expect((await ensureClaudeBridge(dir)).created).toBe(true);
-    const first = readFileSync(join(dir, "CLAUDE.md"), "utf8");
     const second = await ensureClaudeBridge(dir);
     expect(second.created).toBe(false);
     expect(second.reason).toBe("claude_exists");
-    expect(readFileSync(join(dir, "CLAUDE.md"), "utf8")).toBe(first);
+    expect(readFileSync(join(dir, "CLAUDE.md"), "utf8")).toBe(body);
   });
 
   it("NEVER overwrites a hand-written CLAUDE.md", async () => {
@@ -96,19 +95,16 @@ describe("isGeneratedClaudeBridge (A-3: byte-equality, not marker substring)", (
     rmSync(dir, { recursive: true, force: true });
   }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-  it("is true only for a byte-identical generated bridge", () => {
-    writeFileSync(join(dir, "CLAUDE.md"), CLAUDE_BRIDGE_CONTENT);
-    expect(isGeneratedClaudeBridge(dir)).toBe(true);
-  });
-
   it("matches each generation's exact bytes and never the other's", () => {
     // A pristine bridge from before CX590 stays recognizable after an upgrade,
     // but only as the legacy generation: a rewrite between generations is an edit.
-    writeFileSync(join(dir, "CLAUDE.md"), LEGACY_CLAUDE_BRIDGE_CONTENT);
+    expect(LEGACY_CLAUDE_BRIDGE_CONTENT).toBe(legacy);
+    writeFileSync(join(dir, "CLAUDE.md"), legacy);
     expect(isGeneratedClaudeBridge(dir, "legacy-v1")).toBe(true);
     expect(isGeneratedClaudeBridge(dir, "envelope-v1")).toBe(false);
     expect(isGeneratedClaudeBridge(dir)).toBe(false);
-    writeFileSync(join(dir, "CLAUDE.md"), CLAUDE_BRIDGE_CONTENT);
+    writeFileSync(join(dir, "CLAUDE.md"), current);
+    expect(isGeneratedClaudeBridge(dir)).toBe(true);
     expect(isGeneratedClaudeBridge(dir, "legacy-v1")).toBe(false);
     expect(isGeneratedClaudeBridge(dir, "envelope-v1")).toBe(true);
   });

@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startOf, until } from "../../core/src/test-support/process-fixtures.js";
 import { mintRunScopeMarker, scopeMarkerEnv } from "@claudexor/core";
 import { projectRuntimeDir } from "@claudexor/util";
 import { commandScopeRoots } from "@claudexor/daemon";
@@ -51,37 +52,34 @@ describe.runIf(process.platform !== "win32")(
           env: { ...process.env, ...scopeMarkerEnv(marker) },
           stdio: "ignore",
         });
-        // Its start is proven by a read of its start time, not by waiting.
-        const deadline = Date.now() + 10_000;
-        for (;;) {
-          let start = "";
-          try {
-            start = execFileSync("ps", ["-o", "lstart=", "-p", String(writer.pid)])
-              .toString()
-              .trim();
-          } catch {
-            /* not listed yet */
-          }
-          if (start) break;
-          if (Date.now() > deadline) throw new Error("the writer did not start");
-          await new Promise((r) => setTimeout(r, 20));
-        }
+        const closed = new Promise<void>((resolve) => writer.once("close", () => resolve()));
         const knownProjectRoots = () =>
           commandScopeRoots([{ params: { scope: { kind: "project", root } } }]);
         try {
+          const pid = writer.pid;
+          if (!pid) throw new Error("writer did not spawn");
+          await until(
+            "writer start",
+            () => {
+              const birth = startOf(pid);
+              return birth !== null && birth !== "gone";
+            },
+            10_000,
+          );
           const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
           expect(existsSync(base)).toBe(true);
-          expect(
-            actions.some((a) => a.includes("task-prep/a01") && a.includes("may still run")),
-          ).toBe(true);
+          const kept = actions.find((a) => a.includes("task-prep/a01"));
+          expect(kept).toContain("may still run");
+          expect(kept).toContain(`scope member ${pid} is alive`);
           expect(writer.exitCode).toBeNull();
+          expect(writer.signalCode).toBeNull();
         } finally {
-          writer.kill("SIGKILL");
-          await new Promise((r) => writer.once("exit", r));
+          if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
+          await closed;
         }
         const after = await sweepOrphanWorkspaces({ knownProjectRoots });
         expect(existsSync(base)).toBe(false);
-        expect(after.some((a) => a.includes("task-prep/a01"))).toBe(true);
+        expect(after).toContain(`disposed orphan envelope task-prep/a01 under ${root}`);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

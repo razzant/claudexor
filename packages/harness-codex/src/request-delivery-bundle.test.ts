@@ -31,15 +31,27 @@ const key = Symbol.for('undici.globalDispatcher.1'); // assertion only, never pr
 assert.equal(globalThis[key], undefined);
 const {RequestDelivery} = require('./observer.cjs');
 assert.equal(globalThis[key], undefined, 'loading the bundle must not select a dispatcher');
-const delivery = new RequestDelivery(Buffer.from('body'));
+const delivery = new RequestDelivery(Buffer.from('complete body'));
 const options = delivery.request();
 assert.equal(globalThis[key], undefined, 'constructing the observer must remain passive');
-const sent = fetch('http://127.0.0.1:0', {method:'POST', ...options, headers:{'content-length':'4'}});
-const native = globalThis[key];
-assert.ok(native);
-sent.catch(() => {}).then(() => {
-  assert.equal(globalThis[key], native, 'lazy dependency import must keep the native singleton');
-  console.log('PASS cold bundled observer');
+const server = require('node:net').createServer();
+server.listen(0, '127.0.0.1', () => {
+  const {port} = server.address();
+  server.close(async () => {
+    assert.equal(globalThis[key], undefined);
+    const sent = fetch('http://127.0.0.1:' + port, {
+      method:'POST', ...options, headers:{'content-length':'13'}, redirect:'error',
+    });
+    const native = globalThis[key];
+    assert.ok(native);
+    await assert.rejects(sent, error => error.cause?.code === 'ECONNREFUSED');
+    assert.equal(globalThis[key], native, 'lazy dependency import must keep the native singleton');
+    assert.deepEqual(delivery.notDelivered(), {
+      state:'not_delivered', basis:'connect_failure', bodyBytes:13, handedOffBytes:null,
+      observedChunks:0, dispatches:1, responseReceived:false, errorCodes:['ECONNREFUSED'],
+    });
+    console.log('PASS cold bundled observer');
+  });
 });
 `,
     );

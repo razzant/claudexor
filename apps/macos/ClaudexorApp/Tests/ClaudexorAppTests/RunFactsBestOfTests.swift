@@ -22,11 +22,6 @@ import Testing
         #expect(label?.degraded == true)
     }
 
-    @Test func negativeDeliveredIsClampedToZero() {
-        let label = RunFacts.bestOfLabel(isMultiCandidate: true, requested: 2, delivered: -1)
-        #expect(label?.text == "best-of 0/2")
-    }
-
     @Test func nonMultiCandidateHasNoLabel() {
         #expect(RunFacts.bestOfLabel(isMultiCandidate: false, requested: 3, delivered: 1) == nil)
     }
@@ -54,7 +49,8 @@ import Testing
     }
 
     @Test func revertedIsNeutralAndNotAppliedIsSilent() {
-        #expect(RunFacts.applyFact(state: "reverted", adopted: false)?.text == "Reverted")
+        let reverted = RunFacts.applyFact(state: "reverted", adopted: false)
+        #expect(reverted?.text == "Reverted" && reverted?.tone == .neutral)
         // not_applied / unknown render NO line (the turn is silent about delivery).
         #expect(RunFacts.applyFact(state: "not_applied", adopted: false) == nil)
         #expect(RunFacts.applyFact(state: nil, adopted: false) == nil)

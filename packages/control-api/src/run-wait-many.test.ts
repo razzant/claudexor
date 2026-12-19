@@ -176,31 +176,6 @@ function clean(f: ReturnType<typeof fixture>, signal?: AbortSignal) {
 }
 
 describe("observeRunAttention includeBlocking opt-in (#628)", () => {
-  it("passes the opt-in to the snapshot owner, and otherwise calls it exactly as before", async () => {
-    const f = fixture();
-    f.seed("a");
-    f.seed("b");
-    f.questions.set("run-a", ["question-a"]);
-    f.asyncOnly.add("run-a");
-    const targets = [{ runId: "a" }, { runId: "b" }];
-    const plain = await f.begin(targets, 0);
-    expect(f.snapshot.mock.calls.map((call) => call.length)).toEqual([2]);
-    expect(JSON.stringify(plain)).not.toContain("blocking");
-    f.snapshot.mockClear();
-    const unasked = await f.beginBlocking(targets, 0, false);
-    expect(f.snapshot.mock.calls.map((call) => call.length)).toEqual([2]);
-    expect(JSON.stringify(unasked)).toBe(JSON.stringify(plain));
-    f.snapshot.mockClear();
-    const marked = await f.beginBlocking(targets, 0);
-    expect(f.snapshot.mock.calls.map((call) => call[2])).toEqual([{ includeBlocking: true }]);
-    expect(marked).toEqual({
-      wakeReason: "attention",
-      attention: [0],
-      summaries: [{ ...plain.summaries[0], blocking: false }, plain.summaries[1]],
-    });
-    clean(f);
-  });
-
   it("keeps the opt-in on notice-driven re-reads and wakes on an async question like any other", async () => {
     const f = fixture();
     f.seed("a");
@@ -227,16 +202,19 @@ describe("observeRunAttention includeBlocking opt-in (#628)", () => {
       [["b"], { includeBlocking: true }],
     ]);
     // Echoing the async row's token acknowledges it exactly as a blocking one.
-    expect(
-      await f.beginBlocking(
-        [
-          { runId: "a", seen: a!.token! },
-          { runId: "b", seen: woke.summaries[1]!.token },
-        ],
-        0,
-      ),
-    ).toMatchObject({ wakeReason: "timeout", attention: [] });
-    clean(f);
+    for (const includeBlocking of [true, false]) {
+      expect(
+        await f.beginBlocking(
+          [
+            { runId: "a", seen: a!.token! },
+            { runId: "b", seen: woke.summaries[1]!.token },
+          ],
+          0,
+          includeBlocking,
+        ),
+      ).toMatchObject({ wakeReason: "timeout", attention: [] });
+      clean(f);
+    }
   });
 });
 
@@ -458,13 +436,16 @@ describe("observeRunAttention", () => {
     const release = deferred();
     let active = 0;
     let maxActive = 0;
-    f.snapshot.mockImplementationOnce(async (ids, signal) => {
+    f.snapshot.mockImplementation(async (ids, signal) => {
       active++;
       maxActive = Math.max(maxActive, active);
-      const rows = await f.read(ids, signal);
-      await release.promise;
-      active--;
-      return rows;
+      try {
+        const rows = await f.read(ids, signal);
+        await release.promise;
+        return rows;
+      } finally {
+        active--;
+      }
     });
     const abort = controller();
     const work = f.begin([{ runId: "a" }], 1000, abort.signal);
@@ -475,7 +456,7 @@ describe("observeRunAttention", () => {
     expect(vi.getTimerCount()).toBeLessThanOrEqual(2);
     release.resolve();
     await vi.advanceTimersByTimeAsync(0);
-    expect(f.snapshot.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(f.snapshot).toHaveBeenCalledTimes(2);
     expect(maxActive).toBe(1);
     let settled = false;
     void work.then(() => {
@@ -626,12 +607,17 @@ describe("observeRunAttention", () => {
     const work = f.begin([{ runId: "a" }, { runId: "b" }], 1);
     await vi.advanceTimersByTimeAsync(10);
     release.resolve();
-    expect(await work).toEqual({
+    const result = await work;
+    expect(result).toEqual({
       wakeReason: "timeout",
       attention: [],
       summaries: await f.read(["a", "b"]),
     });
-    expect((await work).summaries.every((row) => row.problem === null)).toBe(true);
+    expect(result.summaries.map((row) => [row.status, row.problem])).toEqual([
+      ["running", null],
+      ["queued", null],
+    ]);
+    expect(f.snapshot).toHaveBeenCalledOnce();
     clean(f);
   });
 

@@ -129,6 +129,11 @@ it.each(["archived-null", "active-null", "dangling", "both", "healthy-and-dangli
       }),
       sql.store,
     );
+    if (kind !== "archived-null") {
+      const preview = await collect({ dry_run: true });
+      expect(preview.deleted_runs).toEqual([]);
+      expect(preview.examined_runs).toBe(0);
+    }
     const receipt = await collect({ dry_run: false });
     const last = readLastRetention(sql.store)!;
     if (kind === "archived-null") {
@@ -144,6 +149,7 @@ it.each(["archived-null", "active-null", "dangling", "both", "healthy-and-dangli
         kind === "dangling" || kind === "healthy-and-dangling"
           ? "missing_partition"
           : "unbound_active_registration";
+      expect(receipt.examined_runs).toBe(0);
       expect(receipt.held).toEqual({ roots: 1, native_homes: 1 });
       expect(receipt.kept.unknown_state).toBe(0);
       expect(receipt.deleted_runs).toEqual([]);

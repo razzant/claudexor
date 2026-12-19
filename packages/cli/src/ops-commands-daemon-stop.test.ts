@@ -102,20 +102,23 @@ describe("ordinary daemon stop writer-owner pin", () => {
   ] satisfies readonly (readonly [string, DaemonWriterLeaseStatus])[])(
     "keeps %s passive and never grants SIGKILL authority",
     async (_label, lease) => {
-      let shutdowns = 0;
-      await stopDaemonForOperator("/tmp/claudexord.sock", {
+      const events: string[] = [];
+      const result = await stopDaemonForOperator("/tmp/claudexord.sock", {
         inspectLease: () => lease,
         shutdown: async () => {
-          shutdowns += 1;
+          events.push("shutdown");
         },
-        awaitTermination: async (_path, options) => {
+        awaitTermination: async (path, options) => {
+          events.push("wait");
+          expect(path).toBe("/tmp/claudexord.sock");
           if (!options) throw new Error("expected termination options");
           expect(options).toEqual({ allowSigkill: false, requireNoSuccessor: false });
           expect(options.expectedOwner).toBeUndefined();
           return { outcome: "still_alive", detail: "passive confirmation only" };
         },
       });
-      expect(shutdowns).toBe(1);
+      expect(events).toEqual(["shutdown", "wait"]);
+      expect(result).toEqual({ outcome: "still_alive", detail: "passive confirmation only" });
     },
   );
 });

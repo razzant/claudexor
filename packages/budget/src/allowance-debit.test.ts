@@ -173,7 +173,10 @@ describe("included allowance whose route reports no debit", () => {
       cashKnowledge: "exact",
       allowanceDebitUnobserved: false,
     });
-    expect(settleOnce({ kind: "finite", maxUsd: 0 }, tracker).ledger.cashKnowledge()).toBe("exact");
+    const { ledger } = settleOnce({ kind: "finite", maxUsd: 0 }, tracker);
+    expect(ledger.cashKnowledge()).toBe("exact");
+    expect(ledger.spend()).toBe(0);
+    expect(ledger.terminal()).toBeNull();
   });
 
   it("keeps an unrouted interval and unknown API cash unverifiable", () => {

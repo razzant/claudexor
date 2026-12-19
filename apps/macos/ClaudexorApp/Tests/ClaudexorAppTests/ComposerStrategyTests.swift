@@ -33,11 +33,11 @@ import ClaudexorKit
     }
 
     @Test func planCouncilCarriesClampedMemberCount() {
-        #expect(resolve(.plan, council: true, members: 3).councilN == 3)
+        let r = resolve(.plan, delegate: true, council: true, members: 3)
+        #expect(r.councilN == 3)
         // An older daemon without a cap projection keeps the historical range.
         #expect(resolve(.plan, council: true, members: 1).councilN == 2)
         #expect(resolve(.plan, council: true, members: 9).councilN == 4)
-        let r = resolve(.plan, council: true, members: 3)
         #expect(r.mode == .plan)
         #expect(r.council)
         #expect(!r.delegate)
@@ -123,34 +123,12 @@ import ClaudexorKit
     @Test func agentStrategiesMapToEffectiveModes() {
         #expect(resolve(.agent, strategy: .bestOf).mode == .bestOfN)
         #expect(resolve(.agent, strategy: .create).mode == .create)
-        let uc = resolve(.agent, strategy: .untilClean, delegate: true)
+        let uc = resolve(.agent, strategy: .untilClean, delegate: true, council: true)
         #expect(uc.mode == .agent)
         #expect(uc.untilClean)
         #expect(uc.delegate)          // delegate rides any agent strategy
         #expect(!uc.council)
-    }
-
-    @Test func singleDefaultCarriesThreeActualRepairAttempts() {
-        let options = TurnOptions()
-        #expect(options.maxAttempts == 3)
-        #expect(composerRepairWire(
-            mode: .agent,
-            access: .workspaceWrite,
-            requestedAttempts: options.maxAttempts,
-            requestedUntilClean: false
-        ).attempts == 3)
-        #expect(composerRepairWire(
-            mode: .bestOfN,
-            access: .workspaceWrite,
-            requestedAttempts: options.maxAttempts,
-            requestedUntilClean: false
-        ).attempts == nil)
-        #expect(composerRepairWire(
-            mode: .agent,
-            access: .workspaceWrite,
-            requestedAttempts: options.maxAttempts,
-            requestedUntilClean: true
-        ).attempts == nil)
+        #expect(uc.councilN == nil)
     }
 
     @Test func ordinaryAgentKeepsRepairCapWithoutModelReview() throws {
@@ -160,16 +138,18 @@ import ClaudexorKit
         #expect(review == false)
         let repair = composerRepairWire(mode: .agent, access: .workspaceWrite,
                                         requestedAttempts: options.maxAttempts, requestedUntilClean: false)
+        #expect(options.maxAttempts == 3)
         #expect(repair.attempts == 3)
+        #expect(composerRepairWire(mode: .bestOfN, access: .workspaceWrite,
+                                   requestedAttempts: options.maxAttempts, requestedUntilClean: false).attempts == nil)
+        #expect(composerRepairWire(mode: .agent, access: .workspaceWrite,
+                                   requestedAttempts: options.maxAttempts, requestedUntilClean: true).attempts == nil)
         #expect(composerRunApplicabilityShape(mode: .agent, access: .workspaceWrite,
                                               repair: repair) == .agentConvergence)
         let body = ThreadTurnRequest(prompt: "go", mode: "agent", attempts: repair.attempts, review: review)
         let obj = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(body)) as? [String: Any])
         #expect(obj["review"] as? Bool == false)
         #expect(obj["attempts"] as? Int == 3)
-        let start = StartRunRequest(prompt: "go", mode: "agent", review: false)
-        let startObj = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(start)) as? [String: Any])
-        #expect(startObj["review"] as? Bool == false)
     }
 
     @Test func explicitReviewChoicesAndStrategiesOverrideOrdinaryDefault() {

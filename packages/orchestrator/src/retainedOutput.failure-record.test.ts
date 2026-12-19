@@ -142,7 +142,7 @@ describe("failure record names the retained output right after its cause line", 
       const message = item.failure.safeMessage;
       const lineEnd = message.indexOf("\n");
       const causeLine = message.slice(0, lineEnd);
-      expect(causeLine).toContain(item.cause);
+      expect(causeLine).toBe(item.mode === "agent" ? `a01/fake: ${item.cause}` : item.cause);
       expect(item.failure.poolAttempts.map((row) => row.error)).toEqual([
         AUTH,
         DROPPED,
@@ -155,14 +155,13 @@ describe("failure record names the retained output right after its cause line", 
         continue;
       }
       // The cause line, the notice, then the original remainder (its account attempts).
-      expect(message.slice(lineEnd)).toMatch(/^\n\nThe assistant text this run retained /);
-      expect(message.slice(lineEnd + 2 + NOTICE.length)).toMatch(/^\n\nAccount attempts:\n/);
+      expect(message.slice(lineEnd).startsWith(`\n\n${NOTICE}\n\nAccount attempts:\n`)).toBe(true);
       expect(item.failure.logRefs).toContain(RETAINED);
       expect(failureMessageLine(message)).toBe(failureMessageLine(causeLine));
       // A real-sized record: appended after it, the notice would start past
       // 512 characters; after the cause line it ends well within them.
       expect(message.length - NOTICE.length - 2).toBeGreaterThanOrEqual(590);
-      expect(message.indexOf(NOTICE) + NOTICE.length).toBeLessThanOrEqual(512);
+      expect(message.slice(0, 512)).toContain(NOTICE);
       // With the same tries, the record without retained text is exactly the
       // original message: everything but the inserted notice is unchanged.
       const twin = runs.find(
@@ -416,21 +415,6 @@ describe("the notice in real-sized failure records (namingRetainedOutput)", () =
     error,
     vendorFailure: null,
   });
-  const cause = `a01/agy: ${PIPE}`;
-  const record = withPoolAttempts(cause, [attempt(0, AUTH), attempt(1, DROPPED), attempt(2, PIPE)]);
-
-  it("follows the cause line, precedes the account attempts and ends within 512 characters", () => {
-    // Real-sized: appended after the whole record, the notice would start past 512.
-    expect(record.length).toBeGreaterThanOrEqual(590);
-    const named = namingRetainedOutput(record, ["events.jsonl"], RETAINED);
-    expect(named.safeMessage).toBe(`${cause}\n\n${NOTICE}${record.slice(cause.length)}`);
-    expect(named.safeMessage.startsWith(`${cause}\n\n${NOTICE}\n\nAccount attempts:\n`)).toBe(true);
-    expect(named.safeMessage.indexOf(NOTICE) + NOTICE.length).toBeLessThanOrEqual(512);
-    expect(failureMessageLine(named.safeMessage)).toBe(failureMessageLine(record));
-    expect(named.logRefs).toEqual(["events.jsonl", RETAINED]);
-    expect(namingRetainedOutput(record, named.logRefs, RETAINED).logRefs).toEqual(named.logRefs);
-  });
-
   it("keeps a multi-line cause's own next line, a single line and an empty message exact", () => {
     const multi = withPoolAttempts(`a01/agy: ${DROPPED}\nsecondary diagnostic`, [
       attempt(0, AUTH),
@@ -438,9 +422,10 @@ describe("the notice in real-sized failure records (namingRetainedOutput)", () =
       attempt(2, DROPPED),
     ]);
     const firstLine = `a01/agy: ${DROPPED}`;
-    expect(namingRetainedOutput(multi, [], RETAINED).safeMessage).toBe(
-      `${firstLine}\n\n${NOTICE}${multi.slice(firstLine.length)}`,
-    );
+    const named = namingRetainedOutput(multi, ["events.jsonl"], RETAINED);
+    expect(named.logRefs).toEqual(["events.jsonl", RETAINED]);
+    expect(namingRetainedOutput(multi, named.logRefs, RETAINED).logRefs).toEqual(named.logRefs);
+    expect(named.safeMessage).toBe(`${firstLine}\n\n${NOTICE}${multi.slice(firstLine.length)}`);
     expect(namingRetainedOutput("strategy cause", [], RETAINED).safeMessage).toBe(
       `strategy cause\n\n${NOTICE}`,
     );

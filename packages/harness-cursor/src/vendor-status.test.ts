@@ -163,7 +163,7 @@ process.stdout.write(fs.readFileSync(path.join(home,'status-fixture.json'),'utf8
         );
       }
       // Feed the actual producer into ordinary account routing. Only the server
-      // proof admits this Cursor row at finite zero; token-only fallback does not.
+      // proof passes budget and quota routing with paid fallback disabled.
       const { Orchestrator } = await import("../../orchestrator/src/orchestrator.js");
       const { HarnessManifest, ConformanceReport } = await import("@claudexor/schema");
       writeFileSync(
@@ -215,6 +215,10 @@ process.stdout.write(fs.readFileSync(path.join(home,'status-fixture.json'),'utf8
         expect(result.lifecycle, result.summary).toBe(
           row.profile_id === "a" ? "succeeded" : "failed",
         );
+        if (row.profile_id === "b")
+          expect(result.summary).toContain(
+            "no harness remains eligible for 'explain' after budget and quota routing",
+          );
       }
       expect(sent).toEqual(["a"]);
     },
@@ -238,6 +242,12 @@ process.stdout.write(fs.readFileSync(path.join(home,'status-fixture.json'),'utf8
     });
     const adapter = createCursorAdapter({ nativeAuthOk: coordinator.status });
     const first = await adapter.probeCredentialAccount!(a);
+    expect(first.status).toMatchObject({
+      verification_source: "vendor",
+      verification: "passed",
+      last_verified_at: "2026-10-01T00:00:00.000Z",
+    });
+    expect(first.identity?.email).toBe("a@example.test");
     now += 1;
     expect((await adapter.probeCredentialAccount!(a)).status).toEqual(first.status);
     next = { kind: "unknown", error: "fixture timeout", timedOut: true };
@@ -248,6 +258,8 @@ process.stdout.write(fs.readFileSync(path.join(home,'status-fixture.json'),'utf8
       verification: "not_run",
       verification_source: "local_store",
       stale: true,
+      stale_age_ms: 60_001,
+      last_verified_at: null,
     });
     expect(stale.identity).toBeNull();
     expect((await adapter.probeCredentialAccount!(b)).status.stale).not.toBe(true);

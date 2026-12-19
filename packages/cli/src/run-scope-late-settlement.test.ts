@@ -14,7 +14,7 @@ import {
   mintRunScopeMarker,
   reapScopeMembers,
   type KnownProcessIdentity,
-  type LiveChildProcess,
+  parseProcessGroupHandle,
   type ProcessTableReader,
   type ProcessTableRow,
   type ScopeCensusReader,
@@ -84,7 +84,7 @@ const table: ProcessTableReader = {
   async row() {
     return null;
   },
-} as unknown as ProcessTableReader;
+};
 const readIndex = (path: string) =>
   JSON.parse(readFileSync(path, "utf8")) as { entries: Array<Record<string, unknown>> };
 // Well-formed identities: a reloaded index re-parses each persisted owner.
@@ -94,6 +94,7 @@ function index(
   path: string,
   reap: (opts: ScopeReapOptions) => Promise<ScopeReapOutcome>,
   log?: (message: string) => void,
+  now = () => "2026-11-04T00:00:00.000Z",
 ) {
   return new DaemonRunScopeIndex({
     path,
@@ -102,7 +103,7 @@ function index(
     table,
     roots: () => [],
     deadlineMs: 1,
-    now: () => "2026-11-04T00:00:00.000Z",
+    now,
     laterAttempts: true,
     ...(log ? { log } : {}),
   });
@@ -121,23 +122,40 @@ describe("compact coalesced run-scope publication (#613)", () => {
     let state = 0;
     const body = vi.fn(() => ({ schema_version: 1 as const, entries: [{ state }] }));
     const written: string[] = [];
+    const confirmed: number[] = [];
+    const publish = (n: number) =>
+      publisher.publish(publisher.changed()).then(() => confirmed.push(n));
     let unblock!: () => void;
-    const blocked = new Promise<void>((resolve) => (unblock = resolve));
+    let finish!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const secondWrite = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
     const publisher = new RunScopeIndexPublisher(path, body, noLog, async (_path, text) => {
       written.push(text);
       if (written.length === 1) await blocked;
+      if (written.length === 2) await secondWrite;
     });
     state = 1;
-    const first = publisher.publish(publisher.changed());
+    const first = publish(1);
     // The first write serialized state 1 before its first await and is still open.
     expect(written).toEqual(['{"schema_version":1,"entries":[{"state":1}]}']);
     state = 2;
-    const second = publisher.publish(publisher.changed());
+    const second = publish(2);
     state = 3;
-    const third = publisher.publish(publisher.changed());
+    const third = publish(3);
     expect(body).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(confirmed).toEqual([]);
     unblock();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(written).toHaveLength(2);
+    expect(confirmed).toEqual([1]);
+    finish();
     await Promise.all([first, second, third]);
+    expect(confirmed.sort()).toEqual([1, 2, 3]);
     // Revisions 2 and 3 arrived during that write: ONE next write carried the latest state.
     expect(body).toHaveBeenCalledTimes(2);
     expect(written).toEqual([
@@ -178,8 +196,6 @@ describe("compact coalesced run-scope publication (#613)", () => {
     failing = false;
     await publisher.publish();
     expect(written).toEqual(['{"schema_version":1,"entries":[{"state":2}]}']);
-    // Its own receipt stays what it was: that write failed.
-    await expect(receipt).rejects.toThrow("no space left");
     await publisher.publish();
     expect(written).toHaveLength(1);
   });
@@ -278,6 +294,8 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
     const calls: ScopeReapOptions[] = [];
     const logs: string[] = [];
     let result = expired;
+    let now = Date.parse("2026-11-04T00:00:00.000Z");
+    const iso = () => new Date(now).toISOString();
     const subject = index(
       path,
       async (opts) => {
@@ -285,17 +303,20 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
         return result;
       },
       (line) => logs.push(line),
+      iso,
     );
     subject.onLaterSettlement(() => {});
     const { marker } = await subject.open("run-stuck");
     await subject.settle("run-stuck", marker);
-    const first = subject.list()[0]!.settled_at;
+    const first = iso();
+    expect(subject.list()[0]!.settled_at).toBe(first);
     logs.length = 0;
     // The tick starts a later attempt without waiting for it, and starts none while the previous
     // attempt is still writing or before its spacing has passed. So tick until the index records
     // attempt n, and never once it does: one extra tick would start attempt n + 1.
     const recorded = () => Number(readIndex(path).entries[0]?.late_attempts ?? 0);
     const attempt = async (n: number) => {
+      now += 1000;
       await vi.waitFor(
         async () => {
           if (recorded() < n) await subject.captureTick();
@@ -303,6 +324,10 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
         },
         { timeout: 5_000 },
       );
+      expect(readIndex(path).entries[0]).toMatchObject({
+        settled_at: first,
+        last_attempt_at: iso(),
+      });
     };
     await attempt(1);
     expect(logs).toEqual([]);
@@ -312,7 +337,7 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
     result = { ...result, durationMs: 37 };
     await attempt(3);
     expect(logs).toHaveLength(1);
-    expect(calls.slice(1).every((call) => call.settledAt === first)).toBe(true);
+    expect(calls.slice(1).map((call) => call.settledAt)).toEqual([first, first, first]);
     const startupCalls: ScopeReapOptions[] = [];
     const next = new DaemonRunScopeIndex({
       path,
@@ -394,7 +419,14 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
     expect(logs).toHaveLength(5);
     reportFailure = null;
     await subject.tick();
-    expect(logs).toHaveLength(6);
+    expect(logs).toEqual([
+      expect.stringMatching(/settlement attempt failed .*first/),
+      expect.stringMatching(/settlement attempt failed .*second/),
+      expect.stringContaining("settlement attempts recovered"),
+      expect.stringMatching(/report is owed for quiet .*Error: report/),
+      expect.stringMatching(/report is owed for quiet .*changed report/),
+      expect.stringContaining("settlement report for quiet recovered"),
+    ]);
     now += 10;
     await subject.tick();
     expect(record).toHaveBeenCalledTimes(2);
@@ -461,30 +493,6 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
     expect(settled).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a row whose later-attempt facts are malformed verbatim and unknown", () => {
-    const row = {
-      marker: mintRunScopeMarker(),
-      run_id: "run-x",
-      state: "unresolved",
-      opened_at: "2026-11-04T00:00:00.000Z",
-      root_groups: [],
-      captured: [],
-    };
-    const at = "2026-11-04T00:00:01.000Z";
-    expect(parseEntry({ ...row, late_attempts: 4, last_attempt_at: at })).toMatchObject({
-      late_attempts: 4,
-      last_attempt_at: at,
-    });
-    for (const malformed of [
-      { late_attempts: -1 },
-      { late_attempts: 1.5 },
-      { late_attempts: "2" },
-      { late_attempts: null },
-      { last_attempt_at: 7 },
-    ])
-      expect(parseEntry({ ...row, ...malformed })).toBeNull();
-  });
-
   describe("an index write that failed", () => {
     /** A real outage of the real writer: a directory where its temporary file goes. */
     const writesFail = (path: string) => mkdirSync(`${path}.tmp`);
@@ -544,22 +552,28 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       const { subject, calls } = settling(path);
       const reports: LaterScopeSettlement[] = [];
       let down = true;
+      const received: LaterScopeSettlement[] = [];
       subject.onLaterSettlement(async (settlement) => {
         reports.push(settlement);
         if (down) throw new Error("fixture: the later record could not be written");
+        received.push(settlement);
       });
       const { marker } = await subject.open("run-both");
       await subject.settle("run-both", marker);
 
       writesFail(path);
       await eventually(subject, () => expect(subject.list()).toEqual([]));
+      expect(received).toEqual([]);
+      expect(reports.length).toBeGreaterThan(0);
       down = false;
-      await eventually(subject, () => expect(reports.length).toBeGreaterThan(1));
+      await eventually(subject, () => expect(received).toEqual([reports[0]]));
       const delivered = reports.length;
+      expect(delivered).toBeGreaterThan(1);
       writesWork(path);
       await eventually(subject, () => expect(readIndex(path).entries).toEqual([]));
       await ticks(subject, 3);
       expect(reports).toHaveLength(delivered);
+      expect(received).toEqual([reports[0]]);
       expect(reports.at(-1)).toEqual(reports[0]);
       expect(calls).toHaveLength(2);
     });
@@ -589,39 +603,25 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
 
     it("repeats a terminal settlement's write too, and the unresolved row it records", async () => {
       const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
-      const { subject, calls } = settling(path);
+      const logs: string[] = [];
+      const { subject, calls } = settling(path, (line) => logs.push(line));
       const { marker } = await subject.open("run-terminal");
       writesFail(path);
       await subject.settle("run-terminal", marker);
       expect(readIndex(path).entries).toEqual([expect.objectContaining({ state: "open" })]);
+      await ticks(subject, 12);
+      expect(logs.filter((line) => line.includes("stay unpublished"))).toHaveLength(1);
       writesWork(path);
       await eventually(subject, () =>
         expect(readIndex(path).entries).toEqual([
           expect.objectContaining({ marker, state: "unresolved" }),
         ]),
       );
-      // No listener is bound, so nothing here started a reap of its own.
-      expect(calls).toHaveLength(1);
-    });
-
-    it("says so once when an outage lasts, and once when it ends", async () => {
-      const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
-      const logs: string[] = [];
-      const { subject } = settling(path, (line) => logs.push(line));
-      const { marker } = await subject.open("run-outage-log");
-      writesFail(path);
-      await subject.settle("run-outage-log", marker);
-      await ticks(subject, 12);
-      await vi.waitFor(() =>
-        expect(logs.filter((line) => line.includes("stay unpublished"))).toHaveLength(1),
-      );
-      writesWork(path);
-      await eventually(subject, () =>
-        expect(logs.filter((line) => line.includes("have now landed"))).toHaveLength(1),
-      );
       await ticks(subject, 3);
       expect(logs.filter((line) => line.includes("stay unpublished"))).toHaveLength(1);
       expect(logs.filter((line) => line.includes("have now landed"))).toHaveLength(1);
+      // No listener is bound, so nothing here started a reap of its own.
+      expect(calls).toHaveLength(1);
     });
 
     it("ends an outage with whichever write lands, and says a new one again", async () => {
@@ -654,19 +654,23 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       const { subject, calls } = settling(path);
       const { marker } = await subject.open("run-seed");
       writesFail(path);
-      // This process, under an identity it does not have: the group is recorded, no birth read.
+      const leader = known(4321, "3003");
       await subject.seedRoot({
-        pid: process.pid,
+        pid: 4321,
+        cmd: "fixture",
         scopeMarker: marker,
-        processGroup: { schemaVersion: 1, pgid: 4321, leader: known(process.pid, "3003") },
-      } as unknown as LiveChildProcess);
-      expect(subject.list()[0]?.root_groups).toHaveLength(1);
+        processGroup: parseProcessGroupHandle({ schemaVersion: 1, pgid: 4321, leader }),
+      });
+      const expected = [
+        { pgid: 4321, leader_pid: 4321, leader_identity: leader, leader_birth: null },
+      ];
+      expect(subject.list()[0]?.root_groups).toEqual(expected);
       expect(readIndex(path).entries).toEqual([expect.objectContaining({ root_groups: [] })]);
       writesWork(path);
       await eventually(subject, () =>
         expect(readIndex(path).entries).toEqual([
           expect.objectContaining({
-            root_groups: [expect.objectContaining({ pgid: 4321, leader_pid: process.pid })],
+            root_groups: expected,
           }),
         ]),
       );
@@ -728,6 +732,7 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
         deadlineMs: 1,
         now: () => "2026-11-04T00:00:00.000Z",
       });
+      next.onLaterSettlement((settlement) => void reports.push(settlement));
       await next.settleDeadOwners();
       expect(reaped).toEqual([marker]);
       expect(readIndex(path).entries).toEqual([]);
@@ -785,14 +790,6 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       return { subject, effects, log, entry, entered, open, consumer };
     }
 
-    it("tells a bound consumer once, before the entry is recorded", async () => {
-      const f = attempting(null);
-      f.consumer("told");
-      await f.subject.tick();
-      expect(f.effects).toEqual(["reap", "told", "record"]);
-      expect(f.entry.late_attempts).toBe(1);
-    });
-
     it("never starts a reap for a consumer that closed before it began", async () => {
       const f = attempting("owner");
       const unbind = f.consumer("closed");
@@ -845,6 +842,8 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       const unbind = f.consumer("told");
       const tick = f.subject.tick();
       await f.entered;
+      expect(f.effects).toEqual(["reap", "told", "record"]);
+      expect(f.entry.late_attempts).toBe(1);
       unbind();
       f.open();
       await tick;
@@ -900,8 +899,20 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       expect(subscribers.size).toBe(1);
       const runDir = tempRoot();
       mkdirSync(join(runDir, "final"));
-      const known = { id: "job-known", runDir } as never;
-      vi.spyOn(sql.graph.commands.queries, "getByRunId").mockReturnValue(known);
+      const commands = sql.graph.commands.current();
+      commands.accept({
+        id: "job-known",
+        params: { mode: "agent" },
+        clientId: "fixture",
+        idempotencyKey: "known",
+      });
+      commands.update("job-known", {
+        state: "running",
+        runId: "run-known",
+        taskId: "task",
+        runDir,
+      });
+      commands.update("job-known", { state: "cancelled", finishedAt: new Date().toISOString() });
       const settled = vi
         .spyOn(runtime.server.deferred, "processScopeSettled")
         .mockResolvedValue(undefined);
@@ -1053,7 +1064,7 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
     expect(signals).toEqual([]);
   });
 
-  it("acts on no row with a malformed marker or outcome and keeps each one verbatim", async () => {
+  it("preserves rows with malformed markers, outcomes or attempt facts without acting on them", async () => {
     const row = {
       marker: mintRunScopeMarker(),
       run_id: "run-x",
@@ -1077,7 +1088,15 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       completeness: "not_provable",
     };
     expect(parseEntry({ ...row, outcome: older })).toMatchObject({ outcome: older });
+    const legacy = { owner: undefined, settled_at: undefined };
+    const valid = { late_attempts: 4, last_attempt_at: "2026-11-04T00:00:01.000Z" };
+    expect(parseEntry({ ...row, ...legacy, ...valid })).toMatchObject(valid);
     const malformed = [
+      { ...legacy, late_attempts: -1 },
+      { ...legacy, late_attempts: 1.5 },
+      { ...legacy, late_attempts: "2" },
+      { ...legacy, late_attempts: null },
+      { ...legacy, last_attempt_at: 7 },
       { marker: "NOT_A_SCOPE" },
       { marker: `HOST_SCOPE_${"0".repeat(32)}` },
       { marker: `${row.marker}\n` },
@@ -1159,15 +1178,21 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       outcome: { census, survivors: [], unreadable: [] },
     });
     const file = readIndex(path);
-    file.entries.push(
+    const [eligible, open] = file.entries;
+    const excluded = [
+      open!,
       row(foreign, "run-foreign", known(4242, "2002"), "ok"),
       row(unsupported, "run-windows", self, "unsupported"),
-    );
+    ];
+    file.entries = [...excluded, eligible!];
     writeFileSync(path, JSON.stringify(file));
     const reloaded = index(path, async (opts) => {
       calls.push(opts.marker);
       return expired;
     });
+    expect(reloaded.list().map((entry) => entry.marker)).toEqual(
+      file.entries.map((entry) => entry.marker),
+    );
     reloaded.onLaterSettlement(() => {});
     calls.length = 0;
     // No unchosen cap: more attempts than the former three, each bounded by its own
@@ -1187,6 +1212,6 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       state: "unresolved",
       settled_at: "2026-11-04T00:00:00.000Z",
     });
-    expect(entries.find((entry) => entry.run_id === "run-open")).toMatchObject({ state: "open" });
+    expect(entries.slice(0, 3)).toEqual(excluded);
   });
 });

@@ -396,11 +396,25 @@ describe("managed ordinary resource lifetime (#249)", () => {
       "draft-create",
       start,
     );
-    f.release(first.managed);
+    const draftId = created.draft.draftId;
+    async function releaseHeld(item: typeof first, expected: string) {
+      expect(f.release(item.managed).state).toBe("released");
+      await f.store.flushed();
+      await f.graph.resources.drainCleanup();
+      const resourceId = item.managed.resourceId;
+      expect(f.uses(resourceId)).toEqual([{ owner: "deferred_message", owner_id: draftId }]);
+      const [held] = f.graph.resources.resolve([{ resourceId }], {
+        owner: "deferred_message",
+        id: draftId,
+      });
+      expect(held!.path).toBe(item.path);
+      expect(readFileSync(item.path, "utf8")).toBe(expected);
+    }
+    await releaseHeld(first, "first draft bytes\n");
     const replaced = drafts.mutate(
       {
         action: "replace",
-        draftId: created.draft.draftId,
+        draftId,
         expectedRevision: created.appliedRevision,
         prompt: "verify",
         attachments: [{ resourceId: second.managed.resourceId }],
@@ -409,12 +423,11 @@ describe("managed ordinary resource lifetime (#249)", () => {
     );
     expect(f.uses(first.managed.resourceId)).toEqual([]);
     await vi.waitFor(() => expect(existsSync(first.path)).toBe(false), { timeout: 10_000 });
-    f.release(second.managed);
-    expect(existsSync(second.path)).toBe(true);
+    await releaseHeld(second, "second draft bytes\n");
     drafts.mutate(
       {
         action: "clear",
-        draftId: created.draft.draftId,
+        draftId,
         expectedRevision: replaced.appliedRevision,
       },
       "draft-clear",

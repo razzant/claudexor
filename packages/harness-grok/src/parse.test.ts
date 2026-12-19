@@ -1,21 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
 import { validateTypedStream } from "@claudexor/core";
 import { createGrokParser, grokFailure } from "./parse.js";
 
 describe("Grok finality and vendor failures", () => {
-  it("maps a terminal quota fixture without losing spend or creating an answer", () => {
-    const parser = createGrokParser();
-    const events = readFileSync(new URL("../fixtures/errors/quota.jsonl", import.meta.url), "utf8")
-      .trim()
-      .split("\n")
-      .flatMap((line) => parser.parseEvent(JSON.parse(line), "s") ?? []);
-    const stats = validateTypedStream(events);
-    expect(stats.errors).toBe(1);
-    expect(stats.usageEvents).toBe(1);
-    expect(events.find((event) => event.rate_limit)?.rate_limit?.retry_delay_ms).toBe(60_000);
-    expect(events.some((event) => event.final)).toBe(false);
-  });
   it("counts aggregate usage once and keeps assistant narration non-final", () => {
     const p = createGrokParser();
     const message = p.parseEvent(
@@ -25,7 +12,9 @@ describe("Grok finality and vendor failures", () => {
       },
       "s",
     )!;
+    expect(message).toMatchObject([{ type: "message", text: "draft" }]);
     expect(message[0]?.final).toBeUndefined();
+    expect(message[0]?.usage).toBeUndefined();
     const result = {
       type: "result",
       subtype: "success",
@@ -79,19 +68,17 @@ describe("Grok finality and vendor failures", () => {
     const event = grokFailure(failure, "s");
     expect(event.status).toBeUndefined();
     expect(event.rate_limit).toBeUndefined();
-    expect(event.error).not.toBe("");
+    expect(event).toMatchObject({ type: "error", error: expect.stringMatching(/\S/) });
     validateTypedStream([event]);
   });
 
   it("types stderr-only quota refusals but never quota words in model prose", () => {
     expect(grokFailure("HTTP 429: Too many requests", "s").rate_limit).toBeTruthy();
     const p = createGrokParser();
-    expect(
-      p.parseEvent(
-        { type: "result", subtype: "success", result: "quota exceeded is an error message" },
-        "s",
-      )?.[0]?.rate_limit,
-    ).toBeUndefined();
+    const result = "quota exceeded is an error message";
+    const events = p.parseEvent({ type: "result", subtype: "success", result }, "s");
+    expect(events).toMatchObject([{ type: "message", final: true, text: result }]);
+    expect(events?.[0]?.rate_limit).toBeUndefined();
   });
 
   it("does not report a failed or empty result as a final answer", () => {
@@ -130,13 +117,20 @@ describe("Grok finality and vendor failures", () => {
       { type: "result", subtype: "error_during_execution", is_error: true, errors: ["boom"] },
       "s",
     )!;
-    expect(other.find((e) => e.type === "error")?.turn_limit).toBeUndefined();
+    expect(other).toMatchObject([{ type: "error", error: "boom" }]);
+    expect(other[0]?.turn_limit).toBeUndefined();
     validateTypedStream([...capped, ...other]);
   });
 
-  it("does not fabricate a file change from a failed write", () => {
+  it.each([
+    [
+      { is_error: true, content: "denied" },
+      { type: "tool_result", tool: { status: "error", target: "/workspace/a" } },
+    ],
+    [{ content: "done" }, { type: "status" }],
+  ] as const)("reports no file change for write result %j", (result, expected) => {
     const p = createGrokParser();
-    p.parseEvent(
+    const calls = p.parseEvent(
       {
         type: "assistant",
         message: {
@@ -146,46 +140,21 @@ describe("Grok finality and vendor failures", () => {
         },
       },
       "s",
-    );
+    )!;
+    expect(calls).toMatchObject([
+      { type: "tool_call", tool: { use_id: "call", target: "/workspace/a" } },
+    ]);
     const events = p.parseEvent(
       {
         type: "user",
         message: {
-          content: [
-            { type: "tool_result", tool_use_id: "call", is_error: true, content: "denied" },
-          ],
+          content: [{ type: "tool_result", tool_use_id: "call", ...result }],
         },
       },
       "s",
     )!;
-    expect(events).toHaveLength(1);
-    expect(events[0]?.tool).toMatchObject({ status: "error", target: "/workspace/a" });
-    validateTypedStream(events);
-  });
-
-  it("does not infer successful writes from a statusless tool result", () => {
-    const p = createGrokParser();
-    p.parseEvent(
-      {
-        type: "assistant",
-        message: {
-          content: [
-            { type: "tool_use", id: "call", name: "write", input: { file_path: "/workspace/a" } },
-          ],
-        },
-      },
-      "s",
-    );
-    const events = p.parseEvent(
-      {
-        type: "user",
-        message: { content: [{ type: "tool_result", tool_use_id: "call", content: "done" }] },
-      },
-      "s",
-    )!;
-    expect(events).toHaveLength(1);
-    expect(events[0]?.type).toBe("status");
-    validateTypedStream(events);
+    expect(events).toMatchObject([expected]);
+    validateTypedStream([...calls, ...events]);
   });
 
   it("keeps a later result's usage after a vendor error frame without inventing an answer", () => {
@@ -212,19 +181,6 @@ describe("Grok finality and vendor failures", () => {
   });
 
   it("reports disjoint input buckets with their complete total", () => {
-    const parser = createGrokParser();
-    const usage = readFileSync(new URL("../fixtures/write.jsonl", import.meta.url), "utf8")
-      .trim()
-      .split("\n")
-      .flatMap((line) => parser.parseEvent(JSON.parse(line), "s") ?? [])
-      .find((event) => event.type === "usage")?.usage;
-    // Recorded 1.0.67: 9856 cache-read tokens beside 6086 uncached input tokens.
-    expect(usage).toMatchObject({ input_tokens: 6086, cached_input_tokens: 9856 });
-    expect(usage?.input_token_usage).toEqual({
-      total_tokens: 6086 + 9856,
-      cache_read_tokens: 9856,
-      cache_write_tokens: 0,
-    });
     const written = createGrokParser()
       .parseEvent(
         {

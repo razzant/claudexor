@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   captureWorkingTreeTransient,
@@ -94,16 +94,33 @@ async function fixture() {
   return { repo, run, result: captured.result!, renderedPatch: captured.patch, pending };
 }
 
-/** Lock the temporary-index scratch of the next write on `repo` once its checkout has
- * written, at its content proof: only the scratch's removal can fail after that. */
-function lockWriteScratchAtProof(): { scratch: () => string | undefined } {
+/** Track this repo's temporary index. The content proof begins after checkout,
+ * when refusing removal can no longer change the bytes the operation wrote. */
+function watchWriteScratch(repo: string, refuseRemoval = false) {
   let scratch: string | undefined;
-  onSpawn = (_args, env) => {
+  onSpawn = (args, env) => {
     const index = env["GIT_INDEX_FILE"];
-    if (index?.includes("claudexor-materialize-")) scratch = dirname(index);
-    if (index?.includes("claudexor-proof-") && scratch && !unlock.includes(scratch)) lock(scratch);
+    if (!index || !args.includes(repo)) return;
+    const dir = dirname(index);
+    if (dirname(dir) !== tmpdir()) return;
+    if (basename(dir).startsWith("claudexor-materialize-")) {
+      scratch = dir;
+      if (!dirs.includes(dir)) dirs.push(dir);
+    }
+    if (
+      refuseRemoval &&
+      basename(dir).startsWith("claudexor-proof-") &&
+      scratch &&
+      !unlock.includes(scratch)
+    )
+      lock(scratch);
   };
-  return { scratch: () => scratch };
+  return () => {
+    onSpawn = null;
+    expect(scratch).toBeDefined();
+    if (refuseRemoval) expect(unlock).toContain(scratch);
+    expect(existsSync(scratch!)).toBe(refuseRemoval);
+  };
 }
 
 describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
@@ -111,25 +128,30 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   () => {
     it("control: apply, then revert on the delivery pair", async () => {
       const f = await fixture();
+      const checkApply = watchWriteScratch(f.repo);
       const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run });
       expect(delivered).toMatchObject({ applied: true, treeMutated: true });
+      expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("candidate\n");
+      checkApply();
       const anchor = await createPairRevertAnchor(f.repo, delivered.deliveryPair!, f.repo);
+      const checkRevert = watchWriteScratch(f.repo);
       expect(await revertInPlaceFromAnchor(f.repo, anchor, f.repo)).toEqual({
         reverted: true,
         removed: [],
       });
       expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
+      checkRevert();
     });
 
     it("apply: the write's scratch stays, the receipt says applied with its pair", async () => {
       const f = await fixture();
-      const seam = lockWriteScratchAtProof();
+      const checkScratch = watchWriteScratch(f.repo, true);
       const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run });
       expect(delivered).toMatchObject({ applied: true, treeMutated: true });
       expect(delivered.refused).toBeFalsy();
       expect(delivered.deliveryPair).toBeDefined();
       expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("candidate\n");
-      expect(seam.scratch() && existsSync(seam.scratch()!)).toBe(true);
+      checkScratch();
     });
 
     it("revert: the restoring write's scratch stays, the receipt says reverted", async () => {
@@ -137,11 +159,11 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run });
       expect(delivered.applied).toBe(true);
       const anchor = await createPairRevertAnchor(f.repo, delivered.deliveryPair!, f.repo);
-      const seam = lockWriteScratchAtProof();
+      const checkScratch = watchWriteScratch(f.repo, true);
       const reverted = await revertInPlaceFromAnchor(f.repo, anchor, f.repo);
       expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
       expect(reverted).toEqual({ reverted: true, removed: [] });
-      expect(seam.scratch() && existsSync(seam.scratch()!)).toBe(true);
+      checkScratch();
     });
   },
 );

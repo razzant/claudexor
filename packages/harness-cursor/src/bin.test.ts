@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { isLaunchableExecutable, resolveHarnessBinary } from "@claudexor/core";
+import { resolveHarnessCommandOnPath, resolveHarnessBinary } from "@claudexor/core";
 import { resolveCursorBin } from "./bin.js";
 
 const roots: string[] = [];
@@ -31,13 +31,8 @@ function cursorInstall(root: string, version = "2026.09.26-dd393fe"): string {
 /** Resolution over an EXACT PATH with core's own launchability rule, so these
  * cases never depend on what the host has in its system directories. */
 function onPath(...dirs: string[]): (bin: string) => string | null {
-  return (bin) => {
-    for (const dir of dirs) {
-      const candidate = join(dir, bin);
-      if (isLaunchableExecutable(candidate)) return candidate;
-    }
-    return null;
-  };
+  const path = dirs.join(delimiter);
+  return (bin) => resolveHarnessCommandOnPath(bin, path).command?.entrypoint ?? null;
 }
 afterEach(() => {
   for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
@@ -74,7 +69,7 @@ describe("resolveCursorBin", () => {
     expect(resolveCursorBin({}, onPath(join(root, "plain")))).toBe("cursor-agent");
   });
 
-  it("rejects a relative agent answer from the resolver", () => {
+  it("falls back when the resolver points to an unresolvable agent", () => {
     expect(resolveCursorBin({}, (name) => (name === "agent" ? "agent" : null))).toBe(
       "cursor-agent",
     );
@@ -151,22 +146,18 @@ function windowsInstall(local: string): string {
 describe.skipIf(process.platform === "win32")("resolveCursorBin over installer links", () => {
   it("returns the absolute launcher of an agent that resolves into a Cursor install", () => {
     const root = sandbox();
-    const launcher = link(cursorInstall(root), join(root, "bin", "agent"));
-    expect(resolveCursorBin({}, onPath(join(root, "bin")))).toBe(launcher);
-  });
-
-  it("skips a dangling cursor-agent link an update left behind and uses the verified agent", () => {
-    const root = sandbox();
     const bin = join(root, "bin");
+    const launcher = link(cursorInstall(root), join(bin, "agent"));
+    expect(resolveCursorBin({}, onPath(bin))).toBe(launcher);
+    // An update can leave the old cursor-agent link dangling.
     link(
       join(root, "share", "cursor-agent", "versions", "gone", "cursor-agent"),
       join(bin, "cursor-agent"),
     );
-    const launcher = link(cursorInstall(root), join(bin, "agent"));
     expect(resolveCursorBin({}, onPath(bin))).toBe(launcher);
   });
 
-  it("never returns an agent linked to a lookalike outside the install layout", () => {
+  it("rejects a lookalike or shadowed Cursor launcher", () => {
     const root = sandbox();
     // A link to a same-named file outside the layout.
     link(exe(join(root, "elsewhere", "cursor-agent")), join(root, "lookalike", "agent"));
@@ -178,17 +169,12 @@ describe.skipIf(process.platform === "win32")("resolveCursorBin over installer l
     for (const dir of ["lookalike", "wrongroot"]) {
       expect(resolveCursorBin({}, onPath(join(root, dir)))).toBe("cursor-agent");
     }
-  });
-
-  it("only considers the first agent the child would see", () => {
-    // A Cursor agent shadowed by an unrelated one is not discovered: the scan
-    // stops where name resolution stops, and nothing is executed to probe it.
-    const root = sandbox();
-    exe(join(root, "first", "agent"));
-    link(cursorInstall(root), join(root, "second", "agent"));
-    expect(resolveCursorBin({}, onPath(join(root, "first"), join(root, "second")))).toBe(
-      "cursor-agent",
-    );
+    const first = join(root, "first"),
+      second = join(root, "second");
+    exe(join(first, "agent"));
+    const launcher = link(cursorInstall(root), join(second, "agent"));
+    expect(resolveCursorBin({}, onPath(second))).toBe(launcher);
+    expect(resolveCursorBin({}, onPath(first, second))).toBe("cursor-agent");
   });
 });
 

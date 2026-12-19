@@ -83,6 +83,8 @@ async function runGrok(
     join(configDir, "config.yaml"),
     JSON.stringify({
       routing: { paid_fallback: "never" },
+      // Exercise the configured retry count with a short backoff.
+      runtime: { transient_retry: { initial_delay_ms: 1 } },
       credential_profiles: profiles,
     }),
   );
@@ -180,7 +182,6 @@ async function runGrok(
     failure,
     attempt,
     home,
-    profile,
     receiptPath,
     root,
   };
@@ -188,6 +189,27 @@ async function runGrok(
 
 const rotations = (events: RunEvent[]) =>
   events.filter((event) => event.type === "route.profile.rotated");
+
+type GrokRun = Awaited<ReturnType<typeof runGrok>>;
+function expectFailedAttempts(run: GrokRun, accounts: string[], message: string) {
+  const ids = accounts.map((id) => `grok-${id}`);
+  expect(run.launches.map((launch) => launch.spec.credential_profile?.profile_id)).toEqual(ids);
+  expect(run.homes).toEqual(
+    ids.map((id) =>
+      canonicalIsolationLocator(join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles", id), "test"),
+    ),
+  );
+  expect(run.result.lifecycle).toBe("failed");
+  expect(run.failure).toMatchObject({
+    phase: "harness",
+    category: "harness_error",
+    code: null,
+    safeMessage: expect.stringContaining(message),
+  });
+  const errors = run.harnessEvents.filter((event) => event.type === "error");
+  expect(errors.map((event) => event.error)).toEqual(accounts.map(() => message));
+  return errors;
+}
 
 describe("Grok subscription run through the real Orchestrator", () => {
   it("refuses an oversized --rules argument for a short readonly Ask without losing evidence or rotating", async () => {
@@ -302,55 +324,56 @@ describe("Grok subscription run through the real Orchestrator", () => {
     });
   });
 
-  // `user` is the guide's API-key value; any other value is unverified too.
-  it.each(["user", "api_key"])(
-    "stops the run after one launch when init reports source %s; auth and cash stay unknown",
-    async (source) => {
-      const [init, ...rest] = recorded;
-      const run = await runGrok([{ ...init, apiKeySource: source }, ...rest]);
-      // A typed request refusal: no same-account re-brief of the plain directory.
-      expect(run.launches).toHaveLength(1);
-      expect(run.result.lifecycle).not.toBe("succeeded");
-      expect(run.failure).toMatchObject({
-        category: "harness_unavailable",
-        code: "credential_source_unconfirmed",
-        requestRefusal: {
-          kind: "credential_source_unconfirmed",
-          native_code: "grok_credential_source_unconfirmed",
-          source: "grok_init",
-          reported_source: source,
-        },
-      });
-      expect(run.failure.nextActions.join(" ")).toContain("does not read or change it");
-      expect(run.harnessEvents.some((event) => event.final)).toBe(false);
-      expect(run.telemetry.attempts[0].auth_source ?? null).toBeNull();
-      expect(run.telemetry.attempts[0].usage_cost.cashKnowledge).toBe("unknown");
+  // The key source takes precedence even when that init also contradicts the access policy.
+  const keyCases = [
+    { name: "the expected tools", policy: {} },
+    {
+      name: "an extra tool",
+      policy: { tools: ["read_file", "list_dir", "grep", "run_terminal_cmd"] },
     },
-  );
-
-  it("stops an unpinned pool on a reported key source instead of rotating to the next account", async () => {
+    { name: "another permission mode", policy: { permissionMode: "default" } },
+  ];
+  it.each([
+    ...keyCases.map((row) => ({ ...row, source: "user" })),
+    { name: "the expected tools", source: "api_key", policy: {} },
+  ])("rejects a pinned $source init with $name on the first launch", async ({ source, policy }) => {
     const [init, ...rest] = recorded;
-    const run = await runGrok([{ ...init, apiKeySource: "user" }, ...rest], { pool: true });
+    const run = await runGrok([{ ...init, ...policy, apiKeySource: source }, ...rest]);
+    // A typed request refusal: no same-account re-brief of the plain directory.
     expect(run.launches).toHaveLength(1);
-    expect(rotations(run.runEvents)).toEqual([]);
-    expect(run.failure).toMatchObject({ code: "credential_source_unconfirmed" });
+    expect(run.result.lifecycle).not.toBe("succeeded");
+    expect(run.failure).toMatchObject({
+      category: "harness_unavailable",
+      code: "credential_source_unconfirmed",
+      requestRefusal: {
+        kind: "credential_source_unconfirmed",
+        native_code: "grok_credential_source_unconfirmed",
+        source: "grok_init",
+        reported_source: source,
+      },
+    });
+    expect(run.failure.nextActions.join(" ")).toContain("does not read or change it");
+    expect(run.harnessEvents.some((event) => event.final)).toBe(false);
+    expect(run.telemetry.attempts[0].auth_source ?? null).toBeNull();
+    expect(run.telemetry.attempts[0].usage_cost.cashKnowledge).toBe("unknown");
   });
 
   it("still rotates an unpinned pool past an ordinary failure before progress (control)", async () => {
     // Session login confirmed, then no terminal result: an untyped failure.
     const run = await runGrok([recorded[0]!], { pool: true });
-    expect(new Set(run.homes).size).toBe(2);
-    expect(rotations(run.runEvents)[0]?.payload).toMatchObject({
-      reason: "structural_pre_progress_failure",
-    });
-    expect(run.failure?.code ?? null).toBeNull();
+    expectFailedAttempts(run, ["a", "b"], "Grok exited without a terminal result");
+    expect(rotations(run.runEvents).map((e) => e.payload)).toMatchObject([
+      {
+        from_profile_id: "grok-a",
+        to_profile_id: "grok-b",
+        reason: "structural_pre_progress_failure",
+      },
+    ]);
   });
 
   it("still retries the same account after an ordinary failure in a plain directory (control)", async () => {
     const run = await runGrok([recorded[0]!]);
-    expect(run.launches.length).toBeGreaterThan(1);
-    expect(new Set(run.homes).size).toBe(1);
-    expect(run.failure?.code ?? null).toBeNull();
+    expectFailedAttempts(run, ["work", "work", "work"], "Grok exited without a terminal result");
   });
 
   it("keeps the source and cash unknown when the init frame omits apiKeySource", async () => {
@@ -390,32 +413,9 @@ describe("Grok subscription run through the real Orchestrator", () => {
     expect(JSON.stringify(run.result)).not.toContain("placeholder");
   });
 
-  // One init frame can contradict both the scoped tool policy and the
-  // credential source; the reported source decides, whatever else differs.
-  const policyContradictions = [
-    ["an extra tool", { tools: ["read_file", "list_dir", "grep", "run_terminal_cmd"] }],
-    ["another permission mode", { permissionMode: "default" }],
-  ] as const;
-
-  it.each(policyContradictions)(
-    "stops a pinned run after one launch when a key source comes with %s",
-    async (_, policy) => {
-      const [init, ...rest] = recorded;
-      const run = await runGrok([{ ...init, ...policy, apiKeySource: "user" }, ...rest]);
-      expect(run.launches).toHaveLength(1);
-      expect(run.failure).toMatchObject({
-        category: "harness_unavailable",
-        code: "credential_source_unconfirmed",
-        requestRefusal: { kind: "credential_source_unconfirmed", reported_source: "user" },
-      });
-      expect(run.harnessEvents.some((event) => event.final)).toBe(false);
-      expect(run.telemetry.attempts[0].auth_source ?? null).toBeNull();
-    },
-  );
-
-  it.each(policyContradictions)(
-    "stops an unpinned pool instead of rotating when a key source comes with %s",
-    async (_, policy) => {
+  it.each(keyCases)(
+    "does not rotate an unpinned pool on a user init with $name",
+    async ({ policy }) => {
       const [init, ...rest] = recorded;
       const run = await runGrok([{ ...init, ...policy, apiKeySource: "user" }, ...rest], {
         pool: true,
@@ -431,26 +431,28 @@ describe("Grok subscription run through the real Orchestrator", () => {
     const frames = [{ ...init, permissionMode: "default" }, ...rest];
     const ledger = new CredentialUnusableLedger();
     const pinned = await runGrok(frames, { ledger });
-    // Same account, bounded like any pre-progress failure (one re-brief here);
-    // never typed as a credential refusal or recorded against the account.
-    expect(pinned.launches).toHaveLength(2);
-    expect(new Set(pinned.homes).size).toBe(1);
-    expect(pinned.failure?.code ?? null).toBeNull();
+    const expectPolicyFailure = (run: GrokRun, accounts: string[]) => {
+      const errors = expectFailedAttempts(
+        run,
+        accounts,
+        "Grok did not confirm the requested scoped tool policy",
+      );
+      expect(errors.map((event) => event.payload?.code)).toEqual(
+        accounts.map(() => "grok_access_policy_unconfirmed"),
+      );
+      expect(errors.some((event) => event.request_refusal)).toBe(false);
+    };
+    expectPolicyFailure(pinned, ["work", "work"]);
     expect(ledger.live()).toEqual([]);
-    const refusals = pinned.harnessEvents.filter((event) => event.type === "error");
-    expect(refusals.map((event) => event.payload?.code)).toEqual(
-      pinned.launches.map(() => "grok_access_policy_unconfirmed"),
-    );
-    expect(refusals.some((event) => event.request_refusal)).toBe(false);
-    // Another account's own profile configuration can differ, so a pool
-    // rotates, at most once per account.
     const pool = await runGrok(frames, { pool: true });
-    expect(pool.launches).toHaveLength(2);
-    expect(new Set(pool.homes).size).toBe(2);
-    expect(rotations(pool.runEvents)[0]?.payload).toMatchObject({
-      reason: "structural_pre_progress_failure",
-    });
-    expect(pool.failure?.code ?? null).toBeNull();
+    expectPolicyFailure(pool, ["a", "b"]);
+    expect(rotations(pool.runEvents).map((e) => e.payload)).toMatchObject([
+      {
+        from_profile_id: "grok-a",
+        to_profile_id: "grok-b",
+        reason: "structural_pre_progress_failure",
+      },
+    ]);
   });
 
   // Grok documents no authentication error code, and a 401 from a proxy or
@@ -472,7 +474,7 @@ describe("Grok subscription run through the real Orchestrator", () => {
         ledger,
         ...(stderr ? { stderr } : {}),
       });
-      expect(first.result.lifecycle).not.toBe("succeeded");
+      expectFailedAttempts(first, ["work", "work", "work"], stderr ?? "upstream failed");
       expect(ledger.live()).toEqual([]);
       expect(
         first.harnessEvents.some(

@@ -7,6 +7,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
@@ -25,6 +27,7 @@ import { SqlCommandPruner } from "./command-prune.js";
 import { SqlCommandStore } from "./commands.js";
 import { MaintenanceController } from "./maintenance.js";
 import { Obligations } from "./obligations.js";
+import { setGlobalGenerationInTx } from "./generations.js";
 import { createPartition } from "./partitions.js";
 import { storedTerminal } from "./run-events.js";
 import { EngineStore } from "./store.js";
@@ -196,7 +199,7 @@ describe("terminal receipts and bodies are written off the request thread before
     expect(receipts).toEqual([expect.objectContaining({ staged: true, written: true })]);
     const bodies = f.writes().filter((write) => write.purpose === "blob_body");
     expect(bodies.length).toBeGreaterThan(0);
-    expect(bodies.filter((write) => write.written)).toEqual([]);
+    expect(bodies.every((write) => write.written === false)).toBe(true);
     expect(f.temps()).toEqual([]);
     const receipt = parseYaml(readFileSync(join(f.runDir, "final", "run_facts.yaml"), "utf8"));
     expect(validateRunFactsInvariants(receipt)).toEqual(facts());
@@ -212,10 +215,10 @@ describe("terminal receipts and bodies are written off the request thread before
     pool.hold = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const staging = f.commands.stageTerminal("job", terminal(), telemetry());
     let ticks = 0;
     const timer = setInterval(() => ticks++, 2);
     try {
-      const staging = f.commands.stageTerminal("job", terminal(), telemetry());
       // The receipt and the large journal body are written on the pool, and held there.
       const held = () => pool.held.map((path) => basename(path));
       await vi.waitFor(() => {
@@ -234,11 +237,10 @@ describe("terminal receipts and bodies are written off the request thread before
       expect(f.commands.get("job")?.state).toBe("running");
       expect(storedTerminal(f.store, "run", f.generation.pid)).toBeUndefined();
       expect(existsSync(join(f.runDir, "final", "run_facts.yaml"))).toBe(false);
-      release();
-      await staging;
     } finally {
       clearInterval(timer);
       release();
+      await staging;
     }
     expect(f.commands.persistTerminal("job", terminal(), telemetry())).toEqual({
       state: "materialized",
@@ -294,20 +296,46 @@ describe("terminal receipts and bodies are written off the request thread before
     expect(f.temps()).toEqual([]);
   });
 
-  it("leaves no terminal after a crash between staging and the commit; the orphan sweep reclaims the temps", async () => {
+  it("reclaims staged temps and bodies after a crash before the terminal commit", async () => {
     const f = await fixture();
-    await f.commands.stageTerminal("job", terminal(), telemetry());
+    const log = join(f.runDir, "events.jsonl");
+    const original = readFileSync(log);
+    f.store.transaction(() => setGlobalGenerationInTx(f.store, f.generation.pid));
+    await f.store.close();
+
+    const child = `
+      import {readFileSync,writeSync} from "node:fs";
+      import {EngineStore,createSqlDaemonServices} from ${JSON.stringify(pathToFileURL(dist("../index.js")).href)};
+      const {daemonDir,event,telemetry} = JSON.parse(readFileSync(0,"utf8"));
+      const store=await EngineStore.open({daemonDir,workerEntry:${JSON.stringify(dist("flusher-worker.js"))},flusherHooks:{manualTick:true}});
+      const graph=createSqlDaemonServices(store,{purgeFiles:async()=>[]});
+      await graph.commands.current().stageTerminal("job",event,telemetry);
+      writeSync(1,"terminal-staged");
+      process.kill(process.pid,"SIGKILL");
+      process.exit(19);
+    `;
+    const killed = spawnSync(process.execPath, ["--input-type=module", "-e", child], {
+      input: JSON.stringify({ daemonDir: f.daemonDir, event: terminal(), telemetry: telemetry() }),
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    expect(killed.stdout, killed.stderr).toBe("terminal-staged");
+    if (process.platform === "win32") expect(killed.status, killed.stderr).toBe(1);
+    else expect(killed.signal, killed.stderr).toBe("SIGKILL");
     const staged = f.temps();
     expect(staged).toHaveLength(1);
     const bodies = readdirSync(f.blobs.dir).filter((name) => !name.endsWith(".tmp"));
-    // The process dies before the synchronous terminal commit ran.
-    await f.store.close();
+    expect(bodies.length).toBeGreaterThan(0);
     const store = await EngineStore.open({
       daemonDir: f.daemonDir,
       workerEntry: dist("flusher-worker.js"),
     });
     cleanup.push(() => store.close());
     expect(storedTerminal(store, "run", f.generation.pid)).toBeUndefined();
+    expect(store.prepare("SELECT state FROM command WHERE id='job'").get()).toEqual({
+      state: "running",
+    });
+    expect(readFileSync(log)).toEqual(original);
     expect(existsSync(join(f.runDir, "final", "run_facts.yaml"))).toBe(false);
     expect(existsSync(join(f.runDir, "final", "telemetry.yaml"))).toBe(false);
     const maintenance = new MaintenanceController(store, {
@@ -319,7 +347,7 @@ describe("terminal receipts and bodies are written off the request thread before
     expect(report.removedTemps.map((path) => basename(path)).sort()).toEqual([...staged].sort());
     expect(f.temps()).toEqual([]);
     // The staged journal body was published but never owned: the sweep takes it too.
-    expect(bodies.length).toBeGreaterThan(0);
     expect(report.removedBlobs.sort()).toEqual([...bodies].sort());
+    expect(readdirSync(f.blobs.dir)).toEqual([]);
   });
 });

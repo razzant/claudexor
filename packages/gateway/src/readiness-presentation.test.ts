@@ -2,32 +2,22 @@ import { describe, expect, it } from "vitest";
 import { normalizeReadiness } from "./readiness-presentation.js";
 
 describe("normalizeReadiness (W4.7)", () => {
-  it("classifies every REAL adapter probe id through the explicit table", () => {
-    // The classification is a TABLE, not an id-substring match. This pin
-    // enumerates the probe ids the in-repo adapters actually emit — adding a
-    // probe id to an adapter without extending the table fails here, which is
-    // exactly the honest failure (an unknown id renders as a generic probe
-    // and, for smokes, would drop out of the typed smoke-readiness gate).
-    const adapterIds: Record<string, { kind: string }> = {
-      installed: { kind: "binary" },
-      api_key: { kind: "auth" },
-      provider_auth: { kind: "auth" },
-      isolated_smoke: { kind: "smoke" },
-      structured_output: { kind: "probe" },
-    };
+  it("presents the known check kinds and titles in report order", () => {
     const rows = normalizeReadiness({
-      checks: Object.keys(adapterIds).map((id) => ({ id, status: "pass" as const })),
+      checks: ["installed", "api_key", "provider_auth", "isolated_smoke", "structured_output"].map(
+        (id) => ({ id, status: "pass" as const }),
+      ),
       authSources: [],
       configuredModel: null,
       configuredModelCheck: null,
     });
-    for (const [id, expected] of Object.entries(adapterIds)) {
-      const row = rows.find((r) => r.id === id);
-      expect(row, id).toBeTruthy();
-      expect(row!.kind, id).toBe(expected.kind);
-      // A table hit has a curated title, never the raw id.
-      expect(row!.title, id).not.toBe(id);
-    }
+    expect(rows.map((row) => [row.id, row.kind, row.title])).toEqual([
+      ["installed", "binary", "Installed"],
+      ["api_key", "auth", "API key"],
+      ["provider_auth", "auth", "Provider login"],
+      ["isolated_smoke", "smoke", "Isolated API-key smoke"],
+      ["structured_output", "probe", "Structured output"],
+    ]);
   });
 
   it("degrades an UNKNOWN probe id honestly: generic probe, humanized name", () => {
@@ -65,6 +55,24 @@ describe("normalizeReadiness (W4.7)", () => {
       ["auth_source:api_key_env", "auth", "skip", "not configured"],
     ]);
     expect(rows.map((r) => r.title)).toEqual(["Native session", "Setup token", "API key"]);
+    const failed = normalizeReadiness({
+      checks: [],
+      authSources: [
+        {
+          source: "native_session",
+          availability: "available",
+          verification: "failed",
+          detail: "session expired",
+        },
+        { source: "api_key_env", availability: "unknown", verification: "not_run" },
+      ],
+      configuredModel: null,
+      configuredModelCheck: null,
+    });
+    expect(failed).toMatchObject([
+      { id: "auth_source:native_session", status: "fail", detail: "session expired" },
+      { id: "auth_source:api_key_env", status: "skip", detail: "availability unknown" },
+    ]);
   });
 
   it("renders the configured-model verdict as a row only when a model is configured", () => {

@@ -23,7 +23,8 @@ const posix = process.platform !== "win32";
 const dirs: string[] = [];
 const children: Array<ReturnType<typeof spawn>> = [];
 afterEach(() => {
-  for (const child of children.splice(0)) if (child.exitCode === null) child.kill("SIGKILL");
+  for (const child of children.splice(0))
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 });
 afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -34,21 +35,16 @@ const identityOf = (pid: number): KnownProcessIdentity | undefined => {
   const read = defaultProcessIdentityService.read(pid);
   return read.status === "known" ? read : undefined;
 };
-const self = {
-  pid: process.pid,
-  ...(identityOf(process.pid) ? { identity: identityOf(process.pid)! } : {}),
+const observedOwner = (pid: number) => {
+  const identity = identityOf(pid);
+  return { pid, ...(identity ? { identity } : {}) };
 };
+const self = observedOwner(process.pid);
 const live = async () => {
   const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
   children.push(child);
   await new Promise((r) => setTimeout(r, 100));
-  return {
-    child,
-    owner: {
-      pid: child.pid!,
-      ...(identityOf(child.pid!) ? { identity: identityOf(child.pid!)! } : {}),
-    },
-  };
+  return { child, owner: observedOwner(child.pid!) };
 };
 const exited = async () => {
   const { child, owner } = await live();
@@ -96,35 +92,45 @@ it("prune keeps an unreadable recorded identity despite an earlier confirmation;
     reason: "helper_unavailable",
   }));
   try {
-    const known = record(self, {
+    const identity: KnownProcessIdentity = {
+      status: "known",
       pid: child.pid!,
-      identity: {
-        status: "known",
-        pid: child.pid!,
-        platform: "win32",
-        source: "win32_process_times",
-        processGroupId: -1,
-        startToken: "win32:134000000000000000",
-      },
-    });
+      platform: "win32",
+      source: "win32_process_times",
+      processGroupId: child.pid!,
+      startToken: "win32:134000000000000000",
+    };
+    const broken = { ...identity, processGroupId: -1 };
+    expect(isKnownProcessIdentity(identity)).toBe(true);
+    expect(isKnownProcessIdentity(broken)).toBe(false);
+    const known = record(self, { pid: child.pid!, identity });
+    const malformed = record(self, { pid: child.pid!, identity: broken });
     const pidOnly = record(self, { pid: child.pid! });
-    for (const value of [known, pidOnly])
+    for (const value of [known, malformed, pidOnly])
       value.operator_release = {
         generation: stagingGeneration(value),
         confirmed_at: new Date().toISOString(),
         observation: { reasons: [] },
       };
+    const invalid = staging(s, "invalid-birth", malformed);
     const held = staging(s, "unreadable-birth", known);
     const old = staging(s, "old-pid-only", pidOnly);
+    read.mockClear();
     await prune(s);
+    expect(read).toHaveBeenCalledWith(child.pid);
     expect(existsSync(held)).toBe(true);
+    expect(existsSync(invalid)).toBe(true);
     expect(existsSync(old)).toBe(false);
     await prune(s);
     expect(existsSync(held)).toBe(true);
+    expect(existsSync(invalid)).toBe(true);
+    expect([child.exitCode, child.signalCode]).toEqual([null, null]);
     child.stdin.end();
     await exit;
+    expect([child.exitCode, child.signalCode]).toEqual([0, null]);
     await prune(s);
     expect(existsSync(held)).toBe(false);
+    expect(existsSync(invalid)).toBe(false);
   } finally {
     read.mockRestore();
     child.stdin.end();

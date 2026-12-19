@@ -16,7 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { BlobFiles, type EngineStore } from "@claudexor/daemon";
+import { BlobFiles, EngineStore } from "@claudexor/daemon";
 import { ControlUploadCreateRequest } from "@claudexor/schema";
 import { hashJson } from "@claudexor/util";
 import { SqlDaemonStorage } from "./sql-daemon-storage.js";
@@ -249,6 +249,21 @@ describe("one SQL storage owner", () => {
       confirmation: "quarantine_and_start_fresh" as const,
       expectedFingerprint: inspection.fingerprint,
     };
+    const registrations = vi.spyOn(EngineStore.prototype, "registerExternal");
+    cleanups.push(() => {
+      registrations.mockRestore();
+    });
+    let registeredAtFloor: unknown;
+    let coveredAtFloor = false;
+    f.advanceFloor.mockImplementationOnce(() => {
+      const index = registrations.mock.calls.findIndex(([dir]) => dir === f.rootDir);
+      registeredAtFloor = registrations.mock.contexts[index];
+      const generation = registrations.mock.results[index]?.value;
+      coveredAtFloor =
+        registeredAtFloor instanceof EngineStore &&
+        typeof generation === "number" &&
+        registeredAtFloor.acknowledgedGeneration >= generation;
+    });
     const receipt = await f.storage.engineRecovery.quarantineAndStartFresh(request);
     expect(readFileSync(join(receipt.quarantinePath, "engine.sqlite"))).toEqual(damaged);
     expect(f.beforeClose).toHaveBeenCalledOnce();
@@ -256,6 +271,13 @@ describe("one SQL storage owner", () => {
     expect(f.advanceFloor).toHaveBeenCalledOnce();
     const graph = f.storage.graph();
     expect(graph.projects.global().epoch).toBe(receipt.newEpoch);
+    expect(registeredAtFloor).toBe(graph.store);
+    expect(coveredAtFloor).toBe(true);
+    expect(f.advanceFloor).toHaveBeenCalledBefore(f.onOpen);
+    expect(graph.store.prepare("SELECT count(*) AS n FROM command").get()).toEqual({ n: 0 });
+    expect(
+      graph.store.prepare("SELECT value FROM meta WHERE key='engine_recovery_operation'").get(),
+    ).toEqual({ value: receipt.operationId });
     expect(f.storage.blockedPartitions()).toEqual([]);
     graph.commands.current().accept({
       id: "kept-after-repair",

@@ -164,16 +164,11 @@ describe("a revert that cannot read what the delivery added", () => {
     expect(answer.reason).toContain("hidden/file");
     expect(readFileSync(join(f.repo, "hidden/file"), "utf8")).toBe("the agent's file\n");
     expect(readFileSync(join(f.repo, "build.log"), "utf8")).toBe("the user's ignored log\n");
-  });
 
-  it("still removes an ignored addition it can read (the control)", async () => {
-    const f = await delivered("hidden/file", (repo) =>
-      writeFileSync(join(repo, ".git/info/exclude"), "hidden/\n"),
-    );
-
+    // Retry the same anchor once the directory can be searched again.
     expect(await f.revert()).toMatchObject({ reverted: true });
-
     expect(existsSync(join(f.repo, "hidden/file"))).toBe(false);
+    expect(readFileSync(join(f.repo, "build.log"), "utf8")).toBe("the user's ignored log\n");
   });
 
   it("a take-back that cannot read it says the write stays, never that the target is unchanged", async () => {

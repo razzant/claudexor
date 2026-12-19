@@ -94,10 +94,10 @@ struct KeyAllowancePresentationTests {
     }
 
     @Test func severalKeysListTheDefaultFirstWithTheirNames() {
-        let rows = KeyAllowancePresentation.rows(
-            [F.row(profileId: "work", fingerprint: "cccccccccccccccc"), F.row()]
-                + [try! JSONDecoder().decode(AccountResourceSnapshot.self, from: Data(#"{"target":{"harness":"cursor","profile_id":"c"},"balances":\#(F.empty),"spending":\#(F.empty),"resets":\#(F.empty),"diagnostics":\#(F.empty)}"#.utf8))],
-            harness: "openrouter")
+        let resources = [F.row(profileId: "work", fingerprint: "cccccccccccccccc"), F.row()]
+            + [try! JSONDecoder().decode(AccountResourceSnapshot.self, from: Data(#"{"target":{"harness":"cursor","profile_id":"c"},"balances":\#(F.empty),"spending":\#(F.empty),"resets":\#(F.empty),"diagnostics":\#(F.empty)}"#.utf8))]
+        let rows = KeyAllowancePresentation.rows(resources, harness: "openrouter")
+        #expect(KeyAllowancePresentation.rows(resources, harness: "cursor").isEmpty)
         #expect(rows.map(\.target.profileId) == [nil, "work"])
         let entries = rows.map { F.entry($0, caption: $0.target.profileId ?? "Default key") }
         #expect(entries.map(\.caption) == ["Default key", "work"])

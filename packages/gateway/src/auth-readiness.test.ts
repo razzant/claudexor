@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invalidateDoctorCache, type DoctorSpec, type HarnessAdapter } from "@claudexor/core";
 import { ConformanceReport, HarnessManifest } from "@claudexor/schema";
 import { AuthReadinessService } from "./auth-readiness.js";
@@ -12,6 +12,7 @@ function manifest(id: string) {
     display_name: id,
     kind: "local_cli",
     provider_family: "unknown",
+    capabilities: {},
     auth_modes: ["local_session"],
   });
 }
@@ -23,9 +24,9 @@ describe("AuthReadinessService", () => {
     const seen: DoctorSpec[] = [];
     const target = {
       id: "real-exact-auth-target",
-      discover: async () => {
+      discover: vi.fn(async () => {
         throw new Error("exact refresh must not discover");
-      },
+      }),
       doctor: async (spec) => {
         seen.push(spec);
         return ConformanceReport.parse({
@@ -94,6 +95,7 @@ describe("AuthReadinessService", () => {
       authPreference: "subscription",
       authSource: "native_session",
     });
+    expect(target.discover).not.toHaveBeenCalled();
     expect(unrelatedDiscoverCalls).toBe(0);
     expect(unrelatedDoctorCalls).toBe(0);
   });
@@ -207,7 +209,15 @@ describe("AuthReadinessService", () => {
   });
 
   it("rejects an unknown harness before probing", async () => {
-    const service = new AuthReadinessService(new HarnessGateway(new Map()), { cwd: CWD });
+    const other: HarnessAdapter = {
+      id: "other",
+      discover: vi.fn(async () => manifest("other")),
+      doctor: vi.fn(async () => ConformanceReport.parse({ harness_id: "other", status: "ok" })),
+      run: async function* () {},
+    };
+    const service = new AuthReadinessService(new HarnessGateway(new Map([[other.id, other]])), {
+      cwd: CWD,
+    });
 
     await expect(
       service.refresh("missing-harness", {
@@ -221,6 +231,8 @@ describe("AuthReadinessService", () => {
       retryable: false,
       requiredActions: ["refresh_harness_catalog"],
     });
+    expect(other.discover).not.toHaveBeenCalled();
+    expect(other.doctor).not.toHaveBeenCalled();
   });
 
   it("requires a stable absolute no-project root", () => {

@@ -42,6 +42,12 @@ vi.mock("@claudexor/core", async (original) => {
         options.spec.session_id,
       );
       for (const event of parsed ?? []) yield event;
+      yield* (
+        options.parseEvent(
+          { event: "result", result: { status: "SUCCESS", response: "fixture reply" } },
+          options.spec.session_id,
+        ) ?? []
+      );
       yield { type: "completed", session_id: options.spec.session_id, ts: "2026-10-05T00:00:00Z" };
     },
   };
@@ -155,12 +161,26 @@ describe("Antigravity effort selects the listed variant from the pinned account'
     expect(args[args.indexOf("--model") + 1]).toBe(prepared.model);
     expect(observed.options[0]!.spec.model_hint).toBe("gemini-3.8-flash-low");
     // Every stream event carries the processing receipt so telemetry sees the final id.
-    const started = events.find((event) => event.type === "started");
-    expect(started?.processing?.submittedNative).toBe("gemini-3.8-flash-high");
+    expect(events.map((e) => e.type)).toEqual(["started", "message", "completed"]);
+    expect(events[1]).toMatchObject({ text: "fixture reply", final: true });
+    for (const event of events)
+      expect(event.processing?.submittedNative).toBe("gemini-3.8-flash-high");
   });
 
-  it("a direct run with only an effort prepares itself from the live list", async () => {
-    const { root, profile } = fixture("listed");
+  it.each([
+    { catalog: "recorded", expected: "gemini-3.8-flash-medium" },
+    { catalog: "without medium", expected: "gemini-3.8-flash-low" },
+  ])("prepares a direct run from the live list ($catalog)", async ({ catalog, expected }) => {
+    const { root, profile, listed } = fixture("listed");
+    if (catalog === "without medium") {
+      writeFileSync(
+        join(profile.isolation_locator!, "models.tsv"),
+        captured
+          .split("\n")
+          .filter((line) => !line.startsWith("gemini-3.8-flash-medium\t"))
+          .join("\n"),
+      );
+    }
     await collect(
       runSpec({
         cwd: root,
@@ -169,9 +189,11 @@ describe("Antigravity effort selects the listed variant from the pinned account'
         credential_profile: profile,
       }),
     );
+    expect(listed()).toBe(true);
+    expect(observed.options).toHaveLength(1);
     const options = observed.options[0]!;
-    expect(options.args[options.args.indexOf("--model") + 1]).toBe("gemini-3.8-flash-medium");
-    expect(options.spec.processing?.submittedNative).toBe("gemini-3.8-flash-medium");
+    expect(options.args[options.args.indexOf("--model") + 1]).toBe(expected);
+    expect(options.spec.processing?.submittedNative).toBe(expected);
     expect(options.spec.model_hint).toBe("gemini-3.8-flash-low");
   });
 
@@ -225,16 +247,19 @@ describe("Antigravity effort selects the listed variant from the pinned account'
     expect(prepared.effort?.reason).toContain("no account is pinned");
   });
 
-  it("without an effort no vendor process is spawned and the id passes through", async () => {
+  it.each([
+    { model: "gemini-3.8-flash-low", effort: null },
+    { model: "gemini-3.8-flash-high", effort: "  " },
+  ])("keeps $model without reading a list for effort $effort", async ({ model, effort }) => {
     const { root, profile, listed } = fixture("listed");
     const prepared = await adapter().prepareProcessing!({
       cwd: root,
-      model: "gemini-3.8-flash-low",
-      effort: null,
+      model,
+      effort,
       credentialProfile: profile,
     });
     expect(listed()).toBe(false);
-    expect(prepared.model).toBe("gemini-3.8-flash-low");
+    expect(prepared.model).toBe(model);
     expect(prepared.effort).toMatchObject({
       requested: null,
       submitted: null,
@@ -275,18 +300,6 @@ describe("Antigravity family/<key> selectors resolve from the pinned account's l
       ).rejects.toMatchObject({ code: "model_selection_required" });
       expect(listed()).toBe(false);
     }
-  });
-
-  it("a blank effort on a native id selects nothing and reads no list", async () => {
-    const { root, profile, listed } = fixture("listed");
-    const prepared = await adapter().prepareProcessing!({
-      cwd: root,
-      model: "gemini-3.8-flash-high",
-      effort: "  ",
-      credentialProfile: profile,
-    });
-    expect(listed()).toBe(false);
-    expect(prepared.model).toBe("gemini-3.8-flash-high");
   });
 
   it("family/gemini-3.8-flash + xhigh → the listed high member; the selector stays the requested model", async () => {
@@ -350,8 +363,8 @@ describe("Antigravity family/<key> selectors resolve from the pinned account's l
       "high",
       'lists no level variant of family "gemini-4-neon"',
     ],
-  ] as const)("%s → refused before any spawn", async (_case, models, account, effort, why) => {
-    const { root, profile } = fixture(models);
+  ] as const)("%s refuses before sending the task", async (_case, models, account, effort, why) => {
+    const { root, profile, listed } = fixture(models);
     const model =
       _case === "an unlisted family" ? "family/gemini-4-neon" : "family/gemini-3.8-flash";
     await expect(
@@ -371,8 +384,22 @@ describe("Antigravity family/<key> selectors resolve from the pinned account's l
       }),
     );
     // Without an account agy refuses even earlier, as its own error event.
-    if (account) await expect(run).rejects.toMatchObject({ code: "model_selection_required" });
-    else expect((await run).find((event) => event.type === "error")).toBeDefined();
+    if (account)
+      await expect(run).rejects.toMatchObject({
+        code: "model_selection_required",
+        message: expect.stringContaining(why),
+      });
+    else
+      expect(await run).toMatchObject([
+        {
+          type: "error",
+          error: expect.stringContaining(
+            "agy has no engine-default credential; pin a named account",
+          ),
+        },
+        { type: "completed" },
+      ]);
+    expect(listed()).toBe(Boolean(account && effort));
     expect(observed.options).toHaveLength(0);
   });
 

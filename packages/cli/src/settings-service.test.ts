@@ -46,30 +46,10 @@ const {
   applyHarnessSettingsPatches,
   assertModelContextPairsValid,
   assertSettingsPatchValid,
-  assertRoutingGoalTiersConsistent,
   commitSettingsUpdate,
-  mergeSettingsPatch,
   settingsSnapshot,
 } = await import("./settings-service.js");
 const { loadConfig, updateGlobalConfig } = await import("@claudexor/config");
-
-describe("interaction timeout patch presence", () => {
-  it("keeps an omitted value but persists explicit null", () => {
-    const finite = GlobalConfig.parse({ interaction_timeout_ms: 123_000 });
-    expect(
-      mergeSettingsPatch(finite, ControlSettingsUpdateRequest.parse({})).interaction_timeout_ms,
-    ).toBe(123_000);
-    expect(
-      mergeSettingsPatch(finite, ControlSettingsUpdateRequest.parse({ interactionTimeoutMs: null }))
-        .interaction_timeout_ms,
-    ).toBeNull();
-
-    const disabled = GlobalConfig.parse({ interaction_timeout_ms: null });
-    expect(
-      mergeSettingsPatch(disabled, ControlSettingsUpdateRequest.parse({})).interaction_timeout_ms,
-    ).toBeNull();
-  });
-});
 
 describe("startup-frozen concurrency projection", () => {
   it("shows configured versus effective caps and restartRequired", () => {
@@ -110,15 +90,6 @@ describe("assertSettingsPatchValid", () => {
   // Empty stored harnesses = every per-harness default (null model, null effort).
   const AUTO_NO_TIERS = { goal: "auto" as const, qualityTiers: {}, harnesses: {} };
 
-  /** Stored per-harness settings for codex, built through the real merge path. */
-  const storedCodex = (settings: { defaultModel?: string | null; effort?: string | null }) =>
-    applyHarnessSettingsPatches(
-      {},
-      ControlSettingsUpdateRequest.parse({ harnesses: { codex: settings } }).harnesses!,
-    );
-  const patchCodex = (settings: Record<string, unknown>) =>
-    ControlSettingsUpdateRequest.parse({ harnesses: { codex: settings } });
-
   it("rejects fake harness ids everywhere they could persist", async () => {
     await expect(
       assertSettingsPatchValid(
@@ -140,54 +111,17 @@ describe("assertSettingsPatchValid", () => {
         AUTO_NO_TIERS,
       ),
     ).rejects.toThrow(/not persistable/);
+    await expect(
+      assertSettingsPatchValid(
+        ControlSettingsUpdateRequest.parse({
+          qualityTiers: {
+            implement: [[{ harness: "fake-success", model: "fake-model", effort: "high" }]],
+          },
+        }),
+        AUTO_NO_TIERS,
+      ),
+    ).rejects.toThrow(/quality tier for 'implement' names unknown harness 'fake-success'/);
   });
-
-  it("keeps an unlisted AGY setting with explicit unverified evidence (INV-104)", async () => {
-    const notes: string[] = [];
-    await expect(
-      assertSettingsPatchValid(
-        ControlSettingsUpdateRequest.parse({
-          harnesses: { agy: { defaultModel: "ghost-model-9000" } },
-        }),
-        AUTO_NO_TIERS,
-        notes,
-      ),
-    ).resolves.toBeDefined();
-    expect(notes).toEqual([expect.stringContaining("forwarded to the vendor")]);
-    // A truth-listed model passes.
-    await expect(
-      assertSettingsPatchValid(
-        ControlSettingsUpdateRequest.parse({
-          harnesses: { agy: { defaultModel: "gemini-3.7-flash-high" } },
-        }),
-        AUTO_NO_TIERS,
-      ),
-    ).resolves.toBeDefined();
-  }, 30_000); // discover() spawns the (stubbed) vendor CLI; startup latency is environmental
-
-  it("persists a model an ADVISORY harness's list lacks and hands the caller the note (INV-104)", async () => {
-    // codex declares absence advisory: its hint list proves presence only, so
-    // the write goes through and the note travels instead of a 400.
-    const notes: string[] = [];
-    await expect(
-      assertSettingsPatchValid(
-        patchCodex({ defaultModel: "gpt-ghost-9000" }),
-        AUTO_NO_TIERS,
-        notes,
-      ),
-    ).resolves.toBeDefined();
-    expect(notes).toEqual([
-      "harness 'codex' defaultModel 'gpt-ghost-9000' (truth source: manifest): " +
-        'model "gpt-ghost-9000" is not in this harness\'s manifest known-model list; ' +
-        "this harness's list cannot prove a model is absent, so the request is forwarded to the vendor",
-    ]);
-    // A listed model passes silently: presence is proof.
-    const silent: string[] = [];
-    await expect(
-      assertSettingsPatchValid(patchCodex({ defaultModel: "gpt-5.5" }), AUTO_NO_TIERS, silent),
-    ).resolves.toBeDefined();
-    expect(silent).toEqual([]);
-  }, 30_000);
 
   it("refuses an effort outside the declared ladder", async () => {
     // raw-api discovers without a vendor binary and declares NO effort ladder;
@@ -204,23 +138,6 @@ describe("assertSettingsPatchValid", () => {
     } finally {
       if (prev === undefined) delete process.env["OPENAI_API_KEY"];
       else process.env["OPENAI_API_KEY"] = prev;
-    }
-  });
-
-  it("saves any shared-order effort for a compound-id route (cursor, agy): the level selects the listed variant at run time", async () => {
-    // Neither adapter declares a separate ladder (`effort_levels: []`), yet both
-    // carry the level inside the model id (`effortParameter: "--model"`), so a
-    // write no longer refuses with `declares no effort ladder`; the running
-    // account's inventory decides the variant, and no vendor CLI is spawned here.
-    for (const harness of ["cursor", "agy"]) {
-      for (const effort of ["max", "low", "none"]) {
-        await expect(
-          assertSettingsPatchValid(
-            ControlSettingsUpdateRequest.parse({ harnesses: { [harness]: { effort } } }),
-            AUTO_NO_TIERS,
-          ),
-        ).resolves.toBeDefined();
-      }
     }
   });
 
@@ -321,7 +238,9 @@ describe("assertSettingsPatchValid", () => {
       const notes: string[] = [];
       await expect(
         assertSettingsPatchValid(
-          patchCodex({ defaultModel: "context/1m/gpt-5.5-xhigh", effort: "low" }),
+          ControlSettingsUpdateRequest.parse({
+            harnesses: { codex: { defaultModel: "context/1m/gpt-5.5-xhigh", effort: "low" } },
+          }),
           AUTO_NO_TIERS,
           notes,
         ),
@@ -329,99 +248,6 @@ describe("assertSettingsPatchValid", () => {
       expect(notes).toEqual([expect.stringContaining("forwarded to the vendor")]);
     }, 30_000); // codex discover() spawns the (stubbed) vendor CLI
   });
-
-  // Every patch shape preserves the preference for the final account/model.
-  // Discovery may describe a different account; it cannot erase the request.
-  it("shape 1: effort-only patch preserves a preference above the stored model ladder", async () => {
-    await expect(
-      assertSettingsPatchValid(patchCodex({ effort: "ultra" }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.5" }),
-      }),
-    ).resolves.toBeDefined();
-  }, 30_000);
-
-  it("shape 2: effort-only patch accepted when it is inside the STORED model's ladder", async () => {
-    await expect(
-      assertSettingsPatchValid(patchCodex({ effort: "xhigh" }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.5" }),
-      }),
-    ).resolves.toBeDefined();
-  }, 30_000);
-
-  it("shape 3: defaultModel-only patch preserves the stored preference for dispatch", async () => {
-    // A model-only patch retains the stored preference for dispatch adaptation.
-    await expect(
-      assertSettingsPatchValid(patchCodex({ defaultModel: "gpt-5.5" }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.6-sol", effort: "ultra" }),
-      }),
-    ).resolves.toBeDefined();
-    // …and the same patch is fine once the stored effort fits the new model.
-    await expect(
-      assertSettingsPatchValid(patchCodex({ defaultModel: "gpt-5.5" }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.6-sol", effort: "high" }),
-      }),
-    ).resolves.toBeDefined();
-  }, 30_000);
-
-  it("shape 4: both-fields patch behaves as before — the patch pair wins over stored", async () => {
-    await expect(
-      assertSettingsPatchValid(patchCodex({ defaultModel: "gpt-5.6-sol", effort: "ultra" }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.5", effort: "xhigh" }),
-      }),
-    ).resolves.toBeDefined();
-    await expect(
-      assertSettingsPatchValid(patchCodex({ defaultModel: "gpt-5.5", effort: "ultra" }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.6-sol", effort: "ultra" }),
-      }),
-    ).resolves.toBeDefined();
-  }, 30_000);
-
-  it("an effective model the manifest records no ladder for keeps the harness-wide union", async () => {
-    // Deliberately NOT a hard refusal: `effortLevelsForModel` falls back to the
-    // union for a model with no recorded per-model vocabulary, and the pair check
-    // must stay consistent with that owner rather than inventing a stricter rule.
-    // `gpt-5.6` is a known model with no snapshot entry; a stale stored id that
-    // left `known_models` entirely takes the same path, so a vendor retiring a
-    // model can never turn an unrelated effort write into a 400.
-    for (const defaultModel of ["gpt-5.6", "retired-model-from-a-past-release"]) {
-      await expect(
-        assertSettingsPatchValid(patchCodex({ effort: "ultra" }), {
-          ...AUTO_NO_TIERS,
-          harnesses: storedCodex({ defaultModel }),
-        }),
-      ).resolves.toBeDefined();
-    }
-    // A null effective model (nothing stored, nothing patched) keeps the union too.
-    await expect(
-      assertSettingsPatchValid(patchCodex({ effort: "ultra" }), AUTO_NO_TIERS),
-    ).resolves.toBeDefined();
-  }, 30_000);
-
-  it("leaves a harness alone when the write touches neither half of the pair", async () => {
-    // A stored pair can go stale on its own (a vendor narrows a ladder under a
-    // value saved long ago). An unrelated write must not become a hard refusal
-    // for it — this validates settings honesty, it does not audit stored drift.
-    await expect(
-      assertSettingsPatchValid(patchCodex({ enabled: false }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.5", effort: "ultra" }),
-      }),
-    ).resolves.toBeDefined();
-    // Clearing the effort while narrowing the model is also fine: the effective
-    // effort is null, so there is no pair left to violate.
-    await expect(
-      assertSettingsPatchValid(patchCodex({ defaultModel: "gpt-5.5", effort: null }), {
-        ...AUTO_NO_TIERS,
-        harnesses: storedCodex({ defaultModel: "gpt-5.6-sol", effort: "ultra" }),
-      }),
-    ).resolves.toBeDefined();
-  }, 30_000);
 
   it("D-9/#22: merged-effective quality routing with zero tiers is a 4xx config_error at write", async () => {
     const emptyTiers = ControlSettingsUpdateRequest.parse({}).qualityTiers ?? {};
@@ -432,7 +258,19 @@ describe("assertSettingsPatchValid", () => {
         qualityTiers: emptyTiers,
         harnesses: {},
       }),
-    ).rejects.toMatchObject({ status: 400, code: "config_error" });
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "config_error",
+      message: expect.stringContaining(
+        "quality routing requires at least one configured quality tier",
+      ),
+    });
+    await expect(
+      assertSettingsPatchValid(
+        ControlSettingsUpdateRequest.parse({ routingGoal: "auto", qualityTiers: {} }),
+        AUTO_NO_TIERS,
+      ),
+    ).resolves.toBeDefined();
     // (b) Clearing the tiers while quality is already active → refused.
     const oneTier = ControlSettingsUpdateRequest.parse({
       qualityTiers: { implement: [[{ harness: "codex", model: "gpt-5.5", effort: "high" }]] },
@@ -464,18 +302,6 @@ describe("assertSettingsPatchValid", () => {
     ).resolves.toBeDefined();
   }, 30_000); // codex discover() spawns the vendor CLI to validate the tier route
 
-  it("assertRoutingGoalTiersConsistent discriminates the unroutable quality/zero-tier combo", () => {
-    const oneTier = ControlSettingsUpdateRequest.parse({
-      qualityTiers: { implement: [[{ harness: "codex", model: "gpt-5.5", effort: "high" }]] },
-    }).qualityTiers!;
-    const emptyTiers = ControlSettingsUpdateRequest.parse({}).qualityTiers ?? {};
-    expect(() => assertRoutingGoalTiersConsistent("quality", emptyTiers)).toThrow(
-      /quality routing requires at least one configured quality tier/,
-    );
-    expect(() => assertRoutingGoalTiersConsistent("quality", oneTier)).not.toThrow();
-    expect(() => assertRoutingGoalTiersConsistent("auto", emptyTiers)).not.toThrow();
-  });
-
   it("rejects the retired Active-account patch key at the strict schema (F1: Active removed)", () => {
     // The Active account concept is gone: the per-harness patch no longer
     // accepts activeProfileId, so a strict parse 400s rather than persisting it.
@@ -504,77 +330,40 @@ describe("applyHarnessSettingsPatches", () => {
 });
 
 describe("profileLimitAction (INV-135 auto-switch toggle)", () => {
-  it("patches only profile_policy.limit_action and preserves rotation order + headroom", () => {
-    const current = {
-      codex: {
-        ...applyHarnessSettingsPatches({}, { codex: { enabled: true } })["codex"]!,
-        profile_policy: {
-          limit_action: "fail" as const,
-          rotation_eligible: ["work", "personal"],
-          headroom_threshold: 0.8,
+  it.each([
+    ["fail", "rotate", ["work", "personal"], 0.8],
+    ["rotate", "auto", ["work"], 0.8],
+    ["fail", undefined, [], 0.9],
+  ] as const)(
+    "preserves profile order and headroom for %s → %s",
+    (from, action, ids, threshold) => {
+      const current = GlobalConfig.parse({
+        harnesses: {
+          codex: {
+            profile_policy: {
+              limit_action: from,
+              rotation_eligible: ids,
+              headroom_threshold: threshold,
+            },
+          },
         },
-      },
-    };
-    const merged = applyHarnessSettingsPatches(current, {
-      codex: ControlSettingsUpdateRequest.parse({
-        harnesses: { codex: { profileLimitAction: "rotate" } },
-      }).harnesses!["codex"]!,
-    });
-    expect(merged["codex"]?.profile_policy).toEqual({
-      limit_action: "rotate",
-      rotation_eligible: ["work", "personal"],
-      headroom_threshold: 0.8,
-    });
-    // Absent field keeps the stored action untouched.
-    const untouched = applyHarnessSettingsPatches(merged, {
-      codex: ControlSettingsUpdateRequest.parse({
-        harnesses: { codex: { enabled: false } },
-      }).harnesses!["codex"]!,
-    });
-    expect(untouched["codex"]?.profile_policy.limit_action).toBe("rotate");
-  });
-
-  it("the wire accepts 'auto' (the A6 tri-state control's middle position) and it lands verbatim", () => {
-    const current = {
-      codex: {
-        ...applyHarnessSettingsPatches({}, { codex: { enabled: true } })["codex"]!,
-        profile_policy: {
-          limit_action: "rotate" as const,
-          rotation_eligible: ["work"],
-          headroom_threshold: 0.8,
-        },
-      },
-    };
-    const merged = applyHarnessSettingsPatches(current, {
-      codex: ControlSettingsUpdateRequest.parse({
-        harnesses: { codex: { profileLimitAction: "auto" } },
-      }).harnesses!["codex"]!,
-    });
-    expect(merged["codex"]?.profile_policy).toEqual({
-      limit_action: "auto",
-      rotation_eligible: ["work"],
-      headroom_threshold: 0.8,
-    });
-  });
-
-  it("an EXPLICITLY persisted fail survives unrelated patches — A6 never reinterprets stored values (3=A)", () => {
-    const current = {
-      codex: {
-        ...applyHarnessSettingsPatches({}, { codex: { enabled: true } })["codex"]!,
-        profile_policy: {
-          limit_action: "fail" as const,
-          rotation_eligible: [],
-          headroom_threshold: 0.9,
-        },
-      },
-    };
-    const merged = applyHarnessSettingsPatches(current, {
-      codex: ControlSettingsUpdateRequest.parse({
-        harnesses: { codex: { enabled: false } },
-      }).harnesses!["codex"]!,
-    });
-    expect(merged["codex"]?.profile_policy.limit_action).toBe("fail");
-  });
+      }).harnesses;
+      const patch = (change: Record<string, unknown>) =>
+        ControlSettingsUpdateRequest.parse({ harnesses: { codex: change } }).harnesses;
+      const updated =
+        action === undefined
+          ? current
+          : applyHarnessSettingsPatches(current, patch({ profileLimitAction: action }));
+      const expected = {
+        limit_action: action ?? from,
+        rotation_eligible: ids,
+        headroom_threshold: threshold,
+      };
+      if (action !== undefined) expect(updated["codex"]?.profile_policy).toEqual(expected);
+      const untouched = applyHarnessSettingsPatches(updated, patch({ enabled: false }));
+      expect(untouched["codex"]?.profile_policy).toEqual(expected);
+    },
+  );
 });
 
 describe("commitSettingsUpdate atomic validate+write (A-1 TOCTOU race)", () => {
@@ -614,6 +403,71 @@ describe("commitSettingsUpdate atomic validate+write (A-1 TOCTOU race)", () => {
       else process.env.CLAUDEXOR_CONFIG_DIR = prev;
     }
   }
+
+  it("persists an explicit timeout or null across unrelated writes", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      for (const [patch, expected] of [
+        [{ interactionTimeoutMs: 123000 }, 123000],
+        [{}, 123000],
+        [{ interactionTimeoutMs: null }, null],
+        [{}, null],
+      ] as const) {
+        await commitSettingsUpdate(root, ControlSettingsUpdateRequest.parse(patch));
+        expect(loadConfig(root).global.interaction_timeout_ms).toBe(expected);
+      }
+    });
+  });
+
+  it.each(["cursor", "agy"])("saves compound-model effort preferences for %s", async (harness) => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      for (const effort of ["max", "low", "none"]) {
+        await commitSettingsUpdate(
+          root,
+          ControlSettingsUpdateRequest.parse({ harnesses: { [harness]: { effort } } }),
+        );
+        expect(loadConfig(root).global.harnesses[harness]?.effort).toBe(effort);
+      }
+    });
+  });
+
+  // Effort adapts only at dispatch, even if an old model has left the catalog.
+  it.each([
+    ["gpt-5.5", null, { effort: "xhigh" }, "gpt-5.5", "xhigh"],
+    ["gpt-5.6-sol", "ultra", { defaultModel: "gpt-5.5" }, "gpt-5.5", "ultra"],
+    ["gpt-5.6-sol", "high", { defaultModel: "gpt-5.5" }, "gpt-5.5", "high"],
+    ["gpt-5.5", "xhigh", { defaultModel: "gpt-5.6-sol", effort: "ultra" }, "gpt-5.6-sol", "ultra"],
+    ["gpt-5.6-sol", "ultra", { defaultModel: "gpt-5.5", effort: "ultra" }, "gpt-5.5", "ultra"],
+    ["gpt-5.6", null, { effort: "ultra" }, "gpt-5.6", "ultra"],
+    [
+      "retired-model-from-a-past-release",
+      null,
+      { effort: "ultra" },
+      "retired-model-from-a-past-release",
+      "ultra",
+    ],
+    [null, null, { effort: "ultra" }, null, "ultra"],
+    ["gpt-5.5", "ultra", { enabled: false }, "gpt-5.5", "ultra"],
+    ["gpt-5.6-sol", "ultra", { defaultModel: "gpt-5.5", effort: null }, "gpt-5.5", null],
+  ] as const)(
+    "stores both preferences after patching %s/%s with %j",
+    async (model, effort, patch, wantModel, wantEffort) => {
+      const harnesses =
+        model === null
+          ? {}
+          : GlobalConfig.parse({ harnesses: { codex: { default_model: model, effort } } })
+              .harnesses;
+      await withSeededConfig({ goal: "auto", qualityTiers: {}, harnesses }, async (root) => {
+        await commitSettingsUpdate(
+          root,
+          ControlSettingsUpdateRequest.parse({ harnesses: { codex: patch } }),
+        );
+        const saved = loadConfig(root).global.harnesses["codex"];
+        expect(saved).toMatchObject({ default_model: wantModel, effort: wantEffort });
+        if ("enabled" in patch) expect(saved?.enabled).toBe(false);
+      });
+    },
+    30_000,
+  );
 
   it("two concurrent writes can never persist quality-with-zero-tiers", async () => {
     await withSeededConfig(
@@ -664,63 +518,57 @@ describe("commitSettingsUpdate atomic validate+write (A-1 TOCTOU race)", () => {
     );
   });
 
-  it("a quality-tier route on an ADVISORY harness persists an unlisted model with the tier note; a listed one is silent", async () => {
-    const notes: string[] = [];
-    await expect(
-      assertSettingsPatchValid(
-        ControlSettingsUpdateRequest.parse({
-          qualityTiers: {
-            implement: [[{ harness: "codex", model: "gpt-ghost-9000", effort: "high" }]],
-          },
-        }),
-        { goal: "auto" as const, qualityTiers: {}, harnesses: {} },
-        notes,
-      ),
-    ).resolves.toBeDefined();
-    expect(notes).toEqual([
-      expect.stringMatching(
-        /^quality tier route 'codex\/gpt-ghost-9000' \(truth source: manifest\): model "gpt-ghost-9000" is not in this harness's manifest known-model list; /,
-      ),
-    ]);
-    const silent: string[] = [];
-    await expect(
-      assertSettingsPatchValid(
-        oneTierPatch(),
-        { goal: "auto" as const, qualityTiers: {}, harnesses: {} },
-        silent,
-      ),
-    ).resolves.toBeDefined();
-    expect(silent).toEqual([]);
-  }, 30_000);
-
-  it("commitSettingsUpdate returns the admission notes the write produced", async () => {
+  it("stores advisory and listed quality tiers with the corresponding notes", async () => {
     await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
-      const notes = await commitSettingsUpdate(
-        root,
-        ControlSettingsUpdateRequest.parse({
-          harnesses: { codex: { defaultModel: "gpt-ghost-9000" } },
-        }),
-      );
-      expect(notes).toEqual([
-        expect.stringMatching(
-          /^harness 'codex' defaultModel 'gpt-ghost-9000' \(truth source: manifest\): model "gpt-ghost-9000" is not in this harness's manifest known-model list; /,
-        ),
-      ]);
-      expect(loadConfig(root).global.harnesses["codex"]?.default_model).toBe("gpt-ghost-9000");
-      // A listed model persists with no note; the read-back is silent.
-      expect(
-        await commitSettingsUpdate(
+      for (const model of ["gpt-ghost-9000", "gpt-5.5"]) {
+        const route = { harness: "codex", model, effort: "high" };
+        const notes = await commitSettingsUpdate(
           root,
-          ControlSettingsUpdateRequest.parse({ harnesses: { codex: { defaultModel: "gpt-5.5" } } }),
-        ),
-      ).toEqual([]);
+          ControlSettingsUpdateRequest.parse({ qualityTiers: { implement: [[route]] } }),
+        );
+        expect(notes).toEqual(
+          model === "gpt-5.5"
+            ? []
+            : [
+                expect.stringMatching(
+                  /^quality tier route 'codex\/gpt-ghost-9000' \(truth source: manifest\): model "gpt-ghost-9000" is not in this harness's manifest known-model list; /,
+                ),
+              ],
+        );
+        expect(loadConfig(root).global.routing.quality_tiers.implement).toEqual([[route]]);
+      }
     });
   }, 30_000);
 
+  it.each([
+    ["codex", "gpt-ghost-9000", "gpt-5.5"],
+    ["agy", "ghost-model-9000", "gemini-3.7-flash-high"],
+  ] as const)(
+    "persists advisory and listed %s settings and returns the admission notes",
+    async (harness, unknown, listed) => {
+      await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+        const save = (defaultModel: string) =>
+          commitSettingsUpdate(
+            root,
+            ControlSettingsUpdateRequest.parse({ harnesses: { [harness]: { defaultModel } } }),
+          );
+        const notes = await save(unknown);
+        expect(notes).toEqual([
+          harness === "codex"
+            ? "harness 'codex' defaultModel 'gpt-ghost-9000' (truth source: manifest): " +
+              'model "gpt-ghost-9000" is not in this harness\'s manifest known-model list; ' +
+              "this harness's list cannot prove a model is absent, so the request is forwarded to the vendor"
+            : expect.stringContaining("forwarded to the vendor"),
+        ]);
+        expect(loadConfig(root).global.harnesses[harness]?.default_model).toBe(unknown);
+        expect(await save(listed)).toEqual([]);
+        expect(loadConfig(root).global.harnesses[harness]?.default_model).toBe(listed);
+      });
+    },
+    30_000,
+  );
+
   it("an effort-only write persists its original preference for final-route adaptation", async () => {
-    // End-to-end proof that the stored per-harness settings actually reach the
-    // validator: a unit test on `assertSettingsPatchValid` alone would still pass
-    // if `commitSettingsUpdate` handed it an empty harnesses map.
     await withSeededConfig(
       { goal: "auto", qualityTiers: oneTierPatch().qualityTiers },
       async (root) => {
@@ -736,7 +584,10 @@ describe("commitSettingsUpdate atomic validate+write (A-1 TOCTOU race)", () => {
             ControlSettingsUpdateRequest.parse({ harnesses: { codex: { effort: "ultra" } } }),
           ),
         ).resolves.toBeDefined();
-        expect(loadConfig(root).global.harnesses["codex"]?.effort).toBe("ultra");
+        expect(loadConfig(root).global.harnesses["codex"]).toMatchObject({
+          default_model: "gpt-5.5",
+          effort: "ultra",
+        });
         // The same write against a model that advertises `ultra` persists.
         await commitSettingsUpdate(
           root,
@@ -744,17 +595,17 @@ describe("commitSettingsUpdate atomic validate+write (A-1 TOCTOU race)", () => {
             harnesses: { codex: { defaultModel: "gpt-5.6-sol", effort: "ultra" } },
           }),
         );
-        expect(loadConfig(root).global.harnesses["codex"]?.effort).toBe("ultra");
+        expect(loadConfig(root).global.harnesses["codex"]).toMatchObject({
+          default_model: "gpt-5.6-sol",
+          effort: "ultra",
+        });
       },
     );
   }, 30_000); // codex discover() spawns the vendor CLI; its startup latency is environmental
 
   it("two concurrent writes preserve model identity and effort preference independently", async () => {
-    // The pair is merged-effective too, so it needs the SAME under-lock re-check the
-    // goal/tiers invariant gets. A narrows the model (valid against the seed: the
-    // stored `high` is fine for gpt-5.5); B raises the effort (valid against the
-    // seed: gpt-5.6-sol accepts `ultra`). Committed in either order the final pair
-    // would be (gpt-5.5, ultra), which gpt-5.5 rejects.
+    // Independent writes keep both requested values. Any effort adaptation
+    // belongs to the final account and model at dispatch.
     await withSeededConfig(
       {
         goal: "auto",

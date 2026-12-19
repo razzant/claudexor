@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,14 +13,14 @@ import {
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { repoHash } from "@claudexor/config";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { BudgetLedger } from "@claudexor/budget";
-import { EventLog } from "@claudexor/event-log";
+import { EventLog, lastSeqInFile } from "@claudexor/event-log";
 
 const shellGate = (command: string) => ({
   program: "sh",
@@ -28,20 +29,24 @@ const shellGate = (command: string) => ({
 });
 
 import type { DoctorSpec, HarnessAdapter } from "@claudexor/core";
-import { runCapture, spawnProcess } from "@claudexor/core";
+import { interactionChannelFromSpec, runCapture, spawnProcess } from "@claudexor/core";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import type {
   AccessProfile,
-  ControlReviewerPanelEntry,
   HarnessEvent,
   HarnessRunSpec,
+  InteractionAnswerSet,
+  InteractionQuestion,
   ProviderFamily,
   QuotaSnapshot,
-  RunFailure,
+  TaskContract,
 } from "@claudexor/schema";
 import {
   ConformanceReport,
+  DecisionRecord,
   HarnessManifest,
+  RunFailure,
+  WorkProduct,
   RunFacts,
   RouteFallbackPayload,
   RunTelemetry,
@@ -50,12 +55,10 @@ import {
 import { controlRoute } from "../../control-api/src/run-card-facts.js";
 import { hashJson, noProjectRepoRoot, projectRuntimeDir, sha256 } from "@claudexor/util";
 import { readRevertAnchor } from "@claudexor/workspace";
-import { writeEvidencePacket } from "@claudexor/context";
-import type { ReviewerSpec } from "@claudexor/review";
+import type { ReviewCandidateResult, ReviewerSpec } from "@claudexor/review";
 import { Orchestrator } from "./orchestrator.js";
 import type { OrchestratorResult, RunInput } from "./orchestrator.js";
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
-import { withPlanBrief } from "./planBrief.js";
 import { buildRevisePrompt } from "./revisePrompt.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
@@ -100,28 +103,41 @@ function legacyOutcome(r: OrchestratorResult): string {
   return "success";
 }
 
+function readRunTelemetry(repo: string, result: OrchestratorResult): RunTelemetry {
+  return RunTelemetry.parse(
+    new ArtifactStore(repo).readYaml(join(result.runDir, "final/telemetry.yaml")),
+  );
+}
+
 function readRunFacts(repo: string, result: OrchestratorResult): RunFacts {
   return RunFacts.parse(
     new ArtifactStore(repo).readYaml(join(result.runDir, "final", "run_facts.yaml")),
   );
 }
 
-async function initRepo(): Promise<string> {
-  const repo = reapMk(join(tmpdir(), "claudexor-orch-"));
-  await runCapture("git", ["-C", repo, "init", "-b", "main"]);
-  writeFileSync(join(repo, "README.md"), "# repo\n");
-  await runCapture("git", ["-C", repo, "add", "-A"]);
-  await runCapture("git", [
+async function commitFixture(repo: string, path: string, message: string) {
+  const added = await runCapture("git", ["-C", repo, "add", path]);
+  expect(added.code, added.stderr).toBe(0);
+  const committed = await runCapture("git", [
     "-C",
     repo,
     "-c",
-    "user.email=t@t.dev",
+    "user.email=test@example.invalid",
     "-c",
-    "user.name=t",
+    "user.name=Test",
     "commit",
     "-m",
-    "init",
+    message,
   ]);
+  expect(committed.code, committed.stderr).toBe(0);
+}
+
+async function initRepo(): Promise<string> {
+  const repo = reapMk(join(tmpdir(), "claudexor-orch-"));
+  const init = await runCapture("git", ["-C", repo, "init", "-b", "main"]);
+  expect(init.code, init.stderr).toBe(0);
+  writeFileSync(join(repo, "README.md"), "# repo\n");
+  await commitFixture(repo, "-A", "init");
   return repo;
 }
 
@@ -271,12 +287,12 @@ function cleanReviewerWithSideEffect(
 
 /** Run a block with CLAUDEXOR_CONFIG_DIR pointed at a fresh empty dir, so the
  * developer's real ~/.claudexor config can never leak into fixtures. */
-async function withScopedConfigDir<T>(fn: () => Promise<T>): Promise<T> {
+async function withScopedConfigDir<T>(fn: (configDir: string) => Promise<T>): Promise<T> {
   const configDir = reapMk(join(tmpdir(), "claudexor-test-config-"));
   const prev = process.env.CLAUDEXOR_CONFIG_DIR;
   process.env.CLAUDEXOR_CONFIG_DIR = configDir;
   try {
-    return await fn();
+    return await fn(configDir);
   } finally {
     if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
     else process.env.CLAUDEXOR_CONFIG_DIR = prev;
@@ -428,10 +444,16 @@ function nativeEstimatedImplementer(id: string): HarnessAdapter {
   };
 }
 
-function assertExactCashDecision(runDir: string): void {
-  const decision = readFileSync(join(runDir, "arbitration", "decision.yaml"), "utf8");
-  expect(decision).toMatch(/estimated: false/);
-  expect(decision).toMatch(/valuation_knowledge: estimated/);
+function expectFailedPatch(runDir: string, attemptId: string) {
+  const events = readRunEvents(runDir);
+  const completion = events.find(
+    (e) => e.type === "harness.completed" && e.payload.attempt_id === attemptId,
+  );
+  expect(completion?.payload).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("patch.diff"),
+  });
+  return events;
 }
 
 function blockAttemptPatchPersistence(repo: string, attemptId: string): void {
@@ -569,6 +591,32 @@ function rawPatchImplementer(
   };
 }
 
+function localImplementer(
+  id: string,
+  family: ProviderFamily = "openai",
+): Pick<HarnessAdapter, "id" | "discover" | "doctor"> {
+  return {
+    id,
+    async discover() {
+      return HarnessManifest.parse({
+        id,
+        display_name: id,
+        kind: "local_cli",
+        provider_family: family,
+        capabilities: { implement: true },
+        access_profiles_supported: ["workspace_write"],
+      });
+    },
+    async doctor() {
+      return ConformanceReport.parse({
+        harness_id: id,
+        status: "ok",
+        enabled_intents: ["implement"],
+      });
+    },
+  };
+}
+
 function transientThenDiffImplementer(id: string): {
   adapter: HarnessAdapter;
   calls: () => number;
@@ -577,24 +625,7 @@ function transientThenDiffImplementer(id: string): {
   return {
     calls: () => calls,
     adapter: {
-      id,
-      async discover() {
-        return HarnessManifest.parse({
-          id,
-          display_name: id,
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { implement: true },
-          access_profiles_supported: ["workspace_write"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: id,
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
+      ...localImplementer(id),
       async *run(spec) {
         calls += 1;
         const ts = new Date().toISOString();
@@ -629,24 +660,7 @@ function authFailedImplementer(id: string): {
   return {
     calls: () => calls,
     adapter: {
-      id,
-      async discover() {
-        return HarnessManifest.parse({
-          id,
-          display_name: id,
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { implement: true },
-          access_profiles_supported: ["workspace_write"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: id,
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
+      ...localImplementer(id),
       async *run(spec) {
         calls += 1;
         const ts = new Date().toISOString();
@@ -924,37 +938,11 @@ function rejectSessionPreparationFor(orch: Orchestrator, harnessId: string): voi
 }
 
 describe("Orchestrator", () => {
-  it("keeps review evidence external even when a candidate path would block the old in-tree copy", () => {
-    const source = reapMk(join(tmpdir(), "claudexor-review-source-"));
-    writeEvidencePacket(source, {
-      userIntent: "review this candidate",
-      diff: "diff --git a/a b/a\n",
-      tests: "not run",
-    });
-    const candidateFile = join(reapMk(join(tmpdir(), "claudexor-review-candidate-")), "not-a-dir");
-    writeFileSync(candidateFile, "file blocks candidate evidence dir");
-    const orch = new Orchestrator({ registry: new Map() });
-
-    const selected = (
-      orch as unknown as {
-        prepareReviewEvidenceDir(sourceDir: string, candidateCwd: string): string;
-      }
-    ).prepareReviewEvidenceDir(source, candidateFile);
-    expect(selected).toBe(source);
-    expect(readFileSync(candidateFile, "utf8")).toBe("file blocks candidate evidence dir");
-  });
-
   it("terminates agent runs when review evidence setup fails", async () => {
     const repo = await initRepo();
     const registry = new Map<string, HarnessAdapter>([["impl", diffImplementer("impl")]]);
     const orch = new Orchestrator({ registry, reviewers: reviewers() });
-    (
-      orch as unknown as {
-        prepareReviewEvidenceDir(sourceDir: string, candidateCwd: string): string;
-      }
-    ).prepareReviewEvidenceDir = () => {
-      throw new Error("forced review evidence failure");
-    };
+    let intent: string | undefined;
 
     const res = await orch.run({
       repoRoot: repo,
@@ -962,12 +950,21 @@ describe("Orchestrator", () => {
       mode: "agent",
       harnesses: ["impl"],
       n: 1,
+      onRunStart: ({ runDir }) => {
+        intent = join(runDir, "review-evidence", "USER_INTENT.md");
+      },
+      onHarnessEvent: (event) => {
+        if (event.type === "started" && intent) unlinkSync(intent);
+      },
     });
 
     expect(legacyOutcome(res)).toBe("failed");
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).toContain("phase: review");
-    expect(failure).toContain("forced review evidence failure");
+    const failure = new ArtifactStore(repo).readYaml<RunFailure>(
+      join(res.runDir, "final/failure.yaml"),
+    );
+    expect(failure?.phase).toBe("review");
+    expect(failure?.safeMessage).toContain("review evidence preflight failed");
+    expect(failure?.safeMessage).toContain("missing=USER_INTENT.md");
     const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
     expect(events).toContain('"type":"run.failed"');
     expect(events).not.toContain('"type":"arbitration.completed"');
@@ -976,9 +973,9 @@ describe("Orchestrator", () => {
 
   it("runs a best-of-n race end to end and emits a DecisionRecord", async () => {
     const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
+    const author = createFakeHarness("fake-success");
+    const calls = vi.spyOn(author, "run");
+    const registry = new Map([[author.id, author]]);
     const orch = new Orchestrator({ registry, reviewers: reviewers() });
     const res = await orch.run({
       repoRoot: repo,
@@ -992,7 +989,21 @@ describe("Orchestrator", () => {
     expect(res.facts.noChanges).toBe(true);
     // the winner is always present in the returned candidates (incl. a synthesis candidate)
     expect(res.winner && res.candidates.some((c) => c.attemptId === res.winner)).toBeTruthy();
-    expect(res.decisionPath && existsSync(res.decisionPath)).toBe(true);
+    expect(res.decisionPath).toBe(join(res.runDir, "arbitration", "decision.yaml"));
+    const decision = DecisionRecord.parse(new ArtifactStore(repo).readYaml(res.decisionPath!));
+    expect(decision.winner).toBe(res.winner);
+
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "final/telemetry.yaml")),
+    ).toMatchObject({
+      usage_totals: { input_tokens: 200, output_tokens: 100, cached_input_tokens: null },
+    });
+    // No inherited plan may alter a one-shot request.
+    expect(calls.mock.calls.map(([spec]) => spec.prompt)).toEqual(["do it", "do it"]);
+    expect(existsSync(join(res.runDir, "context", "PLAN.md"))).toBe(false);
+    expect(
+      readRunEvents(res.runDir).some((event) => event.type === "plan.brief.materialized"),
+    ).toBe(false);
     expect(existsSync(join(res.runDir, "final", "work_product.yaml"))).toBe(true);
   });
 
@@ -1026,9 +1037,7 @@ describe("Orchestrator", () => {
       reviewers: reviewers(),
     }).run({ repoRoot: repo, prompt: "Test only", mode: "agent", ...routes });
     expect(starts.sort()).toEqual([sibling.id, primary.id].sort());
-    const t = RunTelemetry.parse(
-      new ArtifactStore(repo).readYaml(join(result.runDir, "final", "telemetry.yaml")),
-    );
+    const t = readRunTelemetry(repo, result);
     expect(t.attempts.find((a) => a.attempt_id === t.final_attempt_id)).toMatchObject({
       harness_id: sibling.id,
       fallback_from_harness: null,
@@ -1064,36 +1073,29 @@ describe("Orchestrator", () => {
     );
   });
 
-  it("takes race decision cash certainty from the ledger", async () => {
-    const raceRepo = await initRepo();
-    const race = await new Orchestrator({
+  it.each([
+    { name: "race", strategy: { n: 2 } },
+    { name: "convergence", strategy: { attempts: 2 } },
+  ])("takes the $name decision cash certainty from the ledger", async ({ strategy }) => {
+    const repo = await initRepo();
+    const result = await new Orchestrator({
       registry: new Map([["native", nativeEstimatedImplementer("native")]]),
       reviewers: reviewers(),
     }).run({
-      repoRoot: raceRepo,
+      repoRoot: repo,
       prompt: "do it",
       mode: "agent",
       harnesses: ["native"],
-      n: 2,
+      ...strategy,
     });
-    assertExactCashDecision(race.runDir);
-  });
-
-  it("takes convergence decision cash certainty from the ledger", async () => {
-    const convergenceRepo = await initRepo();
-    const convergence = await new Orchestrator({
-      registry: new Map([["native", nativeEstimatedImplementer("native")]]),
-      reviewers: reviewers(),
-    }).run({
-      repoRoot: convergenceRepo,
-      prompt: "do it",
-      mode: "agent",
-      harnesses: ["native"],
-      attempts: 2,
+    const decision = new ArtifactStore(repo).readYaml<DecisionRecord>(
+      join(result.runDir, "arbitration", "decision.yaml"),
+    );
+    expect(decision?.budget_summary).toMatchObject({
+      estimated: false,
+      valuation_knowledge: "estimated",
     });
-    assertExactCashDecision(convergence.runDir);
   });
-
   it("takes no-work decision cash certainty from the ledger", async () => {
     const failedPaid: HarnessAdapter = {
       ...realLikeAdapter("paid-failure"),
@@ -1125,56 +1127,45 @@ describe("Orchestrator", () => {
       mode: "agent",
       harnesses: [failedPaid.id],
     });
-    expect(readFileSync(join(noWork.runDir, "arbitration", "decision.yaml"), "utf8")).toMatch(
-      /estimated: true/,
-    );
+    expect(
+      new ArtifactStore(noWorkRepo).readYaml(join(noWork.runDir, "arbitration", "decision.yaml")),
+    ).toMatchObject({
+      budget_summary: { estimated: true, cash_usd: 0.02 },
+    });
   });
 
-  it("preserves mixed-route settlement when convergence persistence fails", async () => {
-    const repo = await initRepo();
-    const adapter = mixedRoutePersistenceAdapter("mixed-convergence", repo, (call) =>
-      call === 1 ? "a01" : null,
-    );
-    const res = await new Orchestrator({
-      registry: new Map([[adapter.id, adapter]]),
-      reviewers: reviewers(),
-    }).run({
-      repoRoot: repo,
-      prompt: "do it",
-      mode: "agent",
-      harnesses: [adapter.id],
-      attempts: 2,
-    });
-
-    expectBudgetSplit(res.runDir, 0.5, 1.5);
-    const attempt = readFileSync(join(res.runDir, "attempts", "a01", "attempt.yaml"), "utf8");
-    expect(attempt).toContain("cost_usd: 1");
-    expect(attempt).toContain("cost_estimated: true");
-    expect(attempt).toContain("errored: true");
-    expect(attempt).toContain("phase: harness");
-  }, 30_000);
-
-  it("preserves mixed-route settlement when race persistence fails", async () => {
-    const repo = await initRepo();
-    const adapter = mixedRoutePersistenceAdapter("mixed-race", repo, (call) =>
-      call === 1 ? "a01" : null,
-    );
-    const res = await new Orchestrator({
-      registry: new Map([[adapter.id, adapter]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "do it",
-      mode: "agent",
-      harnesses: [adapter.id],
-    });
-
-    expectBudgetSplit(res.runDir, 0.25, 0.75);
-    const attempt = readFileSync(join(res.runDir, "attempts", "a01", "attempt.yaml"), "utf8");
-    expect(attempt).toContain("cost_usd: 1");
-    expect(attempt).toContain("cost_estimated: true");
-  }, 30_000);
-
+  it.each(["convergence", "race"] as const)(
+    "preserves mixed-route settlement on %s write failure",
+    async (strategy) => {
+      const repo = await initRepo();
+      const adapter = mixedRoutePersistenceAdapter(`mixed-${strategy}`, repo, (call) =>
+        call === 1 ? "a01" : null,
+      );
+      const repair = strategy === "convergence";
+      const res = await new Orchestrator({
+        registry: new Map([[adapter.id, adapter]]),
+        reviewers: repair ? reviewers() : [],
+      }).run({
+        repoRoot: repo,
+        prompt: "do it",
+        mode: "agent",
+        harnesses: [adapter.id],
+        ...(repair ? { attempts: 2 } : {}),
+      });
+      expectBudgetSplit(res.runDir, repair ? 0.5 : 0.25, repair ? 1.5 : 0.75);
+      expectFailedPatch(res.runDir, "a01");
+      expect(
+        new ArtifactStore(repo).readYaml(join(res.runDir, "attempts/a01/attempt.yaml")),
+      ).toMatchObject({
+        cost_usd: 1,
+        cost_estimated: true,
+        errored: true,
+        phase: "harness",
+        errors: [expect.stringContaining("patch.diff")],
+      });
+    },
+    30_000,
+  );
   it("preserves mixed-route settlement when synthesis persistence fails", async () => {
     const repo = await initRepo();
     const adapter = mixedRoutePersistenceAdapter("mixed-synthesis", repo, (_call, intent) =>
@@ -1196,9 +1187,12 @@ describe("Orchestrator", () => {
     // The failed synth candidate's envelope went through the engine's release
     // disclosure (#794): the marker names the synth slot, so a bare dispose
     // (no marker) would fail here.
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events).toContain('"phase":"workspace.release_started"');
-    expect(events).toContain('"released_attempt_id":"synth"');
+    const events = expectFailedPatch(res.runDir, "synth");
+    expect(
+      events
+        .filter((e) => e.payload.phase === "workspace.release_started")
+        .map((e) => e.payload.released_attempt_id),
+    ).toContain("synth");
   }, 30_000);
 
   it("preserves mixed-route settlement when continuation persistence fails", async () => {
@@ -1249,6 +1243,8 @@ describe("Orchestrator", () => {
     });
 
     expectBudgetSplit(res.runDir, 0.5, 1.5);
+    expectFailedPatch(res.runDir, "a01c");
+    expect(res.lifecycle).toBe("interrupted");
   }, 30_000);
   it("does not let a losing candidate's NEEDS_HUMAN finding block the clean winner", async () => {
     const repo = await initRepo();
@@ -1351,6 +1347,13 @@ describe("Orchestrator", () => {
       "harness.started",
       "harness.completed",
     ]);
+    expect(continuationLifecycle.at(-1)?.payload.status).toBe("failed");
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "attempts/a01c/attempt.yaml")),
+    ).toMatchObject({
+      errored: true,
+      errors: [expect.stringContaining("continuation crashed")],
+    });
     // The retained interrupted candidate is never adopted or terminalized clean.
     expect(existsSync(join(res.runDir, "final", "work_product.yaml"))).toBe(false);
     expect(events).toContain('"type":"run.failed"');
@@ -1438,6 +1441,12 @@ describe("Orchestrator", () => {
       harnesses: ["fake-success"],
       attempts: 3,
     });
+    expect(res.lifecycle).toBe("succeeded");
+    expect(
+      readRunEvents(res.runDir).some(
+        (e) => e.type === "finding.revalidated" && e.payload.converged === true,
+      ),
+    ).toBe(true);
     expect(res.facts.noChanges).toBe(true);
     expect(existsSync(join(res.runDir, "final", "patch.diff"))).toBe(true);
     expect(existsSync(join(res.runDir, "final", "work_product.yaml"))).toBe(true);
@@ -1635,25 +1644,41 @@ describe("Orchestrator", () => {
     expect(revise).toContain("off-by-one in the retry window");
   }, 20000);
 
+  // Change only the waits, leaving the retry budget and actual attempts intact.
+  const shortBackoff = { transient_retry: { initial_delay_ms: 1, max_delay_ms: 2 } };
   it("until-clean terminates on no-progress (bounded, not infinite)", async () => {
     const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-fail-tests", createFakeHarness("fake-fail-tests")],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: reviewers() });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      untilClean: true,
-      harnesses: ["fake-fail-tests"],
+    const author = createFakeHarness("fake-fail-tests");
+    const calls = vi.spyOn(author, "run");
+    const orch = new Orchestrator({
+      registry: new Map([[author.id, author]]),
+      reviewers: reviewers(),
     });
-    // The identical-repair-prompt loop detector stops the run as exhausted
-    // (3rd identical prompt) before the slower stall detector can mark it failed.
+    const res = await withScopedConfigDir(async () => {
+      writeFileSync(
+        join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+        JSON.stringify({ runtime: shortBackoff }),
+      );
+      return orch.run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        untilClean: true,
+        harnesses: [author.id],
+      });
+    });
     expect(legacyOutcome(res)).toBe("exhausted");
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events).toContain("loop_detected");
-  }, 20000);
+    const events = readRunEvents(res.runDir);
+    // Three attempts, each with two continuations. The fourth never starts.
+    expect(calls).toHaveBeenCalledTimes(9);
+    expect(
+      events.filter((e) => e.type === "run.continuity").map((e) => e.payload.attempt_id),
+    ).toEqual(["a01", "a01", "a02", "a02", "a03", "a03"]);
+    expect(
+      events.find((e) => e.type === "budget.observation" && e.payload.kind === "loop_detected")
+        ?.payload.attempt_id,
+    ).toBe("a04");
+  }, 20_000);
 
   it("until-clean stops as stuck_no_progress on repeated identical diff plus failing gate", async () => {
     const repo = await initRepo();
@@ -1676,56 +1701,44 @@ describe("Orchestrator", () => {
     expect(events).toContain("stuck_no_progress");
   }, 20000);
 
-  it("until-clean deadline abort ends cancelled with wall_clock_exceeded, never user_cancelled (QA-041)", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-implement", createFakeHarness("fake-implement")],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: reviewers() });
-    const ac = new AbortController();
-    // The daemon's maxSeconds deadline controller aborts with a STRING reason
-    // carried through AbortSignal.any; convergence must read it at the source
-    // and not hard-code every abort to user_cancelled.
-    ac.abort("wall_clock_exceeded");
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "write deterministic file",
-      mode: "agent",
-      untilClean: true,
-      harnesses: ["fake-implement"],
-      signal: ac.signal,
-    });
-    expect(legacyOutcome(res)).toBe("cancelled");
-    expect(res.facts.reason).toBe("wall_clock_exceeded");
-    expect(res.facts.reason).not.toBe("user_cancelled");
-    expect(res.cancelReason).toBe("wall_clock_exceeded");
-    const summary = readFileSync(join(res.runDir, "final", "summary.md"), "utf8");
-    expect(summary).toContain("wall_clock_exceeded");
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).not.toContain("Retry if cancellation was accidental");
-    expect(failure).toContain("max-seconds");
-  }, 20000);
-
-  it("until-clean plain user cancel stays user_cancelled (QA-041)", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-implement", createFakeHarness("fake-implement")],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: reviewers() });
-    const ac = new AbortController();
-    ac.abort();
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "write deterministic file",
-      mode: "agent",
-      untilClean: true,
-      harnesses: ["fake-implement"],
-      signal: ac.signal,
-    });
-    expect(legacyOutcome(res)).toBe("cancelled");
-    expect(res.facts.reason).toBe("user_cancelled");
-    expect(res.cancelReason).toBeUndefined();
-  }, 20000);
+  it.each(["wall_clock_exceeded", "user_cancelled"] as const)(
+    "until-clean reports %s for an abort before work (QA-041)",
+    async (reason) => {
+      const repo = await initRepo();
+      const registry = new Map<string, HarnessAdapter>([
+        ["fake-implement", createFakeHarness("fake-implement")],
+      ]);
+      const orch = new Orchestrator({ registry, reviewers: reviewers() });
+      const ac = new AbortController();
+      const deadline = reason === "wall_clock_exceeded";
+      if (deadline) ac.abort("wall_clock_exceeded");
+      else ac.abort();
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "write deterministic file",
+        mode: "agent",
+        untilClean: true,
+        harnesses: ["fake-implement"],
+        signal: ac.signal,
+      });
+      expect(legacyOutcome(res)).toBe("cancelled");
+      expect(res.facts.reason).toBe(reason);
+      expect(res.cancelReason).toBe(deadline ? reason : undefined);
+      expect(readFileSync(join(res.runDir, "final/summary.md"), "utf8")).toContain(reason);
+      const failure = new ArtifactStore(repo).readYaml<RunFailure>(
+        join(res.runDir, "final/failure.yaml"),
+      );
+      if (deadline) {
+        expect(failure?.nextActions).toContainEqual(expect.stringContaining("max-seconds"));
+        expect(readFileSync(join(res.runDir, "final/failure.yaml"), "utf8")).not.toContain(
+          "Retry if cancellation was accidental",
+        );
+      } else {
+        expect(failure?.nextActions).toContain("Retry if cancellation was accidental");
+      }
+    },
+    20_000,
+  );
 
   it("retries a typed transient candidate failure when no deliverable was produced", async () => {
     const repo = await initRepo();
@@ -1740,14 +1753,31 @@ describe("Orchestrator", () => {
       n: 1,
     });
     expect(transient.calls()).toBe(2);
-    expect(legacyOutcome(res)).not.toBe("failed");
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events).toContain("route.transient.retry_scheduled");
-    const attempt = readFileSync(join(res.runDir, "attempts", "a01", "attempt.yaml"), "utf8");
-    expect(attempt).toContain("transient_failures");
-    expect(attempt).toContain("network");
-    // GH #31: the retry event carries the typed category, not only the fine kind.
-    expect(events).toContain('"category":"unknown_harness_error"');
+    expect(res.lifecycle).toBe("succeeded");
+    expect(res.facts).toMatchObject({
+      noChanges: false,
+      review: "not_run",
+      checks: "not_configured",
+    });
+    expect(res.winner).toBe("a01");
+    const patch = readFileSync(join(res.runDir, "final/patch.diff"), "utf8");
+    expect(patch).toContain("+++ b/RECOVERED.txt");
+    expect(patch).toContain("\n+ok\n");
+    const events = readRunEvents(res.runDir);
+    expect(events.find((e) => e.type === "route.transient.retry_scheduled")?.payload).toMatchObject(
+      { attempt_id: "a01", retry: 1 },
+    );
+    // GH #31: the detection carries the typed category as well as the fine kind.
+    expect(events.find((e) => e.type === "route.transient.detected")?.payload).toMatchObject({
+      attempt_id: "a01",
+      kind: "network",
+      category: "unknown_harness_error",
+    });
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "attempts/a01/attempt.yaml")),
+    ).toMatchObject({
+      transient_failures: [expect.objectContaining({ kind: "network" })],
+    });
   });
 
   it("does NOT retry a non-retryable classified failure and attaches auth remediation only on auth_failed (GH #31)", async () => {
@@ -1767,139 +1797,71 @@ describe("Orchestrator", () => {
     expect(legacyOutcome(res)).toBe("failed");
     const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
     expect(events).not.toContain("route.transient.retry_scheduled");
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    // Auth guidance appears ONLY because the classified category is auth_failed.
-    expect(failure).toMatch(/[Rr]e-authenticate/);
+    const failure = new ArtifactStore(repo).readYaml<RunFailure>(
+      join(res.runDir, "final/failure.yaml"),
+    );
+    expect(failure?.nextActions).toContainEqual(expect.stringMatching(/[Rr]e-authenticate/));
     const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
     expect(telemetry).toContain("auth_failed");
   });
 
-  it("delivers per-run instructions to a task-producing candidate lane (W5)", async () => {
-    const repo = await initRepo();
-    const captured: (string | undefined)[] = [];
-    const base = createFakeHarness("fake-implement");
-    // Record what the candidate lane's spec actually carries.
-    const recording: HarnessAdapter = {
+  // Construct the synthetic token only in memory.
+  const jwt = "eyJ" + "a".repeat(12) + "." + "b".repeat(12) + "." + "c".repeat(8);
+  it.each([
+    { label: "plain", instructions: "always add a trailing newline" },
+    { label: "omitted", instructions: undefined },
+    { label: "credential-shaped", instructions: `always send header ${jwt}` },
+  ])(
+    "delivers $label task instructions to the candidate and its contract (W5, INV-146)",
+    async ({ instructions }) => {
+      const repo = await initRepo();
+      const adapter = createFakeHarness("fake-implement");
+      const calls = vi.spyOn(adapter, "run");
+      const res = await new Orchestrator({
+        registry: new Map([[adapter.id, adapter]]),
+        reviewers: [],
+      }).run({
+        repoRoot: repo,
+        prompt: "write deterministic file",
+        ...(instructions === undefined ? {} : { instructions }),
+        mode: "agent",
+        harnesses: [adapter.id],
+        n: 1,
+      });
+      expect(res.lifecycle).toBe("succeeded");
+      expect(calls.mock.calls.map(([spec]) => spec.instructions)).toEqual([instructions]);
+      const task = new ArtifactStore(repo).readYaml<{ instructions?: string }>(
+        join(res.runDir, "context/task.yaml"),
+      );
+      expect(task!.instructions).toBe(instructions);
+    },
+    20_000,
+  );
+
+  function finalTextAdapter(text: string): HarnessAdapter {
+    const base = createFakeHarness("fake-success");
+    return {
       ...base,
       async *run(spec) {
-        captured.push(spec.instructions);
-        yield* base.run(spec);
+        const common = { session_id: spec.session_id, ts: new Date().toISOString() };
+        const credential_route = "managed_api_key" as const;
+        yield { ...common, type: "started", observed_model: "leaky-model", credential_route };
+        yield { ...common, type: "message", text, final: true, payload: { final_source: "fake" } };
+        yield { ...common, type: "usage", credential_route, usage: { cost_usd: 0.001 } };
+        yield { ...common, type: "completed" };
       },
     };
-    const registry = new Map<string, HarnessAdapter>([["fake-implement", recording]]);
-    const orch = new Orchestrator({ registry, reviewers: [] });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "write deterministic file",
-      instructions: "always add a trailing newline",
-      mode: "agent",
-      harnesses: ["fake-implement"],
-      n: 1,
-    });
-    expect(legacyOutcome(res)).not.toBe("failed");
-    // The candidate (task-producing) lane received the caller's instructions;
-    // synthesis (intent === "synthesize") and reviewers build their own specs
-    // and are excluded by harnessSpecKnobs / the review engine.
-    expect(captured).toContain("always add a trailing newline");
-  }, 20000);
-
-  it("omits instructions from a candidate lane when the run declares none (W5 control)", async () => {
-    const repo = await initRepo();
-    const captured: (string | undefined)[] = [];
-    const base = createFakeHarness("fake-implement");
-    const recording: HarnessAdapter = {
-      ...base,
-      async *run(spec) {
-        captured.push(spec.instructions);
-        yield* base.run(spec);
-      },
-    };
-    const registry = new Map<string, HarnessAdapter>([["fake-implement", recording]]);
-    const orch = new Orchestrator({ registry, reviewers: [] });
-    await orch.run({
-      repoRoot: repo,
-      prompt: "write deterministic file",
-      mode: "agent",
-      harnesses: ["fake-implement"],
-      n: 1,
-    });
-    expect(captured.every((i) => i === undefined)).toBe(true);
-  }, 20000);
-
-  it("delivers credential-shaped per-run instructions exactly to the harness and the contract (INV-146)", async () => {
-    const repo = await initRepo();
-    const jwt = "eyJ" + "a".repeat(12) + "." + "b".repeat(12) + "." + "c".repeat(8);
-    const instructions = `always send header ${jwt}`;
-    const seen: string[] = [];
-    const base = createFakeHarness("fake-implement");
-    const probe: HarnessAdapter = {
-      ...base,
-      run(spec) {
-        seen.push(`${spec.instructions ?? ""}\n${spec.prompt}`);
-        return base.run(spec);
-      },
-    };
-    const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([["fake-implement", probe]]),
-      reviewers: [],
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "write file",
-      instructions,
-      mode: "agent",
-      harnesses: ["fake-implement"],
-      n: 1,
-    });
-    expect(seen.some((text) => text.includes(instructions))).toBe(true);
-    expect(readFileSync(join(res.runDir, "context", "task.yaml"), "utf8")).toContain(jwt);
-  });
+  }
 
   it("keeps a credential-shaped token in the winning candidate's answer exactly in final/answer.md (INV-146)", async () => {
     const repo = await initRepo();
     // Assembled at runtime so the source (and any sealed review diff of it) never
     // holds a contiguous secret-like token at rest.
     const token = ["sk-or-v1", "c".repeat(40)].join("-");
-    const base = createFakeHarness("fake-success");
-    // An answer-only (no file change) candidate whose FINAL deliverable carries a
-    // live-looking token — exactly the payload-sourced text runCandidateInEnvelope
-    // unwraps into answerText and writes to final/answer.md. The read-only lane and
-    // deepScanReducer already redact their unwrapped deliverable; this proves the
-    // candidate lane now matches.
-    const leaky: HarnessAdapter = {
-      ...base,
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: "leaky-model",
-          credential_route: "managed_api_key",
-        };
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          // Leading/trailing whitespace is deliberate: the X119 fix must persist the
-          // deliverable VERBATIM (redacted), trimming ONLY for the emptiness check.
-          text: `\n\n  Here is the key you asked for: ${token}  \n`,
-          final: true,
-          payload: { final_source: "fake" },
-        };
-        yield {
-          type: "usage",
-          session_id: spec.session_id,
-          ts,
-          credential_route: "managed_api_key",
-          usage: { cost_usd: 0.001 },
-        };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    // Register under the base adapter's own id so the requested harness resolves
-    // to this lane (a mismatched key would drop it before it can produce a diff).
-    const registry = new Map<string, HarnessAdapter>([["fake-success", leaky]]);
+    // X119: leading and trailing whitespace belong to the answer.
+    const text = `\n\n  Here is the key you asked for: ${token}  \n`;
+    const adapter = finalTextAdapter(text);
+    const registry = new Map([[adapter.id, adapter]]);
     const orch = new Orchestrator({ registry, reviewers: [] });
     const res = await orch.run({
       repoRoot: repo,
@@ -1909,79 +1871,47 @@ describe("Orchestrator", () => {
       n: 1,
     });
     const answer = readFileSync(join(res.runDir, "final", "answer.md"), "utf8");
-    // X119: the deliverable is persisted verbatim, not trimmed and not masked.
-    expect(answer.startsWith("\n\n  Here is the key")).toBe(true);
-    expect(answer).toContain(`for: ${token}  \n`);
+    expect(answer).toBe(`${text}\n`);
     expect(answer).not.toContain("[redacted]");
   }, 20000);
 
-  it("plan mode produces a plan without mutating", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: [] });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "map the repo",
-      mode: "plan",
-      harnesses: ["fake-success"],
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    expect(existsSync(join(res.runDir, "final", "plan.md"))).toBe(true);
-  });
-
-  it("keeps a credential-shaped token in the plan deliverable exactly in final/plan.md (INV-146)", async () => {
-    const repo = await initRepo();
-    const token = ["sk-or-v1", "d".repeat(40)].join("-");
-    const base = createFakeHarness("fake-success");
-    // A plan whose deliverable text carries a live-looking token — the outcome.text
-    // → finalizePlanRun → final/plan.md path had no lane-level redaction, unlike the
-    // other three unwrap lanes. This proves the plan lane now matches.
-    const leaky: HarnessAdapter = {
-      ...base,
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: "leaky-model",
-          credential_route: "managed_api_key",
-        };
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          text: `Plan step 1: reuse the key ${token} then continue`,
-          final: true,
-          payload: { final_source: "fake" },
-        };
-        yield {
-          type: "usage",
-          session_id: spec.session_id,
-          ts,
-          credential_route: "managed_api_key",
-          usage: { cost_usd: 0.001 },
-        };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    const registry = new Map<string, HarnessAdapter>([["fake-success", leaky]]);
-    const orch = new Orchestrator({ registry, reviewers: [] });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "map the repo",
-      mode: "plan",
-      harnesses: ["fake-success"],
-    });
-    const plan = readFileSync(join(res.runDir, "final", "plan.md"), "utf8");
-    expect(plan).toContain(token);
-    expect(plan).not.toContain("[redacted]");
-    // The planner's own saved copy is the same exact text (INV-146).
-    const own = readFileSync(join(res.runDir, "plans", "fake-success.md"), "utf8");
-    expect(own).toBe(`Plan step 1: reuse the key ${token} then continue\n`);
-  }, 20000);
+  it.each(["ordinary", "credential-shaped"])(
+    "saves the %s plan without mutating the project (INV-146)",
+    async (type) => {
+      const repo = await initRepo();
+      const status = () =>
+        execFileSync("git", ["-C", repo, "status", "--porcelain", "--untracked-files=all"], {
+          encoding: "utf8",
+        });
+      expect(status()).toBe("");
+      const token = ["sk-or-v1", "d".repeat(40)].join("-");
+      const text = `Plan step 1: reuse the key ${token} then continue`;
+      const adapter =
+        type === "ordinary" ? createFakeHarness("fake-success") : finalTextAdapter(text);
+      const calls = vi.spyOn(adapter, "run");
+      const res = await new Orchestrator({
+        registry: new Map([[adapter.id, adapter]]),
+        reviewers: [],
+      }).run({
+        repoRoot: repo,
+        prompt: "map the repo",
+        mode: "plan",
+        harnesses: [adapter.id],
+      });
+      expect(legacyOutcome(res)).toBe("success");
+      expect(calls.mock.calls.map(([spec]) => spec.access)).toEqual(["readonly"]);
+      expect(status()).toBe("");
+      const plan = readFileSync(join(res.runDir, "final/plan.md"), "utf8");
+      const own = readFileSync(join(res.runDir, "plans/fake-success.md"), "utf8");
+      expect(plan.trim()).not.toBe("");
+      expect(plan).toBe(own);
+      if (type === "credential-shaped") {
+        expect(plan).toBe(`${text}\n`);
+        expect(plan).not.toContain("[redacted]");
+      }
+    },
+    20_000,
+  );
 
   it("enforces an explicit project mandatory_files contract UNIFORMLY across modes (P1)", async () => {
     const repo = await initRepo();
@@ -2004,33 +1934,73 @@ describe("Orchestrator", () => {
     }
   });
 
-  it("enforces the budget cap mid-flight: no candidate beyond the wave spawns and the cap abort is evidenced", async () => {
+  it.each([false, true])("enforces the hard cap mid-flight (queued slots: %s)", async (queue) => {
     const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
-    const orch = new Orchestrator({
-      registry,
-      reviewers: reviewers(),
-      paidBudget: { kind: "finite", maxUsd: 0.005 },
-    });
-    // Each fake streams 0.01 usage (> 0.005 cap). With amount-bearing holds the
-    // FIRST usage event already drives the tier hard: in-flight candidates abort
-    // mid-stream (no silent overshoot), pre-start wave slots are skipped, and the
-    // queued slots beyond the parallel wave (a05, a06) are never spawned.
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["fake-success"],
-      n: 6,
-    });
-    const primary = res.candidates.filter((c) => /^a\d+$/.test(c.attemptId));
-    expect(primary.length).toBeGreaterThanOrEqual(1);
-    expect(primary.length).toBeLessThanOrEqual(4);
-    expect(primary.some((c) => c.attemptId === "a05" || c.attemptId === "a06")).toBe(false);
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events).toMatch(/hard cap/);
+    const adapter = createFakeHarness("fake-success");
+    const launches = vi.spyOn(adapter, "run");
+    const stops = vi.spyOn(adapter, "cancel");
+    const reserve = vi.spyOn(BudgetLedger.prototype, "reserve");
+    try {
+      const res = await withScopedConfigDir(async () => {
+        // At the default estimate a02 is refused before the wave. A smaller
+        // floor admits all six, but one 0.01 usage still exhausts the cap.
+        if (queue)
+          writeFileSync(
+            join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+            "budget:\n  estimate_usd_floor: 0.0001\n",
+          );
+        return new Orchestrator({
+          registry: new Map([[adapter.id, adapter]]),
+          reviewers: reviewers(),
+          paidBudget: { kind: "finite", maxUsd: 0.005 },
+        }).run({ repoRoot: repo, prompt: "x", mode: "agent", harnesses: [adapter.id], n: 6 });
+      });
+
+      const primary = res.candidates.filter((c) => /^a\d+$/.test(c.attemptId));
+      expect(primary.length).toBeGreaterThanOrEqual(1);
+      expect(primary.length).toBeLessThanOrEqual(4);
+      expect(primary.every((c) => /^a0[1-4]$/.test(c.attemptId))).toBe(true);
+      const sessions = launches.mock.calls.map(([spec]) => spec.session_id);
+      expect(sessions).toHaveLength(primary.length);
+      expect(stops.mock.calls.map(([id]) => id).sort()).toEqual([...sessions].sort());
+      expect(res.lifecycle).toBe("failed");
+      const events = readRunEvents(res.runDir);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "budget.observation" && e.payload.detail === "hard cap mid-flight abort",
+        ),
+      ).toBe(true);
+      const leases = events.filter((e) => e.type === "budget.lease.created").map((e) => e.payload);
+      const grants = leases.filter((p) => p.granted === true).map((p) => p.attempt_id);
+      if (!queue) {
+        expect(grants).toEqual(["a01"]);
+        expect(leases.at(-1)).toMatchObject({
+          attempt_id: "a02",
+          granted: false,
+          reason: expect.stringContaining("headroom"),
+        });
+        return;
+      }
+
+      expect(grants).toEqual(["a01", "a02", "a03", "a04", "a05", "a06"]);
+      const queued = ["a05", "a06"];
+      expect(
+        leases
+          .filter((p) => p.granted === false && p.cancelled_after_grant === true)
+          .map((p) => p.attempt_id)
+          .sort(),
+      ).toEqual(queued);
+      // The denial in the journal must also release each real reservation.
+      const actual = reserve.mock.results.flatMap((r) =>
+        r.type === "return" && r.value.lease?.state === "cancelled"
+          ? [r.value.lease.attempt_id]
+          : [],
+      );
+      expect(actual.sort()).toEqual(queued);
+    } finally {
+      reserve.mockRestore();
+    }
   });
 
   it("accounts for estimated parallel candidates without crossing reserved headroom", async () => {
@@ -2078,40 +2048,32 @@ describe("Orchestrator", () => {
     expect(res.candidates.filter((c) => /^a\d+$/.test(c.attemptId))).toHaveLength(0);
   });
 
+  function mixedAccessPool() {
+    const lane = (id: string, family: ProviderFamily, access: AccessProfile[]): HarnessAdapter => ({
+      ...realLikeAdapter(id, family),
+      async discover() {
+        return HarnessManifest.parse({
+          id,
+          display_name: id,
+          kind: "local_cli",
+          provider_family: family,
+          capabilities: { implement: true, review: true },
+          access_profiles_supported: access,
+        });
+      },
+    });
+    return new Orchestrator({
+      registry: new Map([
+        ["codex", lane("codex", "openai", ["readonly", "workspace_write"])],
+        ["cursor", lane("cursor", "google", ["readonly"])],
+      ]),
+      reviewers: reviewers(),
+    });
+  }
+
   it("QA-043: an EXPLICIT pool with an access-incompatible lane refuses loudly, naming the lane", async () => {
     const repo = await initRepo();
-    // codex supports full; cursor does not (only readonly/workspace_write).
-    const codexFull: HarnessAdapter = {
-      ...realLikeAdapter("codex", "openai"),
-      async discover() {
-        return HarnessManifest.parse({
-          id: "codex",
-          display_name: "codex",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { implement: true, review: true },
-          access_profiles_supported: ["readonly", "workspace_write"],
-        });
-      },
-    };
-    const cursorNoFull: HarnessAdapter = {
-      ...realLikeAdapter("cursor", "google"),
-      async discover() {
-        return HarnessManifest.parse({
-          id: "cursor",
-          display_name: "cursor",
-          kind: "local_cli",
-          provider_family: "google",
-          capabilities: { implement: true, review: true },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-    };
-    const registry = new Map<string, HarnessAdapter>([
-      ["codex", codexFull],
-      ["cursor", cursorNoFull],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: reviewers() });
+    const orch = mixedAccessPool();
     const res = await withScopedConfigDir(async () =>
       orch.run({
         repoRoot: repo,
@@ -2131,37 +2093,7 @@ describe("Orchestrator", () => {
 
   it("QA-043: an AUTO pool drops an access-incompatible lane, discloses it, and never self-races", async () => {
     const repo = await initRepo();
-    const codexFull: HarnessAdapter = {
-      ...realLikeAdapter("codex", "openai"),
-      async discover() {
-        return HarnessManifest.parse({
-          id: "codex",
-          display_name: "codex",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { implement: true, review: true },
-          access_profiles_supported: ["readonly", "workspace_write"],
-        });
-      },
-    };
-    const cursorNoFull: HarnessAdapter = {
-      ...realLikeAdapter("cursor", "google"),
-      async discover() {
-        return HarnessManifest.parse({
-          id: "cursor",
-          display_name: "cursor",
-          kind: "local_cli",
-          provider_family: "google",
-          capabilities: { implement: true, review: true },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-    };
-    const registry = new Map<string, HarnessAdapter>([
-      ["codex", codexFull],
-      ["cursor", cursorNoFull],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: reviewers() });
+    const orch = mixedAccessPool();
     // AUTO pool (no explicit --harness): the engine considers both, drops cursor
     // for access, and runs codex ONCE — NOT codex twice via modulo self-fill.
     const res = await withScopedConfigDir(async () =>
@@ -2186,62 +2118,7 @@ describe("Orchestrator", () => {
     expect(degraded.payload.dropped_lanes[0].stage).toBe("access");
   });
 
-  it("applies configured eligible pool, primary harness, model, and routing goal defaults", async () => {
-    const repo = await initRepo();
-    mkdirSync(join(repo, ".claudexor"), { recursive: true });
-    writeFileSync(
-      join(repo, ".claudexor", "config.yaml"),
-      ["version: 1", "budget:", "  routing_goal: economy", ""].join("\n"),
-    );
-    const seen: { id: string; model: string | null }[] = [];
-    const adapterA: HarnessAdapter = {
-      ...realLikeAdapter("codex", "openai"),
-      async *run(spec) {
-        seen.push({ id: "codex", model: spec.model_hint });
-        yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
-      },
-    };
-    const adapterB: HarnessAdapter = {
-      ...realLikeAdapter("claude", "anthropic"),
-      async *run(spec) {
-        seen.push({ id: "claude", model: spec.model_hint });
-        yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
-      },
-    };
-    const registry = new Map<string, HarnessAdapter>([
-      ["codex", adapterA],
-      ["claude", adapterB],
-    ]);
-    // Scope the global config away from the developer's real ~/.claudexor:
-    // strict model preflight now judges per-harness settings defaults, so an
-    // operator's own `harnesses.codex.default_model` would leak into fixtures.
-    const res = await withScopedConfigDir(async () => {
-      const orch = new Orchestrator({ registry, reviewers: [] });
-      return orch.run({
-        repoRoot: repo,
-        prompt: "x",
-        mode: "agent",
-        harnesses: ["codex", "claude"],
-        primaryHarness: "claude",
-        model: "model-x",
-        n: 2,
-      });
-    });
-    expect(legacyOutcome(res)).not.toBe("failed");
-    const taskYaml = readFileSync(join(res.runDir, "context", "task.yaml"), "utf8");
-    // INV-103: the scalar model expands to the RESOLVED PRIMARY only. The
-    // other pool member must NOT be poisoned by the primary's model id (the
-    // old crash class: one vendor's model forwarded to every harness).
-    expect(seen.find((s) => s.id === "claude")?.model).toBe("model-x");
-    expect(seen.find((s) => s.id === "codex")?.model).toBeNull();
-    expect(taskYaml).toContain("routing_goal: economy");
-    // The contract records the resolved harness-scoped map.
-    expect(taskYaml).toContain("routing_models");
-    expect(taskYaml).toContain("claude: model-x");
-  });
-
-  it("infers an explicit singleton pool as primary ahead of a conflicting configured primary", async () => {
-    const repo = await initRepo();
+  function recordingPool() {
     const seen: { id: string; model: string | null }[] = [];
     const observedAdapter = (id: string, family: ProviderFamily): HarnessAdapter => ({
       ...realLikeAdapter(id, family),
@@ -2254,6 +2131,67 @@ describe("Orchestrator", () => {
       ["codex", observedAdapter("codex", "openai")],
       ["claude", observedAdapter("claude", "anthropic")],
     ]);
+    return { seen, registry, observedAdapter };
+  }
+
+  it.each(["explicit", "configured"] as const)(
+    "routes the %s pool, primary and per-harness models with the project's goal",
+    async (source) => {
+      const repo = await initRepo();
+      mkdirSync(join(repo, ".claudexor"), { recursive: true });
+      writeFileSync(
+        join(repo, ".claudexor", "config.yaml"),
+        ["version: 1", "budget:", "  routing_goal: economy", ""].join("\n"),
+      );
+      const { seen, registry, observedAdapter } = recordingPool();
+      const pool = new Map([["cursor", observedAdapter("cursor", "google")] as const, ...registry]);
+      const res = await withScopedConfigDir(async () => {
+        const orch = new Orchestrator({ registry: pool, reviewers: [] });
+        const input = { repoRoot: repo, prompt: "x", mode: "agent" as const, n: 2 };
+        if (source === "explicit") {
+          // INV-103: the scalar must apply to the resolved primary alone.
+          return orch.run({
+            ...input,
+            harnesses: ["codex", "claude"],
+            primaryHarness: "claude",
+            model: "model-x",
+          });
+        }
+        writeFileSync(
+          join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+          JSON.stringify({
+            routing: {
+              eligible_harnesses: ["codex", "claude"],
+              primary_harness: "claude",
+              goal: "quality",
+            },
+            harnesses: {
+              codex: { default_model: "model-x" },
+              claude: { default_model: "model-y" },
+            },
+          }),
+        );
+        return orch.run(input);
+      });
+      expect(res.lifecycle).toBe("succeeded");
+      expect(res.candidates.find((c) => c.attemptId === "a01")?.harnessId).toBe("claude");
+      const models =
+        source === "explicit" ? { claude: "model-x" } : { claude: "model-y", codex: "model-x" };
+      expect(seen.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+        { id: "claude", model: models.claude },
+        { id: "codex", model: models.codex ?? null },
+      ]);
+      const task = new ArtifactStore(repo).readYaml<TaskContract>(
+        join(res.runDir, "context/task.yaml"),
+      );
+      expect(task?.budget.routing_goal).toBe("economy");
+      expect(task?.routing_models).toEqual(models);
+    },
+  );
+
+  it("infers an explicit singleton pool as primary ahead of a conflicting configured primary", async () => {
+    const repo = await initRepo();
+    const { seen, registry } = recordingPool();
     const res = await withScopedConfigDir(async () => {
       writeFileSync(
         join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
@@ -2275,15 +2213,9 @@ describe("Orchestrator", () => {
 
   it("REFUSES a run whose resolved model fails the harness truth source (typed preflight, no CLI spawn)", async () => {
     const repo = await initRepo();
-    let spawned = false;
-    const adapter: HarnessAdapter = {
-      ...realLikeAdapter("codex", "openai"),
-      async *run(spec) {
-        spawned = true;
-        yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
-      },
-    };
-    const registry = new Map<string, HarnessAdapter>([["codex", adapter]]);
+    const adapter = realLikeAdapter("codex");
+    const run = vi.spyOn(adapter, "run");
+    const registry = new Map([[adapter.id, adapter]]);
     const res = await withScopedConfigDir(async () => {
       const orch = new Orchestrator({ registry, reviewers: [] });
       return orch.run({
@@ -2296,11 +2228,14 @@ describe("Orchestrator", () => {
       });
     });
     expect(legacyOutcome(res)).toBe("failed");
-    expect(spawned).toBe(false);
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).toContain("gpt-nonexistent");
-    expect(failure).toContain("codex");
-    expect(failure).toContain("truth source");
+    expect(run).not.toHaveBeenCalled();
+    const failure = new ArtifactStore(repo).readYaml<RunFailure>(
+      join(res.runDir, "final/failure.yaml"),
+    );
+    expect(failure).toMatchObject({ phase: "routing", category: "harness_unavailable" });
+    expect(failure?.safeMessage).toContain("gpt-nonexistent");
+    expect(failure?.safeMessage).toContain("codex");
+    expect(failure?.safeMessage).toContain("truth source: manifest");
   });
 
   it("REJECTS a scalar model when no primary harness is resolvable (ambiguous pool)", async () => {
@@ -2330,18 +2265,32 @@ describe("Orchestrator", () => {
       ["fake-success", createFakeHarness("fake-success")],
     ]);
     const orch = new Orchestrator({ registry, reviewers: [] });
+    mkdirSync(join(repo, "test"));
+    writeFileSync(
+      join(repo, "test/example.test.js"),
+      "require('node:fs').accessSync('README.md');\n",
+    );
     const res = await orch.run({
       repoRoot: repo,
       prompt: "x",
       mode: "agent",
       harnesses: ["fake-success"],
-      tests: [shellGate("node --test test/*.test.js")],
+      tests: [
+        shellGate("node --test test/*.test.js"),
+        { program: process.execPath, args: ["--test", "test/*.test.js"], envAllowlist: [] },
+      ],
     });
-    const taskYaml = readFileSync(join(res.runDir, "context", "task.yaml"), "utf8");
-    expect(taskYaml).toContain("auto_protected_paths");
-    expect(taskYaml).toContain("package.json");
-    expect(taskYaml).toContain("test/**");
-    expect(taskYaml).toContain("test/*.test.js");
+    const task = new ArtifactStore(repo).readYaml<TaskContract>(
+      join(res.runDir, "context/task.yaml"),
+    );
+    expect(task?.constraints.auto_protected_paths).toEqual(
+      expect.arrayContaining(["package.json", "test/**", "test/*.test.js"]),
+    );
+    expect(readRunFacts(repo, res).gates).toMatchObject({
+      required: 2,
+      executed: true,
+      state: "passed",
+    });
   });
 
   it("emits a deterministic BLOCK when a candidate edits a protected gate path", async () => {
@@ -2350,18 +2299,7 @@ describe("Orchestrator", () => {
       join(repo, "package.json"),
       JSON.stringify({ scripts: { test: "node --test" } }, null, 2),
     );
-    await runCapture("git", ["-C", repo, "add", "package.json"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add package",
-    ]);
+    await commitFixture(repo, "package.json", "add package");
     const adapter: HarnessAdapter = {
       ...diffImplementer("tamper-impl"),
       async *run(spec) {
@@ -2404,6 +2342,18 @@ describe("Orchestrator", () => {
     ]);
   });
 
+  function expectAllowedChange(repo: string, res: OrchestratorResult) {
+    const facts = readRunFacts(repo, res);
+    expect(facts.outcome).toMatchObject({ lifecycle: "succeeded", noChanges: false });
+    expect(facts.apply.eligibility?.eligible).toBe(true);
+    expect(facts.review.blockers).toBe(0);
+    const review = new ArtifactStore(repo).readYaml<{ findings: { severity: string }[] }>(
+      join(res.runDir, "reviews/a01.yaml"),
+    );
+    expect(review!.findings.map((f) => f.severity)).not.toContain("BLOCK");
+    return readFileSync(join(res.runDir, "final/patch.diff"), "utf8");
+  }
+
   it("allows explicitly approved existing protected gate path changes", async () => {
     const repo = await initRepo();
     mkdirSync(join(repo, "test"), { recursive: true });
@@ -2411,18 +2361,7 @@ describe("Orchestrator", () => {
       join(repo, "test", "math.test.js"),
       "import test from 'node:test';\ntest('old', () => {});\n",
     );
-    await runCapture("git", ["-C", repo, "add", "test/math.test.js"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add test",
-    ]);
+    await commitFixture(repo, "test/math.test.js", "add test");
     const adapter: HarnessAdapter = {
       ...diffImplementer("approved-test-edit-impl"),
       async *run(spec) {
@@ -2452,30 +2391,23 @@ describe("Orchestrator", () => {
       protectedPathApprovals: [{ path: "test/**", reason: "test authoring requested" }],
       n: 1,
     });
-    expect(legacyOutcome(res)).not.toBe("blocked");
-    const taskYaml = readFileSync(join(res.runDir, "context", "task.yaml"), "utf8");
-    expect(taskYaml).toContain("protected_path_approvals");
-    expect(taskYaml).toContain("test/**");
-    const review = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
-    expect(review).not.toContain("candidate changed protected gate/test path");
+    const patch = expectAllowedChange(repo, res);
+    expect(patch).toContain("+++ b/test/math.test.js");
+    expect(patch).toContain("+test('updated', () => {});");
+    expect(readRunFacts(repo, res).gates).toMatchObject({ executed: true, state: "passed" });
+    const task = new ArtifactStore(repo).readYaml<TaskContract>(
+      join(res.runDir, "context/task.yaml"),
+    );
+    expect(task?.constraints.protected_path_approvals).toEqual([
+      { path: "test/**", reason: "test authoring requested" },
+    ]);
   });
 
   it("does not let protected path approval bypass built-in human paths", async () => {
     const repo = await initRepo();
     mkdirSync(join(repo, ".github", "workflows"), { recursive: true });
     writeFileSync(join(repo, ".github", "workflows", "release.yml"), "name: release\n");
-    await runCapture("git", ["-C", repo, "add", ".github/workflows/release.yml"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add workflow",
-    ]);
+    await commitFixture(repo, ".github/workflows/release.yml", "add workflow");
     const adapter: HarnessAdapter = {
       ...diffImplementer("approved-critical-edit-impl"),
       async *run(spec) {
@@ -2522,18 +2454,7 @@ describe("Orchestrator", () => {
     const repo = await initRepo();
     mkdirSync(join(repo, ".github", "workflows"), { recursive: true });
     writeFileSync(join(repo, ".github", "workflows", "release.yml"), "name: release\n");
-    await runCapture("git", ["-C", repo, "add", ".github/workflows/release.yml"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add workflow",
-    ]);
+    await commitFixture(repo, ".github/workflows/release.yml", "add workflow");
     const adapter: HarnessAdapter = {
       ...diffImplementer("rename-critical-edit-impl"),
       async *run(spec) {
@@ -2612,9 +2533,10 @@ describe("Orchestrator", () => {
       tests: [shellGate("true")],
       n: 1,
     });
-    expect(legacyOutcome(res)).not.toBe("blocked");
-    const review = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
-    expect(review).not.toContain("candidate changed protected gate/test path");
+    const patch = expectAllowedChange(repo, res);
+    expect(patch).toContain("+++ b/package.json");
+    expect(patch).toContain("+++ b/test/hello.test.js");
+    expect(readRunFacts(repo, res).gates).toMatchObject({ executed: true, state: "passed" });
   });
 
   it("flows project protected paths into policy for every diff operation and ignores run approvals", async () => {
@@ -2630,18 +2552,7 @@ describe("Orchestrator", () => {
     writeFileSync(join(repo, "protected", "delete.txt"), "delete me\n");
     writeFileSync(join(repo, "protected", "rename-out.txt"), "move out\n");
     writeFileSync(join(repo, "public", "rename-in.txt"), "move in\n");
-    await runCapture("git", ["-C", repo, "add", "-A"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add protected-path fixtures",
-    ]);
+    await commitFixture(repo, "-A", "add protected-path fixtures");
 
     const adapter: HarnessAdapter = {
       ...diffImplementer("project-protected-impl"),
@@ -2748,18 +2659,7 @@ describe("Orchestrator", () => {
     );
     mkdirSync(join(isolated, "protected"), { recursive: true });
     writeFileSync(join(isolated, "protected", "thread.txt"), "before\n");
-    await runCapture("git", ["-C", isolated, "add", "protected/thread.txt"]);
-    await runCapture("git", [
-      "-C",
-      isolated,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add protected fixture",
-    ]);
+    await commitFixture(isolated, "protected/thread.txt", "add protected fixture");
     const adapter: HarnessAdapter = {
       ...diffImplementer("project-protected-isolated"),
       async *run(spec) {
@@ -2795,18 +2695,7 @@ describe("Orchestrator", () => {
       join(repo, ".claudexor", "config.yaml"),
       "version: 1\nconstraints:\n  protected_paths:\n    - protected/**\n",
     );
-    await runCapture("git", ["-C", repo, "add", "-A"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add protected-path config",
-    ]);
+    await commitFixture(repo, "-A", "add protected-path config");
     const adapter = diffImplementer("project-protected-nonmatch");
     const registry = new Map<string, HarnessAdapter>([[adapter.id, adapter]]);
     const orch = new Orchestrator({ registry, reviewers: [] });
@@ -2818,9 +2707,13 @@ describe("Orchestrator", () => {
       n: 1,
     });
 
-    expect(legacyOutcome(res)).not.toBe("blocked");
-    const taskYaml = readFileSync(join(res.runDir, "context", "task.yaml"), "utf8");
-    expect(taskYaml).toContain("protected_paths:\n    - protected/**");
+    const patch = expectAllowedChange(repo, res);
+    expect(patch).toContain("+++ b/CHANGED.txt");
+    expect(patch).toContain("\n+real change\n");
+    const task = new ArtifactStore(repo).readYaml<TaskContract>(
+      join(res.runDir, "context/task.yaml"),
+    );
+    expect(task?.constraints.protected_paths).toContain("protected/**");
   });
 
   it("blocks renaming an existing protected gate path out of the protected glob", async () => {
@@ -2830,18 +2723,7 @@ describe("Orchestrator", () => {
       join(repo, "test", "math.test.js"),
       "import test from 'node:test';\ntest('ok', () => {});\n",
     );
-    await runCapture("git", ["-C", repo, "add", "test/math.test.js"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "add test",
-    ]);
+    await commitFixture(repo, "test/math.test.js", "add test");
     const adapter: HarnessAdapter = {
       ...diffImplementer("rename-test-impl"),
       async *run(spec) {
@@ -2892,87 +2774,46 @@ describe("Orchestrator", () => {
     ).rejects.toThrow(/primary harness 'claude'/);
   });
 
-  it("GH #25: a multi-harness pool missing its configured primary is a structured ambiguity error with a copy-pasteable fix", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["claude", realLikeAdapter("claude", "anthropic")],
-      ["cursor", realLikeAdapter("cursor", "google")],
-    ]);
-    const configDir = reapMk(join(tmpdir(), "claudexor-gh25-"));
-    // Configured default primary is codex, which is NOT in the selected pool.
-    writeFileSync(join(configDir, "config.yaml"), "routing:\n  primary_harness: codex\n");
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      const orch = new Orchestrator({ registry, reviewers: [] });
-      await expect(
-        orch.run({
-          repoRoot: repo,
-          prompt: "x",
-          mode: "agent",
-          harnesses: ["claude", "cursor"],
-          n: 2,
-        }),
-      ).rejects.toThrow(
-        // Names the missing primary, the pool, and the exact copy-pasteable flag.
-        /ambiguous primary.*codex.*\[claude, cursor\][\s\S]*--primary-harness claude/i,
+  function runOutsideDefault(harnesses: string[], primaryHarness?: string) {
+    return withScopedConfigDir(async () => {
+      const repo = await initRepo();
+      const registry = new Map([
+        ["cursor", realLikeAdapter("cursor", "google")],
+        ["claude", realLikeAdapter("claude", "anthropic")],
+      ]);
+      writeFileSync(
+        join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+        "routing:\n  primary_harness: codex\n",
       );
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-    }
-  });
-
-  it("GH #25: an explicit --primary-harness inside a multi-harness pool is honored without a duplicate flag", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["claude", realLikeAdapter("claude", "anthropic")],
-      ["cursor", realLikeAdapter("cursor", "google")],
-    ]);
-    const configDir = reapMk(join(tmpdir(), "claudexor-gh25-ok-"));
-    writeFileSync(join(configDir, "config.yaml"), "routing:\n  primary_harness: codex\n");
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      const orch = new Orchestrator({ registry, reviewers: [] });
-      const res = await orch.run({
+      return new Orchestrator({ registry, reviewers: [] }).run({
         repoRoot: repo,
         prompt: "x",
         mode: "agent",
-        harnesses: ["claude", "cursor"],
-        primaryHarness: "claude",
+        harnesses,
         n: 2,
+        ...(primaryHarness ? { primaryHarness } : {}),
       });
-      // Pinning the primary resolves the ambiguity — the run proceeds.
-      expect(res.lifecycle).not.toBe("failed");
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-    }
+    });
+  }
+
+  it("GH #25: a multi-harness pool missing its configured primary is a structured ambiguity error with a copy-pasteable fix", async () => {
+    await expect(runOutsideDefault(["claude", "cursor"])).rejects.toThrow(
+      // Names the missing primary, the pool, and the exact copy-pasteable flag.
+      /ambiguous primary.*codex.*\[claude, cursor\][\s\S]*--primary-harness claude/i,
+    );
+  });
+
+  it("GH #25: an explicit --primary-harness inside a multi-harness pool is honored without a duplicate flag", async () => {
+    const res = await runOutsideDefault(["cursor", "claude"], "claude");
+    expect(res.lifecycle).toBe("succeeded");
+    expect(res.candidates.find((c) => c.attemptId === "a01")?.harnessId).toBe("claude");
   });
 
   it("keeps a generated patch with credential-shaped tokens exactly in every saved copy (INV-146)", async () => {
     const repo = await initRepo();
     const secret = "sk-" + "a".repeat(24);
     const adapter: HarnessAdapter = {
-      id: "leaky",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "leaky",
-          display_name: "leaky",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { implement: true },
-          access_profiles_supported: ["workspace_write"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "leaky",
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
+      ...localImplementer("leaky"),
       async *run(spec) {
         writeFileSync(join(spec.cwd, ".env"), `OPENAI_API_KEY=${secret}\n`);
         yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
@@ -2994,7 +2835,7 @@ describe("Orchestrator", () => {
     // same verdict a clean `.env` edit gets; it is not a content refusal.
     expect(res.facts).toMatchObject({ review: "blocked", reason: "review_blocked" });
     const finalPatch = readFileSync(join(res.runDir, "final", "patch.diff"), "utf8");
-    expect(finalPatch).toContain(`+OPENAI_API_KEY=${secret}`);
+    expect(finalPatch).toContain(`\n+OPENAI_API_KEY=${secret}\n`);
     expect(readFileSync(join(res.runDir, "attempts", "a01", "patch.diff"), "utf8")).toBe(
       finalPatch,
     );
@@ -3285,6 +3126,8 @@ describe("Orchestrator", () => {
       const ts = new Date().toISOString();
       yield { type: "started", session_id: sessionId, ts };
       yield { type: "message", session_id: sessionId, ts, text: "should never run" };
+      // A receipt the adapter might return cannot authorize the send.
+      yield { type: "usage", session_id: sessionId, ts, usage: { cost_usd: 0 } };
       yield { type: "completed", session_id: sessionId, ts };
     });
     let started = false;
@@ -3307,245 +3150,212 @@ describe("Orchestrator", () => {
     expect(started).toBe(false);
     expect(res.lifecycle).toBe("failed");
     expect(res.facts.reason).toBe("budget_exhausted");
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).toMatch(/phase: budget/);
-    expect(failure).toMatch(/category: budget/);
-    expect(failure).toMatch(/code: finite_zero/);
-    // The refused route/slot is named, not null (QA-050 lost these).
-    expect(failure).toMatch(/harnessId: asker/);
-    expect(failure).toMatch(/attemptId: a01/);
-    // The remediation names the budget control and NEVER auth/setup.
-    expect(failure).toMatch(/--max-usd|Budget/);
-    expect(failure).not.toMatch(/[Cc]heck harness authentication/);
-    expect(failure).not.toMatch(/Retry after setup/);
+    const events = readRunEvents(res.runDir);
+    expect(events.filter((event) => event.type === "budget.lease.created")).toMatchObject([
+      {
+        payload: { granted: false, denied: "finite_zero", attempt_id: "a01", harness_id: "asker" },
+      },
+    ]);
+    expect(
+      events.filter(
+        (event) => event.type === "budget.observation" && event.payload.kind === "spend",
+      ),
+    ).toEqual([]);
+    const raw = new ArtifactStore(repo).readYaml(join(res.runDir, "final/failure.yaml"));
+    const failure = RunFailure.parse(raw);
+    expect(failure).toMatchObject({
+      phase: "budget",
+      category: "budget",
+      code: "finite_zero",
+      harnessId: "asker",
+      attemptId: "a01",
+    });
+    expect(failure.safeMessage).toContain("asker");
+    const advice = failure.nextActions.join("\n");
+    expect(advice).toMatch(/--max-usd|Budget/);
+    expect(advice).toMatch(/Exact Retry/i);
+    expect(advice).not.toMatch(/auth|log ?in|log ?out|sign ?in|setup|credential/i);
+    expect(JSON.stringify(raw)).not.toMatch(/[Cc]heck harness authentication|Retry after setup/);
     // The diagnostic heading is the budget cause, not "Harness Error".
     expect(readFileSync(join(res.runDir, "context", "context_error.md"), "utf8")).toMatch(
       /Budget Denied/,
     );
   });
 
-  it("forwards attachments into read-only ask harness specs", async () => {
-    const repo = await initRepo();
-    const note = join(repo, "note.txt");
-    writeFileSync(note, "hello\n");
-    const attachment = {
-      resource_id: "res-1",
-      kind: "file" as const,
-      mime: "text/plain",
-      name: "note.txt",
-      sha256: `sha256:${createHash("sha256").update("hello\n").digest("hex")}`,
-      size_bytes: 6,
-      path: note,
-    };
-    let observedAttachments: unknown;
-    const adapter: HarnessAdapter = {
-      id: "asker",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "asker",
-          display_name: "asker",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { read_files: true },
-          capability_profile: {
-            attachment_inputs: [
-              {
-                kind: "file",
-                mime_types: ["text/plain"],
-                max_bytes: 1024,
-                max_count: 1,
-                transport: "text_inline",
-              },
-            ],
-          },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "asker",
-          status: "ok",
-          enabled_intents: ["explain"],
-        });
-      },
-      async *run(spec) {
-        observedAttachments = spec.attachments;
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts };
-        yield { type: "message", session_id: spec.session_id, ts, text: "saw the note" };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    const res = await new Orchestrator({
-      registry: new Map([["asker", adapter]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "Read this attachment",
+  it.each([
+    {
       mode: "ask",
-      harnesses: ["asker"],
-      attachments: [attachment],
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    expect(observedAttachments).toEqual([attachment]);
-  });
-
-  it("forwards Plan attachments to the planner HarnessRunSpec with readable source bytes", async () => {
-    const repo = await initRepo();
-    const brief = join(repo, "brief.txt");
-    const bytes = "PLAN_ATTACHMENT_SENTINEL\n";
-    writeFileSync(brief, bytes);
-    const attachment = {
-      resource_id: "res-plan-1",
-      kind: "file" as const,
-      mime: "text/plain",
-      name: "brief.txt",
-      sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
-      size_bytes: Buffer.byteLength(bytes),
-      path: brief,
-    };
-    let observedAttachments: unknown;
-    let observedBytes = "";
-    const planner: HarnessAdapter = {
-      id: "planner",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "planner",
-          display_name: "planner",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { plan: true, read_files: true },
-          capability_profile: {
-            attachment_inputs: [
-              {
-                kind: "file",
-                mime_types: ["text/plain"],
-                max_bytes: 1024,
-                max_count: 1,
-                transport: "text_inline",
-              },
-            ],
-          },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "planner",
-          status: "ok",
-          enabled_intents: ["plan"],
-        });
-      },
-      async *run(spec) {
-        observedAttachments = spec.attachments;
-        observedBytes = readFileSync(spec.attachments[0]!.path, "utf8");
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts };
-        yield { type: "message", session_id: spec.session_id, ts, text: "Plan from brief" };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    const res = await new Orchestrator({
-      registry: new Map([["planner", planner]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "Plan from the attached brief",
+      id: "asker",
+      intent: "explain",
+      resourceId: "res-1",
+      name: "note.txt",
+      bytes: "hello\n",
+    },
+    {
       mode: "plan",
-      harnesses: ["planner"],
-      attachments: [attachment],
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    expect(observedAttachments).toEqual([attachment]);
-    expect(observedBytes).toBe(bytes);
-  });
+      id: "planner",
+      intent: "plan",
+      resourceId: "res-plan-1",
+      name: "brief.txt",
+      bytes: "PLAN_ATTACHMENT_SENTINEL\n",
+    },
+  ] as const)(
+    "forwards the $mode attachment and its source bytes to $id",
+    async ({ mode, id, intent, resourceId, name, bytes }) => {
+      const repo = await initRepo();
+      const path = join(repo, name);
+      writeFileSync(path, bytes);
+      const attachment = {
+        resource_id: resourceId,
+        kind: "file" as const,
+        mime: "text/plain",
+        name,
+        sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+        size_bytes: Buffer.byteLength(bytes),
+        path,
+      };
+      const seen: {
+        intent: string;
+        attachments: HarnessRunSpec["attachments"];
+        body: string | undefined;
+      }[] = [];
+      const adapter: HarnessAdapter = {
+        id,
+        async discover() {
+          return HarnessManifest.parse({
+            id,
+            display_name: id,
+            kind: "local_cli",
+            provider_family: "openai",
+            capabilities: mode === "plan" ? { plan: true, read_files: true } : { read_files: true },
+            capability_profile: {
+              attachment_inputs: [
+                {
+                  kind: "file",
+                  mime_types: ["text/plain"],
+                  max_bytes: 1024,
+                  max_count: 1,
+                  transport: "text_inline",
+                },
+              ],
+            },
+            access_profiles_supported: ["readonly"],
+          });
+        },
+        async doctor() {
+          return ConformanceReport.parse({
+            harness_id: id,
+            status: "ok",
+            enabled_intents: [intent],
+          });
+        },
+        async *run(spec) {
+          const file = spec.attachments[0];
+          seen.push({
+            intent: spec.intent,
+            attachments: spec.attachments,
+            body: file && readFileSync(file.path, "utf8"),
+          });
+          const ts = new Date().toISOString();
+          yield { type: "started", session_id: spec.session_id, ts };
+          yield {
+            type: "message",
+            session_id: spec.session_id,
+            ts,
+            text: mode === "ask" ? "saw the note" : "Plan from brief",
+          };
+          yield { type: "completed", session_id: spec.session_id, ts };
+        },
+      };
+      const res = await new Orchestrator({ registry: new Map([[id, adapter]]), reviewers: [] }).run(
+        {
+          repoRoot: repo,
+          prompt: mode === "ask" ? "Read this attachment" : "Plan from the attached brief",
+          mode,
+          harnesses: [id],
+          attachments: [{ ...attachment }],
+        },
+      );
+      expect(legacyOutcome(res)).toBe("success");
+      expect(seen).toEqual([{ intent, attachments: [attachment], body: bytes }]);
+    },
+  );
 
-  it("refuses an unknown or disabled --profile LOUDLY instead of falling into the default auto-pool", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-profile-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: off",
-        "    harness_id: asker",
-        "    display_name: Off",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:off'",
-        "    enabled: false",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
+  function answeringAdapter(id = "asker") {
+    return askAdapter(id, function* (sessionId) {
+      const ts = new Date().toISOString();
+      yield { type: "started", session_id: sessionId, ts };
+      yield { type: "message", session_id: sessionId, ts, text: "4" };
+      yield { type: "completed", session_id: sessionId, ts };
+    });
+  }
+
+  it.each([false, true])(
+    "refuses unknown credentials before any Ask launch (explicit pool: %s)",
+    async (explicit) => {
+      const repo = await initRepo();
+      await withScopedConfigDir(async (configDir) => {
+        if (!explicit) {
+          writeFileSync(
+            join(configDir, "config.yaml"),
+            [
+              "credential_profiles:",
+              "  - profile_id: off",
+              "    harness_id: asker",
+              "    display_name: Off",
+              "    credential_kind: api_key",
+              "    secret_ref: 'openai:off'",
+              "    enabled: false",
+              "",
+            ].join("\n"),
+          );
+        }
+        const asker = answeringAdapter();
+        const calls = vi.spyOn(asker, "run");
+        const orchestrator = new Orchestrator({
+          registry: new Map([[asker.id, asker]]),
+          reviewers: [],
+        });
+        const input = { repoRoot: repo, prompt: "2+2?", mode: "ask" as const };
+        const ghost = await orchestrator.run({
+          ...input,
+          credentialProfileId: "ghost",
+          ...(explicit ? { harnesses: [asker.id] } : {}),
+        });
+        expect(legacyOutcome(ghost)).toBe("failed");
+        expect(ghost.summary).toMatch(/credential profile "ghost" is not registered/);
+        if (!explicit) {
+          const off = await orchestrator.run({ ...input, credentialProfileId: "off" });
+          expect(legacyOutcome(off)).toBe("failed");
+          expect(off.summary).toMatch(/credential profile "off" is disabled/);
+        }
+        expect(calls).not.toHaveBeenCalled();
       });
-      const orchestrator = new Orchestrator({
-        registry: new Map([["asker", asker]]),
-        reviewers: [],
-      });
-      const ghost = await orchestrator.run({
-        repoRoot: repo,
-        prompt: "2+2?",
-        mode: "ask",
-        credentialProfileId: "ghost",
-      });
-      expect(legacyOutcome(ghost)).toBe("failed");
-      expect(ghost.summary).toMatch(/credential profile "ghost" is not registered/);
-      const off = await orchestrator.run({
-        repoRoot: repo,
-        prompt: "2+2?",
-        mode: "ask",
-        credentialProfileId: "off",
-      });
-      expect(legacyOutcome(off)).toBe("failed");
-      expect(off.summary).toMatch(/credential profile "off" is disabled/);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
+    },
+  );
 
   it("stamps the resolved credential profile on BOTH the read-only and candidate lane specs (INV-135)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-profile-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: asker",
-        "    display_name: Work",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:work'",
-        "  - profile_id: work",
-        "    harness_id: fake-impl",
-        "    display_name: Work",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:work'",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const askSeen: unknown[] = [];
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
-      const askerRun = asker.run.bind(asker);
-      asker.run = (spec) => {
-        askSeen.push(spec.credential_profile);
-        return askerRun(spec);
-      };
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "credential_profiles:",
+          "  - profile_id: work",
+          "    harness_id: asker",
+          "    display_name: Work",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:work'",
+          "  - profile_id: work",
+          "    harness_id: fake-impl",
+          "    display_name: Work",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:work'",
+          "",
+        ].join("\n"),
+      );
+      const asker = answeringAdapter();
+      const ask = vi.spyOn(asker, "run");
       const askRes = await new Orchestrator({
         registry: new Map([["asker", asker]]),
         reviewers: [],
@@ -3557,16 +3367,11 @@ describe("Orchestrator", () => {
         credentialProfileId: "work",
       });
       expect(legacyOutcome(askRes)).toBe("success");
-      expect(askSeen).toHaveLength(1);
-      expect(askSeen[0]).toMatchObject({ profile_id: "work", credential_kind: "api_key" });
-
-      const implSeen: unknown[] = [];
+      expect(ask.mock.calls.map(([spec]) => spec.credential_profile)).toMatchObject([
+        { profile_id: "work", credential_kind: "api_key", harness_id: "asker" },
+      ]);
       const impl = diffImplementer("fake-impl");
-      const implRun = impl.run.bind(impl);
-      impl.run = (spec) => {
-        implSeen.push(spec.credential_profile);
-        return implRun(spec);
-      };
+      const agent = vi.spyOn(impl, "run");
       const agentRes = await new Orchestrator({
         registry: new Map([["fake-impl", impl]]),
         reviewers: [],
@@ -3578,67 +3383,60 @@ describe("Orchestrator", () => {
         n: 1,
         credentialProfileId: "work",
       });
-      expect(legacyOutcome(agentRes)).not.toBe("failed");
-      expect(implSeen.length).toBeGreaterThan(0);
-      expect(implSeen[0]).toMatchObject({ profile_id: "work", credential_kind: "api_key" });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+      expect(agentRes.lifecycle).toBe("succeeded");
+      expect(agent.mock.calls.map(([spec]) => spec.credential_profile)).toMatchObject([
+        { profile_id: "work", credential_kind: "api_key", harness_id: "fake-impl" },
+      ]);
+    });
   });
+
+  function recordAsk() {
+    const seen: unknown[] = [];
+    const prefs: string[] = [];
+    const asker = answeringAdapter();
+    const inner = asker.run.bind(asker);
+    asker.run = (spec) => {
+      seen.push(spec.credential_profile);
+      prefs.push(spec.auth_preference ?? "auto");
+      return inner(spec);
+    };
+    return { asker, seen, prefs };
+  }
 
   it("routes an unpinned run to the native default (no profile); an explicit pin selects a profile (INV-135; F1: Active removed)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-active-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: asker",
-        "    display_name: Work",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:work'",
-        "  - profile_id: alt",
-        "    harness_id: asker",
-        "    display_name: Alt",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:alt'",
-        "harnesses:",
-        "  asker: {}",
-        "",
-      ].join("\n"),
-    );
-    const stamp = () => {
-      const seen: unknown[] = [];
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
-      const inner = asker.run.bind(asker);
-      asker.run = (spec) => {
-        seen.push(spec.credential_profile);
-        return inner(spec);
-      };
-      return { asker, seen };
-    };
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "credential_profiles:",
+          "  - profile_id: work",
+          "    harness_id: asker",
+          "    display_name: Work",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:work'",
+          "  - profile_id: alt",
+          "    harness_id: asker",
+          "    display_name: Alt",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:alt'",
+          "harnesses:",
+          "  asker: {}",
+          "",
+        ].join("\n"),
+      );
       // No pin → the native default subject (no credential profile). Enabled
       // profiles never become a silent auto-default (F1: Active removed).
-      const a = stamp();
+      const a = recordAsk();
       const activeRes = await new Orchestrator({
         registry: new Map([["asker", a.asker]]),
         reviewers: [],
       }).run({ repoRoot: repo, prompt: "2+2?", mode: "ask", harnesses: ["asker"] });
       expect(legacyOutcome(activeRes)).toBe("success");
-      expect(a.seen[0] ?? null).toBeNull();
+      expect(a.seen).toEqual([null]);
 
       // An explicit --profile pin selects that profile.
-      const b = stamp();
+      const b = recordAsk();
       const pinnedRes = await new Orchestrator({
         registry: new Map([["asker", b.asker]]),
         reviewers: [],
@@ -3650,36 +3448,13 @@ describe("Orchestrator", () => {
         credentialProfileId: "alt",
       });
       expect(legacyOutcome(pinnedRes)).toBe("success");
-      expect(b.seen[0]).toMatchObject({ profile_id: "alt" });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+      expect(b.seen).toMatchObject([{ profile_id: "alt" }]);
+    });
   });
 
   it("excludes the native/CLI login when native_credentials_enabled=false; an unpinned run refuses naming the setting; an explicit pin still routes (INV-135; F1)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-native-off-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    const mkAsker = () => {
-      const seen: unknown[] = [];
-      const prefs: string[] = [];
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
-      const inner = asker.run.bind(asker);
-      asker.run = (spec) => {
-        seen.push(spec.credential_profile);
-        prefs.push(spec.auth_preference ?? "auto");
-        return inner(spec);
-      };
-      return { asker, seen, prefs };
-    };
-    try {
+    await withScopedConfigDir(async (configDir) => {
       // Native disabled, no rows, no pin, SUBSCRIPTION-only preference →
       // nothing routable, refuse LOUDLY naming the setting; never silently
       // fall back into the login (INV-135).
@@ -3687,7 +3462,7 @@ describe("Orchestrator", () => {
         join(configDir, "config.yaml"),
         ["harnesses:", "  asker:", "    native_credentials_enabled: false", ""].join("\n"),
       );
-      const off = mkAsker();
+      const off = recordAsk();
       const refused = await new Orchestrator({
         registry: new Map([["asker", off.asker]]),
         reviewers: [],
@@ -3705,7 +3480,7 @@ describe("Orchestrator", () => {
       // Same exclusion under the default `auto` preference (Q3=A): auto never
       // silently takes the paid route — the run refuses typed instead of
       // spawning, and nothing ever falls back INTO the disabled login.
-      const autoOff = mkAsker();
+      const autoOff = recordAsk();
       const autoRefused = await new Orchestrator({
         registry: new Map([["asker", autoOff.asker]]),
         reviewers: [],
@@ -3722,7 +3497,7 @@ describe("Orchestrator", () => {
       // PAID route (INV-061) — the spec carries auth_preference=api_key so
       // the adapter can never spawn back INTO the disabled login, and the
       // fallback is disclosed.
-      const paid = mkAsker();
+      const paid = recordAsk();
       const paidEvents: string[] = [];
       const paidRes = await new Orchestrator({
         registry: new Map([["asker", paid.asker]]),
@@ -3756,7 +3531,7 @@ describe("Orchestrator", () => {
           "",
         ].join("\n"),
       );
-      const on = mkAsker();
+      const on = recordAsk();
       const routed = await new Orchestrator({
         registry: new Map([["asker", on.asker]]),
         reviewers: [],
@@ -3769,67 +3544,65 @@ describe("Orchestrator", () => {
       });
       expect(legacyOutcome(routed)).toBe("success");
       expect(on.seen[0]).toMatchObject({ profile_id: "work" });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
+
+  function loginProfiles(configDir: string, harness: string, ids: string[]) {
+    return ids.map((id) => ({
+      harness_id: harness,
+      profile_id: id,
+      display_name: id.slice(0, 1).toUpperCase() + id.slice(1),
+      credential_kind: "config_dir_login",
+      isolation_locator: join(configDir, "profiles", `${harness}-${id}`),
+    }));
+  }
+
+  function writeRotatingProfiles(
+    configDir: string,
+    harness: string,
+    ids: string[],
+    options: { eligible?: string[]; runtime?: typeof shortBackoff } = {},
+  ) {
+    writeFileSync(
+      join(configDir, "config.yaml"),
+      JSON.stringify({
+        credential_profiles: loginProfiles(configDir, harness, ids),
+        runtime: options.runtime,
+        harnesses: {
+          [harness]: {
+            profile_policy: { limit_action: "rotate", rotation_eligible: options.eligible },
+          },
+        },
+      }),
+    );
+  }
+
+  const limited: Pick<HarnessAdapter, "id" | "discover" | "doctor" | "probeCredentialProfile"> = {
+    ...localImplementer("limited", "local"),
+    async probeCredentialProfile(profile) {
+      return {
+        profile_id: profile.profile_id,
+        harness_id: "limited",
+        availability: "available",
+        verification: "passed",
+        verification_source: "local_store",
+        detail: "fixture profile verified",
+        last_verified_at: new Date().toISOString(),
+      };
+    },
+  };
 
   it("reactively rotates an UNPINNED pool row on a TYPED vendor limit — new session, new profile, provenance (W5.4, unified model)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-reactive-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: limited",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-a")}'`,
-        "  - profile_id: b",
-        "    harness_id: limited",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-b")}'`,
-        "  - profile_id: c",
-        "    harness_id: limited",
-        "    display_name: C",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-c")}'`,
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["a", "b", "c"]);
       const spawns: Array<{ profile: string | null; session: string }> = [];
-      const probedProfiles: string[] = [];
+      let refused = false;
+      const rechecked: string[] = [];
       const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
+        ...limited,
         async probeCredentialProfile(profile) {
-          probedProfiles.push(profile.profile_id);
+          if (refused && spawns.length === 1) rechecked.push(profile.profile_id);
           return {
             profile_id: profile.profile_id,
             harness_id: "limited",
@@ -3871,6 +3644,7 @@ describe("Orchestrator", () => {
               ts,
               error: "vendor rate limit exhausted",
             };
+            refused = true;
             yield { type: "completed", session_id: spec.session_id, ts };
             return;
           }
@@ -3891,22 +3665,18 @@ describe("Orchestrator", () => {
         n: 1,
         onEvent: (event) => events.push(event.type),
       });
-      expect(legacyOutcome(res)).not.toBe("failed");
+      expect(legacyOutcome(res)).toBe("success");
       // The UNPINNED pool selects "a" (deterministic id tie-break among
       // unknown-quota rows); the typed vendor limit rotates to the next READY
       // pool sibling — b's expired login is skipped, c spawns fresh.
       expect(spawns.map((s) => s.profile)).toEqual(["a", "c"]);
-      // A7's SIBLING differential probe of the CURRENT subject fires on the
-      // rotation-eligible failure — a doctor probe, never a spawned attempt
-      // (the spawn pin above stays two runs).
-      expect(probedProfiles).toContain("a");
-      expect(probedProfiles).toContain("c");
+      // Count only probes between the failed try and its replacement.
+      expect(rechecked).toEqual(expect.arrayContaining(["a", "b", "c"]));
       // Failover is a NEW vendor session under the new credential.
       expect(new Set(spawns.map((s) => s.session)).size).toBe(2);
       expect(events).toContain("route.profile.rotated");
       // The run's auth-route receipt carries the EFFECTIVE profile of the
-      // deciding attempt (release scope review, cross_module_bugs): after the
-      // a→b failover the receipt must say "b", never the requested "a".
+      // c is the replacement, b was never ready.
       const telemetry = new ArtifactStore(repo).readYaml<{
         auth_route?: { profile_id?: string | null };
       }>(join(res.runDir, "final", "telemetry.yaml"));
@@ -3918,35 +3688,16 @@ describe("Orchestrator", () => {
         credential_profile_applied?: string | null;
       }>(join(res.runDir, "attempts", "a01", "attempt.yaml"));
       expect(attempt?.credential_profile_applied).toBe("c");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("an UNPINNED thread turn stays on its bound account; an unusable binding switches with a DISCLOSED lane switch (D-U1 order 2, Q1=A)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-binding-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: asker",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-a")}'`,
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-b")}'`,
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        JSON.stringify({ credential_profiles: loginProfiles(configDir, "asker", ["a", "b"]) }),
+      );
       const mk = (unreadyId: string | null) => {
         const seen: Array<string | null> = [];
         const asker = askAdapter("asker", function* (sessionId) {
@@ -4008,70 +3759,16 @@ describe("Orchestrator", () => {
       expect(legacyOutcome(switchedRes)).toBe("success");
       expect(switched.seen).toEqual(["a"]);
       expect(switchedEvents).toContain("route.account.lane_switch");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("an EXPLICIT pin never rotates on a typed vendor limit — strict, the attempt fails with its evidence (D-U6)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-pin-strict-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: limited",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-a")}'`,
-        "  - profile_id: c",
-        "    harness_id: limited",
-        "    display_name: C",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-c")}'`,
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["a", "c"]);
       const spawns: Array<string | null> = [];
       const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "limited",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
+        ...limited,
         async *run(spec) {
           const ts = new Date().toISOString();
           spawns.push(spec.credential_profile?.profile_id ?? null);
@@ -4116,37 +3813,26 @@ describe("Orchestrator", () => {
         category: "harness_unavailable",
         code: "subscription_window_exhausted",
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("resume never crosses profiles at the ENGINE boundary — A→B, A→default, default→A (INV-135)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-resume-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:b'",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "credential_profiles:",
+          "  - profile_id: b",
+          "    harness_id: asker",
+          "    display_name: B",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:b'",
+          "",
+        ].join("\n"),
+      );
       const resumes: Array<string | null> = [];
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
+      const asker = answeringAdapter();
       const askerRun = asker.run.bind(asker);
       asker.run = (spec) => {
         resumes.push(spec.resume_session_id);
@@ -4189,18 +3875,12 @@ describe("Orchestrator", () => {
         resumeSessions: { asker: { sessionId: "sess-b", profileId: "b" } },
       });
       expect(resumes).toEqual([null, null, null, "sess-b"]);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("read-only THREAD ask records its native session per lane and the NEXT lane turn resumes it in the SAME durable home (INV-034)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-lane-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async () => {
       const spawns: Array<{ resume: string | null; home?: string; codexHome?: string }> = [];
       const asker = askAdapter("asker", function* (sessionId) {
         const ts = new Date().toISOString();
@@ -4285,81 +3965,73 @@ describe("Orchestrator", () => {
       expect(oneShotHome).not.toBe(laneHome);
       expect(oneShotHome?.includes("claudexor-ro-")).toBe(true);
       expect(existsSync(oneShotHome as string)).toBe(false);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
-  it("an IMPLICIT pool with --profile routes to the PROFILE's harness even when its default store is logged out (round-18 BLOCK)", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-implicit-pool-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:b'",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const answered: string[] = [];
-      const mkAsker = (id: string) =>
-        askAdapter(id, function* (sessionId) {
-          const ts = new Date().toISOString();
-          answered.push(id);
-          yield { type: "started", session_id: sessionId, ts };
-          yield { type: "message", session_id: sessionId, ts, text: "4" };
-          yield { type: "completed", session_id: sessionId, ts };
-        });
-      const asker = mkAsker("asker");
-      // The profile's harness has a LOGGED-OUT default store...
-      asker.doctor = async () =>
-        ConformanceReport.parse({
+  it.each([false, true])(
+    "uses the selected profile while its default store is logged out (explicit pool: %s)",
+    async (explicit) => {
+      const repo = await initRepo();
+      await withScopedConfigDir(async (configDir) => {
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          [
+            "credential_profiles:",
+            "  - profile_id: b",
+            "    harness_id: asker",
+            "    display_name: B",
+            "    credential_kind: api_key",
+            "    secret_ref: 'openai:b'",
+            "",
+          ].join("\n"),
+        );
+        const asker = answeringAdapter();
+        const selected = vi.spyOn(asker, "run");
+        asker.doctor = async () =>
+          ConformanceReport.parse({
+            harness_id: "asker",
+            status: "unavailable",
+            enabled_intents: [],
+            reasons: ["not authenticated (default store logged out)"],
+          });
+        asker.probeCredentialProfile = async (profile) => ({
+          profile_id: profile.profile_id,
           harness_id: "asker",
-          status: "unavailable",
-          enabled_intents: [],
-          reasons: ["not authenticated (default store logged out)"],
+          availability: "available",
+          verification: "not_run",
+          verification_source: "local_store",
+          detail: "secret stored",
+          last_verified_at: null,
         });
-      asker.probeCredentialProfile = async (profile) => ({
-        profile_id: profile.profile_id,
-        harness_id: "asker",
-        availability: "available",
-        verification: "not_run",
-        verification_source: "local_store",
-        detail: "secret stored",
-        last_verified_at: null,
+        const registry = new Map([[asker.id, asker]]);
+        // Only the implicit pool competes with a healthy, unrelated default.
+        const other = answeringAdapter("other");
+        const unrelated = vi.spyOn(other, "run");
+        if (!explicit) registry.set(other.id, other);
+        const res = await new Orchestrator({ registry, reviewers: [] }).run({
+          repoRoot: repo,
+          prompt: "2+2?",
+          mode: "ask",
+          credentialProfileId: "b",
+          ...(explicit ? { harnesses: [asker.id] } : {}),
+        });
+        expect(legacyOutcome(res), res.summary).toBe("success");
+        expect(selected.mock.calls.map(([spec]) => spec.credential_profile)).toMatchObject([
+          { profile_id: "b", harness_id: "asker", credential_kind: "api_key" },
+        ]);
+        if (!explicit) expect(unrelated).not.toHaveBeenCalled();
       });
-      // ...while an UNRELATED harness is doctor-OK. The old pool derivation
-      // excluded asker (not doctor-OK) and kept other (which would later
-      // fail profile resolution) — breaking `--profile` without `--harness`.
-      const other = mkAsker("other");
-      const res = await new Orchestrator({
-        registry: new Map([
-          ["asker", asker],
-          ["other", other],
-        ]),
-        reviewers: [],
-      }).run({
-        repoRoot: repo,
-        prompt: "2+2?",
-        mode: "ask",
-        credentialProfileId: "b",
-        // NO harnesses: the implicit pool must be derived FROM the profile.
-      });
-      expect(legacyOutcome(res), res.summary).toBe("success");
-      expect(answered).toEqual(["asker"]);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
+    },
+  );
+
+  function duplicateProfilePool() {
+    const launches: Array<{ harness: string; model: string | null }> = [];
+    const registry = new Map([
+      ["codex", duplicateProfileAskAdapter("codex", launches)],
+      ["claude", duplicateProfileAskAdapter("claude", launches)],
+    ]);
+    return { launches, registry };
+  }
 
   it.each([
     { exhausted: "codex" as const, survivor: "claude" as const },
@@ -4368,18 +4040,12 @@ describe("Orchestrator", () => {
     "an implicit duplicate profile drops an exhausted $exhausted lane and runs $survivor",
     async ({ exhausted, survivor }) => {
       const repo = await initRepo();
-      const configDir = reapMk(join(tmpdir(), "claudexor-duplicate-profile-auto-"));
-      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-      writeDuplicateProfileConfig(configDir, "shared");
-      try {
-        const launches: Array<{ harness: string; model: string | null }> = [];
+      await withScopedConfigDir(async (configDir) => {
+        writeDuplicateProfileConfig(configDir, "shared");
+        const { launches, registry } = duplicateProfilePool();
         const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
         const result = await new Orchestrator({
-          registry: new Map([
-            ["codex", duplicateProfileAskAdapter("codex", launches)],
-            ["claude", duplicateProfileAskAdapter("claude", launches)],
-          ]),
+          registry,
           reviewers: [],
           quotaSnapshots: () => [
             spentProfileSnapshot(exhausted, "shared", "2099-08-24T01:00:00.000Z"),
@@ -4417,27 +4083,18 @@ describe("Orchestrator", () => {
         } else {
           expect(divergence).toBeUndefined();
         }
-      } finally {
-        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-      }
+      });
     },
   );
 
   it("an implicit duplicate profile preserves the primary typed refusal when every lane is exhausted", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-duplicate-profile-empty-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeDuplicateProfileConfig(configDir, "shared");
-    try {
-      const launches: Array<{ harness: string; model: string | null }> = [];
+    await withScopedConfigDir(async (configDir) => {
+      writeDuplicateProfileConfig(configDir, "shared");
+      const { launches, registry } = duplicateProfilePool();
       const claudeReset = "2099-08-24T02:00:00.000Z";
       const result = await new Orchestrator({
-        registry: new Map([
-          ["codex", duplicateProfileAskAdapter("codex", launches)],
-          ["claude", duplicateProfileAskAdapter("claude", launches)],
-        ]),
+        registry,
         reviewers: [],
         quotaSnapshots: () => [
           spentProfileSnapshot("codex", "shared", "2099-08-24T01:00:00.000Z"),
@@ -4462,44 +4119,35 @@ describe("Orchestrator", () => {
         code: "subscription_window_exhausted",
         resetsAt: claudeReset,
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("preserves the primary quota refusal when fallback policy removes the last sibling", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-duplicate-profile-policy-empty-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "routing:",
-        "  paid_fallback: never",
-        "credential_profiles:",
-        "  - profile_id: shared",
-        "    harness_id: codex",
-        "    display_name: Codex shared",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:shared'",
-        "  - profile_id: shared",
-        "    harness_id: claude",
-        "    display_name: Claude shared",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "claude-home")}'`,
-        "",
-      ].join("\n"),
-    );
-    try {
-      const launches: Array<{ harness: string; model: string | null }> = [];
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "routing:",
+          "  paid_fallback: never",
+          "credential_profiles:",
+          "  - profile_id: shared",
+          "    harness_id: codex",
+          "    display_name: Codex shared",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:shared'",
+          "  - profile_id: shared",
+          "    harness_id: claude",
+          "    display_name: Claude shared",
+          "    credential_kind: config_dir_login",
+          `    isolation_locator: '${join(configDir, "claude-home")}'`,
+          "",
+        ].join("\n"),
+      );
+      const { launches, registry } = duplicateProfilePool();
       const resetsAt = "2099-08-24T02:30:00.000Z";
       const result = await new Orchestrator({
-        registry: new Map([
-          ["codex", duplicateProfileAskAdapter("codex", launches)],
-          ["claude", duplicateProfileAskAdapter("claude", launches)],
-        ]),
+        registry,
         reviewers: [],
         quotaSnapshots: () => [spentProfileSnapshot("claude", "shared", resetsAt)],
       }).run({
@@ -4521,10 +4169,7 @@ describe("Orchestrator", () => {
         code: "subscription_window_exhausted",
         resetsAt,
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it.each([
@@ -4540,17 +4185,11 @@ describe("Orchestrator", () => {
     },
   ])("does not degrade a $label preflight error in an implicit pool", async ({ error }) => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-duplicate-profile-error-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeDuplicateProfileConfig(configDir, "shared");
-    try {
-      const launches: Array<{ harness: string; model: string | null }> = [];
+    await withScopedConfigDir(async (configDir) => {
+      writeDuplicateProfileConfig(configDir, "shared");
+      const { launches, registry } = duplicateProfilePool();
       const orchestrator = new Orchestrator({
-        registry: new Map([
-          ["codex", duplicateProfileAskAdapter("codex", launches)],
-          ["claude", duplicateProfileAskAdapter("claude", launches)],
-        ]),
+        registry,
         reviewers: [],
       });
       const target = orchestrator as unknown as {
@@ -4578,26 +4217,17 @@ describe("Orchestrator", () => {
       expect(readFileSync(join(result.runDir, "final", "failure.yaml"), "utf8")).toContain(
         error.message,
       );
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("an explicit duplicate-profile pool remains strict when one selected lane is exhausted", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-duplicate-profile-explicit-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeDuplicateProfileConfig(configDir, "shared");
-    try {
-      const launches: Array<{ harness: string; model: string | null }> = [];
+    await withScopedConfigDir(async (configDir) => {
+      writeDuplicateProfileConfig(configDir, "shared");
+      const { launches, registry } = duplicateProfilePool();
       const resetsAt = "2099-08-24T03:00:00.000Z";
       const result = await new Orchestrator({
-        registry: new Map([
-          ["codex", duplicateProfileAskAdapter("codex", launches)],
-          ["claude", duplicateProfileAskAdapter("claude", launches)],
-        ]),
+        registry,
         reviewers: [],
         quotaSnapshots: () => [spentProfileSnapshot("codex", "shared", resetsAt)],
       }).run({
@@ -4620,46 +4250,30 @@ describe("Orchestrator", () => {
         code: "subscription_window_exhausted",
         resetsAt,
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
-  it("an UNPINNED run routes through an enabled account row when the default doctor is unavailable (row-aware admission)", async () => {
-    // After the cursor host-Keychain retirement the cursor default doctor can
-    // never be OK from rows alone (and a named-rows-only claude/codex install
-    // has a logged-out default store) — admission must overlay row readiness
-    // into the harness status for UNPINNED runs exactly the way explicit pins
-    // already do, for both the auto pool and an explicit --harness lane.
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-row-admission-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    const rowDir = join(configDir, "profiles", "asker-default");
-    mkdirSync(rowDir, { recursive: true });
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: asker-default",
-        "    harness_id: asker",
-        "    display_name: Default row",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${rowDir}'`,
-        "",
-      ].join("\n"),
-    );
-    try {
-      const answered: string[] = [];
-      const mkAsker = () => {
-        const adapter = askAdapter("asker", function* (sessionId) {
-          const ts = new Date().toISOString();
-          answered.push("asker");
-          yield { type: "started", session_id: sessionId, ts };
-          yield { type: "message", session_id: sessionId, ts, text: "4" };
-          yield { type: "completed", session_id: sessionId, ts };
-        });
+  it.each([false, true])(
+    "uses the enabled row when the default doctor is unavailable (explicit harness: %s)",
+    async (explicit) => {
+      const repo = await initRepo();
+      await withScopedConfigDir(async (configDir) => {
+        const rowDir = join(configDir, "profiles", "asker-default");
+        mkdirSync(rowDir, { recursive: true });
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          [
+            "credential_profiles:",
+            "  - profile_id: asker-default",
+            "    harness_id: asker",
+            "    display_name: Default row",
+            "    credential_kind: config_dir_login",
+            `    isolation_locator: ${JSON.stringify(rowDir)}`,
+            "",
+          ].join("\n"),
+        );
+        const adapter = answeringAdapter();
+        const calls = vi.spyOn(adapter, "run");
         // The DEFAULT store is unavailable (host logins are not used); the
         // enabled registry row is signed in and probeable (askAdapter's
         // probeCredentialProfile answers available/passed).
@@ -4670,169 +4284,124 @@ describe("Orchestrator", () => {
             enabled_intents: [],
             reasons: ["host CLI logins are not used (unified account model)"],
           });
-        return adapter;
-      };
-      // Auto pool: no --harness, no pin — the row-bearing harness must join.
-      const auto = await new Orchestrator({
-        registry: new Map([["asker", mkAsker()]]),
-        reviewers: [],
-      }).run({ repoRoot: repo, prompt: "2+2?", mode: "ask" });
-      expect(legacyOutcome(auto), auto.summary).toBe("success");
-      // Explicit --harness, still unpinned: the unavailable default status
-      // must not refuse while an enabled row can serve the lane.
-      const explicit = await new Orchestrator({
-        registry: new Map([["asker", mkAsker()]]),
-        reviewers: [],
-      }).run({ repoRoot: repo, prompt: "2+2?", mode: "ask", harnesses: ["asker"] });
-      expect(legacyOutcome(explicit), explicit.summary).toBe("success");
-      expect(answered).toEqual(["asker", "asker"]);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
-
-  it("never rotates INTO a profile the vendor already rejected (auth_revoked)", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-revoked-rotation-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: limited",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-a"))}`,
-        "  - profile_id: c",
-        "    harness_id: limited",
-        "    display_name: C",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-c"))}`,
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "      rotation_eligible: [c]",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const spawns: string[] = [];
-      const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        // Both logins are present locally — c looks like a perfect failover.
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "limited",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
-        async *run(spec) {
-          const ts = new Date().toISOString();
-          spawns.push(spec.credential_profile?.profile_id ?? "none");
-          yield {
-            type: "started",
-            session_id: spec.session_id,
-            ts,
-            credential_profile_id: spec.credential_profile?.profile_id,
-            payload: { native_session_id: `native-${spawns.length}` },
-          };
-          yield {
-            type: "status",
-            session_id: spec.session_id,
-            ts,
-            text: "api_retry: rate limited",
-            status: { kind: "api_retry", error_category: "rate_limit" },
-            rate_limit: { resets_at: null, retry_delay_ms: 60_000 },
-          };
-          yield {
-            type: "error",
-            session_id: spec.session_id,
-            ts,
-            error: "vendor rate limit exhausted",
-          };
-          yield { type: "completed", session_id: spec.session_id, ts };
-        },
-      };
-      const events: string[] = [];
-      await new Orchestrator({
-        registry: new Map([["limited", adapter]]),
-        reviewers: [],
-        // The poller's authenticated call with c's own token was rejected.
-        quotaAbsences: () => [
-          {
-            subject: {
-              harness: "limited",
-              credential_route: "vendor_native",
-              plan_label: null,
-              subject_id: "c",
-            },
-            reason: "auth_revoked",
-            detail: "vendor rejected this key",
-            observed_at: new Date().toISOString(),
-          },
-        ],
-      }).run({
-        repoRoot: repo,
-        prompt: "do it",
-        mode: "agent",
-        harnesses: ["limited"],
-        n: 1,
-        onEvent: (event) => events.push(event.type),
+        const res = await new Orchestrator({
+          registry: new Map([[adapter.id, adapter]]),
+          reviewers: [],
+        }).run({
+          repoRoot: repo,
+          prompt: "2+2?",
+          mode: "ask",
+          ...(explicit ? { harnesses: [adapter.id] } : {}),
+        });
+        expect(legacyOutcome(res), res.summary).toBe("success");
+        expect(calls.mock.calls.map(([spec]) => spec.credential_profile?.profile_id)).toEqual([
+          "asker-default",
+        ]);
       });
-      // Rotating into a known-dead credential would spend a whole attempt to
-      // rediscover the 401 the poller already reported.
-      expect(spawns).not.toContain("c");
-      expect(events).not.toContain("route.profile.rotated");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
+    },
+  );
+
+  it.each([false, true])(
+    "keeps revoked profile c out of initial selection and rotation (bound: %s)",
+    async (bound) => {
+      const repo = await initRepo();
+      await withScopedConfigDir(async (configDir) => {
+        writeRotatingProfiles(configDir, "limited", ["a", "c"], { eligible: ["c"] });
+        const spawns: string[] = [];
+        // Both local logins are healthy. Only the poller knows c was rejected.
+        const adapter: HarnessAdapter = {
+          ...limited,
+          async *run(spec) {
+            const ts = new Date().toISOString();
+            spawns.push(spec.credential_profile?.profile_id ?? "none");
+            yield {
+              type: "started",
+              session_id: spec.session_id,
+              ts,
+              credential_profile_id: spec.credential_profile?.profile_id,
+              payload: { native_session_id: `native-${spawns.length}` },
+            };
+            yield {
+              type: "status",
+              session_id: spec.session_id,
+              ts,
+              text: "api_retry: rate limited",
+              status: { kind: "api_retry", error_category: "rate_limit" },
+              rate_limit: { resets_at: null, retry_delay_ms: 60_000 },
+            };
+            yield {
+              type: "error",
+              session_id: spec.session_id,
+              ts,
+              error: "vendor rate limit exhausted",
+            };
+            yield { type: "completed", session_id: spec.session_id, ts };
+          },
+        };
+        const events: string[] = [];
+        const result = await new Orchestrator({
+          registry: new Map([["limited", adapter]]),
+          reviewers: [],
+          // The poller's authenticated call with c's own token was rejected.
+          quotaAbsences: () => [
+            {
+              subject: {
+                harness: "limited",
+                credential_route: "vendor_native",
+                plan_label: null,
+                subject_id: "c",
+              },
+              reason: "auth_revoked",
+              detail: "vendor rejected this key",
+              observed_at: new Date().toISOString(),
+            },
+          ],
+        }).run({
+          repoRoot: repo,
+          prompt: "do it",
+          mode: "agent",
+          harnesses: ["limited"],
+          n: 1,
+          // An existing binding starts on a without pinning it against rotation.
+          ...(bound ? { threadAccountBindings: { limited: "a" } } : {}),
+          onEvent: (event) => events.push(event.type),
+        });
+        expect(spawns).toEqual(bound ? ["a"] : []);
+        expect(events).not.toContain("route.profile.rotated");
+        expect(result.lifecycle).toBe("failed");
+        expect(
+          new ArtifactStore(repo).readYaml(join(result.runDir, "final/failure.yaml")),
+        ).toMatchObject({
+          code: "credential_pool_exhausted",
+          phase: bound ? "harness" : "routing",
+        });
+        if (bound) {
+          const exhausted = readRunEvents(result.runDir).find(
+            (e) => e.type === "route.profile.rotation_exhausted",
+          );
+          expect(exhausted?.payload).toMatchObject({
+            from_profile_id: "a",
+            reason: "vendor_limit_rejected",
+            candidates: expect.arrayContaining([
+              expect.objectContaining({
+                profile_id: "c",
+                rejected: "credential_unusable",
+                unusable: { code: "auth_revoked", source: "vendor_poller" },
+              }),
+            ]),
+          });
+        }
+      });
+    },
+  );
 
   it("refuses to dispatch into a profile the vendor already rejected (auth_revoked)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-revoked-profile-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: asker",
-        "    display_name: Work",
-        "    credential_kind: config_dir_login",
-        "    isolation_locator: /tmp/p/work",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        JSON.stringify({ credential_profiles: loginProfiles(configDir, "asker", ["work"]) }),
+      );
       const answered: string[] = [];
       const asker = askAdapter("asker", function* (sessionId) {
         const ts = new Date().toISOString();
@@ -4884,162 +4453,137 @@ describe("Orchestrator", () => {
       // Nothing was spawned: the refusal happened before any spend.
       expect(answered).toEqual([]);
       expect(res.spendUsd).toBe(0);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
-  it("a selected api_key profile classifies the route by ITS kind — the default subscription cooldown does not apply (round-18 #2)", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-profile-route-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:b'",
-        "  - profile_id: b",
-        "    harness_id: helper",
-        "    display_name: B2",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:b'",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
-      const base = asker.discover.bind(asker);
-      asker.discover = async () =>
-        HarnessManifest.parse({
-          ...(await base()),
-          // A native session exists, so WITHOUT the profile the estimated
-          // route is local_session — under which the api_key-only model
-          // below is NOT in the manifest truth and the run refuses.
-          auth_modes: ["local_session"],
-          capabilities: {
-            plan: true,
-            review: true,
-            read_files: true,
-            web_policy: "tools",
-            known_models: [{ id: "m-key-only", routes: ["api_key"] }],
-          },
+  it.each([
+    { label: "no cooldown", subject: null, blocked: false },
+    {
+      label: "default subscription",
+      subject: { credential_route: "vendor_native", subject_id: null },
+      blocked: false,
+    },
+    {
+      label: "same id on another route",
+      subject: { credential_route: "vendor_native", subject_id: "b" },
+      blocked: false,
+    },
+    {
+      label: "other key",
+      subject: { credential_route: "managed_api_key", subject_id: "c" },
+      blocked: false,
+    },
+    {
+      label: "selected key",
+      subject: { credential_route: "managed_api_key", subject_id: "b" },
+      blocked: true,
+    },
+  ] as const)(
+    "classifies the selected api_key model and scopes cooldown to that key ($label)",
+    async ({ subject, blocked }) => {
+      const repo = await initRepo();
+      await withScopedConfigDir(async (configDir) => {
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          [
+            "credential_profiles:",
+            "  - profile_id: b",
+            "    harness_id: asker",
+            "    display_name: B",
+            "    credential_kind: api_key",
+            "    secret_ref: 'openai:b'",
+            "  - profile_id: b",
+            "    harness_id: helper",
+            "    display_name: B2",
+            "    credential_kind: api_key",
+            "    secret_ref: 'openai:b'",
+            "",
+          ].join("\n"),
+        );
+        const asker = answeringAdapter();
+        const calls = vi.spyOn(asker, "run");
+        const base = asker.discover.bind(asker);
+        asker.discover = async () =>
+          HarnessManifest.parse({
+            ...(await base()),
+            // A native session exists, so WITHOUT the profile the estimated
+            // route is local_session — under which the api_key-only model
+            // below is NOT in the manifest truth and the run refuses.
+            auth_modes: ["local_session"],
+            capabilities: {
+              plan: true,
+              review: true,
+              read_files: true,
+              web_policy: "tools",
+              known_models: [{ id: "m-key-only", routes: ["api_key"] }],
+            },
+          });
+        const until = new Date(Date.now() + 3_600_000).toISOString();
+        const snapshots: QuotaSnapshot[] = subject
+          ? [
+              {
+                subject: { harness: "asker", plan_label: null, ...subject },
+                constraints: [
+                  {
+                    id: "five_hour",
+                    label: "Window",
+                    used_ratio: null,
+                    window_seconds: 18_000,
+                    cooldown_until: until,
+                    resets_at: null,
+                  },
+                ],
+                source: "claude_oauth_usage",
+                observed_at: new Date().toISOString(),
+                freshness: "fresh",
+              },
+            ]
+          : [];
+        const res = await new Orchestrator({
+          registry: new Map([[asker.id, asker]]),
+          reviewers: [],
+          quotaSnapshots: () => snapshots,
+        }).run({
+          repoRoot: repo,
+          prompt: "2+2?",
+          mode: "ask",
+          harnesses: ["asker"],
+          credentialProfileId: "b",
+          models: { asker: "m-key-only" },
         });
-      const res = await new Orchestrator({
-        registry: new Map([["asker", asker]]),
-        reviewers: [],
-      }).run({
-        repoRoot: repo,
-        prompt: "2+2?",
-        mode: "ask",
-        harnesses: ["asker"],
-        credentialProfileId: "b",
-        models: { asker: "m-key-only" },
+        if (blocked) {
+          expect(calls).not.toHaveBeenCalled();
+          expect(res.lifecycle).toBe("failed");
+          expect(
+            new ArtifactStore(repo).readYaml(join(res.runDir, "final/failure.yaml")),
+          ).toMatchObject({
+            code: "subscription_window_exhausted",
+            resetsAt: until,
+            quotaRefusal: { basis: "provider_cooldown", constraintId: "five_hour" },
+          });
+        } else {
+          expect(legacyOutcome(res), res.summary).toBe("success");
+          expect(
+            calls.mock.calls.map(([spec]) => [
+              spec.credential_profile?.profile_id,
+              spec.credential_profile?.credential_kind,
+              spec.model_hint,
+            ]),
+          ).toEqual([["b", "api_key", "m-key-only"]]);
+        }
       });
-      // The api_key profile IS the route: the route-annotated model is valid
-      // under it. A stale default-route classification (local_session from
-      // auth_modes) would refuse the model against the manifest truth.
-      expect(legacyOutcome(res), res.summary).toBe("success");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
+    },
+  );
 
-  it("a selected profile is authenticated by ITS store, not the default doctor verdict (round-13)", async () => {
+  async function stalePin(revoked: boolean) {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-override-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:b'",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
-      // The DEFAULT store is logged out: doctor says unavailable.
-      asker.doctor = async () =>
-        ConformanceReport.parse({
-          harness_id: "asker",
-          status: "unavailable",
-          enabled_intents: [],
-          reasons: ["not authenticated (default store logged out)"],
-        });
-      asker.probeCredentialProfile = async (profile) => ({
-        profile_id: profile.profile_id,
-        harness_id: "asker",
-        availability: "available",
-        verification: "not_run",
-        verification_source: "local_store",
-        detail: "secret stored",
-        last_verified_at: null,
-      });
-      const res = await new Orchestrator({
-        registry: new Map([["asker", asker]]),
-        reviewers: [],
-      }).run({
-        repoRoot: repo,
-        prompt: "2+2?",
-        mode: "ask",
-        harnesses: ["asker"],
-        credentialProfileId: "b",
-      });
-      // The profile's own probe is the auth verdict — the logged-out default
-      // must not reject a valid isolated profile.
-      expect(legacyOutcome(res)).toBe("success");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
-
-  it("keeps an explicitly selected config-dir profile through bounded stale readiness", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-stale-profile-preflight-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: asker",
-        "    display_name: Work",
-        "    credential_kind: config_dir_login",
-        "    isolation_locator: /tmp/p/work",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
+    return withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        JSON.stringify({ credential_profiles: loginProfiles(configDir, "asker", ["work"]) }),
+      );
+      const asker = answeringAdapter();
+      const calls = vi.spyOn(asker, "run");
       asker.doctor = async () =>
         ConformanceReport.parse({
           harness_id: "asker",
@@ -5061,6 +4605,20 @@ describe("Orchestrator", () => {
       const res = await new Orchestrator({
         registry: new Map([["asker", asker]]),
         reviewers: [],
+        credentialUnusable: revoked
+          ? () => [
+              {
+                harness_id: "asker",
+                profile_id: "work",
+                model: null,
+                code: "auth_revoked",
+                source: "attempt_stream",
+                detail: "the prior attempt was rejected by the vendor",
+                observed_at: "2026-01-01T00:00:00.000Z",
+                expires_at: "2099-01-01T00:00:00.000Z",
+              },
+            ]
+          : undefined,
       }).run({
         repoRoot: repo,
         prompt: "2+2?",
@@ -5068,107 +4626,41 @@ describe("Orchestrator", () => {
         harnesses: ["asker"],
         credentialProfileId: "work",
       });
-      expect(legacyOutcome(res), res.summary).toBe("success");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+      return { res, calls };
+    });
+  }
+
+  it("keeps an explicitly selected config-dir profile through bounded stale readiness", async () => {
+    const { res, calls } = await stalePin(false);
+    expect(legacyOutcome(res), res.summary).toBe("success");
+    expect(calls.mock.calls.map(([spec]) => spec.credential_profile)).toMatchObject([
+      { harness_id: "asker", profile_id: "work", credential_kind: "config_dir_login" },
+    ]);
   });
 
   it("does not dispatch a stale explicit pin whose credential ledger is condemned", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-stale-revoked-profile-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: asker",
-        "    display_name: Work",
-        "    credential_kind: config_dir_login",
-        "    isolation_locator: /tmp/p/work",
-        "",
-      ].join("\n"),
-    );
-    try {
-      let starts = 0;
-      const asker = askAdapter("asker", function* (sessionId) {
-        starts += 1;
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
-      asker.doctor = async () =>
-        ConformanceReport.parse({
-          harness_id: "asker",
-          status: "unavailable",
-          enabled_intents: [],
-          reasons: ["default auth-status probe failed"],
-        });
-      asker.probeCredentialProfile = async (profile) => ({
-        profile_id: profile.profile_id,
-        harness_id: profile.harness_id,
-        availability: "unknown",
-        verification: "not_run",
-        verification_source: "local_store",
-        stale: true,
-        stale_age_ms: 42,
-        detail: "auth-status probe is stale",
-        last_verified_at: null,
-      });
-      const res = await new Orchestrator({
-        registry: new Map([["asker", asker]]),
-        reviewers: [],
-        credentialUnusable: () => [
-          {
-            harness_id: "asker",
-            profile_id: "work",
-            model: null,
-            code: "auth_revoked",
-            source: "attempt_stream",
-            detail: "the prior attempt was rejected by the vendor",
-            observed_at: "2026-01-01T00:00:00.000Z",
-            expires_at: "2099-01-01T00:00:00.000Z",
-          },
-        ],
-      }).run({
-        repoRoot: repo,
-        prompt: "2+2?",
-        mode: "ask",
-        harnesses: ["asker"],
-        credentialProfileId: "work",
-      });
-      expect(legacyOutcome(res)).toBe("failed");
-      expect(res.summary).toContain("credential is unusable");
-      expect(res.summary).toContain("auth_revoked");
-      expect(starts).toBe(0);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    const { res, calls } = await stalePin(true);
+    expect(legacyOutcome(res)).toBe("failed");
+    expect(res.summary).toContain("credential is unusable");
+    expect(res.summary).toContain("auth_revoked");
+    expect(calls).not.toHaveBeenCalled();
   });
 
   it("a doctor-OK harness still refuses an unready selected profile before spawn", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-profile-preflight-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: work",
-        "    harness_id: asker",
-        "    display_name: Work",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:work'",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "credential_profiles:",
+          "  - profile_id: work",
+          "    harness_id: asker",
+          "    display_name: Work",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:work'",
+          "",
+        ].join("\n"),
+      );
       let starts = 0;
       const asker = askAdapter("asker", function* (sessionId) {
         starts += 1;
@@ -5197,41 +4689,16 @@ describe("Orchestrator", () => {
       expect(legacyOutcome(result)).toBe("failed");
       expect(result.summary).toContain("profile login expired");
       expect(starts).toBe(0);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("reactively rotates in the READ-ONLY lane too (release wave round-13; unpinned pool)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-ro-rotate-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: asker",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-a")}'`,
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-b")}'`,
-        "harnesses:",
-        "  asker:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "asker", ["a", "b"]);
       const profilesSeen: Array<string | null> = [];
-      const probedProfiles: string[] = [];
+      let refused = false;
+      const rechecked: string[] = [];
       const asker = askAdapter("asker", function* (sessionId) {
         const ts = new Date().toISOString();
         yield { type: "started", session_id: sessionId, ts };
@@ -5245,6 +4712,7 @@ describe("Orchestrator", () => {
             rate_limit: { resets_at: null, retry_delay_ms: 60_000 },
           };
           yield { type: "error", session_id: sessionId, ts, error: "vendor rate limit exhausted" };
+          refused = true;
           yield { type: "completed", session_id: sessionId, ts };
           return;
         }
@@ -5252,7 +4720,7 @@ describe("Orchestrator", () => {
         yield { type: "completed", session_id: sessionId, ts };
       });
       asker.probeCredentialProfile = async (profile) => {
-        probedProfiles.push(profile.profile_id);
+        if (refused && profilesSeen.length === 1) rechecked.push(profile.profile_id);
         return {
           profile_id: profile.profile_id,
           harness_id: "asker",
@@ -5285,14 +4753,10 @@ describe("Orchestrator", () => {
       // differential probe of the current subject rides the same decision
       // (doctor probe only — profilesSeen proves no third attempt ran).
       expect(profilesSeen).toEqual(["a", "b"]);
-      expect(probedProfiles).toContain("a");
-      expect(probedProfiles).toContain("b");
+      expect(rechecked).toEqual(expect.arrayContaining(["a", "b"]));
       expect(events).toContain("route.profile.rotated");
       expect(events).toContain("route.account.pool_selected");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("dispatches an ordinary Auto Ask once on a bound dated fact and keeps typed refusals (#785)", async () => {
@@ -5583,10 +5047,7 @@ describe("Orchestrator", () => {
       expect(legacyOutcome(replacedBeforeAttempt)).toBe("success");
       expect(starts).toEqual([]);
       expect(siblingLaunches).toHaveLength(1);
-      const readReceipt = (result: OrchestratorResult) =>
-        RunTelemetry.parse(
-          new ArtifactStore(repo).readYaml(join(result.runDir, "final", "telemetry.yaml")),
-        );
+      const readReceipt = (result: OrchestratorResult) => readRunTelemetry(repo, result);
       const preflightReceipt = readReceipt(replacedBeforeAttempt);
       expect(preflightReceipt.attempts).toMatchObject([
         { harness_id: "sibling", fallback_from_harness: "agy" },
@@ -5701,31 +5162,8 @@ describe("Orchestrator", () => {
 
   it("mid-turn rotation re-keys the LANE home to the rotated row and the next turn resumes its session (INV-137)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-rot-lane-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: asker",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-a")}'`,
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-b")}'`,
-        "harnesses:",
-        "  asker:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "asker", ["a", "b"]);
       const spawns: Array<{ profile: string | null; home?: string; resume: string | null }> = [];
       const asker = askAdapter("asker", function* () {
         /* replaced below */
@@ -5805,70 +5243,16 @@ describe("Orchestrator", () => {
         onSessionObserved,
       });
       expect(spawns[2]).toMatchObject({ profile: "b", home: laneHomeB, resume: "nat-rot-1" });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("never rotates on a plain transient — typed-limit signals only (W5.4)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-transient-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: limited",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-a"))}`,
-        "  - profile_id: b",
-        "    harness_id: limited",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-b"))}`,
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["a", "b"]);
       const profilesSeen: Array<string | null> = [];
       const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "limited",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
+        ...limited,
         async *run(spec) {
           const ts = new Date().toISOString();
           profilesSeen.push(spec.credential_profile?.profile_id ?? null);
@@ -5907,70 +5291,16 @@ describe("Orchestrator", () => {
       // The transient retry stays on the SAME profile; rotation never fires.
       expect(profilesSeen).toEqual(["a", "a"]);
       expect(events).not.toContain("route.profile.rotated");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("rotates STRUCTURALLY on an untyped pre-progress terminal death (A2, owner 7=A)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-structural-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: limited",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-a"))}`,
-        "  - profile_id: b",
-        "    harness_id: limited",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-b"))}`,
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["a", "b"]);
       const profilesSeen: Array<string | null> = [];
       const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "limited",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
+        ...limited,
         async *run(spec) {
           const ts = new Date().toISOString();
           profilesSeen.push(spec.credential_profile?.profile_id ?? null);
@@ -6013,70 +5343,16 @@ describe("Orchestrator", () => {
       // typed vendor limit was observed, so vendor_limit_rejected would lie.
       const rotated = events.find((e) => e.type === "route.profile.rotated");
       expect(rotated?.payload["reason"]).toBe("structural_pre_progress_failure");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("a tool_call before the death blocks the structural branch (sol amendment: side effects)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-structural-progress-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: limited",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-a"))}`,
-        "  - profile_id: b",
-        "    harness_id: limited",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-b"))}`,
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["a", "b"], { runtime: shortBackoff });
       const profilesSeen: Array<string | null> = [];
       const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "limited",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
+        ...limited,
         async *run(spec) {
           const ts = new Date().toISOString();
           profilesSeen.push(spec.credential_profile?.profile_id ?? null);
@@ -6113,229 +5389,99 @@ describe("Orchestrator", () => {
       expect(profilesSeen).toEqual(["a", "a", "a"]);
       expect(events).not.toContain("route.profile.rotated");
       expect(events.filter((type) => type === "run.continuity")).toHaveLength(2);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   }, 20_000);
 
-  it("REGRESSION (final-review fix): the claude org-disabled incident — message-first prose — rotates STRUCTURALLY to a sibling subscription profile; answer.md never carries the prose", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-org-disabled-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: limited",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-a")}'`,
-        "  - profile_id: b",
-        "    harness_id: limited",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-b")}'`,
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    // Replay the COMMITTED incident fixture (live 2026-08-17, run-ea06645118d7):
-    // the entitlement prose arrives as a mid-stream ASSISTANT MESSAGE, again on
-    // the is_error result, then exit 1 — no api_retry frame, no typed
-    // rate_limit. Frames map onto the claude parser's pinned contract
-    // (harness-claude signals.test.ts): init → started; the assistant message
-    // KEEPS flowing as a `message` event (it is model output); the non-success
-    // result rides STATUS events (typed oauth_org_not_allowed + the prose as
-    // non_success_result, never a message); the shared runloop folds exit 1
-    // into a terminal error event.
-    const fixtureFrames = readFileSync(
-      fileURLToPath(
+  it.each([true, false])(
+    "rotates after Claude's message-first organization refusal and keeps only the sibling answer (usage: %s)",
+    async (includeUsage) => {
+      const repo = await initRepo();
+      // The incident starts as ordinary assistant prose. The failed result
+      // must not turn it into a final answer or suppress structural failover.
+      const frames = readFileSync(
         new URL(
           "../../harness-claude/fixtures/signals/org-disabled-subscription.jsonl",
           import.meta.url,
         ),
-      ),
-      "utf8",
-    )
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    const orgDisabledEvents = (sessionId: string): Array<Record<string, unknown>> => {
-      const ts = new Date().toISOString();
-      const out: Array<Record<string, unknown>> = [];
-      for (const frame of fixtureFrames) {
-        if (frame["type"] === "system") out.push({ type: "started", session_id: sessionId, ts });
-        if (frame["type"] === "assistant") {
-          const content = (frame["message"] as { content: Array<{ text?: string }> }).content;
-          out.push({ type: "message", session_id: sessionId, ts, text: content[0]?.text ?? "" });
-        }
-        if (frame["type"] === "result") {
-          const prose = String(frame["result"] ?? "");
-          out.push({
-            type: "status",
-            session_id: sessionId,
-            ts,
-            text: `entitlement: ${prose}`,
-            status: { kind: "api_retry", error_category: "oauth_org_not_allowed" },
-            payload: { entitlement_denied: true },
-          });
-          out.push({
-            type: "status",
-            session_id: sessionId,
-            ts,
-            text: prose,
-            payload: { non_success_result: true },
-          });
-        }
-      }
-      out.push({ type: "error", session_id: sessionId, ts, error: "claude exited with code 1" });
-      return out;
-    };
-    // Guard against fixture drift: the replay must still be the incident shape.
-    expect(fixtureFrames.some((f) => f["type"] === "assistant")).toBe(true);
-    try {
-      const profilesSeen: Array<string | null> = [];
-      const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "limited",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
-        async *run(spec) {
-          const ts = new Date().toISOString();
-          profilesSeen.push(spec.credential_profile?.profile_id ?? null);
-          if (profilesSeen.length === 1) {
-            for (const ev of orgDisabledEvents(spec.session_id)) yield ev as HarnessEvent;
+        "utf8",
+      )
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(frames.some((frame) => frame.type === "assistant")).toBe(true);
+      await withScopedConfigDir(async (configDir) => {
+        writeRotatingProfiles(configDir, "limited", ["a", "b"]);
+        const first: HarnessEvent[] = [];
+        const profilesSeen: Array<string | null> = [];
+        const adapter: HarnessAdapter = {
+          ...limited,
+          async *run(spec) {
+            const ts = new Date().toISOString();
+            profilesSeen.push(spec.credential_profile?.profile_id ?? null);
+            if (profilesSeen.length === 1) {
+              const parse = createClaudeParser();
+              for (const frame of frames) {
+                for (const event of parse(frame, spec.session_id) ?? []) {
+                  if (includeUsage || event.type !== "usage") yield event;
+                }
+              }
+              yield {
+                type: "error",
+                session_id: spec.session_id,
+                ts,
+                error: "claude exited with code 1",
+              };
+              yield { type: "completed", session_id: spec.session_id, ts };
+              return;
+            }
+            yield { type: "started", session_id: spec.session_id, ts };
+            writeFileSync(join(spec.cwd, "CHANGED.txt"), "made it\n");
+            yield { type: "message", session_id: spec.session_id, ts, text: "Implemented." };
             yield { type: "completed", session_id: spec.session_id, ts };
-            return;
-          }
-          yield { type: "started", session_id: spec.session_id, ts };
-          writeFileSync(join(spec.cwd, "CHANGED.txt"), "made it\n");
-          yield { type: "message", session_id: spec.session_id, ts, text: "Implemented." };
-          yield { type: "completed", session_id: spec.session_id, ts };
-        },
-      };
-      const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
-      const res = await new Orchestrator({
-        registry: new Map([["limited", adapter]]),
-        reviewers: [],
-      }).run({
-        repoRoot: repo,
-        prompt: "do it",
-        mode: "agent",
-        harnesses: ["limited"],
-        n: 1,
-        // UNPINNED (unified account model, D-U6: an explicit pin never
-        // rotates): the quota-aware pool deterministically selects "a" first
-        // (tie-break ascending), and the reactive lane owns the failover.
-        onEvent: (event) =>
-          events.push({ type: event.type, payload: event.payload as Record<string, unknown> }),
+          },
+        };
+        const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+        const res = await new Orchestrator({
+          registry: new Map([["limited", adapter]]),
+          reviewers: [],
+        }).run({
+          repoRoot: repo,
+          prompt: "do it",
+          mode: "agent",
+          harnesses: ["limited"],
+          n: 1,
+          onHarnessEvent(event) {
+            if (profilesSeen.length === 1) first.push(event);
+          },
+          onEvent: (event) =>
+            events.push({ type: event.type, payload: event.payload as Record<string, unknown> }),
+        });
+        const message = first.findIndex(
+          (e) => e.type === "message" && e.text?.includes("organization has disabled"),
+        );
+        expect(message).toBeGreaterThanOrEqual(0);
+        expect(first.findIndex((e) => e.type === "error")).toBeGreaterThan(message);
+        expect(first.some((e) => e.type === "message" && e.final)).toBe(false);
+        expect(first.some((e) => e.type === "usage")).toBe(includeUsage);
+        expect(first.some((e) => e.status?.error_category === "oauth_org_not_allowed")).toBe(true);
+        expect(legacyOutcome(res)).toBe("success");
+        expect(profilesSeen).toEqual(["a", "b"]);
+        const rotated = events.find((e) => e.type === "route.profile.rotated");
+        expect(rotated?.payload["reason"]).toBe("structural_pre_progress_failure");
+        const answer = readFileSync(join(res.runDir, "final", "answer.md"), "utf8");
+        expect(answer).toBe("Implemented.\n");
+        expect(answer).not.toContain("organization has disabled");
       });
-      // The incident class is CLOSED only when the sibling actually spawns:
-      // before this fix the mid-stream prose filled the assembly, the raw
-      // in-loop emptiness read "deliverable present", and the structural
-      // branch never fired.
-      expect(legacyOutcome(res)).not.toBe("failed");
-      expect(profilesSeen).toEqual(["a", "b"]);
-      const rotated = events.find((e) => e.type === "route.profile.rotated");
-      expect(rotated?.payload["reason"]).toBe("structural_pre_progress_failure");
-      const answer = readFileSync(join(res.runDir, "final", "answer.md"), "utf8");
-      expect(answer).toContain("Implemented.");
-      expect(answer).not.toContain("organization has disabled");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
+    },
+  );
 
   it("per-try markers (final-review fix): try-A progress never suppresses try-B's structural rotation", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-per-try-markers-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        // SUBSCRIPTION rows (unified account model): the quota-aware pool
-        // holds subscription kinds only — an api_key row is a paid route,
-        // never silently rotated — and pool tie-break starts on "a".
-        ...["a", "b", "c"].flatMap((id) => [
-          `  - profile_id: ${id}`,
-          "    harness_id: limited",
-          `    display_name: ${id.toUpperCase()}`,
-          "    credential_kind: config_dir_login",
-          `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", `limited-${id}`))}`,
-        ]),
-        "harnesses:",
-        "  limited:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["a", "b", "c"]);
       const profilesSeen: Array<string | null> = [];
       const adapter: HarnessAdapter = {
-        id: "limited",
-        async discover() {
-          return HarnessManifest.parse({
-            id: "limited",
-            display_name: "limited",
-            kind: "local_cli",
-            provider_family: "local",
-            capabilities: { implement: true },
-            access_profiles_supported: ["workspace_write"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: "limited",
-            status: "ok",
-            enabled_intents: ["implement"],
-          });
-        },
-        async probeCredentialProfile(profile) {
-          return {
-            profile_id: profile.profile_id,
-            harness_id: "limited",
-            availability: "available",
-            verification: "passed",
-            verification_source: "local_store",
-            detail: "fixture profile verified",
-            last_verified_at: new Date().toISOString(),
-          };
-        },
+        ...limited,
         async *run(spec) {
           const ts = new Date().toISOString();
           profilesSeen.push(spec.credential_profile?.profile_id ?? null);
@@ -6394,39 +5540,13 @@ describe("Orchestrator", () => {
       expect(
         events.filter((e) => e.type === "route.profile.rotated").map((e) => e.payload["reason"]),
       ).toEqual(["vendor_limit_rejected", "structural_pre_progress_failure"]);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("a typed limit whose vendor prose rides a STATUS event still rotates, and the prose never lands in answer.md (A3+A2)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-limit-prose-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: asker",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "asker-a"))}`,
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "asker-b"))}`,
-        "harnesses:",
-        "  asker:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "asker", ["a", "b"]);
       const profilesSeen: Array<string | null> = [];
       // The post-A3 adapter shape for a limit-killed run: the vendor prose is
       // a STATUS event (never a message), the limit is a TYPED rate_limit on
@@ -6479,39 +5599,13 @@ describe("Orchestrator", () => {
       const answer = readFileSync(join(res.runDir, "final", "answer.md"), "utf8");
       expect(answer).toContain("4");
       expect(answer).not.toContain("usage limit");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("rotates STRUCTURALLY in the READ-ONLY lane too (A2 lane parity)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-ro-structural-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: asker",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "asker-a"))}`,
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "asker-b"))}`,
-        "harnesses:",
-        "  asker:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "asker", ["a", "b"]);
       const profilesSeen: Array<string | null> = [];
       const asker = askAdapter("asker", function* (sessionId) {
         const ts = new Date().toISOString();
@@ -6546,64 +5640,19 @@ describe("Orchestrator", () => {
       expect(profilesSeen).toEqual(["a", "b"]);
       const rotated = events.find((e) => e.type === "route.profile.rotated");
       expect(rotated?.payload["reason"]).toBe("structural_pre_progress_failure");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
-
-  // A5: one config shape shared by the pool-exhausted terminal tests — a
-  // single rotate-policy profile, so any rotation-eligible failure exhausts
-  // the pool immediately.
-  const soloRotateConfig = (harness: string) =>
-    [
-      "credential_profiles:",
-      "  - profile_id: solo",
-      `    harness_id: ${harness}`,
-      "    display_name: Solo",
-      "    credential_kind: config_dir_login",
-      `    isolation_locator: ${JSON.stringify(join(tmpdir(), "claudexor-solo-locator", harness))}`,
-      "harnesses:",
-      `  ${harness}:`,
-      "    profile_policy:",
-      "      limit_action: rotate",
-      "",
-    ].join("\n");
 
   const A5_RESETS = "2099-01-01T00:00:00.000Z";
 
   /** Implement-capable adapter that hits a typed (or untyped) terminal limit
    * on EVERY spawn — a transient retry or a rotation would grow `spawns`. */
-  const limitedSoloAdapter = (spawns: Array<string | null>, typed: boolean): HarnessAdapter => ({
-    id: "limited",
-    async discover() {
-      return HarnessManifest.parse({
-        id: "limited",
-        display_name: "limited",
-        kind: "local_cli",
-        provider_family: "local",
-        capabilities: { implement: true },
-        access_profiles_supported: ["workspace_write"],
-      });
-    },
-    async doctor() {
-      return ConformanceReport.parse({
-        harness_id: "limited",
-        status: "ok",
-        enabled_intents: ["implement"],
-      });
-    },
-    async probeCredentialProfile(profile) {
-      return {
-        profile_id: profile.profile_id,
-        harness_id: "limited",
-        availability: "available",
-        verification: "passed",
-        verification_source: "local_store",
-        detail: "fixture profile verified",
-        last_verified_at: new Date().toISOString(),
-      };
-    },
+  const limitedSoloAdapter = (
+    spawns: Array<string | null>,
+    typed: boolean,
+    secondReset = A5_RESETS,
+  ): HarnessAdapter => ({
+    ...limited,
     async *run(spec) {
       const ts = new Date().toISOString();
       spawns.push(spec.credential_profile?.profile_id ?? null);
@@ -6616,7 +5665,10 @@ describe("Orchestrator", () => {
         ...(typed
           ? {
               status: { kind: "api_retry", error_category: "rate_limit" },
-              rate_limit: { resets_at: A5_RESETS, retry_delay_ms: 60_000 },
+              rate_limit: {
+                resets_at: spawns.length === 1 ? A5_RESETS : secondReset,
+                retry_delay_ms: 60_000,
+              },
             }
           : {}),
       };
@@ -6624,56 +5676,60 @@ describe("Orchestrator", () => {
     },
   });
 
-  it("a typed limit with an EXHAUSTED pool terminalizes TYPED before any transient retry (A5)", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-pool-exhausted-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(join(configDir, "config.yaml"), soloRotateConfig("limited"));
-    try {
-      const spawns: Array<string | null> = [];
-      const events: string[] = [];
-      const res = await new Orchestrator({
-        registry: new Map([["limited", limitedSoloAdapter(spawns, true)]]),
-        reviewers: [],
-      }).run({
-        repoRoot: repo,
-        prompt: "do it",
-        mode: "agent",
-        harnesses: ["limited"],
-        n: 1,
-        onEvent: (event) => events.push(event.type),
+  it.each(["rotate", "default"] as const)(
+    "exhausts a single subscription on a typed limit before any transient retries (policy: %s)",
+    async (policy) => {
+      const repo = await initRepo();
+      await withScopedConfigDir(async (configDir) => {
+        if (policy === "rotate") {
+          writeRotatingProfiles(configDir, "limited", ["solo"]);
+        } else {
+          // A6: omit the entire policy so default subscription rotation is exercised.
+          writeFileSync(
+            join(configDir, "config.yaml"),
+            JSON.stringify({
+              credential_profiles: loginProfiles(configDir, "limited", ["solo"]),
+            }),
+          );
+        }
+        const spawns: Array<string | null> = [];
+        const events: string[] = [];
+        const res = await new Orchestrator({
+          registry: new Map([["limited", limitedSoloAdapter(spawns, true)]]),
+          reviewers: [],
+        }).run({
+          repoRoot: repo,
+          prompt: "do it",
+          mode: "agent",
+          harnesses: ["limited"],
+          n: 1,
+          onEvent: (event) => events.push(event.type),
+        });
+        // The typed limit is retryable-transient by class — without the A5
+        // ordering the gate would burn maxRetries same-profile spawns on the
+        // subject the vendor just refused.
+        expect(spawns).toEqual(["solo"]);
+        expect(events).toContain("route.profile.rotation_exhausted");
+        expect(events).not.toContain("route.transient.retry_scheduled");
+        expect(events).not.toContain("route.transient.exhausted");
+        expect(legacyOutcome(res)).toBe("failed");
+        const failure = new ArtifactStore(repo).readYaml<Record<string, unknown>>(
+          join(res.runDir, "final", "failure.yaml"),
+        );
+        expect(failure).toMatchObject({
+          category: "harness_unavailable",
+          code: "credential_pool_exhausted",
+          // The stream's own typed reset is the subject's evidence in the fold.
+          resetsAt: A5_RESETS,
+        });
       });
-      // The typed limit is retryable-transient by class — without the A5
-      // ordering the gate would burn maxRetries same-profile spawns on the
-      // subject the vendor just refused.
-      expect(spawns).toEqual(["solo"]);
-      expect(events).toContain("route.profile.rotation_exhausted");
-      expect(events).not.toContain("route.transient.retry_scheduled");
-      expect(events).not.toContain("route.transient.exhausted");
-      expect(legacyOutcome(res)).toBe("failed");
-      const failure = new ArtifactStore(repo).readYaml<Record<string, unknown>>(
-        join(res.runDir, "final", "failure.yaml"),
-      );
-      expect(failure).toMatchObject({
-        category: "harness_unavailable",
-        code: "credential_pool_exhausted",
-        // The stream's own typed reset is the subject's evidence in the fold.
-        resetsAt: A5_RESETS,
-      });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
+    },
+  );
 
   it("a STRUCTURAL death over an EVIDENCE-FREE pool keeps its TRUE failure (evidence-gated terminal)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-pool-structural-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(join(configDir, "config.yaml"), soloRotateConfig("limited"));
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["solo"]);
       const spawns: Array<string | null> = [];
       const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
       const res = await new Orchestrator({
@@ -6703,19 +5759,13 @@ describe("Orchestrator", () => {
       // failure as a credential refusal. The true failure survives instead.
       expect(failure?.["code"]).not.toBe("credential_pool_exhausted");
       expect(String(failure?.["safeMessage"] ?? "")).toContain("untyped vendor refusal");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("a VANILLA user's untyped pre-progress death is never pool-coded (empty registry, auto default)", async () => {
     const repo = await initRepo();
     // NO config at all: empty profile registry, absent limit_action (= auto).
-    const configDir = reapMk(join(tmpdir(), "claudexor-pool-vanilla-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async () => {
       const spawns: Array<string | null> = [];
       const adapter = limitedSoloAdapter(spawns, false);
       // A subscription-shaped default route (native session available): the
@@ -6752,19 +5802,13 @@ describe("Orchestrator", () => {
       );
       expect(failure?.["code"]).not.toBe("credential_pool_exhausted");
       expect(String(failure?.["safeMessage"] ?? "")).toContain("untyped vendor refusal");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("the READ-ONLY lane's pool-exhausted terminal is typed too (A5 lane parity)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-ro-pool-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(join(configDir, "config.yaml"), soloRotateConfig("asker"));
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "asker", ["solo"]);
       const profilesSeen: Array<string | null> = [];
       const asker = askAdapter("asker", function* (sessionId) {
         const ts = new Date().toISOString();
@@ -6803,22 +5847,17 @@ describe("Orchestrator", () => {
         code: "credential_pool_exhausted",
         resetsAt: A5_RESETS,
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("the CONVERGENCE last-result terminal lifts the typed pool refusal (A5)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-conv-pool-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(join(configDir, "config.yaml"), soloRotateConfig("limited"));
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "limited", ["solo"]);
+      const lastReset = "2099-02-01T00:00:00.000Z";
       const spawns: Array<string | null> = [];
       const res = await new Orchestrator({
-        registry: new Map([["limited", limitedSoloAdapter(spawns, true)]]),
+        registry: new Map([["limited", limitedSoloAdapter(spawns, true, lastReset)]]),
         reviewers: reviewers(),
       }).run({
         repoRoot: repo,
@@ -6836,115 +5875,18 @@ describe("Orchestrator", () => {
       expect(failure).toMatchObject({
         category: "harness_unavailable",
         code: "credential_pool_exhausted",
-        resetsAt: A5_RESETS,
+        resetsAt: lastReset,
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
-
-  it("A6 auto default: with NO profile_policy configured, a SUBSCRIPTION subject rotates and the A5 pool terminal is reachable by default users", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-auto-default-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    // The config has NO harnesses/profile_policy section at all — the stored
-    // default is `auto` — and the pinned subject is a subscription
-    // (config_dir_login) identity, so auto resolves to rotate.
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: solo",
-        "    harness_id: limited",
-        "    display_name: Solo",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: ${JSON.stringify(join(configDir, "profiles", "limited-solo"))}`,
-        "",
-      ].join("\n"),
-    );
-    try {
-      const spawns: Array<string | null> = [];
-      const events: string[] = [];
-      const res = await new Orchestrator({
-        registry: new Map([["limited", limitedSoloAdapter(spawns, true)]]),
-        reviewers: [],
-      }).run({
-        repoRoot: repo,
-        prompt: "do it",
-        mode: "agent",
-        harnesses: ["limited"],
-        n: 1,
-        onEvent: (event) => events.push(event.type),
-      });
-      // Rotation engaged WITHOUT any configuration: the typed limit on the
-      // solo subscription pool terminalizes typed instead of burning
-      // same-profile transient retries — the default-user path.
-      expect(spawns).toEqual(["solo"]);
-      expect(events).toContain("route.profile.rotation_exhausted");
-      expect(events).not.toContain("route.transient.retry_scheduled");
-      expect(events).not.toContain("route.transient.exhausted");
-      expect(legacyOutcome(res)).toBe("failed");
-      const failure = new ArtifactStore(repo).readYaml<Record<string, unknown>>(
-        join(res.runDir, "final", "failure.yaml"),
-      );
-      expect(failure).toMatchObject({
-        category: "harness_unavailable",
-        code: "credential_pool_exhausted",
-        resetsAt: A5_RESETS,
-      });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("the unpinned pool skips exhausted and unready rows and spawns the best ready sibling; a PIN refuses typed (D-U1/D-U6)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-rotate-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: asker",
-        "    display_name: A",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-a")}'`,
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-b")}'`,
-        "  - profile_id: c",
-        "    harness_id: asker",
-        "    display_name: C",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-c")}'`,
-        "  - profile_id: d",
-        "    harness_id: asker",
-        "    display_name: D",
-        "    credential_kind: config_dir_login",
-        `    isolation_locator: '${join(configDir, "profile-d")}'`,
-        "harnesses:",
-        "  asker:",
-        "    profile_policy:",
-        "      limit_action: rotate",
-        "",
-      ].join("\n"),
-    );
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeRotatingProfiles(configDir, "asker", ["a", "b", "c", "d"]);
       const seen: string[] = [];
       const probedProfiles: string[] = [];
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
+      const asker = answeringAdapter();
       asker.probeCredentialProfile = async (profile) => {
         probedProfiles.push(profile.profile_id);
         return {
@@ -7029,47 +5971,31 @@ describe("Orchestrator", () => {
       expect(seen).toEqual([]);
       expect(pinnedEvents).toContain("route.profile.headroom_exceeded");
       expect(pinnedEvents).not.toContain("route.profile.rotated");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
-  it("limit_action fail REFUSES a fresh headroom breach before spawn (W5.4 + release wave)", async () => {
+  it("refuses a pinned API key with a spent window before dispatch (W5.4)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-nofail-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: a",
-        "    harness_id: asker",
-        "    display_name: A",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:a'",
-        "  - profile_id: b",
-        "    harness_id: asker",
-        "    display_name: B",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:b'",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const seen: string[] = [];
-      const asker = askAdapter("asker", function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "4" };
-        yield { type: "completed", session_id: sessionId, ts };
-      });
-      const askerRun = asker.run.bind(asker);
-      asker.run = (spec) => {
-        seen.push(spec.credential_profile?.profile_id ?? "(none)");
-        return askerRun(spec);
-      };
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        [
+          "credential_profiles:",
+          "  - profile_id: a",
+          "    harness_id: asker",
+          "    display_name: A",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:a'",
+          "  - profile_id: b",
+          "    harness_id: asker",
+          "    display_name: B",
+          "    credential_kind: api_key",
+          "    secret_ref: 'openai:b'",
+          "",
+        ].join("\n"),
+      );
+      const asker = answeringAdapter();
+      const calls = vi.spyOn(asker, "run");
       const events: string[] = [];
       const res = await new Orchestrator({
         registry: new Map([["asker", asker]]),
@@ -7105,25 +6031,25 @@ describe("Orchestrator", () => {
         credentialProfileId: "a",
         onEvent: (event) => events.push(event.type),
       });
-      // The default threshold refuses a fresh, fully spent window before
-      // spawn with typed evidence; no adapter ever launches.
       expect(legacyOutcome(res)).toBe("failed");
-      expect(seen).toEqual([]);
+      expect(calls).not.toHaveBeenCalled();
+      expect(
+        new ArtifactStore(repo).readYaml(join(res.runDir, "final/failure.yaml")),
+      ).toMatchObject({
+        phase: "routing",
+        code: "subscription_window_exhausted",
+        resetsAt: null,
+        quotaRefusal: { basis: "provider_window", constraintId: "five_hour" },
+      });
       expect(events).toContain("route.profile.headroom_exceeded");
       expect(events).not.toContain("route.profile.rotated");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("admits a native-default Claude route when only Fable's scoped quota is exhausted", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-native-default-model-quota-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(join(configDir, "config.yaml"), "version: 1\n");
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(join(configDir, "config.yaml"), "version: 1\n");
       const seenModels: Array<string | null> = [];
       const asker = nativeAskAdapter("asker", (spec) => seenModels.push(spec.model_hint ?? null));
       const result = await new Orchestrator({
@@ -7161,10 +6087,7 @@ describe("Orchestrator", () => {
       });
       expect(legacyOutcome(result)).toBe("success");
       expect(seenModels).toEqual([null]);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it.each([
@@ -7174,26 +6097,23 @@ describe("Orchestrator", () => {
     "an unpinned run routes to the ready pool row regardless of limit_action=$action (unified model: the saturated legacy default subject is not a row)",
     async ({ action, expectedProfile, expectedStarts }) => {
       const repo = await initRepo();
-      const configDir = reapMk(join(tmpdir(), `claudexor-default-${action}-quota-`));
-      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-      writeFileSync(
-        join(configDir, "config.yaml"),
-        [
-          "credential_profiles:",
-          "  - profile_id: release-sol",
-          "    harness_id: asker",
-          "    display_name: Release Sol",
-          "    credential_kind: config_dir_login",
-          `    isolation_locator: '${join(configDir, "release-sol")}'`,
-          "harnesses:",
-          "  asker:",
-          "    profile_policy:",
-          `      limit_action: ${action}`,
-          "",
-        ].join("\n"),
-      );
-      try {
+      await withScopedConfigDir(async (configDir) => {
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          [
+            "credential_profiles:",
+            "  - profile_id: release-sol",
+            "    harness_id: asker",
+            "    display_name: Release Sol",
+            "    credential_kind: config_dir_login",
+            `    isolation_locator: '${join(configDir, "release-sol")}'`,
+            "harnesses:",
+            "  asker:",
+            "    profile_policy:",
+            `      limit_action: ${action}`,
+            "",
+          ].join("\n"),
+        );
         const profilesSeen: Array<string | null> = [];
         const events: string[] = [];
         const asker = nativeAskAdapter("asker", (spec) =>
@@ -7240,10 +6160,7 @@ describe("Orchestrator", () => {
         expect(profilesSeen).toEqual([expectedProfile]);
         expect(events).toContain("route.account.pool_selected");
         expect(events).not.toContain("route.profile.rotated");
-      } finally {
-        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-      }
+      });
     },
   );
 
@@ -7291,24 +6208,21 @@ describe("Orchestrator", () => {
     ];
     for (const testCase of cases) {
       const repo = await initRepo();
-      const configDir = reapMk(join(tmpdir(), "claudexor-convergence-quota-"));
-      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-      writeFileSync(
-        join(configDir, "config.yaml"),
-        testCase.profile
-          ? [
-              "credential_profiles:",
-              "  - profile_id: alt",
-              "    harness_id: worker",
-              "    display_name: Alt",
-              "    credential_kind: config_dir_login",
-              `    isolation_locator: '${join(configDir, "alt")}'`,
-              "",
-            ].join("\n")
-          : "version: 1\n",
-      );
-      try {
+      await withScopedConfigDir(async (configDir) => {
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          testCase.profile
+            ? [
+                "credential_profiles:",
+                "  - profile_id: alt",
+                "    harness_id: worker",
+                "    display_name: Alt",
+                "    credential_kind: config_dir_login",
+                `    isolation_locator: '${join(configDir, "alt")}'`,
+                "",
+              ].join("\n")
+            : "version: 1\n",
+        );
         let starts = 0;
         const worker: HarnessAdapter = {
           id: "worker",
@@ -7429,10 +6343,7 @@ describe("Orchestrator", () => {
           ...(testCase.profile ? { credentialProfileId: "alt" } : {}),
         });
         expect(starts, `${testCase.name}: ${result.summary}`).toBe(testCase.expectedStarts);
-      } finally {
-        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-      }
+      });
     }
   }, 30000);
 
@@ -7444,26 +6355,23 @@ describe("Orchestrator", () => {
     "Ask honors model routing with $strictModel and scoped refusal $blockFallback",
     async ({ strictModel, blockFallback }) => {
       const repo = await initRepo();
-      const configDir = reapMk(join(tmpdir(), "claudexor-fallback-model-quota-"));
-      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-      writeFileSync(
-        join(configDir, "config.yaml"),
-        [
-          "credential_profiles:",
-          "  - profile_id: work",
-          "    harness_id: asker",
-          "    display_name: Work",
-          "    credential_kind: api_key",
-          "    secret_ref: 'openai:work'",
-          "harnesses:",
-          "  asker:",
-          "    default_model: claude-opus-5",
-          "    fallback_model: claude-fable-5",
-          "",
-        ].join("\n"),
-      );
-      try {
+      await withScopedConfigDir(async (configDir) => {
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          [
+            "credential_profiles:",
+            "  - profile_id: work",
+            "    harness_id: asker",
+            "    display_name: Work",
+            "    credential_kind: api_key",
+            "    secret_ref: 'openai:work'",
+            "harnesses:",
+            "  asker:",
+            "    default_model: claude-opus-5",
+            "    fallback_model: claude-fable-5",
+            "",
+          ].join("\n"),
+        );
         const seenModels: Array<string | null> = [];
         const asker = askAdapter("asker", function* () {});
         asker.discover = async () =>
@@ -7558,10 +6466,7 @@ describe("Orchestrator", () => {
         ).toEqual(["claude-opus-5", ...(didFallback ? ["claude-fable-5"] : [])]);
         if (blockFallback) expect(eventTypes).toContain("route.profile.headroom_exceeded");
         if (strictModel) expect(eventTypes).not.toContain("route.fallback.started");
-      } finally {
-        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-      }
+      });
     },
   );
 
@@ -7569,160 +6474,151 @@ describe("Orchestrator", () => {
     "Agent uses budget downgrade only without strict routing (%s)",
     async (strictModel) => {
       const repo = await initRepo();
-      const configDir = reapMk(join(tmpdir(), "claudexor-downgrade-model-quota-"));
-      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
+      await withScopedConfigDir(async (configDir) => {
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          [
+            "credential_profiles:",
+            "  - profile_id: work",
+            "    harness_id: worker",
+            "    display_name: Work",
+            "    credential_kind: api_key",
+            "    secret_ref: 'openai:work'",
+            "harnesses:",
+            "  worker:",
+            "    default_model: claude-opus-5",
+            "    fallback_model: claude-fable-5",
+            "",
+          ].join("\n"),
+        );
+        const authority = new DelegationBudgetAuthority();
+        const parentRunId = "run-parent-model-downgrade";
+        const admissionId = "job-child-model-downgrade";
+        const parentLedger = new BudgetLedger({ kind: "finite", maxUsd: 0.0555 });
+        authority.registerParent(parentRunId, parentLedger);
+        authority.noteChildAccepted(parentRunId, admissionId);
+        try {
+          const seenModels: Array<string | null> = [];
+          const worker: HarnessAdapter = {
+            id: "worker",
+            async discover() {
+              return HarnessManifest.parse({
+                id: "worker",
+                display_name: "worker",
+                kind: "local_cli",
+                provider_family: "anthropic",
+                capabilities: {
+                  implement: true,
+                  known_models: ["claude-opus-5", "claude-fable-5"],
+                },
+                access_profiles_supported: ["workspace_write"],
+              });
+            },
+            async doctor() {
+              return ConformanceReport.parse({
+                harness_id: "worker",
+                status: "ok",
+                enabled_intents: ["implement"],
+              });
+            },
+            async probeCredentialProfile(profile) {
+              return {
+                profile_id: profile.profile_id,
+                harness_id: "worker",
+                availability: "available",
+                verification: "passed",
+                verification_source: "local_store",
+                detail: "fixture profile verified",
+                last_verified_at: new Date().toISOString(),
+              };
+            },
+            async *run(spec) {
+              seenModels.push(spec.model_hint ?? null);
+              const ts = new Date().toISOString();
+              yield { type: "started", session_id: spec.session_id, ts };
+              writeFileSync(join(spec.cwd, "UNEXPECTED.txt"), "fallback should not run\n");
+              yield { type: "completed", session_id: spec.session_id, ts };
+            },
+          };
+          const eventTypes: string[] = [];
+          const result = await new Orchestrator({
+            registry: new Map([["worker", worker]]),
+            reviewers: [],
+            delegationBudgetAuthority: authority,
+            quotaSnapshots: () => [
+              {
+                subject: {
+                  harness: "worker",
+                  credential_route: "managed_api_key",
+                  plan_label: null,
+                  subject_id: "work",
+                },
+                constraints: [
+                  {
+                    id: "weekly_scoped:Fable",
+                    label: "7 day (Fable)",
+                    applies_to_models: ["fable", "claude-fable-5", "best"],
+                    used_ratio: 1,
+                    window_seconds: 7 * 24 * 60 * 60,
+                    resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+                    cooldown_until: null,
+                  },
+                ],
+                source: "claude_oauth_usage",
+                observed_at: new Date().toISOString(),
+                freshness: "fresh",
+              },
+            ],
+          }).run({
+            repoRoot: repo,
+            prompt: "make one change",
+            mode: "agent",
+            harnesses: ["worker"],
+            models: { worker: "claude-opus-5" },
+            strictModel,
+            credentialProfileId: "work",
+            runId: "run-child-model-downgrade",
+            delegatedFromRunId: parentRunId,
+            delegationAdmissionId: admissionId,
+            onEvent: (event) => eventTypes.push(event.type),
+          });
+          if (strictModel) {
+            expect(seenModels).toEqual(["claude-opus-5"]);
+            expect(eventTypes).not.toContain("route.profile.headroom_exceeded");
+          } else {
+            expect(result.lifecycle).toBe("failed");
+            expect(seenModels).toEqual([]);
+            expect(eventTypes).toContain("route.profile.headroom_exceeded");
+          }
+        } finally {
+          authority.beginParentClose(parentRunId);
+          await authority.waitForChildren(parentRunId, 100);
+        }
+      });
+    },
+  );
+
+  it("the agent routing refusal for a pinned spent window keeps its code and reset time", async () => {
+    const repo = await initRepo();
+    // A future reset: an elapsed window is not evidence at the decision (#457).
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    await withScopedConfigDir(async (configDir) => {
       writeFileSync(
         join(configDir, "config.yaml"),
         [
           "credential_profiles:",
-          "  - profile_id: work",
-          "    harness_id: worker",
-          "    display_name: Work",
+          "  - profile_id: spent",
+          "    harness_id: impl",
+          "    display_name: Spent",
           "    credential_kind: api_key",
-          "    secret_ref: 'openai:work'",
-          "harnesses:",
-          "  worker:",
-          "    default_model: claude-opus-5",
-          "    fallback_model: claude-fable-5",
+          "    secret_ref: 'openai:spent'",
           "",
         ].join("\n"),
       );
-      const authority = new DelegationBudgetAuthority();
-      const parentRunId = "run-parent-model-downgrade";
-      const admissionId = "job-child-model-downgrade";
-      const parentLedger = new BudgetLedger({ kind: "finite", maxUsd: 0.0555 });
-      authority.registerParent(parentRunId, parentLedger);
-      authority.noteChildAccepted(parentRunId, admissionId);
-      try {
-        const seenModels: Array<string | null> = [];
-        const worker: HarnessAdapter = {
-          id: "worker",
-          async discover() {
-            return HarnessManifest.parse({
-              id: "worker",
-              display_name: "worker",
-              kind: "local_cli",
-              provider_family: "anthropic",
-              capabilities: {
-                implement: true,
-                known_models: ["claude-opus-5", "claude-fable-5"],
-              },
-              access_profiles_supported: ["workspace_write"],
-            });
-          },
-          async doctor() {
-            return ConformanceReport.parse({
-              harness_id: "worker",
-              status: "ok",
-              enabled_intents: ["implement"],
-            });
-          },
-          async probeCredentialProfile(profile) {
-            return {
-              profile_id: profile.profile_id,
-              harness_id: "worker",
-              availability: "available",
-              verification: "passed",
-              verification_source: "local_store",
-              detail: "fixture profile verified",
-              last_verified_at: new Date().toISOString(),
-            };
-          },
-          async *run(spec) {
-            seenModels.push(spec.model_hint ?? null);
-            const ts = new Date().toISOString();
-            yield { type: "started", session_id: spec.session_id, ts };
-            writeFileSync(join(spec.cwd, "UNEXPECTED.txt"), "fallback should not run\n");
-            yield { type: "completed", session_id: spec.session_id, ts };
-          },
-        };
-        const eventTypes: string[] = [];
-        const result = await new Orchestrator({
-          registry: new Map([["worker", worker]]),
-          reviewers: [],
-          delegationBudgetAuthority: authority,
-          quotaSnapshots: () => [
-            {
-              subject: {
-                harness: "worker",
-                credential_route: "managed_api_key",
-                plan_label: null,
-                subject_id: "work",
-              },
-              constraints: [
-                {
-                  id: "weekly_scoped:Fable",
-                  label: "7 day (Fable)",
-                  applies_to_models: ["fable", "claude-fable-5", "best"],
-                  used_ratio: 1,
-                  window_seconds: 7 * 24 * 60 * 60,
-                  resets_at: new Date(Date.now() + 3_600_000).toISOString(),
-                  cooldown_until: null,
-                },
-              ],
-              source: "claude_oauth_usage",
-              observed_at: new Date().toISOString(),
-              freshness: "fresh",
-            },
-          ],
-        }).run({
-          repoRoot: repo,
-          prompt: "make one change",
-          mode: "agent",
-          harnesses: ["worker"],
-          models: { worker: "claude-opus-5" },
-          strictModel,
-          credentialProfileId: "work",
-          runId: "run-child-model-downgrade",
-          delegatedFromRunId: parentRunId,
-          delegationAdmissionId: admissionId,
-          onEvent: (event) => eventTypes.push(event.type),
-        });
-        if (strictModel) {
-          expect(seenModels).toEqual(["claude-opus-5"]);
-          expect(eventTypes).not.toContain("route.profile.headroom_exceeded");
-        } else {
-          expect(result.lifecycle).toBe("failed");
-          expect(seenModels).toEqual([]);
-          expect(eventTypes).toContain("route.profile.headroom_exceeded");
-        }
-      } finally {
-        authority.beginParentClose(parentRunId);
-        await authority.waitForChildren(parentRunId, 100);
-        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-      }
-    },
-  );
-
-  it("an agent run's spent subscription window reaches failure.yaml as a typed code + reset time", async () => {
-    // The mutating (agent) path never reaches the run terminal by throwing: the
-    // per-slot catch turns the refusal into an attempt error string, and the run
-    // ends through the no-working-candidates terminal. Without the candidate
-    // carrying its typed refusal, a host would be left parsing prose for the
-    // one thing it needs — when to come back.
-    const repo = await initRepo();
-    // A future reset: an elapsed window is not evidence at the decision (#457).
-    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
-    const configDir = reapMk(join(tmpdir(), "claudexor-agent-window-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      [
-        "credential_profiles:",
-        "  - profile_id: spent",
-        "    harness_id: impl",
-        "    display_name: Spent",
-        "    credential_kind: api_key",
-        "    secret_ref: 'openai:spent'",
-        "",
-      ].join("\n"),
-    );
-    try {
+      const impl = diffImplementer("impl");
+      const run = vi.spyOn(impl, "run");
       const res = await new Orchestrator({
-        registry: new Map<string, HarnessAdapter>([["impl", diffImplementer("impl")]]),
+        registry: new Map([[impl.id, impl]]),
         reviewers: reviewers(),
         quotaSnapshots: () => [
           {
@@ -7757,41 +6653,17 @@ describe("Orchestrator", () => {
       });
 
       expect(legacyOutcome(res)).toBe("failed");
+      expect(run).not.toHaveBeenCalled();
       const failure = new ArtifactStore(repo).readYaml<Record<string, unknown>>(
         join(res.runDir, "final", "failure.yaml"),
       );
       expect(failure).toMatchObject({
+        phase: "routing",
         category: "harness_unavailable",
         code: "subscription_window_exhausted",
         resetsAt,
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
-  });
-
-  it("an unknown explicit credential profile refuses before any adapter launches (INV-135)", async () => {
-    const repo = await initRepo();
-    let launches = 0;
-    const asker = askAdapter("asker", function* (sessionId) {
-      launches += 1;
-      const ts = new Date().toISOString();
-      yield { type: "started", session_id: sessionId, ts };
-      yield { type: "completed", session_id: sessionId, ts };
     });
-    const res = await new Orchestrator({
-      registry: new Map([["asker", asker]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "2+2?",
-      mode: "ask",
-      harnesses: ["asker"],
-      credentialProfileId: "ghost",
-    });
-    expect(legacyOutcome(res)).toBe("failed");
-    expect(launches).toBe(0);
   });
 
   it("readonly routing probes readiness in the SAME scoped env its run spawns with (W3.3)", async () => {
@@ -8130,9 +7002,17 @@ describe("Orchestrator", () => {
     expect(readFileSync(join(res.runDir, "final", "answer.md"), "utf8")).toContain(
       "Recovered and finished.",
     );
-    expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toContain(
-      "unrecovered_tool_errors: 0",
-    );
+    const telemetry = readRunTelemetry(repo, res);
+    expect(telemetry.attempts).toMatchObject([
+      {
+        harness_id: "recovers",
+        unrecovered_tool_errors: 0,
+        tool_errors_total: 1,
+        tool_errors: [
+          { tool: "Bash", tool_use_id: "t1", summary: "2 tests failed", recovered: true },
+        ],
+      },
+    ]);
   });
 
   it("keeps a readonly answer with an unrecovered non-web tool warning usable", async () => {
@@ -8219,34 +7099,86 @@ describe("Orchestrator", () => {
     }
   });
 
-  it("FinalVerifier: a winner whose gates fail on a FRESH verify tree is blocked, not shipped", async () => {
-    const repo = await initRepo();
-    // fake-implement writes IMPLEMENTED.md into its worktree -> real patch.
-    // The gate greps the file CONTENT on the verify tree: it passes only if
-    // the patch actually applied there (proves the fresh-tree mechanics),
-    // and we then flip expectations with an impossible gate.
-    const orchGreen = new Orchestrator({
-      registry: new Map([
-        ["a", diffImplementer("a", "local")],
-        ["b", diffImplementer("b", "openai")],
-      ]),
-      reviewers: reviewers(),
-    });
-    const green = await orchGreen.run({
-      repoRoot: repo,
-      prompt: "implement",
-      mode: "agent",
-      harnesses: ["a", "b"],
-      n: 2,
-      tests: [shellGate("test -f CHANGED.txt")],
-    });
-    expect(["success", "ungated"]).toContain(legacyOutcome(green));
-    const greenDecision = readFileSync(join(green.runDir, "arbitration", "decision.yaml"), "utf8");
-    expect(greenDecision).toContain("final_verify");
-    expect(greenDecision).toContain("applied_cleanly: true");
-    expect(greenDecision).toContain("gates_passed: true");
+  async function raceRegistry(repo: string, markCandidateTrees = false) {
+    const registry = new Map([
+      ["a", diffImplementer("a", "local")],
+      ["b", diffImplementer("b", "openai")],
+    ]);
+    if (markCandidateTrees) {
+      writeFileSync(join(repo, ".gitignore"), "scratch-ok\n");
+      await commitFixture(repo, ".gitignore", "ignore candidate scratch");
+      for (const adapter of registry.values()) {
+        const run = adapter.run.bind(adapter);
+        adapter.run = async function* (spec) {
+          // A fresh verification tree can only receive the patch.
+          writeFileSync(join(spec.cwd, "scratch-ok"), "present");
+          yield* run(spec);
+        };
+      }
+    }
+    return registry;
+  }
 
-    // Direct verdict coverage on the same repo (private method, cast):
+  it.each([false, true])(
+    "FinalVerifier: the winning patch must pass its gates in a fresh tree (needs candidate scratch: %s)",
+    async (needsScratch) => {
+      const repo = await initRepo();
+      const res = await new Orchestrator({
+        registry: await raceRegistry(repo, needsScratch),
+        reviewers: reviewers(),
+      }).run({
+        repoRoot: repo,
+        prompt: "implement",
+        mode: "agent",
+        harnesses: ["a", "b"],
+        n: 2,
+        tests: [
+          shellGate(
+            needsScratch ? "test -f CHANGED.txt && test -f scratch-ok" : "test -f CHANGED.txt",
+          ),
+        ],
+      });
+      const events = readRunEvents(res.runDir);
+      const gates = events.filter((e) => e.type === "gate.completed").map((e) => e.payload);
+      expect(
+        gates
+          .filter((g) => g.passed && g.attempt_id !== "final-verify")
+          .map((g) => g.attempt_id)
+          .sort(),
+      ).toEqual(["a01", "a02"]);
+      expect(gates.at(-1)).toMatchObject({ attempt_id: "final-verify", passed: !needsScratch });
+      const store = new ArtifactStore(repo);
+      const decision = store.readYaml<DecisionRecord>(
+        join(res.runDir, "arbitration/decision.yaml"),
+      );
+      expect(decision?.final_verify).toMatchObject({
+        attempted: true,
+        applied_cleanly: true,
+        gates_passed: !needsScratch,
+      });
+      expect(res.lifecycle).toBe("succeeded");
+      expect(res.facts).toMatchObject({
+        lifecycle: "succeeded",
+        review: "approved",
+        checks: needsScratch ? "failed" : "passed",
+        reason: needsScratch ? "checks_failed" : null,
+      });
+      expect(events.at(-1)?.type).toBe(needsScratch ? "run.blocked" : "run.completed");
+      const facts = readRunFacts(repo, res);
+      expect(facts.gates.receipt_attempt_id).toBe("final-verify");
+      expect(facts.apply.eligibility?.eligible).toBe(!needsScratch);
+      if (needsScratch) {
+        expect(events.at(-1)?.payload.phase).toBe("verification");
+        expect(store.readYaml(join(res.runDir, "final/failure.yaml"))).toMatchObject({
+          phase: "verification",
+        });
+        expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
+      }
+    },
+  );
+
+  it("FinalVerifier: distinguishes failed gates, patch conflict, missing base and checkout failure", async () => {
+    const repo = await initRepo();
     const { finalVerifyPatch } = await import("@claudexor/delivery");
     const noopVerifyLog = { emit: () => undefined };
     const baseSha = execFileSync("git", ["rev-parse", "HEAD"], {
@@ -8301,12 +7233,25 @@ describe("Orchestrator", () => {
     expect(noBase.applied_cleanly).toBeNull();
     const { finalVerifyBlocks } = await import("@claudexor/delivery");
     expect(finalVerifyBlocks(noBase)).toBe(true);
+
+    // A nonempty SHA also exercises the failed checkout path.
+    const rec = await finalVerifyPatch(
+      repo,
+      { baseSha: "0000000000000000000000000000000000000000", diff: "diff --git a/x b/x\n" },
+      [],
+      { emit: () => undefined },
+    );
+    // worktreeAdd cannot check out a nonexistent sha -> the verifier ERRORED.
+    expect(rec).toMatchObject({ attempted: true, applied_cleanly: null });
+    expect(rec.reason).toBeTruthy();
+    expect(finalVerifyBlocks(rec)).toBe(true);
   });
 
   it("inactivity watchdog: a wedged harness stream ends as a typed failure, never a forever-running run (INV-116)", async () => {
     const repo = await initRepo();
     // One event, then silence with no exit: only the abort the watchdog
     // fires can end this stream (mirrors a wedged vendor CLI).
+    let aborted = false;
     const hangingAdapter: HarnessAdapter = {
       ...askAdapter("wedged", function* () {
         /* unused */
@@ -8318,6 +7263,7 @@ describe("Orchestrator", () => {
           if (abort?.aborted) return resolve();
           abort?.addEventListener("abort", () => resolve(), { once: true });
         });
+        aborted = abort?.aborted === true;
       },
     };
     const prev = process.env["CLAUDEXOR_HARNESS_INACTIVITY_TIMEOUT_MS"];
@@ -8337,154 +7283,108 @@ describe("Orchestrator", () => {
       expect(Date.now() - started).toBeLessThan(10_000);
       expect(legacyOutcome(res)).toBe("failed");
       expect(res.summary).toContain("inactivity watchdog");
-      const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-      expect(events).toContain('"run.failed"');
+      expect(aborted).toBe(true);
+      const telemetry = readRunTelemetry(repo, res);
+      expect(telemetry.attempts).toMatchObject([
+        {
+          harness_id: "wedged",
+          transient_failures: [{ kind: "timeout", category: "timeout", retryable: false }],
+        },
+      ]);
+      expect(readRunEvents(res.runDir).at(-1)?.type).toBe("run.failed");
     } finally {
       if (prev === undefined) delete process.env["CLAUDEXOR_HARNESS_INACTIVITY_TIMEOUT_MS"];
       else process.env["CLAUDEXOR_HARNESS_INACTIVITY_TIMEOUT_MS"] = prev;
     }
   });
 
-  it("terminal net: a throw escaping an ANNOUNCED strategy still ends the run with failure.yaml + run.failed", async () => {
+  it("settles every announced run once on failure, cancellation and normal return (QA-034)", async () => {
     const repo = await initRepo();
-    const { guardAnnouncedRun } = await import("./runTerminals.js");
-    const guard = guardAnnouncedRun as unknown as (
-      signal: AbortSignal | undefined,
-      body: (announce: (a: unknown) => void) => Promise<unknown>,
-    ) => Promise<OrchestratorResult>;
-    const { ArtifactStore } = await import("@claudexor/artifact-store");
-    const { EventLog } = await import("@claudexor/event-log");
-
-    // Pre-announce throws keep the loud-request contract (no run dir → rethrow).
-    await expect(
-      guard(undefined, async () => {
-        throw new Error("pre-announce boom");
-      }),
-    ).rejects.toThrow("pre-announce boom");
-
-    // Post-announce throws stamp terminal artifacts instead of orphaning the run.
     const store = new ArtifactStore(repo);
-    const runId = "run-netted";
-    const paths = store.createRun(runId);
-    const log = new EventLog(paths.eventsPath, runId, "task-netted");
-    const res = await guard(undefined, async (announce) => {
-      log.emit("run.created", { mode: "agent", prompt: "x" });
-      announce({ log, store, paths, runId, taskId: "task-netted", mode: "agent", phase: "race" });
-      throw new Error("escaped mid-strategy");
-    });
-    expect(legacyOutcome(res)).toBe("failed");
-    expect(res.summary).toContain("escaped mid-strategy");
-    const events = readFileSync(paths.eventsPath, "utf8");
-    expect(events).toContain("run.failed");
-    expect(readFileSync(join(paths.root, "final", "failure.yaml"), "utf8")).toContain(
-      "escaped mid-strategy",
-    );
-
-    // An abort mid-strategy is a CANCELLED terminal, not an internal failure.
-    const ctrl = new AbortController();
-    ctrl.abort();
-    const paths2 = store.createRun("run-net-cancel");
-    const log2 = new EventLog(paths2.eventsPath, "run-net-cancel", "task-nc");
-    const res2 = await guard(ctrl.signal, async (announce) => {
-      log2.emit("run.created", { mode: "agent", prompt: "x" });
-      announce({
-        log: log2,
-        store,
-        paths: paths2,
-        runId: "run-net-cancel",
-        taskId: "task-nc",
-        mode: "agent",
-        phase: "race",
-      });
-      throw new Error("abort surfaced as throw");
-    });
-    expect(res2.lifecycle).toBe("cancelled");
-    expect(readFileSync(paths2.eventsPath, "utf8")).toContain('"lifecycle":"cancelled"');
-  });
-
-  it("terminalization hook fires with the runId on EVERY announced terminal, never pre-announce (QA-034 map leak)", async () => {
-    const repo = await initRepo();
     const { guardAnnouncedRun } = await import("./runTerminals.js");
-    const guard = guardAnnouncedRun as unknown as (
-      signal: AbortSignal | undefined,
-      body: (announce: (a: unknown) => void) => Promise<unknown>,
-      beforeTerminal?: (context: unknown) => void | Promise<void>,
-      onSettled?: (runId: string) => void,
-    ) => Promise<OrchestratorResult>;
-    const { ArtifactStore } = await import("@claudexor/artifact-store");
-    const { EventLog } = await import("@claudexor/event-log");
-    const store = new ArtifactStore(repo);
-
-    // Pre-announce throw: no runId was ever assigned, so the hook must NOT fire
-    // (there is nothing to release; the caller gets the loud error).
     const settled: string[] = [];
+    const onSettled = (id: string) => {
+      settled.push(id);
+    };
+    const context = (runId: string, taskId: string) => {
+      const paths = store.createRun(runId);
+      const log = new EventLog(paths.eventsPath, runId, taskId);
+      return { paths, log, runId, taskId, mode: "agent" as const, phase: "race", store };
+    };
+
     await expect(
-      guard(
+      guardAnnouncedRun(
         undefined,
         async () => {
           throw new Error("pre-announce boom");
         },
         undefined,
-        (id) => settled.push(id),
+        onSettled,
       ),
     ).rejects.toThrow("pre-announce boom");
     expect(settled).toEqual([]);
 
-    // Announced-then-throw: the run died before any telemetry writer — the hook
-    // is exactly what releases per-run state here (the leak this closes).
-    const p1 = store.createRun("hook-throw");
-    const l1 = new EventLog(p1.eventsPath, "hook-throw", "t1");
-    await guard(
+    const failed = context("run-netted", "task-netted");
+    const res = await guardAnnouncedRun(
       undefined,
       async (announce) => {
-        l1.emit("run.created", { mode: "agent", prompt: "x" });
-        announce({
-          log: l1,
-          store,
-          paths: p1,
-          runId: "hook-throw",
-          taskId: "t1",
-          mode: "agent",
-          phase: "race",
-        });
-        throw new Error("mid-strategy");
+        failed.log.emit("run.created", { mode: "agent", prompt: "x" });
+        announce(failed);
+        throw new Error("escaped mid-strategy");
       },
       undefined,
-      (id) => settled.push(id),
+      onSettled,
     );
-    expect(settled).toEqual(["hook-throw"]);
+    expect(legacyOutcome(res)).toBe("failed");
+    expect(res.summary).toContain("escaped mid-strategy");
+    expect(readRunEvents(failed.paths.root).at(-1)?.type).toBe("run.failed");
+    expect(readFileSync(join(failed.paths.finalDir, "failure.yaml"), "utf8")).toContain(
+      "escaped mid-strategy",
+    );
+    expect(settled).toEqual(["run-netted"]);
 
-    // Normal return also settles (idempotent with the telemetry writer's own delete).
-    const p2 = store.createRun("hook-ok");
-    const l2 = new EventLog(p2.eventsPath, "hook-ok", "t2");
-    await guard(
+    const stopped = context("run-net-cancel", "task-nc");
+    const cancelled = await guardAnnouncedRun(
+      AbortSignal.abort(),
+      async (announce) => {
+        stopped.log.emit("run.created", { mode: "agent", prompt: "x" });
+        announce(stopped);
+        throw new Error("abort surfaced as throw");
+      },
+      undefined,
+      onSettled,
+    );
+    expect(cancelled.lifecycle).toBe("cancelled");
+    expect(readRunEvents(stopped.paths.root).at(-1)).toMatchObject({
+      type: "run.failed",
+      payload: { lifecycle: "cancelled" },
+    });
+    expect(settled).toEqual(["run-netted", "run-net-cancel"]);
+
+    // This strategy returns successfully without emitting its own terminal.
+    const ok = context("hook-ok", "t2");
+    const result = await guardAnnouncedRun(
       undefined,
       async (announce) => {
-        announce({
-          log: l2,
-          store,
-          paths: p2,
-          runId: "hook-ok",
-          taskId: "t2",
-          mode: "agent",
-          phase: "race",
-        });
+        announce(ok);
         return {
-          runId: "hook-ok",
-          taskId: "t2",
-          mode: "agent",
-          lifecycle: "completed",
+          runId: ok.runId,
+          taskId: ok.taskId,
+          mode: ok.mode,
+          lifecycle: "succeeded",
           facts: makeOutcomeFacts("succeeded"),
           winner: null,
-          runDir: p2.root,
+          runDir: ok.paths.root,
           summary: "ok",
           candidates: [],
-        } as unknown as OrchestratorResult;
+        };
       },
       undefined,
-      (id) => settled.push(id),
+      onSettled,
     );
-    expect(settled).toEqual(["hook-throw", "hook-ok"]);
+    expect(result.lifecycle).toBe("succeeded");
+    expect(readRunEvents(ok.paths.root).at(-1)?.type).toBe("run.completed");
+    expect(settled).toEqual(["run-netted", "run-net-cancel", "hook-ok"]);
   });
 
   it("discloses a requested effort on a harness with no declared ladder via ignored_settings (INV-105)", async () => {
@@ -8494,11 +7394,8 @@ describe("Orchestrator", () => {
     const registry = new Map<string, HarnessAdapter>([
       ["codex", realLikeAdapter("codex", "openai")],
     ]);
-    const configDir = reapMk(join(tmpdir(), "claudexor-effort-disclosure-"));
-    writeFileSync(join(configDir, "config.yaml"), "harnesses:\n  codex:\n    effort: high\n");
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(join(configDir, "config.yaml"), "harnesses:\n  codex:\n    effort: high\n");
       const orch = new Orchestrator({ registry, reviewers: [] });
       const res = await orch.run({
         repoRoot: repo,
@@ -8507,9 +7404,17 @@ describe("Orchestrator", () => {
         harnesses: ["codex"],
         n: 1,
       });
-      const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-      expect(events).toContain("ignored_settings");
-      expect(events).toContain("effort=high");
+      const disclosure = readRunEvents(res.runDir).find(
+        ({ type, payload }) =>
+          type === "harness.event" &&
+          payload.attempt_id === "a01" &&
+          payload.type === "status" &&
+          Array.isArray(payload.ignored_settings),
+      );
+      expect(disclosure?.payload).toMatchObject({
+        harness_id: "codex",
+        ignored_settings: expect.arrayContaining([expect.stringContaining("effort=high")]),
+      });
       const telemetry = new ArtifactStore(repo).readYaml<{
         attempts: Array<{ effort_resolution: unknown }>;
       }>(join(res.runDir, "final", "telemetry.yaml"));
@@ -8522,156 +7427,140 @@ describe("Orchestrator", () => {
         observed: null,
         observedSource: null,
       });
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-    }
+    });
   });
 
-  it("QA-035: freezes the config-derived default model and effort into the immutable TaskContract", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["codex", realLikeAdapter("codex", "openai")],
-    ]);
-    const configDir = reapMk(join(tmpdir(), "claudexor-qa035-freeze-"));
-    // The user relies on Settings-level defaults instead of restating per turn.
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      "harnesses:\n  codex:\n    default_model: model-x\n    effort: high\n",
-    );
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      const orch = new Orchestrator({ registry, reviewers: [] });
+  it.each([
+    { pool: "explicit", model: "model-x" },
+    { pool: "Auto", model: "model-y" },
+    { pool: "Auto", model: "auto-model" },
+  ])(
+    "QA-035: freezes the Settings route for $pool ($model) before dispatch",
+    async ({ pool, model }) => {
+      const repo = await initRepo();
+      const codex = realLikeAdapter("codex");
+      const run = vi.spyOn(codex, "run");
+      const registry = new Map([["codex", codex]]);
+      const supportedAuto = pool === "Auto" && model === "model-y";
+      if (supportedAuto) {
+        // Auto may drop this lane. An explicit pool would have to refuse it.
+        const cursor = realLikeAdapter("cursor", "google");
+        const discover = cursor.discover.bind(cursor);
+        cursor.discover = async () =>
+          HarnessManifest.parse({ ...(await discover()), access_profiles_supported: ["readonly"] });
+        registry.set("cursor", cursor);
+      }
+      const res = await withScopedConfigDir(async (configDir) => {
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          `harnesses:\n  codex:\n    default_model: ${model}\n    effort: high\n`,
+        );
+        return new Orchestrator({ registry, reviewers: [] }).run({
+          repoRoot: repo,
+          prompt: "x",
+          mode: "agent",
+          n: 1,
+          ...(pool === "explicit" ? { harnesses: ["codex"] } : {}),
+          ...(supportedAuto ? { access: "workspace_write" as const } : {}),
+        });
+      });
+      // Exact Retry must not re-resolve the defaults from newer settings.
+      const task = new ArtifactStore(repo).readYaml<TaskContract>(
+        join(res.runDir, "context/task.yaml"),
+      );
+      expect(task?.routing_models).toEqual({ codex: model });
+      expect(task?.routing_efforts).toEqual({ codex: "high" });
+      if (model === "auto-model") {
+        // This default is not in the manifest. The route was frozen before rejection.
+        expect(res.lifecycle).toBe("failed");
+        expect(readRunEvents(res.runDir).at(-1)?.payload.phase).toBe("routing");
+        expect(run).not.toHaveBeenCalled();
+        return;
+      }
+      expect(res.lifecycle).toBe("succeeded");
+      expect(run.mock.calls.map(([s]) => [s.model_hint, s.effort_hint])).toEqual([[model, "high"]]);
+      if (supportedAuto) {
+        expect(
+          readRunEvents(res.runDir).find((e) => e.type === "route.pool.degraded")?.payload,
+        ).toMatchObject({
+          effective_harnesses: ["codex"],
+          dropped_lanes: [{ harness_id: "cursor", stage: "access" }],
+        });
+      }
+    },
+  );
+
+  it.each(["before", "after"])(
+    "records the readiness-preferred auth switch %s started and keeps its marker out of the answer",
+    async (order) => {
+      const repo = await initRepo();
+      const adapter = askAdapter("authy", function* (sessionId) {
+        const ts = new Date().toISOString();
+        const started = { type: "started", session_id: sessionId, ts };
+        if (order === "after") yield started;
+        yield {
+          type: "message",
+          session_id: sessionId,
+          ts,
+          ...(order === "before" ? { credential_route: undefined } : {}),
+          text: "[auth] auto selected api_key route because doctor smoke-proved it",
+          payload: {
+            auth_switched: true,
+            from_auth_mode: "local_session",
+            to_auth_mode: "api_key",
+            reason: "readiness_preferred",
+          },
+        };
+        if (order === "before") yield started;
+        yield { type: "message", session_id: sessionId, ts, text: "Answered." };
+        if (order === "before") {
+          yield {
+            type: "usage",
+            session_id: sessionId,
+            ts,
+            usage: { cost_usd: 0.08005475 },
+          };
+        }
+        yield { type: "completed", session_id: sessionId, ts };
+      });
+      const orch = new Orchestrator({ registry: new Map([["authy", adapter]]), reviewers: [] });
       const res = await orch.run({
         repoRoot: repo,
-        prompt: "x",
-        mode: "agent",
-        harnesses: ["codex"],
+        prompt: "do it",
+        mode: "ask",
+        harnesses: ["authy"],
         n: 1,
+        ...(order === "before" ? { paidBudget: { kind: "finite" as const, maxUsd: 1.5 } } : {}),
       });
-      const task = new ArtifactStore(repo).readYaml<{
-        routing_models: Record<string, string>;
-        routing_efforts: Record<string, string>;
-      }>(join(res.runDir, "context", "task.yaml"));
-      // Without the freeze these are {} and an Exact Retry re-resolves both
-      // against whatever settings say at retry time (the QA-035 route drift).
-      expect(task?.routing_models["codex"]).toBe("model-x");
-      expect(task?.routing_efforts["codex"]).toBe("high");
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-    }
-  });
-
-  it("QA-035: freezes Settings routes for a pure Auto pool without materializing an explicit pool", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["codex", realLikeAdapter("codex", "openai")],
-    ]);
-    const configDir = reapMk(join(tmpdir(), "claudexor-qa035-auto-freeze-"));
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      "harnesses:\n  codex:\n    default_model: auto-model\n    effort: high\n",
-    );
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      const orch = new Orchestrator({ registry, reviewers: [] });
-      const res = await orch.run({ repoRoot: repo, prompt: "x", mode: "agent", n: 1 });
-      const task = new ArtifactStore(repo).readYaml<{
-        routing_models: Record<string, string>;
-        routing_efforts: Record<string, string>;
-      }>(join(res.runDir, "context", "task.yaml"));
-
-      expect(task?.routing_models).toEqual({ codex: "auto-model" });
-      expect(task?.routing_efforts).toEqual({ codex: "high" });
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-    }
-  });
-
-  it("lifts readiness-preferred auth route disclosures into typed run events", async () => {
-    const repo = await initRepo();
-    const adapter = askAdapter("authy", function* (sessionId) {
-      const ts = new Date().toISOString();
-      yield { type: "started", session_id: sessionId, ts };
-      yield {
-        type: "message",
-        session_id: sessionId,
-        ts,
-        text: "[auth] auto selected api_key route because doctor smoke-proved it",
-        payload: {
-          auth_switched: true,
+      expect(legacyOutcome(res)).toBe("success");
+      expect(res.facts.reason).toBeNull();
+      const events = readRunEvents(res.runDir);
+      const auth = events
+        .filter((e) => e.type === "route.fallback.auth_switched")
+        .map((e) => RouteFallbackPayload.parse(e.payload));
+      expect(auth).toMatchObject([
+        {
+          from_harness: "authy",
+          to_harness: "authy",
           from_auth_mode: "local_session",
           to_auth_mode: "api_key",
           reason: "readiness_preferred",
+          attempt_id: "a01",
         },
-      };
-      yield { type: "message", session_id: sessionId, ts, text: "Answered." };
-      yield { type: "completed", session_id: sessionId, ts };
-    });
-    const orch = new Orchestrator({ registry: new Map([["authy", adapter]]), reviewers: [] });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "do it",
-      mode: "ask",
-      harnesses: ["authy"],
-      n: 1,
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    const eventLog = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(eventLog).toContain("route.fallback.auth_switched");
-    expect(eventLog).toContain("readiness_preferred");
-    expect(eventLog).toContain('"from_auth_mode":"local_session"');
-    expect(eventLog).toContain('"to_auth_mode":"api_key"');
-    const answer = readFileSync(join(res.runDir, "final", "answer.md"), "utf8");
-    expect(answer).toContain("Answered.");
-    expect(answer).not.toContain("[auth]");
-  });
-
-  it("settles exact API cash when the readiness disclosure precedes started", async () => {
-    const repo = await initRepo();
-    const adapter = askAdapter("authy", function* (sessionId) {
-      const ts = new Date().toISOString();
-      yield {
-        type: "message",
-        session_id: sessionId,
-        ts,
-        credential_route: undefined,
-        text: "[auth] auto selected api_key route because doctor smoke-proved it",
-        payload: {
-          auth_switched: true,
-          from_auth_mode: "local_session",
-          to_auth_mode: "api_key",
-          reason: "readiness_preferred",
-        },
-      };
-      yield { type: "started", session_id: sessionId, ts };
-      yield { type: "message", session_id: sessionId, ts, text: "Answered." };
-      yield {
-        type: "usage",
-        session_id: sessionId,
-        ts,
-        usage: { cost_usd: 0.08005475 },
-      };
-      yield { type: "completed", session_id: sessionId, ts };
-    });
-    const orch = new Orchestrator({ registry: new Map([["authy", adapter]]), reviewers: [] });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "do it",
-      mode: "ask",
-      harnesses: ["authy"],
-      n: 1,
-      paidBudget: { kind: "finite", maxUsd: 1.5 },
-    });
-
-    expect(legacyOutcome(res)).toBe("success");
-    expect(res.facts.reason).toBeNull();
-    expectBudgetSplit(res.runDir, 0.08005475, 0);
-  });
+      ]);
+      const answer = readFileSync(join(res.runDir, "final", "answer.md"), "utf8");
+      expect(answer).toContain("Answered.");
+      expect(answer).not.toContain("[auth]");
+      if (order === "before") {
+        expect(events.findLast((e) => e.type === "budget.cash")?.payload).toMatchObject({
+          cash_spend_usd: 0.08005475,
+          valuation_usd: 0,
+          cash_knowledge: "exact",
+          estimated: false,
+        });
+      }
+    },
+  );
 
   it("does not start a fallback solely because optional web failed", async () => {
     const repo = await initRepo();
@@ -8735,6 +7624,8 @@ describe("Orchestrator", () => {
       },
       "anthropic",
     );
+    const primary = vi.spyOn(bad, "run");
+    const fallback = vi.spyOn(good, "run");
     const orch = new Orchestrator({
       registry: new Map([
         ["web-bad", bad],
@@ -8756,13 +7647,12 @@ describe("Orchestrator", () => {
     const eventLog = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
     expect(eventLog).not.toContain("route.fallback.started");
     expect(eventLog).not.toContain("route.fallback.completed");
+    expect(primary).toHaveBeenCalledTimes(1);
+    expect(fallback).not.toHaveBeenCalled();
   });
 
   it("stores no-project Ask artifacts in the user config store, not the synthetic repo root", async () => {
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    const configDir = reapMk(join(tmpdir(), "claudexor-orch-config-"));
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async (configDir) => {
       const noProjectRoot = noProjectRepoRoot();
       mkdirSync(noProjectRoot, { recursive: true });
       const registry = new Map<string, HarnessAdapter>([
@@ -8780,10 +7670,7 @@ describe("Orchestrator", () => {
       expect(res.runDir.startsWith(join(configDir, "runs"))).toBe(true);
       expect(existsSync(join(res.runDir, "final", "answer.md"))).toBe(true);
       expect(existsSync(join(noProjectRoot, ".claudexor"))).toBe(false);
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-    }
+    });
   });
 
   it("rejects contextMode off outside no-project Ask", async () => {
@@ -8801,42 +7688,6 @@ describe("Orchestrator", () => {
         harnesses: ["fake-success"],
       }),
     ).rejects.toThrow("contextMode 'off' is only supported for Ask without a repoRoot");
-  });
-
-  it("runs deep scan as a bounded read-only scout sweep with a synthesis reducer and per-explorer artifacts", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: [] });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "map auth and run storage",
-      mode: "ask",
-      deepScan: true,
-      harnesses: ["fake-success"],
-      n: 2,
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    // The scouts are the run's candidate roster (the reducer is a telemetry-only
-    // attempt, not a scout candidate).
-    expect(res.candidates).toHaveLength(2);
-    // The raw scout reports remain as per-attempt artifacts.
-    expect(existsSync(join(res.runDir, "findings", "a01.md"))).toBe(true);
-    expect(existsSync(join(res.runDir, "findings", "a02.md"))).toBe(true);
-    // The final report is the reducer's real merge, not a raw concatenation.
-    const report = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
-    expect(report).toContain("Merged synthesis");
-    expect(report).not.toContain("Raw scout bundle");
-    expect(existsSync(join(res.runDir, "final", "explore-findings.yaml"))).toBe(true);
-    expect(existsSync(join(res.runDir, "final", "omissions.md"))).toBe(true);
-    expect(
-      readRunEvents(res.runDir).find(
-        (event) => event.type === "output.ready" && event.payload["path"] === "final/report.md",
-      )?.payload["kind"],
-    ).toBe("report");
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toContain("status: succeeded");
   });
 
   it("deep scan records a pre-stream scout failure without disposing a slow admitted sibling's HOME", async () => {
@@ -8893,16 +7744,29 @@ describe("Orchestrator", () => {
         (event) => event.type === "harness.started" && event.payload["harness_id"] === rejected.id,
       ),
     ).toBe(false);
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "final/explore-findings.yaml")),
+    ).toMatchObject({
+      omissions: [
+        {
+          attempt_id: "a01",
+          harness_id: rejected.id,
+          status: "failed",
+          error: expect.stringContaining("scout-setup-fail profile preparation rejected"),
+        },
+      ],
+    });
   });
 
-  it("QA-019: n>1 subscription deep-scan scouts admit under a finite cap via the estimate floor (both scouts run)", async () => {
-    const repo = await initRepo();
-    // A subscription scout: vendor-native route, no cash usage. Without the
-    // estimate floor the SECOND parallel scout reserves an unknown-cost paid unit
-    // under the finite cap and is refused (unknown_paid_in_flight); the idx>0
-    // floor gives it a bounded estimate so it admits.
-    const subScout = (id: string): HarnessAdapter =>
-      askAdapter(id, function* (sessionId) {
+  it.each([
+    { maxUsd: 5, count: 2 },
+    { maxUsd: 0.04, count: 1 },
+  ])(
+    "QA-019: records $count/2 subscription scouts under a $maxUsd cap",
+    async ({ maxUsd, count }) => {
+      const repo = await initRepo();
+      // The second scout reserves the estimate floor ($0.05), even on a native route.
+      const scout = askAdapter("sub-scout", function* (sessionId) {
         const ts = new Date().toISOString();
         yield { type: "started", session_id: sessionId, ts, credential_route: "vendor_native" };
         yield {
@@ -8914,71 +7778,50 @@ describe("Orchestrator", () => {
         };
         yield { type: "completed", session_id: sessionId, ts, credential_route: "vendor_native" };
       });
-    const registry = new Map<string, HarnessAdapter>([["sub-scout", subScout("sub-scout")]]);
-    const orch = new Orchestrator({
-      registry,
-      reviewers: [],
-      paidBudget: { kind: "finite", maxUsd: 5 },
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "map auth and run storage",
-      mode: "ask",
-      deepScan: true,
-      harnesses: ["sub-scout"],
-      n: 2,
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    const findings = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
-    expect(findings).toContain("Explorers succeeded: 2/2");
-  });
-
-  it("QA-019: a still-denied scout in a partial scan is disclosed in the denominator (1/2) and omissions", async () => {
-    const repo = await initRepo();
-    // Subscription scouts (vendor-native, no cash). A cap BELOW the estimate
-    // floor (0.05) admits the first unknown-cost scout but refuses the second
-    // even with its floor estimate (estimate_headroom) — a genuine 1/2 partial.
-    const subScout = (id: string): HarnessAdapter =>
-      askAdapter(id, function* (sessionId) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: sessionId, ts, credential_route: "vendor_native" };
-        yield {
-          type: "message",
-          session_id: sessionId,
-          ts,
-          text: "Subscription scout analysis.",
-          credential_route: "vendor_native",
-        };
-        yield { type: "completed", session_id: sessionId, ts, credential_route: "vendor_native" };
+      const started = vi.spyOn(scout, "run");
+      const registry = new Map([[scout.id, scout]]);
+      const orch = new Orchestrator({
+        registry,
+        reviewers: [],
+        paidBudget: { kind: "finite", maxUsd },
       });
-    const registry = new Map<string, HarnessAdapter>([["sub-scout", subScout("sub-scout")]]);
-    const orch = new Orchestrator({
-      registry,
-      reviewers: [],
-      paidBudget: { kind: "finite", maxUsd: 0.04 },
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "map auth and run storage",
-      mode: "ask",
-      deepScan: true,
-      harnesses: ["sub-scout"],
-      n: 2,
-    });
-    // Denominator is honest: 1 of 2, not 1 of 1 — the denied scout is disclosed.
-    const report = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
-    expect(report).toContain("Explorers succeeded: 1/2");
-    const omissions = readFileSync(join(res.runDir, "final", "omissions.md"), "utf8");
-    expect(omissions).toContain("budget denied before spawn");
-    const findings = readFileSync(join(res.runDir, "final", "explore-findings.yaml"), "utf8");
-    expect(findings).toMatch(/status: failed/);
-  });
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "map auth and run storage",
+        mode: "ask",
+        deepScan: true,
+        harnesses: ["sub-scout"],
+        n: 2,
+      });
+      expect(legacyOutcome(res)).toBe("success");
+      expect(started).toHaveBeenCalledTimes(count);
+      const report = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
+      expect(report).toContain(`Explorers succeeded: ${count}/2`);
+      if (count === 1) {
+        const omissions = readFileSync(join(res.runDir, "final", "omissions.md"), "utf8");
+        expect(omissions).toContain("budget denied before spawn");
+        const findings = new ArtifactStore(repo).readYaml(
+          join(res.runDir, "final/explore-findings.yaml"),
+        );
+        expect(findings).toMatchObject({
+          attempts: expect.arrayContaining([
+            expect.objectContaining({
+              attempt_id: "a02",
+              harness_id: "sub-scout",
+              status: "failed",
+              error: expect.stringContaining("budget denied before spawn"),
+            }),
+          ]),
+        });
+      }
+    },
+  );
 
   it("QA-019/QA-050: an all-denied scan names budget in the terminal (classifier), never harness_error/auth", async () => {
     const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
+    const fake = createFakeHarness("fake-success");
+    const registry = new Map([[fake.id, fake]]);
+    const run = vi.spyOn(fake, "run");
     const orch = new Orchestrator({
       registry,
       reviewers: [],
@@ -8993,13 +7836,28 @@ describe("Orchestrator", () => {
       harnesses: ["fake-success"],
       n: 2,
     });
-    expect(legacyOutcome(res)).not.toBe("success");
-    // The terminal routes through the QA-050 budget classifier: phase budget and
-    // budget remediation — never a harness auth/setup template. The budget-denied
-    // markers on the recorded attempts keep this classifier eligible.
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).toMatch(/phase: budget/);
-    expect(failure).not.toMatch(/harness authentication/);
+    expect(run).not.toHaveBeenCalled();
+    expect(res.lifecycle).toBe("failed");
+    expect(res.facts).toMatchObject({ lifecycle: "failed", reason: "budget_exhausted" });
+    expect(
+      readRunEvents(res.runDir)
+        .filter((e) => e.type === "budget.lease.created")
+        .map((e) => e.payload)
+        .sort((a, b) => String(a.attempt_id).localeCompare(String(b.attempt_id))),
+    ).toMatchObject([
+      { attempt_id: "a01", granted: false, denied: "finite_zero" },
+      { attempt_id: "a02", granted: false, denied: "finite_zero" },
+    ]);
+    const failure = new ArtifactStore(repo).readYaml<RunFailure>(
+      join(res.runDir, "final/failure.yaml"),
+    );
+    expect(failure).toMatchObject({
+      phase: "budget",
+      category: "budget",
+      code: "finite_zero",
+      nextActions: expect.arrayContaining([expect.stringMatching(/raise.*budget/i)]),
+    });
+    expect(JSON.stringify(failure)).not.toMatch(/harness authentication|retry after setup/i);
   });
 
   it("QA-034: the pool ordering rationale is recorded once as run telemetry evidence (order + decisive reason + per-candidate entries)", async () => {
@@ -9024,6 +7882,8 @@ describe("Orchestrator", () => {
       ["route-a", a],
       ["route-b", b],
     ]);
+    const first = vi.spyOn(a, "run");
+    const other = vi.spyOn(b, "run");
     const orch = new Orchestrator({ registry, reviewers: [] });
     const res = await orch.run({
       repoRoot: repo,
@@ -9033,78 +7893,112 @@ describe("Orchestrator", () => {
       harnesses: ["route-a", "route-b"],
     });
     expect(legacyOutcome(res)).toBe("success");
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toContain("routing_rationale");
-    // A real typed tuple: goal, a decisive reason, and per-candidate entries for
-    // BOTH pooled routes — not a reconstruction from prose.
-    expect(telemetry).toMatch(/goal: economy/);
-    expect(telemetry).toMatch(
-      /reason: (subscription_entitlement_first|lowest_incremental_cash|all_incremental_cash_unknown|declared_order)/,
-    );
-    expect(telemetry).toContain("route-a");
-    expect(telemetry).toContain("route-b");
+    const rationale = readRunTelemetry(repo, res).routing_rationale;
+    expect(rationale).toMatchObject({
+      goal: "economy",
+      reason: "all_incremental_cash_unknown",
+      order: ["route-a", "route-b"],
+    });
+    expect(rationale?.entries).toHaveLength(2);
+    for (const id of ["route-a", "route-b"]) {
+      expect(rationale?.entries).toContainEqual(
+        expect.objectContaining({
+          harness_id: id,
+          billing_knowledge: "unknown",
+          incremental_cost_usd: null,
+          eligible: true,
+        }),
+      );
+    }
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(other).not.toHaveBeenCalled();
   });
 
-  it("keeps warning-bearing explorers in deep-scan synthesis when they produced a report", async () => {
-    const repo = await initRepo();
-    const warned = askAdapter("warned", function* (sessionId) {
-      const ts = new Date().toISOString();
-      yield { type: "started", session_id: sessionId, ts };
-      yield {
-        type: "tool_call",
-        session_id: sessionId,
-        ts,
-        text: "Grep",
-        tool: { name: "Grep", kind: "search", use_id: "g1", target: "packages/*/package.json" },
-      };
-      yield {
-        type: "tool_result",
-        session_id: sessionId,
-        ts,
-        tool: {
-          name: "Grep",
-          kind: "search",
-          use_id: "g1",
-          status: "error",
-          error_summary: "bad glob",
-        },
-      };
-      yield { type: "message", session_id: sessionId, ts, text: "Useful repository analysis." };
-      yield { type: "completed", session_id: sessionId, ts };
-    });
-    const clean = askAdapter(
-      "clean",
-      function* (sessionId) {
+  it.each([false, true])(
+    "keeps a scout with tool warnings in the result (reducer available: %s)",
+    async (canMerge) => {
+      const repo = await initRepo();
+      const warned = askAdapter("warned", function* (sessionId) {
         const ts = new Date().toISOString();
         yield { type: "started", session_id: sessionId, ts };
-        yield { type: "message", session_id: sessionId, ts, text: "Second useful analysis." };
+        yield {
+          type: "tool_call",
+          session_id: sessionId,
+          ts,
+          text: "Grep",
+          tool: { name: "Grep", kind: "search", use_id: "g1", target: "packages/*/package.json" },
+        };
+        yield {
+          type: "tool_result",
+          session_id: sessionId,
+          ts,
+          tool: {
+            name: "Grep",
+            kind: "search",
+            use_id: "g1",
+            status: "error",
+            error_summary: "bad glob",
+          },
+        };
+        yield { type: "message", session_id: sessionId, ts, text: "Useful repository analysis." };
         yield { type: "completed", session_id: sessionId, ts };
-      },
-      "anthropic",
-    );
-    const orch = new Orchestrator({
-      registry: new Map([
-        ["warned", warned],
-        ["clean", clean],
-      ]),
-      reviewers: [],
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "map auth and run storage",
-      mode: "ask",
-      deepScan: true,
-      harnesses: ["warned", "clean"],
-      n: 2,
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    const explore = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
-    expect(explore).toContain("Explorers succeeded: 2/2");
-    expect(explore).toContain("Useful repository analysis.");
-    expect(explore).toContain("Tool warnings");
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toContain("tool_warnings_total: 1");
-  });
+      });
+      const clean = canMerge
+        ? reducerAdapter("clean", { synthOutcome: "merge" })
+        : askAdapter(
+            "clean",
+            function* (sessionId) {
+              const ts = new Date().toISOString();
+              yield { type: "started", session_id: sessionId, ts };
+              yield { type: "message", session_id: sessionId, ts, text: "Second useful analysis." };
+              yield { type: "completed", session_id: sessionId, ts };
+            },
+            "anthropic",
+          );
+      const runId = "run-scout-warning";
+      const warnedPath = join(new ArtifactStore(repo).runPaths(runId).findingsDir, "a01.md");
+      const mergeInputs: { prompt: string; report: string }[] = [];
+      const run = clean.run.bind(clean);
+      clean.run = (spec) => {
+        if (spec.intent === "synthesize")
+          mergeInputs.push({ prompt: spec.prompt, report: readFileSync(warnedPath, "utf8") });
+        return run(spec);
+      };
+      const orch = new Orchestrator({
+        registry: new Map([
+          ["warned", warned],
+          ["clean", clean],
+        ]),
+        reviewers: [],
+      });
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "map auth and run storage",
+        mode: "ask",
+        deepScan: true,
+        harnesses: ["warned", "clean"],
+        ...(canMerge ? { runId } : {}),
+        n: 2,
+      });
+      expect(legacyOutcome(res)).toBe("success");
+      const explore = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
+      const telemetry = readRunTelemetry(repo, res);
+      expect(telemetry.tool_warnings_total).toBe(1);
+      if (canMerge) {
+        expect(mergeInputs).toHaveLength(1);
+        expect(mergeInputs[0]?.prompt).toContain(warnedPath);
+        expect(mergeInputs[0]?.prompt).not.toContain("Useful repository analysis.");
+        expect(mergeInputs[0]?.report).toContain("Useful repository analysis.");
+        expect(mergeInputs[0]?.report).toContain("Grep: bad glob");
+        expect(explore).toContain("MERGED-SYNTHESIS");
+      } else {
+        expect(mergeInputs).toEqual([]);
+        expect(explore).toContain("Explorers succeeded: 2/2");
+        expect(explore).toContain("Useful repository analysis.");
+        expect(explore).toContain("Tool warnings");
+      }
+    },
+  );
 
   // A synthesize-capable read-only adapter (#27 / D-6). It answers the audit
   // (scout) intent with a distinct per-scout report and, on the synthesize
@@ -9191,41 +8085,55 @@ describe("Orchestrator", () => {
     };
   }
 
-  it("#27: a multi-scout deep scan runs a bounded synthesis reducer whose merge becomes the final report", async () => {
-    const repo = await initRepo();
-    // fake-implement declares synthesize; its reducer branch emits a distinct
-    // MERGED report when it sees the deep-scan reducer marker.
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-implement", createFakeHarness("fake-implement")],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: [] });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "map auth and run storage",
-      mode: "ask",
-      deepScan: true,
-      harnesses: ["fake-implement"],
-      n: 2,
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    // The reducer output IS the final report — not a raw concatenation.
-    const report = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
-    expect(report).toContain("Merged synthesis");
-    expect(report).not.toContain("Explorers succeeded");
-    expect(report).not.toContain("Raw scout bundle");
-    // Raw scout reports remain as per-attempt artifacts.
-    expect(existsSync(join(res.runDir, "findings", "a01.md"))).toBe(true);
-    expect(existsSync(join(res.runDir, "findings", "a02.md"))).toBe(true);
-    // The reducer is a normal attempt in telemetry (roster/cost visible) and the
-    // typed synthesis status is succeeded.
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toContain("status: succeeded");
-    expect(telemetry).toContain("reducer_attempt_id: synth");
-    expect(telemetry).toMatch(/attempt_id: synth/);
-    const workProduct = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
-    expect(workProduct).toContain("producer_attempt_id: synth");
-    expect(readRunFacts(repo, res).deliverable.producer_attempt_id).toBe("synth");
-  });
+  it.each(["fake-implement", "fake-success"] as const)(
+    "#27: a multi-scout deep scan publishes the reducer report and retains both inputs (%s)",
+    async (id) => {
+      const repo = await initRepo();
+      const adapter = createFakeHarness(id);
+      const run = vi.spyOn(adapter, "run");
+      const registry = new Map([[id, adapter]]);
+      const orch = new Orchestrator({ registry, reviewers: [] });
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "map auth and run storage",
+        mode: "ask",
+        deepScan: true,
+        harnesses: [id],
+        n: 2,
+      });
+      expect(run.mock.calls.map(([s]) => s.intent)).toEqual(["audit", "audit", "synthesize"]);
+      expect(res.candidates.map((a) => a.attemptId).sort()).toEqual(["a01", "a02"]);
+      const report = readFileSync(join(res.runDir, "final", "report.md"), "utf8");
+      expect(report).toContain("Merged synthesis");
+      expect(report).not.toContain("Explorers succeeded");
+      expect(report).not.toContain("Raw scout bundle");
+      // Raw scout reports remain as per-attempt artifacts.
+      expect(existsSync(join(res.runDir, "findings", "a01.md"))).toBe(true);
+      expect(existsSync(join(res.runDir, "findings", "a02.md"))).toBe(true);
+      expect(existsSync(join(res.runDir, "final", "explore-findings.yaml"))).toBe(true);
+      expect(existsSync(join(res.runDir, "final", "omissions.md"))).toBe(true);
+      expect(
+        readRunEvents(res.runDir).find(
+          (event) => event.type === "output.ready" && event.payload["path"] === "final/report.md",
+        )?.payload["kind"],
+      ).toBe("report");
+      const telemetry = readRunTelemetry(repo, res);
+      expect(telemetry.deep_scan_synthesis).toMatchObject({
+        status: "succeeded",
+        reducer_attempt_id: "synth",
+      });
+      expect(telemetry.attempts.find((a) => a.attempt_id === "synth")).toMatchObject({
+        harness_id: id,
+        outcome: { status: "success" },
+      });
+      const workProduct = new ArtifactStore(repo).readYaml<WorkProduct>(
+        join(res.runDir, "final/work_product.yaml"),
+      );
+      expect(legacyOutcome(res)).toBe("success");
+      expect(workProduct?.producer_attempt_id).toBe("synth");
+      expect(readRunFacts(repo, res).deliverable.producer_attempt_id).toBe("synth");
+    },
+  );
 
   it("INV-116: a cancel that lands WHILE the deep-scan reducer runs is a cancelled terminal, never a laundered success", async () => {
     const repo = await initRepo();
@@ -9233,6 +8141,7 @@ describe("Orchestrator", () => {
     // The scouts finish while the signal is live (pre-synthesis abort check
     // passes); the reducer then aborts the OUTER signal mid-merge, so only the
     // post-synthesis re-check can catch it.
+    const messages: string[] = [];
     const registry = new Map<string, HarnessAdapter>([
       [
         "synth-cancel",
@@ -9248,15 +8157,18 @@ describe("Orchestrator", () => {
       harnesses: ["synth-cancel"],
       n: 2,
       signal: ac.signal,
+      onHarnessEvent(e) {
+        if (e.type === "message" && e.text) messages.push(e.text);
+      },
     });
-    // The run terminalizes CANCELLED — not the succeeded read-only report path.
-    expect(legacyOutcome(res)).toBe("cancelled");
+    expect(messages).toContainEqual(expect.stringContaining("MERGED-SYNTHESIS"));
     expect(res.lifecycle).toBe("cancelled");
     // No success artifact: the merged report.md is never written on the cancel.
     expect(existsSync(join(res.runDir, "final", "report.md"))).toBe(false);
     const summary = readFileSync(join(res.runDir, "final", "summary.md"), "utf8");
     expect(summary).toContain("Lifecycle: cancelled");
     expect(summary).not.toContain("Merged synthesis");
+    expect(summary).not.toContain("MERGED-SYNTHESIS");
   });
 
   it("#27: a failed reducer degrades to an HONEST raw scout bundle, never a fake synthesis", async () => {
@@ -9279,9 +8191,12 @@ describe("Orchestrator", () => {
     expect(report).toContain("Raw scout bundle — NOT a merged synthesis");
     expect(report).toContain("Explorers succeeded: 2/2");
     expect(report).toContain("Scout analysis from");
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toContain("status: failed");
-    expect(telemetry).toContain("reducer model crashed");
+    const telemetry = readRunTelemetry(repo, res);
+    expect(telemetry.deep_scan_synthesis).toMatchObject({
+      status: "failed",
+      reason: expect.stringContaining("reducer model crashed"),
+      reducer_attempt_id: "synth",
+    });
     // The bundle has multiple authors, not the first scout as its sole producer.
     expect(readRunFacts(repo, res).deliverable.producer_attempt_id).toBeNull();
     const workProduct = new ArtifactStore(repo).readYaml<{ meta: { scout_attempt_ids: string[] } }>(
@@ -9289,19 +8204,19 @@ describe("Orchestrator", () => {
     );
     expect(workProduct?.meta.scout_attempt_ids.slice().sort()).toEqual(["a01", "a02"]);
     // The reducer attempt is still on the roster (its cost/route are visible).
-    expect(telemetry).toMatch(/attempt_id: synth/);
+    expect(telemetry.attempts.find((a) => a.attempt_id === "synth")).toMatchObject({
+      harness_id: "synth-crash",
+      outcome: { status: "failed" },
+    });
   });
 
   it("#27/QA-050: a budget-denied reducer degrades honestly with a budget reason (classifier)", async () => {
     const repo = await initRepo();
     // Two metered scouts settle 4.98 of a $5 cap; the reducer's finite estimate
     // floor (0.05) then exceeds the 0.02 headroom and is refused before spawn.
-    const registry = new Map<string, HarnessAdapter>([
-      [
-        "metered-synth",
-        reducerAdapter("metered-synth", { synthOutcome: "merge", scoutCostUsd: 2.49 }),
-      ],
-    ]);
+    const metered = reducerAdapter("metered-synth", { synthOutcome: "merge", scoutCostUsd: 2.49 });
+    const run = vi.spyOn(metered, "run");
+    const registry = new Map([[metered.id, metered]]);
     const orch = new Orchestrator({
       registry,
       reviewers: [],
@@ -9321,9 +8236,17 @@ describe("Orchestrator", () => {
     expect(report).toContain("Explorers succeeded: 2/2");
     // The merged text must NOT appear — the reducer never spawned.
     expect(report).not.toContain("MERGED-SYNTHESIS");
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toContain("status: failed");
-    expect(telemetry).toMatch(/reason:.*budget/i);
+    expect(run.mock.calls.map(([s]) => s.intent)).toEqual(["audit", "audit"]);
+    expect(res.spendUsd).toBe(4.98);
+    expect(readRunTelemetry(repo, res).deep_scan_synthesis).toMatchObject({
+      status: "failed",
+      reason: expect.stringMatching(/budget-denied:.*headroom/i),
+    });
+    expect(
+      readRunEvents(res.runDir).find(
+        (e) => e.type === "budget.lease.created" && e.payload.attempt_id === "synth",
+      )?.payload,
+    ).toMatchObject({ granted: false, denied: "estimate_headroom" });
   });
 
   it("#27: a width-1 deep scan skips the reducer (single report needs no merge)", async () => {
@@ -9380,6 +8303,40 @@ describe("Orchestrator", () => {
     expect(passed.candidates[0]?.status).toBe("green");
   });
 
+  // A release marker alone only means cleanup has begun. Observe the owned
+  // slot while the adapter runs, before checking the same directory is gone.
+  function trackWorkspace(root: string, slot: "a01" | "converge", adapter: HarnessAdapter) {
+    const taskId = "task-cleanup";
+    const base = join(projectRuntimeDir(root), "workspaces", taskId, slot);
+    const run = adapter.run.bind(adapter);
+    const active: { cwd: string; envelopeId: string }[] = [];
+    adapter.run = (spec) => {
+      const owner = JSON.parse(readFileSync(join(base, "owner.json"), "utf8"));
+      active.push({ cwd: spec.cwd, envelopeId: owner.envelope_id });
+      return run(spec);
+    };
+    return {
+      taskId,
+      expectReleased(result: OrchestratorResult) {
+        expect(active).toHaveLength(1);
+        expect(active[0]?.cwd).toBe(slot === "a01" ? join(base, "tree") : root);
+        expect(active[0]?.envelopeId).toBeTruthy();
+        expect(readRunEvents(result.runDir)).toContainEqual(
+          expect.objectContaining({
+            type: "harness.event",
+            payload: expect.objectContaining({
+              source: "claudexor",
+              phase: "workspace.release_started",
+              released_attempt_id: slot,
+              envelope_id: active[0]?.envelopeId,
+            }),
+          }),
+        );
+        expect(() => lstatSync(base)).toThrow(expect.objectContaining({ code: "ENOENT" }));
+      },
+    };
+  }
+
   it("does not leak a worktree when a candidate errors", async () => {
     const repo = await initRepo();
     const throwing: HarnessAdapter = {
@@ -9400,9 +8357,11 @@ describe("Orchestrator", () => {
         throw new Error("boom");
       },
     };
+    const workspace = trackWorkspace(repo, "a01", throwing);
     const registry = new Map<string, HarnessAdapter>([["throwing", throwing]]);
     const orch = new Orchestrator({ registry, reviewers: reviewers() });
     const res = await orch.run({
+      taskId: workspace.taskId,
       repoRoot: repo,
       prompt: "x",
       mode: "agent",
@@ -9414,16 +8373,93 @@ describe("Orchestrator", () => {
     expect(readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8")).toContain(
       "attempts/a01/attempt.yaml",
     );
-    expect(existsSync(join(repo, ".claudexor", "workspaces", res.taskId, "a01"))).toBe(false);
+    workspace.expectReleased(res);
   });
+
+  type ReviewerChoice = { id: string; model: string | null; effort: string | null };
+
+  function recordingPanel(...adapters: HarnessAdapter[]) {
+    const registry = new Map([["fake-impl", diffImplementer("fake-impl")]]);
+    const seen: ReviewerChoice[] = [];
+    for (const adapter of adapters) {
+      registry.set(adapter.id, adapter);
+      const run = adapter.run.bind(adapter);
+      adapter.run = (spec) => {
+        seen.push({ id: adapter.id, model: spec.model_hint, effort: spec.effort_hint });
+        return run(spec);
+      };
+    }
+    return {
+      registry,
+      expectRequests(repo: string, res: OrchestratorResult, expected: ReviewerChoice[]) {
+        // Parallel starts can differ from panel order. Check both boundaries.
+        expect(seen).toHaveLength(expected.length);
+        expect(seen).toEqual(expect.arrayContaining(expected));
+        const review = new ArtifactStore(repo).readYaml<{
+          reviewer_requests: ReviewCandidateResult["reviewerRequests"];
+        }>(join(res.runDir, "reviews/a01.yaml"));
+        const saved = review?.reviewer_requests.map((r) => ({
+          id: r.harness_id,
+          model: r.requested_model,
+          effort: r.requested_effort,
+        }));
+        expect(saved).toHaveLength(expected.length);
+        expect(saved).toEqual(expect.arrayContaining(expected));
+      },
+    };
+  }
+
+  function catalogReviewer(id: string, family: ProviderFamily, ids?: string[]): HarnessAdapter {
+    return {
+      id,
+      async discover() {
+        return HarnessManifest.parse({
+          id,
+          display_name: id,
+          kind: "local_cli",
+          provider_family: family,
+          capabilities: {
+            read_files: true,
+            review: true,
+            effort_levels: family === "anthropic" ? ["max"] : [],
+          },
+          access_profiles_supported: ["readonly"],
+        });
+      },
+      async doctor() {
+        return ConformanceReport.parse({
+          harness_id: id,
+          status: "ok",
+          enabled_intents: ["review"],
+        });
+      },
+      ...(ids
+        ? {
+            async models() {
+              return ids.map((id) => ({ id, label: null, context_window: null, routes: null }));
+            },
+          }
+        : {}),
+      async *run(spec) {
+        const ts = new Date().toISOString();
+        yield {
+          type: "started",
+          session_id: spec.session_id,
+          ts,
+          observed_model: spec.model_hint ?? `${id}-observed`,
+        };
+        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
+        yield { type: "completed", session_id: spec.session_id, ts };
+      },
+    };
+  }
 
   it("applies a per-family reviewer model override (cheaper reviewer)", async () => {
     const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-impl", diffImplementer("fake-impl")],
-      ["rev-openai", realLikeAdapter("rev-openai", "openai")],
-      ["rev-anthropic", realLikeAdapter("rev-anthropic", "anthropic")],
-    ]);
+    const { registry, expectRequests } = recordingPanel(
+      realLikeAdapter("rev-openai", "openai"),
+      realLikeAdapter("rev-anthropic", "anthropic"),
+    );
     const orch = new Orchestrator({
       registry,
       reviewerModels: { openai: "o-cheap-model", anthropic: "a-cheap-model" },
@@ -9435,68 +8471,37 @@ describe("Orchestrator", () => {
       harnesses: ["fake-impl"],
       n: 1,
     });
-    const reviewYaml = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
-    expect(reviewYaml).toContain("o-cheap-model");
-    expect(reviewYaml).toContain("a-cheap-model");
+    expectRequests(repo, res, [
+      { id: "rev-openai", model: "o-cheap-model", effort: null },
+      { id: "rev-anthropic", model: "a-cheap-model", effort: null },
+    ]);
   });
 
   it("applies per-family reviewer effort overrides", async () => {
     const repo = await initRepo();
-    const seen: { id: string; model: string | null; effort: string | null }[] = [];
-    function reviewer(id: string, family: ProviderFamily): HarnessAdapter {
-      return {
-        id,
-        async discover() {
-          return HarnessManifest.parse({
-            id,
-            display_name: id,
-            kind: "local_cli",
-            provider_family: family,
-            capabilities: {
-              read_files: true,
-              review: true,
-              effort_levels: family === "anthropic" ? ["max"] : [],
-            },
-            access_profiles_supported: ["readonly"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: id,
-            status: "ok",
-            enabled_intents: ["review"],
-          });
-        },
-        async models() {
-          const ids =
-            family === "anthropic"
-              ? ["claude-opus-4-8", "opus"]
-              : ["gemini-3.1-pro", "gemini-3.5-flash", "gpt-5.5-xhigh-1M", "o-review"];
-          return ids.map((modelId) => ({
-            id: modelId,
-            label: null,
-            context_window: null,
-            routes: null,
-          }));
-        },
-        async *run(spec) {
-          const ts = new Date().toISOString();
-          seen.push({ id, model: spec.model_hint, effort: spec.effort_hint });
-          yield {
-            type: "started",
-            session_id: spec.session_id,
-            ts,
-            observed_model: `${id}-observed`,
-          };
-          yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-        },
+    function reviewer(id: string, family: ProviderFamily) {
+      const ids =
+        family === "anthropic"
+          ? ["claude-opus-4-8", "opus"]
+          : ["gemini-3.1-pro", "gemini-3.5-flash", "gpt-5.5-xhigh-1M", "o-review"];
+      const adapter = catalogReviewer(id, family, ids);
+      // Preserve the independent observed model and end of stream.
+      adapter.run = async function* (spec) {
+        const ts = new Date().toISOString();
+        yield {
+          type: "started",
+          session_id: spec.session_id,
+          ts,
+          observed_model: `${id}-observed`,
+        };
+        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
       };
+      return adapter;
     }
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-impl", diffImplementer("fake-impl")],
-      ["rev-openai", reviewer("rev-openai", "openai")],
-      ["rev-anthropic", reviewer("rev-anthropic", "anthropic")],
-    ]);
+    const { registry, expectRequests } = recordingPanel(
+      reviewer("rev-openai", "openai"),
+      reviewer("rev-anthropic", "anthropic"),
+    );
     const orch = new Orchestrator({
       registry,
       reviewerModels: { openai: "o-review", anthropic: "opus" },
@@ -9509,75 +8514,22 @@ describe("Orchestrator", () => {
       harnesses: ["fake-impl"],
       n: 1,
     });
-    expect(seen).toEqual(
-      expect.arrayContaining([
-        { id: "rev-openai", model: "o-review", effort: null },
-        { id: "rev-anthropic", model: "opus", effort: "max" },
-      ]),
-    );
-    const reviewYaml = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
-    expect(reviewYaml).toContain("reviewer_requests:");
-    expect(reviewYaml).toContain("requested_effort: max");
+    expectRequests(repo, res, [
+      { id: "rev-openai", model: "o-review", effort: null },
+      { id: "rev-anthropic", model: "opus", effort: "max" },
+    ]);
   });
 
   it("honors an explicit reviewer panel with repeated same-harness model entries", async () => {
     const repo = await initRepo();
-    const seen: { id: string; model: string | null; effort: string | null }[] = [];
-    function reviewer(id: string, family: ProviderFamily): HarnessAdapter {
-      return {
-        id,
-        async discover() {
-          return HarnessManifest.parse({
-            id,
-            display_name: id,
-            kind: "local_cli",
-            provider_family: family,
-            capabilities: {
-              read_files: true,
-              review: true,
-              effort_levels: family === "anthropic" ? ["max"] : [],
-            },
-            access_profiles_supported: ["readonly"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: id,
-            status: "ok",
-            enabled_intents: ["review"],
-          });
-        },
-        async models() {
-          const ids =
-            family === "anthropic"
-              ? ["claude-opus-4-8"]
-              : ["gemini-3.1-pro", "gemini-3.5-flash", "gpt-5.5-xhigh-1M"];
-          return ids.map((modelId) => ({
-            id: modelId,
-            label: null,
-            context_window: null,
-            routes: null,
-          }));
-        },
-        async *run(spec) {
-          const ts = new Date().toISOString();
-          seen.push({ id, model: spec.model_hint, effort: spec.effort_hint });
-          yield {
-            type: "started",
-            session_id: spec.session_id,
-            ts,
-            observed_model: spec.model_hint ?? `${id}-observed`,
-          };
-          yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-          yield { type: "completed", session_id: spec.session_id, ts };
-        },
-      };
-    }
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-impl", diffImplementer("fake-impl")],
-      ["rev-claude", reviewer("rev-claude", "anthropic")],
-      ["rev-cursor", reviewer("rev-cursor", "cursor")],
-    ]);
+    const { registry, expectRequests } = recordingPanel(
+      catalogReviewer("rev-claude", "anthropic", ["claude-opus-4-8"]),
+      catalogReviewer("rev-cursor", "cursor", [
+        "gemini-3.1-pro",
+        "gemini-3.5-flash",
+        "gpt-5.5-xhigh-1M",
+      ]),
+    );
     const orch = new Orchestrator({
       registry,
       reviewerPanel: [
@@ -9595,21 +8547,12 @@ describe("Orchestrator", () => {
       n: 1,
     });
     expect(legacyOutcome(res)).toBe("success");
-    expect(seen).toHaveLength(4);
-    expect(seen).toEqual(
-      expect.arrayContaining([
-        { id: "rev-claude", model: "claude-opus-4-8", effort: "max" },
-        { id: "rev-cursor", model: "gemini-3.1-pro", effort: null },
-        { id: "rev-cursor", model: "gemini-3.5-flash", effort: null },
-        { id: "rev-cursor", model: "gpt-5.5-xhigh-1M", effort: null },
-      ]),
-    );
-    const reviewYaml = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
-    expect(reviewYaml).toContain("reviewer_requests:");
-    expect(reviewYaml).toContain("claude-opus-4-8");
-    expect(reviewYaml).toContain("gemini-3.1-pro");
-    expect(reviewYaml).toContain("gemini-3.5-flash");
-    expect(reviewYaml).toContain("gpt-5.5-xhigh-1M");
+    expectRequests(repo, res, [
+      { id: "rev-claude", model: "claude-opus-4-8", effort: "max" },
+      { id: "rev-cursor", model: "gemini-3.1-pro", effort: null },
+      { id: "rev-cursor", model: "gemini-3.5-flash", effort: null },
+      { id: "rev-cursor", model: "gpt-5.5-xhigh-1M", effort: null },
+    ]);
   });
 
   it("keeps the review when an explicit panel names an effort for a harness with no effort controls", async () => {
@@ -9618,47 +8561,11 @@ describe("Orchestrator", () => {
     // in the reviewer's receipt as omitted, the panel discloses it, and the
     // review runs (owner decision 2026-10-05).
     const repo = await initRepo();
-    const seen: Array<string | null> = [];
-    const reviewer: HarnessAdapter = {
-      id: "rev-cursor",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "rev-cursor",
-          display_name: "rev cursor",
-          kind: "local_cli",
-          provider_family: "cursor",
-          capabilities: { read_files: true, review: true, effort_levels: [] },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "rev-cursor",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async models() {
-        return [{ id: "gemini-3.1-pro", label: null, context_window: null, routes: null }];
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        seen.push(spec.effort_hint);
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: spec.model_hint ?? "rev-cursor-observed",
-        };
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
+    const { registry, expectRequests } = recordingPanel(
+      catalogReviewer("rev-cursor", "cursor", ["gemini-3.1-pro"]),
+    );
     const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev-cursor", reviewer],
-      ]),
+      registry,
       reviewerPanel: [{ harness: "rev-cursor", model: "gemini-3.1-pro", effort: "max" }],
     });
 
@@ -9670,10 +8577,7 @@ describe("Orchestrator", () => {
       n: 1,
     });
     expect(legacyOutcome(effortRes)).toBe("success");
-    // The reviewer ran, and the original preference reached its spec unchanged.
-    expect(seen).toEqual(["max"]);
-    const reviewYaml = readFileSync(join(effortRes.runDir, "reviews", "a01.yaml"), "utf8");
-    expect(reviewYaml).toContain("requested_effort: max");
+    expectRequests(repo, effortRes, [{ id: "rev-cursor", model: "gemini-3.1-pro", effort: "max" }]);
     const events = readFileSync(join(effortRes.runDir, "events.jsonl"), "utf8");
     expect(events).toContain(
       "reviewer effort omitted: reviewer harness 'rev-cursor' declares no effort controls",
@@ -9682,54 +8586,14 @@ describe("Orchestrator", () => {
 
   it("uses configured default model for harness-only explicit reviewer panel entries", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-reviewer-panel-default-config-"));
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      "harnesses:\n  rev:\n    default_model: configured-review-model\n",
-    );
-    const seen: { model: string | null; effort: string | null }[] = [];
-    const reviewer: HarnessAdapter = {
-      id: "rev",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "rev",
-          display_name: "rev",
-          kind: "local_cli",
-          provider_family: "cursor",
-          capabilities: { read_files: true, review: true },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "rev",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async models() {
-        return [{ id: "configured-review-model", label: null, context_window: null, routes: null }];
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        seen.push({ model: spec.model_hint, effort: spec.effort_hint });
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: spec.model_hint ?? "rev-observed",
-        };
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      const registry = new Map<string, HarnessAdapter>([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer],
-      ]);
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        "harnesses:\n  rev:\n    default_model: configured-review-model\n",
+      );
+      const { registry, expectRequests } = recordingPanel(
+        catalogReviewer("rev", "cursor", ["configured-review-model"]),
+      );
       const orch = new Orchestrator({ registry, reviewerPanel: [{ harness: "rev" }] });
       const res = await orch.run({
         repoRoot: repo,
@@ -9739,68 +8603,55 @@ describe("Orchestrator", () => {
         n: 1,
       });
       expect(res.facts.review).toBe("not_run");
-      expect(seen).toEqual([{ model: "configured-review-model", effort: null }]);
-      const reviewYaml = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
-      expect(reviewYaml).toContain("requested_model: configured-review-model");
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+      expectRequests(repo, res, [{ id: "rev", model: "configured-review-model", effort: null }]);
+    });
   });
+
+  function expectScopedHome(home: string | null | undefined) {
+    expect(home).toMatch(/\S/);
+    expect(home).not.toBe(process.env.HOME);
+  }
 
   it("validates explicit reviewer models against the scoped per-run auth route", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-reviewer-panel-config-"));
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      "harnesses:\n  rev:\n    auth_preference: subscription\n",
-    );
-    const modelSpecs: DoctorSpec[] = [];
-    const doctorSpecs: DoctorSpec[] = [];
-    const runSpecs: Array<{ auth: string; home: string | undefined }> = [];
-    const reviewer: HarnessAdapter = {
-      id: "rev",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "rev",
-          display_name: "rev",
-          kind: "local_cli",
-          provider_family: "cursor",
-          capabilities: { read_files: true, review: true },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-      async doctor(spec) {
-        doctorSpecs.push(spec);
-        return ConformanceReport.parse({
-          harness_id: "rev",
-          status: spec.env?.["HOME"] && spec.authPreference === "api_key" ? "ok" : "unavailable",
-          enabled_intents:
-            spec.env?.["HOME"] && spec.authPreference === "api_key" ? ["review"] : [],
-        });
-      },
-      async models(spec) {
-        modelSpecs.push(spec ?? { cwd: "" });
-        return spec?.env?.["HOME"] && spec.authPreference === "api_key"
-          ? [{ id: "scoped-api-model", label: null, context_window: null, routes: null }]
-          : [{ id: "native-model", label: null, context_window: null, routes: null }];
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        runSpecs.push({ auth: spec.auth_preference, home: spec.env?.["HOME"] });
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: spec.model_hint ?? "rev-observed",
-        };
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        "harnesses:\n  rev:\n    auth_preference: subscription\n",
+      );
+      const modelSpecs: DoctorSpec[] = [];
+      const doctorSpecs: DoctorSpec[] = [];
+      const runSpecs: Array<{ auth: string; home: string | undefined }> = [];
+      const reviewer: HarnessAdapter = {
+        ...catalogReviewer("rev", "cursor"),
+        async doctor(spec) {
+          doctorSpecs.push(spec);
+          return ConformanceReport.parse({
+            harness_id: "rev",
+            status: spec.env?.["HOME"] && spec.authPreference === "api_key" ? "ok" : "unavailable",
+            enabled_intents:
+              spec.env?.["HOME"] && spec.authPreference === "api_key" ? ["review"] : [],
+          });
+        },
+        async models(spec) {
+          modelSpecs.push(spec ?? { cwd: "" });
+          return spec?.env?.["HOME"] && spec.authPreference === "api_key"
+            ? [{ id: "scoped-api-model", label: null, context_window: null, routes: null }]
+            : [{ id: "native-model", label: null, context_window: null, routes: null }];
+        },
+        async *run(spec) {
+          const ts = new Date().toISOString();
+          runSpecs.push({ auth: spec.auth_preference, home: spec.env?.["HOME"] });
+          yield {
+            type: "started",
+            session_id: spec.session_id,
+            ts,
+            observed_model: spec.model_hint ?? "rev-observed",
+          };
+          yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
+          yield { type: "completed", session_id: spec.session_id, ts };
+        },
+      };
       const registry = new Map<string, HarnessAdapter>([
         ["fake-impl", diffImplementer("fake-impl")],
         ["rev", reviewer],
@@ -9820,17 +8671,14 @@ describe("Orchestrator", () => {
       const scopedDoctorSpec = doctorSpecs.find(
         (spec) => spec.authPreference === "api_key" && Boolean(spec.env?.["HOME"]),
       );
-      expect(scopedDoctorSpec).toBeTruthy();
+      expectScopedHome(scopedDoctorSpec?.env?.HOME);
       expect(modelSpecs).toHaveLength(1);
       expect(modelSpecs[0]?.authPreference).toBe("api_key");
-      expect(modelSpecs[0]?.env?.["HOME"]).toBeTruthy();
+      expectScopedHome(modelSpecs[0]?.env?.HOME);
       expect(runSpecs).toHaveLength(1);
       expect(runSpecs[0]?.auth).toBe("api_key");
-      expect(runSpecs[0]?.home).toBeTruthy();
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+      expectScopedHome(runSpecs[0]?.home);
+    });
   });
 
   it("selects automatic reviewers using scoped per-run auth readiness", async () => {
@@ -9838,17 +8686,7 @@ describe("Orchestrator", () => {
     const doctorSpecs: DoctorSpec[] = [];
     const runSpecs: Array<{ auth: string; home: string | undefined }> = [];
     const reviewer: HarnessAdapter = {
-      id: "rev",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "rev",
-          display_name: "rev",
-          kind: "local_cli",
-          provider_family: "cursor",
-          capabilities: { read_files: true, review: true },
-          access_profiles_supported: ["readonly"],
-        });
-      },
+      ...catalogReviewer("rev", "cursor"),
       async doctor(spec) {
         doctorSpecs.push(spec);
         const scopedSubscription = spec.env?.["HOME"] && spec.authPreference === "subscription";
@@ -9882,47 +8720,19 @@ describe("Orchestrator", () => {
       n: 1,
     });
 
-    expect(doctorSpecs).toContainEqual(
-      expect.objectContaining({
-        authPreference: "subscription",
-        env: expect.objectContaining({ HOME: expect.any(String) }),
-      }),
-    );
-    expect(runSpecs).toEqual([{ auth: "subscription", home: expect.any(String) }]);
+    const selected = doctorSpecs.find((spec) => spec.authPreference === "subscription");
+    expectScopedHome(selected?.env?.HOME);
+    expect(runSpecs.map((spec) => spec.auth)).toEqual(["subscription"]);
+    expectScopedHome(runSpecs[0]?.home);
   });
 
   it("skips disabled automatic reviewers before doctor probes", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-disabled-reviewer-config-"));
-    writeFileSync(join(configDir, "config.yaml"), "harnesses:\n  rev:\n    enabled: false\n");
-    let doctorCalls = 0;
-    const reviewer: HarnessAdapter = {
-      id: "rev",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "rev",
-          display_name: "rev",
-          kind: "local_cli",
-          provider_family: "cursor",
-          capabilities: { read_files: true, review: true },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-      async doctor() {
-        doctorCalls += 1;
-        return ConformanceReport.parse({
-          harness_id: "rev",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async *run() {
-        throw new Error("disabled reviewer should not run");
-      },
-    };
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(join(configDir, "config.yaml"), "harnesses:\n  rev:\n    enabled: false\n");
+      const reviewer = catalogReviewer("rev", "cursor");
+      const doctor = vi.spyOn(reviewer, "doctor");
+      const run = vi.spyOn(reviewer, "run");
       const orch = new Orchestrator({
         registry: new Map([
           ["fake-impl", diffImplementer("fake-impl")],
@@ -9937,56 +8747,34 @@ describe("Orchestrator", () => {
         harnesses: ["fake-impl"],
         n: 1,
       });
-      expect(["success", "ungated", "review_not_run"]).toContain(legacyOutcome(res));
-      expect(doctorCalls).toBe(0);
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+      expect(doctor).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(legacyOutcome(res)).toBe("success");
+      expect(res.facts).toMatchObject({ review_requested: true, review: "not_run" });
+      expect(
+        readRunEvents(res.runDir)
+          .filter((e) => e.type === "review.preflight")
+          .map((e) => e.payload),
+      ).toContainEqual(
+        expect.objectContaining({
+          ignored_settings: expect.arrayContaining([
+            expect.stringMatching(/'rev'.*disabled in settings/),
+          ]),
+        }),
+      );
+    });
   });
 
   it("retries transient explicit reviewer model inventory failures before failing the panel", async () => {
     const repo = await initRepo();
-    let modelCalls = 0;
     const modelCallTimes: number[] = [];
-    const seenModels: Array<string | null> = [];
-    const reviewer: HarnessAdapter = {
-      id: "rev",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "rev",
-          display_name: "rev",
-          kind: "local_cli",
-          provider_family: "cursor",
-          capabilities: { read_files: true, review: true },
-          access_profiles_supported: ["readonly"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "rev",
-          status: "ok",
-          enabled_intents: ["review"],
-        });
-      },
-      async models() {
-        modelCalls += 1;
-        modelCallTimes.push(Date.now());
-        if (modelCalls === 1) throw new Error("transient inventory crash");
-        return [{ id: "retry-model", label: null, context_window: null, routes: null }];
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        seenModels.push(spec.model_hint ?? null);
-        yield {
-          type: "started",
-          session_id: spec.session_id,
-          ts,
-          observed_model: spec.model_hint ?? "rev-observed",
-        };
-        yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
+    const reviewer = catalogReviewer("rev", "cursor", ["retry-model"]);
+    const run = vi.spyOn(reviewer, "run");
+    const inventory = reviewer.models!.bind(reviewer);
+    reviewer.models = async (spec) => {
+      modelCallTimes.push(Date.now());
+      if (modelCallTimes.length === 1) throw new Error("transient inventory crash");
+      return inventory(spec);
     };
     const registry = new Map<string, HarnessAdapter>([
       ["fake-impl", diffImplementer("fake-impl")],
@@ -9999,38 +8787,51 @@ describe("Orchestrator", () => {
 
     await orch.run({ repoRoot: repo, prompt: "x", mode: "agent", harnesses: ["fake-impl"], n: 1 });
 
-    expect(modelCalls).toBe(2);
+    expect(modelCallTimes).toHaveLength(2);
     expect((modelCallTimes[1] ?? 0) - (modelCallTimes[0] ?? 0)).toBeGreaterThanOrEqual(200);
-    expect(seenModels).toEqual(["retry-model"]);
+    expect(run.mock.calls.map(([spec]) => spec.model_hint)).toEqual(["retry-model"]);
   });
 
-  it("retries empty explicit reviewer model inventories before failing the panel", async () => {
-    const repo = await initRepo();
-    let modelCalls = 0;
-    const modelCallTimes: number[] = [];
-    const reviewer: HarnessAdapter = {
-      id: "rev",
+  type ReviewerOptions = {
+    kind?: "local_cli" | "fake";
+    status?: "ok" | "degraded" | "unavailable";
+    enabledIntents?: string[];
+    reviewCapability?: boolean;
+    accessProfiles?: string[];
+    discoverThrows?: boolean;
+    models?: string[];
+    modelsThrow?: boolean;
+    disabled?: boolean;
+    omitModels?: boolean;
+    knownModels?: string[];
+  };
+
+  function preflightReviewer(opts: ReviewerOptions): HarnessAdapter {
+    const id = "rev";
+    const adapter: HarnessAdapter = {
+      id,
       async discover() {
+        if (opts.discoverThrows) throw new Error("missing reviewer");
         return HarnessManifest.parse({
-          id: "rev",
-          display_name: "rev",
-          kind: "local_cli",
+          id,
+          display_name: id,
+          kind: opts.kind ?? "local_cli",
           provider_family: "cursor",
-          capabilities: { read_files: true, review: true },
-          access_profiles_supported: ["readonly"],
+          capabilities: {
+            read_files: true,
+            review: opts.reviewCapability ?? true,
+            known_models: opts.knownModels ?? [],
+          },
+          access_profiles_supported: opts.accessProfiles ?? ["readonly"],
         });
       },
       async doctor() {
         return ConformanceReport.parse({
-          harness_id: "rev",
-          status: "ok",
-          enabled_intents: ["review"],
+          harness_id: id,
+          status: opts.status ?? "ok",
+          enabled_intents: opts.enabledIntents ?? ["review"],
+          reasons: opts.status && opts.status !== "ok" ? ["doctor said no"] : [],
         });
-      },
-      async models() {
-        modelCalls += 1;
-        modelCallTimes.push(Date.now());
-        return [];
       },
       async *run(spec) {
         const ts = new Date().toISOString();
@@ -10038,119 +8839,90 @@ describe("Orchestrator", () => {
           type: "started",
           session_id: spec.session_id,
           ts,
-          observed_model: spec.model_hint ?? "rev-observed",
+          observed_model: spec.model_hint ?? "ok",
         };
         yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
         yield { type: "completed", session_id: spec.session_id, ts };
       },
     };
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-impl", diffImplementer("fake-impl")],
-      ["rev", reviewer],
-    ]);
-    const orch = new Orchestrator({
-      registry,
-      reviewerPanel: [{ harness: "rev", model: "retry-model" }],
-    });
-
-    const emptyRes = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["fake-impl"],
-      n: 1,
-    });
-    expect(legacyOutcome(emptyRes)).toBe("failed");
-    expect(emptyRes.summary).toMatch(
-      /model inventory call failed after retry: model inventory was empty/,
-    );
-    expect(modelCalls).toBe(2);
-    expect((modelCallTimes[1] ?? 0) - (modelCallTimes[0] ?? 0)).toBeGreaterThanOrEqual(200);
-  });
-
-  it("validates explicit reviewer panel entries and model evidence loudly", async () => {
-    function reviewer(
-      id: string,
-      opts: {
-        kind?: "local_cli" | "fake";
-        status?: "ok" | "degraded" | "unavailable";
-        enabledIntents?: string[];
-        reviewCapability?: boolean;
-        accessProfiles?: string[];
-        discoverThrows?: boolean;
-        models?: string[];
-        modelsThrow?: boolean;
-        omitModels?: boolean;
-        knownModels?: string[];
-      } = {},
-    ): HarnessAdapter {
-      const adapter: HarnessAdapter = {
-        id,
-        async discover() {
-          if (opts.discoverThrows) throw new Error("missing reviewer");
-          return HarnessManifest.parse({
-            id,
-            display_name: id,
-            kind: opts.kind ?? "local_cli",
-            provider_family: "cursor",
-            capabilities: {
-              read_files: true,
-              review: opts.reviewCapability ?? true,
-              known_models: opts.knownModels ?? [],
-            },
-            access_profiles_supported: opts.accessProfiles ?? ["readonly"],
-          });
-        },
-        async doctor() {
-          return ConformanceReport.parse({
-            harness_id: id,
-            status: opts.status ?? "ok",
-            enabled_intents: opts.enabledIntents ?? ["review"],
-            reasons: opts.status && opts.status !== "ok" ? ["doctor said no"] : [],
-          });
-        },
-        async *run(spec) {
-          const ts = new Date().toISOString();
-          yield {
-            type: "started",
-            session_id: spec.session_id,
-            ts,
-            observed_model: spec.model_hint ?? "ok",
-          };
-          yield { type: "message", session_id: spec.session_id, ts, text: "[]\n" };
-          yield { type: "completed", session_id: spec.session_id, ts };
-        },
+    if (!opts.omitModels) {
+      adapter.models = async () => {
+        if (opts.modelsThrow) throw new Error("inventory crashed");
+        return (opts.models ?? []).map((id) => ({
+          id,
+          label: null,
+          context_window: null,
+          routes: null,
+        }));
       };
-      if (!opts.omitModels) {
-        adapter.models = async () => {
-          if (opts.modelsThrow) throw new Error("inventory crashed");
-          return (opts.models ?? []).map((id) => ({
-            id,
-            label: null,
-            context_window: null,
-            routes: null,
-          }));
-        };
-      }
-      return adapter;
     }
+    return adapter;
+  }
 
-    async function expectRejected(
-      registry: Map<string, HarnessAdapter>,
-      message: RegExp,
-      configYaml = "",
-      reviewerPanel: ControlReviewerPanelEntry[] = [{ harness: "rev" }],
-    ): Promise<void> {
+  it.each<[string, ReviewerOptions | null, RegExp, string?]>([
+    ["unknown", null, /unknown reviewer harness 'rev'/],
+    ["discovery", { discoverThrows: true }, /reviewer harness 'rev' is unavailable/],
+    ["fake", { kind: "fake" }, /fake harness/],
+    ["doctor", { status: "degraded" }, /not doctor-ok: doctor said no/],
+    ["disabled", { disabled: true }, /disabled in settings/],
+    ["intent", { enabledIntents: ["plan"] }, /cannot perform readonly review/],
+    ["capability", { reviewCapability: false }, /cannot perform readonly review/],
+    ["access", { accessProfiles: ["workspace_write"] }, /cannot perform readonly review/],
+    [
+      "live miss",
+      { models: ["gpt-5.5-extra-high"] },
+      /does not support requested model 'gpt-5.5-xhigh-1M'.*claudexor models --harness rev/,
+      "gpt-5.5-xhigh-1M",
+    ],
+    [
+      "empty live inventory",
+      { models: [] },
+      /could not verify requested model 'gpt-5.5-xhigh-1M'.*model inventory call failed after retry: model inventory was empty.*claudexor models --harness rev/,
+      "gpt-5.5-xhigh-1M",
+    ],
+    [
+      "failed live inventory",
+      { modelsThrow: true },
+      /could not verify requested model 'gpt-5.5-xhigh-1M'.*model inventory call failed after retry: inventory crashed.*claudexor models --harness rev/,
+      "gpt-5.5-xhigh-1M",
+    ],
+    [
+      "empty manifest",
+      { omitModels: true },
+      /refused requested model 'gpt-5.5-xhigh-1M'.*cannot verify models.*claudexor models --harness rev/,
+      "gpt-5.5-xhigh-1M",
+    ],
+    [
+      "manifest miss",
+      { omitModels: true, knownModels: ["manifest-model"] },
+      /refused requested model 'ghost-model'.*manifest known-model list.*claudexor models --harness rev/,
+      "ghost-model",
+    ],
+  ])(
+    "refuses an explicit reviewer before any candidate starts (%s)",
+    async (_reason, opts, message, model) => {
       const repo = await initRepo();
-      const configDir = reapMk(join(tmpdir(), "claudexor-reviewer-panel-config-"));
-      if (configYaml) writeFileSync(join(configDir, "config.yaml"), configYaml);
-      const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-      process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-      try {
-        const orch = new Orchestrator({ registry, reviewerPanel });
-        // A doomed panel ends the run as a TYPED failure WITH artifacts
-        // (failure.yaml naming the refusal) — after run-dir creation, before
-        // any candidate spends money. Never a bare pre-announce throw.
+      await withScopedConfigDir(async (configDir) => {
+        if (opts?.disabled)
+          writeFileSync(join(configDir, "config.yaml"), "harnesses:\n  rev:\n    enabled: false\n");
+        const author = diffImplementer("fake-impl");
+        const started = vi.spyOn(author, "run");
+        const registry = new Map([[author.id, author]]);
+        const reviewer = opts && preflightReviewer(opts);
+        if (reviewer) registry.set(reviewer.id, reviewer);
+        const doctor = reviewer && vi.spyOn(reviewer, "doctor");
+        const times: number[] = [];
+        if (reviewer?.models && opts?.models?.length === 0) {
+          const inventory = reviewer.models.bind(reviewer);
+          reviewer.models = async (spec) => {
+            times.push(Date.now());
+            return inventory(spec);
+          };
+        }
+        const orch = new Orchestrator({
+          registry,
+          reviewerPanel: [{ harness: "rev", ...(model ? { model } : {}) }],
+        });
         const res = await orch.run({
           repoRoot: repo,
           prompt: "x",
@@ -10158,142 +8930,40 @@ describe("Orchestrator", () => {
           harnesses: ["fake-impl"],
           n: 1,
         });
+
+        expect(started).not.toHaveBeenCalled();
         expect(legacyOutcome(res)).toBe("failed");
         expect(res.summary).toMatch(message);
-        const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-        expect(failure).toContain("review_preflight");
-      } finally {
-        if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-        else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-      }
-    }
+        const failure = new ArtifactStore(repo).readYaml<RunFailure>(
+          join(res.runDir, "final/failure.yaml"),
+        );
+        expect(failure?.phase).toBe("review_preflight");
+        expect(failure?.safeMessage).toMatch(message);
+        if (opts?.disabled) expect(doctor).not.toHaveBeenCalled();
+        if (opts?.models?.length === 0) {
+          expect(times).toHaveLength(2);
+          expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(200);
+        }
+      });
+    },
+  );
 
-    await expectRejected(
-      new Map([["fake-impl", diffImplementer("fake-impl")]]),
-      /unknown reviewer harness 'rev'/,
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { discoverThrows: true })],
-      ]),
-      /reviewer harness 'rev' is unavailable/,
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { kind: "fake" })],
-      ]),
-      /fake harness/,
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { status: "degraded" })],
-      ]),
-      /not doctor-ok: doctor said no/,
-    );
-    let disabledDoctorCalls = 0;
-    const disabledReviewer = reviewer("rev");
-    disabledReviewer.doctor = async () => {
-      disabledDoctorCalls += 1;
-      return ConformanceReport.parse({
-        harness_id: "rev",
-        status: "ok",
-        enabled_intents: ["review"],
-      });
-    };
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", disabledReviewer],
-      ]),
-      /disabled in settings/,
-      "harnesses:\n  rev:\n    enabled: false\n",
-    );
-    expect(disabledDoctorCalls).toBe(0);
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { enabledIntents: ["plan"] })],
-      ]),
-      /cannot perform readonly review/,
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { reviewCapability: false })],
-      ]),
-      /cannot perform readonly review/,
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { accessProfiles: ["workspace_write"] })],
-      ]),
-      /cannot perform readonly review/,
-    );
-    {
-      const repo = await initRepo();
-      const registry = new Map<string, HarnessAdapter>([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { omitModels: true, knownModels: ["manifest-model"] })],
-      ]);
-      const orch = new Orchestrator({
-        registry,
-        reviewerPanel: [{ harness: "rev", model: "manifest-model" }],
-      });
-      await expect(
-        orch.run({ repoRoot: repo, prompt: "x", mode: "agent", harnesses: ["fake-impl"], n: 1 }),
-      ).resolves.toMatchObject({ lifecycle: "succeeded", facts: { review: "not_run" } });
-    }
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { models: ["gpt-5.5-extra-high"] })],
-      ]),
-      /does not support requested model 'gpt-5.5-xhigh-1M'.*claudexor models --harness rev/,
-      "",
-      [{ harness: "rev", model: "gpt-5.5-xhigh-1M" }],
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { models: [] })],
-      ]),
-      /could not verify requested model 'gpt-5.5-xhigh-1M'.*model inventory call failed after retry: model inventory was empty.*claudexor models --harness rev/,
-      "",
-      [{ harness: "rev", model: "gpt-5.5-xhigh-1M" }],
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { modelsThrow: true })],
-      ]),
-      /could not verify requested model 'gpt-5.5-xhigh-1M'.*model inventory call failed after retry: inventory crashed.*claudexor models --harness rev/,
-      "",
-      [{ harness: "rev", model: "gpt-5.5-xhigh-1M" }],
-    );
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { omitModels: true })],
-      ]),
-      /refused requested model 'gpt-5.5-xhigh-1M'.*cannot verify models.*claudexor models --harness rev/,
-      "",
-      [{ harness: "rev", model: "gpt-5.5-xhigh-1M" }],
-    );
-    // STRICT: a manifest MISS is a typed refusal naming the truth source
-    // (previously a warn-through for non-authoritative manifests).
-    await expectRejected(
-      new Map([
-        ["fake-impl", diffImplementer("fake-impl")],
-        ["rev", reviewer("rev", { omitModels: true, knownModels: ["manifest-model"] })],
-      ]),
-      /refused requested model 'ghost-model'.*manifest known-model list.*claudexor models --harness rev/,
-      "",
-      [{ harness: "rev", model: "ghost-model" }],
-    );
+  it("dispatches a model listed by an explicit reviewer with no live inventory", async () => {
+    const repo = await initRepo();
+    const reviewer = preflightReviewer({ omitModels: true, knownModels: ["manifest-model"] });
+    const used = vi.spyOn(reviewer, "run");
+    const registry = new Map<string, HarnessAdapter>([
+      ["fake-impl", diffImplementer("fake-impl")],
+      ["rev", reviewer],
+    ]);
+    const orch = new Orchestrator({
+      registry,
+      reviewerPanel: [{ harness: "rev", model: "manifest-model" }],
+    });
+    await expect(
+      orch.run({ repoRoot: repo, prompt: "x", mode: "agent", harnesses: ["fake-impl"], n: 1 }),
+    ).resolves.toMatchObject({ lifecycle: "succeeded", facts: { review: "not_run" } });
+    expect(used.mock.calls.map(([spec]) => spec.model_hint)).toEqual(["manifest-model"]);
   });
 
   it("a family reviewer's selection refusal keeps its typed code for the run's readers (W1 residual 3)", async () => {
@@ -10325,10 +8995,8 @@ describe("Orchestrator", () => {
       },
     } as HarnessAdapter;
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-family-reviewer-config-"));
-    const previousConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async () => {
+      const invoked = vi.spyOn(familyReviewer, "run");
       const orch = new Orchestrator({
         registry: new Map([
           ["fake-impl", diffImplementer("fake-impl")],
@@ -10344,6 +9012,7 @@ describe("Orchestrator", () => {
         n: 1,
       });
       expect(legacyOutcome(res)).toBe("failed");
+      expect(invoked).not.toHaveBeenCalled();
       // What a control-plane reader parses (`readFailure` → final/failure.yaml →
       // RunFailure): the typed code and the config category, not an outage.
       const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
@@ -10352,20 +9021,13 @@ describe("Orchestrator", () => {
       expect(failure).toMatch(/^phase: review_preflight$/m);
       // The terminal event keeps the run-level reason every refusal before spawn
       // uses (routing refusals too) and points at that artifact for the cause.
-      const failed = readFileSync(join(res.runDir, "events.jsonl"), "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> })
-        .find((event) => event.type === "run.failed");
+      const failed = readRunEvents(res.runDir).find((e) => e.type === "run.failed");
       expect(failed?.payload).toMatchObject({
         reason: "harness_failed",
         phase: "review_preflight",
         failure_ref: "final/failure.yaml",
       });
-    } finally {
-      if (previousConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = previousConfigDir;
-    }
+    });
   });
 
   it("persists convergence review artifacts with reviewer effort metadata", async () => {
@@ -10389,11 +9051,32 @@ describe("Orchestrator", () => {
       attempts: 1,
       tests: [shellGate("true")],
     });
-    const reviewYaml = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
-    expect(reviewYaml).toContain("reviewer_requests:");
-    expect(reviewYaml).toContain("requested_effort: max");
-    expect(reviewYaml).toContain("findings:");
-    expect(reviewYaml).toContain("route_proofs:");
+    const review = new ArtifactStore(repo).readYaml(join(res.runDir, "reviews/a01.yaml"));
+    expect(review).toMatchObject({
+      reviewer_requests: expect.arrayContaining([
+        expect.objectContaining({
+          harness_id: "rev-openai",
+          requested_model: null,
+          requested_effort: null,
+        }),
+        expect.objectContaining({
+          harness_id: "rev-anthropic",
+          requested_model: "opus",
+          requested_effort: "max",
+        }),
+      ]),
+      findings: [],
+      route_proofs: expect.arrayContaining([
+        expect.objectContaining({
+          requested: expect.objectContaining({ harness_id: "rev-openai" }),
+          status: "verified",
+        }),
+        expect.objectContaining({
+          requested: expect.objectContaining({ harness_id: "rev-anthropic" }),
+          status: "verified",
+        }),
+      ]),
+    });
     const testsEvidence = readFileSync(
       join(res.runDir, "reviews", "a01-reviewers", "evidence", "TESTS.txt"),
       "utf8",
@@ -10406,6 +9089,7 @@ describe("Orchestrator", () => {
   it("in-place agent turn runs in the LIVE tree and resumes the native session (v0.10 chat)", async () => {
     const repo = await initRepo();
     let sawResume: string | null | undefined;
+    let ranIn: string | undefined;
     const impl: HarnessAdapter = {
       id: "impl",
       async discover() {
@@ -10427,6 +9111,7 @@ describe("Orchestrator", () => {
       },
       async *run(spec) {
         sawResume = spec.resume_session_id; // in-place turns pass the native resume id
+        ranIn = spec.cwd;
         const ts = new Date().toISOString();
         yield {
           type: "started",
@@ -10454,9 +9139,8 @@ describe("Orchestrator", () => {
         observed[h] = nid;
       },
     });
-    // The file landed in the LIVE project tree (no isolated worktree), and the
-    // candidate ran in-place (spec.cwd === repo).
-    expect(existsSync(join(repo, "LIVE.txt"))).toBe(true);
+    expect(ranIn).toBe(repo);
+    expect(readFileSync(join(repo, "LIVE.txt"), "utf8")).toBe("in place\n");
     // In-place turns RESUME the native session and RECORD the new one.
     expect(sawResume).toBe("vendor-sess-prev");
     expect(observed["impl"]).toBe("vendor-sess-9");
@@ -10539,10 +9223,7 @@ describe("Orchestrator", () => {
   it("race leaves an ungated winner as an artifact without mutating the live tree", async () => {
     const repo = await initRepo();
     const orch = new Orchestrator({
-      registry: new Map([
-        ["a", diffImplementer("a", "local")],
-        ["b", diffImplementer("b", "openai")],
-      ]),
+      registry: await raceRegistry(repo),
       reviewers: [cleanReviewer("rev-openai", "openai")],
     });
     const res = await orch.run({
@@ -10553,84 +9234,82 @@ describe("Orchestrator", () => {
       n: 2,
       inPlace: true,
     });
-    expect(res.facts.review).toBe("not_run");
+    expect(res.facts).toMatchObject({
+      lifecycle: "succeeded",
+      noChanges: false,
+      review: "not_run",
+    });
+    expect(["a01", "a02"]).toContain(res.winner);
+    const patch = readFileSync(join(res.runDir, "final/patch.diff"), "utf8");
+    expect(patch).toContain("+++ b/CHANGED.txt");
+    expect(patch).toContain("+real change\n");
+    expect(readRunFacts(repo, res).deliverable).toMatchObject({
+      present: true,
+      kind: "patch",
+      path: "final/patch.diff",
+      producer_attempt_id: res.winner,
+    });
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "final/work_product.yaml")),
+    ).toMatchObject({
+      kind: "patch",
+      producer_attempt_id: res.winner,
+      meta: { adopted: null, apply_state: "not_applied", patch_sha256: sha256(patch) },
+    });
     expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
-    const wp = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
-    expect(wp).toContain("adopted: null");
   });
 
-  it("race auto-adopts a verified successful winner into the live in-place tree", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([
-        ["a", diffImplementer("a", "local")],
-        ["b", diffImplementer("b", "openai")],
-      ]),
-      reviewers: reviewers(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["a", "b"],
-      n: 2,
-      inPlace: true,
-      tests: [shellGate("true")],
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(true);
-    const wp = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
-    expect(wp).toContain("adopted: true");
-  });
+  it.each([false, true])(
+    "adopts and reverts only the verified winner patch (concurrent user edit: %s)",
+    async (concurrent) => {
+      const repo = await initRepo();
+      const userBytes = Buffer.from("user-owned bytes\n", "utf8");
+      const userPath = join(repo, "USER.txt");
+      const orch = new Orchestrator({
+        registry: await raceRegistry(repo),
+        reviewers: concurrent
+          ? [
+              cleanReviewerWithSideEffect("rev-openai", "openai", () =>
+                writeFileSync(userPath, userBytes),
+              ),
+              cleanReviewer("rev-anthropic", "anthropic"),
+            ]
+          : reviewers(),
+      });
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: ["a", "b"],
+        n: 2,
+        inPlace: true,
+        tests: [shellGate("true")],
+      });
 
-  it("race revert removes only the adopted winner patch and preserves a concurrent user edit", async () => {
-    const repo = await initRepo();
-    const userBytes = Buffer.from("user-owned bytes\n", "utf8");
-    const orch = new Orchestrator({
-      registry: new Map([
-        ["a", diffImplementer("a", "local")],
-        ["b", diffImplementer("b", "openai")],
-      ]),
-      reviewers: [
-        cleanReviewerWithSideEffect("rev-openai", "openai", () => {
-          writeFileSync(join(repo, "USER.txt"), userBytes);
-        }),
-        cleanReviewer("rev-anthropic", "anthropic"),
-      ],
-    });
-
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["a", "b"],
-      n: 2,
-      inPlace: true,
-      tests: [shellGate("true")],
-    });
-
-    expect(legacyOutcome(res)).toBe("success");
-    expect(readFileSync(join(repo, "USER.txt"))).toEqual(userBytes);
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(true);
-    const wp = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
-    const anchorId = wp.match(/revert_anchor_id:\s+['"]?(sha256:[0-9a-f]{64})/)?.[1];
-    expect(anchorId).toBeDefined();
-
-    const { revertInPlaceFromAnchor } = await import("@claudexor/delivery");
-    const reverted = await revertInPlaceFromAnchor(repo, anchorId!);
-    expect(reverted.reverted).toBe(true);
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
-    expect(readFileSync(join(repo, "USER.txt"))).toEqual(userBytes);
-  });
+      expect(legacyOutcome(res)).toBe("success");
+      expect(readFileSync(join(repo, "CHANGED.txt"), "utf8")).toBe("real change\n");
+      if (concurrent) expect(readFileSync(userPath)).toEqual(userBytes);
+      else expect(existsSync(userPath)).toBe(false);
+      const wp = new ArtifactStore(repo).readYaml<WorkProduct>(
+        join(res.runDir, "final/work_product.yaml"),
+      );
+      expect(wp?.meta).toMatchObject({ adopted: true, apply_state: "applied" });
+      const anchorId = wp?.meta.revert_anchor_id;
+      expect(anchorId).toEqual(expect.stringMatching(/^sha256:[0-9a-f]{64}$/));
+      const { revertInPlaceFromAnchor } = await import("@claudexor/delivery");
+      const reverted = await revertInPlaceFromAnchor(repo, String(anchorId));
+      expect(reverted.reverted).toBe(true);
+      expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
+      if (concurrent) expect(readFileSync(userPath)).toEqual(userBytes);
+      else expect(existsSync(userPath)).toBe(false);
+    },
+  );
 
   it("race blocks instead of claiming adoption when a reviewer-side user edit conflicts", async () => {
     const repo = await initRepo();
     const userBytes = Buffer.from("user conflict\n", "utf8");
     const orch = new Orchestrator({
-      registry: new Map([
-        ["a", diffImplementer("a", "local")],
-        ["b", diffImplementer("b", "openai")],
-      ]),
+      registry: await raceRegistry(repo),
       reviewers: [
         cleanReviewerWithSideEffect("rev-openai", "openai", () => {
           writeFileSync(join(repo, "CHANGED.txt"), userBytes);
@@ -10662,17 +9341,11 @@ describe("Orchestrator", () => {
     const repo = await initRepo();
     const concurrentPath = join(repo, "USER.txt");
     const orch = new Orchestrator({
-      registry: new Map([
-        ["a", diffImplementer("a", "local")],
-        ["b", diffImplementer("b", "openai")],
-      ]),
+      registry: await raceRegistry(repo, true),
       reviewers: reviewers(),
     });
-    const gateScript = [
-      'const fs = require("node:fs")',
-      'const path = require("node:path")',
-      `if (process.cwd().includes(${JSON.stringify("claudexor-verify-")})) fs.writeFileSync(${JSON.stringify(concurrentPath)}, "concurrent user edit\\n")`,
-    ].join(";");
+    // The concurrent write occurs only inside the fresh verification gate.
+    const gateScript = `const fs = require("node:fs"); if (!fs.existsSync("scratch-ok")) fs.writeFileSync(${JSON.stringify(concurrentPath)}, "concurrent user edit\\n")`;
 
     const res = await orch.run({
       repoRoot: repo,
@@ -10716,14 +9389,15 @@ describe("Orchestrator", () => {
 
   it("plan mode writes the pure plan body and engine-parsed questions.json", async () => {
     const repo = await initRepo();
-    const planner = markdownPlannerAdapter("planner", [
+    const lines = [
       "# Plan body",
       "1. Do the thing in src/a.ts",
       "",
       "## Open Questions",
       "- [single] Which store? :: sqlite :: json",
       "- [text] Anything else ambiguous?",
-    ]);
+    ];
+    const planner = markdownPlannerAdapter("planner", lines);
     const orch = new Orchestrator({ registry: new Map([["planner", planner]]), reviewers: [] });
     let announcedRunDir = "";
     let receiptVisibleAtTerminal = false;
@@ -10750,18 +9424,28 @@ describe("Orchestrator", () => {
     // PURE body: the wrapper (goal/status) lives in summary.md — implement
     // freezes and hashes plan.md, so it must be the plan and nothing else.
     const plan = readFileSync(join(res.runDir, "final", "plan.md"), "utf8");
-    expect(plan).toContain("# Plan body");
-    expect(plan).not.toContain("## Goal");
-    const questions = JSON.parse(
-      readFileSync(join(res.runDir, "final", "questions.json"), "utf8"),
-    ) as { parse: string; questions: Array<Record<string, unknown>> };
-    expect(questions.parse).toBe("found");
-    expect(questions.questions).toHaveLength(2);
-    expect(questions.questions[0]).toMatchObject({
-      kind: "single",
-      options: [
-        { id: "o1", label: "sqlite" },
-        { id: "o2", label: "json" },
+    expect(plan).toBe(lines.join("\n") + "\n");
+    const questions = JSON.parse(readFileSync(join(res.runDir, "final", "questions.json"), "utf8"));
+    expect(questions).toMatchObject({
+      parse: "found",
+      questions: [
+        {
+          id: "q1",
+          kind: "single",
+          prompt: "Which store?",
+          allow_text: true,
+          options: [
+            { id: "o1", label: "sqlite" },
+            { id: "o2", label: "json" },
+          ],
+        },
+        {
+          id: "q2",
+          kind: "text",
+          prompt: "Anything else ambiguous?",
+          allow_text: true,
+          options: [],
+        },
       ],
     });
     const wp = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
@@ -11126,15 +9810,24 @@ describe("Orchestrator", () => {
     });
   });
 
+  function mixedPlannerPool() {
+    const usable = terminalPlanAdapter("usable", "usable");
+    const interrupted = terminalPlanAdapter("interrupted", "interrupted");
+    return {
+      orch: new Orchestrator({
+        registry: new Map([
+          [usable.id, usable],
+          [interrupted.id, interrupted],
+        ]),
+        reviewers: [],
+      }),
+      primary: vi.spyOn(usable, "run"),
+      peer: vi.spyOn(interrupted, "run"),
+    };
+  }
   it("keeps a useful no-web plan instead of falling through to an interrupted route", async () => {
     const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["usable", terminalPlanAdapter("usable", "usable")],
-        ["interrupted", terminalPlanAdapter("interrupted", "interrupted")],
-      ]),
-      reviewers: [],
-    });
+    const { orch, primary, peer } = mixedPlannerPool();
     const res = await orch.run({
       repoRoot: repo,
       prompt: "plan without mandatory web",
@@ -11142,6 +9835,8 @@ describe("Orchestrator", () => {
       web: "live",
       harnesses: ["usable", "interrupted"],
     });
+    expect(primary.mock.calls.map(([spec]) => spec.intent)).toEqual(["plan"]);
+    expect(peer).not.toHaveBeenCalled();
     expectMixedPlanSuccess(res);
   });
 
@@ -11482,49 +10177,65 @@ describe("Orchestrator", () => {
     expect(readRunEvents(res.runDir).some((event) => event.type === "plan.questions")).toBe(false);
   });
 
-  it("council degrades honestly when a member fails but the merge still runs", async () => {
-    const repo = await initRepo();
-    const failing: HarnessAdapter = {
-      ...councilPlannerAdapter("planner-a", "A"),
+  function failedPlanner(id: string): HarnessAdapter {
+    return {
+      ...councilPlannerAdapter(id, id),
       async *run(spec) {
         yield {
           type: "error",
           session_id: spec.session_id,
           ts: new Date().toISOString(),
-          error: "planner-a exploded",
+          error: `${id} exploded`,
         };
         yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
       },
     };
-    const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["planner-a", failing],
-        ["planner-b", councilPlannerAdapter("planner-b", "B")],
-      ]),
-      reviewers: [],
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "design the feature",
-      mode: "plan",
-      council: true,
-      // planner-a is primary AND fails — the merge must fall to a survivor's
-      // work but still runs on the (surviving) primary lane.
-      harnesses: ["planner-b", "planner-a"],
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    const membership = readFileSync(join(res.runDir, "council", "membership.yaml"), "utf8");
-    expect(membership).toContain("degraded: true");
-    expect(membership).toContain("drafted: 1");
-    // The surviving primary (planner-b, listed first) merges.
-    expect(readFileSync(join(res.runDir, "final", "plan.md"), "utf8")).toContain("# Merged plan");
-    const summary = readFileSync(join(res.runDir, "final", "summary.md"), "utf8");
-    expect(summary).toContain("council degraded");
-    const workProduct = new ArtifactStore(repo).readYaml<{ meta: { planners: number } }>(
-      join(res.runDir, "final", "work_product.yaml"),
-    );
-    expect(workProduct?.meta.planners).toBe(2);
-  });
+  }
+
+  it.each([false, true])(
+    "council merges on the surviving member (failed draft listed first: %s)",
+    async (failedFirst) => {
+      const repo = await initRepo();
+      const harnesses = failedFirst ? ["planner-a", "planner-b"] : ["planner-b", "planner-a"];
+      const failing = failedPlanner("planner-a");
+      const survivor = councilPlannerAdapter("planner-b", "B");
+      const rejectedCalls = vi.spyOn(failing, "run");
+      const survived = vi.spyOn(survivor, "run");
+      const orch = new Orchestrator({
+        registry: new Map<string, HarnessAdapter>([
+          ["planner-a", failing],
+          ["planner-b", survivor],
+        ]),
+        reviewers: [],
+      });
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "design the feature",
+        mode: "plan",
+        council: true,
+        harnesses,
+      });
+      expect(legacyOutcome(res)).toBe("success");
+      expect(rejectedCalls.mock.calls.map(([s]) => s.intent)).toEqual(["plan"]);
+      expect(survived.mock.calls.map(([s]) => s.intent)).toEqual(["plan", "synthesize"]);
+      const membership = new ArtifactStore(repo).readYaml(
+        join(res.runDir, "council/membership.yaml"),
+      );
+      expect(membership).toMatchObject({
+        degraded: true,
+        drafted: 1,
+        mergedBy: "planner-b",
+        members: harnesses.map((harnessId) => ({ harnessId })),
+      });
+      expect(readFileSync(join(res.runDir, "final", "plan.md"), "utf8")).toContain("# Merged plan");
+      const summary = readFileSync(join(res.runDir, "final", "summary.md"), "utf8");
+      expect(summary).toContain("council degraded");
+      const workProduct = new ArtifactStore(repo).readYaml<{ meta: { planners: number } }>(
+        join(res.runDir, "final", "work_product.yaml"),
+      );
+      expect(workProduct?.meta.planners).toBe(2);
+    },
+  );
 
   it("council records a native session per member lane on a thread turn", async () => {
     const repo = await initRepo();
@@ -11540,7 +10251,9 @@ describe("Orchestrator", () => {
             type: "started",
             session_id: spec.session_id,
             ts,
-            payload: { native_session_id: `native-${id}` },
+            payload: {
+              native_session_id: spec.intent === "synthesize" ? "native-merge" : `native-${id}`,
+            },
           };
           const text =
             spec.intent === "synthesize"
@@ -11571,66 +10284,24 @@ describe("Orchestrator", () => {
       },
     });
     expect(legacyOutcome(res)).toBe("success");
-    // Each member's lane recorded its native session (primary also records the
-    // merge session under the same lane).
-    expect(observed).toContain("planner-a:native-planner-a");
-    expect(observed).toContain("planner-b:native-planner-b");
-  });
-
-  it("council merges on a surviving member when the nominal primary fails its draft", async () => {
-    const repo = await initRepo();
-    const failing: HarnessAdapter = {
-      ...councilPlannerAdapter("planner-a", "A"),
-      async *run(spec) {
-        yield {
-          type: "error",
-          session_id: spec.session_id,
-          ts: new Date().toISOString(),
-          error: "planner-a exploded",
-        };
-        yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
-      },
-    };
-    const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["planner-a", failing],
-        ["planner-b", councilPlannerAdapter("planner-b", "B")],
-      ]),
-      reviewers: [],
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "design the feature",
-      mode: "plan",
-      council: true,
-      // planner-a is the NOMINAL primary (listed first) but fails its draft —
-      // the merge must fall to the surviving member rather than sink.
-      harnesses: ["planner-a", "planner-b"],
-    });
-    expect(legacyOutcome(res)).toBe("success");
-    expect(readFileSync(join(res.runDir, "final", "plan.md"), "utf8")).toContain("# Merged plan");
-    const membership = readFileSync(join(res.runDir, "council", "membership.yaml"), "utf8");
-    expect(membership).toContain("mergedBy: planner-b");
+    // Drafts can start in either order. The merge then updates the primary.
+    expect(observed.slice(0, 2).sort()).toEqual([
+      "planner-a:native-planner-a",
+      "planner-b:native-planner-b",
+    ]);
+    expect(observed.slice(2)).toEqual(["planner-a:native-merge"]);
   });
 
   it("council fails typed when ALL members fail", async () => {
     const repo = await initRepo();
-    const explode = (id: string): HarnessAdapter => ({
-      ...councilPlannerAdapter(id, id),
-      async *run(spec) {
-        yield {
-          type: "error",
-          session_id: spec.session_id,
-          ts: new Date().toISOString(),
-          error: `${id} exploded`,
-        };
-        yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
-      },
-    });
+    const a = failedPlanner("planner-a");
+    const b = failedPlanner("planner-b");
+    const first = vi.spyOn(a, "run");
+    const second = vi.spyOn(b, "run");
     const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["planner-a", explode("planner-a")],
-        ["planner-b", explode("planner-b")],
+      registry: new Map([
+        [a.id, a],
+        [b.id, b],
       ]),
       reviewers: [],
     });
@@ -11643,20 +10314,30 @@ describe("Orchestrator", () => {
     });
     expect(legacyOutcome(res)).toBe("failed");
     expect(existsSync(join(res.runDir, "final", "plan.md"))).toBe(false);
-    expect(res.candidates.every((c) => c.status !== "success")).toBe(true);
+    expect(first.mock.calls.map(([s]) => s.intent)).toEqual(["plan"]);
+    expect(second.mock.calls.map(([s]) => s.intent)).toEqual(["plan"]);
+    expect(res.candidates).toMatchObject([
+      { attemptId: "p01", harnessId: "planner-a", status: "failed" },
+      { attemptId: "p02", harnessId: "planner-b", status: "failed" },
+    ]);
+    const failure = new ArtifactStore(repo).readYaml<RunFailure>(
+      join(res.runDir, "final/failure.yaml"),
+    );
+    expect(failure).toMatchObject({ phase: "harness", category: "harness_error" });
+    expect(failure?.safeMessage).toContain("planner-a exploded");
+    expect(failure?.safeMessage).toContain("planner-b exploded");
   });
 
   it("council contains a pre-stream member failure and keeps the shared HOME through a slow sibling", async () => {
     const repo = await initRepo();
     const base = councilPlannerAdapter("planner-slow", "slow");
-    const homeObservations: boolean[] = [];
-    let scopedHome: string | null = null;
+    const homes: { intent: string; home: string | undefined; alive: boolean }[] = [];
     const slow: HarnessAdapter = {
       ...base,
       async *run(spec) {
-        scopedHome = spec.env["HOME"] ?? null;
+        const home = spec.env.HOME;
         await new Promise((resolve) => setTimeout(resolve, 60));
-        homeObservations.push(scopedHome !== null && existsSync(scopedHome));
+        homes.push({ intent: spec.intent, home, alive: !!home && existsSync(home) });
         yield* base.run(spec);
       },
     };
@@ -11680,18 +10361,32 @@ describe("Orchestrator", () => {
     });
 
     expect(legacyOutcome(res)).toBe("success");
-    expect(homeObservations.length).toBeGreaterThanOrEqual(1);
-    expect(homeObservations.every(Boolean)).toBe(true);
-    expect(scopedHome).not.toBeNull();
-    expect(existsSync(scopedHome ?? "")).toBe(false);
+    const home = homes[0]?.home;
+    expectScopedHome(home);
+    expect(homes).toEqual([
+      { intent: "plan", home, alive: true },
+      { intent: "synthesize", home, alive: true },
+    ]);
+    expect(existsSync(home!)).toBe(false);
     expect(
       readRunEvents(res.runDir).some(
         (event) => event.type === "harness.started" && event.payload["harness_id"] === rejected.id,
       ),
     ).toBe(false);
-    expect(readFileSync(join(res.runDir, "council", "membership.yaml"), "utf8")).toContain(
-      "degraded: true",
-    );
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "council/membership.yaml")),
+    ).toMatchObject({
+      degraded: true,
+      mergedBy: slow.id,
+      members: expect.arrayContaining([
+        expect.objectContaining({
+          harnessId: rejected.id,
+          status: "failed",
+          error: expect.stringContaining("planner-setup-fail profile preparation rejected"),
+        }),
+        expect.objectContaining({ harnessId: slow.id, status: "merged" }),
+      ]),
+    });
   });
 
   it("plan failure uses the dominant typed harness remediation and redacts the composed error", async () => {
@@ -11730,19 +10425,16 @@ describe("Orchestrator", () => {
     const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
     expect(failure).toContain("went silent");
     expect(failure).not.toMatch(/[Rr]e-authenticate/);
-    expect(failure).not.toContain(token);
-    expect(readFileSync(join(res.runDir, "final", "summary.md"), "utf8")).not.toContain(token);
+    const summary = readFileSync(join(res.runDir, "final", "summary.md"), "utf8");
+    for (const text of [failure, summary]) {
+      expect(text).toContain("planner timed out with [redacted]");
+      expect(text).not.toContain(token);
+    }
   });
 
   it("keeps a useful no-web Council plan when its peer is interrupted", async () => {
     const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["usable", terminalPlanAdapter("usable", "usable")],
-        ["interrupted", terminalPlanAdapter("interrupted", "interrupted")],
-      ]),
-      reviewers: [],
-    });
+    const { orch, primary, peer } = mixedPlannerPool();
     const res = await orch.run({
       repoRoot: repo,
       prompt: "merge plans without mandatory web",
@@ -11752,6 +10444,14 @@ describe("Orchestrator", () => {
       web: "live",
       harnesses: ["usable", "interrupted"],
     });
+    expect(primary.mock.calls.map(([spec]) => spec.intent)).toEqual(["plan", "synthesize"]);
+    expect(peer.mock.calls.map(([spec]) => spec.intent)).toEqual(["plan"]);
+    expect(res.candidates).toMatchObject([
+      { attemptId: "p01", harnessId: "usable", status: "success" },
+      { attemptId: "p02", harnessId: "interrupted", status: "failed" },
+      { attemptId: "p03", harnessId: "usable", status: "success" },
+    ]);
+    expect(readRunTelemetry(repo, res).final_attempt_id).toBe("p03");
     expectMixedPlanSuccess(res);
   });
 
@@ -11775,10 +10475,13 @@ describe("Orchestrator", () => {
         yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
       },
     };
+    const available = councilPlannerAdapter("planner-a", "A");
+    const ready = vi.spyOn(available, "run");
+    const absent = vi.spyOn(ghost, "run");
     const orch = new Orchestrator({
-      registry: new Map<string, HarnessAdapter>([
-        ["planner-a", councilPlannerAdapter("planner-a", "A")],
-        ["opencode", ghost],
+      registry: new Map([
+        [available.id, available],
+        [ghost.id, ghost],
       ]),
       reviewers: [],
     });
@@ -11795,7 +10498,13 @@ describe("Orchestrator", () => {
     // "degraded" with no representation of who disappeared or why.
     expect(legacyOutcome(res)).toBe("failed");
     expect(res.summary).toMatch(/opencode/i);
-    // No draft/merge spend after the deterministic refusal.
+    expect(ready).not.toHaveBeenCalled();
+    expect(absent).not.toHaveBeenCalled();
+    expect(new ArtifactStore(repo).readYaml(join(res.runDir, "final/failure.yaml"))).toMatchObject({
+      phase: "routing",
+      category: "harness_unavailable",
+      safeMessage: expect.stringMatching(/opencode/i),
+    });
     expect(existsSync(join(res.runDir, "council", "draft-planner-a.md"))).toBe(false);
   });
 
@@ -11941,6 +10650,7 @@ describe("Orchestrator", () => {
         };
       },
     };
+    const reads: { id: string; readme: string; base: string }[] = [];
     function cwdAwareReviewer(id: string, family: ProviderFamily): ReviewerSpec {
       const adapter: HarnessAdapter = {
         id,
@@ -11963,6 +10673,7 @@ describe("Orchestrator", () => {
         async *run(spec) {
           const ts = new Date().toISOString();
           const readme = readFileSync(join(spec.cwd, "README.md"), "utf8");
+          reads.push({ id, readme, base: readFileSync(join(repo, "README.md"), "utf8") });
           const findings =
             readme === "OK\n"
               ? "[]"
@@ -12004,7 +10715,16 @@ describe("Orchestrator", () => {
       n: 1,
       tests: [shellGate("grep -qx OK README.md")],
     });
-    expect(legacyOutcome(res)).toBe("success");
+    expect(reads.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: "rev-anthropic", readme: "OK\n", base: "# repo\n" },
+      { id: "rev-openai", readme: "OK\n", base: "# repo\n" },
+    ]);
+    expect(res.lifecycle).toBe("succeeded");
+    expect(res.facts).toMatchObject({
+      lifecycle: "succeeded",
+      checks: "passed",
+      review: "approved",
+    });
     const reviewYaml = readFileSync(join(res.runDir, "reviews", "a01.yaml"), "utf8");
     expect(reviewYaml).not.toContain("Reviewer did not see");
   });
@@ -12020,13 +10740,18 @@ describe("Orchestrator", () => {
 
   it("surfaces runId early and streams events via in-proc hooks (agent)", async () => {
     const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
+    const author = createFakeHarness("fake-success");
+    const registry = new Map([[author.id, author]]);
     const orch = new Orchestrator({ registry });
     const runEvents: string[] = [];
     const harnessEvents: string[] = [];
     let startedRunId: string | null = null;
+    const idsAtDispatch: (string | null)[] = [];
+    const run = author.run.bind(author);
+    author.run = (spec) => {
+      idsAtDispatch.push(startedRunId);
+      return run(spec);
+    };
     const res = await orch.run({
       repoRoot: repo,
       prompt: "x",
@@ -12039,13 +10764,20 @@ describe("Orchestrator", () => {
       onHarnessEvent: (e) => harnessEvents.push(e.type),
     });
     expect(startedRunId).toBe(res.runId);
+    expect(idsAtDispatch).toEqual([res.runId]);
     expect(runEvents).toContain("run.created");
     expect(runEvents).toContain("run.completed");
     expect(harnessEvents).toContain("message");
-    const eventLog = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(eventLog).toContain('"type":"harness.event"');
-    expect(eventLog).toContain('"harness_id":"fake-success"');
-    expect(eventLog).toContain('"attempt_id":"a01"');
+    expect(readRunEvents(res.runDir)).toContainEqual(
+      expect.objectContaining({
+        type: "harness.event",
+        payload: expect.objectContaining({
+          type: "message",
+          harness_id: "fake-success",
+          attempt_id: "a01",
+        }),
+      }),
+    );
   });
 
   it("honors a pre-aborted signal (agent -> cancelled, no harness work forwarded)", async () => {
@@ -12117,12 +10849,12 @@ describe("Orchestrator", () => {
       harnesses: ["fake-implement"],
       n: 1,
     });
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    // fake-implement reports input/output but no cached tokens.
-    expect(telemetry).toMatch(/input_tokens: 100/);
-    expect(telemetry).toMatch(/output_tokens: 50/);
-    // Unreported cached stays null — never a false 0 (money stays in the ledger).
-    expect(telemetry).toMatch(/cached_input_tokens: null/);
+    // Check the persisted aggregate before schema defaults can fill a missing field.
+    expect(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "final/telemetry.yaml")),
+    ).toMatchObject({
+      usage_totals: { input_tokens: 100, output_tokens: 50, cached_input_tokens: null },
+    });
   });
 
   it("blocks an envelope candidate that touches a denied path and discloses postdiff_only receipts (W7)", async () => {
@@ -12160,18 +10892,7 @@ describe("Orchestrator", () => {
     // Seed a committed file inside the soon-to-be-denied directory.
     mkdirSync(join(repo, "secrets"), { recursive: true });
     writeFileSync(join(repo, "secrets", "key.txt"), "old\n");
-    await runCapture("git", ["-C", repo, "add", "secrets/key.txt"]);
-    await runCapture("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=t",
-      "commit",
-      "-m",
-      "seed",
-    ]);
+    await commitFixture(repo, "secrets/key.txt", "seed");
     // The adapter renames the denied file OUT to an allowed path. stats.paths
     // would carry only the new (allowed) side; the deny gate must still catch
     // the denied SOURCE via existingPaths.
@@ -12221,41 +10942,48 @@ describe("Orchestrator", () => {
     ).rejects.toThrow(/denyPaths requires an isolated\/envelope run/);
   });
 
-  it("validates a conforming structured answer into final/output.json with a passed receipt (W8)", async () => {
-    const repo = await initRepo();
-    let seenSchema: unknown;
-    const adapter: HarnessAdapter = {
-      id: "schema-capable",
+  function schemaAdapter(
+    answer: string,
+    interact?: (spec: HarnessRunSpec) => Promise<void>,
+  ): HarnessAdapter {
+    const id = interact ? "schema-interactive" : "schema-capable";
+    return {
+      id,
       async discover() {
         return HarnessManifest.parse({
-          id: "schema-capable",
-          display_name: "schema-capable",
+          id,
+          display_name: id,
           kind: "local_cli",
           provider_family: "local",
-          capabilities: { implement: true, json_schema_output: true },
+          capabilities: {
+            implement: true,
+            json_schema_output: true,
+            ...(interact ? { interactive: true } : {}),
+          },
           access_profiles_supported: ["workspace_write", "full"],
         });
       },
       async doctor() {
         return ConformanceReport.parse({
-          harness_id: "schema-capable",
+          harness_id: id,
           status: "ok",
           enabled_intents: ["implement"],
         });
       },
       async *run(spec) {
         const ts = new Date().toISOString();
-        seenSchema = spec.output_schema;
         yield { type: "started", session_id: spec.session_id, ts };
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          text: JSON.stringify({ verdict: "ok", score: 7 }),
-        };
+        if (interact) await interact(spec);
+        yield { type: "message", session_id: spec.session_id, ts, text: answer };
         yield { type: "completed", session_id: spec.session_id, ts };
       },
     };
+  }
+
+  it("validates a conforming structured answer into final/output.json with a passed receipt (W8)", async () => {
+    const repo = await initRepo();
+    const adapter = schemaAdapter(JSON.stringify({ verdict: "ok", score: 7 }));
+    const dispatched = vi.spyOn(adapter, "run");
     const orch = new Orchestrator({
       registry: new Map([[adapter.id, adapter]]),
       reviewers: [],
@@ -12282,6 +11010,7 @@ describe("Orchestrator", () => {
     // An answer-only agent run (no diff) ends no_op with the answer delivered.
     expect(res.facts.noChanges).toBe(true);
     // The lane received the NORMALIZED (strictified) schema.
+    const seenSchema = dispatched.mock.calls[0]?.[0].output_schema;
     expect(seenSchema).toMatchObject({
       type: "object",
       properties: { verdict: { type: "string" }, score: { type: "number" } },
@@ -12297,43 +11026,17 @@ describe("Orchestrator", () => {
     expect(receipt).toContain("status: passed");
     expect(receipt).toContain("schema_dialect: draft-2020-12");
     expect(receipt).toContain(hashJson(outputSchema));
-    const types = readRunEvents(res.runDir).map((e) => e.type);
-    expect(types).toContain("output.ready");
+    expect(readRunEvents(res.runDir)).toContainEqual(
+      expect.objectContaining({
+        type: "output.ready",
+        payload: expect.objectContaining({ kind: "structured_output", path: "final/output.json" }),
+      }),
+    );
   });
 
   it("reports a failed conformance receipt for a non-conformant answer without failing the run (W8)", async () => {
     const repo = await initRepo();
-    const adapter: HarnessAdapter = {
-      id: "schema-capable",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "schema-capable",
-          display_name: "schema-capable",
-          kind: "local_cli",
-          provider_family: "local",
-          capabilities: { implement: true, json_schema_output: true },
-          access_profiles_supported: ["workspace_write", "full"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "schema-capable",
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts };
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          text: JSON.stringify({ verdict: 42 }),
-        };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
+    const adapter = schemaAdapter(JSON.stringify({ verdict: 42 }));
     const orch = new Orchestrator({
       registry: new Map([[adapter.id, adapter]]),
       reviewers: [],
@@ -12352,6 +11055,7 @@ describe("Orchestrator", () => {
     });
     // Non-conformant answer = the run TERMINAL is unaffected (the receipt is
     // the warning); an answer-only run stays no_op, never a hard fail.
+    expect(res.lifecycle).toBe("succeeded");
     expect(res.facts.noChanges).toBe(true);
     const receipt = readFileSync(join(res.runDir, "final", "structured_output.yaml"), "utf8");
     expect(receipt).toContain("status: failed");
@@ -12359,37 +11063,23 @@ describe("Orchestrator", () => {
     // G4: a non-conformant answer is NEVER the primary output.json — it goes to
     // the diagnostic sidecar so a consumer never receives known-invalid data.
     expect(existsSync(join(res.runDir, "final", "output.json"))).toBe(false);
-    expect(existsSync(join(res.runDir, "final", "output.invalid.json"))).toBe(true);
+    const diagnostic = join(res.runDir, "final/output.invalid.json");
+    expect(existsSync(diagnostic)).toBe(true);
+    expect(JSON.parse(readFileSync(diagnostic, "utf8"))).toEqual({ verdict: 42 });
+    expect(readRunEvents(res.runDir)).toContainEqual(
+      expect.objectContaining({
+        type: "output.ready",
+        payload: expect.objectContaining({
+          kind: "structured_output",
+          path: "final/output.invalid.json",
+          state: "diagnostic",
+        }),
+      }),
+    );
   });
 
   it("validates the ORIGINAL schema, not the strictified transport form (W8/G3)", async () => {
     const repo = await initRepo();
-    const makeAdapter = (answer: string): HarnessAdapter => ({
-      id: "schema-capable",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "schema-capable",
-          display_name: "schema-capable",
-          kind: "local_cli",
-          provider_family: "local",
-          capabilities: { implement: true, json_schema_output: true },
-          access_profiles_supported: ["workspace_write", "full"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "schema-capable",
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts };
-        yield { type: "message", session_id: spec.session_id, ts, text: answer };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    });
     // `note` is OPTIONAL string in the CALLER's schema. Strictify makes it
     // `string|null` required on the vendor wire; the engine restores that
     // adapter-created null to omission before validating the ORIGINAL schema.
@@ -12399,7 +11089,7 @@ describe("Orchestrator", () => {
       required: [],
     };
     const restored = await new Orchestrator({
-      registry: new Map([["schema-capable", makeAdapter(JSON.stringify({ note: null }))]]),
+      registry: new Map([["schema-capable", schemaAdapter(JSON.stringify({ note: null }))]]),
       reviewers: [],
     }).run({
       repoRoot: repo,
@@ -12421,7 +11111,7 @@ describe("Orchestrator", () => {
 
     const required = { ...schema, required: ["note"] };
     const rejected = await new Orchestrator({
-      registry: new Map([["schema-capable", makeAdapter(JSON.stringify({ note: null }))]]),
+      registry: new Map([["schema-capable", schemaAdapter(JSON.stringify({ note: null }))]]),
       reviewers: [],
     }).run({
       repoRoot: repo,
@@ -12436,7 +11126,7 @@ describe("Orchestrator", () => {
     ).toContain("status: failed");
     // The same schema with the field ABSENT (its optionality) is conformant.
     const ok = await new Orchestrator({
-      registry: new Map([["schema-capable", makeAdapter(JSON.stringify({}))]]),
+      registry: new Map([["schema-capable", schemaAdapter(JSON.stringify({}))]]),
       reviewers: [],
     }).run({
       repoRoot: repo,
@@ -12458,38 +11148,18 @@ describe("Orchestrator", () => {
     // daemon/CLI structured-output run, because the daemon always arms one.
     const repo = await initRepo();
     let seenSchema: unknown;
-    const adapter: HarnessAdapter = {
-      id: "schema-interactive",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "schema-interactive",
-          display_name: "schema-interactive",
-          kind: "local_cli",
-          provider_family: "local",
-          capabilities: { implement: true, json_schema_output: true, interactive: true },
-          access_profiles_supported: ["workspace_write", "full"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "schema-interactive",
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        seenSchema = spec.output_schema;
-        yield { type: "started", session_id: spec.session_id, ts };
-        yield {
-          type: "message",
-          session_id: spec.session_id,
-          ts,
-          text: JSON.stringify({ verdict: "ok" }),
-        };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
+    let received: unknown;
+    const adapter = schemaAdapter(JSON.stringify({ verdict: "ok" }), async (spec) => {
+      seenSchema = spec.output_schema;
+      received = await interactionChannelFromSpec(spec)?.request({
+        interaction_id: "schema-q",
+        source_tool: "AskUserQuestion",
+        delivery: "blocking",
+        questions: [
+          { id: "q1", question: "Which module?", header: null, options: [], multi_select: false },
+        ],
+      });
+    });
     const orch = new Orchestrator({
       registry: new Map([[adapter.id, adapter]]),
       reviewers: [],
@@ -12501,11 +11171,18 @@ describe("Orchestrator", () => {
       harnesses: [adapter.id],
       n: 1,
       outputSchema: { type: "object", properties: { verdict: { type: "string" } } },
-      onInteraction: async () => ({ kind: "free_text", text: "" }) as never,
+      onInteraction: async ({ request }) => ({
+        interaction_id: request.interaction_id,
+        answers: [{ question_id: "q1", selected_labels: [], free_text: "workspace" }],
+      }),
     });
     // Not refused; the caller schema reached the lane.
     expect(res.summary).not.toContain("interactive-transport");
     expect(seenSchema).toMatchObject({ type: "object" });
+    expect(received).toEqual({
+      interaction_id: "schema-q",
+      answers: [{ question_id: "q1", selected_labels: [], free_text: "workspace" }],
+    });
     const receipt = readFileSync(join(res.runDir, "final", "structured_output.yaml"), "utf8");
     expect(receipt).toContain("status: passed");
   });
@@ -12604,40 +11281,30 @@ describe("Orchestrator", () => {
         yield { type: "completed", session_id: spec.session_id, ts };
       },
     });
-    // auto + native session disclosed → native_first (INV-061).
-    const native = disclose("native-lane", "vendor_native", "native_session");
-    const res1 = await new Orchestrator({
-      registry: new Map([[native.id, native]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: [native.id],
-      tests: [shellGate("true")],
-      n: 1,
-    });
-    const t1 = readFileSync(join(res1.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(t1).toContain("requested: auto");
-    expect(t1).toContain("effective: local_session");
-    expect(t1).toContain("source: native_session");
-    expect(t1).toContain("reason: native_first");
-    // auto + api key route disclosed → the honest fallback reason.
-    const api = disclose("api-lane", "managed_api_key", "api_key_env");
-    const res2 = await new Orchestrator({
-      registry: new Map([[api.id, api]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: [api.id],
-      tests: [shellGate("true")],
-      n: 1,
-    });
-    const t2 = readFileSync(join(res2.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(t2).toContain("effective: api_key");
-    expect(t2).toContain("reason: no_native_session_fallback");
+    for (const [id, route, source, effective, reason] of [
+      ["native-lane", "vendor_native", "native_session", "local_session", "native_first"],
+      ["api-lane", "managed_api_key", "api_key_env", "api_key", "no_native_session_fallback"],
+    ] as const) {
+      const adapter = disclose(id, route, source);
+      const res = await new Orchestrator({ registry: new Map([[id, adapter]]), reviewers: [] }).run(
+        {
+          repoRoot: repo,
+          prompt: "x",
+          mode: "agent",
+          harnesses: [id],
+          tests: [shellGate("true")],
+          n: 1,
+        },
+      );
+      expect(readRunTelemetry(repo, res).auth_route).toMatchObject({
+        attempt_id: "a01",
+        harness_id: id,
+        requested: "auto",
+        effective,
+        source,
+        reason,
+      });
+    }
   });
 
   it("records a typed model mismatch when observed differs from requested (W11)", async () => {
@@ -12678,10 +11345,18 @@ describe("Orchestrator", () => {
       tests: [shellGate("true")],
       n: 1,
     });
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toContain("requested_model: model-x");
-    expect(telemetry).toContain("model_mismatch:");
-    expect(telemetry).toContain("observed: model-y");
+    const telemetry = readRunTelemetry(repo, res);
+    expect(telemetry.attempts).toMatchObject([
+      {
+        harness_id: adapter.id,
+        requested_model: "model-x",
+        last_native_model: { submitted: "model-x", observed: "model-y" },
+      },
+    ]);
+    expect(telemetry.auth_route?.model_mismatch).toEqual({
+      requested: "model-x",
+      observed: "model-y",
+    });
   });
 
   it("refuses a route-scoped model on an undecidable route, fail-closed (W11)", async () => {
@@ -12702,6 +11377,7 @@ describe("Orchestrator", () => {
         });
       },
     };
+    const run = vi.spyOn(adapter, "run");
     const orch = new Orchestrator({ registry: new Map([[adapter.id, adapter]]), reviewers: [] });
     // The fixture adapter's doctor reports no usable auth sources → the route
     // estimate is null → a local_session-scoped model must be refused.
@@ -12715,82 +11391,73 @@ describe("Orchestrator", () => {
     });
     expect(legacyOutcome(res)).toBe("failed");
     expect(res.summary).toContain("sub-model");
-    expect(res.summary).toContain("route");
+    expect(res.summary).toContain("truth source: manifest, route: undecided");
+    expect(run).not.toHaveBeenCalled();
   });
 
   it("run-level maxTurns beats settings and is disclosed when unsupported (W13)", async () => {
     const repo = await initRepo();
-    let seenMaxTurns: number | null | undefined;
-    const supported: HarnessAdapter = {
-      ...diffImplementer("turns-lane"),
-      async discover() {
-        return HarnessManifest.parse({
-          id: "turns-lane",
-          display_name: "turns-lane",
-          kind: "local_cli",
-          provider_family: "local",
-          capabilities: { implement: true, max_turns: true },
-          access_profiles_supported: ["workspace_write", "full"],
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        "harnesses:\n  turns-lane:\n    max_turns: 3\n  no-turns-lane:\n    max_turns: 3\n",
+      );
+      for (const supported of [true, false]) {
+        const id = supported ? "turns-lane" : "no-turns-lane";
+        const adapter: HarnessAdapter = {
+          ...diffImplementer(id),
+          async *run(spec) {
+            const ts = new Date().toISOString();
+            yield { type: "started", session_id: spec.session_id, ts };
+            writeFileSync(join(spec.cwd, "CHANGED.txt"), "change\n");
+            yield {
+              type: "file_change",
+              session_id: spec.session_id,
+              ts,
+              payload: { path: "CHANGED.txt", action: "create" },
+            };
+            yield { type: "completed", session_id: spec.session_id, ts };
+          },
+        };
+        if (supported) {
+          adapter.discover = async () =>
+            HarnessManifest.parse({
+              id,
+              display_name: id,
+              kind: "local_cli",
+              provider_family: "local",
+              capabilities: { implement: true, max_turns: true },
+              access_profiles_supported: ["workspace_write", "full"],
+            });
+        }
+        const run = vi.spyOn(adapter, "run");
+        const res = await new Orchestrator({
+          registry: new Map([[id, adapter]]),
+          reviewers: [],
+        }).run({
+          repoRoot: repo,
+          prompt: "x",
+          mode: "agent",
+          harnesses: [id],
+          maxTurns: 7,
+          tests: [shellGate("true")],
+          n: 1,
         });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        seenMaxTurns = spec.max_turns;
-        yield { type: "started", session_id: spec.session_id, ts };
-        writeFileSync(join(spec.cwd, "CHANGED.txt"), "change\n");
-        yield {
-          type: "file_change",
-          session_id: spec.session_id,
-          ts,
-          payload: { path: "CHANGED.txt", action: "create" },
-        };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    await new Orchestrator({ registry: new Map([[supported.id, supported]]), reviewers: [] }).run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: [supported.id],
-      maxTurns: 7,
-      tests: [shellGate("true")],
-      n: 1,
+        expect(run.mock.calls.map(([spec]) => spec.max_turns)).toEqual([supported ? 7 : null]);
+        expect(
+          new ArtifactStore(repo).readYaml(join(res.runDir, "context/task.yaml")),
+        ).toMatchObject({ max_turns: 7 });
+        if (!supported) {
+          expect(
+            readRunEvents(res.runDir).find((e) => e.type === "harness.started")?.payload,
+          ).toMatchObject({
+            attempt_id: "a01",
+            harness_id: id,
+            ignored_settings: expect.arrayContaining([expect.stringContaining("max_turns=7")]),
+          });
+        }
+      }
     });
-    expect(seenMaxTurns).toBe(7);
-    // A lane without native max_turns support never receives the cap; the
-    // contract still records the caller's request.
-    const unsupported: HarnessAdapter = {
-      ...diffImplementer("no-turns-lane"),
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        seenMaxTurns = spec.max_turns;
-        yield { type: "started", session_id: spec.session_id, ts };
-        writeFileSync(join(spec.cwd, "CHANGED.txt"), "change\n");
-        yield {
-          type: "file_change",
-          session_id: spec.session_id,
-          ts,
-          payload: { path: "CHANGED.txt", action: "create" },
-        };
-        yield { type: "completed", session_id: spec.session_id, ts };
-      },
-    };
-    const res = await new Orchestrator({
-      registry: new Map([[unsupported.id, unsupported]]),
-      reviewers: [],
-    }).run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: [unsupported.id],
-      maxTurns: 7,
-      tests: [shellGate("true")],
-      n: 1,
-    });
-    expect(seenMaxTurns ?? null).toBe(null);
-    expect(readFileSync(join(res.runDir, "context", "task.yaml"), "utf8")).toContain(
-      "max_turns: 7",
-    );
   });
 
   it("forwards abort into the harness process for silent active runs", async () => {
@@ -12849,42 +11516,37 @@ describe("Orchestrator", () => {
     expect(existsSync(marker)).toBe(false);
   }, 10000);
 
-  it("isolates a throwing onHarnessEvent observer (agent stays terminal no-op)", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
-    const orch = new Orchestrator({ registry });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["fake-success"],
-      onHarnessEvent: () => {
-        throw new Error("observer boom");
-      },
-    });
-    expect(res.facts.noChanges).toBe(true);
-  });
-
-  it("isolates a throwing onHarnessEvent observer in best_of_n (candidate not failed by observer)", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([
-      ["fake-success", createFakeHarness("fake-success")],
-    ]);
-    const orch = new Orchestrator({ registry, reviewers: reviewers() });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["fake-success"],
-      n: 1,
-      onHarnessEvent: () => {
-        throw new Error("observer boom");
-      },
-    });
-    expect(res.facts.noChanges).toBe(true);
-  });
+  it.each([undefined, 1, 2])(
+    "isolates a throwing onHarnessEvent observer through the final answer (n: %s)",
+    async (n) => {
+      const repo = await initRepo();
+      const author = createFakeHarness("fake-success");
+      const calls = vi.spyOn(author, "run");
+      const messages: string[] = [];
+      const orch = new Orchestrator({
+        registry: new Map([[author.id, author]]),
+        ...(n === undefined ? {} : { reviewers: reviewers() }),
+      });
+      const res = await orch.run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: [author.id],
+        ...(n === undefined ? {} : { n }),
+        onHarnessEvent: (e) => {
+          if (e.type === "message") messages.push(e.session_id);
+          throw new Error("observer boom");
+        },
+      });
+      expect(calls).toHaveBeenCalledTimes(n ?? 1);
+      expect(messages.sort()).toEqual(calls.mock.calls.map(([s]) => s.session_id).sort());
+      expect(res.lifecycle).toBe("succeeded");
+      expect(res.facts.noChanges).toBe(true);
+      expect(readFileSync(join(res.runDir, "final/answer.md"), "utf8")).toContain(
+        "Implemented by the fake harness.",
+      );
+    },
+  );
 
   it("a pre-aborted signal yields a cancelled result (plan + best_of_n, no misleading errors)", async () => {
     const repo = await initRepo();
@@ -12915,6 +11577,7 @@ describe("Orchestrator", () => {
 
   it("harness.completed after a mid-stream cancel is status=cancelled, never success (QA-027)", async () => {
     const repo = await initRepo();
+    let aborted = false;
     const midAbort: HarnessAdapter = {
       ...createFakeHarness("fake-success"),
       id: "mid-abort",
@@ -12932,6 +11595,7 @@ describe("Orchestrator", () => {
           if (!signal || signal.aborted) return resolve();
           signal.addEventListener("abort", () => resolve(), { once: true });
         });
+        aborted = signal?.aborted === true;
       },
     };
     const controller = new AbortController();
@@ -12946,19 +11610,24 @@ describe("Orchestrator", () => {
       harnesses: ["mid-abort"],
       signal: controller.signal,
       onEvent: (event) => {
-        if (event.type === "harness.event") controller.abort();
+        if (event.type === "harness.event" && event.payload.type === "tool_call")
+          controller.abort();
       },
     });
     expect(legacyOutcome(res)).toBe("cancelled");
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { type: string; payload?: Record<string, unknown> });
-    const completed = events.filter((e) => e.type === "harness.completed");
-    for (const e of completed) {
-      expect(e.payload?.["status"]).not.toBe("success");
-      expect(e.payload?.["status"]).toBe("cancelled");
-    }
+    expect(aborted).toBe(true);
+    const events = readRunEvents(res.runDir);
+    expect(
+      events.some(
+        (e) =>
+          e.type === "harness.event" &&
+          e.payload.attempt_id === "a01" &&
+          e.payload.type === "started",
+      ),
+    ).toBe(true);
+    expect(
+      events.filter((e) => e.type === "harness.completed").map((e) => e.payload),
+    ).toMatchObject([{ attempt_id: "a01", harness_id: "mid-abort", status: "cancelled" }]);
   }, 15000);
 
   it("cancels plan mode mid-planner instead of writing a success plan", async () => {
@@ -13090,19 +11759,15 @@ describe("Orchestrator", () => {
     // A plain (non-git) directory standing in for a stateful external environment.
     const dir = reapMk(join(tmpdir(), "claudexor-orch-inplace-"));
     writeFileSync(join(dir, "task.txt"), "do the thing\n");
-    // access=full requires a USER-LEVEL trust allow (TrustConfig wire-in); the
-    // test scopes the config dir so it never touches the developer's real home.
-    const configDir = reapMk(join(tmpdir(), "claudexor-orch-trust-"));
-    mkdirSync(join(configDir, "trust"), { recursive: true });
-    writeFileSync(join(configDir, "trust", `${repoHash(dir)}.yaml`), "allow_full_access: true\n");
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      const registry = new Map<string, HarnessAdapter>([
-        ["fake-success", createFakeHarness("fake-success")],
-      ]);
+    await withScopedConfigDir(async () => {
+      grantFullAccess(dir);
+      const adapter = createFakeHarness("fake-success");
+      const workspace = trackWorkspace(dir, "converge", adapter);
+      const registry = new Map([[adapter.id, adapter]]);
       // Two clean cross-family reviewers -> review-only convergence succeeds on attempt 1.
       const orch = new Orchestrator({ registry, reviewers: reviewers() });
       const res = await orch.run({
+        taskId: workspace.taskId,
         repoRoot: dir,
         prompt: "x",
         mode: "agent",
@@ -13114,18 +11779,9 @@ describe("Orchestrator", () => {
       expect(res.facts.noChanges).toBe(true);
       // The live dir and its file survive (dispose must not delete the tree in-place).
       expect(existsSync(dir)).toBe(true);
-      expect(existsSync(join(dir, "task.txt"))).toBe(true);
-      // No scoped envelope leaks after dispose.
-      expect(existsSync(join(dir, ".claudexor", "workspaces", res.taskId, "converge"))).toBe(false);
-      // The converge envelope was released through the engine's disclosure
-      // (#794): the marker names the converge slot, so a bare dispose (no
-      // marker) would fail here.
-      const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-      expect(events).toContain('"phase":"workspace.release_started"');
-      expect(events).toContain('"released_attempt_id":"converge"');
-    } finally {
-      delete process.env.CLAUDEXOR_CONFIG_DIR;
-    }
+      expect(readFileSync(join(dir, "task.txt"), "utf8")).toBe("do the thing\n");
+      workspace.expectReleased(res);
+    });
   });
 
   it("in-place convergence records honest apply-state + revert fence in work_product", async () => {
@@ -13134,6 +11790,9 @@ describe("Orchestrator", () => {
     // (parity with runRace) — otherwise the control-api projects applyState
     // "not_applied"/revertable=false and the Revert affordance is lost.
     const repo = await initRepo();
+    const userFile = join(repo, ".claudexor-review-evidence");
+    const original = "file blocks candidate evidence dir";
+    writeFileSync(userFile, original);
     const orch = new Orchestrator({
       registry: new Map([["impl", diffImplementer("impl", "local")]]),
       reviewers: reviewers(),
@@ -13146,14 +11805,32 @@ describe("Orchestrator", () => {
       attempts: 2,
       inPlace: true,
     });
-    expect(["success", "ungated"]).toContain(legacyOutcome(res));
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(true);
-    const wp = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
-    expect(wp).toContain("adopted: true");
-    expect(wp).toMatch(/apply_state: (applied|applied_review_blocked)/);
-    // Both fences are real SHAs (not null) so the server-owned revert can run.
-    expect(wp).toMatch(/pre_turn_sha: ['"]?[0-9a-f]{6,}/);
-    expect(wp).toMatch(/post_turn_sha: ['"]?[0-9a-f]{6,}/);
+    expect(res.facts).toMatchObject({ lifecycle: "succeeded", review: "approved" });
+    expect(res.facts.checks).not.toBe("failed");
+    expect(readFileSync(join(repo, "CHANGED.txt"), "utf8")).toBe("real change\n");
+
+    // The panel reads an external packet. A same-named file belongs to the user.
+    const evidence = join(res.runDir, "reviews", "a01-reviewers", "evidence");
+    const metadata = JSON.parse(readFileSync(join(evidence, "metadata.json"), "utf8"));
+    expect(metadata.source_evidence_dir).toBe(join(res.runDir, "review-evidence"));
+    expect(readFileSync(join(evidence, "USER_INTENT.md"), "utf8")).toBe("x\n");
+    expect(readFileSync(userFile, "utf8")).toBe(original);
+
+    const { meta } = WorkProduct.parse(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "final/work_product.yaml")),
+    );
+    expect(meta).toMatchObject({ adopted: true, apply_state: "applied", review_verified: true });
+    const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+    expect(meta.pre_turn_sha).toMatch(objectId);
+    expect(meta.post_turn_sha).toMatch(objectId);
+    expect(meta.post_turn_sha).not.toBe(meta.pre_turn_sha);
+    const { revertInPlaceFromAnchor } = await import("@claudexor/delivery");
+    if (typeof meta.revert_anchor_id !== "string") throw new Error("Missing revert anchor");
+    expect(await revertInPlaceFromAnchor(repo, meta.revert_anchor_id)).toMatchObject({
+      reverted: true,
+    });
+    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
+    expect(readFileSync(userFile, "utf8")).toBe(original);
   });
 
   it("refuses in-place raw patch convergence before the first harness attempt", async () => {
@@ -13207,38 +11884,27 @@ describe("Orchestrator", () => {
 
   it("refuses access=full without a user-level trust allow (loud, no silent downgrade)", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-orch-notrust-"));
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async () => {
       const registry = new Map<string, HarnessAdapter>([
         ["fake-success", createFakeHarness("fake-success")],
       ]);
       const orch = new Orchestrator({ registry, reviewers: reviewers() });
-      await expect(
-        orch.run({
-          repoRoot: repo,
-          prompt: "x",
-          mode: "agent",
-          harnesses: ["fake-success"],
-          n: 1,
-          access: "full",
-        }),
-      ).rejects.toThrow(/allow_full_access/);
+      const refused = orch.run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: ["fake-success"],
+        n: 1,
+        access: "full",
+      });
+      await expect(refused).rejects.toThrow(/allow_full_access/);
       // The refusal is TYPED: surfaces key the one-time-grant remedy on the
       // code + 403, never on substring-matching the human message.
-      await expect(
-        orch.run({
-          repoRoot: repo,
-          prompt: "x",
-          mode: "agent",
-          harnesses: ["fake-success"],
-          n: 1,
-          access: "full",
-        }),
-      ).rejects.toMatchObject({ code: "trust_full_access_required", status: 403 });
-    } finally {
-      delete process.env.CLAUDEXOR_CONFIG_DIR;
-    }
+      await expect(refused).rejects.toMatchObject({
+        code: "trust_full_access_required",
+        status: 403,
+      });
+    });
   });
 
   it("admits a delegated access=full run with no trust record and records the full profile", async () => {
@@ -13251,9 +11917,7 @@ describe("Orchestrator", () => {
     writeFileSync(join(dir, "task.txt"), "do the thing\n");
     // Scoped config dir with NO trust file, so the run proves the skip rather
     // than inheriting an allow from the developer's real home.
-    const configDir = reapMk(join(tmpdir(), "claudexor-orch-delegated-notrust-"));
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
+    await withScopedConfigDir(async () => {
       const registry = new Map<string, HarnessAdapter>([
         ["fake-success", createFakeHarness("fake-success")],
       ]);
@@ -13276,9 +11940,7 @@ describe("Orchestrator", () => {
       expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toContain(
         "effective_access: full",
       );
-    } finally {
-      delete process.env.CLAUDEXOR_CONFIG_DIR;
-    }
+    });
   });
 
   it("keeps every non-off policy optional and refuses only off on an uncontrolled harness", async () => {
@@ -13346,20 +12008,18 @@ describe("Orchestrator", () => {
 
   it("applies the configured global paid_budget_per_run as the default run cap", async () => {
     const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-orch-budgetcfg-"));
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      "budget:\n  paid_budget_per_run:\n    kind: finite\n    maxUsd: 0.005\n",
-    );
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      const registry = new Map<string, HarnessAdapter>([
-        ["fake-success", createFakeHarness("fake-success")],
-      ]);
+    await withScopedConfigDir(async (configDir) => {
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        "budget:\n  paid_budget_per_run:\n    kind: finite\n    maxUsd: 0.005\n",
+      );
+      const adapter = createFakeHarness("fake-success");
+      const run = vi.spyOn(adapter, "run");
+      const stop = vi.spyOn(adapter, "cancel");
+      const registry = new Map([[adapter.id, adapter]]);
       const orch = new Orchestrator({ registry, reviewers: reviewers() });
-      // No explicit --max-usd: the configured default cap must bind (each fake
-      // candidate costs 0.01 > 0.005, so the wave settles into the hard tier
-      // and queued slots are denied — same shape as the explicit-cap test).
+      // No explicit budget. The estimate floor refuses a02 before the wave,
+      // then a01 reports 0.01 against the configured 0.005 cap.
       const res = await orch.run({
         repoRoot: repo,
         prompt: "x",
@@ -13367,14 +12027,33 @@ describe("Orchestrator", () => {
         harnesses: ["fake-success"],
         n: 6,
       });
-      const contract = readFileSync(join(res.runDir, "context", "task.yaml"), "utf8");
-      expect(contract).toContain("paid_budget:");
-      expect(contract).toContain("maxUsd: 0.005");
-      const primary = res.candidates.filter((c) => /^a\d+$/.test(c.attemptId));
-      expect(primary.length).toBeLessThan(6);
-    } finally {
-      delete process.env.CLAUDEXOR_CONFIG_DIR;
-    }
+      expect(new ArtifactStore(repo).readYaml(join(res.runDir, "context/task.yaml"))).toMatchObject(
+        {
+          budget: { paid_budget: { kind: "finite", maxUsd: 0.005 } },
+        },
+      );
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(res.candidates.map((c) => c.attemptId)).toEqual(["a01"]);
+      const events = readRunEvents(res.runDir);
+      expect(
+        events.filter((e) => e.type === "budget.lease.created").map((e) => e.payload),
+      ).toMatchObject([
+        { attempt_id: "a01", granted: true },
+        { attempt_id: "a02", granted: false, reason: expect.stringContaining("headroom") },
+      ]);
+      expect(events.filter((e) => e.type === "budget.observation").map((e) => e.payload)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: "spend", attempt_id: "a01", usd: 0.01 }),
+          expect.objectContaining({
+            kind: "cooldown",
+            attempt_id: "a01",
+            detail: "hard cap mid-flight abort",
+          }),
+        ]),
+      );
+      expect(stop).toHaveBeenCalledWith(run.mock.calls[0]![0].session_id);
+      expect(res.facts).toMatchObject({ lifecycle: "failed", reason: "budget_exhausted" });
+    });
   });
 });
 
@@ -13388,38 +12067,30 @@ function readRunEvents(
     .map((l) => JSON.parse(l) as { seq?: number; type: string; payload: Record<string, unknown> });
 }
 
-/** Lifecycle invariant: output.ready precedes the terminal event (non-cancelled). */
-function expectOutputReadyBeforeTerminal(runDir: string): void {
-  const events = readRunEvents(runDir);
-  const terminalIdx = events.findIndex((e) =>
-    ["run.completed", "run.failed", "run.blocked"].includes(e.type),
+function expectOutputReadyBeforeTerminal(
+  result: OrchestratorResult,
+  kind: "summary" | "plan" | "answer",
+  lifecycle: "succeeded" | "failed" = "succeeded",
+) {
+  expect(result.lifecycle).toBe(lifecycle);
+  const events = readRunEvents(result.runDir);
+  expect(events.length).toBeGreaterThan(3);
+  events.forEach((event, index) => expect(event.seq).toBe(index + 1));
+  const terminal = lifecycle === "succeeded" ? "run.completed" : "run.failed";
+  const types = events.map((e) => e.type);
+  expect(types.filter((t) => ["run.completed", "run.failed", "run.blocked"].includes(t))).toEqual([
+    terminal,
+  ]);
+  // A retained-output notice is not a receipt for the answer or the plan.
+  const ready = events.findIndex(
+    (e) =>
+      e.type === "output.ready" && e.payload.kind === kind && e.payload.path === `final/${kind}.md`,
   );
-  expect(terminalIdx).toBeGreaterThan(-1);
-  const terminal = events[terminalIdx]!;
-  if (terminal.type === "run.failed" && terminal.payload["lifecycle"] === "cancelled") return; // cancelled runs promise no output
-  const readyIdx = events.findIndex((e) => e.type === "output.ready");
-  expect(readyIdx).toBeGreaterThan(-1);
-  expect(readyIdx).toBeLessThan(terminalIdx);
+  expect(ready).toBeGreaterThanOrEqual(0);
+  expect(ready).toBeLessThan(types.indexOf(terminal));
 }
 
 describe("Orchestrator v0.8 honesty & streaming", () => {
-  it("stamps a strictly monotonic seq on every run event", async () => {
-    const repo = await initRepo();
-    const registry = new Map<string, HarnessAdapter>([["impl", realLikeAdapter("impl")]]);
-    const res = await new Orchestrator({ registry, reviewers: reviewers() }).run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["impl"],
-      n: 1,
-    });
-    const events = readRunEvents(res.runDir);
-    expect(events.length).toBeGreaterThan(3);
-    for (const [idx, ev] of events.entries()) {
-      expect(ev.seq).toBe(idx + 1);
-    }
-  });
-
   it("emits output.ready before the terminal event in every mode", async () => {
     const repo = await initRepo();
     const registry = new Map<string, HarnessAdapter>([["impl", realLikeAdapter("impl")]]);
@@ -13437,7 +12108,7 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       harnesses: ["impl"],
       n: 1,
     });
-    expectOutputReadyBeforeTerminal(race.runDir);
+    expectOutputReadyBeforeTerminal(race, "summary");
 
     const converge = await new Orchestrator({ registry, reviewers: reviewers() }).run({
       repoRoot: repo,
@@ -13446,7 +12117,7 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       harnesses: ["impl"],
       attempts: 1,
     });
-    expectOutputReadyBeforeTerminal(converge.runDir);
+    expectOutputReadyBeforeTerminal(converge, "summary");
 
     const ask = await new Orchestrator({ registry: askRegistry, reviewers: [] }).run({
       repoRoot: repo,
@@ -13454,7 +12125,7 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       mode: "ask",
       harnesses: ["asker"],
     });
-    expectOutputReadyBeforeTerminal(ask.runDir);
+    expectOutputReadyBeforeTerminal(ask, "answer");
 
     const plan = await new Orchestrator({ registry: askRegistry, reviewers: [] }).run({
       repoRoot: repo,
@@ -13462,30 +12133,13 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       mode: "plan",
       harnesses: ["asker"],
     });
-    expectOutputReadyBeforeTerminal(plan.runDir);
+    expectOutputReadyBeforeTerminal(plan, "plan");
   });
 
   it("skips review/synthesis/arbitration entirely when no candidate produced work", async () => {
     const repo = await initRepo();
     const crashing: HarnessAdapter = {
-      id: "crasher",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "crasher",
-          display_name: "crasher",
-          kind: "local_cli",
-          provider_family: "openai",
-          capabilities: { implement: true },
-          access_profiles_supported: ["workspace_write"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "crasher",
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
+      ...localImplementer("crasher"),
       async *run(): AsyncIterable<never> {
         throw new Error("adapter exploded before any work");
       },
@@ -13509,11 +12163,18 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
     expect(types).not.toContain("reviewer.started");
     expect(types).not.toContain("synthesis.started");
     expect(types).not.toContain("arbitration.completed");
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).toContain("adapter exploded");
-    expect(failure).not.toContain("attempts/a02/attempt.yaml\n"); // rawDetailRef must reference an EXISTING file
-    expect(existsSync(join(res.runDir, "attempts", "a01", "attempt.yaml"))).toBe(true);
-    expectOutputReadyBeforeTerminal(res.runDir);
+    const store = new ArtifactStore(repo);
+    const failure = store.readYaml<RunFailure>(join(res.runDir, "final/failure.yaml"));
+    expect(failure?.safeMessage).toContain("adapter exploded");
+    expect(failure?.nextActions).not.toContainEqual(expect.stringMatching(/re-authenticate/i));
+    expect(failure?.nextActions).toContainEqual(expect.stringContaining("process crashed"));
+    expect(failure?.rawDetailRef).toBe("attempts/a01/attempt.yaml");
+    expect(store.readYaml(join(res.runDir, failure!.rawDetailRef!))).toMatchObject({
+      attempt_id: "a01",
+      errored: true,
+      errors: [expect.stringContaining("adapter exploded")],
+    });
+    expectOutputReadyBeforeTerminal(res, "summary", "failed");
   });
 
   it("initializes a git boundary automatically for write modes on a non-git folder", async () => {
@@ -13606,7 +12267,8 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
   it("keeps a readonly answer that links a credential-shaped image and saves the image exactly (INV-146)", async () => {
     const dir = reapMk(join(tmpdir(), "claudexor-readonly-artifact-failure-"));
     const secret = `sk-${"r".repeat(24)}`;
-    writeFileSync(join(dir, "secret.png"), Buffer.concat([Buffer.from([0]), Buffer.from(secret)]));
+    const image = Buffer.concat([Buffer.from([0]), Buffer.from(secret)]);
+    writeFileSync(join(dir, "secret.png"), image);
     const adapter: HarnessAdapter = {
       ...realLikeAdapter("reader"),
       async *run(spec) {
@@ -13643,7 +12305,10 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
     expect(readFileSync(join(res.runDir, "attempts", "a01", "attempt.yaml"), "utf8")).not.toContain(
       "media_withheld",
     );
-    expect(treeContainsBytes(join(res.runDir, "attempts"), secret)).toBe(true);
+    const savedImage = join(res.runDir, "attempts/a01/produced/secret.png");
+    expect(existsSync(savedImage)).toBe(true);
+    expect(readFileSync(savedImage)).toEqual(image);
+    expect(readFileSync(join(res.runDir, "secret.png"))).toEqual(image);
     // Readonly stays readonly: no patch, work product, delivery or adoption.
     expect(existsSync(join(res.runDir, "final", "patch.diff"))).toBe(false);
     expect(existsSync(join(res.runDir, "final", "work_product.yaml"))).toBe(false);
@@ -13653,7 +12318,7 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
     const events = readRunEvents(res.runDir);
     expect(events.some((event) => event.type === "work_product.emitted")).toBe(false);
     expect(events.some((event) => event.type === "work_product.adopted")).toBe(false);
-    expect(readFileSync(join(dir, "secret.png")).includes(secret)).toBe(true);
+    expect(readFileSync(join(dir, "secret.png"))).toEqual(image);
   });
 
   it("refuses fresh delegated live writes without a caller-owned execution tree", async () => {
@@ -13707,7 +12372,7 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       reviewers: [],
     });
 
-    for (const input of [
+    for (const [index, input] of [
       { repoRoot: explicitRoot, access: "readonly" as const, attempts: 2 },
       { repoRoot: defaultRoot, untilClean: true },
       {
@@ -13719,10 +12384,12 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
         repoRoot: defaultRoot,
         tests: [shellGate("printf ran > gate-ran.txt")],
       },
-    ]) {
+    ].entries()) {
+      const runId = `run-readonly-${index}`;
       await expect(
         orchestrator.run({
           ...input,
+          runId,
           prompt: "repair without write access",
           mode: "agent",
           harnesses: [adapter.id],
@@ -13733,6 +12400,8 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
         code: "strategy_access_incompatible",
         retryable: false,
       });
+      const root = new ArtifactStore(input.repoRoot).runPaths(runId).root;
+      expect(() => lstatSync(root)).toThrow(expect.objectContaining({ code: "ENOENT" }));
     }
 
     expect(harnessCalls).toBe(0);
@@ -13815,6 +12484,7 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
     const events = readRunEvents(res.runDir);
     const created = events.findIndex((event) => event.type === "run.created");
     const initialized = events.findIndex((event) => event.type === "project.git.initialized");
+    expect(created).toBeGreaterThanOrEqual(0);
     expect(initialized).toBe(created + 1);
     expect(events[initialized]?.payload).toMatchObject({
       repo_root: repo,
@@ -13865,9 +12535,8 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
     expect(types).not.toContain("project.claude_bridge.created");
   });
 
-  it("delivers interactive answers into the harness and logs the lifecycle", async () => {
-    const repo = await initRepo();
-    const seen: unknown[] = [];
+  function askingHarness(interactionId: string, questions: InteractionQuestion[] = []) {
+    const seen: (InteractionAnswerSet | null)[] = [];
     const interactive: HarnessAdapter = {
       id: "asker",
       async discover() {
@@ -13890,27 +12559,33 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       async *run(spec) {
         const ts = new Date().toISOString();
         yield { type: "started", session_id: spec.session_id, ts };
-        const channel = (spec.extra as Record<string, unknown>)["interactionChannel"] as
-          { request(req: unknown): Promise<unknown> } | undefined;
-        if (channel) {
-          const answers = await channel.request({
-            interaction_id: "int-1",
-            source_tool: "AskUserQuestion",
-            questions: [
-              {
-                id: "q1",
-                question: "Which flavor?",
-                header: null,
-                options: [{ label: "vanilla", description: null }],
-                multi_select: false,
-              },
-            ],
-          });
-          seen.push(answers);
-        }
+        const channel = interactionChannelFromSpec(spec);
+        if (channel)
+          seen.push(
+            await channel.request({
+              interaction_id: interactionId,
+              source_tool: "AskUserQuestion",
+              delivery: "blocking",
+              questions,
+            }),
+          );
         yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
       },
     };
+    return { interactive, seen };
+  }
+
+  it("delivers interactive answers into the harness and logs the lifecycle", async () => {
+    const repo = await initRepo();
+    const { interactive, seen } = askingHarness("int-1", [
+      {
+        id: "q1",
+        question: "Which flavor?",
+        header: null,
+        options: [{ label: "vanilla", description: null }],
+        multi_select: false,
+      },
+    ]);
     const res = await new Orchestrator({
       registry: new Map([["asker", interactive]]),
       reviewers: reviewers(),
@@ -13926,8 +12601,12 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       }),
     });
     expect(legacyOutcome(res)).not.toBe("failed");
-    expect(seen).toHaveLength(1);
-    expect(JSON.stringify(seen[0])).toContain("vanilla");
+    expect(seen).toEqual([
+      {
+        interaction_id: "int-1",
+        answers: [{ question_id: "q1", selected_labels: ["vanilla"], free_text: null }],
+      },
+    ]);
     const types = readRunEvents(res.runDir).map((e) => e.type);
     expect(types).toContain("interaction.requested");
     expect(types).toContain("interaction.answered");
@@ -13935,43 +12614,7 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
 
   it("declines benignly when the interactive answer times out", async () => {
     const repo = await initRepo();
-    const seen: unknown[] = [];
-    const interactive: HarnessAdapter = {
-      id: "asker",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "asker",
-          display_name: "asker",
-          kind: "local_cli",
-          provider_family: "anthropic",
-          capabilities: { implement: true, interactive: true },
-          access_profiles_supported: ["workspace_write"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "asker",
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts };
-        const channel = (spec.extra as Record<string, unknown>)["interactionChannel"] as
-          { request(req: unknown): Promise<unknown> } | undefined;
-        if (channel) {
-          seen.push(
-            await channel.request({
-              interaction_id: "int-t",
-              source_tool: "AskUserQuestion",
-              questions: [],
-            }),
-          );
-        }
-        yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
-      },
-    };
+    const { interactive, seen } = askingHarness("int-t");
     const res = await new Orchestrator({
       registry: new Map([["asker", interactive]]),
       reviewers: reviewers(),
@@ -13994,40 +12637,8 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
 
   it("releases an interaction wait immediately when the run is cancelled (no timeout sit-out)", async () => {
     const repo = await initRepo();
-    const interactive: HarnessAdapter = {
-      id: "asker",
-      async discover() {
-        return HarnessManifest.parse({
-          id: "asker",
-          display_name: "asker",
-          kind: "local_cli",
-          provider_family: "anthropic",
-          capabilities: { implement: true, interactive: true },
-          access_profiles_supported: ["workspace_write"],
-        });
-      },
-      async doctor() {
-        return ConformanceReport.parse({
-          harness_id: "asker",
-          status: "ok",
-          enabled_intents: ["implement"],
-        });
-      },
-      async *run(spec) {
-        const ts = new Date().toISOString();
-        yield { type: "started", session_id: spec.session_id, ts };
-        const channel = (spec.extra as Record<string, unknown>)["interactionChannel"] as
-          { request(req: unknown): Promise<unknown> } | undefined;
-        if (channel) {
-          await channel.request({
-            interaction_id: "int-c",
-            source_tool: "AskUserQuestion",
-            questions: [],
-          });
-        }
-        yield { type: "completed", session_id: spec.session_id, ts: new Date().toISOString() };
-      },
-    };
+    const { interactive } = askingHarness("int-c");
+    const asked: string[] = [];
     const controller = new AbortController();
     const startedAt = Date.now();
     const res = await new Orchestrator({
@@ -14044,132 +12655,23 @@ describe("Orchestrator v0.8 honesty & streaming", () => {
       // Abort only once the question is actually parked (a wall-clock timer
       // can fire before the run even reaches the harness on a cold CI host,
       // cancelling everything before interaction.requested exists).
-      onInteraction: () => {
+      onInteraction: ({ request }) => {
+        asked.push(request.interaction_id);
         setTimeout(() => controller.abort(), 25);
         return new Promise(() => {}); // never answers
       },
     });
     expect(Date.now() - startedAt).toBeLessThan(20_000);
+    expect(asked).toEqual(["int-c"]);
+    expect(controller.signal.aborted).toBe(true);
+    expect(res.lifecycle).toBe("cancelled");
     const events = readRunEvents(res.runDir);
-    expect(events.some((event) => event.type === "interaction.timeout")).toBe(false);
-  });
-});
-
-describe("interaction late-answer honesty", () => {
-  it("emits interaction.answer_discarded when the answer arrives after the timeout", async () => {
-    const { interactionChannelFor } = await import("./interaction.js");
-    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
-    const log = {
-      emit: (type: string, payload: Record<string, unknown>) => events.push({ type, payload }),
-      // The disclosure is a best-effort line, made aside (#704).
-      emitAside: (type: string, payload: Record<string, unknown>) => events.push({ type, payload }),
-      // An inline log: the announcement has landed when the emit returns.
-      emitLanded: async (type: string, payload: Record<string, unknown>) =>
-        events.push({ type, payload }),
-    };
-    let releaseAnswer: (v: { answers: { question_id: string; answer: string }[] }) => void = () =>
-      undefined;
-    const channel = interactionChannelFor(
-      {
-        onInteraction: () =>
-          new Promise((resolve) => {
-            releaseAnswer = resolve;
-          }),
-        interactionTimeoutMs: 100,
-      } as never,
-      log as never,
-      "run-late",
-      "task-late",
-      "a01",
-      "harness-x",
-      true,
-      900_000,
-    );
-    expect(channel).toBeTruthy();
-    const res = await channel!.request({
-      interaction_id: "int-1",
-      source_tool: "ask_user",
-      questions: [{ id: "q1", question: "answer me?" }],
-    } as never);
-    expect(res).toBeNull(); // timed out
-    expect(events.some((e) => e.type === "interaction.timeout")).toBe(true);
-    // The user answers AFTER the decline.
-    releaseAnswer({ answers: [{ question_id: "q1", answer: "too late" }] });
-    await new Promise((r) => setTimeout(r, 20));
-    const discarded = events.find((e) => e.type === "interaction.answer_discarded");
-    expect(discarded).toBeTruthy();
-    expect(discarded?.payload["reason"]).toBe("timed_out");
-  });
-});
-
-describe("interaction channel registration order", () => {
-  it("invokes the answer handler SYNCHRONOUSLY before emitting interaction.requested (registry-population contract)", async () => {
-    const { interactionChannelFor } = await import("./interaction.js");
-    const order: string[] = [];
-    const log = {
-      emit: (type: string) => {
-        order.push(type);
-      },
-      emitLanded: async (type: string) => {
-        order.push(type);
-      },
-    } as never;
-    const channel = interactionChannelFor(
-      {
-        onInteraction: () => {
-          order.push("handler");
-          return new Promise(() => undefined); // never answers
-        },
-        interactionTimeoutMs: 30,
-      },
-      log,
-      "run-x",
-      "task-x",
-      "a01",
-      "h1",
-      true,
-      30,
-    );
-    await channel!.request({
-      interaction_id: "int-1",
-      source_tool: "AskUserQuestion",
-      questions: [{ id: "q1", prompt: "?", options: [], allow_text: true }],
-    } as never);
-    expect(order[0]).toBe("handler"); // BEFORE interaction.requested
-    expect(order).toContain("interaction.requested");
-  });
-
-  it("releases the watchdog suspension even when the handler throws synchronously", async () => {
-    const { interactionChannelFor } = await import("./interaction.js");
-    const channel = interactionChannelFor(
-      {
-        onInteraction: () => {
-          throw new Error("sync boom");
-        },
-        interactionTimeoutMs: 20,
-      },
-      { emit: () => undefined } as never,
-      "run-x",
-      "task-x",
-      "a01",
-      "h1",
-      true,
-      20,
-    );
-    // A throwing surface is not a decline (#622): the request rejects with it.
-    await expect(
-      channel!.request({
-        interaction_id: "int-2",
-        source_tool: "AskUserQuestion",
-        questions: [{ id: "q1", prompt: "?", options: [], allow_text: true }],
-      } as never),
-    ).rejects.toMatchObject({
-      name: "InteractionChannelError",
-      code: "answer_channel_failed",
-      message: "sync boom",
+    expect(events.find((e) => e.type === "interaction.requested")?.payload).toMatchObject({
+      interaction_id: "int-c",
+      attempt_id: "a01",
+      harness_id: "asker",
     });
-    expect(channel!.pendingCount!()).toBe(0); // suspension released
-    expect(channel!.suspensionVersion!()).toBe(2); // begin + end are both observable
+    expect(events.some((event) => event.type === "interaction.timeout")).toBe(false);
   });
 });
 
@@ -14380,90 +12882,80 @@ describe("durable quota projection routing (QP3)", () => {
     },
   );
 
-  it("discloses route.primary.diverged when the sticky primary is quota-dropped and another harness runs (round-3 item 1b)", async () => {
-    await withScopedConfigDir(async () => {
-      const repo = await initRepo();
-      // ONLY claude is in cooldown; codex is free. The sticky primary is claude.
-      const cooldown = new Date(Date.now() + 60_000).toISOString();
-      const snapshots = [
-        {
-          subject: {
-            harness: "claude",
-            credential_route: "vendor_native" as const,
-            plan_label: null,
-            subject_id: null,
-          },
-          constraints: [
-            {
-              id: "cooldown",
-              label: "Cooldown",
-              used_ratio: null,
-              window_seconds: null,
-              resets_at: null,
-              cooldown_until: cooldown,
+  it.each([false, true])(
+    "runs the sticky primary or discloses the actual substitute (cooldown: %s)",
+    async (cooling) => {
+      await withScopedConfigDir(async () => {
+        const repo = await initRepo();
+        const cooldown = new Date(Date.now() + 60_000).toISOString();
+        const snapshots = [
+          {
+            subject: {
+              harness: "claude",
+              credential_route: "vendor_native" as const,
+              plan_label: null,
+              subject_id: null,
             },
-          ],
-          source: "codex_app_server" as const,
-          observed_at: new Date().toISOString(),
-          freshness: "fresh" as const,
-        },
-      ];
-      const orchestrator = new Orchestrator({
-        registry: new Map([
-          ["claude", quotaAdapter("claude")],
-          ["codex", quotaAdapter("codex")],
-        ]),
-        reviewers: [],
-        quotaSnapshots: () => snapshots,
+            constraints: [
+              {
+                id: "cooldown",
+                label: "Cooldown",
+                used_ratio: null,
+                window_seconds: null,
+                resets_at: null,
+                cooldown_until: cooldown,
+              },
+            ],
+            source: "codex_app_server" as const,
+            observed_at: new Date().toISOString(),
+            freshness: "fresh" as const,
+          },
+        ];
+        const claude = quotaAdapter("claude");
+        const codex = quotaAdapter("codex");
+        const main = vi.spyOn(claude, "run");
+        const backup = vi.spyOn(codex, "run");
+        const orchestrator = new Orchestrator({
+          registry: new Map([
+            [claude.id, claude],
+            [codex.id, codex],
+          ]),
+          reviewers: [],
+          quotaSnapshots: () => (cooling ? snapshots : []),
+        });
+        const result = await orchestrator.run({
+          repoRoot: repo,
+          prompt: cooling ? "route or disclose" : "route to the primary",
+          mode: "ask",
+          harnesses: ["claude", "codex"],
+          primaryHarness: "claude",
+          authPreference: "subscription",
+          web: "off",
+        });
+        expect(main).toHaveBeenCalledTimes(cooling ? 0 : 1);
+        expect(backup).toHaveBeenCalledTimes(cooling ? 1 : 0);
+        expect(legacyOutcome(result)).toBe("success");
+        const expected = cooling ? "codex" : "claude";
+        expect(result.candidates).toMatchObject([{ harnessId: expected, status: "success" }]);
+        expect(readFileSync(join(result.runDir, "final/answer.md"), "utf8")).toContain(
+          `from ${expected}`,
+        );
+        const changes = readRunEvents(result.runDir)
+          .filter((e) => e.type === "route.primary.diverged")
+          .map((e) => e.payload);
+        if (cooling) {
+          expect(changes).toMatchObject([
+            {
+              requested: "claude",
+              effective: "codex",
+              reason: "quota_exhausted",
+              detail: expect.any(String),
+            },
+          ]);
+        } else expect(changes).toEqual([]);
       });
-      const result = await orchestrator.run({
-        repoRoot: repo,
-        prompt: "route or disclose",
-        mode: "ask",
-        harnesses: ["claude", "codex"],
-        primaryHarness: "claude",
-        authPreference: "subscription",
-        web: "off",
-      });
-      // The run SUCCEEDS on codex — but the divergence from the pinned primary
-      // must be disclosed as a typed, evidence-backed event (never silent).
-      const events = readFileSync(join(result.runDir, "events.jsonl"), "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
-      const diverged = events.find((e) => e.type === "route.primary.diverged");
-      expect(diverged).toBeDefined();
-      expect(diverged!.payload.requested).toBe("claude");
-      expect(diverged!.payload.effective).toBe("codex");
-      expect(diverged!.payload.reason).toBe("quota_exhausted");
-      expect(typeof diverged!.payload.detail).toBe("string");
-    });
-  });
-
-  it("does NOT emit route.primary.diverged when the sticky primary actually runs", async () => {
-    await withScopedConfigDir(async () => {
-      const repo = await initRepo();
-      const orchestrator = new Orchestrator({
-        registry: new Map([
-          ["claude", quotaAdapter("claude")],
-          ["codex", quotaAdapter("codex")],
-        ]),
-        reviewers: [],
-        quotaSnapshots: () => [],
-      });
-      const result = await orchestrator.run({
-        repoRoot: repo,
-        prompt: "route to the primary",
-        mode: "ask",
-        harnesses: ["claude", "codex"],
-        primaryHarness: "claude",
-        authPreference: "subscription",
-        web: "off",
-      });
-      const events = readFileSync(join(result.runDir, "events.jsonl"), "utf8");
-      expect(events).not.toContain("route.primary.diverged");
-    });
-  });
+    },
+  );
 });
 
 describe("resolved auth preference in routing evidence (#121 part 1)", () => {
@@ -14702,7 +13194,7 @@ describe("web evidence recovery keying (INV-043)", () => {
         target: "https://example.com",
         content_summary: "User Rejected",
       },
-    } as never);
+    });
 
     expect(t.web).toMatchObject({ attempted: true, failed: true, satisfied: false });
     expect(webUnsatisfied(t)).toBe(false);
@@ -14740,7 +13232,7 @@ describe("web evidence recovery keying (INV-043)", () => {
         target: "query-A",
         error_summary: "search A failed",
       },
-    } as never);
+    });
     expect(t.web.failed).toBe(true);
     // Success on a DIFFERENT target: evidence obtained (satisfied — the gate
     // asks for evidence, and reformulated queries are legitimate recovery),
@@ -14750,7 +13242,7 @@ describe("web evidence recovery keying (INV-043)", () => {
       session_id: "s",
       ts,
       tool: { name: "WebSearch", kind: "web", status: "ok", target: "query-B" },
-    } as never);
+    });
     expect(t.web.satisfied).toBe(true);
     expect(t.web.failed).toBe(true); // disclosure survives
     expect(t.web.errorSummary).toContain("search A failed");
@@ -14772,22 +13264,30 @@ describe("web evidence recovery keying (INV-043)", () => {
         target: "https://c",
         error_summary: "fetch C failed",
       },
-    } as never);
+    });
+    expect(toolWarnings(t)).toMatchObject([
+      { kind: "web", target: "query-A", summary: "search A failed" },
+      { kind: "web", target: "https://c", summary: "fetch C failed" },
+    ]);
     observeAttemptTelemetry(t, {
       type: "tool_result",
       session_id: "s",
       ts,
       tool: { name: "WebFetch", kind: "web", status: "ok", target: "https://c" },
-    } as never);
+    });
     expect(t.web.failed).toBe(true); // query-A is STILL unrecovered
+    expect(t.web.errorSummary).toContain("search A failed");
+    expect(toolWarnings(t).map((e) => e.target)).toEqual(["query-A"]);
     // Success on the SAME target is the attributable recovery that clears it.
     observeAttemptTelemetry(t, {
       type: "tool_result",
       session_id: "s",
       ts,
       tool: { name: "WebSearch", kind: "web", status: "ok", target: "query-A" },
-    } as never);
+    });
     expect(t.web.failed).toBe(false);
+    expect(t.web.errorSummary).toBeNull();
+    expect(toolWarnings(t)).toEqual([]);
   });
 
   it("a same-name same-target success of a DIFFERENT kind does not recover a web error", async () => {
@@ -14806,13 +13306,13 @@ describe("web evidence recovery keying (INV-043)", () => {
         target: "https://a",
         error_summary: "net down",
       },
-    } as never);
+    });
     observeAttemptTelemetry(t, {
       type: "tool_result",
       session_id: "s",
       ts,
       tool: { name: "fetch", kind: "command", status: "ok", target: "https://a" },
-    } as never);
+    });
     expect(t.toolErrors.filter((e) => !e.recovered).length).toBe(1); // web error NOT laundered
   });
 
@@ -14832,26 +13332,20 @@ describe("web evidence recovery keying (INV-043)", () => {
         target: "https://x",
         error_summary: "boom",
       },
-    } as never);
+    });
     expect(webUnsatisfied(t)).toBe(true);
+    observeAttemptTelemetry(t, {
+      type: "tool_result",
+      session_id: "s",
+      ts,
+      tool: { name: "WebSearch", kind: "web", status: "ok", target: "query-B" },
+    });
+    expect(webUnsatisfied(t)).toBe(false);
+    expect(t.web).toMatchObject({ satisfied: true, failed: true, errorSummary: "boom" });
   });
 });
 
-describe("final verify fail-closed + spend accounting (exit-gate criticals)", () => {
-  it("verifier infra error yields applied_cleanly=null (attempted), never a silent pass", async () => {
-    const repo = await initRepo();
-    const { finalVerifyPatch } = await import("@claudexor/delivery");
-    const rec = await finalVerifyPatch(
-      repo,
-      { baseSha: "0000000000000000000000000000000000000000", diff: "diff --git a/x b/x\n" },
-      [],
-      { emit: () => undefined },
-    );
-    // worktreeAdd cannot check out a nonexistent sha -> the verifier ERRORED.
-    expect(rec).toMatchObject({ attempted: true, applied_cleanly: null });
-    expect(rec.reason).toBeTruthy();
-  });
-
+describe("spend accounting (exit-gate criticals)", () => {
   it("ask results carry spendUsd so the aggregate budget can charge them", async () => {
     const repo = await initRepo();
     const adapter = askAdapter("spender", function* (sessionId) {
@@ -14873,43 +13367,6 @@ describe("final verify fail-closed + spend accounting (exit-gate criticals)", ()
     expect(legacyOutcome(res)).toBe("success");
     expect(res.spendUsd).toBeCloseTo(0.01, 5);
   });
-
-  it("watchdog re-arms while a question is awaiting the user (isSuspended) instead of killing the run", async () => {
-    const { withInactivityWatchdog, HarnessInactivityTimeoutError } =
-      await import("@claudexor/core");
-    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-    let suspended = true;
-    async function* slowSource() {
-      yield "first";
-      await sleep(200); // 4x the 50ms window, but suspended -> must survive
-      suspended = false;
-      yield "second";
-    }
-    const seen: string[] = [];
-    for await (const v of withInactivityWatchdog(slowSource(), {
-      timeoutMs: 50,
-      countsAsProgress: () => true,
-      onTimeout: () => undefined,
-      isSuspended: () => suspended,
-    })) {
-      seen.push(v);
-    }
-    expect(seen).toEqual(["first", "second"]);
-    // Control: the same silence WITHOUT suspension times out.
-    async function* wedged() {
-      yield "only";
-      await sleep(60_000);
-    }
-    await expect(async () => {
-      for await (const v of withInactivityWatchdog(wedged(), {
-        timeoutMs: 50,
-        countsAsProgress: () => true,
-        onTimeout: () => undefined,
-      })) {
-        void v;
-      }
-    }).rejects.toThrow(HarnessInactivityTimeoutError);
-  });
 });
 
 describe("FinalVerifier scope (INV-115 completeness)", () => {
@@ -14929,9 +13386,17 @@ describe("FinalVerifier scope (INV-115 completeness)", () => {
     });
     // The turn mutated the live tree; a fresh snapshot worktree would lack
     // gitignored deps — verification must NOT have been attempted.
-    const decision = readFileSync(join(res.runDir, "arbitration", "decision.yaml"), "utf8");
-    expect(decision).not.toMatch(/final_verify:\s*\n\s*attempted: true/);
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(true);
+    expect(res.lifecycle).toBe("succeeded");
+    expect(readFileSync(join(repo, "CHANGED.txt"), "utf8")).toBe("real change\n");
+    const decision = DecisionRecord.parse(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "arbitration/decision.yaml")),
+    );
+    expect(decision.final_verify?.attempted).not.toBe(true);
+    expect(
+      readRunEvents(res.runDir)
+        .filter((e) => e.type === "gate.completed")
+        .map((e) => e.payload),
+    ).toMatchObject([{ attempt_id: "a01", passed: true }]);
   });
 
   it("an ENVELOPE convergence patch passes through the verifier (final_verify recorded on the decision)", async () => {
@@ -14949,10 +13414,14 @@ describe("FinalVerifier scope (INV-115 completeness)", () => {
       tests: [shellGate('node -e "process.exit(0)"')],
     });
     expect(legacyOutcome(res)).toBe("success");
-    const decision = readFileSync(join(res.runDir, "arbitration", "decision.yaml"), "utf8");
-    expect(decision).toContain("final_verify:");
-    expect(decision).toContain("attempted: true");
-    expect(decision).toContain("applied_cleanly: true");
+    const decision = DecisionRecord.parse(
+      new ArtifactStore(repo).readYaml(join(res.runDir, "arbitration/decision.yaml")),
+    );
+    expect(decision.final_verify).toMatchObject({
+      attempted: true,
+      applied_cleanly: true,
+      gates_passed: true,
+    });
   });
 });
 
@@ -15002,10 +13471,25 @@ describe("browser preflight truth (INV-066 / P1-09)", () => {
     expect(legacyOutcome(res)).toBe("success");
     expect(seen.get("capable")).toMatchObject({ headless: false });
     expect(seen.get("incapable")).toBeNull();
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toMatch(/harness_id: capable[\s\S]*effective: true/);
-    expect(telemetry).toMatch(
-      /harness_id: incapable[\s\S]*effective: false[\s\S]*reason: manifest_unsupported/,
+    const browser = readRunTelemetry(repo, res).request_requirements.filter(
+      (r) => r.capability === "browser",
+    );
+    expect(browser).toHaveLength(2);
+    expect(browser).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          harness_id: "capable",
+          requested: true,
+          effective: true,
+          reason: "effective",
+        }),
+        expect.objectContaining({
+          harness_id: "incapable",
+          requested: true,
+          effective: false,
+          reason: "manifest_unsupported",
+        }),
+      ]),
     );
   });
 
@@ -15222,6 +13706,7 @@ describe("delegation belt injection (D32)", () => {
       const paths = new ArtifactStore(repo).runPaths(runId);
       expect(readRunEvents(paths.root).map((event) => event.type)).toEqual(["run.created"]);
       expect(() => new EventLog(paths.eventsPath, runId, taskId).dispose()).not.toThrow();
+      expect(authority.hasParent(parentRunId)).toBe(true);
       authority.beginParentClose(parentRunId);
       await expect(authority.waitForChildren(parentRunId, 20)).resolves.toBeUndefined();
     },
@@ -15325,6 +13810,8 @@ describe("delegation belt injection (D32)", () => {
       await expect(orch.run(input)).rejects.toMatchObject({
         code: "delegation_budget_parent_unavailable",
       });
+      const path = new ArtifactStore(repo).runPaths(input.runId).eventsPath;
+      expect(lastSeqInFile(path)).toBe(0);
     }
   });
 
@@ -15371,81 +13858,60 @@ describe("delegation belt injection (D32)", () => {
     await expect(authority.waitForChildren("run-parent", 20)).resolves.toBeUndefined();
   });
 
-  it("injects the belt descriptor into an agent lane whose adapter can host MCP servers, rebinding its budget to the RESOLVED cap", async () => {
-    const repo = await initRepo();
-    let injected: unknown;
-    const orch = new Orchestrator({
-      registry: new Map([
-        ["deleg", delegatingAdapter("deleg", true, (s) => (injected = s.extra_mcp_servers))],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    await orch.run({
-      repoRoot: repo,
-      prompt: "do the thing",
-      mode: "agent",
-      harnesses: ["deleg"],
-      delegate: true,
-      delegationBelt: belt,
-      runId: "run-current-delegate",
-      parentRunId: "run-prior-thread-turn",
-      processingPreference: "standard",
-      workspaceKind: "directory",
-      scopePaths: ["README.md"],
-    });
-    // The engine rebinds the belt's parent-budget env to the resolved run
-    // budget (default = unlimited here), preserving the descriptor's other env.
-    const list = injected as Array<{ env: Record<string, string> }>;
-    expect(list).toHaveLength(1);
-    expect(list[0]!.env.CLAUDEXOR_DELEGATION_DEPTH).toBe("0");
-    // The belt parent is THIS Delegate run, never its ordinary thread ancestor.
-    expect(list[0]!.env.CLAUDEXOR_DELEGATION_PARENT_RUN_ID).toBe("run-current-delegate");
-    // Children are pinned to the original user project, never the executing
-    // parent envelope and never a raw path proposed by the harness.
-    expect(list[0]!.env.CLAUDEXOR_DELEGATION_REPO_ROOT).toBe(repo);
-    expect(JSON.parse(list[0]!.env.CLAUDEXOR_DELEGATION_BUDGET)).toEqual({ kind: "unlimited" });
-    expect(list[0]!.env.CLAUDEXOR_DELEGATION_PROCESSING_PREFERENCE).toBe("standard");
-    expect(list[0]!.env.CLAUDEXOR_DELEGATION_WORKSPACE_KIND).toBe("directory");
-    expect(JSON.parse(list[0]!.env.CLAUDEXOR_DELEGATION_SCOPE_PATHS)).toEqual(["README.md"]);
-  });
-
-  it("rebinds the belt budget to the configured global cap when the request supplied none (config-cap inheritance)", async () => {
-    const repo = await initRepo();
-    const configDir = reapMk(join(tmpdir(), "claudexor-orch-beltcfg-"));
-    writeFileSync(
-      join(configDir, "config.yaml"),
-      "budget:\n  paid_budget_per_run:\n    kind: finite\n    maxUsd: 0.25\n",
-    );
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    try {
-      let injected: unknown;
-      const orch = new Orchestrator({
-        registry: new Map([
-          ["deleg", delegatingAdapter("deleg", true, (s) => (injected = s.extra_mcp_servers))],
-        ]),
-        reviewers: [],
-        delegationBudgetAuthority: new DelegationBudgetAuthority(),
+  it.each([false, true])(
+    "passes the resolved budget to the injected belt (cap from settings: %s)",
+    async (configured) => {
+      const repo = await initRepo();
+      await withScopedConfigDir(async (configDir) => {
+        if (configured) {
+          writeFileSync(
+            join(configDir, "config.yaml"),
+            "budget:\n  paid_budget_per_run:\n    kind: finite\n    maxUsd: 0.25\n",
+          );
+        }
+        const adapter = delegatingAdapter("deleg", true);
+        const run = vi.spyOn(adapter, "run");
+        const orch = new Orchestrator({
+          registry: new Map([[adapter.id, adapter]]),
+          reviewers: [],
+          delegationBudgetAuthority: new DelegationBudgetAuthority(),
+        });
+        await orch.run({
+          repoRoot: repo,
+          prompt: "do the thing",
+          mode: "agent",
+          harnesses: ["deleg"],
+          delegate: true,
+          delegationBelt: belt,
+          ...(configured
+            ? {}
+            : {
+                runId: "run-current-delegate",
+                parentRunId: "run-prior-thread-turn",
+                processingPreference: "standard" as const,
+                workspaceKind: "directory" as const,
+                scopePaths: ["README.md"],
+              }),
+        });
+        expect(run).toHaveBeenCalledOnce();
+        const servers = run.mock.calls[0]![0].extra_mcp_servers;
+        expect(servers).toHaveLength(1);
+        const env = servers[0]!.env;
+        expect(JSON.parse(env.CLAUDEXOR_DELEGATION_BUDGET!)).toEqual(
+          configured ? { kind: "finite", maxUsd: 0.25 } : { kind: "unlimited" },
+        );
+        expect(env.CLAUDEXOR_DELEGATION_DEPTH).toBe("0");
+        expect(env.CLAUDEXOR_DELEGATION_REPO_ROOT).toBe(repo);
+        if (!configured) {
+          // The current run owns the budget even if the thread has an ancestor.
+          expect(env.CLAUDEXOR_DELEGATION_PARENT_RUN_ID).toBe("run-current-delegate");
+          expect(env.CLAUDEXOR_DELEGATION_PROCESSING_PREFERENCE).toBe("standard");
+          expect(env.CLAUDEXOR_DELEGATION_WORKSPACE_KIND).toBe("directory");
+          expect(JSON.parse(env.CLAUDEXOR_DELEGATION_SCOPE_PATHS!)).toEqual(["README.md"]);
+        }
       });
-      await orch.run({
-        repoRoot: repo,
-        prompt: "do the thing",
-        mode: "agent",
-        harnesses: ["deleg"],
-        delegate: true,
-        // No paidBudget on the request: the belt must still inherit the
-        // config-resolved finite cap, not fall back to unlimited.
-        delegationBelt: belt,
-      });
-      const list = injected as Array<{ env: Record<string, string> }>;
-      expect(JSON.parse(list[0]!.env.CLAUDEXOR_DELEGATION_BUDGET)).toEqual({
-        kind: "finite",
-        maxUsd: 0.25,
-      });
-    } finally {
-      delete process.env.CLAUDEXOR_CONFIG_DIR;
-    }
-  });
+    },
+  );
 
   it("does NOT inject the belt when delegate is off", async () => {
     const repo = await initRepo();
@@ -15461,38 +13927,72 @@ describe("delegation belt injection (D32)", () => {
     expect(injected).toEqual([]);
   });
 
-  it("degrades before start below full access and records a durable warning", async () => {
-    const repo = await initRepo();
-    let injected: unknown = "unset";
-    const orch = new Orchestrator({
-      registry: new Map([
-        [
-          "fullonly",
-          delegatingAdapter("fullonly", true, (s) => (injected = s.extra_mcp_servers), true),
-        ],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["fullonly"],
-      delegate: true,
-      delegationBelt: belt,
-      // default write access (workspace_write) — below full
-    });
-    expect(res.lifecycle).toBe("succeeded");
-    expect(readFileSync(join(res.runDir, "events.jsonl"), "utf8")).toMatch(
-      /delegation\.belt\.degraded.*access_profile_incompatible/,
-    );
-    expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toMatch(
-      /reason: access_profile_incompatible/,
-    );
-    // The belt was never injected into a lane that would sandbox-cancel it.
-    expect(injected).toEqual([]);
-  });
+  it.each([
+    {
+      id: "fullonly",
+      supports: true,
+      requiresFull: true,
+      descriptor: belt,
+      reason: "access_profile_incompatible",
+    },
+    {
+      id: "nocap",
+      supports: false,
+      requiresFull: false,
+      descriptor: belt,
+      reason: "manifest_unsupported",
+    },
+    {
+      id: "deleg",
+      supports: true,
+      requiresFull: false,
+      descriptor: null,
+      reason: "runtime_unavailable",
+    },
+  ])(
+    "discloses $reason before starting without the delegation belt",
+    async ({ id, supports, requiresFull, descriptor, reason }) => {
+      const repo = await initRepo();
+      const adapter = delegatingAdapter(id, supports, undefined, requiresFull);
+      const run = vi.spyOn(adapter, "run");
+      const res = await new Orchestrator({
+        registry: new Map([[id, adapter]]),
+        reviewers: [],
+        delegationBudgetAuthority: new DelegationBudgetAuthority(),
+      }).run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: [id],
+        delegate: true,
+        delegationBelt: descriptor,
+      });
+      expect(res.lifecycle).toBe("succeeded");
+      expect(run.mock.calls.map(([s]) => s.extra_mcp_servers)).toEqual([[]]);
+      expect(
+        readRunEvents(res.runDir).filter(
+          (e) => e.type === "delegation.belt.degraded" || e.type === "harness.started",
+        ),
+      ).toMatchObject([
+        {
+          type: "delegation.belt.degraded",
+          payload: {
+            requested: true,
+            effective: false,
+            reason,
+            lanes: [{ harness_id: id, reason }],
+          },
+        },
+        { type: "harness.started", payload: { harness_id: id } },
+      ]);
+      expect(readRunTelemetry(repo, res).delegation).toMatchObject({
+        requested: true,
+        effective: false,
+        used: false,
+        reason,
+      });
+    },
+  );
 
   it("injects the belt on a full-access-requiring harness WHEN the lane runs at full access", async () => {
     const repo = await initRepo();
@@ -15521,30 +14021,6 @@ describe("delegation belt injection (D32)", () => {
     expect(list).toHaveLength(1);
     expect(list[0]!.name).toBe("claudexor");
     expect(JSON.parse(list[0]!.env.CLAUDEXOR_DELEGATION_BUDGET)).toEqual({ kind: "unlimited" });
-  });
-
-  it("degrades before start on a non-injecting harness with durable typed cause", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([["nocap", delegatingAdapter("nocap", false)]]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["nocap"],
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("succeeded");
-    expect(readFileSync(join(res.runDir, "events.jsonl"), "utf8")).toMatch(
-      /delegation\.belt\.degraded.*manifest_unsupported/,
-    );
-    expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toMatch(
-      /reason: manifest_unsupported/,
-    );
   });
 
   it("prioritizes an effective Delegate lane for a single candidate from a mixed pool", async () => {
@@ -15681,88 +14157,6 @@ describe("delegation belt injection (D32)", () => {
     ).toBe(res.runId);
   });
 
-  it("degrades before start when the installed runtime has no belt entry", async () => {
-    const repo = await initRepo();
-    let injected: unknown = "unset";
-    const orch = new Orchestrator({
-      registry: new Map([
-        ["deleg", delegatingAdapter("deleg", true, (s) => (injected = s.extra_mcp_servers))],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["deleg"],
-      delegate: true,
-      delegationBelt: null,
-    });
-    expect(res.lifecycle).toBe("succeeded");
-    expect(injected).toEqual([]);
-    expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toMatch(
-      /reason: runtime_unavailable/,
-    );
-  });
-
-  it("hard-fails when an injected belt reports startup failure", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([["deleg", delegatingAdapter("deleg", true, undefined, false, "failed")]]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["deleg"],
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toMatch(
-      /reason: startup_failed/,
-    );
-  });
-
-  it("hard-fails a delivered Agent on an unrecovered exact belt tool error", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([
-        [
-          "deleg",
-          delegatingAdapter("deleg", true, undefined, false, "pending", undefined, ["error"]),
-        ],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["deleg"],
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toMatch(/delegation:\n[\s\S]*used: true[\s\S]*reason: used/);
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).toContain("phase: delegation_runtime");
-    expect(failure).toContain("category: harness_error");
-    expect(failure).toContain("harnessId: deleg");
-    expect(failure).toContain("attemptId: a01");
-    expect(failure).toContain("rawDetailRef: attempts/a01/attempt.yaml");
-    expect(failure).toContain("Delegate belt tool failed in deleg");
-    expect(telemetry).toMatch(/outcome:\n[\s\S]*status: failed/);
-    expect(readFileSync(join(res.runDir, "events.jsonl"), "utf8")).not.toContain(
-      '"type":"review.started"',
-    );
-  });
-
   it("allows the same exact belt operation to recover before Agent finalization", async () => {
     const repo = await initRepo();
     const orch = new Orchestrator({
@@ -15784,44 +14178,111 @@ describe("delegation belt injection (D32)", () => {
       delegationBelt: belt,
     });
     expect(res.lifecycle).toBe("succeeded");
-    const telemetry = readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8");
-    expect(telemetry).toMatch(/delegation:\n[\s\S]*used: true[\s\S]*reason: used/);
-    expect(telemetry).toMatch(/unrecovered_tool_errors: 0/);
+    const telemetry = readRunTelemetry(repo, res);
+    expect(telemetry.delegation).toMatchObject({ used: true, reason: "used" });
+    expect(telemetry.attempts).toMatchObject([
+      {
+        attempt_id: "a01",
+        harness_id: "deleg",
+        unrecovered_tool_errors: 0,
+        tool_errors_total: 1,
+        tool_errors: [
+          {
+            kind: "mcp",
+            tool: "mcp__claudexor__claudexor_ask",
+            summary: "delegated child failed",
+            recovered: true,
+            tool_use_id: null,
+          },
+        ],
+      },
+    ]);
   });
 
-  it("hard-fails convergence before review after an unrecovered belt tool error", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([
-        [
-          "deleg",
-          delegatingAdapter("deleg", true, undefined, false, "pending", undefined, ["error"]),
-        ],
-      ]),
-      reviewers: reviewers(),
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["deleg"],
-      attempts: 3,
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    const failure = readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8");
-    expect(failure).toContain("phase: delegation_runtime");
-    expect(failure).toContain("category: harness_error");
-    expect(failure).toContain("harnessId: deleg");
-    expect(failure).toContain("attemptId: a01");
-    expect(failure).toContain("rawDetailRef: attempts/a01/attempt.yaml");
-    expect(res.summary).toContain("convergence cannot review, repair, or continue");
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events.match(/"type":"harness.started"/g)).toHaveLength(1);
-    expect(events).not.toContain('"type":"review.started"');
-  });
+  it.each([
+    { lane: "race", failure: "runtime", review: false },
+    { lane: "race", failure: "startup", review: false },
+    { lane: "race", failure: "runtime", review: true },
+    { lane: "convergence", failure: "runtime", review: true },
+    { lane: "convergence", failure: "startup", review: true },
+  ])(
+    "blocks $lane before review after a Delegate $failure failure (panel: $review)",
+    async ({ lane, failure, review }) => {
+      const repo = await initRepo();
+      const runtime = failure === "runtime";
+      const adapter = delegatingAdapter(
+        "deleg",
+        true,
+        undefined,
+        false,
+        runtime ? "pending" : "failed",
+        undefined,
+        runtime ? ["error"] : [],
+      );
+      const launches = vi.spyOn(adapter, "run");
+      const reviewed: string[] = [];
+      const res = await new Orchestrator({
+        registry: new Map([[adapter.id, adapter]]),
+        reviewers: review
+          ? [
+              cleanReviewerWithSideEffect("rev-openai", "openai", () => reviewed.push("openai")),
+              cleanReviewerWithSideEffect("rev-anthropic", "anthropic", () =>
+                reviewed.push("anthropic"),
+              ),
+            ]
+          : [],
+        delegationBudgetAuthority: new DelegationBudgetAuthority(),
+      }).run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: [adapter.id],
+        delegate: true,
+        delegationBelt: belt,
+        ...(lane === "convergence" ? { attempts: 3 } : {}),
+      });
+      expect(launches).toHaveBeenCalledOnce();
+      expect(reviewed).toEqual([]);
+      const types = readRunEvents(res.runDir).map((e) => e.type);
+      expect(types.filter((t) => t === "harness.started")).toHaveLength(1);
+      expect(types).not.toContain("review.started");
+      expect(types).not.toContain("reviewer.started");
+      expect(res.lifecycle).toBe("failed");
+      expect(res.facts.review_requested).toBe(review);
+      expect(readFileSync(join(res.runDir, "attempts/a01/patch.diff"), "utf8")).toContain(
+        "+change\n",
+      );
+      const telemetry = readRunTelemetry(repo, res);
+      expect(telemetry.delegation).toMatchObject({
+        requested: true,
+        effective: true,
+        used: runtime,
+        reason: runtime ? "used" : "startup_failed",
+      });
+      expect(telemetry.attempts).toMatchObject([
+        { attempt_id: "a01", harness_id: "deleg", outcome: { status: "failed" } },
+      ]);
+      expect(
+        new ArtifactStore(repo).readYaml(join(res.runDir, "final/failure.yaml")),
+      ).toMatchObject({
+        phase: runtime ? "delegation_runtime" : "delegation_startup",
+        category: "harness_error",
+        harnessId: "deleg",
+        attemptId: "a01",
+        rawDetailRef: "attempts/a01/attempt.yaml",
+        safeMessage: expect.stringContaining(
+          runtime ? "Delegate belt tool failed in deleg" : "Delegate startup failed in deleg",
+        ),
+      });
+      if (lane === "convergence") {
+        expect(res.summary).toContain(
+          runtime
+            ? "convergence cannot review, repair, or continue"
+            : "convergence cannot repair or continue",
+        );
+      }
+    },
+  );
 
   it.each([
     { lane: "Delegate race", delegate: true, attempts: undefined },
@@ -15865,7 +14326,7 @@ describe("delegation belt injection (D32)", () => {
         ["attempts", "a01", "patch.diff"],
       ]) {
         const saved = readFileSync(join(res.runDir, ...rel), "utf8");
-        expect(saved).toContain(`+TOKEN=${secret}`);
+        expect(saved).toContain(`\n+TOKEN=${secret}\n`);
         expect(saved).not.toContain("[redacted]");
       }
       const workProduct = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
@@ -15887,10 +14348,10 @@ describe("delegation belt injection (D32)", () => {
         expect(readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8")).toContain(
           "phase: delegation_runtime",
         );
-        const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-        expect(events.indexOf('"type":"work_product.emitted"')).toBeLessThan(
-          events.indexOf('"type":"run.failed"'),
-        );
+        const events = readRunEvents(res.runDir).map((e) => e.type);
+        const emitted = events.indexOf("work_product.emitted");
+        expect(emitted).toBeGreaterThanOrEqual(0);
+        expect(events.indexOf("run.failed")).toBeGreaterThan(emitted);
       } else {
         expect(res.lifecycle).toBe("succeeded");
         expect(existsSync(join(res.runDir, "final", "failure.yaml"))).toBe(false);
@@ -16004,7 +14465,7 @@ describe("delegation belt injection (D32)", () => {
     expect(res.lifecycle).toBe("failed");
     // Neither the worktree file nor the agent's index entry is touched.
     expect(readFileSync(join(repo, "LEAK.txt"), "utf8")).toBe(`${secret}\n`);
-    expect(execFileSync("git", ["-C", repo, "show", ":LEAK.txt"]).toString()).toContain(secret);
+    expect(execFileSync("git", ["-C", repo, "show", ":LEAK.txt"]).toString()).toBe(`${secret}\n`);
     const workProduct = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
     expect(workProduct).not.toContain("persisted_patch");
     expect(workProduct).toContain("apply_state: applied_review_blocked");
@@ -16013,7 +14474,9 @@ describe("delegation belt injection (D32)", () => {
     expect(failure).toContain("phase: delegation_runtime");
     expect(failure).not.toContain("Inspect and clean the state named in the recovery receipt");
     expect(failure).not.toContain("inspect Git index");
-    expect(readFileSync(join(res.runDir, "final", "patch.diff"), "utf8")).toContain(secret);
+    expect(readFileSync(join(res.runDir, "final", "patch.diff"), "utf8")).toContain(
+      `\n+${secret}\n`,
+    );
   });
 
   it("keeps a credential-shaped non-Git in-place convergence attempt and saves it exactly", async () => {
@@ -16049,14 +14512,18 @@ describe("delegation belt injection (D32)", () => {
     expect(readFileSync(join(repo, "LEAK.txt"), "utf8")).toBe(`${secret}\n`);
     expect(existsSync(join(repo, ".git"))).toBe(false);
     const saved = readFileSync(join(res.runDir, "final", "patch.diff"), "utf8");
-    expect(saved).toContain(`+${secret}`);
+    expect(saved).toContain(`\n+${secret}\n`);
     const workProduct = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
     expect(workProduct).not.toContain("persisted_patch");
     expect(workProduct).toContain("apply_state: applied");
     expect(readFileSync(join(res.runDir, "final", "answer.md"), "utf8")).toContain("Implemented.");
-    // Reviewers judged the same exact bytes.
-    expect(existsSync(join(res.runDir, "reviews"))).toBe(true);
-    expect(treeContainsBytes(join(res.runDir, "reviews"), secret)).toBe(true);
+    expect(res.winner).toBe("a01");
+    const packet = readFileSync(
+      join(res.runDir, "reviews/a01-reviewers/evidence/DIFF.patch"),
+      "utf8",
+    );
+    expect(packet).toBe(saved);
+    expect(readFileSync(join(res.runDir, "attempts/a01/patch.diff"), "utf8")).toBe(saved);
   });
 
   it("keeps an isolated convergence result with credential-shaped strings exact and applyable", async () => {
@@ -16208,19 +14675,10 @@ describe("delegation belt injection (D32)", () => {
       const repo = await initRepo();
       const secret = `sk-${"c".repeat(24)}`;
       const path = join(repo, "BASE.bin");
-      writeFileSync(path, Buffer.concat([Buffer.from([0]), Buffer.from(secret)]));
-      execFileSync("git", ["-C", repo, "add", "BASE.bin"]);
-      execFileSync("git", [
-        "-C",
-        repo,
-        "-c",
-        "user.email=t@t.dev",
-        "-c",
-        "user.name=Test",
-        "commit",
-        "-m",
-        "binary base",
-      ]);
+      const before = Buffer.concat([Buffer.from([0]), Buffer.from(secret)]);
+      const after = Buffer.from([0, 1, 2, 3]);
+      writeFileSync(path, before);
+      await commitFixture(repo, "BASE.bin", "binary base");
       const adapter = delegatingAdapter(
         "deleg",
         true,
@@ -16233,7 +14691,7 @@ describe("delegation belt injection (D32)", () => {
         (cwd) => {
           const candidate = join(cwd, "BASE.bin");
           if (operation === "delete") unlinkSync(candidate);
-          else writeFileSync(candidate, Buffer.from([0, 1, 2, 3]));
+          else writeFileSync(candidate, after);
         },
       );
       const orch = new Orchestrator({ registry: new Map([["deleg", adapter]]), reviewers: [] });
@@ -16253,6 +14711,16 @@ describe("delegation belt injection (D32)", () => {
         const saved = readFileSync(join(res.runDir, ...rel), "utf8");
         expect(saved).toMatch(/^(?:literal|delta) \d+$/m);
         expect(saved).not.toContain("payload withheld");
+        // Do not let Git resolve a missing reverse payload from the original object store.
+        const fresh = reapMk(join(tmpdir(), "claudexor-reverse-"));
+        execFileSync("git", ["-C", fresh, "init", "-q"]);
+        const restored = join(fresh, "BASE.bin");
+        if (operation === "replace") writeFileSync(restored, after);
+        const applied = await runCapture("git", ["-C", fresh, "apply", "--binary", "-R", "-"], {
+          input: saved,
+        });
+        expect(applied.code, applied.stderr).toBe(0);
+        expect(readFileSync(restored)).toEqual(before);
       }
       expect(readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8")).not.toContain(
         "binary_paths",
@@ -16267,20 +14735,13 @@ describe("delegation belt injection (D32)", () => {
       grantFullAccess(repo);
       if (source === "ignored markdown link") {
         writeFileSync(join(repo, ".gitignore"), "preview.png\n");
-        execFileSync("git", ["-C", repo, "add", ".gitignore"]);
-        execFileSync("git", [
-          "-C",
-          repo,
-          "-c",
-          "user.email=t@t.dev",
-          "-c",
-          "user.name=Test",
-          "commit",
-          "-m",
-          "ignore preview",
-        ]);
+        await commitFixture(repo, ".gitignore", "ignore preview");
       }
       const secret = `sk-${"h".repeat(24)}`;
+      const bytes = Buffer.concat([Buffer.from([0]), Buffer.from(secret)]);
+      const cleanBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+      let imagePath = "";
+      let cleanPath = "";
       const adapter = delegatingAdapter(
         "deleg",
         true,
@@ -16295,12 +14756,14 @@ describe("delegation belt injection (D32)", () => {
           if (source === "owned artifact" && !ownedRoot) throw new Error("missing browser output");
           const path =
             source === "owned artifact" ? join(ownedRoot!, "shot.png") : join(cwd, "preview.png");
+          imagePath = relative(cwd, path).replaceAll("\\", "/");
           mkdirSync(join(path, ".."), { recursive: true });
-          writeFileSync(path, Buffer.concat([Buffer.from([0]), Buffer.from(secret)]));
+          writeFileSync(path, bytes);
           if (ownedRoot) {
             const clean = join(ownedRoot, "clean.png");
+            cleanPath = relative(cwd, clean).replaceAll("\\", "/");
             mkdirSync(join(clean, ".."), { recursive: true });
-            writeFileSync(clean, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+            writeFileSync(clean, cleanBytes);
           }
         },
         source === "ignored markdown link" ? "![preview](preview.png)" : "Implemented.",
@@ -16318,31 +14781,27 @@ describe("delegation belt injection (D32)", () => {
       expect(res.lifecycle).toBe("succeeded");
       expect(existsSync(join(res.runDir, "final", "failure.yaml"))).toBe(false);
       expect(existsSync(join(res.runDir, "final", "answer.md"))).toBe(true);
-      const attempt = readFileSync(join(res.runDir, "attempts", "a01", "attempt.yaml"), "utf8");
-      const image = source === "owned artifact" ? "shot.png" : "preview.png";
-      expect(attempt).not.toContain("media_withheld");
-      const produced = /produced_files:\n((?:\s+- .*\n)*)/.exec(attempt)?.[1] ?? "";
-      expect(produced).toContain(image);
-      if (source === "owned artifact") expect(produced).toContain("clean.png");
-      expect(treeContainsBytes(join(res.runDir, "attempts", "a01", "produced"), secret)).toBe(true);
+      const root = join(res.runDir, "attempts/a01");
+      expect(readFileSync(join(root, "attempt.yaml"), "utf8")).not.toContain("media_withheld");
+      const produced = new ArtifactStore(repo).readYaml<{ produced_files: string[] }>(
+        join(root, "attempt.yaml"),
+      )?.produced_files;
+      expect(imagePath.endsWith(source === "owned artifact" ? "shot.png" : "preview.png")).toBe(
+        true,
+      );
+      expect(produced).toContain(imagePath);
+      expect(readFileSync(join(root, "produced", imagePath))).toEqual(bytes);
+      if (source === "owned artifact") {
+        expect(produced).toContain(cleanPath);
+        expect(readFileSync(join(root, "produced", cleanPath))).toEqual(cleanBytes);
+      }
     },
   );
 
   it("skips an unreadable raster without failing the run or disclosing a secret risk", async () => {
     const repo = await initRepo();
     writeFileSync(join(repo, ".gitignore"), "unreadable.png\n");
-    execFileSync("git", ["-C", repo, "add", ".gitignore"]);
-    execFileSync("git", [
-      "-C",
-      repo,
-      "-c",
-      "user.email=t@t.dev",
-      "-c",
-      "user.name=Test",
-      "commit",
-      "-m",
-      "ignore unreadable preview",
-    ]);
+    await commitFixture(repo, ".gitignore", "ignore unreadable preview");
     const adapter = delegatingAdapter(
       "deleg",
       true,
@@ -16385,6 +14844,7 @@ describe("delegation belt injection (D32)", () => {
       writeFileSync(join(repo, "README.md"), "# test\n");
       grantFullAccess(repo);
       let raster: string | null = null;
+      let expected = "";
       const adapter = delegatingAdapter(
         "raster",
         true,
@@ -16398,6 +14858,7 @@ describe("delegation belt injection (D32)", () => {
           if (!spec.browser?.output_dir) throw new Error("missing browser output");
           const output = join(spec.browser.output_dir, "preview.png");
           raster = output;
+          expected = relative(cwd, output).replaceAll("\\", "/");
           mkdirSync(join(output, ".."), { recursive: true });
           writeFileSync(
             output,
@@ -16445,9 +14906,17 @@ describe("delegation belt injection (D32)", () => {
         // An image over the byte cap is not copied into produced/, and the
         // omission is recorded with its size and reason (by size, not content).
         expect(workProduct).not.toContain("media_withheld");
-        expect(workProduct).toMatch(
-          /produced_omitted:\n\s+- path: \S*preview\.png\n\s+reason: over_file_cap\n\s+bytes: 16777217/,
-        );
+        expect(expected).toMatch(/preview\.png$/);
+        expect(
+          new ArtifactStore(repo).readYaml(join(res.runDir, "final/work_product.yaml")),
+        ).toMatchObject({
+          meta: {
+            produced_omitted: [
+              { path: expected, reason: "over_file_cap", bytes: 16 * 1024 * 1024 + 1 },
+            ],
+          },
+        });
+        expect(existsSync(join(res.runDir, "attempts/a01/produced", expected))).toBe(false);
         expect(surface).toContain("- Images not saved: 1 (");
         expect(workProduct).not.toContain("capture_refused");
         expect(workProduct).not.toContain("persisted_patch");
@@ -16471,6 +14940,18 @@ describe("delegation belt injection (D32)", () => {
       if (state === "unreadable" && raster && existsSync(raster)) chmodSync(raster, 0o600);
     },
   );
+
+  function reviewedPatch(res: OrchestratorResult, harnessId: string) {
+    const attempt = res.candidates.find((c) => c.harnessId === harnessId);
+    expect(attempt, harnessId).toBeDefined();
+    const id = attempt!.attemptId;
+    const patch = readFileSync(join(res.runDir, "attempts", id, "patch.diff"), "utf8");
+    expect(existsSync(join(res.runDir, "reviews", `${id}.yaml`))).toBe(true);
+    const packet = join(res.runDir, "reviews", `${id}-reviewers`, "evidence/DIFF.patch");
+    expect(existsSync(packet)).toBe(true);
+    expect(readFileSync(packet, "utf8")).toBe(patch);
+    return { id, patch };
+  }
 
   it("reviews a candidate with credential-shaped strings on its exact patch in a best-of race (INV-146)", async () => {
     const repo = await initRepo();
@@ -16514,29 +14995,22 @@ describe("delegation belt injection (D32)", () => {
 
     expect(res.lifecycle).toBe("succeeded");
     expect(res.winner).not.toBeNull();
-    const leakyAttempt =
-      res.candidates.find((candidate) => candidate.harnessId === "leaky")?.attemptId ?? "";
-    // The secret-like candidate was neither discarded nor skipped by the panel:
-    // it has its own review record and a reviewer packet with the SAVED copy.
-    expect(existsSync(join(res.runDir, "reviews", `${leakyAttempt}.yaml`))).toBe(true);
-    const packets = execFileSync("find", [join(res.runDir, "reviews"), "-name", "DIFF.patch"], {
-      encoding: "utf8",
-    })
-      .trim()
-      .split("\n")
-      .filter(Boolean);
-    const leakyPackets = packets.filter((path) => readFileSync(path, "utf8").includes("LEAK.txt"));
-    expect(leakyPackets.length).toBeGreaterThan(0);
-    // The reviewer packet is the same exact patch the candidate would apply.
-    for (const path of leakyPackets) {
-      const packet = readFileSync(path, "utf8");
-      expect(packet).toContain(secret);
-      expect(packet).not.toContain("[redacted]");
+    expect(res.candidates.map((c) => c.attemptId)).toContain(res.winner);
+    const leaked = reviewedPatch(res, "leaky");
+    const other = reviewedPatch(res, "clean");
+    expect(leaked.patch).toContain("+++ b/LEAK.txt");
+    expect(leaked.patch).toContain(`\n+${secret}\n`);
+    expect(leaked.patch).not.toContain("[redacted]");
+    expect(other.patch).toContain("+++ b/CLEAN.txt");
+    const reviews = join(res.runDir, "reviews");
+    for (const path of readdirSync(reviews, { encoding: "utf8", recursive: true })) {
+      if (!path.endsWith("DIFF.patch")) continue;
+      const packet = readFileSync(join(reviews, path), "utf8");
+      if (packet.includes("LEAK.txt")) expect(packet).toBe(leaked.patch);
     }
     expect(gitObjectStoreContains(repo, secret)).toBe(false);
     const finalPatch = readFileSync(join(res.runDir, "final", "patch.diff"), "utf8");
-    if (res.winner === leakyAttempt) expect(finalPatch).toContain(secret);
-    else expect(finalPatch).toContain("CLEAN.txt");
+    expect(finalPatch).toBe(res.winner === leaked.id ? leaked.patch : other.patch);
   });
 
   it("lets a best-of race whose every candidate holds credential-shaped strings pick a winner", async () => {
@@ -16562,10 +15036,19 @@ describe("delegation belt injection (D32)", () => {
     });
 
     expect(res.lifecycle).toBe("succeeded");
+    for (const id of ["leaky-a", "leaky-b"]) {
+      const { patch } = reviewedPatch(res, id);
+      expect(patch).toContain(`+++ b/${id}.txt`);
+      expect(patch).toContain(`\n+${secret}\n`);
+    }
     expect(res.winner).not.toBeNull();
+    expect(res.candidates.map((c) => c.attemptId)).toContain(res.winner);
     expect(existsSync(join(res.runDir, "final", "failure.yaml"))).toBe(false);
     const finalPatch = readFileSync(join(res.runDir, "final", "patch.diff"), "utf8");
-    expect(finalPatch).toContain(secret);
+    expect(finalPatch).toContain(`\n+${secret}\n`);
+    expect(finalPatch).toBe(
+      readFileSync(join(res.runDir, "attempts", res.winner!, "patch.diff"), "utf8"),
+    );
     const workProduct = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
     expect(workProduct).not.toContain("persisted_patch");
     expect(workProduct).not.toContain("exact_patch_object");
@@ -16621,87 +15104,53 @@ describe("delegation belt injection (D32)", () => {
     expect(gitObjectStoreContains(repo, secret)).toBe(false);
   });
 
-  it("keeps a failed in-place Delegate race honestly applied and revertable", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([
-        [
-          "deleg",
-          delegatingAdapter("deleg", true, undefined, false, "pending", undefined, ["error"]),
-        ],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["deleg"],
-      inPlace: true,
-      create: true,
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(true);
-    const wp = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
-    expect(wp).toContain("kind: new_repo");
-    expect(wp).toContain("adopted: true");
-    expect(wp).toContain("apply_state: applied_review_blocked");
-    expect(wp).toMatch(/pre_turn_sha: ['"]?[0-9a-f]{6,}/);
-    expect(wp).toMatch(/post_turn_sha: ['"]?[0-9a-f]{6,}/);
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events.indexOf('"type":"work_product.emitted"')).toBeGreaterThanOrEqual(0);
-    expect(events.indexOf('"type":"work_product.emitted"')).toBeLessThan(
-      events.indexOf('"type":"run.failed"'),
-    );
-    const anchorId = wp.match(/revert_anchor_id:\s+['"]?(sha256:[0-9a-f]{64})/)?.[1];
-    expect(anchorId).toBeDefined();
-    const { revertInPlaceFromAnchor } = await import("@claudexor/delivery");
-    expect(await revertInPlaceFromAnchor(repo, anchorId!)).toMatchObject({ reverted: true });
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
-  });
-
-  it("keeps a failed in-place Delegate convergence honestly applied and revertable", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([
-        [
-          "deleg",
-          delegatingAdapter("deleg", true, undefined, false, "pending", undefined, ["error"]),
-        ],
-      ]),
-      reviewers: reviewers(),
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["deleg"],
-      attempts: 3,
-      inPlace: true,
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(true);
-    const wp = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
-    expect(wp).toContain("adopted: true");
-    expect(wp).toContain("apply_state: applied_review_blocked");
-    expect(wp).toContain("attempts: 1");
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events.indexOf('"type":"work_product.emitted"')).toBeGreaterThanOrEqual(0);
-    expect(events.indexOf('"type":"work_product.emitted"')).toBeLessThan(
-      events.indexOf('"type":"run.failed"'),
-    );
-    const anchorId = wp.match(/revert_anchor_id:\s+['"]?(sha256:[0-9a-f]{64})/)?.[1];
-    expect(anchorId).toBeDefined();
-    const { revertInPlaceFromAnchor } = await import("@claudexor/delivery");
-    expect(await revertInPlaceFromAnchor(repo, anchorId!)).toMatchObject({ reverted: true });
-    expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
-  });
+  it.each(["create", "convergence"])(
+    "keeps applied work revertible after a Delegate failure (%s)",
+    async (strategy) => {
+      const repo = await initRepo();
+      const adapter = delegatingAdapter("deleg", true, undefined, false, "pending", undefined, [
+        "error",
+      ]);
+      const run = vi.spyOn(adapter, "run");
+      const result = await new Orchestrator({
+        registry: new Map([[adapter.id, adapter]]),
+        reviewers: strategy === "create" ? [] : reviewers(),
+        delegationBudgetAuthority: new DelegationBudgetAuthority(),
+      }).run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: [adapter.id],
+        inPlace: true,
+        delegate: true,
+        delegationBelt: belt,
+        ...(strategy === "create" ? { create: true } : { attempts: 3 }),
+      });
+      expect(result.lifecycle).toBe("failed");
+      expect(run).toHaveBeenCalledOnce();
+      expect(readFileSync(join(repo, "CHANGED.txt"), "utf8")).toBe("change\n");
+      const { kind, meta } = WorkProduct.parse(
+        new ArtifactStore(repo).readYaml(join(result.runDir, "final/work_product.yaml")),
+      );
+      expect(kind).toBe(strategy === "create" ? "new_repo" : "patch");
+      expect(meta).toMatchObject({ adopted: true, apply_state: "applied_review_blocked" });
+      if (strategy === "convergence") expect(meta.attempts).toBe(1);
+      const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+      expect(meta.pre_turn_sha).toEqual(expect.stringMatching(objectId));
+      expect(meta.post_turn_sha).toEqual(expect.stringMatching(objectId));
+      expect(meta.post_turn_sha).not.toBe(meta.pre_turn_sha);
+      const types = readRunEvents(result.runDir).map((e) => e.type);
+      const emitted = types.indexOf("work_product.emitted");
+      expect(emitted).toBeGreaterThanOrEqual(0);
+      expect(types.indexOf("run.failed")).toBeGreaterThan(emitted);
+      expect(meta.revert_anchor_id).toEqual(expect.stringMatching(/^sha256:[0-9a-f]{64}$/));
+      const { revertInPlaceFromAnchor } = await import("@claudexor/delivery");
+      expect(await revertInPlaceFromAnchor(repo, String(meta.revert_anchor_id))).toMatchObject({
+        reverted: true,
+      });
+      expect(existsSync(join(repo, "CHANGED.txt"))).toBe(false);
+    },
+  );
 
   it("lets cancellation win when it arrives while a belt failure is finalizing", async () => {
     const repo = await initRepo();
@@ -16735,208 +15184,173 @@ describe("delegation belt injection (D32)", () => {
     );
   });
 
-  it("lets an unrecovered belt tool failure dominate a healthy mixed-race sibling", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([
-        [
-          "failed",
-          delegatingAdapter("failed", true, undefined, false, "pending", undefined, ["error"]),
-        ],
-        ["healthy", delegatingAdapter("healthy", true, undefined, false, "connected")],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["failed", "healthy"],
-      n: 2,
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    expect(res.winner).toBeNull();
-    expect(readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8")).toContain(
-      "phase: delegation_runtime",
-    );
-  });
-
-  it("lets an unrecovered belt failure dominate a sibling whose patch holds secret-like strings", async () => {
-    const repo = await initRepo();
-    const secret = `sk-${"t".repeat(24)}`;
-    const orch = new Orchestrator({
-      registry: new Map([
-        [
-          "failed",
-          delegatingAdapter("failed", true, undefined, false, "pending", undefined, ["error"]),
-        ],
-        [
-          "leaky",
-          delegatingAdapter(
-            "leaky",
-            true,
-            undefined,
-            false,
-            "connected",
-            undefined,
-            [],
-            undefined,
-            (cwd) => writeFileSync(join(cwd, "LEAK.txt"), `${secret}\n`),
-          ),
-        ],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["failed", "leaky"],
-      n: 2,
-      delegate: true,
-      delegationBelt: belt,
-    });
-
-    expect(res.lifecycle).toBe("failed");
-    expect(readFileSync(join(res.runDir, "final", "failure.yaml"), "utf8")).toContain(
-      "phase: delegation_runtime",
-    );
-  });
-
-  it("lets any injected belt startup failure dominate a mixed race", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([
-        ["failed", delegatingAdapter("failed", true, undefined, false, "failed")],
-        ["ready", delegatingAdapter("ready", true, undefined, false, "connected")],
-      ]),
-      reviewers: [],
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["failed", "ready"],
-      n: 2,
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    expect(res.winner).toBeNull();
-    expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toMatch(
-      /reason: startup_failed/,
-    );
-  });
-
-  it("hard-fails convergence immediately when an injected belt fails startup", async () => {
-    const repo = await initRepo();
-    const orch = new Orchestrator({
-      registry: new Map([["deleg", delegatingAdapter("deleg", true, undefined, false, "failed")]]),
-      reviewers: reviewers(),
-      delegationBudgetAuthority: new DelegationBudgetAuthority(),
-    });
-    const res = await orch.run({
-      repoRoot: repo,
-      prompt: "x",
-      mode: "agent",
-      harnesses: ["deleg"],
-      attempts: 3,
-      delegate: true,
-      delegationBelt: belt,
-    });
-    expect(res.lifecycle).toBe("failed");
-    expect(readFileSync(join(res.runDir, "final", "telemetry.yaml"), "utf8")).toMatch(
-      /reason: startup_failed/,
-    );
-    const events = readFileSync(join(res.runDir, "events.jsonl"), "utf8");
-    expect(events.match(/"type":"harness.started"/g)).toHaveLength(1);
-    expect(events).not.toContain('"type":"review.started"');
-  });
+  it.each([
+    { failure: "runtime", sibling: "healthy" },
+    { failure: "runtime", sibling: "leaky" },
+    { failure: "startup", sibling: "ready" },
+  ])(
+    "blocks a mixed race on Delegate $failure failure even after $sibling succeeded",
+    async ({ failure, sibling }) => {
+      const repo = await initRepo();
+      const runtime = failure === "runtime";
+      const failed = delegatingAdapter(
+        "failed",
+        true,
+        undefined,
+        false,
+        runtime ? "pending" : "failed",
+        undefined,
+        runtime ? ["error"] : [],
+      );
+      const secret = `sk-${"t".repeat(24)}`;
+      const healthy = delegatingAdapter(
+        sibling,
+        true,
+        undefined,
+        false,
+        "connected",
+        undefined,
+        [],
+        undefined,
+        sibling === "leaky"
+          ? (cwd) => writeFileSync(join(cwd, "LEAK.txt"), `${secret}\n`)
+          : undefined,
+      );
+      const rejected = vi.spyOn(failed, "run");
+      const accepted = vi.spyOn(healthy, "run");
+      const res = await new Orchestrator({
+        registry: new Map([
+          [failed.id, failed],
+          [healthy.id, healthy],
+        ]),
+        reviewers: [],
+        delegationBudgetAuthority: new DelegationBudgetAuthority(),
+      }).run({
+        repoRoot: repo,
+        prompt: "x",
+        mode: "agent",
+        harnesses: [failed.id, healthy.id],
+        n: 2,
+        delegate: true,
+        delegationBelt: belt,
+      });
+      expect(rejected).toHaveBeenCalledOnce();
+      expect(accepted).toHaveBeenCalledOnce();
+      expect(res.lifecycle).toBe("failed");
+      expect(res.winner).toBeNull();
+      const telemetry = readRunTelemetry(repo, res);
+      const other = telemetry.attempts.find((a) => a.harness_id === sibling);
+      expect(other?.outcome.status).toBe("success");
+      expect(telemetry.attempts.find((a) => a.harness_id === "failed")?.outcome.status).toBe(
+        "failed",
+      );
+      expect(telemetry.delegation?.reason).toBe(runtime ? "used" : "startup_failed");
+      expect(
+        new ArtifactStore(repo).readYaml(join(res.runDir, "final/failure.yaml")),
+      ).toMatchObject({
+        harnessId: "failed",
+        phase: runtime ? "delegation_runtime" : "delegation_startup",
+      });
+      if (sibling === "leaky") {
+        const patch = readFileSync(
+          join(res.runDir, "attempts", other!.attempt_id, "patch.diff"),
+          "utf8",
+        );
+        expect(patch).toContain("+++ b/LEAK.txt");
+        expect(patch).toContain(`\n+${secret}\n`);
+      }
+    },
+  );
 });
 
-describe("frozen-plan brief delivery (withPlanBrief, INV-081)", () => {
-  type PlanBriefInput = {
-    prompt: string;
-    planRef?: { runId: string; sha256: string; path: string };
-  };
-  function planBriefFixture() {
-    const dir = reapMk(join(tmpdir(), "claudexor-planbrief-"));
-    const store = new ArtifactStore(join(dir, "repo"), { claudexorDir: join(dir, "claudexor") });
-    const paths = store.createRun("run-planbrief");
-    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
-    const apply = (input: PlanBriefInput): PlanBriefInput =>
-      withPlanBrief(input, store, paths, {
-        emit: (type: string, payload: Record<string, unknown>) => events.push({ type, payload }),
-      });
-    return { dir, paths, events, apply };
+describe("frozen-plan brief delivery (INV-081)", () => {
+  const strategies = ["race", "convergence"] as const;
+  async function runWithPlan(
+    strategy: (typeof strategies)[number],
+    planRef: NonNullable<RunInput["planRef"]>,
+  ) {
+    const repo = await initRepo();
+    const author = createFakeHarness("fake-success");
+    const calls = vi.spyOn(author, "run");
+    const onRunStart = vi.fn();
+    const onEvent = vi.fn();
+    const runId = `run-brief-${strategy}`;
+    const runDir = new ArtifactStore(repo).runPaths(runId).root;
+    const result = new Orchestrator({ registry: new Map([[author.id, author]]) }).run({
+      repoRoot: repo,
+      runId,
+      prompt: "implement it",
+      mode: "agent",
+      harnesses: [author.id],
+      ...(strategy === "race" ? { n: 1 } : { attempts: 2 }),
+      review: false,
+      planRef,
+      onRunStart,
+      onEvent,
+    });
+    return { result, runDir, calls, onRunStart, onEvent };
   }
 
-  it("[INV-081:plan-brief-materialized] verifies the frozen hash and materializes context/PLAN.md in the run artifact tree", () => {
-    const { dir, paths, events, apply } = planBriefFixture();
-    const planText = "# Plan\n\n1. do the thing\n";
-    const planPath = join(dir, "final-plan.md");
-    writeFileSync(planPath, planText);
-    const digest = sha256(planText).replace(/^sha256:/, "");
-    const out = apply({
-      prompt: "implement it",
-      planRef: { runId: "run-plan", sha256: digest, path: planPath },
-    });
-    const briefPath = join(paths.contextDir, "PLAN.md");
-    // The brief lands OUTSIDE every worktree (the run artifact tree), and the
-    // prompt points at that absolute path — the plan is a file, never
-    // re-embedded prose.
-    expect(readFileSync(briefPath, "utf8")).toBe(planText);
-    expect(out.prompt).toContain("implement it");
-    expect(out.prompt).toContain(`The approved plan is at: ${briefPath}`);
-    expect(events).toEqual([
-      {
-        type: "plan.brief.materialized",
-        payload: { plan_run_id: "run-plan", sha256: digest, path: "context/PLAN.md" },
-      },
-    ]);
-  });
+  it.each(strategies)(
+    "[INV-081:plan-brief-materialized] delivers the verified file to the %s executor",
+    async (strategy) => {
+      const dir = reapMk(join(tmpdir(), "claudexor-planbrief-"));
+      const planText = "# Plan\n\n1. do the thing\n";
+      const path = join(dir, "final-plan.md");
+      writeFileSync(path, planText);
+      const digest = createHash("sha256").update(planText).digest("hex");
+      const run = await runWithPlan(strategy, { runId: "run-plan", path, sha256: digest });
+      const result = await run.result;
+      expect(result.lifecycle).toBe("succeeded");
+      expect(run.calls).toHaveBeenCalledOnce();
+      const [spec] = run.calls.mock.calls[0]!;
+      const brief = join(result.runDir, "context", "PLAN.md");
+      expect(readFileSync(brief, "utf8")).toBe(planText);
+      expect(spec.prompt).toContain("implement it");
+      expect(spec.prompt).toContain(`The approved plan is at: ${brief}`);
+      expect(spec.prompt).not.toContain("do the thing");
+      expect(
+        readRunEvents(result.runDir)
+          .filter((e) => e.type === "plan.brief.materialized")
+          .map((e) => e.payload),
+      ).toEqual([{ plan_run_id: "run-plan", sha256: digest, path: "context/PLAN.md" }]);
+    },
+  );
 
-  it("[INV-081:plan-missing] a missing or unreadable frozen plan fails LOUDLY before any harness spawns", () => {
-    const { dir, paths, events, apply } = planBriefFixture();
-    const gone = join(dir, "no-such-plan.md");
-    expect(() =>
-      apply({
-        prompt: "implement it",
-        planRef: { runId: "run-plan", sha256: "c".repeat(64), path: gone },
-      }),
-    ).toThrow(`implement plan: the frozen plan at ${gone} is missing or unreadable`);
-    expect(existsSync(join(paths.contextDir, "PLAN.md"))).toBe(false);
-    expect(events).toEqual([]);
-  });
+  async function expectPlanRefusal(
+    run: Awaited<ReturnType<typeof runWithPlan>>,
+    reason: string | RegExp,
+  ) {
+    await expect(run.result).rejects.toThrow(reason);
+    expect(run.calls).not.toHaveBeenCalled();
+    expect(run.onRunStart).not.toHaveBeenCalled();
+    expect(run.onEvent).not.toHaveBeenCalled();
+    expect(existsSync(run.runDir)).toBe(false);
+  }
 
-  it("[INV-081:plan-hash-mismatch] a plan modified after freeze is a loud tamper failure, never a silent run", () => {
-    const { dir, paths, events, apply } = planBriefFixture();
-    const planPath = join(dir, "final-plan.md");
-    writeFileSync(planPath, "# Plan (original)\n");
-    const frozen = sha256(readFileSync(planPath, "utf8")).replace(/^sha256:/, "");
-    writeFileSync(planPath, "# Plan (tampered after freeze)\n");
-    expect(() =>
-      apply({
-        prompt: "implement it",
-        planRef: { runId: "run-plan", sha256: frozen, path: planPath },
-      }),
-    ).toThrow(/plan hash mismatch .*the plan was modified after freeze/);
-    expect(existsSync(join(paths.contextDir, "PLAN.md"))).toBe(false);
-    expect(events).toEqual([]);
-  });
+  it.each(strategies)(
+    "[INV-081:plan-missing] an unreadable plan stops %s before any launch",
+    async (strategy) => {
+      const path = join(reapMk(join(tmpdir(), "claudexor-planbrief-")), "no-such-plan.md");
+      const run = await runWithPlan(strategy, { runId: "run-plan", path, sha256: "c".repeat(64) });
+      await expectPlanRefusal(
+        run,
+        `implement plan: the frozen plan at ${path} is missing or unreadable`,
+      );
+    },
+  );
 
-  it("input without a planRef passes through untouched (one-shot runs carry no plan brief)", () => {
-    const { paths, events, apply } = planBriefFixture();
-    const input = { prompt: "just do it" };
-    expect(apply(input)).toBe(input);
-    expect(existsSync(join(paths.contextDir, "PLAN.md"))).toBe(false);
-    expect(events).toEqual([]);
-  });
+  it.each(strategies)(
+    "[INV-081:plan-hash-mismatch] a plan changed after freeze stops %s before any launch",
+    async (strategy) => {
+      const path = join(reapMk(join(tmpdir(), "claudexor-planbrief-")), "final-plan.md");
+      writeFileSync(path, "# Plan (original)\n");
+      const frozen = createHash("sha256").update(readFileSync(path)).digest("hex");
+      writeFileSync(path, "# Plan (tampered after freeze)\n");
+      const run = await runWithPlan(strategy, { runId: "run-plan", path, sha256: frozen });
+      await expectPlanRefusal(run, /plan hash mismatch .*the plan was modified after freeze/);
+    },
+  );
 
   it.each([
     ["race", false],

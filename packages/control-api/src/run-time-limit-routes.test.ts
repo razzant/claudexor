@@ -35,6 +35,7 @@ describe("run time limit route", () => {
     expect(
       await handleRunTimeLimitRoute(ctx, "GET", "/runs/run-1/time-limit", {} as never, {} as never),
     ).toBe(true);
+    expect(ctx.findRun).toHaveBeenCalledExactlyOnceWith("run-1");
     expect(calls).toEqual([["job-1", { action: "read" }]]);
     expect(responses).toEqual([{ status: 200, body: snapshot }]);
     expect(ctx.readBody).not.toHaveBeenCalled();
@@ -43,6 +44,7 @@ describe("run time limit route", () => {
   it("passes a revision-guarded mutation to the daemon", async () => {
     const { ctx, calls } = fixture();
     await handleRunTimeLimitRoute(ctx, "PATCH", "/runs/run-1/time-limit", {} as never, {} as never);
+    expect(ctx.findRun).toHaveBeenCalledExactlyOnceWith("run-1");
     expect(calls).toEqual([["job-1", { action: "extend", seconds: 60, expectedRevision: 2 }]]);
   });
 

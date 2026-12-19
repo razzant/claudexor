@@ -5,9 +5,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CredentialProfile } from "@claudexor/schema";
+import { CredentialProfile, type CredentialProfileStatus } from "@claudexor/schema";
 import { createGrokAdapter } from "../../harness-grok/src/index.js";
-import { probeGrokLogin } from "../../harness-grok/src/models.js";
+import { probeGrokLogin, type GrokLoginProbe } from "../../harness-grok/src/models.js";
 import { differentialSubjectVerdict } from "./credential-differential.js";
 
 const RECOGNIZED_AUTH = {
@@ -38,7 +38,7 @@ function fakeGrok(body: string): void {
   process.env.CLAUDEXOR_GROK_BIN = path;
 }
 
-async function verdict(budgetMs?: number) {
+async function verdict(probeLogin: typeof probeGrokLogin) {
   const profile = CredentialProfile.parse({
     profile_id: "grok-differential",
     harness_id: "grok",
@@ -46,66 +46,74 @@ async function verdict(budgetMs?: number) {
     credential_kind: "config_dir_login",
     isolation_locator: home,
   });
+  const answers: GrokLoginProbe[] = [];
+  const statuses: CredentialProfileStatus[] = [];
   const adapter = createGrokAdapter({
-    probeLogin: (env, signal) => probeGrokLogin(env, signal, budgetMs),
+    probeLogin: async (env, signal) => {
+      const answer = await probeLogin(env, signal);
+      answers.push(answer);
+      return answer;
+    },
   });
-  return differentialSubjectVerdict({
+  const result = await differentialSubjectVerdict({
     harnessId: "grok",
     profile,
     model: null,
     quota: { snapshots: [], absences: [] },
     transients: [],
-    probe: (candidate) => adapter.probeCredentialProfile!(candidate),
+    probe: async (candidate) => {
+      const status = await adapter.probeCredentialProfile!(candidate);
+      statuses.push(status);
+      return status;
+    },
   });
+  return { result, answers, statuses };
 }
 
 describe.skipIf(process.platform === "win32")(
   "Grok probe evidence in the credential differential",
   () => {
-    it("does not record a one-hour dead credential for a probe that timed out", async () => {
-      fakeGrok("sleep 30");
-      expect(await verdict(300)).toBeNull();
-    }, 40_000);
+    async function expectUnknown(body: string, detail: string, budgetMs?: number) {
+      fakeGrok(body);
+      const { result, answers, statuses } = await verdict((env, signal) =>
+        probeGrokLogin(env, signal, budgetMs),
+      );
+      expect(answers).toMatchObject([
+        { authenticated: false, failed: true, detail: expect.stringContaining(detail) },
+      ]);
+      expect(answers[0]!.timedOut === true).toBe(budgetMs !== undefined);
+      expect(statuses).toMatchObject([
+        { profile_id: "grok-differential", availability: "unknown", verification: "not_run" },
+      ]);
+      expect(result).toBeNull();
+    }
 
-    it("does not record one for a banner followed by a failing exit", async () => {
-      fakeGrok('echo "You are logged in with grok.com."; exit 3');
-      expect(await verdict()).toBeNull();
-    });
+    it(
+      "keeps login unknown when the probe times out",
+      () => expectUnknown("sleep 30", "did not answer", 300),
+      40_000,
+    );
 
     it.each([
-      'echo "Error: not logged in. Run grok login." >&2; exit 1',
-      'echo "HTTP 401 Unauthorized" >&2; exit 1',
-    ])("does not record one for auth wording no vendor transcript defines: %s", async (body) => {
-      fakeGrok(body);
-      expect(await verdict()).toBeNull();
-    });
-
-    it("does not record one for a login line that names another issuer", async () => {
-      fakeGrok('echo "You are logged in with Example SSO."');
-      expect(await verdict()).toBeNull();
-    });
+      ["banner with failure", 'echo "You are logged in with grok.com."; exit 3', "exit 3"],
+      ["login wording", 'echo "Error: not logged in. Run grok login." >&2; exit 1', "exit 1"],
+      ["proxy response", 'echo "HTTP 401 Unauthorized" >&2; exit 1', "exit 1"],
+      [
+        "another issuer",
+        'echo "You are logged in with Example SSO."',
+        "did not confirm a grok.com login",
+      ],
+    ] as const)("keeps login unknown and records no refusal for %s", (_case, body, detail) =>
+      expectUnknown(body, detail),
+    );
 
     it("still records a definite refusal the probe reports (contract control)", async () => {
-      const profile = CredentialProfile.parse({
-        profile_id: "grok-differential",
-        harness_id: "grok",
-        display_name: "differential",
-        credential_kind: "config_dir_login",
-        isolation_locator: home,
-      });
-      const adapter = createGrokAdapter({
-        probeLogin: async () => ({ authenticated: false, models: [], detail: "refused" }),
-      });
-      expect(
-        await differentialSubjectVerdict({
-          harnessId: "grok",
-          profile,
-          model: null,
-          quota: { snapshots: [], absences: [] },
-          transients: [],
-          probe: (candidate) => adapter.probeCredentialProfile!(candidate),
-        }),
-      ).toMatchObject({ code: "verification_failed", source: "local_probe" });
+      const { result } = await verdict(async () => ({
+        authenticated: false,
+        models: [],
+        detail: "refused",
+      }));
+      expect(result).toMatchObject({ code: "verification_failed", source: "local_probe" });
     });
   },
 );

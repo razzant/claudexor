@@ -752,13 +752,14 @@ describe("production model service composition", () => {
     f.catalogModels.a = [model("only-a")];
     f.catalogModels.b = [model("only-b")];
     expect((await f.services.routes.modelCatalog("codex")).credentialProfileId).toBe("a");
+    f.catalog.mockClear();
     const catalog = await f.services.routes.modelCatalog("codex", "b");
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["b"]);
     expect(catalog.models.map((entry) => entry.id)).toEqual(["only-b"]);
     expect(catalog.models[0]?.maxContextWindow).toBe(872000);
     await expect(f.services.routes.modelCatalog("codex", "absent")).rejects.toMatchObject({
       code: "model_account_unavailable",
     });
-    f.profiles[1]!.enabled = false;
     f.cfg.credential_profiles[1]!.enabled = false;
     await expect(f.services.routes.modelCatalog("codex", "b")).rejects.toMatchObject({
       code: "model_account_unavailable",
@@ -898,8 +899,11 @@ describe("production model service composition", () => {
   it("catalog failure plus genuine quota retains unavailability without a whole-request reset", async () => {
     const f = await fixture({ inventoryAbsence: "advisory" });
     f.failures.b = "subscription_window_exhausted";
-    await f.run({ mode: "pin", profileId: "b" });
+    const pinned = await f.run({ mode: "pin", profileId: "b" });
+    expect(pinned.problem?.code).toBe("subscription_window_exhausted");
+    expect(f.quota.read().snapshots.map((s) => s.subject.subject_id)).toEqual(["b"]);
     f.invoke.mockClear();
+    f.catalog.mockClear();
     f.catalog.mockRejectedValue(
       Object.assign(new Error("catalog offline"), {
         problem: ControlProblem.parse({
@@ -915,6 +919,7 @@ describe("production model service composition", () => {
       context: { poolCause: "unavailable", resetsAt: null },
     });
     expect(done.dispatch.state).toBe("not_started");
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
     expect(f.invoke).not.toHaveBeenCalled();
     await expect(
       f.services.routes.modelCatalog("codex", "a", "test-model", true),
@@ -943,6 +948,12 @@ describe("production model service composition", () => {
     const first = await f.run();
     // One generation, an unchanged outcome and a fact the caller can act on.
     expect(first.state).toBe("succeeded");
+    expect(first.problem).toBeNull();
+    expect(first.routing).toMatchObject({
+      selectionReason: "listed",
+      poolEvents: [{ type: "route.account.pool_selected", payload: { profile_id: "a" } }],
+    });
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
     expect(first.dispatch.route).toMatchObject({ credentialProfileId: "a", model: "other-model" });
     expect(await result(first.id)).toMatchObject({
       outcome: "completed",
@@ -1221,79 +1232,77 @@ describe("production model service composition", () => {
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
-  it.each(["catalog_unavailable"])(
-    "types a pool that lost every catalog to %s as unavailable, not as spent quota",
-    async (code) => {
-      const f = await fixture();
-      f.catalog.mockRejectedValue(
-        Object.assign(new Error("catalog refusal"), {
-          problem: ControlProblem.parse({ code, message: "catalog refusal", retryable: false }),
-        }),
-      );
-      const done = await f.run();
-      expect(done.problem).toMatchObject({
-        code: "credential_pool_exhausted",
-        context: { poolCause: "unavailable" },
-      });
-      expect(f.catalog).toHaveBeenCalledTimes(2);
-      expect(f.invoke).not.toHaveBeenCalled();
-    },
-  );
-
-  const unreachable = (sharedEndpoint = false) =>
+  const unreachable = (sharedEndpoint = false, errorCode = "ENOTFOUND") =>
     // The live adapter's refusal when the catalog fetch never reached the provider.
     Object.assign(new Error("fetch failed"), {
       problem: ControlProblem.parse({
         code: "catalog_unavailable",
-        message: "The model provider could not be reached from this machine (ENOTFOUND).",
+        message: `The model provider could not be reached from this machine (${errorCode}).`,
         retryable: true,
         context: {
           cause: "network",
-          errorCode: "ENOTFOUND",
+          errorCode,
           ...(sharedEndpoint ? { networkScope: "shared_endpoint" } : {}),
         },
       }),
     });
-  it("names a network outage as an unreachable provider, never as an exhausted pool", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValue(unreachable());
-    const done = await f.run();
-    expect(done.problem).toMatchObject({
-      code: "catalog_unavailable",
-      message: expect.stringContaining("could not be reached from this machine (ENOTFOUND)"),
-      retryable: true,
-      context: { poolCause: "network", cause: "network", errorCode: "ENOTFOUND", poolCauses: [] },
-    });
-    expect(f.catalog).toHaveBeenCalledTimes(2);
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
+  it.each(["ENOTFOUND", "ECONNREFUSED"])(
+    "names account-scoped %s as a network outage only after trying both catalogs",
+    async (errorCode) => {
+      const f = await fixture();
+      f.catalog.mockRejectedValue(unreachable(false, errorCode));
+      const done = await f.run();
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b"]);
+      expect(done.problem).toMatchObject({
+        code: "catalog_unavailable",
+        message: expect.stringContaining(`could not be reached from this machine (${errorCode})`),
+        retryable: true,
+        context: { poolCause: "network", cause: "network", errorCode, poolCauses: [] },
+      });
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+  );
 
-  it("stops before probing a sibling when the preferred catalog proves the shared endpoint unreachable", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValue(
-      Object.assign(new Error("fetch failed"), {
-        problem: ControlProblem.parse({
-          code: "catalog_unavailable",
-          message: "The model provider could not be reached from this machine (ENOTFOUND).",
-          retryable: true,
-          context: {
-            cause: "network",
-            errorCode: "ENOTFOUND",
-            networkScope: "shared_endpoint",
-          },
-        }),
-      }),
-    );
-    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
-    expect(f.catalog).toHaveBeenCalledTimes(1);
-    expect(f.probe.mock.calls.map(([profile]) => profile.profile_id)).toEqual(["a"]);
-    expect(done.problem).toMatchObject({
-      code: "catalog_unavailable",
-      retryable: true,
-      context: { poolCause: "network", cause: "network", errorCode: "ENOTFOUND", poolCauses: [] },
-    });
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
+  it.each([true, false])(
+    "stops selection and catalog reads on a proven shared outage (preferred=%s)",
+    async (preferred) => {
+      const f = await fixture();
+      if (!preferred) {
+        f.cfg.credential_profiles.push({
+          ...f.profiles[0]!,
+          profile_id: "c",
+          isolation_locator: join(f.root, "c"),
+        });
+        f.catalogModels.c = [model()];
+      }
+      const admissions = vi.spyOn(f.quota, "readAdmission");
+      const readiness = vi.spyOn(f.services.loginReadiness, "probe");
+      let atFailure: number[] = [];
+      f.catalog.mockImplementation(async () => {
+        atFailure = [admissions.mock.calls.length, readiness.mock.calls.length];
+        throw unreachable(true);
+      });
+      const done = await f.run(
+        preferred ? { mode: "auto", preferredProfileId: "a" } : { mode: "auto" },
+      );
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
+      if (preferred)
+        expect(f.probe.mock.calls.map(([profile]) => profile.profile_id)).toEqual(["a"]);
+      expect([admissions.mock.calls.length, readiness.mock.calls.length]).toEqual(atFailure);
+      expect(done.problem).toMatchObject({
+        code: "catalog_unavailable",
+        retryable: true,
+        context: {
+          poolCause: "network",
+          cause: "network",
+          errorCode: "ENOTFOUND",
+          networkScope: "shared_endpoint",
+          poolCauses: [],
+        },
+      });
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+  );
 
   async function sharedOutageWithFallback(accountFingerprint: string | null) {
     const f = await fixture({ inventoryAbsence: "advisory" });
@@ -1609,28 +1618,34 @@ describe("production model service composition", () => {
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
-  it("keeps an unproven catalog failure as an unavailable pool, without a reset", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValue(
-      // A retryable catalog_unavailable carrying no connection evidence at all.
-      Object.assign(new Error("network is unreachable"), {
-        problem: ControlProblem.parse({
-          code: "catalog_unavailable",
-          message: "The selected Codex account's catalog could not be reached.",
-          retryable: true,
-          context: {},
+  it.each([
+    [true, "The selected Codex account's catalog could not be reached."],
+    [false, "catalog refusal"],
+    [false, "Codex did not return a model catalog."],
+  ] as const)(
+    "keeps a catalog failure without network evidence as an unavailable pool (%s, %s)",
+    async (retryable, message) => {
+      const f = await fixture();
+      f.catalog.mockRejectedValue(
+        Object.assign(new Error(retryable ? "network is unreachable" : "catalog refusal"), {
+          problem: ControlProblem.parse({
+            code: "catalog_unavailable",
+            message,
+            retryable,
+            context: {},
+          }),
         }),
-      }),
-    );
-    const done = await f.run();
-    expect(done.problem).toMatchObject({
-      code: "credential_pool_exhausted",
-      message: "No managed account can currently serve this model request",
-      context: { poolCause: "unavailable", resetsAt: null },
-    });
-    expect(f.catalog).toHaveBeenCalledTimes(2);
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
+      );
+      const done = await f.run();
+      expect(done.problem).toMatchObject({
+        code: "credential_pool_exhausted",
+        message: "No managed account can currently serve this model request",
+        context: { poolCause: "unavailable", resetsAt: null },
+      });
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b"]);
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+  );
 
   it("preserves existing vendor-poller auth proof for Auto and pin without another probe generation", async () => {
     const f = await fixture();
@@ -1655,6 +1670,7 @@ describe("production model service composition", () => {
       context: { poolCause: "auth" },
     });
     expect((await f.run({ mode: "pin", profileId: "a" })).problem?.code).toBe("auth_required");
+    expect(f.probe).not.toHaveBeenCalled();
     expect(f.catalog).not.toHaveBeenCalled();
     expect(f.invoke).not.toHaveBeenCalled();
   });
@@ -1683,9 +1699,16 @@ describe("production model service composition", () => {
     async (code) => {
       const f = await fixture();
       f.failures.a = code;
+      const reset = new Date(f.clock.now + 60_000).toISOString();
+      f.failureContext.a = { resetsAt: reset };
       const done = await f.run({ mode: "pin", profileId: "a" });
       expect(done.problem?.code).toBe(code);
-      expect(f.quota.read().snapshots[0]?.subject.subject_id).toBe("a");
+      expect(f.quota.read().snapshots).toMatchObject([
+        {
+          subject: { subject_id: "a" },
+          constraints: [{ id: "cooldown", resets_at: reset, cooldown_until: reset }],
+        },
+      ]);
       expect(f.unusable.live()).toEqual([]);
     },
   );
@@ -1792,20 +1815,26 @@ describe("production model service composition", () => {
     // freshness it could not confirm is no proof that a new login is needed.
     f.failureContext.a = { httpStatus: 401 };
     f.failures.a = "auth_refresh_failed";
-    await f.run({ mode: "pin", profileId: "a" });
+    expect(await f.run({ mode: "pin", profileId: "a" })).toMatchObject({
+      dispatch: { state: "response_received", route: { credentialProfileId: "a" } },
+      problem: { code: "auth_refresh_failed", context: { httpStatus: 401 } },
+    });
     expect(f.unusable.live()).toEqual([]);
     expect(f.quota.read().snapshots).toEqual([]);
     const g = await fixture();
     g.failureContext.a = { httpStatus: 401 };
     g.failures.a = "auth_required";
-    await g.run({ mode: "pin", profileId: "a" });
+    expect(await g.run({ mode: "pin", profileId: "a" })).toMatchObject({
+      dispatch: { state: "response_received", route: { credentialProfileId: "a" } },
+      problem: { code: "auth_required", context: { httpStatus: 401 } },
+    });
     expect(g.unusable.live()).toMatchObject([
       { profile_id: "a", code: "auth_revoked", model: null, detail: "authentication_failed" },
     ]);
     expect(g.quota.read().snapshots).toEqual([]);
   });
 
-  it("shares confirmed auth loss with existing Agent account readiness", async () => {
+  it("rejects a pin and moves Auto to a sibling after confirmed authentication loss", async () => {
     const f = await fixture();
     f.failureContext.a = { httpStatus: 401 };
     f.failures.a = "auth_required";
@@ -1827,8 +1856,8 @@ describe("production model service composition", () => {
     ).toBe("b");
   });
 
-  it.each(["auth_required", "subscription_window_exhausted"])(
-    "rotates a confirmed catalog %s before inference, while preserving strict pin",
+  it.each(["auth_required", "subscription_window_exhausted", "catalog_unavailable"])(
+    "tries the sibling after catalog %s before inference, while preserving strict pin",
     async (code) => {
       const f = await fixture();
       const original = f.catalog.getMockImplementation()!;
@@ -1837,7 +1866,9 @@ describe("production model service composition", () => {
       const vendorFact =
         code === "auth_required"
           ? { httpStatus: 401 }
-          : { resetsAt: new Date(Date.now() + 60000).toISOString() };
+          : code === "subscription_window_exhausted"
+            ? { resetsAt: new Date(Date.now() + 60000).toISOString() }
+            : {};
       f.catalog.mockImplementation(async (context) => {
         if (context.profile.profile_id === "a")
           throw Object.assign(new Error("catalog refused"), {
@@ -1853,6 +1884,7 @@ describe("production model service composition", () => {
       const done = await f.run({ mode: "auto", preferredProfileId: "a" });
       expect(done.state).toBe("succeeded");
       expect(done.dispatch.route?.credentialProfileId).toBe("b");
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b"]);
       expect(f.invoke).toHaveBeenCalledTimes(1);
       const g = await fixture();
       g.catalog.mockRejectedValueOnce(
@@ -1866,52 +1898,10 @@ describe("production model service composition", () => {
         context: { source: "codex", credentialProfileId: "a" },
       });
       expect(pinned.dispatch.state).toBe("not_started");
-      expect(g.catalog).toHaveBeenCalledTimes(1);
+      expect(g.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
       expect(g.invoke).not.toHaveBeenCalled();
     },
   );
-
-  it("advances to a healthy sibling on a catalog refusal outside the rotation codes", async () => {
-    const f = await fixture();
-    const original = f.catalog.getMockImplementation()!;
-    f.catalog.mockImplementation(async (context) => {
-      if (context.profile.profile_id === "a")
-        throw Object.assign(new Error("catalog unavailable"), {
-          problem: ControlProblem.parse({
-            code: "catalog_unavailable",
-            message: "catalog unavailable",
-            retryable: false,
-          }),
-        });
-      return original(context);
-    });
-    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
-    expect(done.state).toBe("succeeded");
-    expect(done.dispatch.route?.credentialProfileId).toBe("b");
-    expect(f.catalog).toHaveBeenCalledTimes(2);
-    expect(f.invoke).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps an explicit pin strict on a catalog refusal outside the rotation codes", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValueOnce(
-      Object.assign(new Error("catalog unavailable"), {
-        problem: ControlProblem.parse({
-          code: "catalog_unavailable",
-          message: "catalog unavailable",
-          retryable: false,
-        }),
-      }),
-    );
-    const pinned = await f.run({ mode: "pin", profileId: "a" });
-    expect(pinned.problem).toMatchObject({
-      code: "catalog_unavailable",
-      context: { source: "codex", credentialProfileId: "a" },
-    });
-    expect(pinned.dispatch.state).toBe("not_started");
-    expect(f.catalog).toHaveBeenCalledTimes(1);
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
 
   it("does not turn local verification failure into a confirmed sign-in requirement", async () => {
     const f = await fixture();
@@ -1927,7 +1917,8 @@ describe("production model service composition", () => {
     });
     const result = await f.run({ mode: "pin", profileId: "a" });
     expect(result.state).toBe("failed");
-    expect(result.problem?.code).not.toBe("auth_required");
+    expect(result.problem?.code).toBe("auth_unavailable");
+    expect(result.dispatch.state).toBe("not_started");
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
@@ -1967,6 +1958,13 @@ describe("production model service composition", () => {
         });
       const done = await f.run({ mode: "auto", preferredProfileId: "a" });
       expect(done.problem?.code).toBe("subscription_window_exhausted");
+      expect(done.problem?.context.resetsAt).toBeNull();
+      if (brokenEvidence) {
+        expect(f.quota.ingest).toHaveBeenCalledTimes(2);
+        expect(f.warn).toHaveBeenCalledWith(
+          expect.stringContaining("quota evidence was not recorded: Error: journal unavailable"),
+        );
+      } else expect(f.warn).not.toHaveBeenCalled();
       expect(f.catalog.mock.calls.map(([context]) => context.profile.profile_id)).toEqual([
         "a",
         "b",
@@ -2000,7 +1998,7 @@ describe("production model service composition", () => {
   it("keeps legacy GC receipt shape and exposes model cleanup only on request", async () => {
     const f = await fixture();
     const cancel = vi.fn(async () => {});
-    const hasMore = () => true;
+    const hasMore = vi.fn(() => true);
     const gc = f.services.withRetention(
       Object.assign(
         async (request: { dry_run: boolean }) =>
@@ -2022,19 +2020,22 @@ describe("production model service composition", () => {
     );
     await gc.cancel!();
     expect(cancel).toHaveBeenCalledOnce();
-    expect(gc.hasMore).toBe(hasMore);
+    expect(gc.hasMore?.()).toBe(true);
+    expect(hasMore).toHaveBeenCalledOnce();
     const reconcile = vi
       .spyOn(f.services.operations, "reconcileResources")
       .mockReturnValue({ released: ["model-ref"], errors: ["cleanup pending"] });
-    const legacy = await gc({ dry_run: true });
-    expect(legacy).not.toHaveProperty("model_payloads");
-    expect(legacy.errors).toEqual(["cleanup pending"]);
-    const detailed = await gc({ dry_run: false, model_payload_report: true });
-    expect(detailed.model_payloads).toEqual({
-      released: ["model-ref"],
-      errors: ["cleanup pending"],
-    });
-    expect(reconcile.mock.calls).toEqual([[true], [false]]);
+    for (const dry_run of [true, false]) {
+      const legacy = await gc({ dry_run });
+      expect(legacy).not.toHaveProperty("model_payloads");
+      expect(legacy.errors).toEqual(["cleanup pending"]);
+      const detailed = await gc({ dry_run, model_payload_report: true });
+      expect(detailed.model_payloads).toEqual({
+        released: ["model-ref"],
+        errors: ["cleanup pending"],
+      });
+    }
+    expect(reconcile.mock.calls).toEqual([[true], [true], [false], [false]]);
   });
 
   it("aborts in-flight catalog work when the daemon starts its graceful close", async () => {
@@ -2139,11 +2140,17 @@ describe("account/model capability routing", () => {
       expect(f.capabilities.live()).toEqual([]);
       expect(f.unusable.live()).toEqual([]);
       expect(f.substitutions.live()).toEqual([]);
+      expect(f.observations.liveOverloads()).toEqual([]);
       expect(f.quota.read().snapshots).toEqual([]);
       const { bytes } = await f.services.routes.readModelResult(first.id);
       const result = ModelCallResult.parse(JSON.parse(bytes.toString()));
       expect(result).not.toHaveProperty("failureEvidence");
-      const accounts = await f.routingStatus({ capabilities: true, credentialUnusable: true });
+      const accounts = await f.routingStatus({
+        capabilities: true,
+        credentialUnusable: true,
+        observations: true,
+      });
+      expect(accounts.overloads).toEqual([]);
       const lines = routingEvidenceLines({ routingEvidence: accounts }, "codex", "a");
       expect(lines).toEqual([]);
       const visible = JSON.stringify([first, result, accounts, f.warn.mock.calls]);
@@ -2234,6 +2241,13 @@ describe("account/model capability routing", () => {
     expect(first.problem?.code).toBe("model_capability_refused");
     f.clock.now += 4 * 60 * 60_000;
     const before = f.capabilities.live();
+    f.substitutions.record({
+      harness_id: "codex",
+      profile_id: "a",
+      requested_model: "older-model",
+    });
+    const substitutions = f.substitutions.live();
+    expect(substitutions).toMatchObject([{ profile_id: "a", requested_model: "older-model" }]);
     expect(before).toMatchObject([{ profile_id: "a", state: "probe_due" }]);
     probing = true;
     const probe = await f.run(
@@ -2247,7 +2261,7 @@ describe("account/model capability routing", () => {
       message: { role: "assistant", content: "" },
     });
     expect(f.capabilities.live()).toEqual(before);
-    expect(f.substitutions.live()).toEqual([]);
+    expect(f.substitutions.live()).toEqual(substitutions);
     expect(f.posts.mock.calls).toEqual([["a"], ["a"]]);
   });
   it("still records a soft overload observation (never quota) when the display option is enabled", async () => {
@@ -2347,6 +2361,11 @@ describe("account/model capability routing", () => {
     f.failures.b = "model_capability_refused";
     f.failureContext.b = { ...refusal, providerReason: "B cannot serve this model either" };
     const first = await f.run();
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementationOnce(async (request, context) => {
+      const result = await invoke(request, context);
+      return { ...result, problem: { ...result.problem!, message: "separate second refusal" } };
+    });
     const second = await f.run({ mode: "auto" }, { retryOfOperationId: first.id });
     expect(second.problem).toMatchObject({
       code: first.problem!.code,
@@ -2355,7 +2374,11 @@ describe("account/model capability routing", () => {
         credentialProfileId: "a",
         retryOnOtherAccount: false,
         differentialOutcome: "equivalent_refusal",
-        accountsTried: [{ credentialProfileId: "a" }, { credentialProfileId: "b" }],
+        providerReason: refusal.providerReason,
+        accountsTried: [
+          { credentialProfileId: "a", providerReason: refusal.providerReason },
+          { credentialProfileId: "b", providerReason: "B cannot serve this model either" },
+        ],
       },
     });
     expect(f.capabilities.live()).toMatchObject([
@@ -2625,6 +2648,16 @@ describe("account/model capability routing", () => {
     ).toEqual(["a", "b"]);
     const third = await f.run({ mode: "auto" }, { retryOfOperationId: second.id });
     expect(third.problem?.code).toBe("model_retry_invalid");
+    // A normal new operation may use an unmarked third account.
+    f.cfg.credential_profiles.push({
+      ...f.profiles[1]!,
+      profile_id: "c",
+      isolation_locator: join(f.root, "c"),
+    });
+    f.catalogModels.c = [model()];
+    const fresh = await f.run();
+    expect(fresh.state).toBe("succeeded");
+    expect(fresh.dispatch.route?.credentialProfileId).toBe("c");
   });
   it("orders a recently refusing listed account after an unlisted one, and success clears it", async () => {
     const f = await fixture({ inventoryAbsence: "advisory" });
@@ -2807,7 +2840,7 @@ describe("account/model capability routing", () => {
     expect(legacy.problem?.context.retryOnOtherAccount).toBe(true);
     expect(legacy).not.toHaveProperty("routing");
     expect(() =>
-      ControlModelOperationDetail.omit({ routing: true }).strict().parse(legacy),
+      ControlModelOperationDetail.omit({ routing: true, preparation: true }).strict().parse(legacy),
     ).not.toThrow();
     const { bytes } = await f.services.routes.readModelResult(legacy.id);
     const result = JSON.parse(bytes.toString("utf8"));
@@ -2816,7 +2849,9 @@ describe("account/model capability routing", () => {
     const evidence = await f.routingStatus();
     expect(evidence).not.toHaveProperty("capabilities");
     expect(() =>
-      ControlAccountRoutingEvidenceResponse.omit({ capabilities: true }).strict().parse(evidence),
+      ControlAccountRoutingEvidenceResponse.pick({ refusals: true, lastService: true })
+        .strict()
+        .parse(evidence),
     ).not.toThrow();
     // Only a client that asks receives the field (its rows are covered by the HTTP consumer test).
     expect(await f.routingStatus({ capabilities: true })).toHaveProperty("capabilities");
@@ -2858,7 +2893,7 @@ describe("account/model capability routing", () => {
     const next = await f.run();
     expect(next.dispatch.route?.credentialProfileId).toBe("a");
     expect(next.routing?.selectionReason).toBe("marked_fallback");
-    expect(f.profiles[0]!.enabled).toBe(true);
+    expect(f.cfg.credential_profiles.find((p) => p.profile_id === "a")?.enabled).toBe(true);
   });
   it.each(["invalid_request", "unsupported_parameter", "transport_unknown"])(
     "does not mark or suggest a capability retry for %s",
@@ -2885,13 +2920,25 @@ describe("account/model capability routing", () => {
         reasoning_tokens: null,
       },
     }));
-    await f.run();
+    const partial = await f.run();
+    expect(partial).toMatchObject({
+      state: "failed",
+      dispatch: { state: "response_received" },
+      problem: { code: "model_capability_refused" },
+      usage: { output_tokens: 1 },
+    });
     expect(f.capabilities.live()).toEqual([]);
     f.invoke.mockImplementation(async (req, ctx) => ({
       ...(await invoke(req, ctx)),
       outcome: "unknown",
     }));
-    await f.run();
+    const unknown = await f.run();
+    expect(unknown).toMatchObject({
+      state: "interrupted",
+      dispatch: { state: "unknown" },
+      problem: { code: "model_capability_refused" },
+    });
+    expect(f.invoke).toHaveBeenCalledTimes(2);
     expect(f.capabilities.live()).toEqual([]);
   });
   it("reads existing pre-progress refusal memory and clears it on service", async () => {
@@ -2915,10 +2962,17 @@ describe("account/model capability routing", () => {
     f.failures.a = "model_capability_refused";
     await f.run();
     delete f.failures.a;
+    expect(f.capabilities.live()).toMatchObject([{ profile_id: "a", state: "provisional" }]);
     f.catalogModels.a = [model(), model("new-model")];
-    // The refusal's own observation orders a after b, so b serves; the next read of
-    // a's changed catalog clears the mark, and a serves once it is the only account.
+    // The soft refusal ranks a behind b. A fresh catalog read must retire
+    // the old capability mark before any successful generation can clear it.
     expect((await f.run()).dispatch.route?.credentialProfileId).toBe("b");
+    const calls = f.invoke.mock.calls.length;
+    expect((await f.services.routes.modelCatalog("codex", "a")).models.map((m) => m.id)).toContain(
+      "new-model",
+    );
+    expect(f.invoke).toHaveBeenCalledTimes(calls);
+    expect(f.capabilities.live()).toEqual([]);
     f.cfg.credential_profiles[1]!.enabled = false;
     expect((await f.run()).dispatch.route?.credentialProfileId).toBe("a");
     expect(f.capabilities.live()).toEqual([]);
@@ -3039,6 +3093,13 @@ describe("account/model capability routing", () => {
     const result = await f.run();
     expect(result.state).toBe("succeeded");
     expect(result.routing?.selectionReason).toBe("listed");
+    expect(f.warn).toHaveBeenCalledWith(
+      expect.stringContaining("capability evidence was not recorded: Error: evidence failed"),
+    );
+    const { bytes } = await f.services.routes.readModelResult(result.id);
+    expect(ModelCallResult.parse(JSON.parse(bytes.toString())).message?.content).toBe(
+      "own model reply",
+    );
   });
   it("serves while a login holds the credential window and keeps earlier marks", async () => {
     const f = await refusing();
@@ -3179,7 +3240,11 @@ describe("account/model capability routing", () => {
     expect(third.routing?.selectionReason).toBe("listed");
     expect(posts).toEqual(["a", "b", "c"]);
     expect(f.unusable.live()).toEqual([]);
-    expect(f.cfg.credential_profiles.every((profile) => profile.enabled)).toBe(true);
+    expect(f.cfg.credential_profiles.map((p) => [p.profile_id, p.enabled])).toEqual([
+      ["a", true],
+      ["b", true],
+      ["c", true],
+    ]);
   });
   it("serves the real Codex HTTP refusal through daemon operations, receipts and Accounts status", async () => {
     const posts: Array<{ account: string; body: unknown }> = [];
@@ -3338,7 +3403,10 @@ describe("account/model capability routing", () => {
     expect(pin.routing?.selectionReason).toBe("pinned");
     expect(posts.map((p) => p.account)).toEqual(["a", "b", "b", "a"]);
     expect(f.unusable.live()).toEqual([]);
-    expect(f.profiles.every((p) => p.enabled)).toBe(true);
+    expect(f.cfg.credential_profiles.map((p) => [p.profile_id, p.enabled])).toEqual([
+      ["a", true],
+      ["b", true],
+    ]);
   });
 });
 
@@ -3405,6 +3473,29 @@ async function readinessFixture() {
     owner,
     call,
     publishProgram,
+  };
+}
+
+function holdReadinessProbe(f: Awaited<ReturnType<typeof readinessFixture>>) {
+  const identity = vi.spyOn(f.adapter, "credentialProfileIdentity");
+  const raw = f.probe.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.probe.mockImplementation(async (profile, signal) => {
+    await gate;
+    return raw(profile, signal);
+  });
+  return {
+    release,
+    async afterSecondIdentity() {
+      // Neither reader can finish a physical probe. Let the second real
+      // file read settle and its waiter join before inspecting the signals.
+      await vi.waitFor(() => expect(identity).toHaveBeenCalledTimes(2));
+      await identity.mock.results[1]!.value;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    },
   };
 }
 
@@ -3580,51 +3671,44 @@ describe("admission-grade login readiness", () => {
   });
   it("a run-start pin's physical probe keeps the pin fact and never joins an ordinary one", async () => {
     const f = await readinessFixture();
-    const raw = f.probe.getMockImplementation()!;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    f.probe.mockImplementation(async (profile, signal) => {
-      await gate;
-      return raw(profile, signal);
-    });
+    const held = holdReadinessProbe(f);
     const runStart = f.owner.runStartProbe(f.adapter);
     const ordinary = runStart(f.profile);
+    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledOnce());
     const pinned = runStart(f.profile, undefined, { pinned: true });
-    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(2));
-    expect(f.probe.mock.calls.map((call) => (call as unknown[])[2])).toEqual([
-      undefined,
-      { pinned: true },
-    ]);
-    release();
-    await Promise.all([ordinary, pinned]);
+    try {
+      await held.afterSecondIdentity();
+      expect(f.probe.mock.calls.map((call) => (call as unknown[])[2])).toEqual([
+        undefined,
+        { pinned: true },
+      ]);
+    } finally {
+      held.release();
+      await Promise.all([ordinary, pinned]);
+    }
   });
   it("shares a raw probe, keeps the remaining reader, and cancels when all leave", async () => {
     const f = await readinessFixture();
-    const raw = f.probe.getMockImplementation()!;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    f.probe.mockImplementationOnce(async (profile, signal) => {
-      await gate;
-      return raw(profile, signal);
-    });
+    const held = holdReadinessProbe(f);
     const one = new AbortController(),
       two = new AbortController();
-    const a = f.call(one.signal).catch((e) => e),
-      b = f.call(two.signal).catch((e) => e);
-    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(1));
-    // Both readers have completed their asynchronous file identity reads.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    one.abort();
-    await a;
-    expect(f.probe.mock.calls[0]![1]!.aborted).toBe(false);
-    two.abort();
-    await b;
-    expect(f.probe.mock.calls[0]![1]!.aborted).toBe(true);
-    release();
+    const a = f.call(one.signal).catch((e) => e);
+    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledOnce());
+    const b = f.call(two.signal).catch((e) => e);
+    try {
+      await held.afterSecondIdentity();
+      expect(f.probe).toHaveBeenCalledOnce();
+      const firstReason = new Error("first caller left");
+      one.abort(firstReason);
+      expect(await a).toBe(firstReason);
+      expect(f.probe.mock.calls[0]![1]!.aborted).toBe(false);
+      const lastReason = new Error("last caller left");
+      two.abort(lastReason);
+      expect(await b).toBe(lastReason);
+      expect(f.probe.mock.calls[0]![1]!.aborted).toBe(true);
+    } finally {
+      held.release();
+    }
     await f.call();
     expect(f.probe).toHaveBeenCalledTimes(2);
     await f.call();

@@ -37,7 +37,7 @@ import { dirname, join } from "node:path";
 import { runRetentionPass } from "./retention.js";
 import { connect } from "node:net";
 import { Readable } from "node:stream";
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
 import { readControlRequestBody } from "./request-body.js";
 import { execFileSync } from "node:child_process";
 import { processTiming, projectRuntimeDir, sha256 } from "@claudexor/util";
@@ -59,6 +59,15 @@ import {
   attemptTelemetryRecord,
   aggregateRunTokenUsage,
 } from "../../orchestrator/src/attemptTelemetry.js";
+import { loadConfig } from "../../config/src/index.js";
+import { uploadServices } from "../../cli/src/upload-services.js";
+import {
+  startLookupEngine,
+  type StartLookupEngine,
+} from "../../cli/src/test-support/start-lookup-engine.js";
+import { assertPlanImplementReady } from "../../cli/src/plan-implement-readiness.js";
+import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
+import { threadTurnServices } from "../../cli/src/thread-turn-services.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
 
@@ -98,6 +107,21 @@ function apiFetch(input: string | URL | Request, init: RequestInit = {}): Promis
   return globalThis.fetch(url, { ...init, headers });
 }
 
+function completedEvents(text: string) {
+  const frames = text.split(/\r?\n\r?\n/);
+  expect(frames.shift()).toBe(": connected");
+  expect(frames.pop()).toBe("");
+  return frames.map((frame) => {
+    const fields = Object.fromEntries(
+      frame.split(/\r?\n/).map((line) => {
+        const colon = line.indexOf(": ");
+        return [line.slice(0, colon), line.slice(colon + 2)];
+      }),
+    );
+    return { ...fields, data: JSON.parse(fields["data"]!) };
+  });
+}
+
 function inMemoryDeliveryServices() {
   const byKey = new Map<
     string,
@@ -132,14 +156,9 @@ function inMemoryDeliveryServices() {
 
 describe("normalizeRunStart prompt validation", () => {
   const projectScope = () => ({ scope: { kind: "project" as const, root: tmpdir() } });
-  it("rejects an empty prompt (no silent no-op)", () => {
+  it.each(["", "   \n\t "])("rejects a blank Agent prompt (%j)", (prompt) => {
     expect(() =>
-      normalizeRunStartRequest({ ...projectScope(), prompt: "", mode: "agent" }),
-    ).toThrowError(/prompt must not be empty/);
-  });
-  it("rejects a whitespace-only prompt", () => {
-    expect(() =>
-      normalizeRunStartRequest({ ...projectScope(), prompt: "   \n\t ", mode: "agent" }),
+      normalizeRunStartRequest({ ...projectScope(), prompt, mode: "agent" }),
     ).toThrowError(/prompt must not be empty/);
   });
   it("accepts a real prompt", () => {
@@ -251,17 +270,6 @@ describe("normalizeRunStart prompt validation", () => {
       }),
     ).not.toThrow();
   });
-  it("accepts --n with council on a plan run", () => {
-    expect(() =>
-      normalizeRunStartRequest({
-        ...projectScope(),
-        prompt: "plan it",
-        mode: "plan",
-        council: true,
-        n: 3,
-      }),
-    ).not.toThrow();
-  });
   it("rejects council on a non-plan mode", () => {
     expect(() =>
       normalizeRunStartRequest({
@@ -277,16 +285,16 @@ describe("normalizeRunStart prompt validation", () => {
       normalizeRunStartRequest({ ...projectScope(), prompt: "plan it", mode: "plan", n: 3 }),
     ).toThrowError(/council membership width|pass --council/);
   });
-  it("leaves council width above the default to the startup-frozen config cap", () => {
+  it.each([3, 9])("preserves Plan council width %i for the startup config check", (n) => {
     expect(
       normalizeRunStartRequest({
         ...projectScope(),
         prompt: "plan it",
         mode: "plan",
         council: true,
-        n: 9,
+        n,
       }).n,
-    ).toBe(9);
+    ).toBe(n);
   });
 });
 
@@ -740,29 +748,22 @@ describe("DaemonControlApiServer", () => {
     const { daemon } = fakeDaemon();
     const server = new DaemonControlApiServer({ ...readyIdentity, token, daemon });
     const starting = server.start();
-    const stopping = server.stop();
-    await stopping;
-    await expect(starting).rejects.toMatchObject({ code: "daemon_stopping" });
-    await expect(server.start()).rejects.toMatchObject({ code: "daemon_stopping" });
-  });
-
-  it("serves a simple loopback health probe", async () => {
-    const { daemon } = fakeDaemon();
-    const server = new DaemonControlApiServer({ token, daemon });
-    const { host, port } = await server.start();
-    const base = `http://${host}:${port}`;
+    const listener = (server as unknown as { server: Server }).server;
     try {
-      const healthy = await apiFetch(`${base}/healthz`);
-      expect(healthy.status).toBe(200);
-      expect(await healthy.json()).toEqual({ ok: true });
-    } finally {
       await server.stop();
+      await expect(starting).rejects.toMatchObject({ code: "daemon_stopping" });
+      await expect(server.start()).rejects.toMatchObject({ code: "daemon_stopping" });
+      expect(listener.listening).toBe(false);
+    } finally {
+      if (listener.listening) await new Promise<void>((resolve) => listener.close(() => resolve()));
     }
   });
-
   it("requires v2 negotiation and serves the truthful operation catalog", async () => {
     const { daemon } = fakeDaemon();
     await withDaemonServer(daemon, async (base) => {
+      const healthy = await apiFetch(`${base}/healthz`);
+      expect(healthy.status).toBe(200);
+      expect(await healthy.json()).toEqual({ ok: true });
       const legacy = await globalThis.fetch(`${base}/runs`, {
         headers: { authorization: `Bearer ${token}` },
       });
@@ -805,29 +806,18 @@ describe("DaemonControlApiServer", () => {
         headers: { authorization: `Bearer ${token}` },
       });
       expect(catalog.status).toBe(200);
-      const body = (await catalog.json()) as {
-        protocolMajor: number;
-        operations: {
-          id: string;
-          path: string;
-          responseKind: string;
-          responseSchema: string | null;
-          errorSchema: string;
-        }[];
-      };
+      const body = (await catalog.json()) as typeof OPERATION_CATALOG;
+      const ops = body.operations;
       expect(body.protocolMajor).toBe(3);
-      expect(body.operations.every((operation) => operation.path.startsWith("/v2/"))).toBe(true);
-      expect(new Set(body.operations.map((operation) => operation.id)).size).toBe(
-        body.operations.length,
-      );
-      expect(
-        body.operations.filter(
-          (operation) => operation.responseKind === "json" && operation.responseSchema === null,
-        ),
-      ).toEqual([]);
-      expect(body.operations.every((operation) => operation.errorSchema === "ControlProblem")).toBe(
-        true,
-      );
+      expect(ops.length).toBeGreaterThan(0);
+      expect(new Set(ops.map((o) => o.id)).size).toBe(ops.length);
+      for (const op of ops) {
+        expect(op.path.startsWith("/v2/")).toBe(true);
+        expect(op.summary.length, `${op.method} ${op.path} summary`).toBeGreaterThan(0);
+        expect(op.auth).toBe("loopback_bearer");
+        expect(op.errorSchema).toBe("ControlProblem");
+        if (op.responseKind === "json") expect(op.responseSchema).toBeTruthy();
+      }
       expect(body.operations).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ path: "/v2/runs" }),
@@ -837,14 +827,17 @@ describe("DaemonControlApiServer", () => {
 
       // QA-054: the catalog emits `project` applicability for project-family
       // routes (previously every project route falsely reported `global`).
-      const ops = body.operations as unknown as {
-        method: string;
-        path: string;
-        applicability: string;
-        idempotency: string;
-        responseSchema: string | null;
-        parameters: { name: string; location: string; required: boolean; enum: string[] | null }[];
-      }[];
+      expect(
+        ops.find((o) => o.method === "GET" && o.path === "/v2/projects/:id/outputs"),
+      ).toMatchObject({
+        responseSchema: "ControlProjectOutputsResponse",
+        mutability: "read_only",
+        applicability: "project",
+      });
+      expect(
+        ops.find((o) => o.method === "GET" && o.path === "/v2/projects/:id/outputs/<path>")
+          ?.applicability,
+      ).toBe("project");
       const projectApplicable = ops.filter((o) => o.applicability === "project");
       expect(projectApplicable.length).toBeGreaterThanOrEqual(6);
       expect(
@@ -863,6 +856,7 @@ describe("DaemonControlApiServer", () => {
       const credentialProfiles = ops.find(
         (o) => o.method === "GET" && o.path === "/v2/credential-profiles",
       );
+      expect(credentialProfiles?.id).toBe("get:credential-profiles");
       expect(credentialProfiles?.parameters).toEqual([
         expect.objectContaining({
           name: "view",
@@ -1081,8 +1075,8 @@ describe("DaemonControlApiServer", () => {
       const ok = await globalThis.fetch(`${base}/v2/runs/%2542/artifacts`, {
         headers: { authorization: `Bearer ${token}`, "X-Claudexor-Protocol-Major": "3" },
       });
-      expect(ok.status).not.toBe(500);
-      expect(ok.status).not.toBe(400);
+      expect(ok.status).toBe(404);
+      expect(await ok.json()).toMatchObject({ code: "http_404", message: "no such run" });
     });
   });
 
@@ -1202,67 +1196,74 @@ describe("DaemonControlApiServer", () => {
     await stopped;
   });
 
-  it("refuses a mutation delivered on a preconnected socket after stop is marked", async () => {
-    const { daemon } = fakeDaemon();
-    let enqueueCalls = 0;
-    const server = new DaemonControlApiServer({
-      ...readyIdentity,
-      token,
-      daemon: {
-        ...daemon,
-        enqueue: async (params) => {
-          enqueueCalls += 1;
-          return daemon.enqueue(params);
+  it.each(["/runs", "/v2/runs"])(
+    "refuses POST %s on a preconnected socket after stop is marked",
+    async (path) => {
+      const { daemon } = fakeDaemon();
+      let enqueueCalls = 0;
+      const server = new DaemonControlApiServer({
+        ...readyIdentity,
+        token,
+        daemon: {
+          ...daemon,
+          enqueue: async (params) => {
+            enqueueCalls += 1;
+            return daemon.enqueue(params);
+          },
         },
-      },
-    });
-    const { host, port } = await server.start();
-    const socket = connect({ host, port });
-    await new Promise<void>((resolve, reject) => {
-      socket.once("connect", resolve);
-      socket.once("error", reject);
-    });
-    let responseText = "";
-    const response = new Promise<string>((resolve, reject) => {
-      socket.setEncoding("utf8");
-      socket.on("data", (chunk: string) => {
-        responseText += chunk;
       });
-      socket.once("end", () => resolve(responseText));
-      socket.once("error", reject);
-      socket.setTimeout(5_000, () => socket.destroy(new Error("raw HTTP response timed out")));
-    });
-    const body = startAgentBody();
-    await new Promise<void>((resolve, reject) => {
-      socket.write(`POST /runs HTTP/1.1\r\nHost: ${host}:${port}\r\n`, (error) =>
-        error ? reject(error) : resolve(),
-      );
-    });
-    // Let the server observe an incomplete request on this connection. No
-    // request handler exists yet because the terminating header line is absent.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+      const { host, port } = await server.start();
+      const socket = connect({ host, port });
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+      let responseText = "";
+      const response = new Promise<string>((resolve, reject) => {
+        socket.setEncoding("utf8");
+        socket.on("data", (chunk: string) => {
+          responseText += chunk;
+        });
+        socket.once("end", () => resolve(responseText));
+        socket.once("error", reject);
+        socket.setTimeout(5_000, () => socket.destroy(new Error("raw HTTP response timed out")));
+      });
+      const body = startAgentBody();
+      await new Promise<void>((resolve, reject) => {
+        socket.write(`POST ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\n`, (error) =>
+          error ? reject(error) : resolve(),
+        );
+      });
+      // Let the server observe an incomplete request on this connection. No
+      // request handler exists yet because the terminating header line is absent.
+      await new Promise((resolve) => setTimeout(resolve, 20));
 
-    const stopping = server.stop();
-    expect(server.stop()).toBe(stopping);
-    try {
-      socket.write(
-        `Authorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
-      );
-      const raw = await response;
-      expect(raw).toMatch(/^HTTP\/1\.1 503 /);
-      expect(raw.toLowerCase()).toContain("content-type: application/problem+json");
-      const separator = raw.indexOf("\r\n\r\n");
-      expect(separator).toBeGreaterThan(0);
-      expect(JSON.parse(raw.slice(separator + 4))).toMatchObject({
-        code: "daemon_stopping",
-        retryable: true,
-      });
-      expect(enqueueCalls).toBe(0);
-    } finally {
-      socket.destroy();
-      await stopping;
-    }
-  });
+      const stopping = server.stop();
+      expect(server.stop()).toBe(stopping);
+      try {
+        const headers =
+          path === "/v2/runs"
+            ? "X-Claudexor-Protocol-Major: 3\r\nIdempotency-Key: during-stop\r\n"
+            : "";
+        socket.write(
+          `${headers}Authorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        );
+        const raw = await response;
+        expect(raw).toMatch(/^HTTP\/1\.1 503 /);
+        expect(raw.toLowerCase()).toContain("content-type: application/problem+json");
+        const separator = raw.indexOf("\r\n\r\n");
+        expect(separator).toBeGreaterThan(0);
+        expect(JSON.parse(raw.slice(separator + 4))).toMatchObject({
+          code: "daemon_stopping",
+          retryable: true,
+        });
+        expect(enqueueCalls).toBe(0);
+      } finally {
+        socket.destroy();
+        await stopping;
+      }
+    },
+  );
 
   it("waits for a disconnected client's pending handler before stop resolves", async () => {
     const { daemon } = fakeDaemon();
@@ -1444,23 +1445,15 @@ describe("DaemonControlApiServer", () => {
         expect(body.nextCursor).toBeTruthy();
         cursor = body.nextCursor;
       }
-      // exactly once: every run present, no duplicates
-      expect(seen).toHaveLength(7);
-      expect(new Set(seen).size).toBe(7);
-      // newest-first (createdAt desc, id desc)
-      expect(seen[0]).toBe("run-0006");
-      expect(seen.at(-1)).toBe("run-0000");
-    });
-  });
-
-  it("GET /runs honors an explicit limit and reports hasMore/nextCursor (QA-052)", async () => {
-    const runDir = reapMk(join(tmpdir(), "claudexor-runs-limit-"));
-    const records = Array.from({ length: 5 }, (_, i) => pagedRunRecord(i, "succeeded", runDir));
-    await withDaemonServer(pagedDaemon(records), async (base) => {
-      const { body } = await fetchRunList(base, { limit: "2" });
-      expect(body.runs.map((r) => r.runId)).toEqual(["run-0004", "run-0003"]);
-      expect(body.hasMore).toBe(true);
-      expect(body.nextCursor).toBeTruthy();
+      expect(seen).toEqual([
+        "run-0006",
+        "run-0005",
+        "run-0004",
+        "run-0003",
+        "run-0002",
+        "run-0001",
+        "run-0000",
+      ]);
     });
   });
 
@@ -1484,26 +1477,21 @@ describe("DaemonControlApiServer", () => {
     const runDir = reapMk(join(tmpdir(), "claudexor-runs-strict-"));
     const records = [pagedRunRecord(0, "succeeded", runDir)];
     await withDaemonServer(pagedDaemon(records), async (base) => {
-      const badQueries: Record<string, string>[] = [
-        { limit: "0" },
-        { limit: "abc" },
-        { limit: "1001" },
-        { state: "bogus" },
-        { cursor: "!!not-base64!!" },
-        { bogus: "1" },
-      ];
-      for (const query of badQueries) {
-        const { status } = await fetchRunList(base, query);
-        expect(status).toBe(400);
-      }
-      // A structurally valid base64url token that does not decode to a cursor is
-      // still a typed 400 with the cursor-specific code, never a silent full list.
       const noSep = Buffer.from("nofieldseparator", "utf8").toString("base64url");
-      const res = await apiFetch(new URL(`${base}/runs?cursor=${noSep}`).toString(), {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(res.status).toBe(400);
-      expect(((await res.json()) as { code: string }).code).toBe("invalid_run_list_cursor");
+      const badQueries: [Record<string, string>, string][] = [
+        [{ limit: "0" }, "invalid_run_list_query"],
+        [{ limit: "abc" }, "invalid_run_list_query"],
+        [{ limit: "1001" }, "invalid_run_list_query"],
+        [{ state: "bogus" }, "invalid_run_list_query"],
+        [{ cursor: "!!not-base64!!" }, "invalid_run_list_cursor"],
+        [{ cursor: noSep }, "invalid_run_list_cursor"],
+        [{ bogus: "1" }, "invalid_request"],
+      ];
+      for (const [query, code] of badQueries) {
+        const { status, body } = await fetchRunList(base, query);
+        expect(status).toBe(400);
+        expect(body, JSON.stringify(query)).toMatchObject({ code });
+      }
     });
   });
 
@@ -1515,16 +1503,23 @@ describe("DaemonControlApiServer", () => {
     const execute = vi.spyOn(BulkExecutor.prototype, "execute");
     try {
       await withDaemonServer(pagedDaemon(terminal), async (base) => {
-        await fetchRunList(base, { limit: "2" });
-        execute.mockClear();
-        const { body } = await fetchRunList(base, { limit: "2" });
-        expect(body.runs.map((run) => run.runId)).toEqual(["run-0005", "run-0004"]);
-        expect(execute.mock.calls.map(([job]) => job.kind)).toEqual(["summary", "summary"]);
-        expect(
-          execute.mock.calls.map(([job]) =>
-            job.kind === "summary" ? job.input.record.runId : null,
-          ),
-        ).toEqual(["run-0005", "run-0004"]);
+        for (const pass of ["first", "repeat"]) {
+          execute.mockClear();
+          const { body } = await fetchRunList(base, { limit: "2" });
+          const ids = ["run-0005", "run-0004"];
+          expect(
+            body.runs.map((r) => r.runId),
+            pass,
+          ).toEqual(ids);
+          expect(body.hasMore, pass).toBe(true);
+          expect(body.nextCursor, pass).toBeTruthy();
+          expect(
+            execute.mock.calls.map(([job]) =>
+              job.kind === "summary" ? job.input.record.runId : null,
+            ),
+            pass,
+          ).toEqual(ids);
+        }
       });
 
       const running = [pagedRunRecord(0, "running", runDir)];
@@ -1664,79 +1659,54 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("runs: preserves a typed pre-start refusal's code and status", async () => {
-    const typedFail: DaemonFacadeClient = {
-      async enqueue() {
-        return { id: "job-schema", state: "queued" };
-      },
-      async status() {
-        return {
-          id: "job-schema",
-          state: "failed",
-          error: "unsupported outputSchema dialect",
-          errorCode: "unsupported_schema_dialect",
-          errorStatus: 400,
-        };
-      },
-      async list() {
-        return [];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
+  it.each([
+    {
+      id: "job-schema",
+      error: "unsupported outputSchema dialect",
+      errorStatus: 400,
+      expected: 400,
+    },
+    { id: "job-bad-status", error: "refused before start", errorStatus: 200, expected: 500 },
+  ])(
+    "runs: preserves a typed pre-start refusal and maps errorStatus $errorStatus to $expected",
+    async ({ id, error, errorStatus, expected }) => {
+      const typedFail: DaemonFacadeClient = {
+        async enqueue() {
+          return { id, state: "queued" };
+        },
+        async status() {
+          return {
+            id,
+            state: "failed",
+            error,
+            errorCode: "unsupported_schema_dialect",
+            errorStatus,
+          };
+        },
+        async list() {
+          return [];
+        },
+        async cancel() {
+          return { ok: true };
+        },
+      };
 
-    await withDaemonServer(typedFail, async (base) => {
-      const response = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: startAgentBody(),
+      await withDaemonServer(typedFail, async (base) => {
+        const response = await apiFetch(`${base}/runs`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: startAgentBody(),
+        });
+        expect(response.status).toBe(expected);
+        expect(await response.json()).toMatchObject({
+          code: "unsupported_schema_dialect",
+          message: error,
+          retryable: false,
+          context: { jobId: id, state: "failed" },
+        });
       });
-      expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({
-        code: "unsupported_schema_dialect",
-        message: "unsupported outputSchema dialect",
-        retryable: false,
-        context: { jobId: "job-schema", state: "failed" },
-      });
-    });
-  });
-
-  it("runs: a terminal refusal with an out-of-range errorStatus still fails as 500", async () => {
-    const defectiveWriter: DaemonFacadeClient = {
-      async enqueue() {
-        return { id: "job-bad-status", state: "queued" };
-      },
-      async status() {
-        return {
-          id: "job-bad-status",
-          state: "failed",
-          error: "refused before start",
-          errorCode: "unsupported_schema_dialect",
-          errorStatus: 200,
-        };
-      },
-      async list() {
-        return [];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-
-    await withDaemonServer(defectiveWriter, async (base) => {
-      const response = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: startAgentBody(),
-      });
-      expect(response.status).toBe(500);
-      expect(await response.json()).toMatchObject({
-        code: "unsupported_schema_dialect",
-        retryable: false,
-      });
-    });
-  });
+    },
+  );
 
   it("unboundRunStartResponse: an untyped terminal makes no retryability claim of its own", () => {
     // The wire-level retryable default belongs to the ControlProblem
@@ -1821,11 +1791,18 @@ describe("DaemonControlApiServer", () => {
       });
       expect(png.status).toBe(200);
       expect(png.headers.get("content-type")).toBe("image/png");
-      // Traversal out of <repoRoot>/artifacts is rejected by safeArtifactPath.
-      const esc = await apiFetch(`${base}/runs/run-d1/produced/..%2f..%2fcontext%2ftask.yaml`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(esc.status).toBe(404);
+      const get = (path: string) =>
+        apiFetch(`${base}/runs/run-d1/${path}`, { headers: { authorization: `Bearer ${token}` } });
+      const task = await get("artifacts/context/task.yaml");
+      expect(task.status).toBe(200);
+      expect(await task.text()).toContain("task_id: task-d1");
+      for (const path of [
+        "..%2f..%2fcontext%2ftask.yaml",
+        "..%2fcontext%2ftask.yaml",
+        "a%2f..%2fpreview.png",
+      ]) {
+        expect((await get(`produced/${path}`)).status, path).toBe(404);
+      }
     });
   });
 
@@ -1910,40 +1887,14 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  // QA-038: an isolated-thread run's produced outputs live in its persistent
-  // per-thread worktree (the tree it actually mutated), NOT the mutable live
-  // project. The live project stays untouched until an explicit thread apply, so
-  // reading it attributes pre-existing/future project files to the run and 404s
-  // the file the run created.
-  it("resolveProducedRoot redirects an isolated run to its worktree, never the live project", async () => {
+  it("resolveProducedRoot keeps the project fallback without a resolver and the no-project boundary with one", async () => {
     const liveRoot = "/Users/x/proj";
-    const worktree = "/tmp/does-not-exist-worktree-marker";
     const rec = {
       id: "j",
       state: "succeeded",
       params: { scope: { kind: "project", root: liveRoot }, threadId: "th-iso" },
     };
-    // in_place thread OR non-thread run stays on the live project root.
-    expect(
-      await resolveProducedRoot(rec, async () => ({ mode: "in_place", worktreePath: null })),
-    ).toEqual({ kind: "root", root: liveRoot });
     expect(await resolveProducedRoot(rec)).toEqual({ kind: "root", root: liveRoot });
-    // Isolated with a live worktree dir → that worktree, not the project.
-    expect(
-      await resolveProducedRoot(rec, async () => ({ mode: "isolated", worktreePath: tmpdir() })),
-    ).toEqual({ kind: "root", root: tmpdir() });
-    // Isolated but the worktree was purged (worktree_path nulled) → typed answer.
-    expect(
-      await resolveProducedRoot(rec, async () => ({ mode: "isolated", worktreePath: null })),
-    ).toEqual({
-      kind: "worktree_unavailable",
-      threadId: "th-iso",
-      reason: "worktree_not_retained",
-    });
-    // Isolated but the worktree directory is gone from disk → typed answer.
-    expect(
-      await resolveProducedRoot(rec, async () => ({ mode: "isolated", worktreePath: worktree })),
-    ).toEqual({ kind: "worktree_unavailable", threadId: "th-iso", reason: "worktree_missing" });
     // No-project fence still holds even when a thread resolver is present.
     expect(
       await resolveProducedRoot(
@@ -1951,40 +1902,6 @@ describe("DaemonControlApiServer", () => {
         async () => ({ mode: "isolated", worktreePath: tmpdir() }),
       ),
     ).toEqual({ kind: "no_project" });
-  });
-
-  // QA-038 store-error edge: a run bound to a thread whose workspace lookup
-  // FAILS must NOT fail open back to the live project — that re-attributes the
-  // live project's files to an isolated run. It answers typed authority-
-  // unavailable (503) instead.
-  it("resolveProducedRoot fails CLOSED when the thread workspace lookup throws", async () => {
-    const liveRoot = "/Users/x/proj";
-    const rec = {
-      id: "j",
-      state: "succeeded",
-      params: { scope: { kind: "project", root: liveRoot }, threadId: "th-iso" },
-    };
-    expect(
-      await resolveProducedRoot(rec, async () => {
-        throw new Error("thread store unavailable");
-      }),
-    ).toEqual({
-      kind: "worktree_unavailable",
-      threadId: "th-iso",
-      reason: "authority_unavailable",
-    });
-    // A non-thread run with a throwing resolver is unaffected (no threadId ⇒ the
-    // resolver is never consulted): the live root is still correct.
-    const oneShot = {
-      id: "j2",
-      state: "succeeded",
-      params: { scope: { kind: "project", root: liveRoot } },
-    };
-    expect(
-      await resolveProducedRoot(oneShot, async () => {
-        throw new Error("should not be called");
-      }),
-    ).toEqual({ kind: "root", root: liveRoot });
   });
 
   it("GET /runs/:id/produced for an isolated run serves the worktree and hides live-project files", async () => {
@@ -2125,79 +2042,90 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("GET /runs/:id/produced for an isolated run whose worktree was purged answers a typed 410", async () => {
-    const { daemon, record } = fakeDaemon();
-    const liveRoot = reapMk(join(tmpdir(), "claudexor-iso-purged-"));
-    mkdirSync(join(liveRoot, "artifacts"), { recursive: true });
-    writeFileSync(join(liveRoot, "artifacts", "live-old.md"), "# unrelated live file\n");
-    record.params = {
-      mode: "agent",
-      scope: { kind: "project", root: liveRoot },
-      threadId: "th-gone",
-    };
-    // Purge nulls the thread's worktree_path (the record survives for diagnosis).
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async (id: string) => ({
-        thread: { id, workspace: { mode: "isolated", worktree_path: null } },
-        sessions: [],
-        turns: [],
-      }),
-    };
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        const list = await apiFetch(`${base}/runs/run-d1/produced`, {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(list.status).toBe(410);
-        // The typed answer flows through the standard ControlProblem envelope:
-        // code + human message, with the machine reason/thread in context.
-        expect(await list.json()).toMatchObject({
-          code: "isolated_worktree_unavailable",
-          context: { reason: "worktree_not_retained", thread_id: "th-gone" },
-        });
-        // Fetch must ALSO refuse — never fall back to the live project directory.
-        const fetch = await apiFetch(`${base}/runs/run-d1/produced/live-old.md`, {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(fetch.status).toBe(410);
-      },
-      undefined,
-      services,
-    );
-  });
+  it.each([
+    ["worktree_not_retained", 410, "isolated_worktree_unavailable"],
+    ["worktree_missing", 410, "isolated_worktree_unavailable"],
+    ["authority_unavailable", 503, "thread_authority_unavailable"],
+  ] as const)(
+    "GET /runs/:id/produced refuses both listing and fetch for %s",
+    async (reason, status, code) => {
+      const { daemon, record } = fakeDaemon();
+      const liveRoot = reapMk(join(tmpdir(), "claudexor-iso-purged-"));
+      mkdirSync(join(liveRoot, "artifacts"), { recursive: true });
+      writeFileSync(join(liveRoot, "artifacts", "live-old.md"), "# unrelated live file\n");
+      record.params = {
+        mode: "agent",
+        scope: { kind: "project", root: liveRoot },
+        threadId: "th-gone",
+      };
+      const services: DaemonControlApiOptions["services"] = {
+        threadDetail: async (id: string) => {
+          if (reason === "authority_unavailable") throw new Error("thread store unavailable");
+          const worktree_path = reason === "worktree_missing" ? join(liveRoot, "missing") : null;
+          return {
+            thread: { id, workspace: { mode: "isolated", worktree_path } },
+            sessions: [],
+            turns: [],
+          };
+        },
+      };
+      await withDaemonServer(
+        daemon,
+        async (base) => {
+          for (const path of ["", "/live-old.md"]) {
+            const response = await apiFetch(`${base}/runs/run-d1/produced${path}`, {
+              headers: { authorization: `Bearer ${token}` },
+            });
+            expect(response.status, path).toBe(status);
+            expect(await response.json(), path).toMatchObject({
+              code,
+              context: { reason, thread_id: "th-gone" },
+            });
+          }
+        },
+        undefined,
+        services,
+      );
+    },
+  );
 
-  it("GET /runs/:id/produced for an IN-PLACE thread run keeps the live project root", async () => {
-    const { daemon, record } = fakeDaemon();
-    const liveRoot = reapMk(join(tmpdir(), "claudexor-inplace-live-"));
-    mkdirSync(join(liveRoot, "artifacts"), { recursive: true });
-    writeFileSync(join(liveRoot, "artifacts", "in-place.md"), "# in-place output\n");
-    record.params = {
-      mode: "agent",
-      scope: { kind: "project", root: liveRoot },
-      threadId: "th-live",
-    };
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async (id: string) => ({
-        thread: { id, workspace: { mode: "in_place", worktree_path: null } },
-        sessions: [],
-        turns: [],
-      }),
-    };
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        const list = (await (
-          await apiFetch(`${base}/runs/run-d1/produced`, {
-            headers: { authorization: `Bearer ${token}` },
-          })
-        ).json()) as { artifacts: { path: string }[] };
-        expect(list.artifacts.some((a) => a.path === "in-place.md")).toBe(true);
-      },
-      undefined,
-      services,
-    );
-  });
+  it.each(["in-place", "one-shot"])(
+    "GET /runs/:id/produced serves live output for %s runs",
+    async (kind) => {
+      const { daemon, record } = fakeDaemon();
+      const liveRoot = reapMk(join(tmpdir(), "claudexor-inplace-live-"));
+      mkdirSync(join(liveRoot, "artifacts"), { recursive: true });
+      writeFileSync(join(liveRoot, "artifacts", "in-place.md"), "# in-place output\n");
+      record.params = {
+        mode: "agent",
+        scope: { kind: "project", root: liveRoot },
+        ...(kind === "in-place" ? { threadId: "th-live" } : {}),
+      };
+      const threadDetail = vi.fn(async (id: string) => {
+        if (kind === "one-shot") throw new Error("no thread store");
+        return {
+          thread: { id, workspace: { mode: "in_place", worktree_path: null } },
+          sessions: [],
+          turns: [],
+        };
+      });
+      await withDaemonServer(
+        daemon,
+        async (base) => {
+          const list = (await (
+            await apiFetch(`${base}/runs/run-d1/produced`, {
+              headers: { authorization: `Bearer ${token}` },
+            })
+          ).json()) as { artifacts: { path: string }[] };
+          expect(list.artifacts.some((a) => a.path === "in-place.md")).toBe(true);
+          if (kind === "one-shot") expect(threadDetail).not.toHaveBeenCalled();
+          else expect(threadDetail).toHaveBeenCalledWith("th-live");
+        },
+        undefined,
+        { threadDetail },
+      );
+    },
+  );
 
   it("GET /projects/:id/outputs lists the project's durable outputs, serves files, and blocks traversal", async () => {
     const { daemon } = fakeDaemon();
@@ -2210,6 +2138,10 @@ describe("DaemonControlApiServer", () => {
     );
     // A secret the project root holds OUTSIDE artifacts/ — traversal must never reach it.
     writeFileSync(join(projectRoot, "secret.txt"), "TOP SECRET\n");
+    const secretDir = reapMk(join(tmpdir(), "claudexor-project-secret-"));
+    writeFileSync(join(secretDir, "creds"), "SECRET\n");
+    // A symlink inside artifacts/ pointing OUT of the project must not be served.
+    symlinkSync(secretDir, join(projectRoot, "artifacts", "escape"));
     const now = new Date().toISOString();
     const services: DaemonControlApiOptions["services"] = {
       listProjects: async () => ({
@@ -2233,6 +2165,7 @@ describe("DaemonControlApiServer", () => {
         expect(list.artifacts.some((a) => a.path === "reports/summary.md")).toBe(true);
         // The secret above the artifacts/ dir must NOT be listed.
         expect(list.artifacts.some((a) => a.path.includes("secret.txt"))).toBe(false);
+        expect(list.artifacts.some((a) => a.path.startsWith("escape"))).toBe(false);
 
         const png = await apiFetch(`${base}/projects/prj-out/outputs/logo.png`, {
           headers: { authorization: `Bearer ${token}` },
@@ -2250,6 +2183,7 @@ describe("DaemonControlApiServer", () => {
         // Traversal out of <projectRoot>/artifacts is refused by safeArtifactPath.
         for (const escape of [
           "..%2f..%2fsecret.txt",
+          "escape/creds",
           "..%2fsecret.txt",
           "%2fetc%2fpasswd", // absolute
         ]) {
@@ -2264,43 +2198,6 @@ describe("DaemonControlApiServer", () => {
           headers: { authorization: `Bearer ${token}` },
         });
         expect(unknown.status).toBe(404);
-      },
-      undefined,
-      services,
-    );
-  });
-
-  it("GET /projects/:id/outputs blocks a symlink that escapes the artifacts dir", async () => {
-    const { daemon } = fakeDaemon();
-    const projectRoot = reapMk(join(tmpdir(), "claudexor-project-symlink-"));
-    mkdirSync(join(projectRoot, "artifacts"), { recursive: true });
-    const secretDir = reapMk(join(tmpdir(), "claudexor-project-secret-"));
-    writeFileSync(join(secretDir, "creds"), "SECRET\n");
-    // A symlink inside artifacts/ pointing OUT of the project must not be served.
-    symlinkSync(secretDir, join(projectRoot, "artifacts", "escape"));
-    const now = new Date().toISOString();
-    const services: DaemonControlApiOptions["services"] = {
-      listProjects: async () => ({
-        projects: [
-          { schema_version: 2, id: "prj-sym", root: projectRoot, created_at: now, updated_at: now },
-        ],
-      }),
-    };
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        // The symlink is skipped in the listing (listArtifacts drops symlinks).
-        const list = (await (
-          await apiFetch(`${base}/projects/prj-sym/outputs`, {
-            headers: { authorization: `Bearer ${token}` },
-          })
-        ).json()) as { artifacts: { path: string }[] };
-        expect(list.artifacts.some((a) => a.path.startsWith("escape"))).toBe(false);
-        // Fetching through the symlink is refused.
-        const esc = await apiFetch(`${base}/projects/prj-sym/outputs/escape/creds`, {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(esc.status).toBe(404);
       },
       undefined,
       services,
@@ -2578,9 +2475,11 @@ describe("DaemonControlApiServer", () => {
         const turnBody = (await turn.json()) as { runId: string; turnId: string; threadId: string };
         expect(turnBody.runId).toBe(record.runId);
         expect(turnBody.threadId).toBe("th-1");
+        expect(turnBody.turnId).toBe("tn-1");
         // The enqueued run carries the thread anchors (the engine resolves native resume from them).
         expect(enqueued).toMatchObject({
           threadId: "th-1",
+          turnId: "tn-1",
           mode: "agent",
           scope: { kind: "project", root: repo },
         });
@@ -2601,7 +2500,9 @@ describe("DaemonControlApiServer", () => {
           turns: { prompt: string; state?: string }[];
         };
         expect(detail.thread.headRunId).toBe(record.runId);
-        expect(detail.turns[0]?.prompt).toBe("continue the plan");
+        expect(detail.turns).toMatchObject([
+          { id: "tn-1", runId: record.runId, prompt: "continue the plan" },
+        ]);
       },
       undefined,
       services,
@@ -2696,9 +2597,15 @@ describe("DaemonControlApiServer", () => {
       createdAt: `2026-07-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
       params: { delegatedFromRunId: record.runId },
     })).reverse();
+    appendFileSync(
+      join(record.runDir as string, "final", "telemetry.yaml"),
+      "delegation:\n  requested: true\n  effective: true\n  used: true\n  reason: used\n",
+    );
     const ordinary: DaemonRunRecord = {
       id: "job-thread-followup",
       runId: "run-thread-followup",
+      // Incorrectly counting this continuation must displace a real child.
+      createdAt: "2026-06-30T00:00:00.000Z",
       state: "succeeded",
       params: { parentRunId: record.runId },
     };
@@ -2751,6 +2658,9 @@ describe("DaemonControlApiServer", () => {
         const body = JSON.parse(responseText) as {
           turns: Array<{ run: { delegatedChildRunIds: string[] } | null }>;
         };
+        expect(body.turns[0]?.run).toMatchObject({
+          delegation: { requested: true, effective: true, used: true, reason: "used" },
+        });
         expect(body.turns[0]?.run?.delegatedChildRunIds).toEqual([
           "run-thread-child-0",
           "run-thread-child-1",
@@ -2904,183 +2814,112 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("threads: a lost enqueue answer stays retryable, and retry finds the accepted job instead of a duplicate", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-thread-lost-ack-"));
-    const now = new Date().toISOString();
-    const threadObj: Record<string, unknown> = {
-      schema_version: 2,
-      id: "th-l",
-      created_at: now,
-      updated_at: now,
-      repo: { root: repo, base_ref: "HEAD" },
-      title: "lost answer thread",
-      mode: "agent",
-      workspace: { mode: "in_place", worktree_path: null, base_sha: null },
-      auth_preference: "auto",
-      primary_harness: null,
-      routingGoal: "auto",
-      run_ids: [],
-      head_run_id: null,
-      state: "active",
-    };
-    const turns: Record<string, unknown>[] = [];
-    const jobs: DaemonRunRecord[] = [];
-    const enqueued: unknown[] = [];
-    // The daemon accepted and journaled the job; only its answer was lost on
-    // the socket (the client's typed retryable 503 transport failure).
-    const lostAnswer: DaemonFacadeClient = {
-      async enqueue(params: unknown) {
-        enqueued.push(params);
-        jobs.push({ id: `job-l${enqueued.length}`, state: "queued", params, createdAt: now });
-        throw Object.assign(new Error("daemon RPC unavailable (claudexor.enqueue)"), {
-          code: "daemon_unavailable",
-          status: 503,
-          retryable: true,
-        });
-      },
-      async status(id: string) {
-        const rec = jobs.find((job) => job.id === id);
-        if (!rec) throw new Error(`missing job ${id}`);
-        return rec;
-      },
-      async list() {
-        return [...jobs];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-      createThreadTurn: async (id, prompt, opts) => {
-        const turn = {
-          id: "tn-lost",
-          thread_id: id,
-          run_id: null,
-          parent_run_id: opts.parentRunId ?? null,
-          plan_run_id: opts.planRunId ?? null,
-          kind: "initial",
-          prompt,
-          created_at: now,
-        };
-        turns.push(turn);
-        return turn;
-      },
-      setTurnEnqueueError: (turnId, problem) => {
-        const turn = turns.find((t) => t["id"] === turnId);
-        if (turn && !turn["run_id"]) turn["enqueue_error"] = { ...problem, failed_at: now };
-      },
-    };
-    await withDaemonServer(
-      lostAnswer,
-      async (base) => {
-        const res = await apiFetch(`${base}/threads/th-l/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ prompt: "do work" }),
-        });
-        expect(res.status).toBe(503);
-        const body = (await res.json()) as { code?: string; retryable?: boolean };
-        expect(body.code).toBe("daemon_unavailable");
-        expect(body.retryable).toBe(true);
-        expect((turns[0]?.["enqueue_error"] as { retryable?: boolean }).retryable).toBe(true);
-        // Retry reads the journal by turn: the accepted job is still queued, so it
-        // answers the truth instead of enqueueing the same message twice.
-        const retry = await apiFetch(`${base}/threads/th-l/turns/tn-lost/retry`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(retry.status).toBe(409);
-        const retryBody = (await retry.json()) as { message?: string; error?: string };
-        expect(String(retryBody.message ?? retryBody.error)).toMatch(
-          /already has an active job \(queued\)/,
-        );
-        expect(enqueued).toHaveLength(1);
-      },
-      undefined,
-      services,
-    );
-  });
-
-  it("threads: a turn whose job goes TERMINAL before a run binds is a 500 pre-start failure, never an accepted queued turn", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-thread-terminal-"));
-    const now = new Date().toISOString();
-    const threadObj: Record<string, unknown> = {
-      schema_version: 2,
-      id: "th-t",
-      created_at: now,
-      updated_at: now,
-      repo: { root: repo, base_ref: "HEAD" },
-      title: "terminal thread",
-      mode: "agent",
-      workspace: { mode: "in_place", worktree_path: null, base_sha: null },
-      auth_preference: "auto",
-      primary_harness: null,
-      routingGoal: "auto",
-      run_ids: [],
-      head_run_id: null,
-      state: "active",
-    };
-    const turns: Record<string, unknown>[] = [];
-    // The daemon accepts the job, then the runner refuses PRE-run (trust
-    // gate): the job settles `failed` with an error and NO runId/runDir.
-    const failFast: DaemonFacadeClient = {
-      async enqueue(params: unknown) {
-        void params;
-        return { id: "job-t", state: "queued" };
-      },
-      async status() {
-        return {
-          id: "job-t",
-          state: "failed",
-          error: "access profile 'full' requires allow_full_access: true",
-        };
-      },
-      async list() {
-        return [
-          {
-            id: "job-t",
-            state: "failed",
-            error: "access profile 'full' requires allow_full_access: true",
+  it.each([false, true])(
+    "threads: a lost enqueue answer stays retryable without overwriting an accepted turn (accepted=%s)",
+    async (accepted) => {
+      const root = realpathSync(reapMk(join(tmpdir(), "cx-thread-ack-")));
+      const sql = await sqlFixture(root);
+      try {
+        const { threads, commands, resources } = sql.graph;
+        threads.registerProject({ root, clientId: "test", idempotencyKey: "project" });
+        const { id } = threads.createThread({ repoRoot: root, mode: "agent" });
+        const store = commands.forRequest({ threadId: id });
+        let sends = 0;
+        const daemon: DaemonFacadeClient = {
+          async enqueue(params, options) {
+            sends++;
+            if (accepted)
+              store.accept({
+                id: "job-ack",
+                params,
+                operation: options?.operation,
+                clientId: options!.clientId!,
+                idempotencyKey: options!.idempotencyKey!,
+                idempotencyParams: options?.idempotencyRequest,
+              });
+            throw Object.assign(new Error("daemon RPC unavailable (claudexor.enqueue)"), {
+              code: "daemon_unavailable",
+              status: 503,
+              retryable: true,
+            });
           },
-        ];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-      createThreadTurn: async (id, prompt) => {
-        const turn = { id: "tn-t", thread_id: id, run_id: null, prompt, created_at: now };
-        turns.push(turn);
-        return turn;
-      },
-    };
-    await withDaemonServer(
-      failFast,
-      async (base) => {
-        const res = await apiFetch(`${base}/threads/th-t/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ prompt: "risky work" }),
-        });
-        // Mirrors POST /runs' terminal handling: a pre-start failure is 500
-        // (the daemon hook persists the refusal on the turn), NOT a 202 that
-        // the client would render as an accepted queued turn.
-        expect(res.status).toBe(500);
-        const body = (await res.json()) as {
-          message: string;
-          context: { turnId: string; state: string };
+          async findAccepted(params, options) {
+            return store.find({
+              params,
+              operation: options.operation,
+              clientId: options.clientId!,
+              idempotencyKey: options.idempotencyKey,
+              idempotencyParams: options.idempotencyRequest,
+            });
+          },
+          async status(jobId) {
+            return store.get(jobId)!;
+          },
+          async list(query) {
+            return commands.queries.select(query);
+          },
+          async cancel() {
+            throw new Error("unexpected cancel");
+          },
         };
-        expect(body.context.turnId).toBe("tn-t");
-        expect(body.context.state).toBe("failed");
-        expect(body.message).toContain("allow_full_access");
-      },
-      undefined,
-      services,
-    );
-  });
+        await withDaemonServer(
+          daemon,
+          async (base) => {
+            const url = `${base}/threads/${id}/turns`;
+            const post = (path: string, key: string, body: unknown) =>
+              apiFetch(path, {
+                method: "POST",
+                headers: { authorization: `Bearer ${token}`, "Idempotency-Key": key },
+                body: JSON.stringify(body),
+              });
+            const create = () => post(url, "create", { prompt: "do work" });
+            const response = await create();
+            expect(response.status).toBe(503);
+            expect(await response.json()).toMatchObject({
+              code: "daemon_unavailable",
+              retryable: true,
+            });
+            const turns = threads.turnsFor(id);
+            expect(turns).toHaveLength(1);
+            const turn = turns[0]!;
+            if (accepted) {
+              expect(turn.enqueue_error).toBeNull();
+              expect(sql.records()).toMatchObject([
+                { id: "job-ack", state: "queued", params: { turnId: turn.id } },
+              ]);
+              const again = await create();
+              expect(again.status).toBe(202);
+              expect(await again.json()).toMatchObject({
+                turnId: turn.id,
+                jobId: "job-ack",
+                threadId: id,
+                state: "queued",
+              });
+            } else {
+              expect(turn.enqueue_error).toMatchObject({
+                code: "daemon_unavailable",
+                retryable: true,
+              });
+              expect(sql.records()).toEqual([]);
+            }
+            const retry = await post(`${url}/${turn.id}/retry`, "retry", {});
+            expect(retry.status).toBe(409);
+            expect(await retry.json()).toMatchObject({
+              message: expect.stringContaining(
+                accepted ? "no recorded refusal" : "send a new message",
+              ),
+            });
+            expect(sends).toBe(1);
+            expect(threads.turnsFor(id)).toEqual(turns);
+          },
+          0,
+          threadTurnServices(threads, resources),
+        );
+      } finally {
+        await sql.close();
+      }
+    },
+  );
 
   it("threads: same-key replay cannot re-admit an orphan after a newer turn", async () => {
     const repo = reapMk(join(tmpdir(), "claudexor-thread-stale-idem-"));
@@ -3173,76 +3012,6 @@ describe("DaemonControlApiServer", () => {
         });
         expect(creates).toBe(1);
         expect(enqueues).toBe(1);
-      },
-      undefined,
-      services,
-    );
-  });
-
-  it("threads: a typed pre-start refusal (trust) is a 4xx with the code, not a retryable 500 (W24)", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-thread-typed-"));
-    const now = new Date().toISOString();
-    const threadObj: Record<string, unknown> = {
-      schema_version: 2,
-      id: "th-typed",
-      created_at: now,
-      updated_at: now,
-      repo: { root: repo, base_ref: "HEAD" },
-      title: "typed refusal thread",
-      mode: "agent",
-      workspace: { mode: "in_place", worktree_path: null, base_sha: null },
-      auth_preference: "auto",
-      primary_harness: null,
-      routingGoal: "auto",
-      run_ids: [],
-      head_run_id: null,
-      state: "active",
-    };
-    const turns: Record<string, unknown>[] = [];
-    // The run fails PRE-start with a TYPED code (the daemon captures the trust
-    // gate's throw into JobRecord.errorCode).
-    const typedFail: DaemonFacadeClient = {
-      async enqueue() {
-        return { id: "job-typed", state: "queued" };
-      },
-      async status() {
-        return {
-          id: "job-typed",
-          state: "failed",
-          error: "access profile 'full' requires allow_full_access: true",
-          errorCode: "trust_full_access_required",
-        };
-      },
-      async list() {
-        return [{ id: "job-typed", state: "failed", errorCode: "trust_full_access_required" }];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-      createThreadTurn: async (id, prompt) => {
-        const turn = { id: "tn-typed", thread_id: id, run_id: null, prompt, created_at: now };
-        turns.push(turn);
-        return turn;
-      },
-    };
-    await withDaemonServer(
-      typedFail,
-      async (base) => {
-        const res = await apiFetch(`${base}/threads/th-typed/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ prompt: "risky work" }),
-        });
-        // trust_full_access_required needs a one-time grant → 403, NOT 500.
-        expect(res.status).toBe(403);
-        const raw = await res.text();
-        // The typed code rides the response so the inline card keys its remedy
-        // on the CODE (never substring-matching the human message).
-        expect(raw).toContain("trust_full_access_required");
-        expect(raw).toContain("tn-typed");
       },
       undefined,
       services,
@@ -3345,118 +3114,129 @@ describe("DaemonControlApiServer", () => {
         const refusal = (await retry.json()) as { code?: string; requiredActions?: string[] };
         expect(refusal.code).toBe("run_deadline_replay_refused");
         expect(refusal.requiredActions?.[0]).toContain("POST /v2/threads/th-dl/turns");
+        expect(refusal.requiredActions?.[0]).toContain("new idempotency key");
       },
       undefined,
       services,
     );
   });
 
-  it("threads: a retry of a turn whose job held a deadline and failed its preparation non-retryably resolves that job first and is refused typed", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-thread-prep-deadline-"));
-    const now = new Date().toISOString();
-    const threadObj: Record<string, unknown> = {
-      schema_version: 2,
-      id: "th-pd",
-      created_at: now,
-      updated_at: now,
-      repo: { root: repo, base_ref: "HEAD" },
-      title: "preparation thread",
-      mode: "agent",
-      workspace: { mode: "isolated", worktree_path: null, base_sha: null },
-      auth_preference: "auto",
-      primary_harness: null,
-      routingGoal: "auto",
-      run_ids: [],
-      head_run_id: null,
-      state: "active",
-    };
-    // A non-retryable preparation refusal is recorded on the turn, yet its job exists.
-    const turns: Record<string, unknown>[] = [
-      {
-        id: "tn-pd",
-        thread_id: "th-pd",
-        run_id: null,
-        prompt: "remote work",
+  it.each(["isolated", "in_place"])(
+    "threads: resolves a non-retryable turn's job before refusing replay (%s)",
+    async (mode) => {
+      const repo = reapMk(join(tmpdir(), "claudexor-thread-prep-deadline-"));
+      const now = new Date().toISOString();
+      const threadObj: Record<string, unknown> = {
+        schema_version: 2,
+        id: "th-pd",
         created_at: now,
-        enqueue_error: {
-          message: "the isolated worktree could not be prepared",
-          code: "isolated_worktree_unavailable",
-          retryable: false,
-          required_actions: [],
-          context: {},
+        updated_at: now,
+        repo: { root: repo, base_ref: "HEAD" },
+        title: "preparation thread",
+        mode: "agent",
+        workspace: { mode: mode, worktree_path: null, base_sha: null },
+        auth_preference: "auto",
+        primary_harness: null,
+        routingGoal: "auto",
+        run_ids: [],
+        head_run_id: null,
+        state: "active",
+      };
+      // A non-retryable preparation refusal is recorded on the turn, yet its job exists.
+      const turns: Record<string, unknown>[] = [
+        {
+          id: "tn-pd",
+          thread_id: "th-pd",
+          run_id: null,
+          prompt: "remote work",
+          created_at: now,
+          enqueue_error:
+            mode === "isolated"
+              ? {
+                  message: "the isolated worktree could not be prepared",
+                  code: "isolated_worktree_unavailable",
+                  retryable: false,
+                  required_actions: [],
+                  context: {},
+                }
+              : { message: "daemon socket is gone", code: null, retryable: false, failed_at: now },
         },
-      },
-    ];
-    const at = new Date(Date.now() + 600_000).toISOString();
-    let jobs: Record<string, unknown>[] = [
-      {
-        id: "job-pd",
-        state: "cancelled",
-        params: { deadline: { at }, turnId: "tn-pd" },
-        error: "the isolated worktree could not be prepared",
-        errorCode: "isolated_worktree_unavailable",
-        errorStatus: 409,
-        errorRetryable: false,
-      },
-    ];
-    let enqueued = 0;
-    const daemon: DaemonFacadeClient = {
-      async enqueue() {
-        enqueued += 1;
-        return { id: "job-again", state: "queued" };
-      },
-      async status() {
-        return jobs[0] as never;
-      },
-      async list() {
-        return jobs as never;
-      },
-      async cancel() {
-        return { ok: true };
-      },
-      async runDeadline() {
-        return {
-          at,
-          revision: 0,
-          serverNow: now,
-          state: "closed",
-          stopGraceSec: 15,
-          inheritedFrom: null,
-          successorOf: null,
-          enforcement: null,
-        } as never;
-      },
-    };
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-    };
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        const retry = (key: string) =>
-          apiFetch(`${base}/threads/th-pd/turns/tn-pd/retry`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${token}`, "Idempotency-Key": key },
-            body: "{}",
-          });
-        const refused = await retry("pd-retry");
-        expect(refused.status).toBe(409);
-        const body = (await refused.json()) as { code?: string; requiredActions?: string[] };
-        expect(body.code).toBe("run_deadline_replay_refused");
-        expect(body.requiredActions?.[0]).toContain("POST /v2/threads/th-pd/turns");
-        // Without a job the earlier refusal stands: nothing to replay.
-        jobs = [];
-        const none = await retry("pd-retry-2");
-        expect(none.status).toBe(409);
-        const plain = (await none.json()) as { code?: string; error?: string; message?: string };
-        expect(plain.code).not.toBe("run_deadline_replay_refused");
-        expect(JSON.stringify(plain)).toContain("has no recorded enqueue attempt to replay");
-        expect(enqueued, "nothing was enqueued again").toBe(0);
-      },
-      undefined,
-      services,
-    );
-  });
+      ];
+      const at = new Date(Date.now() + 600_000).toISOString();
+      let jobs: Record<string, unknown>[] = [
+        {
+          id: "job-pd",
+          state: "cancelled",
+          params: { deadline: { at }, turnId: "tn-pd" },
+          error: "the isolated worktree could not be prepared",
+          errorCode: "isolated_worktree_unavailable",
+          errorStatus: 409,
+          errorRetryable: false,
+        },
+      ];
+      const list = vi.fn(async () => jobs as never);
+      let enqueued = 0;
+      const daemon: DaemonFacadeClient = {
+        async enqueue() {
+          enqueued += 1;
+          return { id: "job-again", state: "queued" };
+        },
+        async status() {
+          return jobs[0] as never;
+        },
+        list,
+        async cancel() {
+          return { ok: true };
+        },
+        async runDeadline() {
+          return {
+            at,
+            revision: 0,
+            serverNow: now,
+            state: "closed",
+            stopGraceSec: 15,
+            inheritedFrom: null,
+            successorOf: null,
+            enforcement: null,
+          } as never;
+        },
+      };
+      const services: DaemonControlApiOptions["services"] = {
+        threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
+      };
+      await withDaemonServer(
+        daemon,
+        async (base) => {
+          const retry = (key: string) =>
+            apiFetch(`${base}/threads/th-pd/turns/tn-pd/retry`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${token}`, "Idempotency-Key": key },
+              body: "{}",
+            });
+          if (mode === "isolated") {
+            const refused = await retry("pd-retry");
+            expect(refused.status).toBe(409);
+            const body = (await refused.json()) as { code?: string; requiredActions?: string[] };
+            expect(body.code).toBe("run_deadline_replay_refused");
+            expect(body.requiredActions?.[0]).toContain("POST /v2/threads/th-pd/turns");
+
+            list.mockClear();
+          }
+          jobs = [];
+          const none = await retry("pd-retry-2");
+          expect(none.status).toBe(409);
+          const plain = (await none.json()) as { code?: string; error?: string; message?: string };
+          expect(plain.code).not.toBe("run_deadline_replay_refused");
+          expect(plain.message).toContain("has no recorded enqueue attempt to replay");
+          expect(plain.message).toContain("send a new message");
+          expect(list).toHaveBeenCalledTimes(1);
+          expect(enqueued, "nothing was enqueued again").toBe(0);
+        },
+        undefined,
+        services,
+      );
+    },
+  );
 
   it("threads: refusal status is born at the throw — persisted errorStatus wins, a bare errno code stays 500 (W24)", async () => {
     const repo = reapMk(join(tmpdir(), "claudexor-thread-status-"));
@@ -3477,14 +3257,14 @@ describe("DaemonControlApiServer", () => {
       head_run_id: null,
       state: "active",
     };
+    const trust = "access profile 'full' requires allow_full_access: true";
     const cases = [
-      // A typed 503 (journal recovery) persisted from the throw is served
-      // verbatim — retryable infra, never a client-actionable 400.
       { errorCode: "journal_recovery_required", errorStatus: 503, expected: 503 },
-      // A bare errno-style code without a typed status proves nothing: infra 500.
-      { errorCode: "ENOENT", errorStatus: undefined, expected: 500 },
+      { errorCode: "ENOENT", expected: 500 },
+      { errorCode: "trust_full_access_required", error: trust, expected: 403 },
+      { error: trust, expected: 500 },
     ];
-    for (const { errorCode, errorStatus, expected } of cases) {
+    for (const { errorCode, errorStatus, error = "pre-start failure", expected } of cases) {
       const turns: Record<string, unknown>[] = [];
       const daemon: DaemonFacadeClient = {
         async enqueue() {
@@ -3494,8 +3274,8 @@ describe("DaemonControlApiServer", () => {
           return {
             id: "job-st",
             state: "failed",
-            error: "pre-start failure",
-            errorCode,
+            error,
+            ...(errorCode ? { errorCode } : {}),
             ...(errorStatus !== undefined ? { errorStatus } : {}),
           };
         },
@@ -3523,6 +3303,11 @@ describe("DaemonControlApiServer", () => {
             body: JSON.stringify({ prompt: "any work" }),
           });
           expect(res.status).toBe(expected);
+          expect(await res.json()).toMatchObject({
+            message: error,
+            context: { turnId: "tn-st", state: "failed" },
+            ...(errorCode ? { code: errorCode } : {}),
+          });
         },
         undefined,
         services,
@@ -3627,75 +3412,6 @@ describe("DaemonControlApiServer", () => {
           required_actions: ["Choose a browser-capable route"],
           context: { capability: "browser" },
         });
-      },
-      undefined,
-      services,
-    );
-  });
-
-  it("threads: retry of a retryable:false refusal with no recorded job 409s as before (the job lookup comes first: a refusal on the turn does not prove that no job exists)", async () => {
-    const repo = reapMk(join(tmpdir(), "claudexor-thread-norep-"));
-    const now = new Date().toISOString();
-    const threadObj: Record<string, unknown> = {
-      schema_version: 2,
-      id: "th-n",
-      created_at: now,
-      updated_at: now,
-      repo: { root: repo, base_ref: "HEAD" },
-      title: "non-replayable thread",
-      mode: "agent",
-      workspace: { mode: "in_place", worktree_path: null, base_sha: null },
-      auth_preference: "auto",
-      primary_harness: null,
-      routingGoal: "auto",
-      run_ids: [],
-      head_run_id: null,
-      state: "active",
-    };
-    const turns: Record<string, unknown>[] = [
-      {
-        id: "tn-norep",
-        thread_id: "th-n",
-        run_id: null,
-        prompt: "never enqueued",
-        enqueue_error: {
-          message: "daemon socket is gone",
-          code: null,
-          retryable: false,
-          failed_at: now,
-        },
-        created_at: now,
-      },
-    ];
-    let listCalls = 0;
-    const daemon: DaemonFacadeClient = {
-      async enqueue() {
-        throw new Error("must not be called");
-      },
-      async status() {
-        throw new Error("missing");
-      },
-      async list() {
-        listCalls += 1;
-        return [];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-    };
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        const res = await apiFetch(`${base}/threads/th-n/turns/tn-norep/retry`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(res.status).toBe(409);
-        expect(((await res.json()) as { message: string }).message).toContain("send a new message");
-        expect(listCalls).toBe(1); // one lookup found no job to replay
       },
       undefined,
       services,
@@ -3855,7 +3571,11 @@ describe("DaemonControlApiServer", () => {
         // turn (retry repairs the conversation TAIL only — re-running an old
         // turn would silently reorder lineage the thread already moved past).
         expect((await retry("tn-nope")).status).toBe(404);
-        expect((await retry("tn-bound")).status).toBe(409);
+        const bound = await retry("tn-bound");
+        expect(bound.status).toBe(409);
+        expect(await bound.json()).toMatchObject({
+          message: expect.stringContaining("already has a run"),
+        });
         const older = await retry("tn-old-refused");
         expect(older.status).toBe(409);
         expect(((await older.json()) as { message: string }).message).toContain("not the latest");
@@ -3890,7 +3610,11 @@ describe("DaemonControlApiServer", () => {
         expect(body.threadId).toBe("th-x");
         expect(enqueued).toEqual([refusedParams]);
         // After the run bound, a new retry is refused (turn has a run now).
-        expect((await retry("tn-1")).status).toBe(409);
+        const rebound = await retry("tn-1");
+        expect(rebound.status).toBe(409);
+        expect(await rebound.json()).toMatchObject({
+          message: expect.stringContaining("already has a run"),
+        });
         // A LATEST runless turn with NO recorded refusal (the queued-bind
         // window) is not retryable either — its job may still be starting.
         turns.push({
@@ -3908,6 +3632,27 @@ describe("DaemonControlApiServer", () => {
         expect(((await pending.json()) as { message: string }).message).toContain(
           "no recorded refusal",
         );
+        // A previous refusal can remain visible while its replacement job is active.
+        turns.at(-1)!["enqueue_error"] = {
+          message: "daemon RPC unavailable",
+          code: "daemon_unavailable",
+          retryable: true,
+          failed_at: now,
+        };
+        for (const state of ["queued", "running"] as const) {
+          jobs.set("job-active", {
+            id: "job-active",
+            state,
+            params: { turnId: "tn-queued" },
+            createdAt: now,
+          });
+          const active = await retry("tn-queued");
+          expect(active.status).toBe(409);
+          expect(await active.json()).toMatchObject({
+            message: expect.stringContaining(`already has an active job (${state})`),
+          });
+        }
+        expect(replayAttempts).toBe(3);
       },
       undefined,
       services,
@@ -3964,282 +3709,114 @@ describe("DaemonControlApiServer", () => {
       };
     }
 
-    it("a not-ready implement creates a durable, idempotent turn carrying the typed refusal", async () => {
-      const repo = reapMk(join(tmpdir(), "claudexor-plan-thread-"));
-      const planRunDir = makePlanRunDir();
-      const now = new Date().toISOString();
-      const threadObj = planThread(repo, "run-plan");
-      const turns: Record<string, unknown>[] = [];
-      const refusalMsg =
-        "plan run-plan is not ready: 1 open question(s) — answer them and create a NEW Implement turn against the latest plan, or pass overridePlanReadiness:true";
-      // Job registry: the completed PLAN run (so readRunArtifactText/resolve can
-      // find final/plan.md) plus the implement job the runner refuses pre-start.
-      const jobs = new Map<string, DaemonRunRecord>([
-        ["job-plan", { id: "job-plan", state: "succeeded", runId: "run-plan", runDir: planRunDir }],
-      ]);
-      // createThreadTurn is idempotent by key (the daemon ThreadStore contract).
-      const turnByKey = new Map<string, Record<string, unknown>>();
-      let createTurnCalls = 0;
-      // enqueue is idempotent by key: a repeat returns the same recorded job.
-      const jobByKey = new Map<string, { id: string; state: string }>();
-      const planDaemon: DaemonFacadeClient = {
-        async enqueue(params: unknown, options) {
-          const key = options?.idempotencyKey ?? "";
-          const existing = jobByKey.get(key);
-          if (existing) return existing;
-          const turnId = (params as { turnId?: string }).turnId;
-          // The runner refuses pre-start (open questions, no override): the job
-          // settles terminal with a TYPED code and NO run bound.
-          jobs.set("job-impl", {
-            id: "job-impl",
-            state: "failed",
-            error: refusalMsg,
-            errorCode: "plan_not_ready",
-            errorStatus: 409,
-            // Round-2 #4: the runner's typed throw declares retryable=false; the
-            // daemon carries it onto the record and into the refused-turn record.
-            errorRetryable: false,
-            errorRequiredActions: ["Answer the open plan question"],
-            errorContext: { planRunId: "run-plan" },
-            params,
-            createdAt: now,
-          });
-          void turnId;
-          const job = { id: "job-impl", state: "queued" };
-          jobByKey.set(key, job);
-          return job;
-        },
-        async status(id: string) {
-          const rec = jobs.get(id);
-          if (!rec) throw new Error(`missing job ${id}`);
-          // The daemon's own finally-hook persists the pre-start refusal on the
-          // turn (onTurnEnqueueFailed -> setTurnEnqueueError). plan_not_ready is
-          // retryable=false (round-2 #4): the frozen planRef would replay the
-          // same open questions, so retry can never repair it — the remediation
-          // is a NEW Implement turn against the latest plan.
-          if (id === "job-impl" && rec.state === "failed" && rec.errorCode === "plan_not_ready") {
-            const turnId = (rec.params as { turnId?: string }).turnId;
-            const turn = turns.find((t) => t["id"] === turnId);
-            if (turn && !turn["run_id"] && !turn["enqueue_error"]) {
-              turn["enqueue_error"] = {
-                message: rec.error,
-                code: "plan_not_ready",
-                retryable: rec.errorRetryable ?? true,
-                required_actions: rec.errorRequiredActions ?? [],
-                context: rec.errorContext ?? {},
-                failed_at: now,
-              };
+    it("an open question blocks Implement once, retaining the same SQL turn across create replay and retry", async () => {
+      const root = realpathSync(reapMk(join(tmpdir(), "cx-plan-")));
+      const planDir = makePlanRunDir();
+      const runId = "run-plan";
+      const engine: StartLookupEngine = await startLookupEngine({
+        root,
+        runner: async (input, ctx) => {
+          const { turnId, planRef } = input as {
+            turnId: string;
+            planRef?: { runId: string; path: string };
+          };
+          if (planRef) {
+            try {
+              assertPlanImplementReady(planRef.runId, planRef.path);
+            } catch (error) {
+              // Carry an extended producer's repair advice alongside the real readiness error.
+              throw Object.assign(error as Error, {
+                requiredActions: ["Answer the open plan question"],
+                context: { planRunId: planRef.runId },
+              });
             }
+            throw new Error("unexpectedly ready");
           }
-          return rec;
+          ctx.onRunStart({ runId, taskId: "task-plan", runDir: planDir });
+          engine.sql.graph.threads.bindTurnRun(turnId, runId);
+          return { lifecycle: "succeeded" };
         },
-        async list() {
-          return [...jobs.values()];
-        },
-        async cancel() {
-          return { ok: true };
-        },
-      };
-      const services: DaemonControlApiOptions["services"] = {
-        threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-        createThreadTurn: async (id, prompt, opts) => {
-          const key = opts.idempotency?.key ?? "";
-          const prior = turnByKey.get(key);
-          if (prior) return prior;
-          createTurnCalls += 1;
-          const turn: Record<string, unknown> = {
-            id: "tn-impl",
-            thread_id: id,
-            run_id: null,
-            parent_run_id: opts.parentRunId ?? null,
-            plan_run_id: opts.planRunId ?? null,
-            plan_hash: opts.planHash ?? null,
-            plan_readiness_overridden: opts.planOverridden === true,
-            kind: "followup",
-            prompt,
-            created_at: now,
-          };
-          turns.push(turn);
-          turnByKey.set(key, turn);
-          return turn;
-        },
-      };
-      await withDaemonServer(
-        planDaemon,
-        async (base) => {
-          const idem = `plan-impl-${crypto.randomUUID()}`;
-          const post = () =>
-            apiFetch(`${base}/threads/th-plan/turns`, {
-              method: "POST",
-              headers: { authorization: `Bearer ${token}`, "Idempotency-Key": idem },
-              body: JSON.stringify({ prompt: "Implement this plan.", planRunId: "run-plan" }),
-            });
-          const res = await post();
-          // The refusal is honest: 409 with the TYPED code AND durable handles
-          // (turnId + threadId), so a reloading/other client can recover it.
-          expect(res.status).toBe(409);
-          const body = (await res.json()) as {
-            code?: string;
-            requiredActions?: string[];
-            context?: { turnId?: string; threadId?: string; planRunId?: string };
-          };
-          expect(body.code).toBe("plan_not_ready");
-          expect(body.context?.turnId).toBe("tn-impl");
-          expect(body.context?.threadId).toBe("th-plan");
-          expect(body.context?.planRunId).toBe("run-plan");
-          expect(body.requiredActions).toEqual(["Answer the open plan question"]);
-          // The turn is DURABLE: a thread reload projects it with the typed
-          // enqueueError (never an eternally-empty bubble). head/run_ids are
-          // unchanged — no run started.
-          const detail = (await (
-            await apiFetch(`${base}/threads/th-plan`, {
-              headers: { authorization: `Bearer ${token}` },
-            })
-          ).json()) as {
-            thread: { headRunId: string | null; runIds?: string[] };
-            turns: {
-              id: string;
-              runId: string | null;
-              planRunId: string | null;
-              enqueueError: {
-                code: string | null;
-                retryable: boolean;
-                requiredActions: string[];
-                context: { planRunId?: string };
-              } | null;
-            }[];
-          };
-          const durable = detail.turns.find((t) => t.id === "tn-impl");
-          expect(durable?.runId).toBeNull();
-          expect(durable?.planRunId).toBe("run-plan");
-          expect(durable?.enqueueError?.code).toBe("plan_not_ready");
-          // Round-2 #4: the refusal is NOT retryable — the frozen plan keeps its
-          // open questions, so Exact Retry could never make it ready.
-          expect(durable?.enqueueError?.retryable).toBe(false);
-          expect(durable?.enqueueError?.requiredActions).toEqual(["Answer the open plan question"]);
-          expect(durable?.enqueueError?.context.planRunId).toBe("run-plan");
-          expect(detail.thread.headRunId).toBe("run-plan"); // unchanged (plan run)
-
-          // Idempotent: the SAME key returns the SAME durable turn and creates
-          // no second turn.
-          const again = await post();
-          expect(again.status).toBe(409);
-          expect(((await again.json()) as { context?: { turnId?: string } }).context?.turnId).toBe(
-            "tn-impl",
-          );
-          expect(createTurnCalls).toBe(1);
-        },
-        undefined,
-        services,
-      );
-    });
-
-    it("retry of a plan_not_ready refusal is REFUSED as non-retryable (round-2 #4): answer + new turn, never a verbatim replay", async () => {
-      const repo = reapMk(join(tmpdir(), "claudexor-plan-retry-"));
-      const planRunDir = makePlanRunDir();
-      const now = new Date().toISOString();
-      const threadObj = planThread(repo, "run-plan");
-      const implParams = {
-        prompt: "Implement the approved plan of this thread",
-        mode: "agent",
-        scope: { kind: "project", root: repo, context: "auto" },
-        planRunId: "run-plan",
-        turnId: "tn-impl",
-      };
-      // Pre-seed the durable refused turn (as the not-ready implement left it):
-      // enqueue_error.retryable is FALSE. Exact Retry replays the recorded
-      // params VERBATIM with the planRef frozen to the ORIGINAL plan (INV-081),
-      // whose questions.json still has the open question — so a retry could
-      // never become ready. The remediation is a NEW Implement turn against the
-      // latest plan, so the retry endpoint must refuse immediately.
-      const turns: Record<string, unknown>[] = [
-        {
-          id: "tn-impl",
-          thread_id: "th-plan",
-          run_id: null,
-          parent_run_id: "run-plan",
-          plan_run_id: "run-plan",
-          plan_readiness_overridden: false,
-          kind: "followup",
-          prompt: "Implement the approved plan of this thread",
-          enqueue_error: {
-            message: "plan run-plan is not ready: 1 open question(s)",
+      });
+      try {
+        const { threads } = engine.sql.graph;
+        threads.registerProject({ root, idempotencyKey: "project", clientId: "test" });
+        const { id: threadId } = threads.createThread({ mode: "agent", repoRoot: root });
+        const path = `/threads/${threadId}/turns`;
+        const plan = await engine.post(path, { mode: "plan", prompt: "Plan the change" }, "plan");
+        expect(plan).toMatchObject({ status: 200, body: { runId } });
+        await vi.waitFor(
+          async () =>
+            expect((await engine.client.status(plan.body["jobId"])).state).toBe("succeeded"),
+          { timeout: 10_000, interval: 20 },
+        );
+        const request = { prompt: "Implement this plan.", planRunId: runId };
+        const enqueue = vi.spyOn(engine.client, "enqueue");
+        const create = () => engine.post(path, request, "implement");
+        const refused = await create();
+        expect(refused).toMatchObject({
+          status: 409,
+          body: {
             code: "plan_not_ready",
             retryable: false,
-            failed_at: now,
+            requiredActions: ["Answer the open plan question"],
+            context: { threadId, planRunId: runId },
           },
-          created_at: now,
-        },
-      ];
-      const jobs = new Map<string, DaemonRunRecord>([
-        ["job-plan", { id: "job-plan", state: "succeeded", runId: "run-plan", runDir: planRunDir }],
-        [
-          "job-impl",
+        });
+        const { turnId, jobId } = refused.body["context"];
+        const saved = threads.turnsFor(threadId);
+        expect(saved).toMatchObject([
+          { run_id: runId },
           {
-            id: "job-impl",
-            state: "failed",
-            error: "plan run-plan is not ready: 1 open question(s)",
-            errorCode: "plan_not_ready",
-            errorStatus: 409,
-            errorRetryable: false,
-            params: implParams,
-            createdAt: now,
+            id: turnId,
+            run_id: null,
+            plan_run_id: runId,
+            plan_hash: sha256("# Plan\n\nDo the thing.\n").replace(/^sha256:/, ""),
+            enqueue_error: { code: "plan_not_ready", retryable: false },
           },
-        ],
-      ]);
-      const enqueued: unknown[] = [];
-      const retryDaemon: DaemonFacadeClient = {
-        // A non-retryable refusal must be rejected BEFORE any enqueue/registry
-        // replay — nothing may be re-run.
-        async enqueue(params: unknown) {
-          enqueued.push(params);
-          throw new Error("enqueue must not be called for a non-retryable refusal");
-        },
-        async status(id: string) {
-          const rec = jobs.get(id);
-          if (!rec) throw new Error(`missing job ${id}`);
-          return rec;
-        },
-        async list() {
-          return [...jobs.values()];
-        },
-        async cancel() {
-          return { ok: true };
-        },
-      };
-      const services: DaemonControlApiOptions["services"] = {
-        threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-        setTurnEnqueueError: (turnId, problem) => {
-          const turn = turns.find((t) => t["id"] === turnId);
-          if (turn && !turn["run_id"]) turn["enqueue_error"] = { ...problem, failed_at: now };
-        },
-      };
-      await withDaemonServer(
-        retryDaemon,
-        async (base) => {
-          const res = await apiFetch(`${base}/threads/th-plan/turns/tn-impl/retry`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${token}` },
-          });
-          expect(res.status).toBe(409);
-          const body = (await res.json()) as {
-            code?: string;
-            message?: string;
-            retryable?: boolean;
-          };
-          expect(body.message).toMatch(/no recorded enqueue attempt to replay|send a new message/i);
-          expect(body.retryable).toBe(false);
-          // Nothing was replayed and the refused turn is untouched.
-          expect(enqueued).toEqual([]);
-          const turn = turns.find((t) => t["id"] === "tn-impl");
-          expect(turn?.["run_id"]).toBeNull();
-          expect((turn?.["enqueue_error"] as { retryable?: boolean } | null)?.retryable).toBe(
-            false,
-          );
-        },
-        undefined,
-        services,
-      );
+        ]);
+        const detail = await engine.get(`/threads/${threadId}`);
+        expect(detail).toMatchObject({
+          status: 200,
+          body: {
+            thread: { headRunId: runId, runIds: [runId] },
+            turns: [
+              { runId },
+              {
+                id: turnId,
+                runId: null,
+                planRunId: runId,
+                enqueueError: {
+                  code: "plan_not_ready",
+                  retryable: false,
+                  requiredActions: ["Answer the open plan question"],
+                  context: { planRunId: runId },
+                },
+              },
+            ],
+          },
+        });
+        expect(await engine.lookupTurn(threadId, request, "implement")).toMatchObject({
+          status: 200,
+          body: {
+            status: "found",
+            handle: { jobId, turnId, threadId, state: "failed", runId: null },
+          },
+        });
+        expect(await create()).toEqual(refused);
+        const retry = await engine.post(`${path}/${turnId}/retry`, {}, "retry");
+        expect(retry).toMatchObject({
+          status: 409,
+          body: { retryable: false, message: expect.stringContaining("send a new message") },
+        });
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(engine.sql.records()).toMatchObject([
+          { runId },
+          { id: jobId, state: "failed", params: { turnId } },
+        ]);
+        expect(threads.turnsFor(threadId)).toEqual(saved);
+      } finally {
+        await engine.close();
+      }
     });
 
     it("the explicit plan_readiness_overridden implement path is unchanged (creates a normal run, no refusal)", async () => {
@@ -4443,7 +4020,7 @@ describe("DaemonControlApiServer", () => {
     const { daemon, record } = fakeDaemon();
     const repo = reapMk(join(tmpdir(), "claudexor-thread-pool-"));
     const now = new Date().toISOString();
-    let enqueued: Record<string, unknown> | undefined;
+    const enqueued: Record<string, unknown>[] = [];
     let patched: { primaryHarness?: string | null; eligibleHarnesses?: string[] } | undefined;
     const threadObj: Record<string, unknown> = {
       schema_version: 2,
@@ -4467,7 +4044,7 @@ describe("DaemonControlApiServer", () => {
     const wrapped: DaemonFacadeClient = {
       ...daemon,
       async enqueue(params: unknown) {
-        enqueued = params as Record<string, unknown>;
+        enqueued.push(params as Record<string, unknown>);
         const job = await daemon.enqueue(params);
         const turnId = (params as { turnId?: string }).turnId;
         if (turnId) {
@@ -4501,30 +4078,32 @@ describe("DaemonControlApiServer", () => {
         if (patch.primaryHarness !== undefined) threadObj["primary_harness"] = patch.primaryHarness;
         if (patch.eligibleHarnesses !== undefined)
           threadObj["eligible_harnesses"] = patch.eligibleHarnesses;
+        if (patch.access !== undefined) threadObj["access"] = patch.access;
         return threadObj;
       },
     };
     await withDaemonServer(
       wrapped,
       async (base) => {
-        // 1) No routing in the body -> inherit thread sticky primary + pool.
-        await apiFetch(`${base}/threads/th-9/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ prompt: "go" }),
-        });
-        expect(enqueued).toMatchObject({
+        const headers = { authorization: `Bearer ${token}` };
+        const send = async (body: Record<string, unknown>) => {
+          const before = enqueued.length;
+          const response = await apiFetch(`${base}/threads/th-9/turns`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+          });
+          expect(response.status).toBe(200);
+          expect(enqueued).toHaveLength(before + 1);
+          return enqueued[before]!;
+        };
+        expect(await send({ prompt: "go" })).toMatchObject({
           primaryHarness: "codex",
           harnesses: ["codex", "claude"],
-          access: "full", // sticky write scope inherited (D26)
+          access: "full",
         });
-
-        // 2) Body override wins over the thread sticky values (+ per-turn strategy flags pass through).
-        enqueued = undefined;
-        await apiFetch(`${base}/threads/th-9/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({
+        expect(
+          await send({
             prompt: "go",
             primaryHarness: "claude",
             harnesses: ["cursor"],
@@ -4532,52 +4111,31 @@ describe("DaemonControlApiServer", () => {
             n: 3,
             access: "workspace_write",
           }),
-        });
-        expect(enqueued).toMatchObject({
+        ).toMatchObject({
           primaryHarness: "claude",
           harnesses: ["cursor"],
           untilClean: true,
           n: 3,
+          access: "workspace_write",
         });
+        // A narrower pool drops a sticky primary the turn cannot use.
+        const race = await send({ prompt: "race available", harnesses: ["claude"], n: 2 });
+        expect(race).toMatchObject({ harnesses: ["claude"], n: 2 });
+        expect(race).not.toHaveProperty("primaryHarness");
+        const update = (body: Record<string, unknown>) =>
+          apiFetch(`${base}/threads/th-9`, {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify(body),
+          });
+        expect((await update({ eligibleHarnesses: ["claude"] })).status).toBe(200);
+        const ordinary = await send({ prompt: "ordinary turn" });
+        expect(ordinary).toMatchObject({ harnesses: ["claude"] });
+        expect(ordinary).not.toHaveProperty("primaryHarness");
 
-        // 2b) A turn that explicitly narrows the pool (Best-of over the available subset)
-        // must NOT drag the sticky primary along when it is outside that pool — else
-        // the engine would fail "primary not in eligible pool". Drop the bias instead.
-        enqueued = undefined;
-        await apiFetch(`${base}/threads/th-9/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ prompt: "race available", harnesses: ["claude"], n: 2 }), // codex (sticky primary) unavailable -> excluded
-        });
-        expect(enqueued).toMatchObject({ harnesses: ["claude"], n: 2 });
-        expect(enqueued && "primaryHarness" in enqueued).toBe(false); // sticky codex NOT inherited (not in the pool)
-
-        // 2c) An ORDINARY turn (no body routing) must ALSO drop the sticky primary when
-        // the THREAD's own sticky pool no longer contains it — e.g. the user removed the
-        // primary harness from the pool via the "⋯" chips. Otherwise EVERY following turn
-        // inherits both and the engine rejects routing with "primary not in pool".
-        await apiFetch(`${base}/threads/th-9`, {
-          method: "PATCH",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ eligibleHarnesses: ["claude"] }), // drop codex (the sticky primary) from the pool
-        });
-        enqueued = undefined;
-        await apiFetch(`${base}/threads/th-9/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ prompt: "ordinary turn" }), // no body routing -> inherit thread sticky
-        });
-        expect(enqueued).toMatchObject({ harnesses: ["claude"] });
-        expect(enqueued && "primaryHarness" in enqueued).toBe(false); // sticky codex NOT inherited (outside the narrowed pool)
-
-        // 3) PATCH switches the sticky primary + pool (the thin-gateway persist path).
-        const patch = await apiFetch(`${base}/threads/th-9`, {
-          method: "PATCH",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            primaryHarness: "claude",
-            eligibleHarnesses: ["claude", "cursor"],
-          }),
+        const patch = await update({
+          primaryHarness: "claude",
+          eligibleHarnesses: ["claude", "cursor"],
         });
         expect(patch.status).toBe(200);
         expect(patched).toEqual({
@@ -4590,75 +4148,16 @@ describe("DaemonControlApiServer", () => {
         };
         expect(patchedThread.primaryHarness).toBe("claude");
         expect(patchedThread.eligibleHarnesses).toEqual(["claude", "cursor"]);
-      },
-      undefined,
-      services,
-    );
-  });
-
-  it("threads: an empty sticky pool is NOT forwarded (engine auto-pools), but the body pool still is", async () => {
-    const { daemon, record } = fakeDaemon();
-    const repo = reapMk(join(tmpdir(), "claudexor-thread-autopool-"));
-    const now = new Date().toISOString();
-    let enqueued: Record<string, unknown> | undefined;
-    const threadObj: Record<string, unknown> = {
-      schema_version: 2,
-      id: "th-10",
-      created_at: now,
-      updated_at: now,
-      repo: { root: repo, base_ref: "HEAD" },
-      title: "auto pool",
-      mode: "agent",
-      workspace: { mode: "in_place", worktree_path: null, base_sha: null },
-      auth_preference: "auto",
-      primary_harness: null,
-      eligible_harnesses: [],
-      routingGoal: "auto",
-      run_ids: [],
-      head_run_id: null,
-      state: "active",
-    };
-    const turns: Record<string, unknown>[] = [];
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params: unknown) {
-        enqueued = params as Record<string, unknown>;
-        const job = await daemon.enqueue(params);
-        const turnId = (params as { turnId?: string }).turnId;
-        if (turnId) {
-          const t = turns.find((x) => x["id"] === turnId);
-          if (t) t["run_id"] = record.runId;
-        }
-        return job;
-      },
-    };
-    const services: DaemonControlApiOptions["services"] = {
-      threadDetail: async () => ({ thread: threadObj, sessions: [], turns }),
-      createThreadTurn: async (id, prompt, opts) => {
-        const turn = {
-          id: `tn-${turns.length}`,
-          thread_id: id,
-          run_id: null,
-          parent_run_id: opts.parentRunId ?? null,
-          plan_run_id: opts.planRunId ?? null,
-          kind: opts.kind ?? "followup",
-          prompt,
-          created_at: now,
-        };
-        turns.push(turn);
-        return turn;
-      },
-    };
-    await withDaemonServer(
-      wrapped,
-      async (base) => {
-        await apiFetch(`${base}/threads/th-10/turns`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({ prompt: "go" }),
-        });
-        expect(enqueued && "harnesses" in enqueued).toBe(false); // omitted -> engine auto-pools
-        expect(enqueued && "primaryHarness" in enqueued).toBe(false);
+        // Clearing the thread routing lets the engine choose unless the body specifies a pool.
+        expect(
+          (await update({ primaryHarness: null, eligibleHarnesses: [], access: null })).status,
+        ).toBe(200);
+        const automatic = await send({ prompt: "go" });
+        expect(automatic).not.toHaveProperty("harnesses");
+        expect(automatic).not.toHaveProperty("primaryHarness");
+        const explicit = await send({ prompt: "go", harnesses: ["cursor"] });
+        expect(explicit).toMatchObject({ harnesses: ["cursor"] });
+        expect(explicit).not.toHaveProperty("primaryHarness");
       },
       undefined,
       services,
@@ -4820,33 +4319,6 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("allows only finalized daemon resource ids through daemon enqueue", async () => {
-    const { daemon } = fakeDaemon();
-    const repo = reapMk(join(tmpdir(), "claudexor-resource-attachment-"));
-    let enqueued: Record<string, unknown> | undefined;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params: unknown) {
-        enqueued = params as Record<string, unknown>;
-        return daemon.enqueue(params);
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const start = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          prompt: "use attached note",
-          mode: "agent",
-          scope: { kind: "project", root: repo },
-          attachments: [{ resourceId: "res-note" }],
-        }),
-      });
-      expect(start.status).toBe(200);
-      expect(enqueued?.["attachments"]).toEqual([{ resourceId: "res-note" }]);
-    });
-  });
-
   it("validates and preserves finalized resource references on Plan enqueue", async () => {
     const { daemon } = fakeDaemon();
     const repo = reapMk(join(tmpdir(), "claudexor-plan-resource-attachment-"));
@@ -4995,59 +4467,73 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("projects an unavailable Git prerequisite as an operational typed problem", async () => {
-    const { daemon } = fakeDaemon();
-    let enqueued = 0;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params: unknown) {
-        enqueued += 1;
-        return daemon.enqueue(params);
-      },
-    };
-    await withDaemonServer(
-      wrapped,
-      async (base) => {
-        const response = await apiFetch(`${base}/runs`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            prompt: "best of",
-            mode: "agent",
-            n: 2,
-            scope: { kind: "project", root: process.cwd() },
-          }),
-        });
-        const body = await response.json();
-        expect(response.status, JSON.stringify(body)).toBe(503);
-        expect(body).toMatchObject({
-          code: "git_developer_tools_stub",
-          retryable: false,
-          requiredActions: [expect.stringContaining("xcode-select --install")],
-          context: { capability: "git", capabilityStatus: "developer_tools_stub" },
-        });
-        expect(enqueued).toBe(0);
-      },
-      undefined,
-      {
-        preflightRunRequirements: async () => {
-          throw Object.assign(new Error("Git is required for this workspace strategy."), {
-            status: 503,
+  it.each([false, true])(
+    "projects an unavailable Git prerequisite with its retryable flag (%s)",
+    async (retryable) => {
+      const { preflightRunGitRequirement } = await import("../../cli/src/request-preflight.js");
+      const { daemon } = fakeDaemon();
+      let enqueued = 0;
+      const wrapped: DaemonFacadeClient = {
+        ...daemon,
+        async enqueue(params: unknown) {
+          enqueued += 1;
+          return daemon.enqueue(params);
+        },
+      };
+      await withDaemonServer(
+        wrapped,
+        async (base) => {
+          const response = await apiFetch(`${base}/runs`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+            body: JSON.stringify({
+              prompt: "best of",
+              mode: "agent",
+              n: 2,
+              scope: { kind: "project", root: process.cwd() },
+            }),
+          });
+          const body = await response.json();
+          expect(response.status, JSON.stringify(body)).toBe(503);
+          expect(body).toMatchObject({
             code: "git_developer_tools_stub",
-            retryable: false,
-            requiredActions: [
-              "Install Apple Command Line Tools with xcode-select --install, then retry.",
-            ],
+            retryable,
+            requiredActions: [expect.stringContaining("xcode-select --install")],
             context: { capability: "git", capabilityStatus: "developer_tools_stub" },
           });
+          expect(enqueued).toBe(0);
         },
-      },
-    );
-  });
+        undefined,
+        {
+          preflightRunRequirements: async (request) => {
+            if (retryable)
+              return preflightRunGitRequirement(request, {
+                gitCapability: async () => ({
+                  status: "developer_tools_stub",
+                  version: null,
+                  detail: null,
+                  remediation:
+                    "Install Apple Command Line Tools with xcode-select --install, then retry.",
+                }),
+              });
+            throw Object.assign(new Error("Git is required for this workspace strategy."), {
+              status: 503,
+              code: "git_developer_tools_stub",
+              retryable: false,
+              requiredActions: [
+                "Install Apple Command Line Tools with xcode-select --install, then retry.",
+              ],
+              context: { capability: "git", capabilityStatus: "developer_tools_stub" },
+            });
+          },
+        },
+      );
+    },
+  );
 
   it("keeps credential-profile snapshots opt-in for strict older clients", async () => {
     const { daemon } = fakeDaemon();
-    const calls: boolean[] = [];
+    const calls: unknown[] = [];
     await withDaemonServer(
       daemon,
       async (base) => {
@@ -5080,18 +4566,41 @@ describe("DaemonControlApiServer", () => {
           quotaEventCursor: "quota-fence-http",
         });
 
-        const invalid = await apiFetch(`${base}/credential-profiles?snapshot=yes`, {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(invalid.status).toBe(400);
-        expect(calls).toEqual([false, true]);
+        const get = (query: string) =>
+          apiFetch(`${base}/credential-profiles?${query}`, {
+            headers: { authorization: `Bearer ${token}` },
+          });
+        for (const option of ["", "&includeApiKeys=true"]) {
+          const rich = await get(`snapshot=true&view=resources${option}`);
+          expect(rich.status).toBe(200);
+          expect(await rich.json()).toMatchObject({
+            quota: { resources: [] },
+            quotaEventCursor: "quota-fence-http",
+          });
+        }
+        expect((await get("snapshot=yes")).status).toBe(400);
+        for (const [query, message] of [
+          ["view=resources", "snapshot=true"],
+          ["snapshot=true&includeApiKeys=true", "view=resources"],
+        ] as const) {
+          const response = await get(query);
+          expect(response.status).toBe(400);
+          expect(await response.json()).toMatchObject({
+            message: expect.stringContaining(message),
+          });
+        }
+        expect(calls).toStrictEqual([
+          { snapshot: false },
+          { snapshot: true },
+          { snapshot: true, view: "resources" },
+          { snapshot: true, view: "resources", includeApiKeys: true },
+        ]);
       },
       undefined,
       {
         credentialProfiles: async (input) => {
-          const snapshot = input?.snapshot === true;
-          calls.push(snapshot);
-          return snapshot
+          calls.push(input);
+          return input?.snapshot
             ? {
                 profiles: [],
                 harnessAccounts: [],
@@ -5106,6 +4615,7 @@ describe("DaemonControlApiServer", () => {
                   snapshots: [],
                   absences: [],
                   refreshed_at: "2026-07-28T00:00:00Z",
+                  ...(input?.view === "resources" ? { resources: [] } : {}),
                 },
                 quotaEventCursor: "quota-fence-http",
               }
@@ -5115,114 +4625,106 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("streams upload bytes, exposes progress, supports finalize and cancel", async () => {
+  it("streams upload bytes through SQL, enqueues the finalized resource and cancels a separate upload", async () => {
     const { daemon } = fakeDaemon();
-    let bytes = Buffer.alloc(0);
-    let cancelled = false;
-    let createKey: string | undefined;
-    let finalizeKey: string | undefined;
-    const services: DaemonControlApiOptions["services"] = {
-      createUpload: async (_input, key) => {
-        createKey = key;
-        return {
-          uploadId: "upl-1",
-          state: "open",
-          receivedBytes: 0,
-          expectedBytes: 5,
-        };
-      },
-      writeUpload: async (_id, chunks) => {
-        for await (const chunk of chunks) bytes = Buffer.concat([bytes, Buffer.from(chunk)]);
-        return { uploadId: "upl-1", state: "uploaded", receivedBytes: 5, expectedBytes: 5 };
-      },
-      uploadStatus: async () => ({
-        uploadId: "upl-1",
-        state: "uploaded",
-        receivedBytes: bytes.length,
-        expectedBytes: 5,
-      }),
-      finalizeUpload: async (_id, _digest, key) => {
-        finalizeKey = key;
-        return {
-          resourceId: "res-1",
-          kind: "file",
-          mime: "text/plain",
-          name: "note.txt",
-          sha256: `sha256:${"1".repeat(64)}`,
-          sizeBytes: 5,
-          createdAt: new Date().toISOString(),
-          deduplicated: false,
-        };
-      },
-      cancelUpload: async () => {
-        cancelled = true;
-        return { uploadId: "upl-1", state: "cancelled", receivedBytes: 5, expectedBytes: 5 };
-      },
-    };
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        expect(
-          (
-            await apiFetch(`${base}/uploads`, {
+    const root = reapMk(join(tmpdir(), "cx-resource-http-"));
+    const sql = await sqlFixture(root);
+    try {
+      const { resources } = sql.graph;
+      const services = uploadServices(() => resources);
+      const create = vi.spyOn(services, "createUpload");
+      const finalize = vi.spyOn(services, "finalizeUpload");
+      const enqueue = vi.spyOn(daemon, "enqueue");
+      await withDaemonServer(
+        daemon,
+        async (base) => {
+          const headers = { authorization: `Bearer ${token}` };
+          const post = (path: string, key: string, body: unknown) =>
+            apiFetch(base + path, {
               method: "POST",
-              headers: { authorization: `Bearer ${token}`, "idempotency-key": "create-upload" },
-              body: JSON.stringify({
-                kind: "file",
-                mime: "text/plain",
-                name: "note.txt",
-                sizeBytes: 5,
-              }),
-            })
-          ).status,
-        ).toBe(201);
-        expect(createKey).toBe("create-upload");
-        expect(
-          (
-            await apiFetch(`${base}/uploads/upl-1/bytes`, {
-              method: "PUT",
-              headers: {
-                authorization: `Bearer ${token}`,
-                "content-type": "application/octet-stream",
-              },
-              body: "hello",
-            })
-          ).status,
-        ).toBe(200);
-        expect(bytes.toString()).toBe("hello");
-        expect(
-          (
-            await apiFetch(`${base}/uploads/upl-1`, {
-              headers: { authorization: `Bearer ${token}` },
-            })
-          ).status,
-        ).toBe(200);
-        expect(
-          (
-            await apiFetch(`${base}/uploads/upl-1/finalize`, {
-              method: "POST",
-              headers: {
-                authorization: `Bearer ${token}`,
-                "idempotency-key": "finalize-upload",
-              },
-              body: "{}",
-            })
-          ).status,
-        ).toBe(201);
-        expect(finalizeKey).toBe("finalize-upload");
-        expect(
-          (
-            await apiFetch(`${base}/uploads/upl-1`, {
-              method: "DELETE",
-              headers: { authorization: `Bearer ${token}` },
-            })
-          ).status,
-        ).toBe(200);
-        expect(cancelled).toBe(true);
-      },
-      undefined,
-      services,
-    );
+              headers: { ...headers, "Idempotency-Key": key },
+              body: JSON.stringify(body),
+            });
+          const open = async (key: string) => {
+            const response = await post("/uploads", key, {
+              kind: "file",
+              mime: "text/plain",
+              name: "note.txt",
+              sizeBytes: 5,
+            });
+            expect(response.status).toBe(201);
+            const body = (await response.json()) as { uploadId: string };
+            expect(body).toMatchObject({ state: "open", receivedBytes: 0, expectedBytes: 5 });
+            return body.uploadId;
+          };
+          const start = (resourceId: string) =>
+            post("/runs", `attach-${resourceId}`, {
+              prompt: "use attached note",
+              mode: "agent",
+              scope: { kind: "project", root },
+              attachments: [{ resourceId }],
+            });
+          const uploadId = await open("create-upload");
+          const url = `${base}/uploads/${uploadId}`;
+          expect(create).toHaveBeenCalledWith(expect.anything(), "create-upload");
+          const sent = await apiFetch(url + "/bytes", {
+            method: "PUT",
+            headers: { ...headers, "content-type": "application/octet-stream" },
+            body: "hello",
+          });
+          expect(sent.status).toBe(200);
+          const status = await apiFetch(url, { headers });
+          expect(status.status).toBe(200);
+          expect(await status.json()).toMatchObject({
+            uploadId,
+            state: "uploaded",
+            receivedBytes: 5,
+            expectedBytes: 5,
+          });
+          const missing = await start("res-note");
+          expect(missing.status).toBe(404);
+          expect(await missing.json()).toMatchObject({ code: "resource_not_found" });
+          expect(enqueue).not.toHaveBeenCalled();
+          const done = await post(`/uploads/${uploadId}/finalize`, "finalize-upload", {});
+          expect(done.status).toBe(201);
+          expect(finalize).toHaveBeenCalledWith(uploadId, undefined, "finalize-upload");
+          const resource = (await done.json()) as { resourceId: string };
+          expect(resource).toMatchObject({
+            name: "note.txt",
+            kind: "file",
+            mime: "text/plain",
+            sizeBytes: 5,
+            sha256: sha256("hello"),
+          });
+          const refs = [{ resourceId: resource.resourceId }];
+          expect(readFileSync(resources.resolve(refs)[0]!.path, "utf8")).toBe("hello");
+          expect((await start(resource.resourceId)).status).toBe(200);
+          expect(
+            enqueue.mock.calls.map(([params]) => (params as { attachments: unknown }).attachments),
+          ).toEqual([refs]);
+          const published = await apiFetch(url, { method: "DELETE", headers });
+          expect(published.status).toBe(404);
+          expect(await published.json()).toMatchObject({ code: "upload_not_found" });
+          const other = await open("will-cancel");
+          const cancelled = await apiFetch(`${base}/uploads/${other}`, {
+            method: "DELETE",
+            headers,
+          });
+          expect(cancelled.status).toBe(200);
+          expect(await cancelled.json()).toMatchObject({ uploadId: other, state: "cancelled" });
+          expect(resources.status(other).state).toBe("cancelled");
+        },
+        undefined,
+        {
+          ...services,
+          validateResources: async (refs, heldBy) => {
+            resources.resolve(refs, heldBy);
+          },
+        },
+      );
+    } finally {
+      await sql.close();
+    }
   });
 
   it("keeps upload request, service, and response failures distinct", async () => {
@@ -5331,6 +4833,7 @@ describe("DaemonControlApiServer", () => {
     // before the effect, its result after; a key answers what it recorded.
     const commands = new Map<string, { id: string; state: string; result?: unknown }>();
     const operations: string[] = [];
+    const atStart: unknown[] = [];
     const answer = (selector: string) => ({
       selector,
       kind: "thread",
@@ -5364,6 +4867,8 @@ describe("DaemonControlApiServer", () => {
       }),
       releasePreparation: (request, serializeThread) =>
         serializeThread("t1", async () => {
+          const command = commands.get(request.selector === "prep1.a" ? "ka" : "kb");
+          atStart.push({ selector: request.selector, id: command?.id, state: command?.state });
           order.push(`start ${request.selector}`);
           await new Promise((resolve) => setTimeout(resolve, 30));
           order.push(`end ${request.selector}`);
@@ -5444,6 +4949,10 @@ describe("DaemonControlApiServer", () => {
         });
         expect(order).toEqual(["start prep1.a", "end prep1.a", "start prep1.b", "end prep1.b"]);
         expect(operations).toEqual(["preparation_release", "preparation_release"]);
+        expect(atStart).toEqual([
+          { selector: "prep1.a", id: "delivery-1", state: "running" },
+          { selector: "prep1.b", id: "delivery-2", state: "running" },
+        ]);
         // The same key again: the recorded receipt, no second release.
         const again = await release(
           { selector: "prep1.a", digest, confirm_processes_ended: true },
@@ -5636,18 +5145,25 @@ describe("DaemonControlApiServer", () => {
     rmSync(repo, { recursive: true, force: true });
   });
 
-  it("rejects project-aware modes without a project scope instead of falling back to cwd", async () => {
-    const { daemon } = fakeDaemon();
-    await withDaemonServer(daemon, async (base) => {
-      const start = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ prompt: "edit this", mode: "agent", harnesses: ["codex"] }),
+  it.each(["agent", "plan"])(
+    "rejects project-aware mode '%s' without a project scope",
+    async (mode) => {
+      const { daemon } = fakeDaemon();
+      const enqueue = vi.spyOn(daemon, "enqueue");
+      await withDaemonServer(daemon, async (base) => {
+        const start = await apiFetch(`${base}/runs`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ prompt: "edit this", mode, harnesses: ["codex"] }),
+        });
+        expect(start.status).toBe(400);
+        expect(await start.json()).toMatchObject({
+          message: expect.stringContaining(`project scope is required for mode '${mode}'`),
+        });
+        expect(enqueue).not.toHaveBeenCalled();
       });
-      expect(start.status).toBe(400);
-      expect(await start.text()).toContain("project scope is required for mode 'agent'");
-    });
-  });
+    },
+  );
 
   it("rejects relative project roots at run-start and apply boundaries", async () => {
     const { daemon } = fakeDaemon();
@@ -5672,45 +5188,6 @@ describe("DaemonControlApiServer", () => {
       });
       expect(check.status).toBe(400);
       expect(await check.text()).toContain("project root must be an absolute path");
-    });
-  });
-
-  it("rejects blank top-level scalar run controls at the HTTP boundary", async () => {
-    const { daemon } = fakeDaemon();
-    let enqueued = false;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params: unknown) {
-        enqueued = true;
-        return daemon.enqueue(params);
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const start = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          prompt: "2+2?",
-          mode: "ask",
-          harnesses: ["codex"],
-          model: "",
-        }),
-      });
-      expect(start.status).toBe(400);
-      expect(enqueued).toBe(false);
-
-      const blankPrimary = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          prompt: "2+2?",
-          mode: "ask",
-          harnesses: ["codex"],
-          primaryHarness: "   ",
-        }),
-      });
-      expect(blankPrimary.status).toBe(400);
-      expect(enqueued).toBe(false);
     });
   });
 
@@ -5822,41 +5299,42 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("rejects whitespace-only nested run controls at the HTTP boundary", async () => {
-    const nestedControlRoot = reapMk(join(tmpdir(), "claudexor-nested-controls-"));
+  it("rejects blank run controls at their field paths before enqueue", async () => {
     const { daemon } = fakeDaemon();
-    let enqueued = 0;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params: unknown) {
-        enqueued += 1;
-        return daemon.enqueue(params);
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const bodies = [
-        { reviewerPanel: [{ harness: " " }] },
-        { reviewerPanel: [{ harness: "claude", model: " " }] },
-        { reviewerModels: { openai: " " } },
-        { harnesses: ["codex", " "] },
-        { tests: [{ program: " ", args: [] }] },
-        { protectedPathApprovals: [{ path: " " }] },
-        { protectedPathApprovals: [{ path: "packages/**/*.test.ts", reason: " " }] },
-      ];
-      for (const body of bodies) {
+    const enqueue = vi.spyOn(daemon, "enqueue");
+    const scope = { kind: "project", root: reapMk(join(tmpdir(), "claudexor-nested-controls-")) };
+    const agent = { mode: "agent", scope };
+    const ask = { mode: "ask", harnesses: ["codex"] };
+    await withDaemonServer(daemon, async (base) => {
+      for (const [field, body] of [
+        ["/model", { ...ask, model: "" }],
+        ["/primaryHarness", { ...ask, primaryHarness: "   " }],
+        ["/reviewerPanel/0/harness", { ...agent, reviewerPanel: [{ harness: " " }] }],
+        [
+          "/reviewerPanel/0/model",
+          { ...agent, reviewerPanel: [{ harness: "claude", model: " " }] },
+        ],
+        ["/reviewerModels/openai", { ...agent, reviewerModels: { openai: " " } }],
+        ["/harnesses/1", { ...agent, harnesses: ["codex", " "] }],
+        ["/tests/0/program", { ...agent, tests: [{ program: " ", args: [] }] }],
+        ["/protectedPathApprovals/0/path", { ...agent, protectedPathApprovals: [{ path: " " }] }],
+        [
+          "/protectedPathApprovals/0/reason",
+          { ...agent, protectedPathApprovals: [{ path: "packages/**/*.test.ts", reason: " " }] },
+        ],
+      ] as const) {
         const res = await apiFetch(`${base}/runs`, {
           method: "POST",
           headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            prompt: "2+2?",
-            mode: "agent",
-            scope: { kind: "project", root: nestedControlRoot },
-            ...body,
-          }),
+          body: JSON.stringify({ prompt: "2+2?", ...body }),
         });
-        expect(res.status).toBe(400);
+        expect(res.status, field).toBe(400);
+        expect(await res.json()).toMatchObject({
+          code: "invalid_request",
+          fieldErrors: { [field]: expect.arrayContaining([expect.any(String)]) },
+        });
+        expect(enqueue, field).not.toHaveBeenCalled();
       }
-      expect(enqueued).toBe(0);
     });
   });
 
@@ -5931,6 +5409,7 @@ describe("DaemonControlApiServer", () => {
   it("serves strict root-scoped Git applicability without probing unrelated catalogs", async () => {
     const { daemon } = fakeDaemon();
     const inputs: unknown[] = [];
+    const otherCatalog = vi.fn(async () => ({}));
     const cell = (applicable: boolean, requiresGit: boolean) => ({
       applicable,
       requiresGit,
@@ -5967,6 +5446,7 @@ describe("DaemonControlApiServer", () => {
           expect(invalid.status).toBe(400);
         }
         expect(inputs).toEqual([{ repoRoot: root }]);
+        expect(otherCatalog).not.toHaveBeenCalled();
 
         const descriptor = OPERATION_CATALOG.operations.find(
           (operation) => operation.method === "GET" && operation.path === "/v2/run-applicability",
@@ -5979,6 +5459,9 @@ describe("DaemonControlApiServer", () => {
       },
       undefined,
       {
+        harnesses: otherCatalog,
+        harnessModels: otherCatalog,
+        agentCapabilities: otherCatalog,
         runApplicability: async (input) => {
           inputs.push(input);
           return {
@@ -6413,6 +5896,7 @@ describe("DaemonControlApiServer", () => {
     });
     const seen: unknown[] = [];
     const listFilters: unknown[] = [];
+    const actions: unknown[] = [];
     const reconciledJob = setupJobFixture({
       jobId: "setup-1",
       harness: "cursor",
@@ -6522,24 +6006,27 @@ describe("DaemonControlApiServer", () => {
         // The lifecycle stream STAYS OPEN for a non-terminal job (it is a real
         // stream now, not a one-shot snapshot): read the first frame and abort.
         const sseAbort = new AbortController();
-        const events = await apiFetch(`${base}/v2/setup/jobs/setup-1/events`, {
-          headers: { authorization: `Bearer ${token}` },
-          signal: sseAbort.signal,
-        });
-        expect(events.status).toBe(200);
-        const reader = (events.body as ReadableStream<Uint8Array>).getReader();
-        let sseText = "";
-        while (!sseText.includes("event: setup")) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          sseText += new TextDecoder().decode(value);
+        try {
+          const events = await apiFetch(`${base}/v2/setup/jobs/setup-1/events`, {
+            headers: { authorization: `Bearer ${token}` },
+            signal: sseAbort.signal,
+          });
+          expect(events.status).toBe(200);
+          const reader = (events.body as ReadableStream<Uint8Array>).getReader();
+          let sseText = "";
+          while (!sseText.includes("event: setup") || !sseText.endsWith("\n\n")) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            sseText += new TextDecoder().decode(value);
+          }
+          expect(sseText).toContain("event: setup");
+          expect(sseText).toContain("id: cursor-41");
+          expect(sseText).toContain("waiting_for_input");
+          expect(sseText).toContain('"job":{"jobId":"setup-1"');
+          expect(sseText).not.toContain("event: end");
+        } finally {
+          sseAbort.abort();
         }
-        expect(sseText).toContain("event: setup");
-        expect(sseText).toContain("id: cursor-41");
-        expect(sseText).toContain("waiting_for_input");
-        expect(sseText).toContain('"job":{"jobId":"setup-1"');
-        expect(sseText).not.toContain("event: end");
-        sseAbort.abort();
 
         // Ф2: extend's Idempotency-Key is OPTIONAL — a keyless client (the
         // installed macOS Extend button) is no longer 400'd; it gets a plain
@@ -6589,6 +6076,15 @@ describe("DaemonControlApiServer", () => {
         });
         expect(cancelled.status).toBe(200);
         expect(await cancelled.json()).toMatchObject({ jobId: "setup-1", state: "cancelled" });
+        expect(actions).toStrictEqual([
+          ["status", { jobId: "setup-1" }],
+          ["snapshot", { jobId: "setup-1" }],
+          ["status", { jobId: "setup-1" }],
+          ["extend", { jobId: "setup-1" }],
+          ["extend", { jobId: "setup-1", idempotencyKey: "extend-once" }],
+          ["reconcile", { jobId: "setup-1" }],
+          ["cancel", { jobId: "setup-1" }],
+        ]);
 
         // After cancel the job is terminal: the lifecycle stream must emit the
         // terminal status and CLOSE with an end frame.
@@ -6619,12 +6115,18 @@ describe("DaemonControlApiServer", () => {
           listFilters.push(filter);
           return { jobs: [job] };
         },
-        setupJobStatus: async () => job,
-        setupJobSnapshot: async () => ({
-          job,
-          cursor: job.state === "timed_out" ? "cursor-42" : "cursor-41",
-          sequence: job.state === "timed_out" ? 42 : 41,
-        }),
+        setupJobStatus: async (input) => {
+          actions.push(["status", input]);
+          return job;
+        },
+        setupJobSnapshot: async (input) => {
+          actions.push(["snapshot", input]);
+          return {
+            job,
+            cursor: job.state === "timed_out" ? "cursor-42" : "cursor-41",
+            sequence: job.state === "timed_out" ? 42 : 41,
+          };
+        },
         setupJobEvents: async (input) => {
           const afterCursor = (input as { afterCursor?: unknown }).afterCursor;
           const cursor = job.state === "timed_out" ? "cursor-42" : "cursor-41";
@@ -6644,16 +6146,25 @@ describe("DaemonControlApiServer", () => {
                 },
               ];
         },
-        cancelSetupJob: async () => ({
-          ...job,
-          state: "cancelled",
-          phase: "completed",
-          finishedAt: new Date().toISOString(),
-          message: "cancelled",
-          outcome: { reason: "cancelled_by_user" },
-        }),
-        reconcileSetupJob: async () => reconciledJob,
-        extendSetupJob: async () => ({ ...job, deadlineAt: "2026-01-01T00:15:00.000Z" }),
+        cancelSetupJob: async (input) => {
+          actions.push(["cancel", input]);
+          return {
+            ...job,
+            state: "cancelled",
+            phase: "completed",
+            finishedAt: new Date().toISOString(),
+            message: "cancelled",
+            outcome: { reason: "cancelled_by_user" },
+          };
+        },
+        reconcileSetupJob: async (input) => {
+          actions.push(["reconcile", input]);
+          return reconciledJob;
+        },
+        extendSetupJob: async (input) => {
+          actions.push(["extend", input]);
+          return { ...job, deadlineAt: "2026-01-01T00:15:00.000Z" };
+        },
       },
     );
   });
@@ -6668,7 +6179,7 @@ describe("DaemonControlApiServer", () => {
       outcome: { reason: "timed_out" },
       finishedAt: "2026-01-01T00:00:03.000Z",
     });
-    let eventReads = 0;
+    const eventReads: unknown[] = [];
     await withDaemonServer(
       daemon,
       async (base) => {
@@ -6676,21 +6187,37 @@ describe("DaemonControlApiServer", () => {
           headers: { authorization: `Bearer ${token}`, "Last-Event-ID": "cursor-base" },
         });
         expect(response.status).toBe(200);
-        const text = await response.text();
-        expect(text).toContain(": connected");
-        expect(text).toContain("id: cursor-41");
-        expect(text).toContain("id: cursor-97");
-        expect(text).toContain('"previousCursor":"cursor-base"');
-        expect(text).toContain('"previousCursor":"cursor-41"');
-        expect(text).toContain("event: end");
-        expect(eventReads).toBe(1);
+        const events = completedEvents(await response.text());
+        expect(events).toMatchObject([
+          {
+            id: "cursor-41",
+            event: "setup",
+            data: {
+              cursor: "cursor-41",
+              previousCursor: "cursor-base",
+              sequence: 41,
+              job: { jobId: running.jobId, state: "running" },
+            },
+          },
+          {
+            id: "cursor-97",
+            event: "setup",
+            data: {
+              cursor: "cursor-97",
+              previousCursor: "cursor-41",
+              sequence: 97,
+              job: { jobId: terminal.jobId, state: "timed_out" },
+            },
+          },
+          { event: "end", data: {} },
+        ]);
+        expect(eventReads).toEqual([{ jobId: terminal.jobId, afterCursor: "cursor-base" }]);
       },
       undefined,
       {
         setupJobStatus: async () => terminal,
         setupJobEvents: async (input) => {
-          eventReads += 1;
-          expect(input).toEqual({ jobId: terminal.jobId, afterCursor: "cursor-base" });
+          eventReads.push(input);
           return [
             setupEventFixture(running, "cursor-41", "cursor-base", 41),
             setupEventFixture(terminal, "cursor-97", "cursor-41", 97),
@@ -6803,6 +6330,7 @@ describe("DaemonControlApiServer", () => {
         });
         expect(validate.status).toBe(200);
         expect(await validate.json()).toMatchObject({
+          partition: "global",
           projectionStatus: [{ name: "setup", status: "invalid" }],
         });
 
@@ -6811,7 +6339,11 @@ describe("DaemonControlApiServer", () => {
           headers,
         });
         expect(exported.status).toBe(200);
-        expect(await exported.json()).toMatchObject({ exportId: "export-1", fingerprint });
+        expect(await exported.json()).toMatchObject({
+          partition: "global",
+          exportId: "export-1",
+          fingerprint,
+        });
 
         const missingKey = await apiFetch(`${base}/v2/recovery/partitions/global/quarantine`, {
           method: "POST",
@@ -6839,13 +6371,17 @@ describe("DaemonControlApiServer", () => {
         expect(quarantine.status).toBe(200);
         expect(await quarantine.json()).toMatchObject({
           operationId: "00000000-0000-4000-8000-000000000001",
+          partition: "global",
           newEpoch: "epoch-2",
         });
         expect(quarantineInputs).toEqual([
           {
-            expectedFingerprint: fingerprint,
-            confirmation: "quarantine_and_start_fresh",
-            idempotencyKey: "quarantine-1",
+            partition: "global",
+            input: {
+              expectedFingerprint: fingerprint,
+              confirmation: "quarantine_and_start_fresh",
+              idempotencyKey: "quarantine-1",
+            },
           },
         ]);
       },
@@ -6877,7 +6413,7 @@ describe("DaemonControlApiServer", () => {
           createdAt: "2026-01-01T00:00:01.000Z",
         }),
         recoveryQuarantinePartition: async (partition, input) => {
-          quarantineInputs.push(input);
+          quarantineInputs.push({ partition, input });
           return {
             schemaVersion: 1,
             operationId: "00000000-0000-4000-8000-000000000001",
@@ -6942,8 +6478,12 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("projects a ConfigParseError as a typed 422 config_invalid problem, not a generic 500 (v3.0.3 S1)", async () => {
+  it("projects an invalid project config as a typed 422 config_invalid problem", async () => {
     const { daemon } = fakeDaemon();
+    const root = reapMk(join(tmpdir(), "cx-invalid-config-"));
+    const path = join(root, ".claudexor", "config.yaml");
+    mkdirSync(dirname(path));
+    writeFileSync(path, "z: unknown\n");
     await withDaemonServer(
       daemon,
       async (base) => {
@@ -6961,25 +6501,11 @@ describe("DaemonControlApiServer", () => {
         expect(body.code).toBe("config_invalid");
         expect(body.retryable).toBe(false);
         expect(body.message).toContain("invalid Claudexor YAML config");
-        expect(body.requiredActions.some((a) => a.includes("config.yaml"))).toBe(true);
+        expect(body.requiredActions).toContainEqual(expect.stringContaining(path));
       },
       undefined,
       {
-        harnesses: async () => {
-          // The exact duck-typed shape ConfigParseError carries (config pkg).
-          throw Object.assign(
-            new Error("invalid Claudexor YAML config at /tmp/x/config.yaml: unknown key(s): z"),
-            {
-              status: 422,
-              code: "config_invalid",
-              retryable: false,
-              requiredActions: [
-                "inspect and fix /tmp/x/config.yaml against the current schema",
-                "or restore it from the newest sibling backup (/tmp/x/config.yaml.bak-*)",
-              ],
-            },
-          );
-        },
+        harnesses: async () => loadConfig(root),
       },
     );
   });
@@ -7178,24 +6704,39 @@ describe("DaemonControlApiServer", () => {
   it("flushes an immediate connected frame while an active setup stream is quiet", async () => {
     const { daemon } = fakeDaemon();
     const current = setupJobFixture();
+    let release!: () => void;
+    const batch = new Promise<never[]>((resolve) => {
+      release = () => resolve([]);
+    });
+    const events = vi.fn(async () => batch);
     await withDaemonServer(
       daemon,
       async (base) => {
         const abort = new AbortController();
-        const response = await apiFetch(`${base}/v2/setup/jobs/${current.jobId}/events`, {
-          headers: { authorization: `Bearer ${token}` },
-          signal: abort.signal,
-        });
-        expect(response.status).toBe(200);
-        const reader = response.body!.getReader();
-        const first = await reader.read();
-        expect(new TextDecoder().decode(first.value)).toContain(": connected");
-        abort.abort();
+        try {
+          const response = await apiFetch(`${base}/v2/setup/jobs/${current.jobId}/events`, {
+            headers: { authorization: `Bearer ${token}` },
+            signal: abort.signal,
+          });
+          expect(response.status).toBe(200);
+          const reader = response.body!.getReader();
+          let frame = "";
+          while (!frame.includes("\n\n")) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            frame += new TextDecoder().decode(value);
+          }
+          expect(frame.split("\n\n")[0]).toBe(": connected");
+          expect(events).toHaveBeenCalledWith({ jobId: current.jobId, afterCursor: null });
+        } finally {
+          release();
+          abort.abort();
+        }
       },
       undefined,
       {
         setupJobStatus: async () => current,
-        setupJobEvents: async () => [],
+        setupJobEvents: events,
       },
     );
   });
@@ -7253,8 +6794,7 @@ describe("DaemonControlApiServer", () => {
       });
       expect(start.status, await start.clone().text()).toBe(200);
     });
-    expect(JSON.stringify(enqueued)).toContain(JSON.stringify(prompt).slice(1, -1));
-    expect(JSON.stringify(enqueued)).toContain(secret);
+    expect(enqueued).toMatchObject([{ prompt, tests: [{ program: "echo", args: [secret] }] }]);
 
     // The thread-turn ingress has no fence either; exact turn storage is
     // pinned in packages/daemon/src/store/thread-contract.test.ts.
@@ -7327,172 +6867,6 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("cancels active Claudexor Delegate descendants but not ordinary parentRunId follow-ups", async () => {
-    const cancelled: string[] = [];
-    const records: DaemonRunRecord[] = [
-      { id: "job-parent", runId: "run-parent", state: "running", params: { delegate: true } },
-      {
-        id: "job-child",
-        runId: "run-child",
-        state: "running",
-        params: { parentRunId: "run-parent", delegatedFromRunId: "run-parent" },
-      },
-      {
-        id: "job-followup",
-        runId: "run-followup",
-        state: "running",
-        params: { parentRunId: "run-parent" },
-      },
-    ];
-    const daemon: DaemonFacadeClient = {
-      async enqueue() {
-        return { id: "unused", state: "queued" };
-      },
-      async status(id) {
-        return records.find((record) => record.id === id) as DaemonRunRecord;
-      },
-      async list() {
-        return records;
-      },
-      async fenceDelegationParent(runId) {
-        expect(runId).toBe("run-parent");
-        return { runId, fenced: true };
-      },
-      async cancel(id) {
-        cancelled.push(id);
-        const record = records.find((candidate) => candidate.id === id);
-        if (record) record.state = "cancelled";
-        return { id, cancelled: true };
-      },
-    };
-    await withDaemonServer(daemon, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-parent/control`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ control: { kind: "cancel" } }),
-      });
-      expect(response.status).toBe(200);
-      expect(cancelled).toEqual(["job-child", "job-parent"]);
-      expect(await response.json()).toMatchObject({ cascadeRunIds: ["run-child"] });
-    });
-  });
-
-  it("projects direct Delegate children in parent detail even beyond the newest-200 list window", async () => {
-    const { daemon, record } = fakeDaemon();
-    const fillers: DaemonRunRecord[] = Array.from({ length: 220 }, (_, index) => ({
-      id: `job-fill-${index}`,
-      runId: `run-fill-${index}`,
-      state: "succeeded",
-      params: { parentRunId: "run-unrelated" },
-    }));
-    const child: DaemonRunRecord = {
-      id: "job-child-old",
-      runId: "run-child-old",
-      state: "succeeded",
-      params: {
-        parentRunId: "run-parent-other-field",
-        delegatedFromRunId: "run-d1",
-      },
-    };
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async list() {
-        return [record, ...fillers, child];
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(response.status).toBe(200);
-      const body = (await response.json()) as {
-        children: Array<{ runId: string; delegatedFromRunId: string | null }>;
-      };
-      expect(body.children).toEqual([
-        expect.objectContaining({
-          runId: "run-child-old",
-          delegatedFromRunId: "run-d1",
-        }),
-      ]);
-    });
-  });
-
-  it("projects parent-detail children through the cached live fail-soft owner", async () => {
-    const { daemon, record } = fakeDaemon();
-    const waitingChild: DaemonRunRecord = {
-      id: "job-child-waiting",
-      runId: "run-child-waiting",
-      state: "running",
-      params: { delegatedFromRunId: "run-d1" },
-    };
-    const corruptChild = {
-      id: "job-child-corrupt",
-      runId: "run-child-corrupt",
-      state: "foreign-state",
-      params: { delegatedFromRunId: "run-d1" },
-    } as unknown as DaemonRunRecord;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async list() {
-        return [record, waitingChild, corruptChild];
-      },
-    };
-    await withDaemonServer(
-      wrapped,
-      async (base) => {
-        const response = await apiFetch(`${base}/runs/run-d1`, {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(response.status).toBe(200);
-        const body = (await response.json()) as {
-          children: Array<{
-            runId: string;
-            state: string;
-            delegatedFromRunId: string | null;
-            waitingOnUser?: boolean;
-            error?: string | null;
-          }>;
-        };
-        expect(body.children).toHaveLength(2);
-        expect(body.children).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              runId: "run-child-waiting",
-              state: "running",
-              waitingOnUser: true,
-            }),
-            expect.objectContaining({
-              runId: "run-child-corrupt",
-              state: "failed",
-              delegatedFromRunId: "run-d1",
-              waitingOnUser: true,
-              error: expect.stringContaining("unprojectable job record"),
-            }),
-          ]),
-        );
-      },
-      undefined,
-      {
-        pendingInteractions: (runId) =>
-          runId === "run-child-waiting" || runId === "run-child-corrupt"
-            ? [
-                {
-                  interactionId: "int-child",
-                  runId,
-                  attemptId: "a01",
-                  harnessId: "claude",
-                  sourceTool: "AskUserQuestion",
-                  questions: [],
-                  requestedAt: "t",
-                  timeoutAt: null,
-                  delivery: "blocking",
-                },
-              ]
-            : [],
-      },
-    );
-  });
-
   it("fails a live run's own detail on a failed pending read and degrades only rows of wider reads", async () => {
     const { daemon, record } = fakeDaemon();
     const row = (runId: string, state: string, delegatedFromRunId?: string): DaemonRunRecord => ({
@@ -7504,6 +6878,7 @@ describe("DaemonControlApiServer", () => {
     const records = [
       record,
       row("run-child-waiting", "running", "run-d1"),
+      row("run-child-corrupt", "foreign-state", "run-d1"),
       row("run-child-broken", "running", "run-d1"),
       row("run-live-broken", "running"),
       row("run-done-broken", "succeeded"),
@@ -7559,7 +6934,15 @@ describe("DaemonControlApiServer", () => {
         expect(parent.status).toBe(200);
         const children = ((await parent.json()) as { children: Array<Record<string, unknown>> })
           .children;
+        expect(children).toHaveLength(3);
+        expect(children.find((run) => run["runId"] === "run-child-corrupt")).toMatchObject({
+          state: "failed",
+          delegatedFromRunId: "run-d1",
+          waitingOnUser: true,
+          error: expect.stringContaining("unprojectable job record"),
+        });
         expect(children.find((run) => run["runId"] === "run-child-waiting")).toMatchObject({
+          state: "running",
           waitingOnUser: true,
         });
         expect(children.find((run) => run["runId"] === "run-child-broken")).toMatchObject({
@@ -7585,7 +6968,9 @@ describe("DaemonControlApiServer", () => {
               });
             return [question(runId)];
           }
-          return runId === "run-child-waiting" ? [question(runId)] : [];
+          return runId === "run-child-waiting" || runId === "run-child-corrupt"
+            ? [question(runId)]
+            : [];
         },
       },
     );
@@ -7601,62 +6986,44 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("returns queued job metadata when a daemon job has not produced run artifacts yet", async () => {
-    const { daemon, record } = fakeDaemon();
-    record.state = "queued";
-    delete record.runId;
-    delete record.runDir;
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        const start = await apiFetch(`${base}/runs`, {
+  it.each([
+    { jobId: "job-queued", pollMs: 1, runStartTimeoutMs: 5 },
+    { jobId: "job-d1", pollMs: 5, runStartTimeoutMs: 20 },
+  ])(
+    "returns only the queued handle for $jobId before a run binds",
+    async ({ jobId, pollMs, runStartTimeoutMs }) => {
+      const { daemon, record } = fakeDaemon();
+      if (jobId === "job-d1") {
+        record.state = "queued";
+        delete record.runId;
+        delete record.runDir;
+      } else {
+        const queued = { id: jobId, state: "queued" };
+        daemon.enqueue = async () => queued;
+        daemon.status = async () => queued;
+        daemon.list = async () => [queued];
+      }
+      const server = new DaemonControlApiServer({
+        ...readyIdentity,
+        token,
+        daemon,
+        pollMs,
+        runStartTimeoutMs,
+      });
+      const { host, port } = await server.start();
+      try {
+        const res = await apiFetch(`http://${host}:${port}/runs`, {
           method: "POST",
           headers: { authorization: `Bearer ${token}` },
           body: startAgentBody(),
         });
-        expect(start.status).toBe(202);
-        expect(await start.text()).toContain("job-d1");
-      },
-      20,
-    );
-  });
-
-  it("returns 202 for a queued job that has not surfaced runId yet", async () => {
-    const daemon: DaemonFacadeClient = {
-      async enqueue() {
-        return { id: "job-queued", state: "queued" };
-      },
-      async status() {
-        return { id: "job-queued", state: "queued" };
-      },
-      async list() {
-        return [{ id: "job-queued", state: "queued" }];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    const server = new DaemonControlApiServer({
-      ...readyIdentity,
-      token,
-      daemon,
-      pollMs: 1,
-      runStartTimeoutMs: 5,
-    });
-    const { host, port } = await server.start();
-    try {
-      const res = await apiFetch(`http://${host}:${port}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: startAgentBody(),
-      });
-      expect(res.status).toBe(202);
-      const body = (await res.json()) as { jobId: string; state: string };
-      expect(body).toEqual({ jobId: "job-queued", state: "queued" });
-    } finally {
-      await server.stop();
-    }
-  });
+        expect(res.status).toBe(202);
+        expect(await res.json()).toEqual({ jobId, state: "queued" });
+      } finally {
+        await server.stop();
+      }
+    },
+  );
 
   it("answers an accepted launch with its 202 receipt when the daemon stops before the run starts", async () => {
     let statusRead!: () => void;
@@ -7759,196 +7126,202 @@ describe("DaemonControlApiServer", () => {
     await closed;
   });
 
-  it("thread apply gates every undelivered contribution, so a later success cannot launder a blocked run (INV-113)", async () => {
-    const dir = reapMk(join(tmpdir(), "claudexor-thread-gate-"));
-    const blockedRunDir = join(dir, "run-blocked");
-    const headRunDir = join(dir, "run-head");
-    const { mkdirSync: mkd } = await import("node:fs");
-    const patchText = "diff --git a/x b/x\n";
-    const seedRun = (runDir: string, status: "blocked" | "success") => {
-      mkd(join(runDir, "arbitration"), { recursive: true });
-      mkd(join(runDir, "context"), { recursive: true });
-      mkd(join(runDir, "final"), { recursive: true });
-      writeFileSync(join(runDir, "final", "patch.diff"), patchText);
-      writeFileSync(
-        join(runDir, "final", "work_product.yaml"),
-        `id: wp-${status}\nkind: patch\nsource_task_id: task-${status}\nmeta:\n  patch_sha256: ${sha256(patchText)}\n`,
-      );
-      writeFileSync(
-        join(runDir, "context", "task.yaml"),
-        [
-          "schema_version: 2",
-          `task_id: task-${status}`,
-          "created_at: 2026-07-15T00:00:00.000Z",
-          "repo:",
-          `  root: ${JSON.stringify(dir)}`,
-          "  base_ref: HEAD",
-          "mode:",
-          "  kind: agent",
-          "user_intent:",
-          "  raw: thread gate test",
-          "tests:",
-          "  commands: []",
-          "",
-        ].join("\n"),
-      );
-      // D8: a "blocked" seed is a succeeded lifecycle with review=blocked (a
-      // needs-decision terminal); a "success" seed is succeeded + review approved.
-      const factsYaml =
-        status === "success"
-          ? "  lifecycle: succeeded\n  review: approved\n  checks: passed\n  noChanges: false\n  reason: null\n"
-          : "  lifecycle: succeeded\n  review: blocked\n  checks: not_configured\n  noChanges: false\n  reason: review_blocked\n";
-      writeFileSync(
-        join(runDir, "arbitration", "decision.yaml"),
-        `winner: a01\nfacts:\n${factsYaml}final_verify:\n  attempted: true\n  applied_cleanly: true\n  gates_passed: true\n`,
-      );
-    };
-    seedRun(blockedRunDir, "blocked");
-    seedRun(headRunDir, "success");
-    const now = new Date().toISOString();
-    const threadDelivery = {
-      mode: "apply" as const,
-      applied: true,
-      finalVerify: {
-        attempted: true,
-        base_sha: "target-preimage-1",
-        applied_cleanly: true,
-        gates_passed: true,
-        gates: [{ id: "thread-gate", status: "pass" }],
-        duration_ms: 7,
-        reason: null,
-      },
-      targetPreimageSha: "target-preimage-1",
-    };
-    const threadObj: Record<string, unknown> = {
-      schema_version: 2,
-      id: "th-gate",
-      created_at: now,
-      updated_at: now,
-      repo: { root: dir, base_ref: "HEAD" },
-      title: "gated thread",
-      mode: "agent",
-      workspace: { mode: "isolated", worktree_path: join(dir, "tree"), base_sha: "abc" },
-      auth_preference: "auto",
-      primary_harness: null,
-      eligible_harnesses: [],
-      routingGoal: "auto",
-      run_ids: ["run-blocked", "run-head"],
-      head_run_id: "run-head",
-      state: "active",
-    };
-    let applied = 0;
-    const operatorDecisions = new Map<string, ControlOperatorDecisionRecord>();
-    const daemon: DaemonFacadeClient = {
-      async enqueue() {
-        return { id: "j", state: "queued" };
-      },
-      async status() {
-        return { id: "job-head", state: "succeeded", runId: "run-head", runDir: headRunDir };
-      },
-      async list() {
-        return [
-          {
-            id: "job-blocked",
-            state: "blocked",
-            runId: "run-blocked",
-            runDir: blockedRunDir,
-          },
-          { id: "job-head", state: "succeeded", runId: "run-head", runDir: headRunDir },
-        ];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    const server = new DaemonControlApiServer({
-      ...readyIdentity,
-      token,
-      daemon,
-      services: {
-        ...inMemoryDeliveryServices(),
-        operatorDecision: (runId) => operatorDecisions.get(runId) ?? null,
-        recordOperatorDecision: (runId, _params, decision) => {
-          operatorDecisions.set(runId, decision);
-          return { record: decision, reused: false };
-        },
-        threadDetail: async () => ({ thread: threadObj, sessions: [], turns: [] }),
-        applyThread: async () => {
-          applied += 1;
-          return {
-            applied: true,
-            status: "applied",
-            headMoved: false,
-            detail: null,
-            delivery: threadDelivery,
-          };
-        },
-      },
-    });
-    const { host, port } = await server.start();
-    const base = `http://${host}:${port}`;
-    try {
-      const blockedRes = await apiFetch(`${base}/threads/th-gate/apply`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ mode: "apply" }),
-      });
-      expect(blockedRes.status).toBe(409);
-      expect(((await blockedRes.json()) as { code: string }).code).toBe("thread_run_unverified");
-      expect(applied).toBe(0);
-
-      // A typed decision for the earlier blocked contribution unblocks the
-      // accumulated delivery; deciding only the successful HEAD would not.
-      operatorDecisions.set("run-blocked", {
-        action: "accept_risk",
-        findingIds: [],
-        acceptedRisks: ["test owner accepted"],
-        patchSha256: sha256(patchText),
-        decidedAt: now,
-      });
-      const okRes = await apiFetch(`${base}/threads/th-gate/apply`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "thread-apply-1" },
-        body: JSON.stringify({ mode: "apply" }),
-      });
-      expect(okRes.status).toBe(200);
-      const okBody = (await okRes.json()) as {
-        delivery: {
-          finalVerify: unknown;
-          targetPreimageSha: string;
-        };
+  it.each(["blocked", "succeeded"])(
+    "thread apply gates every undelivered contribution with a blocked review (job %s, INV-113)",
+    async (state) => {
+      const dir = reapMk(join(tmpdir(), "claudexor-thread-gate-"));
+      const blockedRunDir = join(dir, "run-blocked");
+      const headRunDir = join(dir, "run-head");
+      const { mkdirSync: mkd } = await import("node:fs");
+      const patchText = "diff --git a/x b/x\n";
+      const seedRun = (runDir: string, status: "blocked" | "success") => {
+        mkd(join(runDir, "arbitration"), { recursive: true });
+        mkd(join(runDir, "context"), { recursive: true });
+        mkd(join(runDir, "final"), { recursive: true });
+        writeFileSync(join(runDir, "final", "patch.diff"), patchText);
+        writeFileSync(
+          join(runDir, "final", "work_product.yaml"),
+          `id: wp-${status}\nkind: patch\nsource_task_id: task-${status}\nmeta:\n  patch_sha256: ${sha256(patchText)}\n`,
+        );
+        writeFileSync(
+          join(runDir, "context", "task.yaml"),
+          [
+            "schema_version: 2",
+            `task_id: task-${status}`,
+            "created_at: 2026-07-15T00:00:00.000Z",
+            "repo:",
+            `  root: ${JSON.stringify(dir)}`,
+            "  base_ref: HEAD",
+            "mode:",
+            "  kind: agent",
+            "user_intent:",
+            "  raw: thread gate test",
+            "tests:",
+            "  commands: []",
+            "",
+          ].join("\n"),
+        );
+        // D8: a "blocked" seed is a succeeded lifecycle with review=blocked (a
+        // needs-decision terminal); a "success" seed is succeeded + review approved.
+        const factsYaml =
+          status === "success"
+            ? "  lifecycle: succeeded\n  review: approved\n  checks: passed\n  noChanges: false\n  reason: null\n"
+            : "  lifecycle: succeeded\n  review: blocked\n  checks: not_configured\n  noChanges: false\n  reason: review_blocked\n";
+        writeFileSync(
+          join(runDir, "arbitration", "decision.yaml"),
+          `winner: a01\nfacts:\n${factsYaml}final_verify:\n  attempted: true\n  applied_cleanly: true\n  gates_passed: true\n`,
+        );
       };
-      expect(okBody.delivery.finalVerify).toEqual(threadDelivery.finalVerify);
-      expect(okBody.delivery.targetPreimageSha).toBe(threadDelivery.targetPreimageSha);
-      expect(applied).toBe(1);
-
-      const replay = await apiFetch(`${base}/threads/th-gate/apply`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "thread-apply-1" },
-        body: JSON.stringify({ mode: "apply" }),
+      seedRun(blockedRunDir, "blocked");
+      seedRun(headRunDir, "success");
+      const now = new Date().toISOString();
+      const threadDelivery = {
+        mode: "apply" as const,
+        applied: true,
+        finalVerify: {
+          attempted: true,
+          base_sha: "target-preimage-1",
+          applied_cleanly: true,
+          gates_passed: true,
+          gates: [{ id: "thread-gate", status: "pass" }],
+          duration_ms: 7,
+          reason: null,
+        },
+        targetPreimageSha: "target-preimage-1",
+      };
+      const threadObj: Record<string, unknown> = {
+        schema_version: 2,
+        id: "th-gate",
+        created_at: now,
+        updated_at: now,
+        repo: { root: dir, base_ref: "HEAD" },
+        title: "gated thread",
+        mode: "agent",
+        workspace: { mode: "isolated", worktree_path: join(dir, "tree"), base_sha: "abc" },
+        auth_preference: "auto",
+        primary_harness: null,
+        eligible_harnesses: [],
+        routingGoal: "auto",
+        run_ids: ["run-blocked", "run-head"],
+        head_run_id: "run-head",
+        state: "active",
+      };
+      let applied = 0;
+      const operatorDecisions = new Map<string, ControlOperatorDecisionRecord>();
+      const daemon: DaemonFacadeClient = {
+        async enqueue() {
+          return { id: "j", state: "queued" };
+        },
+        async status() {
+          return { id: "job-head", state: "succeeded", runId: "run-head", runDir: headRunDir };
+        },
+        async list() {
+          return [
+            {
+              id: "job-blocked",
+              state,
+              runId: "run-blocked",
+              runDir: blockedRunDir,
+            },
+            { id: "job-head", state: "succeeded", runId: "run-head", runDir: headRunDir },
+          ];
+        },
+        async cancel() {
+          return { ok: true };
+        },
+      };
+      const server = new DaemonControlApiServer({
+        ...readyIdentity,
+        token,
+        daemon,
+        services: {
+          ...inMemoryDeliveryServices(),
+          operatorDecision: (runId) => operatorDecisions.get(runId) ?? null,
+          recordOperatorDecision: (runId, _params, decision) => {
+            operatorDecisions.set(runId, decision);
+            return { record: decision, reused: false };
+          },
+          threadDetail: async () => ({ thread: threadObj, sessions: [], turns: [] }),
+          applyThread: async () => {
+            applied += 1;
+            return {
+              applied: true,
+              status: "applied",
+              headMoved: false,
+              detail: null,
+              delivery: threadDelivery,
+            };
+          },
+        },
       });
-      expect(replay.status).toBe(200);
-      const replayBody = (await replay.json()) as typeof okBody;
-      expect(replayBody.delivery.finalVerify).toEqual(okBody.delivery.finalVerify);
-      expect(replayBody.delivery.targetPreimageSha).toBe(okBody.delivery.targetPreimageSha);
-      expect(applied).toBe(1);
+      const { host, port } = await server.start();
+      const base = `http://${host}:${port}`;
+      try {
+        const blockedRes = await apiFetch(`${base}/threads/th-gate/apply`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ mode: "apply" }),
+        });
+        expect(blockedRes.status).toBe(409);
+        expect(await blockedRes.json()).toMatchObject({
+          code: "thread_run_unverified",
+          message: expect.stringContaining("run-blocked"),
+        });
+        expect(applied).toBe(0);
 
-      // Once the prefix is durably delivered, it is not re-gated on a later
-      // apply. Only the suffix after this watermark remains eligible work.
-      (threadObj.workspace as Record<string, unknown>).delivered_through_run_id = "run-blocked";
-      operatorDecisions.clear();
-      const watermarkRes = await apiFetch(`${base}/threads/th-gate/apply`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ mode: "apply" }),
-      });
-      expect(watermarkRes.status).toBe(200);
-      expect(applied).toBe(2);
-    } finally {
-      await server.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+        // A typed decision for the earlier blocked contribution unblocks the
+        // accumulated delivery; deciding only the successful HEAD would not.
+        operatorDecisions.set("run-blocked", {
+          action: "accept_risk",
+          findingIds: [],
+          acceptedRisks: ["test owner accepted"],
+          patchSha256: sha256(patchText),
+          decidedAt: now,
+        });
+        const okRes = await apiFetch(`${base}/threads/th-gate/apply`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "thread-apply-1" },
+          body: JSON.stringify({ mode: "apply" }),
+        });
+        expect(okRes.status).toBe(200);
+        const okBody = (await okRes.json()) as {
+          delivery: {
+            finalVerify: unknown;
+            targetPreimageSha: string;
+          };
+        };
+        expect(okBody.delivery.finalVerify).toEqual(threadDelivery.finalVerify);
+        expect(okBody.delivery.targetPreimageSha).toBe(threadDelivery.targetPreimageSha);
+        expect(applied).toBe(1);
+
+        const replay = await apiFetch(`${base}/threads/th-gate/apply`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "thread-apply-1" },
+          body: JSON.stringify({ mode: "apply" }),
+        });
+        expect(replay.status).toBe(200);
+        const replayBody = (await replay.json()) as typeof okBody;
+        expect(replayBody.delivery.finalVerify).toEqual(okBody.delivery.finalVerify);
+        expect(replayBody.delivery.targetPreimageSha).toBe(okBody.delivery.targetPreimageSha);
+        expect(applied).toBe(1);
+
+        // Once the prefix is durably delivered, it is not re-gated on a later
+        // apply. Only the suffix after this watermark remains eligible work.
+        (threadObj.workspace as Record<string, unknown>).delivered_through_run_id = "run-blocked";
+        operatorDecisions.clear();
+        const watermarkRes = await apiFetch(`${base}/threads/th-gate/apply`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ mode: "apply" }),
+        });
+        expect(watermarkRes.status).toBe(200);
+        expect(applied).toBe(2);
+      } finally {
+        await server.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   for (const activeState of ["queued", "running"] as const) {
     // Lifecycle busy semantics (owner decision E4 = A): ONLY purge refuses, and
@@ -8275,139 +7648,6 @@ describe("DaemonControlApiServer", () => {
     });
   }
 
-  it("allows manual apply when a valid task contract explicitly has no test commands", async () => {
-    const { daemon, record } = fakeDaemon();
-    const project = reapMk(join(tmpdir(), "claudexor-empty-gates-"));
-    try {
-      execFileSync("git", ["init", "-q"], { cwd: project });
-      execFileSync("git", ["config", "user.name", "Claudexor Test"], { cwd: project });
-      execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: project });
-      writeFileSync(join(project, "x"), "old\n");
-      execFileSync("git", ["add", "x"], { cwd: project });
-      execFileSync("git", ["commit", "-qm", "base"], { cwd: project });
-
-      record.params = {
-        ...(record.params as Record<string, unknown>),
-        scope: { kind: "project", root: project, context: "auto" },
-      };
-      const taskPath = join(record.runDir as string, "context", "task.yaml");
-      writeFileSync(
-        taskPath,
-        readFileSync(taskPath, "utf8").replace(
-          JSON.stringify(record.runDir),
-          JSON.stringify(project),
-        ),
-      );
-      const patch = [
-        "diff --git a/x b/x",
-        "--- a/x",
-        "+++ b/x",
-        "@@ -1 +1 @@",
-        "-old",
-        "+new",
-        "",
-      ].join("\n");
-      writeFileSync(join(record.runDir as string, "final", "patch.diff"), patch);
-      writeFileSync(
-        join(record.runDir as string, "final", "work_product.yaml"),
-        `id: wp-test\nkind: patch\nsource_task_id: task-d1\nmeta:\n  patch_sha256: ${sha256(patch)}\n`,
-      );
-
-      await withDaemonServer(
-        daemon,
-        async (base) => {
-          const response = await apiFetch(`${base}/runs/run-d1/apply`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${token}` },
-            body: JSON.stringify({ mode: "apply" }),
-          });
-          expect(response.status).toBe(200);
-          expect(readFileSync(join(project, "x"), "utf8")).toBe("new\n");
-          // Round-15 #2 pin (D8/V8): a successful apply durably flips the
-          // MUTABLE delivery state (final/delivery_state.yaml), so retention
-          // stops classifying the delivered patch as actionable (and Revert
-          // becomes offerable). work_product.yaml stays immutable.
-          const ds = parseYaml(
-            readFileSync(join(record.runDir as string, "final", "delivery_state.yaml"), "utf8"),
-          ) as { applyState?: string };
-          expect(ds.applyState).toBe("applied");
-        },
-        undefined,
-        inMemoryDeliveryServices(),
-      );
-    } finally {
-      rmSync(project, { recursive: true, force: true });
-    }
-  });
-
-  it("reflects a successful apply in the GET /runs summary IMMEDIATELY (delivery_state is in the cache fingerprint) [B7]", async () => {
-    const { daemon, record } = fakeDaemon();
-    const project = reapMk(join(tmpdir(), "claudexor-b7-apply-cache-"));
-    try {
-      execFileSync("git", ["init", "-q"], { cwd: project });
-      execFileSync("git", ["config", "user.name", "Claudexor Test"], { cwd: project });
-      execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: project });
-      writeFileSync(join(project, "x"), "old\n");
-      execFileSync("git", ["add", "x"], { cwd: project });
-      execFileSync("git", ["commit", "-qm", "base"], { cwd: project });
-
-      record.params = {
-        ...(record.params as Record<string, unknown>),
-        scope: { kind: "project", root: project, context: "auto" },
-      };
-      const taskPath = join(record.runDir as string, "context", "task.yaml");
-      writeFileSync(
-        taskPath,
-        readFileSync(taskPath, "utf8").replace(
-          JSON.stringify(record.runDir),
-          JSON.stringify(project),
-        ),
-      );
-      const patch = [
-        "diff --git a/x b/x",
-        "--- a/x",
-        "+++ b/x",
-        "@@ -1 +1 @@",
-        "-old",
-        "+new",
-        "",
-      ].join("\n");
-      writeFileSync(join(record.runDir as string, "final", "patch.diff"), patch);
-      writeFileSync(
-        join(record.runDir as string, "final", "work_product.yaml"),
-        `id: wp-test\nkind: patch\nsource_task_id: task-d1\nmeta:\n  patch_sha256: ${sha256(patch)}\n`,
-      );
-
-      await withDaemonServer(
-        daemon,
-        async (base) => {
-          const listApplyState = async (): Promise<string | undefined> => {
-            const body = (await (
-              await apiFetch(`${base}/runs`, { headers: { authorization: `Bearer ${token}` } })
-            ).json()) as { runs: { runId: string; result?: { applyState?: string } }[] };
-            return body.runs.find((r) => r.runId === "run-d1")?.result?.applyState;
-          };
-          // First GET populates the summary-list cache with not_applied.
-          expect(await listApplyState()).toBe("not_applied");
-          const response = await apiFetch(`${base}/runs/run-d1/apply`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${token}` },
-            body: JSON.stringify({ mode: "apply" }),
-          });
-          expect(response.status).toBe(200);
-          // The apply route writes ONLY delivery_state.yaml; the summary list must
-          // still reflect it immediately (regression: it was cached stale because
-          // delivery_state.yaml was absent from summaryFingerprint).
-          expect(await listApplyState()).toBe("applied");
-        },
-        undefined,
-        inMemoryDeliveryServices(),
-      );
-    } finally {
-      rmSync(project, { recursive: true, force: true });
-    }
-  });
-
   // Shared git-project fixture for the delivery-truth apply tests (QA-021 / #26).
   async function withAppliableProject(
     fn: (base: string, project: string, record: DaemonRunRecord) => Promise<void>,
@@ -8459,8 +7699,16 @@ describe("DaemonControlApiServer", () => {
     }
   }
 
-  it("replaying apply on an already-delivered run is a typed idempotent no-op, not a 409 conflict (#26)", async () => {
-    await withAppliableProject(async (base, project) => {
+  it("records manual apply without test commands and reports both dry-run and fresh replay as already applied (#26)", async () => {
+    await withAppliableProject(async (base, project, record) => {
+      const listApplyState = async (): Promise<string | undefined> => {
+        const body = (await (
+          await apiFetch(`${base}/runs`, { headers: { authorization: `Bearer ${token}` } })
+        ).json()) as { runs: { runId: string; result?: { applyState?: string } }[] };
+        return body.runs.find((r) => r.runId === "run-d1")?.result?.applyState;
+      };
+      // First GET populates the summary-list cache with not_applied.
+      expect(await listApplyState()).toBe("not_applied");
       const apply = () =>
         apiFetch(`${base}/runs/run-d1/apply`, {
           method: "POST",
@@ -8471,40 +7719,43 @@ describe("DaemonControlApiServer", () => {
       // is a fresh command (the exact #26 repro: separate CLI invocations).
       const first = await apply();
       expect(first.status).toBe(200);
-      expect(((await first.json()) as { applied?: boolean }).applied).toBe(true);
-      expect(readFileSync(join(project, "x"), "utf8")).toBe("new\n");
-
-      const second = await apply();
-      expect(second.status).toBe(200); // was 409 "patch does not apply"
-      const receipt = (await second.json()) as {
-        applied: boolean;
-        treeMutated?: boolean;
-        detail?: string;
-      };
-      expect(receipt.applied).toBe(true);
-      expect(receipt.treeMutated).toBe(false);
-      expect(receipt.detail).toMatch(/already applied/i);
-      // No second physical delivery: the file is unchanged.
-      expect(readFileSync(join(project, "x"), "utf8")).toBe("new\n");
-    });
-  });
-
-  it("apply --dry-run after delivery reports the already-applied no-op instead of 'patch does not apply' (#26)", async () => {
-    await withAppliableProject(async (base) => {
-      await apiFetch(`${base}/runs/run-d1/apply`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ mode: "apply" }),
+      expect(await first.json()).toMatchObject({
+        applied: true,
+        alreadyApplied: false,
+        deliveryStatus: "applied",
+        finalVerify: { attempted: true, applied_cleanly: true, gates: [] },
       });
+      expect(readFileSync(join(project, "x"), "utf8")).toBe("new\n");
+      const ds = parseYaml(
+        readFileSync(join(record.runDir as string, "final", "delivery_state.yaml"), "utf8"),
+      ) as { applyState?: string };
+      expect(ds.applyState).toBe("applied");
+      // Re-read the primed list before any subsequent command can refresh delivery state.
+      expect(await listApplyState()).toBe("applied");
       const check = await apiFetch(`${base}/runs/run-d1/apply/check`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}` },
         body: JSON.stringify({}),
       });
-      expect(check.status).toBe(200); // was 409 fresh-final-check / patch-does-not-apply
-      const body = (await check.json()) as { ok: boolean; stderr: string };
-      expect(body.ok).toBe(true);
-      expect(body.stderr).toMatch(/already applied/i);
+      expect(check.status).toBe(200);
+      expect(await check.json()).toMatchObject({
+        ok: true,
+        alreadyApplied: true,
+        stderr: expect.stringMatching(/already applied/i),
+      });
+      expect(readFileSync(join(project, "x"), "utf8")).toBe("new\n");
+
+      const second = await apply();
+      expect(second.status).toBe(200); // was 409 "patch does not apply"
+      expect(await second.json()).toMatchObject({
+        applied: true,
+        alreadyApplied: true,
+        deliveryStatus: "already_applied",
+        treeMutated: false,
+        detail: expect.stringMatching(/already applied/i),
+      });
+      // No second physical delivery: the file is unchanged.
+      expect(readFileSync(join(project, "x"), "utf8")).toBe("new\n");
     });
   });
 
@@ -8789,6 +8040,7 @@ describe("DaemonControlApiServer", () => {
         });
         expect(applied.status).toBe(409);
         const body = await applied.text();
+        expect(JSON.parse(body)).toMatchObject({ code: "delivery_refused" });
         // An ordinary conflict, decided on the exact patch — not the typed
         // exact-bytes refusal and never a partial apply of the redacted copy.
         expect(body).not.toContain("patch_exact_bytes_unavailable");
@@ -8867,23 +8119,26 @@ describe("DaemonControlApiServer", () => {
           const body = (await pr.json()) as { code?: string; message?: string };
           expect(body.code).toBe("publication_scan_unavailable");
           expect(body.message).toContain("refusing 'pr' delivery");
+          expect(execFileSync("git", ["branch", "--list"], { cwd: project }).toString()).toBe(
+            branchesBefore,
+          );
+          expect(readFileSync(join(project, "x"), "utf8")).toBe("old\n");
+
+          // Local delivery of the same patch is allowed: the bytes are already here.
+          const commit = await apiFetch(`${base}/runs/run-d1/apply`, {
+            method: "POST",
+            headers: authed(),
+            body: JSON.stringify({ mode: "commit", message: "local" }),
+          });
+          expect(commit.status).toBe(200);
+          expect(((await commit.json()) as { applied: boolean }).applied).toBe(true);
+          expect(execFileSync("git", ["show", "HEAD:x"], { cwd: project, encoding: "utf8" })).toBe(
+            "new\n",
+          );
         } finally {
           if (saved === undefined) delete process.env.CLAUDEXOR_BETTERLEAKS_PATH;
           else process.env.CLAUDEXOR_BETTERLEAKS_PATH = saved;
         }
-        expect(execFileSync("git", ["branch", "--list"], { cwd: project }).toString()).toBe(
-          branchesBefore,
-        );
-        expect(readFileSync(join(project, "x"), "utf8")).toBe("old\n");
-
-        // Local delivery of the same patch is allowed: the bytes are already here.
-        const commit = await apiFetch(`${base}/runs/run-d1/apply`, {
-          method: "POST",
-          headers: authed(),
-          body: JSON.stringify({ mode: "commit", message: "local" }),
-        });
-        expect(commit.status).toBe(200);
-        expect(((await commit.json()) as { applied: boolean }).applied).toBe(true);
       });
     });
   });
@@ -8994,42 +8249,7 @@ describe("DaemonControlApiServer", () => {
       });
       expect(check.status).toBe(409);
       expect(await check.text()).toMatch(/needs more input/i);
-    });
-  });
 
-  it("POST /runs/:id/decision REJECTS accept_risk on a work_state-only needs_input veto with a typed problem (no false ACK)", async () => {
-    // D-16 wave-1 fix: a work_state veto is non-overridable. The decision endpoint
-    // previously ACKed accept_risk ("Apply is now available") because needsDecision
-    // folded work_state in — then the gate refused. Now the endpoint rejects the
-    // override up front with a typed problem, so there is no false ACK to hide the
-    // required input.
-    const { daemon, record } = fakeDaemon();
-    writeFileSync(
-      join(record.runDir as string, "arbitration", "decision.yaml"),
-      [
-        "winner: a01",
-        "facts:",
-        "  lifecycle: succeeded",
-        "  review: approved",
-        "  checks: passed",
-        "  noChanges: false",
-        "  reason: input_required",
-        "  work_state:",
-        "    state: needs_input",
-        "    source: constrained",
-        "    required_inputs:",
-        "      - kind: decision",
-        "        locator: null",
-        "        description: which database backend?",
-        "verification_basis: none",
-        "final_verify:",
-        "  attempted: true",
-        "  applied_cleanly: true",
-        "  gates_passed: true",
-        "",
-      ].join("\n"),
-    );
-    await withDaemonServer(daemon, async (base) => {
       const decision = await apiFetch(`${base}/runs/run-d1/decision`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "workstate-refuse-1" },
@@ -9172,7 +8392,10 @@ describe("DaemonControlApiServer", () => {
           body: JSON.stringify({ mode: "apply" }),
         });
         expect(response.status).toBe(503);
-        expect(((await response.json()) as { code: string }).code).toBe("artifact_read_failed");
+        expect(await response.json()).toMatchObject({
+          code: "artifact_read_failed",
+          message: expect.stringContaining("final/work_product.yaml"),
+        });
         expect(applied).toBe(0);
       } finally {
         chmodSync(record, 0o600);
@@ -9182,66 +8405,81 @@ describe("DaemonControlApiServer", () => {
     },
   );
 
-  it("refuses a successful thread run whose required patch artifact is missing", async () => {
-    const dir = reapMk(join(tmpdir(), "claudexor-thread-missing-patch-"));
-    const runDir = join(dir, "run");
-    mkdirSync(runDir, { recursive: true });
-    const now = new Date().toISOString();
-    const daemon: DaemonFacadeClient = {
-      async enqueue() {
-        return { id: "job", state: "queued" };
-      },
-      async status() {
-        return { id: "job", state: "succeeded", runId: "run-missing", runDir };
-      },
-      async list() {
-        return [{ id: "job", state: "succeeded", runId: "run-missing", runDir }];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    let applied = 0;
-    const server = new DaemonControlApiServer({
-      ...readyIdentity,
-      token,
-      daemon,
-      services: {
-        threadDetail: async () => ({
-          thread: {
-            id: "th-missing",
-            created_at: now,
-            updated_at: now,
-            repo: { root: dir, base_ref: "HEAD" },
-            workspace: { mode: "in_place", base_sha: "abc" },
-            run_ids: ["run-missing"],
-            head_run_id: "run-missing",
-            state: "active",
-          },
-          sessions: [],
-          turns: [],
-        }),
-        applyThread: async () => {
-          applied += 1;
-          return { applied: true, status: "applied" };
+  it.each([false, true])(
+    "refuses a successful thread run whose required patch artifact is missing (work product %s)",
+    async (withProduct) => {
+      const dir = reapMk(join(tmpdir(), "claudexor-thread-missing-patch-"));
+      const runDir = join(dir, "run");
+      mkdirSync(runDir, { recursive: true });
+      if (withProduct) {
+        mkdirSync(join(runDir, "final"));
+        writeFileSync(
+          join(runDir, "final", "work_product.yaml"),
+          `id: wp-missing\nkind: patch\nsource_task_id: task-missing\nmeta:\n  patch_sha256: ${sha256("missing")}\n`,
+        );
+      }
+      const now = new Date().toISOString();
+      const daemon: DaemonFacadeClient = {
+        async enqueue() {
+          return { id: "job", state: "queued" };
         },
-      },
-    });
-    const { host, port } = await server.start();
-    try {
-      const response = await apiFetch(`http://${host}:${port}/threads/th-missing/apply`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ mode: "apply" }),
+        async status() {
+          return { id: "job", state: "succeeded", runId: "run-missing", runDir };
+        },
+        async list() {
+          return [{ id: "job", state: "succeeded", runId: "run-missing", runDir }];
+        },
+        async cancel() {
+          return { ok: true };
+        },
+      };
+      let applied = 0;
+      const server = new DaemonControlApiServer({
+        ...readyIdentity,
+        token,
+        daemon,
+        services: {
+          threadDetail: async () => ({
+            thread: {
+              id: "th-missing",
+              created_at: now,
+              updated_at: now,
+              repo: { root: dir, base_ref: "HEAD" },
+              workspace: { mode: "in_place", base_sha: "abc" },
+              run_ids: ["run-missing"],
+              head_run_id: "run-missing",
+              state: "active",
+            },
+            sessions: [],
+            turns: [],
+          }),
+          applyThread: async () => {
+            applied += 1;
+            return { applied: true, status: "applied" };
+          },
+        },
       });
-      expect(response.status).toBe(409);
-      expect(((await response.json()) as { code: string }).code).toBe("thread_run_unverifiable");
-      expect(applied).toBe(0);
-    } finally {
-      await server.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+      const { host, port } = await server.start();
+      try {
+        const response = await apiFetch(`http://${host}:${port}/threads/th-missing/apply`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ mode: "apply" }),
+        });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: "thread_run_unverifiable",
+          message: expect.stringContaining(
+            "thread run run-missing is missing required patch evidence",
+          ),
+        });
+        expect(applied).toBe(0);
+      } finally {
+        await server.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("streams events for a QUEUED job (SSE waits with heartbeats, binds the run dir when it appears)", async () => {
     // GET /runs/:id/events on a queued job must open the stream and
@@ -9267,14 +8505,30 @@ describe("DaemonControlApiServer", () => {
         return { ok: true };
       },
     };
-    const server = new DaemonControlApiServer({ ...readyIdentity, token, daemon, pollMs: 5 });
+    const server = new DaemonControlApiServer({
+      ...readyIdentity,
+      token,
+      daemon,
+      pollMs: 5,
+      heartbeatMs: 25,
+    });
     const { host, port } = await server.start();
     try {
       const res = await apiFetch(`http://${host}:${port}/runs/job-q1/events`, {
+        signal: AbortSignal.timeout(10_000),
         headers: { authorization: `Bearer ${token}` },
       });
       expect(res.status).toBe(200); // stream OPEN while queued (was a 404)
       const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+      let text = "";
+      const decoder = new TextDecoder();
+      const read = async () => {
+        const { value, done } = await reader.read();
+        if (!done) text += decoder.decode(value, { stream: true });
+        return !done;
+      };
+      while (text.split("\n\n").length < 3 && (await read())) {}
+      expect(text).toMatch(/^: connected\n\n: ping \d+\n\n/);
       // Flip to running with a terminal event already in the log.
       writeFileSync(
         join(runDir, "events.jsonl"),
@@ -9282,56 +8536,57 @@ describe("DaemonControlApiServer", () => {
           `${JSON.stringify({ seq: 2, ts: new Date().toISOString(), run_id: "run-q1", task_id: "t", type: "run.completed", payload: { status: "success" } })}\n`,
       );
       phase = "running";
-      let text = "";
-      const deadline = Date.now() + 10_000;
-      while (Date.now() < deadline && !text.includes("event: end")) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        text += new TextDecoder().decode(value);
-      }
-      expect(text).toContain("run.created");
-      expect(text).toContain("run.completed");
-      expect(text).toContain("event: end");
+      while (await read()) {}
+      expect([...text.matchAll(/^event: (.+)$/gm)].map((match) => match[1])).toEqual([
+        "run.created",
+        "run.completed",
+        "end",
+      ]);
     } finally {
       await server.stop();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
 
-  it("rejects old mode ids and inline env/secrets before daemon enqueue", async () => {
-    let enqueued = 0;
-    const daemon: DaemonFacadeClient = {
-      async enqueue() {
-        enqueued += 1;
-        return { id: "job", state: "queued" };
-      },
-      async status() {
-        return { id: "job", state: "queued" };
-      },
-      async list() {
-        return [];
-      },
-      async cancel() {
-        return { ok: true };
-      },
-    };
-    await withDaemonServer(daemon, async (base) => {
-      const oldMode = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ prompt: "x", mode: "daily" }),
-      });
-      expect(oldMode.status).toBe(400);
+  it.each([false, true])(
+    "rejects old mode ids and inline env before enqueue (project %s)",
+    async (project) => {
+      const scope = project
+        ? { kind: "project", root: reapMk(join(tmpdir(), "cx-start-validation-")) }
+        : undefined;
+      const { daemon } = fakeDaemon();
+      const enqueue = vi.spyOn(daemon, "enqueue");
+      await withDaemonServer(daemon, async (base) => {
+        const oldMode = await apiFetch(`${base}/runs`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ prompt: "x", mode: "daily", scope }),
+        });
+        expect(oldMode.status).toBe(400);
+        expect(await oldMode.json()).toMatchObject({
+          code: "invalid_request",
+          fieldErrors: { "/mode": expect.arrayContaining([expect.any(String)]) },
+        });
 
-      const inlineEnv = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ prompt: "x", mode: "agent", env: { OPENAI_API_KEY: "sk-nope" } }),
+        const inlineEnv = await apiFetch(`${base}/runs`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            prompt: "x",
+            mode: "agent",
+            scope,
+            env: { OPENAI_API_KEY: "sk-nope" },
+          }),
+        });
+        expect(inlineEnv.status).toBe(400);
+        expect(await inlineEnv.json()).toMatchObject({
+          code: "invalid_request",
+          fieldErrors: { "/env": expect.arrayContaining([expect.any(String)]) },
+        });
+        expect(enqueue).not.toHaveBeenCalled();
       });
-      expect(inlineEnv.status).toBe(400);
-      expect(enqueued).toBe(0);
-    });
-  });
+    },
+  );
 
   it("projects the LAST plan.progress event as planProgress", async () => {
     const { daemon, record } = fakeDaemon();
@@ -9365,9 +8620,13 @@ describe("DaemonControlApiServer", () => {
         headers: { authorization: `Bearer ${token}` },
       });
       const body = (await detail.json()) as {
-        planProgress: { items: Array<{ id: string; title: string; status: string }> } | null;
+        planProgress: {
+          evidence: string;
+          items: Array<{ id: string; title: string; status: string }>;
+        } | null;
       };
       expect(body.planProgress).not.toBeNull();
+      expect(body.planProgress?.evidence).toBe("complete");
       expect(body.planProgress!.items).toEqual([
         { id: "claude-0", title: "write tests", status: "completed" },
         { id: "claude-1", title: "ship", status: "in_progress" },
@@ -9450,41 +8709,33 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("QA-074: an ABSENT events file (queued run) is complete/empty, not evidence_unavailable", async () => {
-    const { daemon, record } = fakeDaemon();
-    // ENOENT is the legitimate never-written case — no marker, evidence complete.
-    rmSync(join(record.runDir!, "events.jsonl"), { force: true });
-    await withDaemonServer(daemon, async (base) => {
-      const detail = await apiFetch(`${base}/runs/run-d1`, {
-        headers: { authorization: `Bearer ${token}` },
+  it.each(["succeeded", "queued"])(
+    "QA-074: treats a missing event log as complete and empty (%s)",
+    async (state) => {
+      const { daemon, record } = fakeDaemon();
+      if (state === "queued") {
+        record.state = state;
+        delete record.runDir;
+        delete record.runId;
+      } else rmSync(join(record.runDir!, "events.jsonl"), { force: true });
+      await withDaemonServer(daemon, async (base) => {
+        const detail = await apiFetch(`${base}/runs/${record.runId ?? record.id}`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        expect(detail.status).toBe(200);
+        const body = (await detail.json()) as {
+          timeline: unknown[];
+          budget: { evidence: string };
+          planProgress: unknown;
+          summary: { state: string };
+        };
+        expect(body.summary.state).toBe(state);
+        expect(body.timeline).toEqual([]);
+        expect(body.budget.evidence).toBe("complete");
+        expect(body.planProgress).toBeNull();
       });
-      const body = (await detail.json()) as {
-        timeline: { type: string }[];
-        budget: { evidence: string };
-        planProgress: unknown | null;
-      };
-      expect(body.timeline.some((e) => e.type.startsWith("timeline.evidence_"))).toBe(false);
-      expect(body.budget.evidence).toBe("complete");
-      expect(body.planProgress).toBeNull();
-    });
-  });
-
-  it("QA-074: a fully-readable events file keeps a clean, unmarked projection", async () => {
-    const { daemon } = fakeDaemon();
-    await withDaemonServer(daemon, async (base) => {
-      const detail = await apiFetch(`${base}/runs/run-d1`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      const body = (await detail.json()) as {
-        timeline: { type: string }[];
-        budget: { evidence: string };
-        planProgress: { evidence: string } | null;
-      };
-      expect(body.timeline.some((e) => e.type.startsWith("timeline.evidence_"))).toBe(false);
-      expect(body.budget.evidence).toBe("complete");
-      if (body.planProgress) expect(body.planProgress.evidence).toBe("complete");
-    });
-  });
+    },
+  );
 
   it("projects candidate evidence cards from attempts/reviews/decision artifacts", async () => {
     const { daemon } = fakeDaemon();
@@ -9494,6 +8745,10 @@ describe("DaemonControlApiServer", () => {
       });
       expect(detail.status).toBe(200);
       const body = (await detail.json()) as {
+        timeline: { type: string }[];
+        budget: { evidence: string };
+        planProgress: unknown;
+        outcomeBanner: string | null;
         candidates: Array<{
           attemptId: string;
           harnessId: string;
@@ -9510,6 +8765,12 @@ describe("DaemonControlApiServer", () => {
           diffstat: { files: number; additions: number; deletions: number } | null;
         }>;
       };
+      expect(body.timeline.some((e) => e.type.startsWith("timeline.evidence_"))).toBe(false);
+      expect(body.budget.evidence).toBe("complete");
+      expect(body.planProgress).toBeNull();
+      // Server-owned headline, derived by status-projection.outcomeBanner — the
+      // client renders THIS verbatim above any model prose, never re-derives it.
+      expect(body.outcomeBanner).toBe("Candidate ready — NOT APPLIED");
       expect(body.candidates.length).toBe(2);
       const a = body.candidates.find((c) => c.attemptId === "a01")!;
       expect(a).toMatchObject({
@@ -9541,34 +8802,31 @@ describe("DaemonControlApiServer", () => {
   it("bounds primary output inline text while preserving full artifact bytes", async () => {
     const { daemon, record } = fakeDaemon();
     await withDaemonServer(daemon, async (base) => {
-      for (const [size, truncated] of [
-        [256 * 1024, false],
-        [256 * 1024 + 1, true],
-        [257 * 1024, true],
+      const cap = 256 * 1024;
+      const fullPrefix = "x".repeat(cap);
+      const utfPrefix = "x".repeat(cap - 1);
+      for (const [full, shown, truncated] of [
+        [fullPrefix, fullPrefix, false],
+        [fullPrefix + "x", fullPrefix, true],
+        [fullPrefix + "y".repeat(1024), fullPrefix, true],
+        [utfPrefix + "é", utfPrefix, true],
       ] as const) {
-        const full = "x".repeat(size);
         writeFileSync(join(record.runDir!, "final", "answer.md"), full);
-        const response = await apiFetch(`${base}/runs/run-d1`, {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(response.status).toBe(200);
-        const body = (await response.json()) as {
+        const headers = { authorization: `Bearer ${token}` };
+        const detail = await apiFetch(`${base}/runs/run-d1`, { headers });
+        expect(detail.status).toBe(200);
+        const { primaryOutput } = (await detail.json()) as {
           primaryOutput: { text: string; bytes: number; truncated: boolean };
         };
-        expect(body.primaryOutput.truncated).toBe(truncated);
-        expect(body.primaryOutput.bytes).toBe(size);
-        expect(Buffer.byteLength(body.primaryOutput.text)).toBeLessThanOrEqual(256 * 1024);
+        expect(primaryOutput.truncated).toBe(truncated);
+        expect(primaryOutput.bytes).toBe(Buffer.byteLength(full));
+        expect(primaryOutput.text === shown, `inline prefix for ${primaryOutput.bytes} bytes`).toBe(
+          true,
+        );
+        const file = await apiFetch(`${base}/runs/run-d1/artifacts/final/answer.md`, { headers });
+        expect(file.status).toBe(200);
+        expect(Buffer.from(await file.arrayBuffer()).equals(Buffer.from(full))).toBe(true);
       }
-      const utf = "x".repeat(256 * 1024 - 1) + "é";
-      writeFileSync(join(record.runDir!, "final", "answer.md"), utf);
-      const utfResponse = await apiFetch(`${base}/runs/run-d1`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      const utfBody = (await utfResponse.json()) as {
-        primaryOutput: { text: string; truncated: boolean };
-      };
-      expect(utfBody.primaryOutput.truncated).toBe(true);
-      expect(utfBody.primaryOutput.text).not.toContain("\uFFFD");
     });
   });
 
@@ -9783,6 +9041,7 @@ describe("DaemonControlApiServer", () => {
             authRoute: { profileId: string | null };
             inputTokenUsage: unknown;
             inputTokens: number;
+            outputTokens: number | null;
             cachedInputTokens: number;
           };
         }
@@ -9797,6 +9056,7 @@ describe("DaemonControlApiServer", () => {
       expect(summary.authRoute.profileId).toBe("work");
       expect(summary.inputTokenUsage).toEqual(normalized);
       expect(summary.inputTokens).toBe(200);
+      expect(summary.outputTokens).toBeNull();
       expect(summary.cachedInputTokens).toBe(150);
     });
   });
@@ -9852,14 +9112,20 @@ describe("DaemonControlApiServer", () => {
   it.each([
     ["run_id", "run-other"],
     ["task_id", "task-other"],
+    ["lifecycle", "failed"],
   ] as const)(
     "rejects a shape-valid RunFacts %s mismatch through detail and apply/check",
     async (field, mismatch) => {
       const { daemon, record } = fakeDaemon({ runFacts: "clean" });
-      const path = join(record.runDir as string, "final", "run_facts.yaml");
-      const facts = parseYaml(readFileSync(path, "utf8")) as Record<string, unknown>;
-      facts[field] = mismatch;
-      writeFileSync(path, stringifyYaml(facts));
+      if (field === "lifecycle") {
+        // The receipt stays valid. Only its daemon record disagrees.
+        record.state = mismatch;
+      } else {
+        const path = join(record.runDir as string, "final", "run_facts.yaml");
+        const facts = parseYaml(readFileSync(path, "utf8")) as Record<string, unknown>;
+        facts[field] = mismatch;
+        writeFileSync(path, stringifyYaml(facts));
+      }
 
       await withDaemonServer(daemon, async (base) => {
         const detail = await apiFetch(`${base}/runs/run-d1`, {
@@ -9884,33 +9150,6 @@ describe("DaemonControlApiServer", () => {
       });
     },
   );
-
-  it("rejects a shape-valid RunFacts lifecycle that conflicts with the terminal daemon record", async () => {
-    const { daemon, record } = fakeDaemon({ runFacts: "clean" });
-    record.state = "failed";
-
-    await withDaemonServer(daemon, async (base) => {
-      const detail = await apiFetch(`${base}/runs/run-d1`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(detail.status).toBe(500);
-      expect(await detail.json()).toMatchObject({
-        code: "run_facts_invalid",
-        retryable: false,
-      });
-
-      const check = await apiFetch(`${base}/runs/run-d1/apply/check`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({}),
-      });
-      expect(check.status).toBe(500);
-      expect(await check.json()).toMatchObject({
-        code: "run_facts_invalid",
-        retryable: false,
-      });
-    });
-  });
 
   it("refuses actual apply before mutation when canonical RunFacts identity is mismatched", async () => {
     await withAppliableProject(async (base, project, record) => {
@@ -10117,6 +9356,8 @@ describe("DaemonControlApiServer", () => {
         },
       })}\n`,
     );
+    const eventPath = join(legacyEvent.record.runDir!, "events.jsonl");
+    const eventBytes = readFileSync(eventPath);
     await withDaemonServer(legacyEvent.daemon, async (base) => {
       const detail = await apiFetch(`${base}/runs/run-d1`, {
         headers: { authorization: `Bearer ${token}` },
@@ -10136,6 +9377,7 @@ describe("DaemonControlApiServer", () => {
         valuationKnowledge: "estimated",
       });
     });
+    expect(readFileSync(eventPath)).toEqual(eventBytes);
 
     const legacyDecision = fakeDaemon();
     writeFileSync(
@@ -10156,6 +9398,8 @@ describe("DaemonControlApiServer", () => {
         "",
       ].join("\n"),
     );
+    const decisionPath = join(legacyDecision.record.runDir!, "arbitration", "decision.yaml");
+    const decisionBytes = readFileSync(decisionPath);
     await withDaemonServer(legacyDecision.daemon, async (base) => {
       const detail = await apiFetch(`${base}/runs/run-d1`, {
         headers: { authorization: `Bearer ${token}` },
@@ -10175,22 +9419,7 @@ describe("DaemonControlApiServer", () => {
         valuationKnowledge: "estimated",
       });
     });
-  });
-
-  it("carries the server-owned outcome banner on the run detail (D18)", async () => {
-    // fakeDaemon builds a succeeded run with a clean decision (review approved,
-    // checks passed) + a patch work product that has NOT been applied.
-    const { daemon } = fakeDaemon();
-    await withDaemonServer(daemon, async (base) => {
-      const detail = await apiFetch(`${base}/runs/run-d1`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(detail.status).toBe(200);
-      const body = (await detail.json()) as { outcomeBanner: string | null };
-      // Server-owned headline, derived by status-projection.outcomeBanner — the
-      // client renders THIS verbatim above any model prose, never re-derives it.
-      expect(body.outcomeBanner).toBe("Candidate ready — NOT APPLIED");
-    });
+    expect(readFileSync(decisionPath)).toEqual(decisionBytes);
   });
 
   it("serves the complete detail DTO with a bounded timeline over large retained history", async () => {
@@ -10210,7 +9439,9 @@ describe("DaemonControlApiServer", () => {
       );
     }
     lines.push("");
-    appendFileSync(join(record.runDir as string, "events.jsonl"), lines.join("\n"));
+    const path = join(record.runDir!, "events.jsonl");
+    const existing = readFileSync(path, "utf8").trimEnd().split("\n").length;
+    appendFileSync(path, lines.join("\n"));
     await withDaemonServer(daemon, async (base) => {
       const detail = await apiFetch(`${base}/runs/run-d1`, {
         headers: { authorization: `Bearer ${token}` },
@@ -10224,7 +9455,7 @@ describe("DaemonControlApiServer", () => {
         lastSeq: number;
       };
       expect(body.summary.runId).toBe("run-d1");
-      expect(body.lastSeq).toBeGreaterThanOrEqual(10_000);
+      expect(body.lastSeq).toBe(existing + 10_000);
       expect(body.timeline).toHaveLength(501);
       expect(body.timeline[0]!.type).toBe("timeline.truncated");
       expect(body.timeline.slice(1).map((row) => row.title)).toEqual(
@@ -10435,15 +9666,19 @@ describe("DaemonControlApiServer", () => {
 
   it("refuses symlink artifact escapes", async () => {
     const { daemon, record } = fakeDaemon();
-    const outside = join(tmpdir(), `claudexor-outside-${Date.now()}.txt`);
-    __reapDirs.push(outside);
+    const outside = join(reapMk(join(tmpdir(), "cx-outside-")), "other.txt");
     writeFileSync(outside, "outside secret\n");
     symlinkSync(outside, join(record.runDir as string, "final", "escape.txt"));
     await withDaemonServer(daemon, async (base) => {
       const listed = await apiFetch(`${base}/runs/run-d1/artifacts`, {
         headers: { authorization: `Bearer ${token}` },
       });
-      expect(await listed.text()).not.toContain("escape.txt");
+      expect(listed.status).toBe(200);
+      const text = await listed.text();
+      expect(JSON.parse(text).artifacts).toContainEqual(
+        expect.objectContaining({ path: "final/summary.md" }),
+      );
+      expect(text).not.toContain("escape.txt");
 
       const fetched = await apiFetch(`${base}/runs/run-d1/artifacts/final/escape.txt`, {
         headers: { authorization: `Bearer ${token}` },
@@ -10469,12 +9704,21 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("refuses apply when patch hash differs from work product metadata", async () => {
+  it.each([
+    ["hash", "hash does not match"],
+    ["lifecycle", "failed"],
+    ["decision", "A completed run is required before this change"],
+  ] as const)("refuses apply for invalid run evidence (%s)", async (invalid, message) => {
     const { daemon, record } = fakeDaemon();
-    writeFileSync(
-      join(record.runDir as string, "final", "patch.diff"),
-      "diff --git a/x b/x\n+changed\n",
-    );
+    if (invalid === "lifecycle") record.state = "failed";
+    else if (invalid === "decision") {
+      writeFileSync(join(record.runDir as string, "arbitration", "decision.yaml"), "winner: [\n");
+    } else {
+      writeFileSync(
+        join(record.runDir as string, "final", "patch.diff"),
+        "diff --git a/x b/x\n+changed\n",
+      );
+    }
     await withDaemonServer(daemon, async (base) => {
       const apply = await apiFetch(`${base}/runs/run-d1/apply/check`, {
         method: "POST",
@@ -10482,21 +9726,7 @@ describe("DaemonControlApiServer", () => {
         body: "{}",
       });
       expect(apply.status).toBe(409);
-      expect(await apply.text()).toContain("hash does not match");
-    });
-  });
-
-  it("refuses apply for a non-succeeded lifecycle even when a patch exists", async () => {
-    const { daemon, record } = fakeDaemon();
-    record.state = "failed";
-    await withDaemonServer(daemon, async (base) => {
-      const apply = await apiFetch(`${base}/runs/run-d1/apply/check`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: "{}",
-      });
-      expect(apply.status).toBe(409);
-      expect(await apply.text()).toContain("failed");
+      expect(await apply.text()).toContain(message);
     });
   });
 
@@ -10517,6 +9747,18 @@ describe("DaemonControlApiServer", () => {
           body: "{}",
         });
         expect(before.status).toBe(409);
+        const detail = async () => {
+          const response = await apiFetch(`${base}/runs/run-d1`, {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(response.status).toBe(200);
+          return (await response.json()) as {
+            lastSeq: number;
+            operatorDecision: { action: string } | null;
+            applyEligibility: { state: string } | null;
+          };
+        };
+        const initial = await detail();
 
         // Operator accepts the risk (typed, audited, hash-bound).
         const decideRequest = () =>
@@ -10536,6 +9778,9 @@ describe("DaemonControlApiServer", () => {
         expect(decide.status).toBe(200);
         const decisionBody = (await decide.json()) as { accepted: boolean };
         expect(decisionBody.accepted).toBe(true);
+        const recorded = await detail();
+        expect(recorded.lastSeq).toBeGreaterThan(initial.lastSeq);
+        expect(recorded.operatorDecision?.action).toBe(action);
         const replay = await decideRequest();
         expect(replay.status).toBe(200);
         expect(await replay.json()).toEqual(decisionBody);
@@ -10552,8 +9797,10 @@ describe("DaemonControlApiServer", () => {
           join(record.runDir as string, "arbitration", "operator_decision.yaml"),
           "utf8",
         );
-        expect(persisted).toContain(action);
-        expect(persisted).toContain("patch_sha256");
+        expect(parseYaml(persisted)).toMatchObject({
+          action,
+          patch_sha256: sha256("diff --git a/x b/x\n"),
+        });
 
         // The gate now passes for THIS patch...
         const after = await apiFetch(`${base}/runs/run-d1/apply/check`, {
@@ -10564,16 +9811,30 @@ describe("DaemonControlApiServer", () => {
         expect(after.status).toBe(200);
 
         // ...but a mutated patch invalidates the override (hash-bound).
-        writeFileSync(
-          join(record.runDir as string, "final", "patch.diff"),
-          "diff --git a/x b/x\n+tampered\n",
-        );
-        const tampered = await apiFetch(`${base}/runs/run-d1/apply/check`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: "{}",
+        const patch = "diff --git a/x b/x\n+tampered\n";
+        writeFileSync(join(record.runDir!, "final", "patch.diff"), patch);
+        const check = () =>
+          apiFetch(`${base}/runs/run-d1/apply/check`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+            body: "{}",
+          });
+        expect((await check()).status).toBe(409);
+
+        // Even a consistent replacement pair cannot inherit the old approval.
+        const product = join(record.runDir!, "final", "work_product.yaml");
+        const saved = parseYaml(readFileSync(product, "utf8"));
+        saved.meta.patch_sha256 = sha256(patch);
+        writeFileSync(product, stringifyYaml(saved));
+        const changed = await check();
+        expect(changed.status).toBe(409);
+        expect(await changed.json()).toMatchObject({
+          message: expect.stringMatching(/accept the risk/i),
         });
-        expect(tampered.status).toBe(409);
+        expect(await detail()).toMatchObject({
+          operatorDecision: null,
+          applyEligibility: { state: "needs_review" },
+        });
       });
     },
   );
@@ -10591,6 +9852,11 @@ describe("DaemonControlApiServer", () => {
       "winner: a01\nfacts:\n  lifecycle: succeeded\n  review: blocked\n  checks: not_configured\n  noChanges: false\n  reason: review_blocked\nfinal_verify:\n  attempted: true\n  applied_cleanly: true\n  gates_passed: true\n",
     );
     let newerTurnRunning = false;
+    const newer = { threadId: "th-risk-replay", turnId: "tn-newer" } as {
+      threadId: string;
+      turnId: string;
+      mode?: string;
+    };
     const wrapped: DaemonFacadeClient = {
       ...daemon,
       async list(query) {
@@ -10602,7 +9868,7 @@ describe("DaemonControlApiServer", () => {
                 id: "job-newer",
                 runId: "run-newer",
                 state: "running",
-                params: { threadId: "th-risk-replay", turnId: "tn-newer" },
+                params: newer,
               },
             ]
           : records;
@@ -10610,12 +9876,12 @@ describe("DaemonControlApiServer", () => {
     };
 
     await withDaemonServer(wrapped, async (base) => {
-      const request = () =>
+      const request = (key = "risk-before-busy") =>
         apiFetch(`${base}/runs/run-d1/decision`, {
           method: "POST",
           headers: {
             authorization: `Bearer ${token}`,
-            "Idempotency-Key": "risk-before-busy",
+            "Idempotency-Key": key,
           },
           body: JSON.stringify({ action: "accept_risk", acceptedRisks: ["reviewed"] }),
         });
@@ -10627,34 +9893,13 @@ describe("DaemonControlApiServer", () => {
       const replay = await request();
       expect(replay.status).toBe(200);
       expect(await replay.json()).toEqual(originalBody);
-    });
-  });
-
-  it("post-terminal audit appends keep the seq cursor strictly monotonic (SSE resume safety)", async () => {
-    const { daemon, record } = fakeDaemon();
-    record.state = "succeeded";
-    writeFileSync(
-      join(record.runDir as string, "arbitration", "decision.yaml"),
-      "winner: a01\nfacts:\n  lifecycle: succeeded\n  review: blocked\n  checks: not_configured\n  noChanges: false\n  reason: review_blocked\nfinal_verify:\n  attempted: true\n  applied_cleanly: true\n  gates_passed: true\n",
-    );
-    await withDaemonServer(daemon, async (base) => {
-      const before = (await (
-        await apiFetch(`${base}/runs/run-d1`, { headers: { authorization: `Bearer ${token}` } })
-      ).json()) as { lastSeq: number };
-      const decide = await apiFetch(`${base}/runs/run-d1/decision`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "decision-risk-2" },
-        body: JSON.stringify({ action: "accept_risk", acceptedRisks: ["r"] }),
-      });
-      expect(decide.status).toBe(200);
-      const after = (await (
-        await apiFetch(`${base}/runs/run-d1`, { headers: { authorization: `Bearer ${token}` } })
-      ).json()) as { lastSeq: number; operatorDecision?: { action: string } | null };
-      // The control.applied audit event appended to the terminal run must advance
-      // the durable cursor (a collision would break Last-Event-ID resume).
-      expect(after.lastSeq).toBeGreaterThan(before.lastSeq);
-      // ...and the persisted operator decision is server-projected for UIs.
-      expect(after.operatorDecision?.action).toBe("accept_risk");
+      newer.mode = "agent";
+      const fresh = await request("new-decision");
+      expect(fresh.status).toBe(409);
+      expect(await fresh.json()).toMatchObject({ code: "thread_busy" });
+      const accepted = await request();
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual(originalBody);
     });
   });
 
@@ -10670,16 +9915,17 @@ describe("DaemonControlApiServer", () => {
       join(record.runDir as string, "arbitration", "decision.yaml"),
       "winner: a01\nfacts:\n  lifecycle: succeeded\n  review: blocked\n  checks: not_configured\n  noChanges: false\n  reason: review_blocked\nfinal_verify:\n  attempted: true\n  applied_cleanly: true\n  gates_passed: true\n",
     );
-    let enqueued: Record<string, unknown> | undefined;
+    const attempts: unknown[] = [];
+    const runDir = reapMk(join(tmpdir(), "cx-rerun-"));
     const wrapped: DaemonFacadeClient = {
       ...daemon,
-      async enqueue(params: unknown, options) {
-        enqueued = params as Record<string, unknown>;
-        expect(options).toMatchObject({
-          idempotencyKey: "decision-rerun-1",
-          operation: "run.decision.rerun",
-        });
-        return daemon.enqueue(params, options);
+      async enqueue(params, options) {
+        attempts.push({ params, options });
+        return { id: "job-feedback", state: "queued", reused: false };
+      },
+      async status(id) {
+        if (id !== "job-feedback") return daemon.status(id);
+        return { id, state: "running", runId: "run-feedback", runDir };
       },
     };
     await withDaemonServer(wrapped, async (base) => {
@@ -10692,13 +9938,22 @@ describe("DaemonControlApiServer", () => {
         }),
       });
       expect(res.status).toBe(200);
-      const body = (await res.json()) as { status: string; newRunId?: string };
-      expect(body.status).toBe("requeued");
-      expect(body.newRunId).toBeTruthy();
-      expect(String(enqueued?.["prompt"])).toContain("Narrow the diff to src/auth only.");
-      expect(enqueued?.["parentRunId"]).toBe("run-d1");
-      expect(enqueued).not.toHaveProperty("retryOf");
-      expect(enqueued).not.toHaveProperty("protectedPathApprovals");
+      expect(await res.json()).toMatchObject({
+        status: "requeued",
+        newJobId: "job-feedback",
+        newRunId: "run-feedback",
+      });
+      expect(attempts).toMatchObject([
+        {
+          params: {
+            prompt: expect.stringContaining("Narrow the diff to src/auth only."),
+            parentRunId: "run-d1",
+          },
+          options: { idempotencyKey: "decision-rerun-1", operation: "run.decision.rerun" },
+        },
+      ]);
+      expect(attempts[0]).not.toHaveProperty("params.retryOf");
+      expect(attempts[0]).not.toHaveProperty("params.protectedPathApprovals");
     });
   });
 
@@ -10967,12 +10222,12 @@ describe("DaemonControlApiServer", () => {
         });
       },
     };
-    let durable: Record<string, unknown> | null = null;
+    const durable: unknown[] = [];
     const services: DaemonControlApiOptions["services"] = {
       findThreadTurnByIdempotency: async () => null,
       createThreadTurn: async () => ({ id: "tn-decision" }),
-      setTurnEnqueueError: (_turnId, problem) => {
-        durable = problem as unknown as Record<string, unknown>;
+      setTurnEnqueueError: (turnId, problem) => {
+        durable.push({ turnId, problem });
       },
     };
     await withDaemonServer(
@@ -10997,12 +10252,17 @@ describe("DaemonControlApiServer", () => {
             turnId: "tn-decision",
           },
         });
-        expect(durable).toMatchObject({
-          code: "harness_unavailable",
-          retryable: false,
-          required_actions: ["Refresh Accounts and retry"],
-          context: { harness: "claude" },
-        });
+        expect(durable).toMatchObject([
+          {
+            turnId: "tn-decision",
+            problem: {
+              code: "harness_unavailable",
+              retryable: false,
+              required_actions: ["Refresh Accounts and retry"],
+              context: { harness: "claude" },
+            },
+          },
+        ]);
       },
       undefined,
       services,
@@ -11219,110 +10479,6 @@ describe("DaemonControlApiServer", () => {
     }
   });
 
-  it("POST /runs replays a durable command before mutable preflight changes", async () => {
-    const { daemon, record } = fakeDaemon();
-    let accepted = false;
-    let enqueueCalls = 0;
-    let preflightCalls = 0;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async findAccepted(params, options) {
-        expect(options.idempotencyRequest).toEqual(params);
-        return accepted ? record : null;
-      },
-      async enqueue() {
-        accepted = true;
-        enqueueCalls += 1;
-        return { id: record.id, state: "queued", reused: false };
-      },
-    };
-    await withDaemonServer(
-      wrapped,
-      async (base) => {
-        const request = () =>
-          apiFetch(`${base}/runs`, {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${token}`,
-              "Idempotency-Key": "run-preflight-replay",
-            },
-            body: startAgentBody(),
-          });
-        expect((await request()).status).toBe(200);
-        expect((await request()).status).toBe(200);
-        expect(preflightCalls).toBe(1);
-        expect(enqueueCalls).toBe(1);
-      },
-      undefined,
-      {
-        preflightRunRequirements: async () => {
-          preflightCalls += 1;
-          if (preflightCalls > 1) {
-            throw Object.assign(new Error("Git became unavailable"), {
-              status: 503,
-              code: "git_unavailable",
-            });
-          }
-        },
-      },
-    );
-  });
-
-  it("POST /runs returns a command accepted concurrently while mutable preflight fails", async () => {
-    const { daemon, record } = fakeDaemon();
-    let accepted = false;
-    let findCalls = 0;
-    let enqueueCalls = 0;
-    let enterPreflight!: () => void;
-    let failPreflight!: (error: Error) => void;
-    const preflightEntered = new Promise<void>((resolve) => {
-      enterPreflight = resolve;
-    });
-    const preflightBarrier = new Promise<void>((_resolve, reject) => {
-      failPreflight = reject;
-    });
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async findAccepted(params, options) {
-        findCalls += 1;
-        expect(options.idempotencyRequest).toEqual(params);
-        return accepted ? record : null;
-      },
-      async enqueue() {
-        enqueueCalls += 1;
-        throw new Error("the replay path must not enqueue");
-      },
-    };
-    await withDaemonServer(
-      wrapped,
-      async (base) => {
-        const pending = apiFetch(`${base}/runs`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "Idempotency-Key": "run-preflight-concurrent-accept",
-          },
-          body: startAgentBody(),
-        });
-        await preflightEntered;
-        accepted = true;
-        failPreflight(Object.assign(new Error("Git became unavailable"), { status: 503 }));
-        const response = await pending;
-        expect(response.status).toBe(200);
-        expect(await response.json()).toMatchObject({ jobId: record.id, runId: record.runId });
-        expect(findCalls).toBe(2);
-        expect(enqueueCalls).toBe(0);
-      },
-      undefined,
-      {
-        preflightRunRequirements: async () => {
-          enterPreflight();
-          await preflightBarrier;
-        },
-      },
-    );
-  });
-
   it("POST /runs returns an already accepted historical-access handle before retirement validation", async () => {
     const { daemon, record } = fakeDaemon();
     const historicalBody = {
@@ -11453,48 +10609,71 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("POST /runs keeps a historical replay pending when the race-closing lookup is unreadable", async () => {
-    const { daemon, record } = fakeDaemon();
-    let findCalls = 0;
-    let enqueueCalls = 0;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async findAccepted(params) {
-        findCalls += 1;
-        expect(params).toMatchObject({ access: "external_sandbox_full" });
-        if (findCalls === 1) return null;
-        throw new Error("durable command index unavailable");
-      },
-      async enqueue() {
-        enqueueCalls += 1;
-        throw new Error("an unknown replay must not enqueue");
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const response = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "Idempotency-Key": "historical-start-unknown",
-        },
-        body: JSON.stringify({
-          prompt: "historical pending start",
-          mode: "agent",
-          scope: { kind: "project", root: record.runDir },
-          access: "external_sandbox_full",
-        }),
+  it.each(["create", "retry"])(
+    "keeps a retired %s pending when the race-closing lookup is unreadable",
+    async (route) => {
+      const { daemon, record } = fakeDaemon();
+      const access = "external_sandbox_full";
+      const retry = route === "retry";
+      if (retry) record.params = { ...(record.params as object), access };
+      const key = retry ? "retired-retry-unknown" : "historical-start-unknown";
+      const lookup = vi
+        .fn<NonNullable<DaemonFacadeClient["findAccepted"]>>()
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error("durable command index unavailable"));
+      const enqueue = vi.spyOn(daemon, "enqueue");
+      await withDaemonServer({ ...daemon, findAccepted: lookup }, async (base) => {
+        const response = await apiFetch(base + (retry ? "/runs/run-d1/retry" : "/runs"), {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "Idempotency-Key": key },
+          body: JSON.stringify(
+            retry
+              ? {}
+              : {
+                  prompt: "historical pending start",
+                  mode: "agent",
+                  scope: { kind: "project", root: record.runDir },
+                  access,
+                },
+          ),
+        });
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({
+          code: "idempotency_status_unavailable",
+          retryable: true,
+          context: {
+            stage: "lookup_after_preflight",
+            cause: {
+              message: "durable command index unavailable",
+              context: {},
+              requiredActions: [],
+            },
+            preflight: {
+              code: "retired_access_profile",
+              status: 409,
+              retryable: false,
+              message: expect.stringContaining("external_sandbox_full"),
+              requiredActions: [expect.stringContaining("workspace_write")],
+              context: {},
+            },
+          },
+        });
+        expect(lookup).toHaveBeenCalledTimes(2);
+        for (const [params, options] of lookup.mock.calls) {
+          expect(params).toMatchObject(retry ? { access, retryOf: "run-d1" } : { access });
+          expect(options).toMatchObject({
+            idempotencyKey: key,
+            clientId: "control-api",
+            ...(retry ? { operation: "run.retry" } : {}),
+          });
+          expect(options.idempotencyRequest).toEqual(retry ? { retryOf: "run-d1" } : params);
+        }
+        expect(enqueue).not.toHaveBeenCalled();
       });
-      expect(response.status).toBe(503);
-      expect(await response.json()).toMatchObject({
-        code: "idempotency_status_unavailable",
-        retryable: true,
-      });
-      expect(findCalls).toBe(2);
-      expect(enqueueCalls).toBe(0);
-    });
-  });
+    },
+  );
 
-  // The daemon socket transports code/status/retryable; requiredActions do not cross it.
+  // Preserve compatibility with a registration error that supplies no repair actions.
   const unregisteredRootError = (root: string) =>
     Object.assign(new Error(`project is not registered: ${root}`), {
       code: "project_not_registered",
@@ -11512,21 +10691,25 @@ describe("DaemonControlApiServer", () => {
         throw unregisteredRootError(scope.root);
       }
     };
-    let enqueueCalls = 0;
+    const calls: string[] = [];
     const wrapped: DaemonFacadeClient = {
       ...daemon,
-      async findAccepted(params) {
+      async findAccepted(params, options) {
+        calls.push(`lookup:${options.idempotencyKey}`);
         requireRegistered(params);
         return null;
       },
       async enqueue(params, options) {
+        calls.push(`enqueue:${options?.idempotencyKey}`);
         requireRegistered(params);
-        enqueueCalls += 1;
         return daemon.enqueue(params, options);
       },
     };
     const now = new Date().toISOString();
     const services: DaemonControlApiOptions["services"] = {
+      preflightRunRequirements: async () => {
+        calls.push("preflight");
+      },
       registerProject: async (input) => {
         registered.add((input as { root: string }).root);
         return {
@@ -11559,7 +10742,7 @@ describe("DaemonControlApiServer", () => {
           retryable: false,
           requiredActions: [expect.stringMatching(/POST \/v2\/projects.*scope\.ephemeral=true/)],
         });
-        expect(enqueueCalls).toBe(0);
+        expect(calls).toEqual(["lookup:unregistered-root"]);
 
         const registration = await apiFetch(`${base}/projects`, {
           method: "POST",
@@ -11570,8 +10753,13 @@ describe("DaemonControlApiServer", () => {
 
         const accepted = await start();
         expect(accepted.status).toBe(200);
-        expect(await accepted.json()).toMatchObject({ jobId: expect.any(String) });
-        expect(enqueueCalls).toBe(1);
+        expect(await accepted.json()).toMatchObject({ jobId: "job-d1" });
+        expect(calls).toEqual([
+          "lookup:unregistered-root",
+          "lookup:unregistered-root",
+          "preflight",
+          "enqueue:unregistered-root",
+        ]);
       },
       undefined,
       services,
@@ -11580,12 +10768,15 @@ describe("DaemonControlApiServer", () => {
 
   it("POST /runs answers the same typed 404 when the root is unregistered between lookup and enqueue", async () => {
     const { daemon, record } = fakeDaemon();
+    const attempts: string[] = [];
     const wrapped: DaemonFacadeClient = {
       ...daemon,
       async findAccepted() {
+        attempts.push("lookup");
         return null;
       },
       async enqueue() {
+        attempts.push("enqueue");
         throw unregisteredRootError(String(record.runDir));
       },
     };
@@ -11605,6 +10796,7 @@ describe("DaemonControlApiServer", () => {
         retryable: false,
         requiredActions: [expect.stringMatching(/POST \/v2\/projects/)],
       });
+      expect(attempts).toEqual(["lookup", "enqueue"]);
     });
   });
 
@@ -11643,15 +10835,8 @@ describe("DaemonControlApiServer", () => {
     async (review) => {
       const { daemon, record } = fakeDaemon();
       if (review !== undefined) record.params = { ...(record.params as object), review };
-      let enqueued: Record<string, unknown> | undefined;
-      const wrapped: DaemonFacadeClient = {
-        ...daemon,
-        async enqueue(params, options) {
-          enqueued = params as Record<string, unknown>;
-          return daemon.enqueue(params, options);
-        },
-      };
-      await withDaemonServer(wrapped, async (base) => {
+      const enqueue = vi.spyOn(daemon, "enqueue");
+      await withDaemonServer(daemon, async (base) => {
         const headers = {
           authorization: `Bearer ${token}`,
           "Idempotency-Key": `review-retry-${String(review)}`,
@@ -11662,7 +10847,20 @@ describe("DaemonControlApiServer", () => {
           body: "{}",
         });
         expect(retried.status).toBe(200);
-        expect(enqueued?.["review"]).toBe(review ?? true);
+        expect(await retried.json()).toMatchObject({ retryOf: "run-d1", jobId: record.id });
+        expect(record.params).not.toHaveProperty("retryOf");
+        expect(enqueue.mock.calls).toHaveLength(1);
+        expect(enqueue.mock.calls[0]![0]).toMatchObject({
+          review: review ?? true,
+          prompt: "hello",
+          parentRunId: "run-d1",
+          retryOf: "run-d1",
+        });
+        expect(enqueue.mock.calls[0]![1]).toMatchObject({
+          operation: "run.retry",
+          idempotencyKey: headers["Idempotency-Key"],
+          idempotencyRequest: { retryOf: "run-d1" },
+        });
         const again = await apiFetch(`${base}/runs/run-d1/run-again`, { headers });
         expect(again.status).toBe(200);
         expect(((await again.json()) as { request: { review: boolean } }).request.review).toBe(
@@ -11674,113 +10872,12 @@ describe("DaemonControlApiServer", () => {
           body: JSON.stringify({ action: "rerun_with_feedback", feedback: "Complete the work." }),
         });
         expect(rerun.status).toBe(200);
-        expect(enqueued?.["review"]).toBe(review ?? true);
+        expect(enqueue.mock.calls).toHaveLength(2);
+        expect(enqueue.mock.calls[1]![0]).toMatchObject({ review: review ?? true });
         if (review === undefined) expect(record.params).not.toHaveProperty("review");
       });
     },
   );
-
-  it("Exact Retry creates a fresh idempotent command linked to the immutable source request", async () => {
-    const { daemon, record } = fakeDaemon();
-    let enqueued: Record<string, unknown> | undefined;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params, options) {
-        enqueued = params as Record<string, unknown>;
-        expect(options).toMatchObject({
-          idempotencyKey: "exact-retry-1",
-          operation: "run.retry",
-          idempotencyRequest: { retryOf: "run-d1" },
-        });
-        return daemon.enqueue(params, options);
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "exact-retry-1" },
-        body: "{}",
-      });
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ retryOf: "run-d1", jobId: "job-d1" });
-      expect(enqueued).toMatchObject({
-        prompt: "hello",
-        parentRunId: "run-d1",
-        retryOf: "run-d1",
-      });
-      expect(record.params).not.toHaveProperty("retryOf");
-    });
-  });
-
-  it("Exact Retry replays its durable command before mutable preflight changes", async () => {
-    const { daemon, record } = fakeDaemon();
-    const retryRecord: DaemonRunRecord = {
-      id: "job-retry-preflight",
-      state: "running",
-      runId: "run-retry-preflight",
-      taskId: "task-retry-preflight",
-      runDir: record.runDir,
-      params: undefined,
-    };
-    let accepted = false;
-    let enqueueCalls = 0;
-    let preflightCalls = 0;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async findAccepted(_params, options) {
-        expect(options).toMatchObject({
-          idempotencyKey: "exact-preflight-replay",
-          operation: "run.retry",
-          idempotencyRequest: { retryOf: "run-d1" },
-        });
-        return accepted ? retryRecord : null;
-      },
-      async enqueue(params) {
-        accepted = true;
-        enqueueCalls += 1;
-        retryRecord.params = params;
-        return { id: retryRecord.id, state: "queued", reused: false };
-      },
-      async status(id) {
-        if (id === record.id) return record;
-        if (id === retryRecord.id) return retryRecord;
-        throw new Error(`missing ${id}`);
-      },
-      async list() {
-        return [record, ...(accepted ? [retryRecord] : [])];
-      },
-    };
-    await withDaemonServer(
-      wrapped,
-      async (base) => {
-        const request = () =>
-          apiFetch(`${base}/runs/run-d1/retry`, {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${token}`,
-              "Idempotency-Key": "exact-preflight-replay",
-            },
-            body: "{}",
-          });
-        expect((await request()).status).toBe(200);
-        expect((await request()).status).toBe(200);
-        expect(preflightCalls).toBe(1);
-        expect(enqueueCalls).toBe(1);
-      },
-      undefined,
-      {
-        preflightRunRequirements: async () => {
-          preflightCalls += 1;
-          if (preflightCalls > 1) {
-            throw Object.assign(new Error("Git became unavailable"), {
-              status: 503,
-              code: "git_unavailable",
-            });
-          }
-        },
-      },
-    );
-  });
 
   it("Exact Retry preserves accepted handles when run-start observation fails", async () => {
     const { daemon, record } = fakeDaemon();
@@ -11926,98 +11023,109 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("Exact Retry preserves one typed enqueue refusal across HTTP and the durable turn", async () => {
-    const { daemon, record } = fakeDaemon();
-    record.params = {
-      ...(record.params as Record<string, unknown>),
-      threadId: "th-retry",
-      turnId: "tn-source",
-    };
-    const refusing: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue() {
-        throw Object.assign(new Error("workspace recovery is required"), {
-          status: 409,
-          code: "journal_recovery_required",
-          requiredActions: ["Inspect recovery state"],
-          context: { recoveryId: "recovery-1" },
-        });
-      },
-    };
-    let durable: Record<string, unknown> | null = null;
-    const services: DaemonControlApiOptions["services"] = {
-      findThreadTurnByIdempotency: async () => null,
-      createThreadTurn: async () => ({ id: "tn-retry-enqueue" }),
-      setTurnEnqueueError: (_turnId, problem) => {
-        durable = problem as unknown as Record<string, unknown>;
-      },
-    };
-    await withDaemonServer(
-      refusing,
-      async (base) => {
-        const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "Idempotency-Key": "exact-retry-enqueue-refused",
-          },
-          body: "{}",
-        });
-        expect(response.status).toBe(409);
-        expect(await response.json()).toMatchObject({
-          code: "journal_recovery_required",
-          retryable: false,
-          requiredActions: ["Inspect recovery state"],
-          context: {
-            recoveryId: "recovery-1",
-            threadId: "th-retry",
-            turnId: "tn-retry-enqueue",
-          },
-        });
-        expect(durable).toMatchObject({
-          code: "journal_recovery_required",
-          retryable: false,
-          required_actions: ["Inspect recovery state"],
-          context: { recoveryId: "recovery-1" },
-        });
-      },
-      undefined,
-      services,
-    );
-  });
+  it.each([
+    {
+      error: Object.assign(new Error("workspace recovery is required"), {
+        status: 409,
+        code: "journal_recovery_required",
+        requiredActions: ["Inspect recovery state"],
+        context: { recoveryId: "recovery-1" },
+      }),
+      status: 409,
+      code: "journal_recovery_required",
+      retryable: false,
+      actions: ["Inspect recovery state"],
+      context: { recoveryId: "recovery-1" },
+    },
+    {
+      error: Object.assign(new Error("daemon RPC timeout (claudexor.enqueue)"), {
+        code: "daemon_busy",
+        status: 503,
+        retryable: true,
+      }),
+      status: 503,
+      code: "daemon_busy",
+      retryable: true,
+    },
+    {
+      error: Object.assign(new Error("project not registered"), {
+        code: "project_not_registered",
+        status: 409,
+        retryable: false,
+      }),
+      status: 409,
+      code: "project_not_registered",
+      retryable: false,
+    },
+    { error: new Error("socket gone"), status: 500, code: null, retryable: false },
+  ])(
+    "Exact Retry records one refusal on the recovery turn ($code)",
+    async ({ error, status, code, retryable, actions = [], context = {} }) => {
+      const { daemon, record } = fakeDaemon();
+      record.params = {
+        ...(record.params as Record<string, unknown>),
+        threadId: "th-retry",
+        turnId: "tn-source",
+      };
+      const refusing: DaemonFacadeClient = {
+        ...daemon,
+        async enqueue() {
+          throw error;
+        },
+      };
+      const durable: unknown[] = [];
+      const services: DaemonControlApiOptions["services"] = {
+        findThreadTurnByIdempotency: async () => null,
+        createThreadTurn: async () => ({ id: "tn-retry-enqueue" }),
+        setTurnEnqueueError: (turnId, problem) => {
+          durable.push({ turnId, problem });
+        },
+      };
+      await withDaemonServer(
+        refusing,
+        async (base) => {
+          const response = await apiFetch(`${base}/runs/run-d1/retry`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "Idempotency-Key": "exact-retry-enqueue-refused",
+            },
+            body: "{}",
+          });
+          expect(response.status).toBe(status);
+          expect(await response.json()).toMatchObject({
+            code: code ?? "http_500",
+            retryable,
+            requiredActions: actions,
+            context: { ...context, threadId: "th-retry", turnId: "tn-retry-enqueue" },
+          });
+          expect(durable).toMatchObject([
+            {
+              turnId: "tn-retry-enqueue",
+              problem: { code, retryable, required_actions: actions, context },
+            },
+          ]);
+        },
+        undefined,
+        services,
+      );
+    },
+  );
 
-  it("Exact Retry projects a pre-start terminal as its typed refusal, not a 202 handle", async () => {
-    const { daemon, record } = fakeDaemon();
-    // The replay is queued, but the job dies BEFORE it binds a run: the trust
-    // gate refuses with a typed 403. A 202 durable handle here would promise a
-    // run that never appears (and `claudexor retry` would exit 0 on it).
-    const refusing: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue() {
-        return { id: "job-retry-refused", state: "queued" };
+  it.each([
+    {
+      status: 403,
+      job: {
+        id: "job-retry-refused",
+        state: "failed",
+        error: "full access is required for this project",
+        errorCode: "trust_full_access_required",
+        errorStatus: 403,
+        errorRetryable: true,
+        errorRequiredActions: ["Grant Full access"],
+        errorContext: { access: "full" },
       },
-      async status(id: string) {
-        if (id === record.id) return record;
-        return {
-          id: "job-retry-refused",
-          state: "failed",
-          error: "full access is required for this project",
-          errorCode: "trust_full_access_required",
-          errorStatus: 403,
-          errorRetryable: true,
-          errorRequiredActions: ["Grant Full access"],
-          errorContext: { access: "full" },
-        };
-      },
-    };
-    await withDaemonServer(refusing, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "refused-retry" },
-        body: "{}",
-      });
-      expect(response.status).toBe(403);
-      expect(await response.json()).toMatchObject({
+      problem: {
         code: "trust_full_access_required",
         message: "full access is required for this project",
         retryable: true,
@@ -12030,52 +11138,47 @@ describe("DaemonControlApiServer", () => {
           state: "failed",
           retryOf: "run-d1",
         },
-      });
-    });
-  });
-
-  it("Exact Retry fails an UNTYPED pre-start terminal as 500, not a 202 handle", async () => {
-    const { daemon, record } = fakeDaemon();
-    // No errorCode and no errorStatus: an infra terminal (cancelled/killed
-    // before a run bound) that proves nothing about retryability. It still
-    // never binds a run, so a 202 durable handle would be a lie; without a
-    // typed refusal to key a status on, it is the generic 500 that POST /runs
-    // already returns for the same record.
-    const untyped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue() {
-        return { id: "job-retry-untyped", state: "queued" };
       },
-      async status(id: string) {
-        if (id === record.id) return record;
-        return {
-          id: "job-retry-untyped",
-          state: "cancelled",
-          error: "job was cancelled before it bound a run",
-        };
+    },
+    {
+      status: 500,
+      job: {
+        id: "job-retry-untyped",
+        state: "cancelled",
+        error: "job was cancelled before it bound a run",
       },
-    };
-    await withDaemonServer(untyped, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "untyped-retry" },
-        body: "{}",
-      });
-      expect(response.status).toBe(500);
-      const body = (await response.json()) as Record<string, unknown>;
-      expect(body).toMatchObject({
-        // No typed refusal code to serve, so the problem projection's generic
-        // status code stands in — the retry never claims a product taxonomy it
-        // was not given.
+      problem: {
         code: "http_500",
         message: "job was cancelled before it bound a run",
         context: { jobId: "job-retry-untyped", state: "cancelled", retryOf: "run-d1" },
+      },
+    },
+  ])(
+    "Exact Retry reports a pre-start $status without a run handle",
+    async ({ status, job, problem }) => {
+      const { daemon, record } = fakeDaemon();
+      const refusing: DaemonFacadeClient = {
+        ...daemon,
+        async enqueue() {
+          return { id: job.id, state: "queued" };
+        },
+        async status(id) {
+          return id === record.id ? record : job;
+        },
+      };
+      await withDaemonServer(refusing, async (base) => {
+        const response = await apiFetch(`${base}/runs/run-d1/retry`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "refused-retry" },
+          body: "{}",
+        });
+        expect(response.status).toBe(status);
+        const body = await response.json();
+        expect(body).toMatchObject(problem);
+        expect(body).not.toHaveProperty("runId");
       });
-      // The 202 shape carried `runId: null` as a durable handle. A refusal has
-      // no handle at all.
-      expect(body).not.toHaveProperty("runId");
-    });
-  });
+    },
+  );
 
   it("Exact Retry of a THREAD turn carries the new turnId into the refusal context", async () => {
     const { daemon, record } = fakeDaemon();
@@ -12133,175 +11236,63 @@ describe("DaemonControlApiServer", () => {
     );
   });
 
-  it("QA-035: Exact Retry replays the model+effort frozen in the source contract despite a settings change", async () => {
-    const { daemon, record } = fakeDaemon();
-    // The source run FROZE its config-derived route into the immutable contract.
-    writeFileSync(
-      join(record.runDir as string, "context", "task.yaml"),
-      [
-        "schema_version: 2",
-        "task_id: task-d1",
-        "created_at: 2026-07-15T00:00:00.000Z",
-        "repo:",
-        `  root: ${JSON.stringify(record.runDir)}`,
-        "  base_ref: HEAD",
-        "mode:",
-        "  kind: agent",
-        "user_intent:",
-        "  raw: test run",
-        "routing_models:",
-        "  codex: gpt-5.3-codex-spark",
-        "routing_efforts:",
-        "  codex: low",
-        "tests:",
-        "  commands: []",
-        "",
-      ].join("\n"),
-    );
-    // The ORIGINAL request carried no scalar model/effort — it relied on
-    // settings that may since have changed. Exact Retry must NOT re-resolve
-    // them from current settings.
-    record.params = {
-      prompt: "hello",
-      mode: "agent",
-      scope: { kind: "project", root: record.runDir, context: "auto" },
-      harnesses: ["codex"],
-      routingGoal: "auto",
-    };
-    let enqueued: Record<string, unknown> | undefined;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params, options) {
-        enqueued = params as Record<string, unknown>;
-        return daemon.enqueue(params, options);
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "qa035-retry" },
-        body: "{}",
+  it.each([
+    {
+      name: "single",
+      pool: { harnesses: ["codex"] },
+      routing: "routing_models:\n  codex: gpt-5.3-codex-spark\nrouting_efforts:\n  codex: low",
+      models: { codex: "gpt-5.3-codex-spark" },
+      efforts: { codex: "low" },
+    },
+    {
+      name: "two lanes",
+      pool: { harnesses: ["codex", "claude"], primaryHarness: "codex" },
+      routing: "routing_models: {}\nrouting_efforts:\n  codex: low\n  claude: max",
+      models: undefined,
+      efforts: { codex: "low", claude: "max" },
+    },
+    {
+      name: "auto",
+      pool: {},
+      routing: "routing_models:\n  codex: auto-model\nrouting_efforts:\n  codex: high",
+      models: { codex: "auto-model" },
+      efforts: { codex: "high" },
+    },
+  ])(
+    "QA-035: Exact Retry replays frozen routing from task.yaml ($name)",
+    async ({ pool, routing, models, efforts }) => {
+      const { daemon, record } = fakeDaemon();
+      appendFileSync(join(record.runDir!, "context", "task.yaml"), routing + "\n");
+      record.params = {
+        prompt: "hello",
+        mode: "agent",
+        scope: { kind: "project", root: record.runDir, context: "auto" },
+        routingGoal: "auto",
+        ...pool,
+      };
+      const enqueue = vi.spyOn(daemon, "enqueue");
+      await withDaemonServer(daemon, async (base) => {
+        const response = await apiFetch(`${base}/runs/run-d1/retry`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "qa035-retry" },
+          body: "{}",
+        });
+        expect(response.status).toBe(200);
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        const params = enqueue.mock.calls[0]![0] as Record<string, unknown>;
+        expect(params["models"]).toEqual(models);
+        expect(params["efforts"]).toEqual(efforts);
+        expect(params["harnesses"]).toEqual(pool.harnesses);
+        expect(params["primaryHarness"]).toBe(pool.primaryHarness);
       });
-      expect(response.status).toBe(200);
-      // The retry replays the FROZEN route, not whatever settings say now. Effort
-      // is replayed as the per-lane MAP (not a collapsed scalar) so a non-primary
-      // lane keeps its own effort (QA-035 completeness).
-      expect(enqueued?.["models"]).toMatchObject({ codex: "gpt-5.3-codex-spark" });
-      expect(enqueued?.["efforts"]).toMatchObject({ codex: "low" });
-    });
-  });
-
-  it("QA-035 completeness: Exact Retry replays per-lane frozen efforts for a two-harness pool (non-primary lane keeps its own effort)", async () => {
-    const { daemon, record } = fakeDaemon();
-    // Two lanes with DIFFERENT frozen efforts; codex is primary. The old scalar
-    // collapse replayed only codex's effort and dropped claude's.
-    writeFileSync(
-      join(record.runDir as string, "context", "task.yaml"),
-      [
-        "schema_version: 2",
-        "task_id: task-d1",
-        "created_at: 2026-07-15T00:00:00.000Z",
-        "repo:",
-        `  root: ${JSON.stringify(record.runDir)}`,
-        "  base_ref: HEAD",
-        "mode:",
-        "  kind: agent",
-        "user_intent:",
-        "  raw: test run",
-        "routing_models: {}",
-        "routing_efforts:",
-        "  codex: low",
-        "  claude: max",
-        "tests:",
-        "  commands: []",
-        "",
-      ].join("\n"),
-    );
-    // Original request relied on (now potentially changed) settings; primary=codex.
-    record.params = {
-      prompt: "hello",
-      mode: "agent",
-      scope: { kind: "project", root: record.runDir, context: "auto" },
-      harnesses: ["codex", "claude"],
-      primaryHarness: "codex",
-      routingGoal: "auto",
-    };
-    let enqueued: Record<string, unknown> | undefined;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params, options) {
-        enqueued = params as Record<string, unknown>;
-        return daemon.enqueue(params, options);
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "qa035-2lane-retry" },
-        body: "{}",
-      });
-      expect(response.status).toBe(200);
-      // BOTH lanes' frozen efforts survive — not just the primary's.
-      expect(enqueued?.["efforts"]).toMatchObject({ codex: "low", claude: "max" });
-    });
-  });
-
-  it("QA-035: Exact Retry replays a frozen pure-Auto route without inventing an explicit pool", async () => {
-    const { daemon, record } = fakeDaemon();
-    writeFileSync(
-      join(record.runDir as string, "context", "task.yaml"),
-      [
-        "schema_version: 2",
-        "task_id: task-d1",
-        "created_at: 2026-07-15T00:00:00.000Z",
-        "repo:",
-        `  root: ${JSON.stringify(record.runDir)}`,
-        "  base_ref: HEAD",
-        "mode:",
-        "  kind: agent",
-        "user_intent:",
-        "  raw: test run",
-        "routing_models:",
-        "  codex: auto-model",
-        "routing_efforts:",
-        "  codex: high",
-        "tests:",
-        "  commands: []",
-        "",
-      ].join("\n"),
-    );
-    record.params = {
-      prompt: "hello",
-      mode: "agent",
-      scope: { kind: "project", root: record.runDir, context: "auto" },
-      routingGoal: "auto",
-    };
-    let enqueued: Record<string, unknown> | undefined;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async enqueue(params, options) {
-        enqueued = params as Record<string, unknown>;
-        return daemon.enqueue(params, options);
-      },
-    };
-
-    await withDaemonServer(wrapped, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "Idempotency-Key": "qa035-auto-retry" },
-        body: "{}",
-      });
-      expect(response.status).toBe(200);
-      expect(enqueued?.["harnesses"]).toBeUndefined();
-      expect(enqueued?.["models"]).toEqual({ codex: "auto-model" });
-      expect(enqueued?.["efforts"]).toEqual({ codex: "high" });
-    });
-  });
+    },
+  );
 
   it("Exact Retry restores turn attachments and frozen-plan provenance; Run Again only restores attachments", async () => {
     const { daemon, record } = fakeDaemon();
     const attachmentPath = join(record.runDir as string, "context", "attached.txt");
     writeFileSync(attachmentPath, "attached sentinel");
+    const planPath = join(record.runDir!, "final", "plan.md");
     record.params = {
       ...(record.params as Record<string, unknown>),
       threadId: "th-source",
@@ -12310,7 +11301,7 @@ describe("DaemonControlApiServer", () => {
       planRef: {
         runId: "run-plan",
         sha256: "b".repeat(64),
-        path: "/tmp/final/plan.md",
+        path: planPath,
       },
     };
     let copiedAttachments: unknown;
@@ -12369,13 +11360,20 @@ describe("DaemonControlApiServer", () => {
         expect(copiedPlanOverridden).toBe(true);
         expect(enqueued?.["attachments"]).toEqual([{ resourceId: "res-source" }]);
 
+        expect(enqueued).toMatchObject({
+          threadId: "th-source",
+          turnId: "tn-retry",
+          planRunId: "run-plan",
+          planRef: { runId: "run-plan", sha256: "b".repeat(64), path: planPath },
+        });
         const draft = await apiFetch(`${base}/runs/run-d1/run-again`, {
           headers: { authorization: `Bearer ${token}` },
         });
         expect(draft.status).toBe(200);
-        expect(
-          ((await draft.json()) as { request: { attachments?: unknown[] } }).request.attachments,
-        ).toEqual([{ resourceId: "res-source" }]);
+        const { request } = (await draft.json()) as { request: Record<string, unknown> };
+        expect(request["attachments"]).toEqual([{ resourceId: "res-source" }]);
+        for (const key of ["planRef", "planRunId", "threadId", "turnId"])
+          expect(request).not.toHaveProperty(key);
       },
       undefined,
       services,
@@ -12477,85 +11475,53 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("Run Again of a Delegate child that inherited a deadline discloses the omitted deadline", async () => {
-    const { daemon, record } = fakeDaemon();
-    record.params = {
-      ...(record.params as Record<string, unknown>),
-      delegatedFromRunId: "run-parent",
-    };
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async runDeadline() {
-        return {
-          at: "2026-01-01T00:00:00.000Z",
-          revision: 0,
-          serverNow: "2026-01-01T00:00:00.000Z",
-          state: "closed",
-          stopGraceSec: 15,
-          inheritedFrom: "job-parent",
-          successorOf: null,
-          enforcement: null,
-        };
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const draft = await apiFetch(`${base}/runs/run-d1/run-again`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(draft.status).toBe(200);
-      const body = (await draft.json()) as {
-        request: Record<string, unknown>;
-        differences: Array<{ field: string; reason: string }>;
+  it.each(["child", "continuation"])(
+    "Run Again discloses an inherited deadline for a %s",
+    async (source) => {
+      const { daemon, record } = fakeDaemon();
+      const child = source === "child";
+      record.params = {
+        ...(record.params as object),
+        ...(child ? { delegatedFromRunId: "run-parent" } : { continueFrom: "run-prev" }),
       };
-      expect(body.request).not.toHaveProperty("deadline");
-      expect(body.differences).toContainEqual(
-        expect.objectContaining({
-          field: "deadline",
-          change: "omitted",
-          reason: expect.stringContaining("inherited"),
-        }),
-      );
-    });
-  });
-
-  it("Run Again of a continuation that took its deadline from the run it continues names that the draft takes it again", async () => {
-    const { daemon, record } = fakeDaemon();
-    record.params = { ...(record.params as Record<string, unknown>), continueFrom: "run-prev" };
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async runDeadline() {
-        return {
-          at: "2026-01-01T00:00:00.000Z",
-          revision: 0,
-          serverNow: "2026-01-01T00:00:00.000Z",
-          state: "closed",
-          stopGraceSec: 15,
-          inheritedFrom: null,
-          successorOf: "job-prev",
-          enforcement: null,
-        };
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const draft = await apiFetch(`${base}/runs/run-d1/run-again`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(draft.status).toBe(200);
-      const body = (await draft.json()) as {
-        request: Record<string, unknown>;
-        differences: Array<{ field: string; reason: string }>;
+      const wrapped: DaemonFacadeClient = {
+        ...daemon,
+        async runDeadline() {
+          return {
+            at: "2026-01-01T00:00:00.000Z",
+            revision: 0,
+            serverNow: "2026-01-01T00:00:00.000Z",
+            state: "closed",
+            stopGraceSec: 15,
+            inheritedFrom: child ? "job-parent" : null,
+            successorOf: child ? null : "job-prev",
+            enforcement: null,
+          };
+        },
       };
-      expect(body.request).toMatchObject({ continueFrom: "run-prev" });
-      expect(body.request).not.toHaveProperty("deadline");
-      expect(body.differences).toContainEqual(
-        expect.objectContaining({
-          field: "deadline",
-          change: "omitted",
-          reason: expect.stringContaining("the draft still continues run-prev"),
-        }),
-      );
-    });
-  });
+      await withDaemonServer(wrapped, async (base) => {
+        const draft = await apiFetch(`${base}/runs/run-d1/run-again`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        expect(draft.status).toBe(200);
+        const body = (await draft.json()) as {
+          request: Record<string, unknown>;
+          differences: Array<{ field: string; reason: string }>;
+        };
+        if (!child) expect(body.request).toMatchObject({ continueFrom: "run-prev" });
+        expect(body.request).not.toHaveProperty("deadline");
+        expect(body.differences).toContainEqual(
+          expect.objectContaining({
+            field: "deadline",
+            change: "omitted",
+            reason: expect.stringContaining(
+              child ? "inherited" : "the draft still continues run-prev",
+            ),
+          }),
+        );
+      });
+    },
+  );
 
   it("refuses Exact Retry of retired access and makes Run Again require an active choice", async () => {
     const { daemon, record } = fakeDaemon();
@@ -12611,52 +11577,6 @@ describe("DaemonControlApiServer", () => {
       expect(draft.differences).toContainEqual(
         expect.objectContaining({ field: "access", change: "omitted" }),
       );
-      expect(findCalls).toBe(2);
-      expect(enqueueCalls).toBe(0);
-    });
-  });
-
-  it("keeps retired Exact Retry pending when the race-closing lookup is unreadable", async () => {
-    const { daemon, record } = fakeDaemon();
-    record.state = "succeeded";
-    record.params = {
-      ...(record.params as Record<string, unknown>),
-      access: "external_sandbox_full",
-    };
-    let findCalls = 0;
-    let enqueueCalls = 0;
-    const wrapped: DaemonFacadeClient = {
-      ...daemon,
-      async findAccepted(params, options) {
-        findCalls += 1;
-        expect(params).toMatchObject({ access: "external_sandbox_full", retryOf: "run-d1" });
-        expect(options).toMatchObject({
-          idempotencyKey: "retired-retry-unknown",
-          operation: "run.retry",
-          idempotencyRequest: { retryOf: "run-d1" },
-        });
-        if (findCalls === 1) return null;
-        throw new Error("durable command index unavailable");
-      },
-      async enqueue() {
-        enqueueCalls += 1;
-        throw new Error("an unknown replay must not enqueue");
-      },
-    };
-    await withDaemonServer(wrapped, async (base) => {
-      const response = await apiFetch(`${base}/runs/run-d1/retry`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "Idempotency-Key": "retired-retry-unknown",
-        },
-        body: "{}",
-      });
-      expect(response.status).toBe(503);
-      expect(await response.json()).toMatchObject({
-        code: "idempotency_status_unavailable",
-        retryable: true,
-      });
       expect(findCalls).toBe(2);
       expect(enqueueCalls).toBe(0);
     });
@@ -12798,6 +11718,9 @@ describe("DaemonControlApiServer", () => {
         headers: { authorization: `Bearer ${token}` },
       });
       expect(list.status).toBe(200);
+      const { runs } = (await list.json()) as { runs: Record<string, unknown>[] };
+      expect(runs).toMatchObject([{ runId: "run-d1", state: "succeeded" }]);
+      expect(runs[0]).not.toHaveProperty("mode");
     });
   });
 
@@ -12807,18 +11730,14 @@ describe("DaemonControlApiServer", () => {
     record.params = { prompt: `use ${secret}`, mode: "agent", routingGoal: "auto" };
     const patchText = `diff --git a/.env b/.env\n+OPENAI_API_KEY=${secret}\n`;
     writeFileSync(join(record.runDir as string, "final", "patch.diff"), patchText);
-    writeFileSync(
-      join(record.runDir as string, "final", "summary.md"),
-      `# Summary\n\nToken ${secret}\n`,
-    );
-    writeFileSync(
-      join(record.runDir as string, "events.jsonl"),
-      [
-        JSON.stringify({ type: "harness.event", payload: { text: secret } }),
-        JSON.stringify({ type: "run.completed", payload: { status: "success" } }),
-        "",
-      ].join("\n"),
-    );
+    const summary = `# Summary\n\nToken ${secret}\n`;
+    const events = [
+      { type: "harness.event", payload: { text: secret } },
+      { type: "run.completed", payload: { status: "success" } },
+    ];
+    const log = events.map((event) => JSON.stringify(event) + "\n").join("");
+    writeFileSync(join(record.runDir!, "final", "summary.md"), summary);
+    writeFileSync(join(record.runDir!, "events.jsonl"), log);
     await withDaemonServer(daemon, async (base) => {
       const get = (path: string) =>
         apiFetch(`${base}${path}`, { headers: { authorization: `Bearer ${token}` } });
@@ -12827,11 +11746,15 @@ describe("DaemonControlApiServer", () => {
       const patch = await get("/runs/run-d1/artifacts/final/patch.diff");
       expect(patch.status).toBe(200);
       expect(await patch.text()).toBe(patchText);
-      expect(await (await get("/runs/run-d1/artifacts/final/summary.md")).text()).toContain(secret);
-      expect(await (await get("/runs/run-d1/artifacts/events.jsonl")).text()).toContain(secret);
-      const sse = await (await get("/runs/run-d1/events")).text();
-      expect(sse).toContain(secret);
-      expect(sse).toContain("event: run.completed");
+      expect(await (await get("/runs/run-d1/artifacts/final/summary.md")).text()).toBe(summary);
+      expect(await (await get("/runs/run-d1/artifacts/events.jsonl")).text()).toBe(log);
+      const sse = await get("/runs/run-d1/events");
+      expect(sse.status).toBe(200);
+      expect(completedEvents(await sse.text())).toEqual([
+        { id: "1", event: "harness.event", data: events[0] },
+        { id: "2", event: "run.completed", data: events[1] },
+        { event: "end", data: {} },
+      ]);
 
       // A raw artifact that is not the recorded exact patch is refused by the
       // apply gate's digest binding, like any other tampered patch file.
@@ -12844,20 +11767,6 @@ describe("DaemonControlApiServer", () => {
       expect(await apply.text()).toContain(
         "patch artifact hash does not match the recorded work product",
       );
-    });
-  });
-
-  it("refuses apply with malformed decision artifacts instead of throwing a 500", async () => {
-    const { daemon, record } = fakeDaemon();
-    writeFileSync(join(record.runDir as string, "arbitration", "decision.yaml"), "winner: [\n");
-    await withDaemonServer(daemon, async (base) => {
-      const apply = await apiFetch(`${base}/runs/run-d1/apply/check`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: "{}",
-      });
-      expect(apply.status).toBe(409);
-      expect(await apply.text()).toContain("A completed run is required before this change");
     });
   });
 
@@ -13119,6 +12028,8 @@ describe("DaemonControlApiServer", () => {
         const catalog = await get("/operations");
         const { operations } = (await catalog.json()) as typeof OPERATION_CATALOG;
         expect(operations.find((operation) => operation.id === "get:quota")).toMatchObject({
+          method: "GET",
+          path: "/v2/quota",
           responseSchema: "ControlQuotaQueryResponse",
           mutability: "read_only",
           parameters: [
@@ -13148,10 +12059,22 @@ describe("DaemonControlApiServer", () => {
             }),
           ],
         });
+        expect(operations.find((o) => o.id === "post:account-resets")).toMatchObject({
+          method: "POST",
+          path: "/v2/account-resets",
+          idempotency: "key_required",
+          completion: "immediate",
+        });
         expect(operations.find((operation) => operation.id === "post:quota")).toMatchObject({
+          method: "POST",
+          path: "/v2/quota",
           parameters: [
             expect.objectContaining({ name: "view", enum: ["resources"] }),
-            expect.objectContaining({ name: "includeApiKeys", enum: ["true", "false"] }),
+            expect.objectContaining({
+              name: "includeApiKeys",
+              location: "query",
+              enum: ["true", "false"],
+            }),
             // #819: post-6.6.4 QuotaSource names (agy_rate_limit) are negotiated.
             expect.objectContaining({
               name: "x-claudexor-quota-sources",
@@ -13273,11 +12196,22 @@ describe("DaemonControlApiServer", () => {
       const sse = await apiFetch(`${base}/runs/run-d1/events`, {
         headers: { authorization: `Bearer ${token}`, "Last-Event-ID": "10" },
       });
+      expect(sse.status).toBe(200);
       const text = await sse.text();
       expect(text).not.toContain("run.created");
-      expect(text).toContain("id: 20");
-      expect(text).toContain("id: 30");
-      expect(text).toContain("event: end");
+      expect(completedEvents(text)).toMatchObject([
+        {
+          id: "20",
+          event: "output.ready",
+          data: { seq: 20, type: "output.ready", payload: { path: "final/summary.md" } },
+        },
+        {
+          id: "30",
+          event: "run.completed",
+          data: { seq: 30, type: "run.completed", payload: { status: "success" } },
+        },
+        { event: "end", data: {} },
+      ]);
     });
   });
 
@@ -13305,108 +12239,126 @@ describe("DaemonControlApiServer", () => {
         "",
       ].join("\n"),
     );
-    const delivered: unknown[] = [];
-    const services: DaemonControlApiOptions["services"] = {
-      pendingInteractions: (runId: string) =>
-        runId === "run-d1"
-          ? [
-              {
-                interactionId: "int-1",
-                runId: "run-d1",
-                attemptId: "a01",
-                harnessId: "claude",
-                sourceTool: "AskUserQuestion",
-                questions: [
-                  {
-                    id: "q1",
-                    question: "Which?",
-                    header: null,
-                    options: [{ label: "A", description: null }],
-                    multi_select: false,
-                  },
-                ],
-                requestedAt: "t",
-                timeoutAt: null,
-                delivery: "blocking",
-              },
-            ]
-          : [],
-      answerInteraction: (runId: string, interactionId: string, answers: unknown) => {
-        delivered.push({ runId, interactionId, answers });
-        if (interactionId === "int-1") return { status: "delivered" };
-        if (interactionId === "int-closed") return { status: "already_resolved" };
-        if (interactionId === "int-invalid")
-          return { status: "rejected", message: "question q needs an answer" };
-        return { status: "not_found", message: "missing" };
-      },
-    };
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        const detail = (await (
-          await apiFetch(`${base}/runs/run-d1`, { headers: { authorization: `Bearer ${token}` } })
-        ).json()) as {
-          lastSeq: number;
-          pendingInteractions: { interactionId: string }[];
-          summary: { waitingOnUser: boolean };
-        };
-        expect(detail.lastSeq).toBe(2);
-        expect(detail.pendingInteractions).toHaveLength(1);
-        expect(detail.pendingInteractions[0]?.interactionId).toBe("int-1");
-        expect(detail.summary.waitingOnUser).toBe(true);
-
-        const list = (await (
-          await apiFetch(`${base}/runs`, { headers: { authorization: `Bearer ${token}` } })
-        ).json()) as {
-          runs: { waitingOnUser: boolean }[];
-        };
-        expect(list.runs[0]?.waitingOnUser).toBe(true);
-
-        const answer = await apiFetch(`${base}/runs/run-d1/interactions/int-1/answer`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            answers: [{ questionId: "q1", selectedLabels: ["A"], freeText: null }],
-          }),
-        });
-        expect(answer.status).toBe(200);
-        expect(await answer.json()).toMatchObject({ accepted: true, status: "delivered" });
-        expect(delivered[0]).toMatchObject({
+    record.state = "running";
+    const sql = await sqlFixture(reapMk(join(tmpdir(), "cx-interaction-http-")));
+    const { interactions } = sql.graph;
+    try {
+      const waiting = interactions.register(
+        {
           runId: "run-d1",
-          interactionId: "int-1",
-          answers: {
+          taskId: "task-d1",
+          attemptId: "a01",
+          harnessId: "claude",
+          request: {
             interaction_id: "int-1",
-            answers: [{ question_id: "q1", selected_labels: ["A"], free_text: null }],
+            source_tool: "AskUserQuestion",
+            delivery: "blocking",
+            questions: [
+              {
+                id: "q1",
+                question: "Which?",
+                header: null,
+                options: [{ label: "A", description: null }],
+                multi_select: false,
+              },
+            ],
           },
-        });
+          requestedAt: "t",
+          timeoutAt: null,
+        },
+        { scope: { kind: "none" } },
+      );
+      const delivered: unknown[] = [];
+      const services: DaemonControlApiOptions["services"] = {
+        pendingInteractions: (id) => interactions.pendingForRun(id),
+        answerInteraction: (runId, interactionId, answers) => {
+          delivered.push({ runId, interactionId, answers });
+          if (interactionId === "int-1") return interactions.answer(runId, interactionId, answers);
+          if (interactionId === "int-closed") return { status: "already_resolved" };
+          if (interactionId === "int-invalid")
+            return { status: "rejected", message: "question q needs an answer" };
+          return { status: "not_found", message: "missing" };
+        },
+      };
+      await withDaemonServer(
+        daemon,
+        async (base) => {
+          const detail = (await (
+            await apiFetch(`${base}/runs/run-d1`, { headers: { authorization: `Bearer ${token}` } })
+          ).json()) as {
+            lastSeq: number;
+            pendingInteractions: { interactionId: string }[];
+            summary: { waitingOnUser: boolean };
+          };
+          expect(detail.lastSeq).toBe(2);
+          expect(detail.pendingInteractions).toHaveLength(1);
+          expect(detail.pendingInteractions[0]?.interactionId).toBe("int-1");
+          expect(detail.summary.waitingOnUser).toBe(true);
 
-        // A refused answer is a ControlProblem whose context carries the reply;
-        // the macOS app's refusal tests decode these exact bodies.
-        for (const [id, status, message, answerStatus] of [
-          ["int-404", 404, "missing", "not_found"],
-          ["int-closed", 409, "request failed with status 409", "already_resolved"],
-          ["int-invalid", 409, "question q needs an answer", "rejected"],
-        ] as const) {
-          const refused = await apiFetch(`${base}/runs/run-d1/interactions/${id}/answer`, {
+          const list = (await (
+            await apiFetch(`${base}/runs`, { headers: { authorization: `Bearer ${token}` } })
+          ).json()) as {
+            runs: { waitingOnUser: boolean }[];
+          };
+          expect(list.runs[0]?.waitingOnUser).toBe(true);
+
+          const answer = await apiFetch(`${base}/runs/run-d1/interactions/int-1/answer`, {
             method: "POST",
             headers: { authorization: `Bearer ${token}` },
-            body: JSON.stringify({ answers: [] }),
+            body: JSON.stringify({
+              answers: [{ questionId: "q1", selectedLabels: ["A"], freeText: null }],
+            }),
           });
-          expect(refused.status).toBe(status);
-          expect(await refused.json()).toEqual({
-            code: `http_${status}`,
-            message,
-            retryable: false,
-            fieldErrors: {},
-            requiredActions: [],
-            evidenceRefs: [],
-            context: { accepted: false, status: answerStatus },
+          expect(answer.status).toBe(200);
+          expect(await answer.json()).toMatchObject({ accepted: true, status: "delivered" });
+          const expected = {
+            interaction_id: "int-1",
+            answers: [{ question_id: "q1", selected_labels: ["A"], free_text: null }],
+          };
+          expect(delivered).toEqual([
+            { runId: "run-d1", interactionId: "int-1", answers: expected },
+          ]);
+          expect(interactions.pendingForRun("run-d1")).toEqual([]);
+          await expect(waiting).resolves.toEqual(expected);
+          const updated = await apiFetch(`${base}/runs/run-d1`, {
+            headers: { authorization: `Bearer ${token}` },
           });
-        }
-      },
-      undefined,
-      services,
-    );
+          expect(await updated.json()).toMatchObject({
+            pendingInteractions: [],
+            summary: { waitingOnUser: false },
+          });
+
+          // A refused answer is a ControlProblem whose context carries the reply;
+          // the macOS app's refusal tests decode these exact bodies.
+          for (const [id, status, message, answerStatus] of [
+            ["int-404", 404, "missing", "not_found"],
+            ["int-closed", 409, "request failed with status 409", "already_resolved"],
+            ["int-invalid", 409, "question q needs an answer", "rejected"],
+          ] as const) {
+            const refused = await apiFetch(`${base}/runs/run-d1/interactions/${id}/answer`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${token}` },
+              body: JSON.stringify({ answers: [] }),
+            });
+            expect(refused.status).toBe(status);
+            expect(await refused.json()).toEqual({
+              code: `http_${status}`,
+              message,
+              retryable: false,
+              fieldErrors: {},
+              requiredActions: [],
+              evidenceRefs: [],
+              context: { accepted: false, status: answerStatus },
+            });
+          }
+        },
+        undefined,
+        services,
+      );
+    } finally {
+      interactions.dropForRun("run-d1");
+      await sql.close();
+    }
   });
 
   it("hard-errors the removed live-only /v2/events compatibility alias", async () => {
@@ -13443,78 +12395,6 @@ describe("DaemonControlApiServer", () => {
     });
   });
 
-  it("streams durable global/project journal events with partition-scoped resume cursors", async () => {
-    const { daemon } = fakeDaemon();
-    const calls: string[] = [];
-    const emitted = new Set<string>();
-    const services: DaemonControlApiOptions["services"] = {
-      journalEvents: async (partition, { after }) => {
-        const call = `${partition}:${after ?? ""}`;
-        calls.push(call);
-        if (after === "stale")
-          throw Object.assign(new Error("journal cursor is stale; resnapshot is required"), {
-            code: "journal_cursor_invalid",
-            status: 409,
-          });
-        const cursor = partition === "global" ? "global-next" : "project-next";
-        if (emitted.has(call) || after === cursor)
-          return { events: [], position: after, through: "head", more: false };
-        emitted.add(call);
-        const events = [
-          {
-            schemaVersion: 1,
-            cursor,
-            partition,
-            type: "command.enqueued",
-            observedAt: "2026-07-14T00:00:00.000Z",
-            payload: { id: "cmd-1" },
-          },
-        ];
-        return { events, position: cursor, through: "head", more: false };
-      },
-    };
-    const readOne = async (response: Response): Promise<string> => {
-      const reader = (response.body as ReadableStream<Uint8Array>).getReader();
-      const decoder = new TextDecoder();
-      let text = "";
-      while (!text.includes("data:")) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        text += decoder.decode(value, { stream: true });
-      }
-      await reader.cancel();
-      return text;
-    };
-
-    await withDaemonServer(
-      daemon,
-      async (base) => {
-        const global = await apiFetch(`${base}/v2/global/events`, {
-          headers: { authorization: `Bearer ${token}`, "Last-Event-ID": "global-prev" },
-        });
-        expect(global.status).toBe(200);
-        expect(await readOne(global)).toContain("id: global-next");
-
-        const project = await apiFetch(`${base}/v2/projects/prj-1/events`, {
-          headers: { authorization: `Bearer ${token}`, "Last-Event-ID": "project-prev" },
-        });
-        expect(project.status).toBe(200);
-        const projectBody = await readOne(project);
-        expect(projectBody).toContain("id: project-next");
-        expect(projectBody).toContain('"partition":"project:prj-1"');
-
-        const stale = await apiFetch(`${base}/v2/global/events`, {
-          headers: { authorization: `Bearer ${token}`, "Last-Event-ID": "stale" },
-        });
-        expect(stale.status).toBe(409);
-      },
-      undefined,
-      services,
-    );
-    expect(calls).toContain("global:global-prev");
-    expect(calls).toContain("project:prj-1:project-prev");
-  });
-
   it("accepts a non-git existing project root (the engine initializes git itself) but 400s a missing one", async () => {
     const { daemon } = fakeDaemon();
     const nonGit = reapMk(join(tmpdir(), "claudexor-nongit-api-"));
@@ -13547,14 +12427,16 @@ describe("DaemonControlApiServer", () => {
   it("refuses delegate on non-agent modes and accepts it for agent (INV-023 / D32)", () => {
     const root = reapMk(join(tmpdir(), "claudexor-delegate-"));
     try {
-      expect(() =>
-        normalizeRunStartRequest({
-          prompt: "x",
-          mode: "ask",
-          scope: { kind: "project", root },
-          delegate: true,
-        }),
-      ).toThrow(/delegate is an agent strategy/);
+      for (const mode of ["ask", "plan"] as const) {
+        expect(() =>
+          normalizeRunStartRequest({
+            prompt: "x",
+            mode,
+            scope: { kind: "project", root },
+            delegate: true,
+          }),
+        ).toThrow(/delegate is an agent strategy/);
+      }
       const ok = normalizeRunStartRequest({
         prompt: "x",
         mode: "agent",
@@ -13567,46 +12449,34 @@ describe("DaemonControlApiServer", () => {
     }
   });
 
-  it("rejects client-supplied turnId and thread-less planRunId on POST /runs", async () => {
+  it("rejects server-owned fields on POST /runs before enqueue", async () => {
     const { daemon } = fakeDaemon();
-    const server = new DaemonControlApiServer({ ...readyIdentity, token, daemon });
-    const { host, port } = await server.start();
-    const base = `http://${host}:${port}`;
-    const repo = reapMk(join(tmpdir(), "claudexor-turnid-"));
-    try {
-      const withTurn = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          prompt: "x",
-          mode: "agent",
-          scope: { kind: "project", root: repo },
-          turnId: "tn-foreign",
-        }),
-      });
-      expect(withTurn.status).toBe(400);
-      expect(((await withTurn.json()) as { message: string }).message).toContain(
-        "turnId is not accepted",
-      );
-
-      const withPlan = await apiFetch(`${base}/runs`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          prompt: "x",
-          mode: "agent",
-          scope: { kind: "project", root: repo },
-          planRunId: "run-plan",
-        }),
-      });
-      expect(withPlan.status).toBe(400);
-      expect(((await withPlan.json()) as { message: string }).message).toContain(
-        "planRunId is not accepted on POST /runs",
-      );
-    } finally {
-      await server.stop();
-      rmSync(repo, { recursive: true, force: true });
-    }
+    const enqueue = vi.spyOn(daemon, "enqueue");
+    const root = reapMk(join(tmpdir(), "cx-start-fields-"));
+    await withDaemonServer(daemon, async (base) => {
+      for (const [field, value, message] of [
+        ["turnId", "tn-foreign", "turnId is not accepted"],
+        ["planRunId", "run-plan", "planRunId is not accepted on POST /runs"],
+        ["parentRunId", "run-parent", "server-owned lineage"],
+        ["delegatedFromRunId", "run-parent", "server-owned lineage"],
+      ] as const) {
+        const response = await apiFetch(`${base}/runs`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            prompt: "x",
+            mode: "agent",
+            scope: { kind: "project", root },
+            [field]: value,
+          }),
+        });
+        expect(response.status, field).toBe(400);
+        expect(await response.json(), field).toMatchObject({
+          message: expect.stringContaining(message),
+        });
+        expect(enqueue).not.toHaveBeenCalled();
+      }
+    });
   });
 
   it("[INV-081:planref-boundary] rejects client-supplied planRef on POST /runs (a self-consistent forged hash never reaches the orchestrator)", async () => {
@@ -13655,33 +12525,6 @@ describe("DaemonControlApiServer", () => {
     }
   });
 
-  it("rejects client-forged Delegate lineage on POST /runs", async () => {
-    const { daemon } = fakeDaemon();
-    const repo = reapMk(join(tmpdir(), "claudexor-delegation-lineage-"));
-    try {
-      await withDaemonServer(daemon, async (base) => {
-        for (const field of ["parentRunId", "delegatedFromRunId"] as const) {
-          const response = await apiFetch(`${base}/runs`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${token}` },
-            body: JSON.stringify({
-              prompt: "x",
-              mode: "agent",
-              scope: { kind: "project", root: repo },
-              [field]: "run-parent",
-            }),
-          });
-          expect(response.status).toBe(400);
-          expect(((await response.json()) as { message: string }).message).toMatch(
-            /server-owned lineage/,
-          );
-        }
-      });
-    } finally {
-      rmSync(repo, { recursive: true, force: true });
-    }
-  });
-
   it("Exact Retry still replays a server-minted planRef verbatim (the boundary guard is POST /runs only)", async () => {
     const { daemon, record } = fakeDaemon();
     const planRef = { runId: "run-plan", sha256: "b".repeat(64), path: "/tmp/final/plan.md" };
@@ -13710,29 +12553,6 @@ describe("DaemonControlApiServer", () => {
       expect(enqueuedParams?.["planRef"]).toEqual(planRef);
       expect(enqueuedParams?.["retryOf"]).toBe("run-d1");
     });
-  });
-});
-
-describe("operation catalog route descriptors (V12)", () => {
-  it("every descriptor carries a summary + auth boundary (code-first, no gaps)", () => {
-    expect(OPERATION_CATALOG.operations.length).toBeGreaterThan(0);
-    for (const op of OPERATION_CATALOG.operations) {
-      expect(op.summary.length, `${op.method} ${op.path} summary`).toBeGreaterThan(0);
-      expect(op.auth).toBe("loopback_bearer");
-      expect(op.errorSchema).toBe("ControlProblem");
-      // JSON operations must declare a response schema (enforced by the DTO too).
-      if (op.responseKind === "json") expect(op.responseSchema).not.toBeNull();
-    }
-  });
-
-  it("advertises the project-scoped Outputs routes with the project response DTO", () => {
-    const byKey = new Map(
-      OPERATION_CATALOG.operations.map((op) => [`${op.method} ${op.path}`, op]),
-    );
-    const list = byKey.get("GET /v2/projects/:id/outputs");
-    expect(list?.responseSchema).toBe("ControlProjectOutputsResponse");
-    expect(list?.mutability).toBe("read_only");
-    expect(byKey.has("GET /v2/projects/:id/outputs/<path>")).toBe(true);
   });
 });
 

@@ -473,51 +473,58 @@ describe("image account resolution through the composed model service", () => {
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
-  it.each(["unknown", "disabled", "api_key", "probe_failed", "revoked"])(
-    "keeps a %s pin strict without fallback",
-    async (reason) => {
-      const f = await fixture();
-      if (reason === "disabled") f.cfg.credential_profiles[0]!.enabled = false;
-      if (reason === "api_key")
-        f.cfg.credential_profiles[0] = CredentialProfile.parse({
-          profile_id: "a",
-          harness_id: "codex",
-          display_name: "API",
-          credential_kind: "api_key",
-          secret_ref: "openai:a",
-        });
-      if (reason === "probe_failed")
-        f.probe.mockImplementation(async (profile) => ({
-          profile_id: profile.profile_id,
-          harness_id: "codex",
-          availability: "unknown",
-          verification: "failed",
-          verification_source: "local_store",
-          detail: "fixture failure",
-          last_verified_at: null,
-        }));
-      if (reason === "revoked")
-        f.unusable.record({
-          harness_id: "codex",
-          profile_id: "a",
-          code: "auth_revoked",
-          source: "attempt_stream",
-          detail: "fixture revocation",
-          model: null,
-          observed_at: new Date().toISOString(),
-          expires_at: new Date(Date.now() + 60000).toISOString(),
-        });
-      const done = await f.run("image", {
-        mode: "pin",
-        profileId: reason === "unknown" ? "missing" : "a",
+  it.each([
+    ["unknown", "model_account_unavailable"],
+    ["disabled", "model_account_unavailable"],
+    ["api_key", "model_account_unavailable"],
+    ["probe_failed", "auth_unavailable"],
+    ["revoked", "auth_required"],
+  ])("keeps a %s pin strict without fallback", async (reason, code) => {
+    const f = await fixture();
+    if (reason === "disabled") f.cfg.credential_profiles[0]!.enabled = false;
+    if (reason === "api_key")
+      f.cfg.credential_profiles[0] = CredentialProfile.parse({
+        profile_id: "a",
+        harness_id: "codex",
+        display_name: "API",
+        credential_kind: "api_key",
+        secret_ref: "openai:a",
       });
-      expect(done.state).toBe("failed");
-      expect(done.dispatch.state).toBe("not_started");
-      if (reason === "revoked") expect(done.problem?.code).toBe("auth_required");
-      expect(f.imageInvoke).not.toHaveBeenCalled();
-      expect(f.catalog).not.toHaveBeenCalled();
-    },
-  );
+    if (reason === "probe_failed") {
+      const loggedIn = f.probe.getMockImplementation()!;
+      f.probe.mockImplementation(async (profile) =>
+        profile.profile_id === "a"
+          ? {
+              ...(await loggedIn(profile)),
+              availability: "unknown",
+              verification: "failed",
+              detail: "fixture failure",
+            }
+          : loggedIn(profile),
+      );
+    }
+    if (reason === "revoked")
+      f.unusable.record({
+        harness_id: "codex",
+        profile_id: "a",
+        code: "auth_revoked",
+        source: "attempt_stream",
+        detail: "fixture revocation",
+        model: null,
+        observed_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 60000).toISOString(),
+      });
+    const done = await f.run("image", {
+      mode: "pin",
+      profileId: reason === "unknown" ? "missing" : "a",
+    });
+    expect(done.state).toBe("failed");
+    expect(done.dispatch.state).toBe("not_started");
+    expect(done.problem?.code).toBe(code);
+    expect(f.probe.mock.calls.map(([p]) => p.profile_id)).not.toContain("b");
+    expect(f.imageInvoke).not.toHaveBeenCalled();
+    expect(f.catalog).not.toHaveBeenCalled();
+  });
 
   it("does not let an image refusal poison text quota or rotate the text pool", async () => {
     const f = await fixture();
@@ -579,7 +586,9 @@ describe("visible request-kind quota through the actual shared admission path", 
         image_gen: { primary: { usedPercent: used, windowDurationMins: 1440, resetsAt: reset } },
       },
     });
-    for (const row of parseCodexRateLimitsResponse(full(100), new Date(), "a")) f.quota.upsert(row);
+    const now = Date.now();
+    for (const row of parseCodexRateLimitsResponse(full(100), new Date(now), "a"))
+      f.quota.upsert(row);
     const raw = f.quota.read();
     expect(raw.snapshots[0]!.constraints.map((c) => c.applies_to_request_kinds)).toEqual([
       ["text"],
@@ -598,28 +607,58 @@ describe("visible request-kind quota through the actual shared admission path", 
       (await f.run("image", { mode: "auto", preferredProfileId: "a" })).dispatch.route
         ?.credentialProfileId,
     ).toBe("b");
-    // A later notification changes its own image window, never the text window.
-    for (const event of codexRateLimitEvents(full(20), "native"))
-      f.quota.ingest("codex", {
-        ...event,
-        credential_route: "vendor_native",
-        credential_profile_id: "a",
-      });
+    // A notification is a separate observation, not a replacement for a full read.
+    const notification = (used: number, offset: number) => {
+      const image_gen = full(used).rateLimitsByLimitId.image_gen;
+      for (const event of codexRateLimitEvents({ rateLimitsByLimitId: { image_gen } }, "native")) {
+        f.quota.ingest("codex", {
+          ...event,
+          ts: new Date(now + offset).toISOString(),
+          credential_route: "vendor_native",
+          credential_profile_id: "a",
+        });
+      }
+      const { snapshots } = withQuotaAvailability(f.quota.read(), { requestKind: "image" });
+      expect(
+        snapshots.find((s) => s.source === "codex_app_server")?.constraints ?? [],
+      ).toContainEqual(expect.objectContaining({ id: "codex:primary", used_ratio: 0.1 }));
+      return snapshots.find((s) => s.source === "codex_app_server_event");
+    };
+    expect(notification(20, 1)).toMatchObject({
+      subject: { subject_id: "a" },
+      availability: { state: "available" },
+      constraints: [
+        { id: "image_gen:primary", used_ratio: 0.2, applies_to_request_kinds: ["image"] },
+      ],
+    });
+    for (const row of parseCodexRateLimitsResponse(full(20), new Date(now + 2), "a"))
+      f.quota.upsert(row);
+    const pin = { mode: "pin", profileId: "a" } as const;
+    expect((await f.run("image", pin)).state).toBe("succeeded");
+    expect(notification(100, 3)).toMatchObject({
+      subject: { subject_id: "a" },
+      availability: { state: "exhausted" },
+      constraints: [
+        { id: "image_gen:primary", used_ratio: 1, applies_to_request_kinds: ["image"] },
+      ],
+    });
+    expect((await f.run("image", pin)).problem?.code).toBe("subscription_window_exhausted");
+    expect((await f.run("text", pin)).state).toBe("succeeded");
     // Full refresh supersedes matching incremental identities and previous full measurements.
-    const newer = new Date(Date.now() + 10);
+    const newer = new Date(now + 4);
     for (const row of parseCodexRateLimitsResponse(full(20), newer, "a")) f.quota.upsert(row);
     const restarted = new QuotaRegistry(f.sql.graph.globalEvents).read();
-    expect(
-      restarted.snapshots.some((s) =>
-        s.constraints.some((c) => c.applies_to_request_kinds?.includes("image")),
-      ),
-    ).toBe(true);
-    expect(
-      withQuotaAvailability(restarted, { requestKind: "image" }).snapshots.every(
-        (s) => s.availability?.state === "available",
-      ),
-    ).toBe(true);
-    expect((await f.run("image", { mode: "pin", profileId: "a" })).state).toBe("succeeded");
+    expect(withQuotaAvailability(restarted, { requestKind: "image" }).snapshots).toMatchObject([
+      {
+        source: "codex_app_server",
+        availability: { state: "available" },
+        constraints: [
+          { id: "codex:primary", used_ratio: 0.1 },
+          { id: "image_gen:primary", applies_to_request_kinds: ["image"], used_ratio: 0.2 },
+        ],
+      },
+    ]);
+    expect((await f.run("image", pin)).state).toBe("succeeded");
   });
 });
 

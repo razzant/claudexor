@@ -10,7 +10,6 @@ import {
 } from "@claudexor/schema";
 import { storeSessionMaterial } from "./thread-export-native.js";
 import {
-  nameOwnedBy,
   recordedStart,
   runSessionObservations,
   transcriptFacts,
@@ -101,7 +100,7 @@ describe("recorded starts", () => {
     expect(seen.problems).toEqual([expect.stringContaining("unreadable start record")]);
   });
 
-  it("does not hold or decode a huge unrelated line", async () => {
+  it("skips a 9 MiB unrelated line without losing the following session or reporting a gap", async () => {
     const root = tree();
     const huge = "x".repeat(9 << 20);
     // Unrelated: it names no native session, so it cannot hold a start.
@@ -149,19 +148,14 @@ describe("starts in lines over the read bound", () => {
 });
 
 describe("session-bound names", () => {
-  it("binds exact ids, bounded", () => {
-    expect(nameOwnedBy("sid-1.jsonl", "sid-1")).toBe(true);
-    expect(nameOwnedBy("rollout-2026-sid-1.jsonl.zst", "sid-1")).toBe(true);
-    expect(nameOwnedBy("sid-1-agent-sid-1.json", "sid-1")).toBe(true);
-    expect(nameOwnedBy("sid-10.jsonl", "sid-1")).toBe(false);
-    expect(nameOwnedBy("xsid-1.jsonl", "sid-1")).toBe(false);
-  });
-
   it("walks only declared locations, never enters a link, and carries a matched directory", async () => {
     const root = tree();
     const secret = join(tree(), "secret.txt");
     write(secret, "OUTSIDE");
     write(join(root, "projects", "-w", "sid-1.jsonl"), "t\n");
+    write(join(root, "projects", "-w", "rollout-2026-sid-1.jsonl.zst"), "rollout");
+    write(join(root, "projects", "-w", "sid-10.jsonl"), "other");
+    write(join(root, "projects", "-w", "xsid-1.jsonl"), "other");
     write(join(root, "projects", "-w", "sid-1", "tool-results", "a.txt"), "a\n");
     symlinkSync(secret, join(root, "projects", "-w", "sid-1", "link"));
     write(join(root, "projects", "-w", "sid-2.jsonl"), "other\n");
@@ -177,6 +171,7 @@ describe("session-bound names", () => {
     expect(material.problems).toEqual([]);
     const entries = material.owned.get("sid-1")!;
     expect(entries.map((entry) => [entry.rel, entry.kind]).sort()).toEqual([
+      ["projects/-w/rollout-2026-sid-1.jsonl.zst", "file"],
       ["projects/-w/sid-1.jsonl", "file"],
       ["projects/-w/sid-1/link", "symlink"],
       ["projects/-w/sid-1/tool-results/a.txt", "file"],
@@ -220,7 +215,7 @@ describe("store references a transcript names", () => {
       plan: "C:\\owned\\store\\plans\\referenced.md",
       spilled: "c:/OWNED/Store/projects/-c/s/tool-results/x.txt",
       sibling: "C:\\owned\\storeroom\\elsewhere.md",
-      prose: "see C:\\owned\\store\\plans\\referenced.md",
+      prose: "see C:\\owned\\store\\plans\\only-in-prose.md",
     });
     const facts = await transcriptFacts(path, "version", ["C:\\owned\\store\\"], "win32");
     expect([...facts.storeReferences].sort()).toEqual([

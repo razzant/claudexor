@@ -91,6 +91,8 @@ describe("discard decision", () => {
     writeFileSync(join(runDir, "attempts"), "not a directory");
     const rec: DaemonRunRecord = { id: "job-u", runId: "run-u", state: "failed", runDir };
     await expect(discardRunResult(rec)).rejects.toMatchObject({ code: "ENOTDIR" });
+    rmSync(join(runDir, "attempts"));
+    await expect(discardRunResult(rec)).rejects.toMatchObject({ status: 409 });
   });
 
   it("reports an unreadable or invalid source address before releasing anything, even beside a readable source", async () => {
@@ -153,24 +155,24 @@ describe("discard decision", () => {
     expect(readFileSync(join(runDir, "events.jsonl"), "utf8")).toContain('"decision":"discard"');
   });
 
-  it("refuses a run that holds nothing to discard", async () => {
-    const runDir = temp("run");
-    const rec: DaemonRunRecord = { id: "job-x", runId: "run-x", state: "failed", runDir };
-    await expect(discardRunResult(rec)).rejects.toMatchObject({ status: 409 });
-  });
-
   it("marks a terminal patch as taken, keeps the patch bytes, and repeats as a no-op", async () => {
     const rec = terminalPatch();
     const runDir = rec.runDir!;
-
+    const patch = join(runDir, "final/patch.diff");
+    const original = readFileSync(patch);
     await expect(takeRunResult(rec)).resolves.toMatchObject({ accepted: true, status: "taken" });
     const state = readDeliveryState(rec);
     expect(state).toMatchObject({ takenReason: "captured_result" });
     expect(state?.takenAt).toEqual(expect.any(String));
+    expect(readFileSync(patch)).toEqual(original);
     const eventBefore = readFileSync(join(runDir, "events.jsonl"), "utf8");
+    expect(JSON.parse(eventBefore)).toMatchObject({
+      type: "control.applied",
+      payload: { decision: "taken", reason: "captured_result" },
+    });
     await expect(takeRunResult(rec)).resolves.toMatchObject({ accepted: true, status: "taken" });
     expect(readFileSync(join(runDir, "events.jsonl"), "utf8")).toBe(eventBefore);
-    expect(existsSync(join(runDir, "final/patch.diff"))).toBe(true);
+    expect(readFileSync(patch)).toEqual(original);
   });
 
   it("refuses taken for blocked review or failed checks while accepting a clean patch", async () => {

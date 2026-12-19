@@ -48,6 +48,7 @@ it("gives a route whose process reads no path the thread packet before the named
     implementationTransport: "git_patch_envelope",
   });
   const prompt = turnPrompt(inline, "and after it?", "continuation pointer");
+  expect(prompt).toContain(packet.trim());
   expect(prompt.indexOf(packet.trim())).toBeLessThan(prompt.indexOf("and after it?"));
   expect(prompt).toMatch(
     /## The question to answer now\n\nand after it\?\n\ncontinuation pointer$/,
@@ -57,7 +58,7 @@ it("gives a route whose process reads no path the thread packet before the named
   for (const route of [{ implementationTransport: "workspace" }, undefined]) {
     const file = threadContinuity("/run/context/THREAD.md", packet, route);
     expect(turnPrompt(file, "and after it?")).toBe(
-      promptWithPointers("and after it?", threadContextPointer("/run/context/THREAD.md")),
+      "and after it?\n\nEarlier conversation context for this thread is at: /run/context/THREAD.md — read it before answering.",
     );
   }
 });

@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLI_DAEMON_LAUNCH_SOURCES,
   DAEMON_LAUNCH_SOURCE_ENV,
@@ -11,6 +13,12 @@ import {
   daemonLaunchEnvironment,
   launchDetachedDaemon,
 } from "./daemon-launch.js";
+
+// Keep the real process and its close event observable after the launcher's readiness handoff.
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 const roots: string[] = [];
 
@@ -44,38 +52,24 @@ async function waitForFileContent(
   }
 }
 
-function killIfRunning(pid: number | null): void {
-  if (pid === null) return;
-  try {
-    process.kill(pid);
-  } catch {
-    // The exact test child already exited.
-  }
-}
-
 describe("bounded caller-side daemon launch adapter", () => {
-  it("adds exact launch provenance without mutating or dropping the caller environment", () => {
-    const base = { HOME: "/tmp/home", KEEP_ME: "yes" };
-    const env = daemonLaunchEnvironment(base, CLI_DAEMON_LAUNCH_SOURCES.ensureDaemon);
-    expect(env).toMatchObject({
-      HOME: "/tmp/home",
-      KEEP_ME: "yes",
-      [DAEMON_LAUNCH_SOURCE_ENV]: "cli_ensure_daemon",
-    });
-    expect(base).toEqual({ HOME: "/tmp/home", KEEP_ME: "yes" });
-  });
-
-  it("sheds an inherited run scope marker but keeps an installation marker and every other key (both directions)", () => {
-    const run = `CLAUDEXOR_RUN_SCOPE_${"a".repeat(32)}`;
-    const install = `OURO_INSTALL_SCOPE_${"b".repeat(32)}`;
-    const base = { HOME: "/tmp/home", [run]: "1", [install]: "1", KEEP_ME: "yes" };
-    const env = daemonLaunchEnvironment(base, CLI_DAEMON_LAUNCH_SOURCES.ensureDaemon);
-    expect(run in env).toBe(false);
-    expect(env[install]).toBe("1");
-    expect(env["KEEP_ME"]).toBe("yes");
-    expect(env["HOME"]).toBe("/tmp/home");
-    expect(base[run]).toBe("1"); // the caller env is not mutated
-  });
+  it.each([false, true])(
+    "sets daemon provenance and preserves the parent environment (scope markers: %s)",
+    (markers) => {
+      const run = `CLAUDEXOR_RUN_SCOPE_${"a".repeat(32)}`;
+      const install = `OURO_INSTALL_SCOPE_${"b".repeat(32)}`;
+      const base = { HOME: "/tmp/home", KEEP_ME: "yes" };
+      const parent = markers ? { ...base, [run]: "1", [install]: "1" } : base;
+      const before = { ...parent };
+      const env = daemonLaunchEnvironment(parent, CLI_DAEMON_LAUNCH_SOURCES.ensureDaemon);
+      expect(env).toStrictEqual({
+        ...base,
+        ...(markers ? { [install]: "1" } : {}),
+        [DAEMON_LAUNCH_SOURCE_ENV]: "cli_ensure_daemon",
+      });
+      expect(parent).toEqual(before);
+    },
+  );
 
   it("retains stderr after the parent-side data handler observes it", async () => {
     const stream = new PassThrough();
@@ -171,82 +165,70 @@ describe("bounded caller-side daemon launch adapter", () => {
       env: { ...process.env, CLAUDEXOR_CONFIG_DIR: dataRoot },
     });
     const failure = await launch.waitForFailure();
-    expect(failure).toMatchObject({
-      kind: "preclaim_exit",
-      stderr: { kind: "oversize_discarded" },
-    });
+    const stderr = { kind: "oversize_discarded", observedBytes: rawBytes + 18, limitBytes: 65536 };
+    expect(failure).toEqual({ kind: "preclaim_exit", exitCode: 11, signal: null, stderr });
     const error = launch.callerError("socket_wait", 30_000);
-    const projected = JSON.stringify({ failure, message: error.message, context: error.context });
-    expect(projected).toContain("oversize_discarded");
-    expect(projected).not.toContain("RAW-BEGIN");
-    expect(projected).not.toContain("RAW-END");
+    expect(error.context).toMatchObject({ failure: { kind: "preclaim_exit", stderr } });
+    expect(error.message).toContain("oversize_discarded");
+    const projected = JSON.stringify({ message: error.message, context: error.context });
+    for (const text of ["RAW-BEGIN", "RAW-END", "x".repeat(12)])
+      expect(projected).not.toContain(text);
   });
 
-  it("markReady closes the transient stderr pipe and ignores the later child close", async () => {
-    const dataRoot = root();
-    const entry = join(dataRoot, "ready-stderr.cjs");
-    const started = join(dataRoot, "started.txt");
-    const pipeClosed = join(dataRoot, "pipe-closed.txt");
-    writeFileSync(
-      entry,
-      [
-        'const fs = require("node:fs");',
-        `process.stderr.on("error", (error) => { fs.writeFileSync(${JSON.stringify(pipeClosed)}, error.code || "error"); process.exit(0); });`,
-        `fs.writeFileSync(${JSON.stringify(started)}, "started");`,
-        'setInterval(() => process.stderr.write("pre-authority stderr\\n"), 10);',
-        "setTimeout(() => process.exit(2), 5000);",
-      ].join("\n"),
-    );
-    const launch = launchDetachedDaemon({
-      entryPath: entry,
-      launchSource: CLI_DAEMON_LAUNCH_SOURCES.explicitStart,
-      env: { ...process.env, CLAUDEXOR_CONFIG_DIR: dataRoot },
-    });
-    try {
-      await waitForFile(started);
-      launch.markReady();
-      await waitForFileContent(pipeClosed, "EPIPE");
-      expect(readFileSync(pipeClosed, "utf8")).toBe("EPIPE");
-      await delay(30);
-      expect(launch.failure()).toBeNull();
-    } finally {
-      killIfRunning(launch.pid);
-    }
-  });
-
-  it("a terminal caller timeout types its stderr evidence and closes the pipe", async () => {
-    const dataRoot = root();
-    const entry = join(dataRoot, "timeout-stderr.cjs");
-    const started = join(dataRoot, "started.txt");
-    const pipeClosed = join(dataRoot, "pipe-closed.txt");
-    writeFileSync(
-      entry,
-      [
-        'const fs = require("node:fs");',
-        `process.stderr.on("error", (error) => { fs.writeFileSync(${JSON.stringify(pipeClosed)}, error.code || "error"); process.exit(0); });`,
-        `fs.writeFileSync(${JSON.stringify(started)}, "started");`,
-        'setInterval(() => process.stderr.write("waiting for readiness\\n"), 10);',
-        "setTimeout(() => process.exit(2), 5000);",
-      ].join("\n"),
-    );
-    const launch = launchDetachedDaemon({
-      entryPath: entry,
-      launchSource: CLI_DAEMON_LAUNCH_SOURCES.ensureDaemon,
-      env: { ...process.env, CLAUDEXOR_CONFIG_DIR: dataRoot },
-    });
-    try {
-      await waitForFile(started);
-      const error = launch.callerError("socket_wait", 1);
-      expect(launch.failure()).toMatchObject({
-        kind: "startup_timeout",
+  it.each(["ready", "timeout"])(
+    "closes real stderr and observes the child close after %s",
+    async (stage) => {
+      const dataRoot = root();
+      const entry = join(dataRoot, "child-stderr.cjs");
+      const started = join(dataRoot, "started.txt");
+      const pipeClosed = join(dataRoot, "pipe-closed.txt");
+      writeFileSync(
+        entry,
+        [
+          'const fs = require("node:fs");',
+          `process.stderr.on("error", (error) => { fs.writeFileSync(${JSON.stringify(pipeClosed)}, error.code || "error"); process.exit(0); });`,
+          `fs.writeFileSync(${JSON.stringify(started)}, "started");`,
+          'setInterval(() => process.stderr.write("waiting for readiness\\n"), 10);',
+          "setTimeout(() => process.exit(2), 5000);",
+        ].join("\n"),
+      );
+      const launch = launchDetachedDaemon({
+        entryPath: entry,
+        launchSource:
+          stage === "ready"
+            ? CLI_DAEMON_LAUNCH_SOURCES.explicitStart
+            : CLI_DAEMON_LAUNCH_SOURCES.ensureDaemon,
+        env: { ...process.env, CLAUDEXOR_CONFIG_DIR: dataRoot },
       });
-      expect(JSON.stringify(error.context)).toContain("startup_timeout");
-      await waitForFileContent(pipeClosed, "EPIPE");
-      expect(readFileSync(pipeClosed, "utf8")).toBe("EPIPE");
-    } finally {
-      killIfRunning(launch.pid);
-    }
-  });
+      const child = vi.mocked(spawn).mock.results[0]!.value;
+      const closed = once(child, "close");
+      const observed = once(child.stderr!, "data");
+      try {
+        expect(child.pid).toBe(launch.pid);
+        await waitForFile(started);
+        await observed;
+        if (stage === "ready") launch.markReady();
+        else {
+          const error = launch.callerError("socket_wait", 1);
+          const failure = {
+            kind: "startup_timeout",
+            timeoutMs: 1,
+            stderr: { kind: "retained", message: expect.stringContaining("waiting for readiness") },
+          };
+          expect(launch.failure()).toMatchObject(failure);
+          expect(error.context).toMatchObject({ failure });
+        }
+        await waitForFileContent(pipeClosed, "EPIPE");
+        expect(readFileSync(pipeClosed, "utf8")).toBe("EPIPE");
+        expect(await closed).toEqual([0, null]);
+        if (stage === "ready") expect(launch.failure()).toBeNull();
+        else expect(launch.failure()?.kind).toBe("startup_timeout");
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await closed;
+      }
+    },
+  );
 
   it("bounds and types a spawn refusal before any daemon authority exists", async () => {
     const dataRoot = root();
@@ -278,6 +260,10 @@ describe("bounded caller-side daemon launch adapter", () => {
       expect.objectContaining({
         code: "daemon_entry_missing",
         retryable: false,
+        requiredActions: [
+          expect.stringMatching(/reinstall.*rebuild/i),
+          expect.stringContaining("eligible fixed runtime"),
+        ],
       }),
     );
   });

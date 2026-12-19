@@ -69,24 +69,21 @@ describe("root authority barrier installation", () => {
   });
 
   it("converts an owned stale flat legacy lease in place (D3 first migration)", () => {
-    const { socketPath, anchor, marker } = tempSocket();
+    const { socketPath, anchor } = tempSocket();
     // A dead pre-fix owner: flat directory with a parseable owner.json whose
     // pid can no longer exist.
     mkdirSync(anchor, { recursive: true, mode: 0o700 });
-    writeFileSync(join(anchor, "owner.json"), '{"pid":2147483646,"token":"legacy"}\n', {
-      mode: 0o600,
-    });
+    const raw = '{"pid":2147483646,"token":"legacy"}\n';
+    writeFileSync(join(anchor, "owner.json"), raw, { mode: 0o600 });
     const grant = grantFor(socketPath, "3.4.0");
     expect(readRootAuthority(anchor).status).toBe("valid");
     expect(() => readFileSync(join(anchor, "owner.json"))).toThrow();
     expect(grant.lease.path).toBe(join(anchor, "active.writer"));
-    expect(marker).toContain(anchor);
-    // C4: the stale owner record was preserved in place as evidence.
-    expect(
-      readdirSync(anchor).some(
-        (name) => name.startsWith("owner.stale-2147483646-") && name.endsWith(".json"),
-      ),
-    ).toBe(true);
+    const archived = readdirSync(anchor).filter(
+      (name) => name.startsWith("owner.stale-2147483646-") && name.endsWith(".json"),
+    );
+    expect(archived).toHaveLength(1);
+    expect(readFileSync(join(anchor, archived[0]!), "utf8")).toBe(raw);
     grant.release();
   });
 
@@ -143,17 +140,9 @@ describe("root authority barrier installation", () => {
 });
 
 describe("root authority epoch and floor admission", () => {
-  it("refuses a pre-fix (lower) writer epoch", () => {
+  it.each([1, ROOT_AUTHORITY_EPOCH + 1])("refuses unsupported writer epoch %i", (epoch) => {
     const { socketPath, anchor } = tempSocket();
-    writeMarker(anchor, { schemaVersion: 2, epoch: 1, state: "vacant" });
-    expect(() => grantFor(socketPath, "3.4.0")).toThrow(
-      expect.objectContaining({ code: "root_authority_epoch_unsupported" }),
-    );
-  });
-
-  it("refuses a newer-than-supported writer epoch", () => {
-    const { socketPath, anchor } = tempSocket();
-    writeMarker(anchor, { schemaVersion: 2, epoch: ROOT_AUTHORITY_EPOCH + 1, state: "vacant" });
+    writeMarker(anchor, { schemaVersion: 2, epoch, state: "vacant" });
     expect(() => grantFor(socketPath, "3.4.0")).toThrow(
       expect.objectContaining({ code: "root_authority_epoch_unsupported" }),
     );
@@ -170,35 +159,6 @@ describe("root authority epoch and floor admission", () => {
     expect(() => grantFor(socketPath, "3.4.9")).toThrow(
       expect.objectContaining({ code: "root_authority_floor_regression" }),
     );
-  });
-
-  it("admits an equal semantic version for normal contention (SHA is evidence, not ordering)", () => {
-    const { socketPath, anchor } = tempSocket();
-    writeMarker(anchor, {
-      schemaVersion: 2,
-      epoch: ROOT_AUTHORITY_EPOCH,
-      state: "served",
-      floor: "3.4.0",
-    });
-    const grant = grantFor(socketPath, "3.4.0");
-    expect(grant.record.floor).toBe("3.4.0");
-    grant.release();
-  });
-
-  it("admits a higher semantic version and keeps the floor until it re-proves serving", () => {
-    const { socketPath, anchor } = tempSocket();
-    writeMarker(anchor, {
-      schemaVersion: 2,
-      epoch: ROOT_AUTHORITY_EPOCH,
-      state: "served",
-      floor: "3.4.0",
-    });
-    const grant = grantFor(socketPath, "3.5.0");
-    expect(readRootAuthority(anchor)).toMatchObject({
-      status: "valid",
-      record: { floor: "3.4.0", state: "served" },
-    });
-    grant.release();
   });
 
   it("fails closed on a candidate version that cannot be ordered against a floor", () => {
@@ -229,7 +189,7 @@ describe("root authority epoch and floor admission", () => {
 
 describe("root authority floor advancement and persistence", () => {
   it("advances the floor only through advanceFloor and keeps it monotonic", () => {
-    const { socketPath, anchor } = tempSocket();
+    const { socketPath, anchor, marker } = tempSocket();
     const grant = grantFor(socketPath, "3.4.0");
     expect(grant.advanceFloor()).toEqual({
       schemaVersion: 2,
@@ -238,6 +198,31 @@ describe("root authority floor advancement and persistence", () => {
       floor: "3.4.0",
     });
     grant.release();
+    expect(readRootAuthority(anchor)).toMatchObject({
+      status: "valid",
+      record: { state: "served", floor: "3.4.0" },
+    });
+    // The nested claim is gone, the barrier is not.
+    expect(inspectDaemonWriterLease(socketPath)).toMatchObject({ status: "absent" });
+    expect(readFileSync(marker, "utf8")).toContain('"state":"served"');
+    expect(() => lstatSync(join(anchor, "owner.json"))).toThrow(
+      expect.objectContaining({ code: "ENOENT" }),
+    );
+
+    const same = grantFor(socketPath, "3.4.0");
+    expect(same.record.floor).toBe("3.4.0");
+    same.release();
+
+    const unproven = grantFor(socketPath, "3.5.0");
+    expect(readRootAuthority(anchor)).toMatchObject({
+      status: "valid",
+      record: { floor: "3.4.0", state: "served" },
+    });
+    unproven.release();
+    expect(readRootAuthority(anchor)).toMatchObject({
+      status: "valid",
+      record: { floor: "3.4.0", state: "served" },
+    });
 
     // A later, higher candidate raises the floor after its own proof…
     const higher = grantFor(socketPath, "3.6.0");
@@ -253,36 +238,26 @@ describe("root authority floor advancement and persistence", () => {
       record: { floor: "3.6.0", state: "served" },
     });
   });
-
-  it("keeps the barrier and its record across a clean release (never removed automatically)", () => {
-    const { socketPath, anchor, marker } = tempSocket();
-    const grant = grantFor(socketPath, "3.4.0");
-    grant.advanceFloor();
-    grant.release();
-    expect(readRootAuthority(anchor)).toMatchObject({
-      status: "valid",
-      record: { state: "served", floor: "3.4.0" },
-    });
-    // The nested claim is gone, the barrier is not.
-    expect(inspectDaemonWriterLease(socketPath)).toMatchObject({ status: "absent" });
-    expect(readFileSync(marker, "utf8")).toContain('"state":"served"');
-    // A pre-fix-shaped flat acquisition attempt still fails closed: the anchor
-    // directory exists and carries no parseable owner record.
-    expect(() => readFileSync(join(anchor, "owner.json"))).toThrow();
-  });
 });
 
 describe("root authority validation hardening (C9, sol SCOPE-07)", () => {
   it("a released grant superseded by a newer generation cannot advance the floor", () => {
-    const { socketPath, anchor } = tempSocket();
+    const { socketPath, anchor, marker } = tempSocket();
     const stale = grantFor(socketPath, "3.4.0");
     stale.release();
     // A newer generation owns the root now; the stale grant must be fenced.
     const live = grantFor(socketPath, "3.5.0");
+    const before = readFileSync(marker, "utf8");
+    expect(JSON.parse(before)).toEqual({
+      state: "vacant",
+      epoch: ROOT_AUTHORITY_EPOCH,
+      schemaVersion: 2,
+    });
     expect(() => stale.advanceFloor()).toThrow(
       expect.objectContaining({ code: "root_authority_grant_stale" }),
     );
     // The live generation's authority is undisturbed by the stale attempt.
+    expect(readFileSync(marker, "utf8")).toBe(before);
     expect(readRootAuthority(anchor)).toMatchObject({ status: "valid" });
     expect(live.advanceFloor().floor).toBe("3.5.0");
     live.release();

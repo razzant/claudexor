@@ -157,18 +157,23 @@ it("prunes due anchors in every listed namespace during an unlisted deferral", a
 it.each(["bad-meta", "linked-namespace"])("keeps all anchors on %s uncertainty", async (kind) => {
   const f = fixture();
   const anchor = f.anchor("held");
+  const secret = ["sk", "x".repeat(24)].join("-");
   if (kind === "linked-namespace") {
     rmSync(f.projects[1]!.runsDir, { recursive: true });
     symlinkSync(f.projects[0]!.runsDir, f.projects[1]!.runsDir, "dir");
   } else {
     const final = join(f.other, "runs", "corrupt", "final");
     mkdirSync(final, { recursive: true });
-    writeFileSync(join(final, "work_product.yaml"), "meta: [unterminated");
+    writeFileSync(join(final, "work_product.yaml"), `meta: [${secret}\n`);
   }
   const held = await runRetentionPass(policy, { dry_run: false }, f.deps);
   expect(existsSync(anchor.path)).toBe(true);
   expect(held.holds[0]?.class).toBe("anchor_references_unreadable");
-  if (kind === "bad-meta") rmSync(join(f.other, "runs", "corrupt"), { recursive: true });
+  if (kind === "bad-meta") {
+    expect(held.holds[0]?.example).not.toContain(secret);
+    expect(held.holds[0]?.example).toContain("[redacted]");
+    rmSync(join(f.other, "runs", "corrupt"), { recursive: true });
+  }
   if (kind === "linked-namespace") {
     rmSync(f.projects[1]!.runsDir);
     mkdirSync(f.projects[1]!.runsDir);
@@ -221,16 +226,4 @@ it("rechecks mtime immediately before unlink after inventory yields", async () =
   });
   expect(result).toBe(0);
   expect(existsSync(anchor.path)).toBe(true);
-});
-
-it("masks parser excerpts in the anchor hold disclosure", async () => {
-  const f = fixture();
-  f.anchor("held");
-  const final = join(f.other, "runs", "corrupt", "final");
-  mkdirSync(final, { recursive: true });
-  const secret = ["sk", "x".repeat(24)].join("-");
-  writeFileSync(join(final, "work_product.yaml"), `meta: [${secret}\n`);
-  const receipt = await runRetentionPass(policy, { dry_run: false }, f.deps);
-  expect(receipt.holds[0]?.example).not.toContain(secret);
-  expect(receipt.holds[0]?.example).toContain("[redacted]");
 });

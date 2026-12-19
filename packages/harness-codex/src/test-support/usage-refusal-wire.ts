@@ -12,6 +12,8 @@ export const TURN = "turn-usage";
  * background read, and `closing` arrives only after the adapter closed stdin.
  */
 export function vendor(opts: {
+  threadId?: string;
+  turnId?: string;
   afterTurn: Frame[];
   beforeStart?: Frame[];
   replyLast?: boolean;
@@ -21,6 +23,7 @@ export function vendor(opts: {
   backgroundReads?: number;
   duringWait?: Frame[];
 }) {
+  const { threadId = THREAD, turnId = TURN } = opts;
   const replies: string[] = [];
   let wake: (() => void) | undefined;
   let stop = false;
@@ -42,14 +45,14 @@ export function vendor(opts: {
       write(data) {
         const request = JSON.parse(data) as { id?: number; method: string };
         const reply = (result: Frame) => push({ id: request.id, result });
-        if (request.method === "initialize") reply({});
-        if (request.method === "thread/start") reply({ thread: { id: THREAD } });
+        if (request.method === "initialize" || request.method === "config/read") reply({});
+        if (request.method === "thread/start") reply({ thread: { id: threadId } });
         if (request.method === "turn/start") {
-          if (!opts.replyLast) reply({ turn: { id: TURN } });
+          if (!opts.replyLast) reply({ turn: { id: turnId } });
           push(...(opts.beforeStart ?? []));
-          push({ method: "turn/started", params: { threadId: THREAD, turn: { id: TURN } } });
+          push({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
           push(...opts.afterTurn);
-          if (opts.replyLast) reply({ turn: { id: TURN } });
+          if (opts.replyLast) reply({ turn: { id: turnId } });
         }
         if (request.method === "thread/read") reply({ thread: { status: { type: opts.status } } });
         if (request.method === "thread/goal/get") reply({ goal: null });

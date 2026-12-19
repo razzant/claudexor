@@ -125,8 +125,9 @@ import Testing
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(atPath: fixture.base) }
         let run = try task(project: fixture.author, executionRoot: fixture.copy, runDir: fixture.runDir)
-        #expect(TurnCard.remoteFileScope(run, executionRoot: fixture.copy)
-            == RemoteFileScope(runID: "run-del", projectRoot: fixture.author, executionRoot: fixture.copy))
+        let threadRoot = fixture.base + "/thread-tree"
+        #expect(TurnCard.remoteFileScope(run, executionRoot: threadRoot)
+            == RemoteFileScope(runID: "run-del", projectRoot: fixture.author, executionRoot: threadRoot))
         #expect(run.remoteFileScope
             == RemoteFileScope(runID: "run-del", projectRoot: fixture.author, executionRoot: fixture.copy))
     }

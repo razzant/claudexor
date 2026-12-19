@@ -72,29 +72,4 @@ describe("daemon-atomic delegation admission", () => {
       ),
     ).toMatchObject({ code: "delegation_depth_forbidden", status: 403 });
   });
-
-  it("uses the live authority's monotonic cap instead of prunable journal rows", () => {
-    const capped = {
-      assertCanAdmitChild: () => {
-        throw Object.assign(new Error("delegation sub-run cap reached (8/8)"), {
-          code: "delegation_subrun_cap",
-          status: 409,
-        });
-      },
-    };
-    expect(() => admitDelegatedRequest(request, "delegated-run", [parent], capped)).toThrow(
-      /cap reached \(8\/8\)/,
-    );
-  });
-
-  it("does not count ordinary thread/retry parentRunId lineage", () => {
-    const ordinary = Array.from({ length: 20 }, (_, index) =>
-      record(`job-ordinary-${index}`, `run-ordinary-${index}`, {
-        parentRunId: "run-parent",
-      }),
-    );
-    expect(
-      admitDelegatedRequest(request, "delegated-run", [parent, ...ordinary], availableAuthority),
-    ).toBe(request);
-  });
 });

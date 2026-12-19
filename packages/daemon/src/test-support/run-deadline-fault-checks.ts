@@ -84,7 +84,13 @@ export function checkSet(run: SetRun) {
   const terminalOp = run.plan.find((e) => e.kind === "terminal")?.at;
   const terminalFirst = terminal !== null && (commitOp === undefined || terminalOp! < commitOp);
   const flushThrew = (op: number) => ops.fired.some((e) => e.at === op && e.kind === "throw");
-  // 2. Confirmation.
+  // 2. Confirmation. A failed flush of a visible commit is not a refusal.
+  if (!run.plan.length) expect(answer.ok, "ordinary change confirmed").toBe(true);
+  if (commitOp !== undefined && ops.names[commitOp + 1] === "flush" && flushThrew(commitOp + 1))
+    expect(answer, "committed but not durable").toEqual({
+      ok: false,
+      code: "run_deadline_outcome_unknown",
+    });
   if (answer.ok) {
     expect(commitOp, "a confirmed set committed").toBeDefined();
     expect(ops.names[commitOp! + 1]).toBe("flush");

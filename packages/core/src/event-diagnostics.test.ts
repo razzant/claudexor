@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
+import ts from "typescript-api";
 import type { HarnessEvent } from "@claudexor/schema";
 import { orderedAppender } from "@claudexor/util";
 import { appendHarnessEvent, maskHarnessEventDiagnostics } from "./event-diagnostics.js";
@@ -23,10 +24,15 @@ describe("harness event diagnostics seam (INV-146)", () => {
       text: `rejected ${SECRET}`,
       payload: { type: "turn.failed", error: { message: `rejected ${SECRET}` }, code: "x" },
     };
+    const before = structuredClone(ev);
     const masked = maskHarnessEventDiagnostics(ev);
     expect(JSON.stringify(masked)).not.toContain(SECRET);
-    expect(masked.payload).toMatchObject({ type: "turn.failed", code: "x" });
-    expect(JSON.stringify(ev)).toContain(SECRET); // the caller's event is not mutated
+    expect(masked).toMatchObject({
+      text: "rejected [redacted]",
+      error: "rejected [redacted]",
+      payload: { type: "turn.failed", code: "x", error: { message: "rejected [redacted]" } },
+    });
+    expect(ev).toStrictEqual(before);
   });
 
   it("masks diagnostic payload keys on any event and keeps working content exact", () => {
@@ -50,7 +56,15 @@ describe("harness event diagnostics seam (INV-146)", () => {
     expect(JSON.stringify(masked)).not.toContain(SECRET);
     expect(masked.text).toBe(`answer ${WORK}`);
     expect(masked.tool?.target).toBe(`export KEY=${WORK}`);
-    expect(masked.payload?.["final_source"]).toBe(`work ${WORK}`);
+    expect(masked.payload).toEqual({
+      vendor_failure: { message: "key [redacted]" },
+      stderr_tail: "boom [redacted]",
+      launch_advisory: "adv [redacted]",
+      provider_error: { message: "p [redacted]" },
+      error: { message: "e [redacted]" },
+      stderr: "s [redacted]",
+      final_source: `work ${WORK}`,
+    });
   });
 
   it("keeps a failed completion's partial output exact and masks the rest of its error payload", () => {
@@ -106,9 +120,11 @@ describe("harness event diagnostics seam (INV-146)", () => {
     // The lines are queued on the ordered appender; read them once they landed.
     await orderedAppender.settled(path);
     const lines = readFileSync(path, "utf8").trim().split("\n");
-    expect(lines).toHaveLength(2);
     expect(lines[0]).not.toContain(SECRET);
-    expect(JSON.parse(lines[1]!).text).toBe(WORK);
+    expect(lines.map((line) => JSON.parse(line))).toEqual([
+      { type: "error", session_id: "s", ts: "t", error: "[redacted]" },
+      { type: "message", session_id: "s", ts: "t", text: WORK },
+    ]);
   });
 
   it("never returns an unmasked diagnostic it cannot serialize", () => {
@@ -159,50 +175,110 @@ describe("no harness-event journal writer bypasses the seam", () => {
   };
   for (const pkg of readdirSync(packagesDir)) {
     const src = join(packagesDir, pkg, "src");
-    try {
-      if (statSync(src).isDirectory() && pkg !== "canary") walk(src);
-    } catch {
-      /* not a package with sources */
-    }
+    if (pkg !== "canary" && existsSync(src) && statSync(src).isDirectory()) walk(src);
   }
 
-  // Engine-authored status lines, not adapter events: a capped-preview notice
-  // and a retained-output save failure (its text is masked where it is built).
-  const ENGINE_STATUS = new Set([
-    "orchestrator/src/laneStreamEvents.ts",
-    "orchestrator/src/retainedOutput.ts",
-  ]);
-  // The EventLog itself appends run envelopes, inline and through the live
-  // writers' out-of-band append; their harness payloads are the
-  // `harnessEventPayload` projections the emit check above covers.
-  const RUN_ENVELOPE_WRITERS = new Set(["event-log/src/index.ts", "event-log/src/live-writers.ts"]);
+  // Limit parsing to potential writers. Bind local references so line breaks and
+  // an adapter's choice of variable name do not affect the journal check.
+  const program = ts.createProgram(
+    sources.filter((path) =>
+      /harness\.event|appendLine|orderedAppender/.test(readFileSync(path, "utf8")),
+    ),
+    { noResolve: true, noLib: true, types: [] },
+  );
+  const checker = program.getTypeChecker();
+  function calls(node: ts.Node): ts.CallExpression[] {
+    const found: ts.CallExpression[] = [];
+    const visit = (child: ts.Node) => {
+      if (ts.isCallExpression(child)) found.push(child);
+      ts.forEachChild(child, visit);
+    };
+    visit(node);
+    return found;
+  }
+  const writers = program.getSourceFiles().flatMap((file) => calls(file));
+  function location(call: ts.CallExpression) {
+    const file = call.getSourceFile();
+    return `${relative(packagesDir, file.fileName).split(sep).join("/")}:${file.getLineAndCharacterOfPosition(call.getStart()).line + 1}`;
+  }
 
   it("emits harness.event only through harnessEventPayload (or an engine-authored status)", () => {
     const offenders: string[] = [];
-    for (const path of sources) {
-      const text = readFileSync(path, "utf8");
-      for (const match of text.matchAll(/emit\(\s*"harness\.event",\s*([^\n]*)/g)) {
-        const argument = match[1] ?? "";
-        const engineStatus = ENGINE_STATUS.has(relative(packagesDir, path));
-        if (!argument.startsWith("harnessEventPayload(") && !engineStatus)
-          offenders.push(`${relative(packagesDir, path)}: ${argument.slice(0, 60)}`);
+    let projected = 0;
+    for (const call of writers) {
+      const callee = ts.isPropertyAccessExpression(call.expression)
+        ? call.expression.name
+        : call.expression;
+      if (!["emit", "emitAside", "emitBestEffort"].includes(callee.getText())) continue;
+      const index = call.arguments.findIndex(
+        (arg) => ts.isStringLiteralLike(arg) && arg.text === "harness.event",
+      );
+      if (index < 0) continue;
+      const argument = call.arguments[index + 1];
+      if (
+        argument &&
+        ts.isCallExpression(argument) &&
+        argument.expression.getText() === "harnessEventPayload"
+      ) {
+        projected++;
+        continue;
       }
+      // These three notices originate in the engine, outside the adapter stream.
+      if (
+        argument &&
+        ts.isObjectLiteralExpression(argument) &&
+        /^orchestrator\/src\/(laneStreamEvents|retainedOutput|continuation-custody)\.ts:/.test(
+          location(call),
+        ) &&
+        argument.properties.some(
+          (field) =>
+            ts.isPropertyAssignment(field) &&
+            field.name.getText() === "type" &&
+            ts.isStringLiteral(field.initializer) &&
+            field.initializer.text === "status",
+        )
+      )
+        continue;
+      offenders.push(location(call));
     }
+    expect(projected).toBeGreaterThan(0);
     expect(offenders).toEqual([]);
   });
 
   it("never appends a raw harness event to a journal", () => {
     const offenders: string[] = [];
-    // Journals append inline (`appendLine`) or through the ordered appender.
-    const rawAppend =
-      /(appendLine|orderedAppender\.append)\([^)]*JSON\.stringify\((ev|event|raw|persistedEvent)\)/;
-    for (const path of sources) {
-      if (RUN_ENVELOPE_WRITERS.has(relative(packagesDir, path))) continue;
-      const lines = readFileSync(path, "utf8").split("\n");
-      lines.forEach((line, index) => {
-        if (rawAppend.test(line)) offenders.push(`${relative(packagesDir, path)}:${index + 1}`);
-      });
+    let checked = 0;
+    for (const call of writers) {
+      if (!/(^|\.)(appendLine|orderedAppender\.append)$/.test(call.expression.getText())) continue;
+      const line = call.arguments[1];
+      if (!line) continue;
+      for (const json of calls(line)) {
+        if (json.expression.getText() !== "JSON.stringify") continue;
+        checked++;
+        const value = json.arguments[0]!;
+        const declaration = checker.getSymbolAtLocation(value)?.valueDeclaration;
+        const origin =
+          declaration && ts.isVariableDeclaration(declaration) ? declaration.initializer : value;
+        const producer = origin && ts.isCallExpression(origin) ? origin.expression.getText() : null;
+        if (producer === "maskHarnessEventDiagnostics") continue;
+        const path = location(call);
+        if (path.startsWith("review/src/") && producer === "redactValue") continue;
+        // The EventLog writes stamped RunEvent envelopes, whose adapter
+        // payloads pass the independent projection check above.
+        if (
+          path.startsWith("event-log/src/") &&
+          ((declaration &&
+            ts.isParameter(declaration) &&
+            declaration.type?.getText() === "RunEvent") ||
+            producer === "this.stamp" ||
+            producer === "terminalEventForCommit" ||
+            producer === "RunEventSchema.parse")
+        )
+          continue;
+        offenders.push(path);
+      }
     }
+    expect(checked).toBeGreaterThan(0);
     expect(offenders).toEqual([]);
   });
 });

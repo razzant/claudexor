@@ -18,6 +18,7 @@ import { targetSnapshots } from "./object-custody.js";
 // must hand back that pair. A fault in the store transfer (no space, a killed
 // Git child, the prune-lock wait) is injected at the store import.
 let retainFault: Error | null = null;
+let attempted: Parameters<typeof import("@claudexor/workspace").retainInObjectStore>[0] | undefined;
 // The same kind of fault earlier on the path: the import, the snapshot, the composition.
 let importFault: Error | null = null;
 let snapshotFault: Error | null = null;
@@ -27,7 +28,10 @@ vi.mock("@claudexor/workspace", async (original) => {
   return {
     ...actual,
     retainInObjectStore: async (...args: Parameters<typeof actual.retainInObjectStore>) => {
-      if (retainFault) throw retainFault;
+      if (retainFault) {
+        attempted = args[0];
+        throw retainFault;
+      }
       return actual.retainInObjectStore(...args);
     },
     importIntoRepository: async (...args: Parameters<typeof actual.importIntoRepository>) => {
@@ -51,6 +55,7 @@ afterAll(() => {
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 beforeEach(() => {
   retainFault = null;
+  attempted = undefined;
   importFault = null;
   snapshotFault = null;
   composeFault = null;
@@ -123,38 +128,71 @@ it("composes a second edit of an accepted ignored file onto a target in a reposi
   const target = git(repo, ["rev-parse", `${await snapshot()}^{tree}`]);
 
   expect(git(repo, ["ls-tree", "-r", "--name-only", target])).toContain("sub/result.log");
-  expect(await composeOnTarget({ repo, base, target, candidate })).toMatchObject({ ok: true });
+  expect(target).toBe(base);
+  expect(await composeOnTarget({ repo, base, target, candidate })).toMatchObject({
+    ok: true,
+    tree: candidate,
+  });
 });
 
 describe("delivery pair custody precedes mutation (F7)", () => {
-  it("apply: a store fault refuses before any file is written", async () => {
+  it.each([
+    ["Git child", noSpace],
+    [
+      "direct write",
+      () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" }),
+    ],
+  ] as const)(
+    "apply: a store fault (%s) refuses before any file is written",
+    async (_where, fault) => {
+      const f = await fixture();
+      const head = git(f.repo, ["rev-parse", "HEAD"]);
+      retainFault = fault();
+      const outcome = await verifyAndDeliver(f.repo, f, {
+        mode: "apply",
+        projectRoot: f.repo,
+        owner: f.run,
+      });
+      expect(attempted).toMatchObject({
+        projectRoot: f.repo,
+        owner: f.run,
+        pair: { post_tree: f.result.candidate_tree },
+      });
+      expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
+      expect(existsSync(join(f.repo, "new.txt"))).toBe(false);
+      expect(git(f.repo, ["rev-parse", "HEAD"])).toBe(head);
+      expect(outcome).toMatchObject({
+        applied: false,
+        refused: true,
+        treeMutated: false,
+        refusal: { code: "space_insufficient" },
+      });
+    },
+  );
+
+  it("commit: a store fault refuses before the commit or any ref is written", async () => {
     const f = await fixture();
     const head = git(f.repo, ["rev-parse", "HEAD"]);
+    const refs = git(f.repo, ["show-ref"]);
     retainFault = noSpace();
-    const outcome = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.run }).catch(
-      (error: unknown) => error,
-    );
-    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
-    expect(existsSync(join(f.repo, "new.txt"))).toBe(false);
+    const outcome = await verifyAndDeliver(f.repo, f, { mode: "commit", owner: f.run });
+    expect(attempted).toMatchObject({
+      projectRoot: f.repo,
+      owner: f.run,
+      pair: { post_tree: f.result.candidate_tree },
+    });
+    expect(git(f.repo, ["show-ref"])).toBe(refs);
     expect(git(f.repo, ["rev-parse", "HEAD"])).toBe(head);
+    expect(git(f.repo, ["status", "--porcelain"])).toBe("");
     expect(outcome).toMatchObject({
       applied: false,
       refused: true,
       treeMutated: false,
       refusal: { code: "space_insufficient" },
     });
-  });
-
-  it("commit: a store fault refuses before the commit or any ref is written", async () => {
-    const f = await fixture();
-    const head = git(f.repo, ["rev-parse", "HEAD"]);
-    retainFault = noSpace();
-    const outcome = await verifyAndDeliver(f.repo, f, { mode: "commit", owner: f.run }).catch(
-      (error: unknown) => error,
+    expect(outcome.refusal?.message).toContain(
+      "the delivery pair could not be kept for revert, so nothing was written",
     );
-    expect(git(f.repo, ["rev-parse", "HEAD"])).toBe(head);
-    expect(git(f.repo, ["status", "--porcelain"])).toBe("");
-    expect(outcome).toMatchObject({ applied: false, refused: true, treeMutated: false });
   });
 
   it.each([
@@ -203,6 +241,7 @@ describe("delivery pair custody precedes mutation (F7)", () => {
       refusal: { code: "space_insufficient" },
     });
     expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("candidate\n");
+    expect(readFileSync(join(f.repo, "new.txt"), "utf8")).toBe("new\n");
   });
 
   it("a replay of an applied delivery returns its retained pair, so revert stays available", async () => {

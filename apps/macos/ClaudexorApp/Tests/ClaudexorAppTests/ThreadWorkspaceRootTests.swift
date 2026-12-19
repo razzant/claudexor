@@ -24,13 +24,6 @@ import Testing
         #expect(ThreadWorkspacePanel.executionRoot(for: try thread(repoRoot: nil)) == "/workspace")
     }
 
-    @Test(arguments: [nil, ""] as [String?])
-    func missingDelegatedBindingNeverFallsBackToProject(workspaceRoot: String?) throws {
-        let thread = try thread(workspaceRoot: workspaceRoot)
-        #expect(ThreadWorkspacePanel.executionRoot(for: thread) == nil)
-        #expect(ThreadWorkspacePanel.localPreview(for: thread) == .missingWorkspace)
-    }
-
     @Test(arguments: [nil, "in_place", "isolated"] as [String?])
     func ordinaryThreadRootBehaviorIsPreserved(mode: String?) throws {
         #expect(ThreadWorkspacePanel.executionRoot(
@@ -147,6 +140,7 @@ import Testing
         let root = ThreadWorkspacePanel.executionRoot(for: thread)
 
         #expect(root == nil)
+        #expect(ThreadWorkspacePanel.localPreview(for: thread) == .missingWorkspace)
         #expect(ArtifactGalleryView.changedImages(
             runs: [("run-1", ["shots/action.png"])], executionRoot: root).isEmpty)
         #expect(ArtifactGalleryView.changedImages(

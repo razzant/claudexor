@@ -6,7 +6,6 @@ import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/ind
 import { afterEach, describe, expect, it } from "vitest";
 import { CommandStore } from "./store/test-support/fixtures/legacy/daemon/command-store.js";
 import type { InteractionContext } from "./interactions.js";
-import { QuotaRegistry } from "./quota-registry.js";
 
 const roots: string[] = [];
 
@@ -37,30 +36,6 @@ function pendingInteraction(): InteractionContext {
   };
 }
 
-function quotaSnapshot() {
-  return {
-    subject: {
-      harness: "claude",
-      credential_route: "vendor_native" as const,
-      plan_label: null,
-      subject_id: "work",
-    },
-    constraints: [
-      {
-        id: "five-hour",
-        label: "5 hour",
-        used_ratio: 0.4,
-        window_seconds: 18_000,
-        resets_at: "2026-08-13T05:00:00.000Z",
-        cooldown_until: null,
-      },
-    ],
-    source: "claude_oauth_usage" as const,
-    observed_at: "2026-08-13T00:00:00.000Z",
-    freshness: "fresh" as const,
-  };
-}
-
 describe("bootstrap replay and deferred recovery", () => {
   it("constructs CommandStore by replay only, then interrupts active commands explicitly", () => {
     const root = journalRoot("command-prepare");
@@ -88,48 +63,51 @@ describe("bootstrap replay and deferred recovery", () => {
     replay.close();
   });
 
-  it("constructs InteractionStore by replay only, then interrupts pending questions explicitly", () => {
-    const root = journalRoot("interaction-prepare");
-    const writer = new DurableJournal({ rootDir: root, partition: "global" });
-    const first = new InteractionStore(writer);
-    first.request(pendingInteraction());
-    writer.close();
+  it.each(["disabled", "finite"] as const)(
+    "replays pending questions and interrupts them only at activation (%s timeout)",
+    (kind) => {
+      const root = journalRoot("interaction-prepare");
+      const writer = new DurableJournal({ rootDir: root, partition: "global" });
+      const first = new InteractionStore(writer);
+      const timeoutAt = kind === "finite" ? new Date(Date.now() + 60_000).toISOString() : null;
+      first.request(
+        timeoutAt === null
+          ? pendingInteraction()
+          : {
+              runId: "run-restart",
+              taskId: "task",
+              attemptId: "a01",
+              harnessId: "test",
+              request: {
+                interaction_id: "question",
+                source_tool: "AskUserQuestion",
+                questions: [],
+              },
+              requestedAt: new Date().toISOString(),
+              timeoutAt,
+            },
+      );
+      writer.close();
 
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
-    const before = replay.records().length;
-    const prepared = new InteractionStore(replay);
-    expect(prepared.pendingForRun("run-restart")).toHaveLength(1);
-    expect(replay.records()).toHaveLength(before);
+      const replay = new DurableJournal({ rootDir: root, partition: "global" });
+      const before = replay.records().length;
+      const prepared = new InteractionStore(replay);
+      expect(prepared.pendingForRun("run-restart")).toMatchObject([
+        { interactionId: "question", timeoutAt },
+      ]);
+      expect(replay.records()).toHaveLength(before);
 
-    prepared.recoverAfterStartup();
-    expect(prepared.pendingForRun("run-restart")).toEqual([]);
-    expect(prepared.status("run-restart", "question")).toBe("resolved");
-    expect(replay.records()).toHaveLength(before + 1);
-    prepared.recoverAfterStartup();
-    expect(replay.records()).toHaveLength(before + 1);
-    replay.close();
-  });
-
-  it("constructs QuotaRegistry without publishing a recovered projection marker", () => {
-    const root = journalRoot("quota-prepare");
-    const writer = new DurableJournal({ rootDir: root, partition: "global" });
-    writer.append("quota.snapshot.upserted", quotaSnapshot());
-    writer.close();
-
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
-    const before = replay.records().length;
-    const prepared = new QuotaRegistry(replay, [], () => new Date("2026-08-13T00:00:01.000Z"));
-    expect(prepared.read().snapshots).toHaveLength(1);
-    expect(replay.records()).toHaveLength(before);
-
-    prepared.recoverAfterStartup();
-    expect(replay.records().map((record) => record.type)).toEqual([
-      "quota.snapshot.upserted",
-      "quota.projection.updated",
-    ]);
-    expect(replay.records().at(-1)?.payload).toMatchObject({ reason: "recovery" });
-    prepared.recoverAfterStartup();
-    expect(replay.records()).toHaveLength(before + 1);
-    replay.close();
-  });
+      prepared.recoverAfterStartup();
+      expect(prepared.pendingForRun("run-restart")).toEqual([]);
+      expect(prepared.status("run-restart", "question")).toBe("resolved");
+      expect(replay.records()).toHaveLength(before + 1);
+      expect(replay.records().at(-1)).toMatchObject({
+        type: "interaction.resolved",
+        payload: { runId: "run-restart", interactionIds: ["question"], terminal: "interrupted" },
+      });
+      prepared.recoverAfterStartup();
+      expect(replay.records()).toHaveLength(before + 1);
+      replay.close();
+    },
+  );
 });

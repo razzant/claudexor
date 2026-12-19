@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { BlobFiles, INLINE_BODY_MAX_BYTES, sha256Hex } from "./blob-files.js";
+import { BlobFiles, sha256Hex } from "./blob-files.js";
 import { Obligations } from "./obligations.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
@@ -59,10 +59,11 @@ describeStore("blob files (SYNTHESIS_R5 §6.5)", () => {
   it("stores bodies up to 64 KiB inline and larger bodies as content-addressed files", async () => {
     const store = await openStore();
     const blobs = new BlobFiles(store);
-    const small = blobs.prepareBody(body(INLINE_BODY_MAX_BYTES));
+    const limit = 64 * 1024;
+    const small = blobs.prepareBody(body(limit));
     expect(small.inline).not.toBeNull();
     expect(small.file).toBeNull();
-    const large = blobs.prepareBody(body(INLINE_BODY_MAX_BYTES + 1));
+    const large = blobs.prepareBody(body(limit + 1));
     expect(large.inline).toBeNull();
     expect(large.file).toBe(join(store.paths.blobs, large.sha256));
     expect(large.generation).not.toBeNull();
@@ -73,8 +74,10 @@ describeStore("blob files (SYNTHESIS_R5 §6.5)", () => {
       commandWithParams(store, "c1", small.sha256);
       commandWithParams(store, "c2", large.sha256);
     });
-    expect(blobs.read(small.sha256).equals(body(INLINE_BODY_MAX_BYTES))).toBe(true);
-    expect(blobs.read(large.sha256).equals(body(INLINE_BODY_MAX_BYTES + 1))).toBe(true);
+    expect(blobs.read(small.sha256).equals(body(limit))).toBe(true);
+    expect(blobs.read(large.sha256).equals(body(limit + 1))).toBe(true);
+    writeFileSync(large.file!, body(limit + 1, 9));
+    expect(() => blobs.read(large.sha256)).toThrow(/does not match its digest/);
     expect(() => blobs.read("f".repeat(64))).toThrow(/no blob/);
     expect(() => blobs.insertRow(small)).toThrow(/inside the owner's transaction/);
   });
@@ -94,15 +97,6 @@ describeStore("blob files (SYNTHESIS_R5 §6.5)", () => {
       blobs.insertRow(second);
     });
     expect(blobRows(store)).toEqual([first.sha256]);
-  });
-
-  it("detects a tampered file through the digest", async () => {
-    const store = await openStore();
-    const blobs = new BlobFiles(store);
-    const ref = blobs.prepareBody(body(70_000));
-    store.transaction(() => blobs.insertRow(ref));
-    writeFileSync(ref.file!, body(70_000, 9));
-    expect(() => blobs.read(ref.sha256)).toThrow(/does not match its digest/);
   });
 
   it("publishes an upload part by hard link, once", async () => {

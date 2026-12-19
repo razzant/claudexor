@@ -33,13 +33,8 @@ describe("credential profile selection stamp (INV-135 #363)", () => {
     expect(credentialProfileUnpinned(pooled)).toBe(true);
     // Same profile, no engine fact: the strict pin contract.
     expect(credentialProfileUnpinned(spec(profile("a")))).toBe(false);
-  });
-
-  it("an explicit pin clears an earlier unpinned stamp", () => {
-    const s = spec(profile("a"));
-    stampCredentialProfileSelection(s, { pinned: false });
-    stampCredentialProfileSelection(s, { pinned: true });
-    expect(credentialProfileUnpinned(s)).toBe(false);
+    stampCredentialProfileSelection(pooled, { pinned: true });
+    expect(credentialProfileUnpinned(pooled)).toBe(false);
   });
 
   it("a stamp never follows a spec onto another profile, and survives a spec clone", () => {

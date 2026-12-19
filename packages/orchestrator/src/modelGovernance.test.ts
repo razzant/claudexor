@@ -8,7 +8,6 @@ import {
   selectEffortVariant,
   selectModelFamilyVariant,
   dispatchModelCatalog,
-  withDispatchModelCatalog,
   type HarnessAdapter,
   type RawRequestCapacity,
 } from "@claudexor/core";
@@ -83,18 +82,46 @@ describe("runModelGovernedRoute", () => {
     expect(onHandoff).not.toHaveBeenCalled();
   });
 
+  const original = { id: "requested", label: "Friendly name" };
+  const alternate = { id: "alternate", label: null };
+  const alias = { id: "same-id-alias", label: null, resolved_model: "requested" };
+  const hints = [original, alternate].map((row) => ({ ...row, origin: "hint" }));
+  const kept = { modelFallback: false };
+  const unproven = { modelFallback: null, fallbackFrom: "requested" };
   it.each([
-    ["alternate", undefined, true, "requested"],
-    ["same-id-alias", "requested", false, "requested"],
-    ["requested", undefined, false, undefined],
+    [
+      "different live ids",
+      [original, alternate],
+      "authoritative",
+      "requested",
+      "alternate",
+      { modelFallback: true, fallbackFrom: "requested" },
+    ],
+    [
+      "live alias",
+      [original, alias],
+      "authoritative",
+      "requested",
+      "same-id-alias",
+      { modelFallback: false, fallbackFrom: "requested" },
+    ],
+    ["same id", [original], "authoritative", "requested", "requested", kept],
+    ["no override", [], "advisory", undefined, "requested", kept],
+    ["same id without a list", [], "advisory", "requested", "requested", kept],
+    ["no list", [], "advisory", "requested", "alternate", unproven],
+    ["only hints", hints, "advisory", "requested", "alternate", unproven],
+    ["only original", [original], "advisory", "requested", "alternate", unproven],
+    [
+      "unknown default",
+      [alternate],
+      "authoritative",
+      null,
+      "alternate",
+      { modelFallback: null, fallbackFrom: null },
+    ],
   ] as const)(
-    "records the actual handoff to %s even without a native started event",
-    async (hint, resolved, fallback, replaced) => {
-      const catalog = [
-        { id: "requested", label: "Friendly name" },
-        { id: hint, label: null, resolved_model: resolved },
-      ];
-      const matches = [...new Map(catalog.map((row) => [row.id, row])).values()];
+    "records the actual handoff without a native started event (%s)",
+    async (_case, matches, absence, fallbackFrom, hint, expected) => {
       const run = vi.fn((_spec: HarnessRunSpec) =>
         (async function* () {
           yield* [];
@@ -109,6 +136,7 @@ describe("runModelGovernedRoute", () => {
       const routed: ModelGovernedRoute = {
         adapter,
         knownModels: [],
+        modelInventory: { model_inventory_absence: absence },
         authRouteEstimate: "local_session",
         quotaAdmission: { profile: null },
         settings: null,
@@ -122,52 +150,55 @@ describe("runModelGovernedRoute", () => {
       });
       const onHandoff = vi.fn();
       for await (const _event of runModelGovernedRoute(routed, spec, {
-        fallbackFrom: "requested",
+        fallbackFrom,
         onHandoff,
       })) {
         /* no native events */
       }
-      expect(onHandoff.mock.calls).toEqual([
-        [
-          {
-            submitted: hint,
-            native: null,
-            modelFallback: fallback,
-            ...(replaced ? { fallbackFrom: replaced } : {}),
-          },
-        ],
+      expect(onHandoff.mock.calls).toStrictEqual([
+        [{ submitted: hint, native: null, ...expected }],
       ]);
-      expect(run).toHaveBeenCalledOnce();
+      expect(run.mock.calls.map(([sent]) => sent.model_hint)).toEqual([hint]);
     },
   );
 });
 
 describe("assertRouteModelsAllowed", () => {
-  it("uses the exact scoped env and invents no auth preference without a named profile", async () => {
-    const seen: unknown[] = [];
-    const adapter = {
-      id: "cursor",
-      models: async (spec: unknown) => {
-        seen.push(spec);
-        return [{ id: "profile-less-model", label: "Profile-less model" }];
-      },
-    } as unknown as HarnessAdapter;
-    const routed: ModelGovernedRoute = {
-      adapter,
-      knownModels: [],
-      authRouteEstimate: "local_session",
-      quotaAdmission: { profile: null },
-      settings: { defaultModel: "profile-less-model", fallbackModel: null },
-    };
-    const env = { HOME: "/tmp/scoped-model-home" };
+  it.each([
+    ["cursor", "local_session", { HOME: "/tmp/scoped-model-home" }],
+    ["generic", null, undefined],
+  ] as const)(
+    "uses the scoped env without inventing an auth preference for %s preflight",
+    async (id, authRouteEstimate, env) => {
+      const seen: unknown[] = [];
+      const adapter = {
+        id,
+        models: async (spec: unknown) => {
+          seen.push(spec);
+          return [{ id: "profile-less-model", label: "Profile-less model" }];
+        },
+      } as unknown as HarnessAdapter;
+      const routed: ModelGovernedRoute = {
+        adapter,
+        knownModels: [],
+        authRouteEstimate,
+        quotaAdmission: { profile: null },
+        settings: { defaultModel: "profile-less-model", fallbackModel: null },
+      };
 
-    await assertRouteModelsAllowed([routed], undefined, "/repo", () => env);
+      await assertRouteModelsAllowed(
+        [routed],
+        undefined,
+        "/repo",
+        env ? () => structuredClone(env) : undefined,
+      );
 
-    // The admission route is NOT replayed as an auth preference here: the spawn
-    // will resolve `auto` itself, and a preflight that asked a different
-    // question than the run would be answering about a different account.
-    expect(seen).toEqual([{ cwd: "/repo", env }]);
-  });
+      // The admission route is NOT replayed as an auth preference here: the spawn
+      // will resolve `auto` itself, and a preflight that asked a different
+      // question than the run would be answering about a different account.
+      expect(seen).toEqual([env ? { cwd: "/repo", env } : { cwd: "/repo" }]);
+    },
+  );
 
   it("defers a fallback model until its own profile/state reaches the spawn guard", async () => {
     const primaryProfile: CredentialProfile = {
@@ -219,6 +250,7 @@ describe("assertRouteModelsAllowed", () => {
       credential_profile: fallbackProfile,
       model_hint: "fallback-model",
     });
+    const expected = structuredClone(fallbackSpec);
     for await (const _event of runModelGovernedRoute(routed, fallbackSpec)) {
       // The profile-specific inventory admits the fallback before run.
     }
@@ -234,7 +266,7 @@ describe("assertRouteModelsAllowed", () => {
       authPreference: "subscription",
       credentialProfile: fallbackProfile,
     });
-    expect(run).toHaveBeenCalledWith(fallbackSpec);
+    expect(run.mock.calls).toEqual([[expected]]);
   });
 });
 
@@ -262,15 +294,19 @@ describe("profile-less auto is answered as auto, never rewritten", () => {
   // a different inventory than its own spawn would use, and for Cursor it
   // silenced the `auth_switched/readiness_preferred` disclosure, which the
   // adapter emits ONLY while the received preference is still `auto`.
-  it.each(["cursor", "generic"])(
-    "%s: the inventory is asked with auto and the spawned spec is byte-identical",
-    async (id) => {
+  it.each([
+    ["cursor", "local_session", "/state"],
+    ["generic", null, "/state"],
+    ["cursor", null, undefined],
+  ] as const)(
+    "queries and dispatches %s as auto (route %s, HOME %s)",
+    async (id, authRouteEstimate, home) => {
       const modelSpecs: unknown[] = [];
       const runSpecs: HarnessRunSpec[] = [];
       const routed: ModelGovernedRoute = {
         adapter: autoAdapter(id, modelSpecs, runSpecs),
         knownModels: [],
-        authRouteEstimate: id === "cursor" ? "local_session" : null,
+        authRouteEstimate,
         quotaAdmission: { profile: null },
         settings: null,
       };
@@ -279,19 +315,19 @@ describe("profile-less auto is answered as auto, never rewritten", () => {
         intent: "audit",
         prompt: "review",
         cwd: "/repo",
-        env: { HOME: "/state" },
+        ...(home ? { env: { HOME: home } } : {}),
         auth_preference: "auto",
         model_hint: "bound-model",
       });
-
+      const expected = structuredClone(spec);
       for await (const _event of runModelGovernedRoute(routed, spec)) {
         // The adapter emits no events in this contract test.
       }
 
       expect(modelSpecs).toEqual([
-        { cwd: "/repo", env: { HOME: "/state" }, authPreference: "auto" },
+        { cwd: "/repo", env: home ? { HOME: home } : {}, authPreference: "auto" },
       ]);
-      expect(runSpecs).toEqual([spec]);
+      expect(runSpecs).toEqual([expected]);
       expect(runSpecs[0]?.auth_preference).toBe("auto");
     },
   );
@@ -324,53 +360,6 @@ describe("profile-less auto is answered as auto, never rewritten", () => {
     }
     expect(seen).not.toEqual([]);
     expect(runSpecs).toEqual([]);
-  });
-
-  it("an undecidable admission route no longer refuses a profile-less auto run", async () => {
-    const modelSpecs: unknown[] = [];
-    const runSpecs: HarnessRunSpec[] = [];
-    const routed: ModelGovernedRoute = {
-      adapter: autoAdapter("cursor", modelSpecs, runSpecs),
-      knownModels: [],
-      authRouteEstimate: null,
-      quotaAdmission: { profile: null },
-      settings: null,
-    };
-    const spec = HarnessRunSpec.parse({
-      session_id: "ses-undecidable-route",
-      intent: "audit",
-      prompt: "review",
-      cwd: "/repo",
-      auth_preference: "auto",
-      model_hint: "bound-model",
-    });
-
-    for await (const _event of runModelGovernedRoute(routed, spec)) {
-      // The vendor, not this gate, is the authority on an `auto` route.
-    }
-
-    expect(runSpecs).toEqual([spec]);
-  });
-
-  it("the early gate leaves a non-Cursor automatic route alone as well", async () => {
-    const seen: unknown[] = [];
-    const routed: ModelGovernedRoute = {
-      adapter: {
-        id: "generic",
-        models: async (spec: unknown) => {
-          seen.push(spec);
-          return [{ id: "generic-model", label: "Generic" }];
-        },
-      } as unknown as HarnessAdapter,
-      knownModels: [],
-      authRouteEstimate: null,
-      quotaAdmission: { profile: null },
-      settings: { defaultModel: "generic-model", fallbackModel: null },
-    };
-
-    await assertRouteModelsAllowed([routed], undefined, "/repo");
-
-    expect(seen).toEqual([{ cwd: "/repo" }]);
   });
 });
 
@@ -425,7 +414,7 @@ describe("advisory live inventory (absence is not proof)", () => {
       model_hint: "gpt-6-astra",
     });
 
-  it("admits the unlisted model at BOTH gates, discloses once, and spawns the spec byte-identical", async () => {
+  it("admits the unlisted model at BOTH gates, discloses once, and preserves the request", async () => {
     const runSpecs: HarnessRunSpec[] = [];
     const routed = codexish("advisory", STALE, runSpecs);
     // Preflight stays SILENT (it has no event stream; the spawn gate speaks).
@@ -439,7 +428,7 @@ describe("advisory live inventory (absence is not proof)", () => {
     expect(disclosures[0]?.session_id).toBe("ses-advisory-stale");
     // Never a second list: the manifest (which HAS astra) is not substituted,
     // and the spec the adapter receives is the one the caller asked for.
-    expect(runSpecs).toEqual([spec]);
+    expect(runSpecs).toEqual([astraSpec("ses-advisory-stale")]);
     expect(runSpecs[0]?.model_hint).toBe("gpt-6-astra");
   });
 
@@ -477,12 +466,13 @@ describe("advisory live inventory (absence is not proof)", () => {
           /* the refusal precedes every event */
         }
       };
-      await expect(consume()).rejects.toThrow(
-        "harness 'codex' refused model 'gpt-6-astra' (truth source: api): " +
+      await expect(consume()).rejects.toMatchObject({
+        message:
+          "harness 'codex' refused model 'gpt-6-astra' (truth source: api): " +
           'model "gpt-6-astra" is not in the harness\'s live model inventory ' +
           "(gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.5, gpt-5.2); " +
           "run `claudexor models --harness codex`",
-      );
+      });
       await expect(assertRouteModelsAllowed([routed], undefined, "/repo")).rejects.toThrow(
         /refused model 'gpt-6-astra'/,
       );
@@ -492,11 +482,12 @@ describe("advisory live inventory (absence is not proof)", () => {
 
   it("an authoritative adapter still refuses an EMPTY inventory with today's exact text", async () => {
     const routed = codexish("authoritative", []);
-    await expect(assertRouteModelsAllowed([routed], undefined, "/repo")).rejects.toThrow(
-      "harness 'codex' refused model 'gpt-6-astra' (truth source: api): this harness cannot " +
+    await expect(assertRouteModelsAllowed([routed], undefined, "/repo")).rejects.toMatchObject({
+      message:
+        "harness 'codex' refused model 'gpt-6-astra' (truth source: api): this harness cannot " +
         "verify models (no live model inventory); repair the live account/auth route or use " +
         "the harness default (omit the model); run `claudexor models --harness codex`",
-    );
+    });
   });
 
   it("carries the advisory declaration to MANIFEST truth on another route (the harness declares, not the list)", async () => {
@@ -516,9 +507,11 @@ describe("advisory live inventory (absence is not proof)", () => {
       knownModels: [{ id: "manifest-only", routes: ["api_key"] }],
       quotaAdmission: { profile },
     };
+    const models = vi.spyOn(forwarded.adapter, "models");
     await expect(
       assertRouteModelsAllowed([forwarded], { codex: "gpt-6-astra" }, "/repo"),
     ).resolves.toBeUndefined();
+    expect(models).not.toHaveBeenCalled();
     const refused: ModelGovernedRoute = {
       ...codexish("authoritative", STALE),
       knownModels: [{ id: "manifest-only", routes: ["api_key"] }],
@@ -564,11 +557,12 @@ describe("route-scoped live model producer", () => {
       credential_profile: profile,
       model_hint: "api-model",
     });
+    const expected = structuredClone(spec);
     for await (const _event of runModelGovernedRoute(routed, spec)) {
       /* consume */
     }
     expect(models).not.toHaveBeenCalled();
-    expect(run).toHaveBeenCalledWith(spec);
+    expect(run.mock.calls).toEqual([[expected]]);
     await expect(
       assertRouteModelsAllowed([routed], { generic: "native-model" }, "/repo"),
     ).rejects.toThrow(/truth source: manifest, route: api_key/);
@@ -645,7 +639,7 @@ describe("typed catalog reads at the run gates (#393, #145)", () => {
       status: "unavailable" as const,
       failure: { cause: "http_status" as const, httpStatus: 503, detail: "upstream down" },
     };
-    const routed = rawish(down, runSpecs);
+    const routed = rawish(structuredClone(down), runSpecs);
     await assertRouteModelsAllowed([routed], { openrouter: "vendor/m" }, "/repo");
     const spec = runSpec("vendor/m");
     const notes = await statuses(routed, spec);
@@ -656,7 +650,8 @@ describe("typed catalog reads at the run gates (#393, #145)", () => {
     ]);
     // The spawn carries the model as asked and the failed read itself.
     const observed = { ...down, sourceProgram: null };
-    expect(runSpecs).toEqual([withDispatchModelCatalog(spec, observed)]);
+    expect(runSpecs).toMatchObject([runSpec("vendor/m")]);
+    expect(dispatchModelCatalog(runSpecs[0]!)).toEqual(observed);
   });
 
   it("refuses an explicit model at BOTH gates, typed, when the endpoint REJECTED the key", async () => {
@@ -694,11 +689,12 @@ describe("typed catalog reads at the run gates (#393, #145)", () => {
     const routed = rawish(listed());
     await expect(
       assertRouteModelsAllowed([routed], { openrouter: "vendor/m" }, "/repo"),
-    ).rejects.toThrow(
-      "harness 'openrouter' refused model 'vendor/m' (truth source: api): model \"vendor/m\" is " +
+    ).rejects.toMatchObject({
+      message:
+        "harness 'openrouter' refused model 'vendor/m' (truth source: api): model \"vendor/m\" is " +
         "not in the harness's live model inventory (the catalog lists no models); " +
         "run `claudexor models --harness openrouter`",
-    );
+    });
   });
 
   it("admits a declared routing variant of a listed row, discloses it and sends the original id", async () => {
@@ -712,7 +708,8 @@ describe("typed catalog reads at the run gates (#393, #145)", () => {
     );
     expect(note).toContain("service-tier rate");
     // The request is sent as asked; the gate adds only its own catalog read.
-    expect(runSpecs).toEqual([withDispatchModelCatalog(spec, listed("vendor/m"))]);
+    expect(runSpecs).toMatchObject([runSpec("vendor/m:nitro")]);
+    expect(dispatchModelCatalog(runSpecs[0]!)).toEqual(listed("vendor/m"));
     expect(runSpecs[0]?.model_hint).toBe("vendor/m:nitro");
   });
 
@@ -859,6 +856,7 @@ describe("one catalog read per spawn serves the model, the raw packet and the ad
     expect(h.sized).toEqual([expect.objectContaining({ contextWindow: null })]);
     expect(h.runSpecs[0]!.raw_context_packet).toBe(PACKET);
     expect(dispatchModelCatalog(h.runSpecs[0]!)).toEqual({ ...failed, sourceProgram: null });
+    expect(h.notes).toEqual([]);
   });
 
   it("forwards an explicit model its unavailable read cannot verify, sized under an unknown window", async () => {
@@ -933,25 +931,12 @@ describe("one catalog read per spawn serves the model, the raw packet and the ad
       expect(h.notes.join("\n")).not.toContain("earlier catalog read");
     });
 
-    it("another key under the same identity, or a read naming no key, never borrows it", async () => {
-      for (const reads of [
-        [keyed(window(50_000), "fp-key-1"), keyed(failed, "fp-key-2")],
-        [window(50_000), failed],
-      ]) {
-        const h = raw(reads);
-        await assertRouteModelsAllowed([h.routed], { openrouter: "vendor/m" }, "/repo");
-        await h.send("vendor/m");
-        expect(h.sized).toEqual([expect.objectContaining({ contextWindow: null })]);
-        expect(h.notes.join("\n")).not.toContain("earlier catalog read");
-      }
-    });
-
-    it("a pinned account's own admission read answers its failed dispatch read", async () => {
-      const h = raw([keyed(window(50_000)), keyed(failed)]);
-      h.routed.quotaAdmission = { profile: profile("acct-a") };
+    it("a read naming no key never borrows an earlier window", async () => {
+      const h = raw([window(50_000), failed]);
       await assertRouteModelsAllowed([h.routed], { openrouter: "vendor/m" }, "/repo");
-      await h.send("vendor/m", undefined, profile("acct-a"));
-      expect(h.sized).toEqual([expect.objectContaining({ contextWindow: 50_000 })]);
+      await h.send("vendor/m");
+      expect(h.sized).toEqual([expect.objectContaining({ contextWindow: null })]);
+      expect(h.notes.join("\n")).not.toContain("earlier catalog read");
     });
 
     it("a rejected key still refuses, whatever was read before", async () => {
@@ -976,13 +961,6 @@ describe("one catalog read per spawn serves the model, the raw packet and the ad
       );
       expect(h.runSpecs).toEqual([]);
     });
-
-    it("nothing read before: the window is genuinely unknown", async () => {
-      const h = raw(failed);
-      await h.send();
-      expect(h.sized).toEqual([expect.objectContaining({ contextWindow: null })]);
-      expect(h.notes).toEqual([]);
-    });
   });
 
   it("an undeliverable packet refuses before admission and before the adapter runs", async () => {
@@ -998,7 +976,7 @@ describe("one catalog read per spawn serves the model, the raw packet and the ad
     expect(h.runSpecs).toEqual([]);
   });
 
-  it("names exactly the refusals raised before anything is sent", () => {
+  it("recognizes budget, routing, catalog and packet refusals before dispatch", () => {
     const denial = { code: "hard_cap", reason: "cap" } as ConstructorParameters<
       typeof ProcessingBudgetAdmissionError
     >[0];
@@ -1139,9 +1117,14 @@ describe("family/<key> selectors at the per-spawn gate", () => {
       events.push(event);
     expect(runSpecs.map((s) => s.processing?.submittedNative)).toEqual(["gemini-4-neon-high"]);
     // The effort receipt names the selector; the unverified-model note must not.
-    const notes = events.map((event) => JSON.stringify(event));
-    expect(notes.filter((text) => text.includes("resolved from the running account"))).toEqual([]);
-    expect(notes.some((text) => text.includes("gemini-4-neon-high"))).toBe(true);
+    const notes = events.filter((event) => event.type === "status" && event.text);
+    expect(notes).toMatchObject([
+      {
+        effort_resolution: { requested: "max", submitted: "high", parameter: "--model" },
+        text: expect.stringContaining('selected the listed variant "gemini-4-neon-high"'),
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("resolved from the running account");
   });
 
   it.each([

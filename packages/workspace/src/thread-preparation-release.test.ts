@@ -25,6 +25,8 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -540,13 +542,20 @@ describe("releaseThreadPreparation (#694)", () => {
     );
     expect((failed as Error).message).toMatch(/still at the tip.*could not be deleted/s);
     expect(w.tip("locked")).toBe(w.head);
-    const recorded = readFileSync(threadPreparationRecordPath(w.tree("locked")), "utf8");
+    const path = threadPreparationRecordPath(w.tree("locked"));
+    const recorded = readFileSync(path, "utf8");
+    // Identical JSON would hide another atomic publication. Backdate this
+    // file so even a low-resolution filesystem distinguishes a rewrite.
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(path, old, old);
+    const before = statSync(path);
     expect(readThreadPreparation(w.tree("locked"))?.cleanup_error).toMatch(/could not be deleted/);
     // The same fault again rewrites nothing.
     await expect(
       releaseThreadPreparation(w.repo, w.tree("locked"), provenQuiet),
     ).rejects.toBeInstanceOf(PreparationCleanupFailed);
-    expect(readFileSync(threadPreparationRecordPath(w.tree("locked")), "utf8")).toBe(recorded);
+    expect(readFileSync(path, "utf8")).toBe(recorded);
+    expect(statSync(path)).toMatchObject({ ino: before.ino, mtimeMs: before.mtimeMs });
     rmSync(lock);
     expect(await releaseThreadPreparation(w.repo, w.tree("locked"))).toBe("released");
     expect(w.tip("locked")).toBe("");
@@ -733,6 +742,15 @@ describe("releaseThreadPreparation (#694)", () => {
 });
 
 describe("a release where no read can prove the end (Windows, injected) (#694)", () => {
+  function expectBusyLimit(tree: string) {
+    expect(busyRemovalTried).toBe(true);
+    const record = readThreadPreparation(tree)!;
+    expect(record.cleanup_basis).toEqual({
+      basis: "platform_limit",
+      generation: `thread:${record.thread_id}:${record.opened_at}:`,
+    });
+  }
+
   it.each(["owner", "explicit"] as const)(
     "ordinary cleanup retains its platform limit after EBUSY for a later %s release",
     async (consumer) => {
@@ -749,9 +767,7 @@ describe("a release where no read can prove the end (Windows, injected) (#694)",
       await expect(
         releaseThreadPreparation(w.repo, tree, win32Quiet(), { platformLimit: true }),
       ).rejects.toBeInstanceOf(PreparationHeld);
-      expect(readThreadPreparation(tree)).toMatchObject({
-        cleanup_basis: { basis: "platform_limit", generation: expect.any(String) },
-      });
+      expectBusyLimit(tree);
       expect(readThreadPreparation(tree)).not.toHaveProperty("cleanup_error");
       expect(readFileSync(join(tree, "half"), "utf8")).toBe("checkout\n");
       const bytes = readFileSync(threadPreparationRecordPath(tree), "utf8");
@@ -791,6 +807,7 @@ describe("a release where no read can prove the end (Windows, injected) (#694)",
           continued: false,
         });
       expect(threadTreeState(tree)).toBe("absent");
+      expect(existsSync(dirname(tree))).toBe(false);
     },
   );
 
@@ -810,6 +827,7 @@ describe("a release where no read can prove the end (Windows, injected) (#694)",
     await expect(
       releaseThreadPreparation(w.repo, tree, win32Quiet(), { platformLimit: true }),
     ).rejects.toBeInstanceOf(PreparationHeld);
+    expectBusyLimit(tree);
     busyTree = null;
     const stop = directWriterStop(4242);
     if (change === "new generation") {
@@ -945,10 +963,12 @@ describe("a release where no read can prove the end (Windows, injected) (#694)",
     await expect(releaseThreadPreparation(w.repo, tree, win32Quiet())).rejects.toMatchObject({
       context: { release_requires: "operator_confirmation" },
     });
+    expect(existsSync(tree)).toBe(true);
     expect(
       await releaseThreadPreparation(w.repo, tree, win32Quiet(), { platformLimit: true }),
     ).toBe("released");
     expect(threadTreeState(tree)).toBe("absent");
+    expect(existsSync(dirname(tree))).toBe(false);
   });
 
   it("an old PID-only record after Restart holds while its pid is in use; no current handle remains and the operator can confirm", async () => {
@@ -1005,6 +1025,7 @@ describe("a release where no read can prove the end (Windows, injected) (#694)",
       }),
     ).toMatchObject({ outcome: "released", basis: "operator_confirmed" });
     expect(threadTreeState(tree)).toBe("absent");
+    expect(existsSync(dirname(tree))).toBe(false);
   });
 
   it("this daemon seeing that process exit rewrites the hold: the pid is no longer waited on (another process may have taken it), and only the hold that stop wrote is touched", async () => {
@@ -1039,11 +1060,13 @@ describe("a release where no read can prove the end (Windows, injected) (#694)",
     const earlier = directWriterStop(5151);
     holdThreadPreparation(other, earlier.termination);
     await new Promise((resolve) => setTimeout(resolve, 5));
-    holdThreadPreparation(other, directWriterStop(6161).termination);
+    const newer = directWriterStop(6161);
+    holdThreadPreparation(other, newer.termination);
     const later = readFileSync(threadPreparationRecordPath(other), "utf8");
     await earlier.exit();
     expect(readFileSync(threadPreparationRecordPath(other), "utf8")).toBe(later);
     expect(readThreadPreparation(other)?.held).toMatchObject({ direct_writer_pid: 6161 });
+    await newer.exit();
     // A record that has gone is not brought back.
     const gone = w.tree("gone");
     mkdirSync(gone, { recursive: true });
@@ -1177,6 +1200,7 @@ describe("a release where no read can prove the end (Windows, injected) (#694)",
       else writeThreadPreparation(replacement);
       await stop.exit();
       expect(readThreadPreparation(tree)).toEqual(removed ? null : replacement);
+      if (removed) expect(existsSync(threadPreparationRecordPath(tree))).toBe(false);
     }
   });
 

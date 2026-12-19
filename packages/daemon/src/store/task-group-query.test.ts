@@ -11,6 +11,7 @@ import { SqlCommandQueries } from "./command-queries.js";
 import { setGlobalGenerationInTx } from "./generations.js";
 import { createPartition, currentGeneration } from "./partitions.js";
 import { resourceFixture } from "./test-support/resource-fixture.js";
+import { observeReads } from "./test-support/observed-reads.js";
 
 const GROUP = "11111111-1111-4111-8111-111111111111";
 const OTHER = "33333333-3333-4333-8333-333333333333";
@@ -110,12 +111,14 @@ describe("SQL taskGroupPage retained selection", () => {
     }
     const first = f.page({ taskGroupId: lettered, limit: 1 });
     // The cursor may carry another spelling of the same group.
-    const next = f.page({
-      taskGroupId: upper,
-      limit: 1,
-      cursor: { ...f.cursor(first), taskGroupId: upper },
-    });
-    expect(next.records.map((row) => row.jobId)).toEqual(["job-lower"]);
+    for (const taskGroupId of [upper, lettered]) {
+      const next = f.page({
+        taskGroupId: upper,
+        limit: 1,
+        cursor: { ...f.cursor(first), taskGroupId },
+      });
+      expect(next.records.map((row) => row.jobId)).toEqual(["job-lower"]);
+    }
     // An earlier cursor hashed the same view under the case-sensitive domain.
     const caseSensitive = createHash("sha256")
       .update(JSON.stringify(["claudexor.task-group-view", 1, [["global", "a".repeat(32)]]]))
@@ -125,7 +128,7 @@ describe("SQL taskGroupPage retained selection", () => {
         taskGroupId: lettered,
         cursor: { ...f.cursor(first), taskGroupId: lettered, viewToken: caseSensitive },
       }),
-    ).toThrow(expect.objectContaining({ code: "stale_cursor" }));
+    ).toThrow(expect.objectContaining({ code: "stale_cursor", status: 409 }));
   });
 
   it.each([1, 10])(
@@ -168,75 +171,51 @@ describe("SQL taskGroupPage retained selection", () => {
       const legacy = vi.spyOn(f.queries, "publicList");
       const unfiltered = vi.spyOn(f.queries, "select");
       const count = vi.spyOn(f.queries, "count");
-      const prepare = f.store.prepare.bind(f.store);
-      const reads: Array<{ sql: string; args: unknown[]; rows: number }> = [];
-      function queryPlan(read: (typeof reads)[number]) {
-        const statement = prepare(`EXPLAIN QUERY PLAN ${read.sql}`);
-        const rows = Reflect.apply(statement.all, statement, read.args) as ReturnType<
-          typeof statement.all
-        >;
-        return rows.map((row) => String(row["detail"])).join("\n");
-      }
-      const instrumented = new Set<object>();
-      const prepared = vi.spyOn(f.store, "prepare").mockImplementation((sql) => {
-        const statement = prepare(sql);
-        if (/\bFROM\s+command\b/i.test(sql) && !instrumented.has(statement)) {
-          instrumented.add(statement);
-          const all = statement.all.bind(statement);
-          vi.spyOn(statement, "all").mockImplementation((...args: unknown[]) => {
-            const rows = Reflect.apply(all, statement, args) as ReturnType<typeof statement.all>;
-            reads.push({ sql, args, rows: rows.length });
-            return rows;
-          });
-        }
-        return statement;
-      });
       for (const state of [null, "running"] as const) {
-        reads.length = 0;
-        const first = f.page({ state });
+        function page(cursor: TaskGroupCursor | null) {
+          const { reads, prepared, result } = observeReads(f.store, () =>
+            f.page({ state, cursor }),
+          );
+          expect(prepared.join("\n")).not.toMatch(
+            /\b(?:FROM|JOIN)\s+(?:interaction|event|blob|artifact)\b|\bcount\s*\(/i,
+          );
+          const selected = reads.filter((read) => /\bFROM\s+command\b/i.test(read.sql));
+          expect(selected).toHaveLength(1);
+          const read = selected[0]!;
+          expect(read.rows).toBe(result.records.length);
+          expect(read.rows).toBeLessThanOrEqual(3);
+          expect(read.sql).toMatch(/\bLIMIT\b/i);
+          expect(read.sql).toContain("c.task_group_id=?");
+          expect(read.sql).not.toMatch(/json_|INDEXED\s+BY/i);
+          expect(read.sql).toMatch(/created_at\s+DESC\s*,\s*(?:\w+\.)?id\s+DESC/i);
+          const projection = read.sql.split(/\bFROM\s+command\b/i)[0]!;
+          expect(projection).not.toMatch(
+            /\*|\b(params_sha|result_sha|run_dir|request|resolution|summary)\b/i,
+          );
+          const plan = read.plan();
+          expect(plan).toMatch(
+            new RegExp(`\\b${state ? "command_task_group_state" : "command_task_group"}\\b`),
+          );
+          expect(plan).not.toMatch(/TEMP B-TREE|SCAN\s+(?:c|command)\b/i);
+          expect(result.records.every((row) => row.taskGroupId === GROUP)).toBe(true);
+          return result;
+        }
+        const first = page(null);
         expect(first.records.map((row) => row.jobId)).toEqual(
           state ? ["job-d", "job-c", "job-a"] : ["job-d", "job-c", "job-b"],
         );
         expect(first.hasMore).toBe(true);
-        expect(reads).toHaveLength(1);
-        const read = reads[0]!;
-        expect(read.rows).toBeLessThanOrEqual(3);
-        expect(read.sql).toMatch(/\bLIMIT\b/i);
-        expect(read.sql).toContain("c.task_group_id=?");
-        expect(read.sql).not.toMatch(/json_|INDEXED\s+BY/i);
-        expect(read.sql).toMatch(/created_at\s+DESC\s*,\s*(?:\w+\.)?id\s+DESC/i);
-        const projection = read.sql.split(/\bFROM\s+command\b/i)[0]!;
-        expect(projection).not.toMatch(
-          /SELECT\s+(?:\w+\.)?\*|\b(params_sha|result_sha|run_dir|request|resolution)\b|\b(?:\w+\.)?summary\s*(?:,|AS\s+summary)/i,
-        );
-        expect(projection).not.toMatch(/(?:SELECT|,)\s*(?:\w+\.)?summary\b/i);
-        const plan = queryPlan(read);
-        expect(plan).toMatch(
-          new RegExp(`\\b${state ? "command_task_group_state" : "command_task_group"}\\b`),
-        );
-        expect(plan).not.toMatch(/TEMP B-TREE|SCAN\s+(?:c|command)\b/i);
-        expect(first.records.every((row) => row.taskGroupId === GROUP)).toBe(true);
-        const next = f.page({ state, cursor: { ...f.cursor(first, 1), state } });
+        const next = page({ ...f.cursor(first, 1), state });
         expect(next.records.map((row) => row.jobId)).toEqual(
           state ? ["job-a"] : ["job-b", "job-a"],
         );
         expect(next.hasMore).toBe(false);
-        expect(reads.every((read) => read.rows <= 3)).toBe(true);
-        const keysetRead = reads.at(-1)!;
-        const keysetPlan = queryPlan(keysetRead);
-        expect(keysetPlan).toMatch(
-          new RegExp(`\\b${state ? "command_task_group_state" : "command_task_group"}\\b`),
-        );
-        expect(keysetPlan).not.toMatch(/TEMP B-TREE|SCAN\s+(?:c|command)\b/i);
       }
       expect(bodies).not.toHaveBeenCalled();
       expect(detail).not.toHaveBeenCalled();
       expect(legacy).not.toHaveBeenCalled();
       expect(unfiltered).not.toHaveBeenCalled();
       expect(count).not.toHaveBeenCalled();
-      expect(prepared.mock.calls.map(([sql]) => sql).join("\n")).not.toMatch(
-        /\b(?:FROM|JOIN)\s+(?:interaction|event|blob|artifact)\b|\bcount\s*\(/i,
-      );
     },
   );
 
@@ -316,6 +295,7 @@ describe("SQL taskGroupPage retained selection", () => {
     f.register("stable", project.pid);
     f.seed("job-p", {}, project.pid);
     f.seed("job-a");
+    const stale = expect.objectContaining({ code: "stale_cursor", status: 409 });
     const first = f.page();
     const cursor = f.cursor(first);
     f.store.transaction(() =>
@@ -327,9 +307,7 @@ describe("SQL taskGroupPage retained selection", () => {
     f.store.transaction(() =>
       f.store.prepare("UPDATE project SET status='archived' WHERE id='stable'").run(),
     );
-    expect(() => f.page({ cursor })).toThrow(
-      expect.objectContaining({ code: expect.stringMatching(/stale.*cursor|cursor.*stale/) }),
-    );
+    expect(() => f.page({ cursor })).toThrow(stale);
     f.store.transaction(() =>
       f.store.prepare("UPDATE project SET status='active' WHERE id='stable'").run(),
     );
@@ -337,9 +315,7 @@ describe("SQL taskGroupPage retained selection", () => {
       f.store.transaction(() =>
         f.store.prepare("UPDATE partition SET status=? WHERE id=?").run(status, project.pid),
       );
-      expect(() => f.page({ cursor })).toThrow(
-        expect.objectContaining({ code: expect.stringMatching(/stale.*cursor|cursor.*stale/) }),
-      );
+      expect(() => f.page({ cursor })).toThrow(stale);
       f.store.transaction(() =>
         f.store.prepare("UPDATE partition SET status='ready' WHERE id=?").run(project.pid),
       );
@@ -348,15 +324,17 @@ describe("SQL taskGroupPage retained selection", () => {
     f.store.transaction(() =>
       f.store.prepare("UPDATE project SET current_pid=? WHERE id='stable'").run(replacement.pid),
     );
-    expect(() => f.page({ cursor })).toThrow(
-      expect.objectContaining({ code: expect.stringMatching(/stale.*cursor|cursor.*stale/) }),
-    );
+    expect(() => f.page({ cursor })).toThrow(stale);
     const fresh = f.page();
     const global = f.partition("global", "d".repeat(32));
     f.store.transaction(() => setGlobalGenerationInTx(f.store, global.pid));
-    expect(() => f.page({ cursor: f.cursor(fresh) })).toThrow(
-      expect.objectContaining({ code: expect.stringMatching(/stale.*cursor|cursor.*stale/) }),
-    );
+    expect(() => f.page({ cursor: f.cursor(fresh) })).toThrow(stale);
+    // With no served projects, only the global generation changes.
+    f.seed("job-global", {}, global.pid);
+    const globalOnly = f.cursor(f.page());
+    const successor = f.partition("global", "e".repeat(32));
+    f.store.transaction(() => setGlobalGenerationInTx(f.store, successor.pid));
+    expect(() => f.page({ cursor: globalOnly })).toThrow(stale);
   });
 
   it("hashes sorted served identities independently of registry row order and rejects an added served project", async () => {
@@ -382,7 +360,7 @@ describe("SQL taskGroupPage retained selection", () => {
     const added = f.partition("project:added", "d".repeat(32));
     f.register("added", added.pid);
     expect(() => f.page({ cursor })).toThrow(
-      expect.objectContaining({ code: expect.stringMatching(/stale.*cursor|cursor.*stale/) }),
+      expect.objectContaining({ code: "stale_cursor", status: 409 }),
     );
     expect(f.page().viewToken).not.toBe(first.viewToken);
   });
@@ -403,7 +381,10 @@ describe("SQL taskGroupPage retained selection", () => {
       };
       const prepare = vi.spyOn(f.store, "prepare");
       expect(() => f.page({ cursor: changed })).toThrow(
-        expect.objectContaining({ code: expect.any(String) }),
+        expect.objectContaining({
+          code: binding === "store" ? "store_mismatch" : "stale_cursor",
+          status: 409,
+        }),
       );
       expect(
         prepare.mock.calls.map(([sql]) => sql).filter((sql) => /\bFROM\s+command\b/i.test(sql)),

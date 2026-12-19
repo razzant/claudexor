@@ -5,7 +5,7 @@ import type { Sandbox } from "./support.js";
 
 const sandbox = () => ({ dispose: vi.fn() }) as unknown as Sandbox;
 const client = (close: () => Promise<void>) => ({ close }) as unknown as McpStdioClient;
-const context = (aborted = false) => ({ signal: { aborted } }) as unknown as TestContext;
+const context = (signal = new AbortController().signal) => ({ signal }) as TestContext;
 
 describe("closeThenDispose", () => {
   it("leaves stopping and removal to the tail after every client closed", async () => {
@@ -32,21 +32,32 @@ describe("closeThenDispose", () => {
     expect(sb.dispose).toHaveBeenCalledExactlyOnceWith({ keepFiles: true });
   });
 
-  it("stops the daemon and keeps the files when a close settles after the hook's deadline", async () => {
-    const sb = sandbox();
-    await closeThenDispose(context(true), sb, [client(async () => {})]);
-    expect(sb.dispose).toHaveBeenCalledExactlyOnceWith({ keepFiles: true });
-  });
+  it.each(["before", "during"])(
+    "stops the daemon and keeps the files when aborted %s close",
+    async (when) => {
+      const controller = new AbortController();
+      if (when === "before") controller.abort();
+      const sb = sandbox();
+      await closeThenDispose(context(controller.signal), sb, [
+        client(async () => {
+          await Promise.resolve();
+          if (when === "during") controller.abort();
+        }),
+      ]);
+      expect(sb.dispose).toHaveBeenCalledExactlyOnceWith({ keepFiles: true });
+    },
+  );
 
-  it("reaches the daemon neither way while a close has not settled", async () => {
+  it("runs the disposal tail only after the pending close settles", async () => {
     const sb = sandbox();
     let settle = () => {};
     const closing = closeThenDispose(context(), sb, [
       client(() => new Promise<void>((resolve) => (settle = resolve))),
-    ]);
-    await Promise.resolve();
+    ]).then((tail) => tail());
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(sb.dispose).not.toHaveBeenCalled();
     settle();
     await closing;
+    expect(sb.dispose).toHaveBeenCalledExactlyOnceWith();
   });
 });

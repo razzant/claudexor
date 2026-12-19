@@ -334,7 +334,7 @@ describe("Win32 agy acceptance failure facts", () => {
     });
   });
 
-  it("keep an exit-1 runner's receipt facts after the worker removes its input", async () => {
+  it("keep the captured exit-1 facts after input and receipt cleanup", async () => {
     await withInAppJob(async (root, paths, protocol) => {
       protocol.atomicPrivateJson(
         paths.receipt,
@@ -362,6 +362,7 @@ describe("Win32 agy acceptance failure facts", () => {
       // The facts were kept and persisted before the exit check failed.
       expect(persisted.map((text) => JSON.parse(text))).toEqual([diagnostics]);
       rmSync(paths.input);
+      rmSync(paths.receipt);
 
       const message = failureMessage(root, diagnostics);
       expect(message).not.toContain("one-shot-win32-code-77");
@@ -408,7 +409,15 @@ describe("Win32 agy acceptance failure facts", () => {
         }),
       ).rejects.toThrow("in-app runner exited 1");
 
+      // A file that appears after the worker's snapshot cannot fill in missing state.
+      writeFileSync(paths.state, JSON.stringify({ ...loginJob, stage: "running" }));
       const inApp = inAppFacts(failureMessage(root, diagnostics));
+      expect(inApp.sidecars.state).toEqual({
+        source: "worker",
+        exists: false,
+        readable: false,
+        stage: null,
+      });
       expect(inApp.runnerExit).toEqual({ code: 1, signal: null });
       expect(inApp.sidecars.receipt).toEqual({
         source: "worker",
@@ -448,31 +457,34 @@ describe("Win32 agy acceptance failure facts", () => {
     });
   });
 
-  it("read sidecars late only when the worker captured none", async () => {
-    await withInAppJob(async (root, paths) => {
-      writeFileSync(paths.state, JSON.stringify({ ...loginJob, stage: "awaiting_permit" }));
-      const inApp = inAppFacts(failureMessage(root, { runnerPid: 0 }));
-      expect(inApp.sidecars).toEqual({
-        input: {
-          source: "test",
-          exists: false,
-          readable: false,
-          consumed: false,
-          valueRetained: false,
-        },
-        state: { source: "test", exists: true, readable: true, stage: "awaiting_permit" },
-        receipt: {
-          source: "test",
-          exists: false,
-          readable: false,
-          commandStarted: null,
-          exitCode: null,
-          signal: null,
-          errorCode: null,
-        },
+  it.each(["awaiting_permit", "running"])(
+    "read a late %s state only when the worker captured none",
+    async (stage) => {
+      await withInAppJob(async (root, paths) => {
+        writeFileSync(paths.state, JSON.stringify({ ...loginJob, stage }));
+        const inApp = inAppFacts(failureMessage(root, { runnerPid: 0 }));
+        expect(inApp.sidecars).toEqual({
+          input: {
+            source: "test",
+            exists: false,
+            readable: false,
+            consumed: false,
+            valueRetained: false,
+          },
+          state: { source: "test", exists: true, readable: true, stage },
+          receipt: {
+            source: "test",
+            exists: false,
+            readable: false,
+            commandStarted: null,
+            exitCode: null,
+            signal: null,
+            errorCode: null,
+          },
+        });
       });
-    });
-  });
+    },
+  );
 
   it("append a cleanup failure to the run's failure instead of replacing it", async () => {
     const runFailure = new Error(

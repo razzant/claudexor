@@ -26,7 +26,7 @@ import { DaemonServer } from "../server.js";
 import { diskRetentionReferences } from "./retention-references.js";
 import { validateDeferredMessages } from "./deferred-message-rows.js";
 import { SqlResourceStore } from "./resources.js";
-import { chunks } from "./test-support/resource-fixture.js";
+import { chunks, tickStore } from "./test-support/resource-fixture.js";
 import { assertDeferredOperator } from "../deferred-message-owner.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -140,19 +140,6 @@ describe("SQL reserved deferred message", () => {
     expect(f.create().appliedRevision).toBe(1);
     expect(f.create().draft.revision).toBe(2);
   });
-  it("canonicalizes job/run aliases into one slot", async () => {
-    const f = await fixture();
-    f.commands.update("job-1", { runId: "run-1" });
-    f.create();
-    expect(() =>
-      f.drafts.mutate(
-        { action: "create", predecessorId: "run-1", prompt: "other", attachments: [] },
-        "other",
-        f.start,
-      ),
-    ).toThrow(/reserved/);
-    expect(f.drafts.reservation("run-1")?.predecessorJobId).toBe("job-1");
-  });
   it("reads slots through a job or run alias without hydrating the predecessor command", async () => {
     const f = await fixture();
     f.commands.update("job-1", { runId: "run-1" });
@@ -174,6 +161,24 @@ describe("SQL reserved deferred message", () => {
     expect(f.drafts.latest("job-1")?.draftId).toBe(draft.draftId);
     expect(hydrated).not.toHaveBeenCalled();
     expect(bodies).not.toHaveBeenCalled();
+    expect(() =>
+      f.drafts.mutate(
+        { action: "create", predecessorId: "run-1", prompt: "other", attachments: [] },
+        "other",
+        f.start,
+      ),
+    ).toThrow(
+      expect.objectContaining({
+        code: "continuation_reserved",
+        status: 409,
+        message: expect.stringMatching(/reserved/),
+      }),
+    );
+    expect(f.drafts.reservation("run-1")).toMatchObject({
+      draftId: draft.draftId,
+      predecessorJobId: "job-1",
+      predecessorRunId: "run-1",
+    });
   });
   it("clear targets draft identity, permits a new draft and cannot cancel its replacement", async () => {
     const f = await fixture();
@@ -317,7 +322,7 @@ describe("SQL reserved deferred message", () => {
         () => null,
         () => {},
       ),
-    ).toThrow();
+    ).toThrow(/freeze failed/);
     expect(f.store.prepare("SELECT count(*) n FROM command").get()).toMatchObject({ n: 1 });
     expect(f.drafts.get(draft.draftId)?.state).toBe("waiting");
     f.store.exec("DROP TRIGGER fail_freeze");
@@ -338,7 +343,12 @@ describe("SQL reserved deferred message", () => {
         () => {},
       ),
     ).toThrow(/committed/);
-    expect(f.drafts.get(draft.draftId)?.state).toBe("dispatched");
+    const saved = f.drafts.get(draft.draftId)!;
+    expect(saved).toMatchObject({
+      state: "dispatched",
+      dispatchedRevision: 1,
+      successorJobId: expect.any(String),
+    });
     expect(
       f.drafts.promote(
         draft.draftId,
@@ -346,10 +356,14 @@ describe("SQL reserved deferred message", () => {
         f.start,
         () => null,
         () => {},
-      ).reused,
-    ).toBe(true);
+      ),
+    ).toMatchObject({
+      reused: true,
+      record: { id: saved.successorJobId },
+      draft: { successorJobId: saved.successorJobId, dispatchedRevision: 1 },
+    });
   });
-  it("holds failed admission, late Stop and restart without rearming on edit", async () => {
+  it("keeps a late Stop in effect across edit and restart", async () => {
     const f = await fixture();
     const draft = f.create().draft;
     f.settle();
@@ -402,7 +416,7 @@ describe("SQL reserved deferred message", () => {
     expect(held.record).toBeNull();
     expect(held.draft.hold?.code).toBe("partition_retired");
   });
-  it("blocks every ordinary continuation at central admission while exact command replays work", async () => {
+  it("blocks a new continuation while permitting exact replay of its predecessor", async () => {
     const f = await fixture();
     f.create();
     f.settle();
@@ -520,9 +534,6 @@ describe("SQL reserved deferred message", () => {
   });
   it("confines deferred work to the operator and refuses engine Delegate child targets", async () => {
     const f = await fixture();
-    expect(() => assertDeferredOperator(true)).toThrow(
-      expect.objectContaining({ code: "delegation_forbidden", status: 403 }),
-    );
     const child = { ...f.start, parentRunId: "parent", delegatedFromRunId: "parent" };
     f.commands.accept({ id: "child", params: child, clientId: "test", idempotencyKey: "child" });
     expect(() =>
@@ -636,6 +647,10 @@ describe("SQL reserved deferred message", () => {
       "large",
     );
     expect(f.drafts.get(draft.draftId)?.prompt).toBe(text);
+    const blob = f.store
+      .prepare("SELECT body_sha FROM deferred_message WHERE id=?")
+      .get(draft.draftId)!["body_sha"] as string;
+    expect(blob).toMatch(/^[0-9a-f]{64}$/);
     f.settle();
     const prepared = f.drafts.request(draft.draftId);
     f.drafts.mutate({ action: "clear", draftId: draft.draftId, expectedRevision: 2 }, "clear");
@@ -654,6 +669,8 @@ describe("SQL reserved deferred message", () => {
       }),
     );
     expect(f.store.prepare("SELECT count(*) n FROM command").get()).toMatchObject({ n: 1 });
+    await tickStore(f.store);
+    expect(f.store.prepare("SELECT 1 FROM blob WHERE sha256=?").get(blob)).toBeUndefined();
   });
   it("returns typed thread and unsupported-shape refusals without creating reservations", async () => {
     const f = await fixture();

@@ -5,12 +5,13 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { basename, join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { scopeFacts, cleanupAfterChildren } from "../test-support/process-scope.js";
+import { inProcessRunScopeCustodian, type RunScopeCustodian } from "./runScope.js";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import type { HarnessAdapter } from "@claudexor/core";
 import type { HarnessRunSpec, RunEvent } from "@claudexor/schema";
@@ -22,7 +23,6 @@ import { Orchestrator, type OrchestratorResult, type RunInput } from "./orchestr
 import {
   allAlive,
   allEnded,
-  endIdentified,
   gitFilterCommand,
   shellQuote,
   holdUntil,
@@ -41,13 +41,10 @@ import {
 
 const roots: string[] = [];
 const releases: string[] = [];
-afterEach(() => {
+const ownLeft: Identity[] = [];
+cleanupAfterChildren(roots, ownLeft, () => {
   for (const release of releases.splice(0)) writeFileSync(release, "");
-  delete process.env.GIT_CONFIG_COUNT;
 });
-afterAll(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-}, 0);
 
 const GIT_ENV = {
   ...process.env,
@@ -83,11 +80,11 @@ function world(plainFolder = false) {
     `#!/bin/sh\nif [ -e ${shellQuote(hold)} ]; then mkdir -p ${shellQuote(pids)} && echo "$$ $PPID" > ${shellQuote(`${pids}/$$.tmp`)} && mv ${shellQuote(`${pids}/$$.tmp`)} ${shellQuote(`${pids}/$$`)}; ${holdUntil(root, release)}; fi\nexec cat\n`,
     { mode: 0o755 },
   );
-  process.env.GIT_CONFIG_COUNT = "2";
-  process.env.GIT_CONFIG_KEY_0 = "filter.held.clean";
-  process.env.GIT_CONFIG_VALUE_0 = gitFilterCommand(program);
-  process.env.GIT_CONFIG_KEY_1 = "filter.held.smudge";
-  process.env.GIT_CONFIG_VALUE_1 = "cat";
+  vi.stubEnv("GIT_CONFIG_COUNT", "2");
+  vi.stubEnv("GIT_CONFIG_KEY_0", "filter.held.clean");
+  vi.stubEnv("GIT_CONFIG_VALUE_0", gitFilterCommand(program));
+  vi.stubEnv("GIT_CONFIG_KEY_1", "filter.held.smudge");
+  vi.stubEnv("GIT_CONFIG_VALUE_1", "cat");
   return {
     repo,
     pids,
@@ -135,11 +132,13 @@ function orchestrator(
   executions: string[],
   parallel: number,
   delegationBudgetAuthority?: DelegationBudgetAuthority,
+  runScopes?: RunScopeCustodian,
 ) {
   return new Orchestrator({
     registry: new Map([["fake-success", editingFake(executions)]]),
     reviewers: [],
     runtimeConcurrencyCaps: RuntimeConcurrencyCaps.parse({ max_parallel_candidates: parallel }),
+    ...(runScopes ? { runScopes } : {}),
     ...(delegationBudgetAuthority ? { delegationBudgetAuthority } : {}),
   });
 }
@@ -183,6 +182,8 @@ posixDescribe("Stop during candidate preparation (#694)", () => {
     w.hold();
     const executions: string[] = [];
     const stop = new AbortController();
+    const reserve = vi.spyOn(BudgetLedger.prototype, "reserve");
+    const cancel = vi.spyOn(BudgetLedger.prototype, "cancel");
     const run = orchestrator(executions, 1).run(request(w.repo, stop.signal, { n: 3 }));
     await until("the first candidate's preparation to hold", () => w.held().length >= 2);
     const held = await identify(w.held());
@@ -213,7 +214,12 @@ posixDescribe("Stop during candidate preparation (#694)", () => {
     expect(existsSync(join(result!.runDir, "attempts", "a01", "attempt.yaml"))).toBe(false);
     expect(result!.facts.reason).toBe("user_cancelled");
     expect(ofType(all, "budget.cash")).toEqual([]); // no lease was settled, unknown or otherwise
-    expect(result!.spendUsd ?? 0).toBe(0);
+    expect(result!.spendUsd).toBe(0);
+    const leases = reserve.mock.results.flatMap((r) =>
+      r.type === "return" && r.value.lease ? [r.value.lease.lease_id] : [],
+    );
+    expect(new Set(leases).size).toBe(3);
+    expect(cancel.mock.calls.map(([id]) => id).sort()).toEqual(leases.sort());
     // The never-started envelopes are gone.
     const workspaces = join(result!.runDir, "..", "..", "workspaces");
     const bases = existsSync(workspaces)
@@ -293,11 +299,21 @@ posixDescribe("Stop during candidate preparation (#694)", () => {
     expect(result!.lifecycle).toBe("cancelled");
     expect(executions).toEqual(["implement", "implement"]);
     const completions = ofType(all, "harness.completed").map((event) => event.payload);
-    expect(completions.filter((payload) => payload["attempt_id"] !== "synth")).toHaveLength(2);
-    expect(completions.find((payload) => payload["attempt_id"] === "synth")).toMatchObject({
-      status: "cancelled",
-      phase: "workspace",
-    });
+    expect(completions).toHaveLength(3);
+    expect(completions).toContainEqual(
+      expect.objectContaining({ attempt_id: "synth", status: "cancelled", phase: "workspace" }),
+    );
+    // The fake reported two prices, but neither established billable cash.
+    for (const id of ["a01", "a02"]) {
+      expect(completions).toContainEqual(
+        expect.objectContaining({ attempt_id: id, status: "success", cost_usd: 0.01 }),
+      );
+    }
+    const cash = ofType(all, "budget.cash").map((e) => e.payload);
+    expect(cash).toHaveLength(2);
+    for (const event of cash)
+      expect(event).toMatchObject({ cash_knowledge: "unknown", cash_spend_usd: 0 });
+    expect(result!.spendUsd).toBe(0);
     for (const attempt of ["a01", "a02"])
       expect(existsSync(join(result!.runDir, "attempts", attempt))).toBe(true);
   }, 120_000);
@@ -364,11 +380,11 @@ posixDescribe("Stop during candidate preparation (#694)", () => {
 function leavingWorld(mode: "hold" | "fail") {
   const w = world();
   const filter = leavingFilter(join(w.repo, ".."), mode);
-  process.env.GIT_CONFIG_COUNT = "3";
-  process.env.GIT_CONFIG_VALUE_0 = "cat";
-  process.env.GIT_CONFIG_VALUE_1 = filter.command;
-  process.env.GIT_CONFIG_KEY_2 = "filter.held.required";
-  process.env.GIT_CONFIG_VALUE_2 = "true";
+  vi.stubEnv("GIT_CONFIG_COUNT", "3");
+  vi.stubEnv("GIT_CONFIG_VALUE_0", "cat");
+  vi.stubEnv("GIT_CONFIG_VALUE_1", filter.command);
+  vi.stubEnv("GIT_CONFIG_KEY_2", "filter.held.required");
+  vi.stubEnv("GIT_CONFIG_VALUE_2", "true");
   const published = filter.left;
   /** The bases of attempt `attemptId` now on disk, under whatever task the run minted. */
   const bases = (attemptId: string): string[] => {
@@ -379,12 +395,51 @@ function leavingWorld(mode: "hold" | "fail") {
           .filter((base) => existsSync(base))
       : [];
   };
-  return { ...w, published, bases };
+  const snapshots: {
+    marker: string;
+    ids: Identity[];
+    alive: boolean;
+    before: string[];
+    after: string[];
+    ended: boolean;
+  }[] = [];
+  const current = () => ["a01", "a02"].flatMap(bases);
+  const runScopes: RunScopeCustodian = {
+    open: inProcessRunScopeCustodian.open,
+    async settle(runId, marker) {
+      const missing = published()
+        .map((p) => p.pid)
+        .filter((pid) => !ownLeft.some((id) => id.pid === pid));
+      ownLeft.push(...(await identify(missing)));
+      const ids = [...ownLeft];
+      const before = current();
+      const alive = await allAlive(ids);
+      const outcome = await inProcessRunScopeCustodian.settle(runId, marker);
+      snapshots.push({ marker, ids, alive, before, after: current(), ended: allEnded(ids) });
+      return outcome;
+    },
+  };
+  function checkBarrier(result: OrchestratorResult, attempts: string[]) {
+    expect(snapshots).toHaveLength(1);
+    const { marker, ids, alive, before, after, ended } = snapshots[0]!;
+    expect(ids).toHaveLength(attempts.length);
+    expect(alive).toBe(true);
+    expect(before.map((path) => basename(path))).toEqual(attempts);
+    expect(after).toEqual(before); // still held until settlement returns
+    expect(ended).toBe(true);
+    const facts = scopeFacts(w.repo, result.runDir);
+    expect(facts.marker).toBe(marker);
+    const left = published();
+    expect(left.map((p) => p.pid).sort()).toEqual(ids.map((p) => p.pid).sort());
+    for (const { pid, scope } of left) {
+      expect(scope).toEqual([marker]);
+      expect(facts.ended.map((m) => m.pid)).toContain(pid);
+    }
+    expect(allEnded(ids)).toBe(true);
+    expect(current()).toEqual([]);
+  }
+  return { ...w, published, bases, runScopes, checkBarrier };
 }
-
-/** The left children these tests identified: ended by that identity whatever a test skipped. */
-const ownLeft: Identity[] = [];
-afterEach(() => endIdentified(ownLeft));
 
 /** Watch attempt `attemptId`'s base while `child` runs: true once the base, having
  * existed, is gone while that process is still alive. */
@@ -404,17 +459,23 @@ describe.runIf(process.platform !== "win32")(
       const w = leavingWorld("hold");
       const executions: string[] = [];
       const stop = new AbortController();
-      const run = orchestrator(executions, 1).run(request(w.repo, stop.signal, { n: 1 }));
+      const run = orchestrator(executions, 1, undefined, w.runScopes).run(
+        request(w.repo, stop.signal, { n: 1 }),
+      );
       await until("the filter's child to publish itself", () => w.published().length >= 1);
       const [left] = w.published() as [{ pid: number; scope: string[] }];
       const [child] = (await identify([left.pid])) as [Identity];
       ownLeft.push(child);
       expect(left.scope).toHaveLength(1); // it carries the run's scope marker
       const watch = watchBase(w, "a01", child);
-      await until("the candidate base to exist", () => watch.seen.existed);
-      stop.abort();
-      const result = await settled(run);
-      watch.stop();
+      let result;
+      try {
+        await until("the candidate base to exist", () => watch.seen.existed);
+        stop.abort();
+        result = await settled(run);
+      } finally {
+        watch.stop();
+      }
       expect(result).not.toBeNull();
       expect(result!.lifecycle).toBe("cancelled");
       expect(executions).toEqual([]);
@@ -423,28 +484,26 @@ describe.runIf(process.platform !== "win32")(
       expect(ofType(all, "harness.completed").map((event) => event.payload)).toEqual([
         { harness_id: "fake-success", attempt_id: "a01", status: "cancelled", phase: "workspace" },
       ]);
+      w.checkBarrier(result!, ["a01"]);
       expect(watch.seen.removedUnderChild).toBe(false);
-      // The barrier's settlement ended the child (recorded with the run)…
-      const scope = readFileSync(join(result!.runDir, "final", "process_scope.yaml"), "utf8");
-      expect(scope).toMatch(new RegExp(`ended:\\s*\\n\\s*- pid: ${child.pid}\\b`));
-      expect(scope).toContain(left.scope[0]!);
-      expect(stateOf(child)).toBe("ended");
-      // …and then released the base.
-      expect(w.bases("a01")).toEqual([]);
     }, 120_000);
 
     it("a failed filter: the next candidate prepares while the first one's base stays under its left child; the barrier ends both and frees both", async () => {
       const w = leavingWorld("fail");
       const executions: string[] = [];
-      const run = orchestrator(executions, 1).run(
+      const run = orchestrator(executions, 1, undefined, w.runScopes).run(
         request(w.repo, new AbortController().signal, { n: 2, synthesis: "never" }),
       );
       await until("the first filter's child to publish itself", () => w.published().length >= 1);
       const [first] = (await identify([w.published()[0]!.pid])) as [Identity];
       ownLeft.push(first);
       const watch = watchBase(w, "a01", first);
-      const result = await settled(run);
-      watch.stop();
+      let result;
+      try {
+        result = await settled(run);
+      } finally {
+        watch.stop();
+      }
       expect(result).not.toBeNull();
       expect(executions).toEqual([]);
       const all = events(result!);
@@ -459,13 +518,9 @@ describe.runIf(process.platform !== "win32")(
         ["a02", "failed", "workspace"],
       ]);
       // The first base was there, and never went while its filter's child ran.
+      w.checkBarrier(result!, ["a01", "a02"]);
       expect(watch.seen).toEqual({ existed: true, removedUnderChild: false });
-      const scope = readFileSync(join(result!.runDir, "final", "process_scope.yaml"), "utf8");
-      const ended = w.published().map((left) => left.pid);
-      expect(ended).toHaveLength(2);
-      for (const pid of ended) expect(scope).toMatch(new RegExp(`- pid: ${pid}\\b`));
       expect(stateOf(first)).toBe("ended");
-      expect([...w.bases("a01"), ...w.bases("a02")]).toEqual([]);
     }, 120_000);
   },
 );

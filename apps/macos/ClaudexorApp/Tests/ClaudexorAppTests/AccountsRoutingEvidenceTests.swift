@@ -127,11 +127,21 @@ struct AccountsRoutingEvidenceTests {
         defer { RoutingEvidenceProtocol.routes = [:]; RoutingEvidenceProtocol.requested = [] }
         RoutingEvidenceProtocol.routes = [
             "/v2/operations": (200, Self.current),
-            "/v2/accounts/routing-evidence": (200, Self.evidence),
+            "/v2/accounts/routing-evidence": (500, #"{"code":"internal","message":"store unavailable"}"#),
         ]
         let (model, client) = try connectedModel()
         await model.refreshAccountsRoutingEvidence(at: .local, client: client)
+        let notice = try #require(model.accountsRoutingEvidence.problems[.local])
+        #expect(notice.contains("HTTP 500"))
+        #expect(notice.contains("Account rows are current"))
         var rows = AccountsPresentation.rows(model: model)
+        #expect(rows.map(\.profileId) == ["work", "spare"])
+        #expect(rows.allSatisfy { $0.refusalMarks.isEmpty && $0.lastService.isEmpty })
+        // A later successful read clears the notice.
+        RoutingEvidenceProtocol.routes["/v2/accounts/routing-evidence"] = (200, Self.evidence)
+        await model.refreshAccountsRoutingEvidence(at: .local, client: client)
+        rows = AccountsPresentation.rows(model: model)
+        #expect(model.accountsRoutingEvidence.evidence[.local]?.refusals.count == 3)
         let work = try #require(rows.first { $0.profileId == "work" })
         // Expired marks are hidden; several models per account stay distinct.
         #expect(work.refusalMarks.map(\.requestedModel) == ["grok-4.7", nil])
@@ -162,28 +172,6 @@ struct AccountsRoutingEvidenceTests {
         #expect(model.accountsRoutingEvidence.evidence[.local] == nil)
         #expect(model.accountsRoutingEvidence.problems[.local] == nil)
         #expect(AccountsPresentation.rows(model: model).allSatisfy { $0.refusalMarks.isEmpty })
-    }
-
-    @MainActor
-    @Test func aFailedAuxiliaryReadIsOneNoticeAndNeverHidesTheRows() async throws {
-        defer { RoutingEvidenceProtocol.routes = [:]; RoutingEvidenceProtocol.requested = [] }
-        RoutingEvidenceProtocol.routes = [
-            "/v2/operations": (200, Self.current),
-            "/v2/accounts/routing-evidence": (500, #"{"code":"internal","message":"store unavailable"}"#),
-        ]
-        let (model, client) = try connectedModel()
-        await model.refreshAccountsRoutingEvidence(at: .local, client: client)
-        let notice = try #require(model.accountsRoutingEvidence.problems[.local])
-        #expect(notice.contains("HTTP 500"))
-        #expect(notice.contains("Account rows are current"))
-        let rows = AccountsPresentation.rows(model: model)
-        #expect(rows.map(\.profileId) == ["work", "spare"])
-        #expect(rows.allSatisfy { $0.refusalMarks.isEmpty && $0.lastService.isEmpty })
-        // A later successful read clears the notice.
-        RoutingEvidenceProtocol.routes["/v2/accounts/routing-evidence"] = (200, Self.evidence)
-        await model.refreshAccountsRoutingEvidence(at: .local, client: client)
-        #expect(model.accountsRoutingEvidence.problems[.local] == nil)
-        #expect(model.accountsRoutingEvidence.evidence[.local]?.refusals.count == 3)
     }
 
     static let evidencePath = "/v2/accounts/routing-evidence"
@@ -226,7 +214,8 @@ struct AccountsRoutingEvidenceTests {
     }
 
     @MainActor
-    @Test func anOlderReadAnsweringLastNeverReplacesANewerOne() async throws {
+    @Test(arguments: [200, 500])
+    func anOlderReadAnsweringLastNeverReplacesANewerOne(status: Int) async throws {
         let (model, client) = try heldModel(holding: [Self.evidencePath])
         // A hydration's unawaited read, then an explicit Refresh's read, both pending.
         let older = Task { await model.refreshAccountsRoutingEvidence(at: .local, client: client) }
@@ -236,21 +225,8 @@ struct AccountsRoutingEvidenceTests {
         await HeldReadProtocol.reads.answer(Self.evidencePath, 1, 200, Self.evidence(served: "newer-model"))
         await newer.value
         #expect(served(model) == ["newer-model"])
-        await HeldReadProtocol.reads.answer(Self.evidencePath, 0, 200, Self.evidence(served: "older-model"))
-        await older.value
-        #expect(served(model) == ["newer-model"])
-    }
-
-    @MainActor
-    @Test func anOlderFailureAfterANewerSuccessNeitherErasesItNorWarns() async throws {
-        let (model, client) = try heldModel(holding: [Self.evidencePath])
-        let older = Task { await model.refreshAccountsRoutingEvidence(at: .local, client: client) }
-        #expect(await HeldReadProtocol.arrived(1, Self.evidencePath))
-        let newer = Task { await model.refreshAccountsRoutingEvidence(at: .local, client: client) }
-        #expect(await HeldReadProtocol.arrived(2, Self.evidencePath))
-        await HeldReadProtocol.reads.answer(Self.evidencePath, 1, 200, Self.evidence(served: "newer-model"))
-        await newer.value
-        await HeldReadProtocol.reads.answer(Self.evidencePath, 0, 500, #"{"code":"internal","message":"old"}"#)
+        let reply = status == 200 ? Self.evidence(served: "older-model") : #"{"code":"internal","message":"old"}"#
+        await HeldReadProtocol.reads.answer(Self.evidencePath, 0, status, reply)
         await older.value
         #expect(served(model) == ["newer-model"])
         #expect(model.accountsRoutingEvidence.problems[.local] == nil)

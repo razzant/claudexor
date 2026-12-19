@@ -13,7 +13,6 @@ import { WorkspaceManager } from "./manager.js";
 // filesystem call that reads a chosen entry: exact synchronization, no timer.
 
 const observed = vi.hoisted(() => ({
-  lstats: [] as string[],
   onLstat: undefined as ((path: string) => void) | undefined,
 }));
 
@@ -21,7 +20,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   const lstat = ((...args: Parameters<typeof real.lstat>) => {
     const path = String(args[0]);
-    observed.lstats.push(path);
     observed.onLstat?.(path);
     return real.lstat(...args);
   }) as typeof real.lstat;
@@ -30,7 +28,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const dirs: string[] = [];
 afterEach(() => {
-  observed.lstats = [];
   observed.onLstat = undefined;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0);

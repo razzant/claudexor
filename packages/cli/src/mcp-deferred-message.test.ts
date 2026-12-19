@@ -1,3 +1,4 @@
+import { Ajv } from "ajv";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("@claudexor/schema", () => import("../../schema/src/index.js"));
 vi.mock("./daemon-run.js", () => ({
@@ -120,26 +121,40 @@ describe("operator MCP next-message boundary", () => {
       structured: { failure: { code: "delegation_forbidden" } },
     });
   });
-  it("bounds UTF-8 content and returns exact predecessor/result and full editing handles", async () => {
-    const detail = {
-      ...draft,
-      prompt: "🙂".repeat(3000),
-      attachments: [],
-      capturedStart: ControlRunStartRequest.parse({ prompt: "verify" }),
-      capturedAt: "2026-10-26T12:00:00.000Z",
-    };
-    const bounded = boundedDeferredMessage(detail);
-    expect(Buffer.byteLength(bounded.promptPreview)).toBe(4096);
-    expect(bounded.promptPreview).not.toContain("�");
-    expect(bounded.promptBytes).toBe(12000);
-    expect(bounded.omittedPromptBytes).toBe(7904);
-    expect(bounded.draft.predecessorResult).toBe("/v2/runs/run-1");
-    connected(detail);
-    expect(await deferredMessageQuery({ mode: "__next_message_read", draftId: "draft-1" })).toEqual(
-      bounded,
-    );
-    expect(bounded).not.toHaveProperty("capturedStart");
-  });
+  it.each([
+    { prefix: "", whole: 1024, promptBytes: 12000, omittedPromptBytes: 7904 },
+    // The limit cuts through the last four-byte code point.
+    { prefix: "a", whole: 1023, promptBytes: 12001, omittedPromptBytes: 7908 },
+  ])(
+    "bounds UTF-8 and returns exact editing handles for $promptBytes bytes",
+    async ({ prefix, whole, promptBytes, omittedPromptBytes }) => {
+      const detail = {
+        ...draft,
+        prompt: prefix + "🙂".repeat(3000),
+        attachments: [],
+        capturedStart: ControlRunStartRequest.parse({ prompt: "verify" }),
+        capturedAt: "2026-10-26T12:00:00.000Z",
+      };
+      const bounded = boundedDeferredMessage(detail);
+      expect(bounded).toMatchObject({
+        promptPreview: prefix + "🙂".repeat(whole),
+        promptBytes,
+        omittedPromptBytes,
+        draft,
+        detailPath: "/v2/runs/next-message/draft-1",
+      });
+      expect(bounded).not.toHaveProperty("capturedStart");
+      connected(detail);
+      expect(
+        await deferredMessageQuery({ mode: "__next_message_read", draftId: "draft-1" }),
+      ).toEqual(bounded);
+      expect(controlApiFetch).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        "/runs/next-message/draft-1",
+        expect.objectContaining({ method: "GET" }),
+      );
+    },
+  );
   it("discloses the frozen controls by origin as captured, and none after clear", () => {
     const deferredDefaults = {
       harnesses: { codex: { default_model: "frozen-model", max_turns: 5 } },
@@ -271,11 +286,25 @@ describe("operator MCP next-message boundary", () => {
     });
   });
   it("advertises the two operator tools with schemas and excludes both from the Delegate belt", () => {
-    const tools = deferredMessageTools(vi.fn());
+    const tools = defaultClaudexorTools(vi.fn()).filter((tool) =>
+      tool.name.startsWith("claudexor_next_message"),
+    );
     expect(tools.map((t) => t.name)).toEqual([
       "claudexor_next_message",
       "claudexor_next_message_read",
     ]);
+    const [write, read] = tools;
+    const ajv = new Ajv({ strict: false, validateFormats: false });
+    const create = ajv.compile(write!.inputSchema);
+    expect(create(call)).toBe(true);
+    expect(create({ request: call.request })).toBe(false);
+    const lookup = ajv.compile(read!.inputSchema);
+    expect(lookup({ draftId: draft.draftId })).toBe(true);
+    expect(lookup({})).toBe(false);
+    const receipt = ajv.compile(write!.outputSchema!);
+    expect(receipt({ appliedRevision: 1, draft })).toBe(true);
+    expect(receipt({ draft })).toBe(false);
+    // The read output is exercised through the SDK in deferred-message-projections.test.ts.
     const belt = beltClaudexorTools(vi.fn(), {
       parentRunId: "p",
       repoRoot: "/tmp",

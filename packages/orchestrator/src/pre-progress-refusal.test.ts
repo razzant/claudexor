@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type {
   CredentialProfile,
   HarnessEvent,
@@ -6,47 +6,41 @@ import type {
 } from "@claudexor/schema";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import {
+  noteRefusedBeforeProgress,
   preProgressRefusalSubject,
-  refusedBeforeProgress,
   type PreProgressRefusalMemory,
   type ServiceProducer,
 } from "./pre-progress-refusal.js";
-import type { RotationEvidence } from "./rotation-predicate.js";
-
-const structural: RotationEvidence = {
-  sawTypedLimit: false,
-  deliverableEmpty: true,
-  mutationObserved: false,
-  terminalNonTransientDeath: true,
-  sawAgentProgress: false,
-};
 const started: AttemptOutputMarkers = {
   sawAgentProgress: false,
   fileChanges: 0,
   sawSessionStart: true,
 };
 
-describe("refusedBeforeProgress (#363: outcome, never wording)", () => {
-  it("marks a started session that died terminally before any progress", () => {
-    expect(refusedBeforeProgress(structural, started)).toBe(true);
-  });
-
-  it.each<[string, Partial<RotationEvidence>, Partial<AttemptOutputMarkers>]>([
-    // An adapter's own pre-spawn refusal (a probe that could not confirm the
-    // login) never reached the vendor: it is not the account refusing.
-    ["no typed session start", {}, { sawSessionStart: false }],
-    ["absent session-start evidence", {}, { sawSessionStart: undefined }],
-    // A typed limit is the quota registry's cooldown, not this memory's.
-    ["a typed vendor limit", { sawTypedLimit: true }, {}],
-    ["agent progress", { sawAgentProgress: true }, { sawAgentProgress: true }],
-    ["an observed mutation", { mutationObserved: true }, { fileChanges: 1 }],
-    ["a deliverable", { deliverableEmpty: false }, {}],
-    // Transient-retryable deaths stay with same-profile retries.
-    ["a transient-retryable death", { terminalNonTransientDeath: false }, {}],
-  ])("stays quiet for %s", (_label, evidence, markers) => {
-    expect(refusedBeforeProgress({ ...structural, ...evidence }, { ...started, ...markers })).toBe(
-      false,
-    );
+describe("noteRefusedBeforeProgress (#363)", () => {
+  type Try = Parameters<typeof noteRefusedBeforeProgress>[0];
+  it.each<[string, Partial<Try>, number]>([
+    ["started and died before progress", {}, 1],
+    ["no typed session start", { markers: { ...started, sawSessionStart: false } }, 0],
+    ["absent session-start evidence", { markers: { ...started, sawSessionStart: undefined } }, 0],
+    ["a typed vendor limit", { sawTypedLimit: true }, 0],
+    ["agent progress", { markers: { ...started, sawAgentProgress: true } }, 0],
+    ["a disclosed file change", { markers: { ...started, fileChanges: 1 } }, 0],
+    ["a deliverable", { deliverableEmpty: false }, 0],
+    ["a transient-retryable death", { sawRetryable: true }, 0],
+  ])("records only a structural refusal after a session start (%s)", (_label, evidence, calls) => {
+    const notePreProgressRefusal = vi.fn();
+    noteRefusedBeforeProgress({
+      spec: { credential_profile: row() },
+      markers: started,
+      attemptErrored: true,
+      sawTypedLimit: false,
+      sawRetryable: false,
+      deliverableEmpty: true,
+      ...evidence,
+      notePreProgressRefusal,
+    });
+    expect(notePreProgressRefusal).toHaveBeenCalledTimes(calls);
   });
 });
 
@@ -81,26 +75,25 @@ function memory() {
 }
 
 describe("preProgressRefusalSubject", () => {
-  it("records (harness, account, requested model) and clears it only on a served try", () => {
+  it.each(["grok-4.7", null])("records model %s and clears only its served key", (model) => {
     const m = memory();
     const subject = preProgressRefusalSubject(m.store, "cursor", {
       credential_profile: row(),
-      model_hint: "grok-4.7",
+      model_hint: model,
     });
     subject?.note();
-    expect(m.recorded).toEqual([
-      { harness_id: "cursor", profile_id: "a", requested_model: "grok-4.7" },
-    ]);
+    expect(m.recorded).toEqual([{ harness_id: "cursor", profile_id: "a", requested_model: model }]);
     // A try without progress that delivered nothing (errored, cancelled or
     // empty) served nothing: the mark stays.
     subject?.noteServed({ ...started }, false);
     expect(m.cleared).toEqual([]);
     // Progress (even on a later-failing try) or a delivered result proves service.
     subject?.noteServed({ ...started, sawAgentProgress: true }, false);
+    expect(m.cleared).toEqual([["cursor", "a", model]]);
     subject?.noteServed({ ...started }, true);
     expect(m.cleared).toEqual([
-      ["cursor", "a", "grok-4.7"],
-      ["cursor", "a", "grok-4.7"],
+      ["cursor", "a", model],
+      ["cursor", "a", model],
     ]);
   });
 
@@ -147,15 +140,6 @@ describe("preProgressRefusalSubject", () => {
     expect(inside?.current()).toBe(false);
     m.store.generation = () => Number.NaN;
     expect(beforeWindow?.current()).toBe(false);
-  });
-
-  it("keys the harness default model as null", () => {
-    const m = memory();
-    preProgressRefusalSubject(m.store, "cursor", {
-      credential_profile: row(),
-      model_hint: null,
-    })?.note();
-    expect(m.recorded[0]?.requested_model).toBeNull();
   });
 
   it("has nothing to remember without a memory, an account, or for a metered key row", () => {
@@ -216,6 +200,7 @@ describe("preProgressRefusalSubject: last-served facts (INV-135 tie-break)", () 
     subject?.observe(event({ type: "started" }), started);
     expect(m.served).toEqual([]);
     subject?.observe(event({ type: "thinking", text: "plan" }), progressed);
+    expect(m.served).toEqual([["a", "grok-4.7", producer]]);
     subject?.observe(event({ type: "tool_call" }), progressed);
     subject?.noteServed(progressed, true);
     expect(m.served).toEqual([["a", "grok-4.7", producer]]);
@@ -280,22 +265,31 @@ describe("preProgressRefusalSubject: last-served facts (INV-135 tie-break)", () 
     expect(m.cleared).toEqual([]);
   });
 
-  it("a late identity contradiction retracts only the fact this producer wrote", () => {
-    const m = servingMemory();
-    const subject = preProgressRefusalSubject(
-      m.store,
-      "cursor",
-      { credential_profile: row(), model_hint: "m" },
-      producer,
-    );
-    subject?.observe(event({ type: "tool_call", credential_profile_id: "a" }), progressed);
-    expect(m.served).toEqual([["a", "m", producer]]);
-    subject?.observe(event({ type: "status", credential_route: "managed_api_key" }), progressed);
-    subject?.observe(event({ type: "status", credential_profile_id: "b" }), progressed);
-    subject?.noteServed(progressed, true);
-    expect(m.retracted).toEqual([["a", "m", producer]]);
-    expect(m.served).toHaveLength(1);
-  });
+  const paid = { credential_route: "managed_api_key" } as const;
+  const other = { credential_profile_id: "b" };
+  it.each([
+    ["route", paid, other],
+    ["account", other, paid],
+  ] as const)(
+    "a late %s contradiction retracts this producer's fact immediately and once",
+    (_kind, first, second) => {
+      const m = servingMemory();
+      const subject = preProgressRefusalSubject(
+        m.store,
+        "cursor",
+        { credential_profile: row(), model_hint: "m" },
+        producer,
+      );
+      subject?.observe(event({ type: "tool_call", credential_profile_id: "a" }), progressed);
+      expect(m.served).toEqual([["a", "m", producer]]);
+      subject?.observe(event(first), progressed);
+      expect(m.retracted).toEqual([["a", "m", producer]]);
+      subject?.observe(event(second), progressed);
+      subject?.noteServed(progressed, true);
+      expect(m.retracted).toEqual([["a", "m", producer]]);
+      expect(m.served).toHaveLength(1);
+    },
+  );
 
   it("a credential change between bind and progress, or a bind inside a login window, writes nothing", () => {
     const m = servingMemory();
@@ -319,12 +313,14 @@ describe("preProgressRefusalSubject: last-served facts (INV-135 tie-break)", () 
     const spec = { credential_profile: row(), model_hint: "m" };
     preProgressRefusalSubject(m.store, "cursor", spec)?.noteServed(progressed, true);
     expect(m.served).toEqual([]);
-    m.store.services!.serve = () => {
+    const serve = vi.fn(() => {
       throw new Error("disk full");
-    };
+    });
+    m.store.services!.serve = serve;
     const failing = preProgressRefusalSubject(m.store, "cursor", spec, producer);
     expect(() => failing?.observe(event({ type: "tool_call" }), progressed)).not.toThrow();
     expect(() => failing?.noteServed(progressed, true)).not.toThrow();
+    expect(serve).toHaveBeenCalledTimes(1);
     // Both tries served: the negative mark clears on the same predicate either way.
     expect(m.cleared).toEqual([
       ["cursor", "a", "m"],

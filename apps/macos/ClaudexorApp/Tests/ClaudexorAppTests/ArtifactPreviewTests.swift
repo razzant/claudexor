@@ -19,6 +19,7 @@ struct ArtifactPreviewTests {
         let model = model()
         let bytes = Data("# Original\n\nExact **snapshot**.\n".utf8)
         PreviewFixtureProtocol.install(status: 200, data: bytes)
+        var expected: [String] = []
         for produced in [false, true] {
             for (path, mime, kind) in [
                 ("report.jsonl", "text/plain", AgentFilePreviewKind.source),
@@ -28,6 +29,7 @@ struct ArtifactPreviewTests {
                 ("page.html", "text/html", .source),
                 ("shape.svg", "image/svg+xml", .source),
             ] {
+                expected.append("/v2/runs/r/\(produced ? "produced" : "artifacts")/\(path)")
                 let request = try await stagedArtifactPreview(
                     model: model, locationID: .local, runId: "r", path: path,
                     produced: produced, mime: mime)
@@ -40,8 +42,7 @@ struct ArtifactPreviewTests {
         }
         let requests = PreviewFixtureProtocol.requests
         #expect(requests.count == 12)
-        #expect(requests.filter { $0.contains("/artifacts/") }.count == 6)
-        #expect(requests.filter { $0.contains("/produced/") }.count == 6)
+        #expect(requests == expected)
         // Binary/Quick Look and unknown formats keep their existing policy.
         #expect(ArtifactCategory.previewKind(mime: "application/pdf", path: "a.pdf") == .quickLook)
         #expect(ArtifactCategory.previewKind(mime: "application/octet-stream", path: "a.bin")
@@ -51,26 +52,33 @@ struct ArtifactPreviewTests {
     @Test func previewKeepsTypedFailureThenRecoversOnTheSameOrigin() async throws {
         let model = model()
         for produced in [false, true] {
-            for (status, data, transport, expected) in [
-                (409, Data(#"{"code":"sensitive_file_refused","context":{"sensitiveClass":"dotenv"}}"#.utf8), false, "dotenv"),
-                (413, Data(), false, "Too large"),
-                (200, Data(), true, "offline"),
-                (200, Data([0xFF, 0xFE, 0x41]), false, "not valid UTF-8"),
+            let invalid = Data([0xFF, 0xFE, 0x41])
+            for (status, data, transport, expected, path) in [
+                (409, Data(#"{"code":"sensitive_file_refused","context":{"sensitiveClass":"dotenv"}}"#.utf8), false, "dotenv", "folder/report.md"),
+                (413, Data(), false, "Too large", "folder/report.md"),
+                (200, Data(), true, "offline", "folder/report.md"),
+                (200, invalid, false, "not valid UTF-8", "folder/report.md"),
+                (200, invalid, false, "not valid UTF-8", produced ? "artifacts/report.txt" : "final/report.txt"),
             ] {
+                let target = "/v2/runs/r/\(produced ? "produced" : "artifacts")/\(path)"
                 PreviewFixtureProtocol.install(status: status, data: data, transport: transport)
                 do {
                     _ = try await stagedArtifactPreview(
-                        model: model, locationID: .local, runId: "r", path: "folder/report.md",
+                        model: model, locationID: .local, runId: "r", path: path,
                         produced: produced, mime: "text/plain")
                     Issue.record("Expected the typed preview refusal")
                 } catch let error as PayloadError {
-                    #expect(error.message.contains("folder/report.md"))
+                    switch (transport, error) {
+                    case (true, .transport), (false, .notRenderable): break
+                    default: Issue.record("Unexpected refusal for \(path): \(error)")
+                    }
+                    #expect(error.message.contains(path))
                     #expect(error.message.contains(expected))
                 }
-                let target = try #require(PreviewFixtureProtocol.requests.first)
+                #expect(PreviewFixtureProtocol.requests == [target])
                 PreviewFixtureProtocol.install(status: 200, data: Data("Recovered".utf8))
                 let request = try await stagedArtifactPreview(
-                    model: model, locationID: .local, runId: "r", path: "folder/report.md",
+                    model: model, locationID: .local, runId: "r", path: path,
                     produced: produced, mime: "text/plain")
                 defer { try? FileManager.default.removeItem(at: request.url.deletingLastPathComponent()) }
                 #expect(request.source?.text == "Recovered")

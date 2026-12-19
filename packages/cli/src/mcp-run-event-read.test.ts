@@ -47,6 +47,10 @@ describe("MCP event part reads", () => {
     { offset: 4 },
     { nextOffset: 0 },
     { nextOffset: 11 },
+    // Isolate each guard with a byte count and part length that otherwise agree.
+    { offset: 1, nextOffset: 5 },
+    { nextOffset: 0, text: "" },
+    { totalBytes: 3 },
     { text: '{"s' },
     { nextOffset: 6, text: '{"seq:' },
   ])("refuses a part that does not match its address or facts: %j", async (override) => {

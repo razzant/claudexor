@@ -112,6 +112,7 @@ export async function startInteractionDaemon(options: {
     } finally {
       if (limit.signal.aborted) abortReasons.push(limit.signal.reason);
       limit.dispose();
+      log.dispose();
     }
     // Fixture-only lifecycle reduction; the orchestrator owns real outcome facts.
     const aborted = limit.signal.aborted || events.at(-1)?.aborted === true;
@@ -202,7 +203,7 @@ export async function startInteractionDaemon(options: {
 }
 
 /** The real Claudexor MCP server over an in-memory JSON-RPC wire. */
-export function mcpWire(cleanups: Cleanups) {
+export function mcpWire(cleanups: Cleanups, timeoutMs?: number) {
   const c2s = new PassThrough();
   const s2c = new PassThrough();
   const handle = serveClaudexorMcp({
@@ -218,9 +219,20 @@ export function mcpWire(cleanups: Cleanups) {
   });
   let nextId = 0;
   const call = (method: string, params: unknown): Promise<any> =>
-    new Promise((done) => {
+    new Promise((done, reject) => {
       const id = ++nextId;
-      replies.set(id, done);
+      const timeout =
+        timeoutMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              replies.delete(id);
+              reject(new Error(`MCP ${method} did not respond`));
+            }, timeoutMs);
+      replies.set(id, (reply) => {
+        clearTimeout(timeout);
+        replies.delete(id);
+        done(reply);
+      });
       c2s.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
   cleanups.push(async () => {
@@ -230,14 +242,16 @@ export function mcpWire(cleanups: Cleanups) {
     s2c.destroy();
   });
   return {
-    async start() {
-      await call("initialize", {
+    async start(clientName = "interaction-fixture") {
+      const initialized = await call("initialize", {
         protocolVersion: "2025-06-18",
         capabilities: {},
-        clientInfo: { name: "interaction-fixture", version: "1.0" },
+        clientInfo: { name: clientName, version: "1.0" },
       });
       c2s.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      return initialized;
     },
+    list: () => call("tools/list", {}),
     tool: (name: string, args: Record<string, unknown>) =>
       call("tools/call", { name, arguments: args }),
   };

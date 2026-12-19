@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { git, gitWithin } from "../test-support/git.js";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { composeOnTarget } from "./object-compose.js";
 
@@ -9,14 +9,14 @@ import { composeOnTarget } from "./object-compose.js";
 // arguments. A Windows command line holds about 32K characters, so a batch
 // must be bounded by its total length, not only by its path count. Every Git
 // command line composition starts is measured here.
-const commandLines: number[] = [];
+const commandLines: string[][] = [];
 vi.mock("./git-observed.js", async (original) => {
   const actual = await original<typeof import("./git-observed.js")>();
   return {
     ...actual,
     gitObserved: async (...args: Parameters<typeof actual.gitObserved>) => {
       const [repo, argv] = args;
-      commandLines.push(["git", "-C", repo, ...argv].reduce((sum, arg) => sum + arg.length + 1, 0));
+      commandLines.push(["git", "-C", repo, ...argv]);
       return actual.gitObserved(...args);
     },
   };
@@ -26,49 +26,14 @@ const dirs: string[] = [];
 afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-const ENV = {
-  ...process.env,
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_AUTHOR_NAME: "t",
-  GIT_AUTHOR_EMAIL: "t@example.invalid",
-  GIT_COMMITTER_NAME: "t",
-  GIT_COMMITTER_EMAIL: "t@example.invalid",
-};
-// #650: synchronous fixture Git must not block the worker past testTimeout.
-const GIT_BOUND_MS = 30_000;
-type GitFailure = NodeJS.ErrnoException & { status: number | null; signal: string | null };
-// These fixtures pass command lines of about 59,000 characters; a failure keeps both ends.
-const clip = (text: string) =>
-  text.length <= 1_000
-    ? text
-    : `${text.slice(0, 500)}…${text.length - 1_000} characters…${text.slice(-500)}`;
-const gitWithin =
-  (timeoutMs: number) =>
-  (repo: string, args: string[], env: Record<string, string> = {}, input?: string) => {
-    const argv = ["-C", repo, ...args];
-    try {
-      return execFileSync("git", argv, {
-        env: { ...ENV, ...env },
-        input,
-        stdio: "pipe", // diagnostics reach the error, not the run log
-        maxBuffer: 1 << 26,
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-      })
-        .toString("utf8")
-        .trim();
-    } catch (error) {
-      // The same error, its fields kept: the command and its ending lead the message.
-      const failure = error as GitFailure;
-      const { code, status, signal } = failure;
-      const ending = code === "ETIMEDOUT" ? `timed out after ${timeoutMs} ms` : "failed";
-      failure.message = `${clip(`git ${argv.join(" ")}`)} ${ending} (status ${status}, signal ${signal}): ${clip(failure.message)}`;
-      throw failure;
-    }
-  };
-const git = gitWithin(GIT_BOUND_MS);
 const WINDOWS_COMMAND_LINE = 32_767;
+
+function expectBounded(path: string) {
+  // Include the long paths themselves in the observation, not just setup commands.
+  expect(commandLines.some((argv) => argv.some((arg) => arg.endsWith(path)))).toBe(true);
+  const lengths = commandLines.map((argv) => argv.reduce((sum, arg) => sum + arg.length + 1, 0));
+  expect(Math.max(...lengths)).toBeLessThan(WINDOWS_COMMAND_LINE);
+}
 
 describe("composition pathspec batches (F8)", () => {
   it("keeps every Git command line under the Windows limit for many long shared paths", async () => {
@@ -107,7 +72,7 @@ describe("composition pathspec batches (F8)", () => {
     expect(git(repo, ["show", `${composed.tree}:${paths[123]}`])).toBe(
       body({ 1: "target", 18: "candidate" }).trimEnd(),
     );
-    expect(Math.max(...commandLines)).toBeLessThan(WINDOWS_COMMAND_LINE);
+    expectBounded(paths[123]!);
   });
 
   // A pairing component cannot be split: splitting it would change which sources
@@ -154,7 +119,7 @@ describe("composition pathspec batches (F8)", () => {
 
     expect(composed).toMatchObject({ ok: true });
     if (!composed.ok) return;
-    expect(Math.max(...commandLines)).toBeLessThan(WINDOWS_COMMAND_LINE);
+    expectBounded(paths[123]!);
     // The tree the same fixture composes when one command line holds every endpoint
     // (measured on the code before this split: 300 copies, a 58,980-character argv).
     expect(composed.tree).toBe("59dda2fa113e68980acc7f608035302e7670ede4");

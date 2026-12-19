@@ -1,14 +1,12 @@
 import type { spawnProcess } from "@claudexor/core";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { reviewPath } from "./app-server-approvals.js";
-import { CodexAutoReview } from "./app-server-auto-review.js";
 import { runCodexAppServer } from "./app-server-run.js";
 import { codexTurnSandboxPolicy } from "./app-server-session.js";
-import { CODEX_CAPABILITY_PROFILE } from "./capability-profile.js";
 import { assertCodexExecSpec } from "./sandbox.js";
 
 type Request = { id?: number; method: string; params?: Record<string, unknown> };
@@ -118,10 +116,6 @@ const params = (writes: Request[], method: string) =>
   writes.find((request) => request.method === method)?.params;
 
 describe("Codex auxiliary writable roots", () => {
-  it("declares the capability only for this adapter's native turn policy", () => {
-    expect(CODEX_CAPABILITY_PROFILE.access_control.auxiliary_writable_roots).toBe(true);
-  });
-
   it.each([
     ["thread/start", {}],
     ["thread/resume", { resume_session_id: "thread-aux" }],
@@ -163,43 +157,20 @@ describe("Codex auxiliary writable roots", () => {
     ).toThrow(/workspaceWrite/);
   });
 
-  it("repeats the run's turn policy on an authorized auto-review retry turn", async () => {
-    const sent: Request[] = [];
-    const review = new CodexAutoReview({
-      spec: spec({ auxiliary_writable_roots: ["/srv/cache"] }),
-      threadId: () => "thread-aux",
-      turnId: () => null,
-      live: () => true,
-    });
-    const sandboxPolicy = { ...ECHO, writableRoots: ["/native/default", "/srv/cache"] };
-    const retried = await review.retry(
-      [{ id: "review-1", action: { type: "command", command: "uv sync", cwd: "/srv/cache" } }],
-      async (method, requestParams) => {
-        sent.push({ method, params: requestParams });
-        return {};
-      },
-      async () => ({
-        threadStatus: "idle",
-        threadSettled: true,
-        goalActive: false,
-        ownedBackground: [],
-      }),
-      sandboxPolicy,
-    );
-    expect(retried).toBe(true);
-    expect(params(sent, "turn/start")).toMatchObject({ sandboxPolicy });
-  });
-
   it("offers a granted root for controller review without widening past it", () => {
     const base = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-aux-review-")));
-    const workspace = join(base, "workspace");
-    const cache = join(base, "cache");
-    mkdirSync(workspace);
-    mkdirSync(cache);
-    expect(reviewPath(join(cache, "wheel"), workspace)).toBe(false);
-    expect(reviewPath(join(cache, "wheel"), workspace, [cache])).toBe(true);
-    expect(reviewPath(join(base, "sibling"), workspace, [cache])).toBe(false);
-    expect(reviewPath("src/a.ts", workspace, [cache])).toBe(true);
+    try {
+      const workspace = join(base, "workspace");
+      const cache = join(base, "cache");
+      mkdirSync(workspace);
+      mkdirSync(cache);
+      expect(reviewPath(join(cache, "wheel"), workspace)).toBe(false);
+      expect(reviewPath(join(cache, "wheel"), workspace, [cache])).toBe(true);
+      expect(reviewPath(join(base, "sibling"), workspace, [cache])).toBe(false);
+      expect(reviewPath("src/a.ts", workspace, [cache])).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("refuses the exec transport, whose -c roots could not be revoked later", () => {

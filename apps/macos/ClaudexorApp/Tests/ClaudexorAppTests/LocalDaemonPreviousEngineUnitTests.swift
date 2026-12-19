@@ -45,6 +45,8 @@ import ClaudexorKit
         noCopy.targetIdentity = target
         #expect(await reconciler(noCopy).reconcile(serving: old)
             == .failed(.postStartUnreachable(expected: target, previous: .notSaved(old))))
+        #expect(noCopy.stops == 1)
+        #expect(noCopy.starts == 1)
 
         let starting = world()
         starting.targetStopRefusal = .busy
@@ -85,7 +87,13 @@ import ClaudexorKit
             targetClosure: { LocalRuntimeClosureSelection(scriptURL: selected, authority: .bundledStampedProbe) },
             handshakePollInterval: 0.001, handshakePollTimeout: 2)
         let pending = Task { await patient.reconcile(serving: old) }
-        while replacedMeanwhile.recordedEvents().count < 4 { try? await Task.sleep(for: .milliseconds(5)) }
+        // A start event alone does not mean the saved build has answered.
+        let recovery = RuntimeServingHandshake(identity: old, recoveryOnly: true)
+        let limit = ContinuousClock.now.advanced(by: .seconds(4))
+        while replacedMeanwhile.observedHandshake() != recovery, ContinuousClock.now < limit {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(replacedMeanwhile.observedHandshake() == recovery)
         replacedMeanwhile.setExternalEngine(RuntimeServingHandshake(
             identity: RuntimeClosureIdentity(version: "3.1.5", buildSha: String(repeating: "c", count: 40)),
             recoveryOnly: false))

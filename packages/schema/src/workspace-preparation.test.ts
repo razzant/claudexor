@@ -28,15 +28,15 @@ describe("workspacePreparationSummary (#563)", () => {
       'Isolated copy prepared from /work/project: nothing copied from "notes/new.md".' +
         ' Not found there when the copy was prepared: "notes/new.md" (absent in the copy; may be created as new output).',
     );
-    expect(text).not.toMatch(/error|fail/i);
   });
 
   it("warns for a partial copy and names only the missing path", () => {
     const { warning, text } = summary(["input.txt", "new.txt"], { ...none, files: 1 }, ["new.txt"]);
     expect(warning).toBe(true);
-    expect(text).toContain('1 file copied from "input.txt", "new.txt".');
-    expect(text).toContain('Not found there when the copy was prepared: "new.txt"');
-    expect(text).not.toContain('found there when the copy was prepared: "input.txt"');
+    expect(text).toBe(
+      'Isolated copy prepared from /work/project: 1 file copied from "input.txt", "new.txt".' +
+        ' Not found there when the copy was prepared: "new.txt" (absent in the copy; may be created as new output).',
+    );
   });
 
   it("is quiet for selections that were copied, including an empty directory and a link", () => {
@@ -60,6 +60,5 @@ describe("workspacePreparationSummary (#563)", () => {
     expect(text).not.toContain("more");
     // One line: a path's own newline or quote stays escaped.
     expect(text).not.toContain("\n");
-    expect(text).toContain('"line\\nbreak.txt"');
   });
 });

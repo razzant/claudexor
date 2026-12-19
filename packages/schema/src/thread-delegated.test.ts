@@ -24,9 +24,13 @@ describe("delegated thread workspace contract", () => {
       workspace_root: null,
     });
     // Turns still cannot name or replace an execution root per turn.
-    expect(() =>
-      ControlThreadTurnRequest.parse({ prompt: "x", execution: { workspaceRoot: "/elsewhere" } }),
-    ).toThrow();
+    const turn = ControlThreadTurnRequest.safeParse({
+      prompt: "x",
+      execution: { workspaceRoot: "/elsewhere" },
+    });
+    expect(turn.error?.issues).toMatchObject([
+      { code: "unrecognized_keys", path: ["execution"], keys: ["workspaceRoot"] },
+    ]);
     expect(() =>
       ControlThreadTurnRequest.parse({ prompt: "x", execution: { delegated: true } }),
     ).toThrow();
@@ -50,9 +54,9 @@ describe("delegated thread workspace contract", () => {
       }),
     ).toBeNull();
     expect(threadCreateWorkspaceViolation({ scope: { kind: "none" } })).toBeNull();
-    expect(
-      threadCreateWorkspaceViolation({ workspace: "in_place", scope: { kind: "project" } }),
-    ).toBeNull();
+    for (const workspace of ["in_place", "isolated"] as const) {
+      expect(threadCreateWorkspaceViolation({ workspace, scope: { kind: "project" } })).toBeNull();
+    }
   });
 
   it("admits an execution root only where it is a real delegated address", () => {

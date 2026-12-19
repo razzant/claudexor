@@ -254,20 +254,6 @@ describe("GET /v2/daemon/route-health over the control API", () => {
         topFailures: [],
       },
     ]);
-  });
-
-  it("keeps route-facts jobs out of the daemon status timing facts", async () => {
-    const get = await fixture([
-      {
-        id: "t1",
-        state: "failed",
-        createdAt: recent,
-        primaryHarness: "agy",
-        settled: { harnessId: "agy", access: "readonly" },
-        failure: refused,
-      },
-    ]);
-    expect((await get("/v2/daemon/route-health")).status).toBe(200);
     expect((await get("/v2/runs")).status).toBe(200);
     const facts = processTiming.facts();
     const kinds = facts.bulk.map((entry) => entry.kind);

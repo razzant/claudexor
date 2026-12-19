@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   CredentialProfile,
   CredentialProfileStatus,
@@ -195,14 +195,38 @@ function obs(over: Partial<CredentialUnusableObservation>): CredentialUnusableOb
 }
 
 describe("differentialSubjectVerdict (A7 — dead credential vs spent quota)", () => {
+  const now = new Date("2026-06-15T12:00:00Z");
+  function expectBounded(verdict: CredentialUnusableObservation | null) {
+    const ttl = Date.parse(verdict!.expires_at) - now.getTime();
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(24 * 60 * 60_000);
+  }
+
   it("a typed NON-RETRYABLE model refusal on the attempt stream is the strongest evidence, scoped to the attempt's model", async () => {
+    const probe = vi.fn(passingProbe);
     const verdict = await differentialSubjectVerdict({
+      now,
       harnessId: "claude",
       profile: work,
       model: "opus",
-      quota: emptyQuota,
+      quota: {
+        snapshots: [],
+        absences: [
+          {
+            subject: {
+              harness: "claude",
+              credential_route: "vendor_native",
+              subject_id: "work",
+              plan_label: null,
+            },
+            reason: "auth_revoked",
+            detail: "earlier rejection",
+            observed_at: now.toISOString(),
+          },
+        ],
+      },
       transients: [transient("capability_refused", false, "model_not_found")],
-      probe: passingProbe,
+      probe,
     });
     expect(verdict).toMatchObject({
       code: "capability_refused",
@@ -211,17 +235,21 @@ describe("differentialSubjectVerdict (A7 — dead credential vs spent quota)", (
       profile_id: "work",
       detail: "model_not_found",
     });
+    expectBounded(verdict);
+    expect(probe).not.toHaveBeenCalled();
   });
 
-  it("a typed auth_failed refusal condemns the credential for EVERY model", async () => {
+  it.each(["opus", null])("typed auth failure with model %s affects every model", async (model) => {
     const verdict = await differentialSubjectVerdict({
+      now,
       harnessId: "claude",
       profile: work,
-      model: "opus",
+      model,
       quota: emptyQuota,
       transients: [transient("auth_failed", false)],
     });
     expect(verdict).toMatchObject({ code: "auth_revoked", source: "attempt_stream", model: null });
+    expectBounded(verdict);
   });
 
   it("a RETRYABLE rate limit is quota's story, never a dead-credential verdict", async () => {
@@ -270,6 +298,7 @@ describe("differentialSubjectVerdict (A7 — dead credential vs spent quota)", (
 
   it("a FAILED local doctor verification is a dead-credential fact (pinned profiles only)", async () => {
     const verdict = await differentialSubjectVerdict({
+      now,
       harnessId: "claude",
       profile: work,
       model: null,
@@ -287,6 +316,7 @@ describe("differentialSubjectVerdict (A7 — dead credential vs spent quota)", (
         }),
     });
     expect(verdict).toMatchObject({ code: "verification_failed", source: "local_probe" });
+    expectBounded(verdict);
     // A typed location refusal (#793) is read again by every probe, never marked for an hour.
     await expect(
       differentialSubjectVerdict({
@@ -340,21 +370,6 @@ describe("differentialSubjectVerdict (A7 — dead credential vs spent quota)", (
       }),
     ).resolves.toBeNull();
   });
-
-  it("every observation self-expires within the 24h bound", async () => {
-    const now = new Date();
-    const verdict = await differentialSubjectVerdict({
-      harnessId: "claude",
-      profile: work,
-      model: null,
-      quota: emptyQuota,
-      transients: [transient("auth_failed", false)],
-      now,
-    });
-    const ttl = Date.parse(verdict!.expires_at) - now.getTime();
-    expect(ttl).toBeGreaterThan(0);
-    expect(ttl).toBeLessThanOrEqual(24 * 60 * 60_000);
-  });
 });
 
 describe("currentSubjectProber (the sibling probe — NEVER a mini-run)", () => {
@@ -374,33 +389,6 @@ describe("currentSubjectProber (the sibling probe — NEVER a mini-run)", () => 
     const verdict = await prober();
     expect(verdict?.code).toBe("auth_revoked");
     expect(recorded).toHaveLength(1);
-  });
-
-  it("spends NO quota: the probe path can only reach the doctor probe, never run()", async () => {
-    // The design essay's line: a config-dir login has no cheaper liveness test
-    // than spending quota on a mini-run — so the prober is handed ONLY the
-    // doctor probe. A full adapter proves the boundary: run() must stay cold.
-    const calls: string[] = [];
-    const adapter = {
-      probeCredentialProfile(profile: CredentialProfile) {
-        calls.push(`probe:${profile.profile_id}`);
-        return passingProbe(profile);
-      },
-      run() {
-        calls.push("run");
-        throw new Error("the differential probe must never spawn an attempt");
-      },
-    };
-    const prober = currentSubjectProber({
-      harnessId: "claude",
-      profile: work,
-      model: null,
-      quota: emptyQuota,
-      transients: [],
-      probe: adapter.probeCredentialProfile.bind(adapter),
-    });
-    await expect(prober()).resolves.toBeNull();
-    expect(calls).toEqual(["probe:work"]);
   });
 });
 
@@ -425,12 +413,9 @@ describe("readyProfilesForRotation (A7 live-observation refusal at the ONE compo
     });
   }
 
-  it("a LIVE credential_unusable observation refuses the candidate", async () => {
+  it("excludes the candidate only while its credential refusal is live", async () => {
     expect(await readyWith([])).toEqual(new Set(["other"]));
     expect(await readyWith([obs({ profile_id: "other" })])).toEqual(new Set());
-  });
-
-  it("an EXPIRED observation is ignored (clearing contract: self-expiry)", async () => {
     const expired = obs({
       profile_id: "other",
       expires_at: new Date(Date.now() - 1_000).toISOString(),

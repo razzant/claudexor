@@ -78,6 +78,40 @@ const routeHealth = {
   ],
 };
 
+const healthy = {
+  harnessId: "codex",
+  access: "full",
+  runs: 20,
+  succeeded: 19,
+  failed: 0,
+  cancelled: 1,
+  other: 0,
+  topFailures: [],
+};
+const failing = {
+  ...routeHealth,
+  scannedRuns: 553,
+  routes: [
+    {
+      ...routeHealth.routes[0],
+      topFailures: [
+        ...routeHealth.routes[0]!.topFailures,
+        { category: "unknown", code: null, message: "less common", count: 26 },
+      ],
+    },
+    {
+      ...routeHealth.routes[1],
+      runs: 410,
+      succeeded: 406,
+      failed: 4,
+      topFailures: [
+        { category: "auth", code: "subscription_window_exhausted", message: "", count: 4 },
+      ],
+    },
+    healthy,
+  ],
+};
+
 const jsonResponse = (body: unknown) =>
   new Response(JSON.stringify(body), {
     status: 200,
@@ -104,7 +138,7 @@ describe("the human doctor output and the configured-model verdict (INV-104)", (
     health: () => Response = () => jsonResponse(routeHealth),
   ) {
     mocks.controlApiFetch.mockImplementation(async (_addr: unknown, path: string) =>
-      path.startsWith("/daemon/route-health") ? health() : jsonResponse(harness(check)),
+      path === "/daemon/route-health" ? health() : jsonResponse(harness(check)),
     );
   }
 
@@ -132,43 +166,83 @@ describe("the human doctor output and the configured-model verdict (INV-104)", (
     );
   });
 
-  it("prints the daemon's route health after the harness rows: a summary and the failing routes", async () => {
-    const text = await doctorText({ status: "ok", message: null });
-    const lines = text.split("\n");
-    const summary = lines.indexOf(
-      "route health, last 7 days: 125 run(s) over 2 route(s), 1 with failures",
-    );
-    expect(summary).toBeGreaterThan(lines.indexOf("[ok] claude"));
-    expect(lines[summary + 1]).toBe(
-      "    agy readonly: 64/123 failed (52%), 2 cancelled; most: harness_error — agy headless tool permission refused: read_file ×38",
-    );
-    expect(text).not.toContain("claude readonly:");
-  });
+  function expectSection(expected: string[]) {
+    const lines = out.join("").split("\n");
+    const harnessRow = lines.indexOf("[ok] claude");
+    expect(harnessRow).toBeGreaterThanOrEqual(0);
+    const start = lines.findIndex((line) => /^(?:\? )?route health[,:]/.test(line));
+    expect(start).toBeGreaterThan(harnessRow);
+    // An optional Node advisory follows this section.
+    expect(lines.slice(start).filter((line) => !line.startsWith("advisory: "))).toEqual([
+      ...expected,
+      "",
+    ]);
+  }
 
-  it("carries the same answer under route_health in --json", async () => {
-    serve({ status: "ok", message: null });
-    expect(await doctorCommand(parseArgs(["doctor", "--harness", "claude", "--json"]), true)).toBe(
-      0,
-    );
-    const envelope = JSON.parse(out.join("")) as { route_health: unknown; harnesses: unknown[] };
-    expect(envelope.route_health).toEqual(routeHealth);
-    expect(envelope.harnesses).toHaveLength(1);
-  });
+  const agyLine =
+    "    agy readonly: 64/123 failed (52%), 2 cancelled; most: harness_error — agy headless tool permission refused: read_file ×38";
+  it.each([
+    [
+      routeHealth,
+      ["route health, last 7 days: 125 run(s) over 2 route(s), 1 with failures", agyLine],
+    ],
+    [
+      failing,
+      [
+        "route health, last 7 days: 553 run(s) over 3 route(s), 2 with failures",
+        agyLine,
+        "    claude readonly: 4/410 failed (1%); most: auth (subscription_window_exhausted) ×4",
+      ],
+    ],
+    [
+      {
+        ...routeHealth,
+        scannedRuns: 553,
+        complete: false,
+        incompleteReason: "scan_bound",
+        routes: [{ ...healthy, runs: 553, succeeded: 552 }],
+      },
+      [
+        "route health, newest 553 runs of the last 7 days (scan bound reached; older runs of the window are not counted): 553 run(s) over 1 route(s), 0 with failures",
+      ],
+    ],
+  ] as const)(
+    "prints the summary and only failed routes after the harness rows (%#)",
+    async (health, expected) => {
+      serve({ status: "ok", message: null }, () => jsonResponse(health));
+      expect(await doctorCommand(parseArgs(["doctor", "--harness", "claude"]), false)).toBe(0);
+      expectSection([...expected]);
+    },
+  );
+
+  it.each([routeHealth, failing])(
+    "carries the same answer under route_health in --json (%#)",
+    async (health) => {
+      serve({ status: "ok", message: null }, () => jsonResponse(health));
+      expect(
+        await doctorCommand(parseArgs(["doctor", "--harness", "claude", "--json"]), true),
+      ).toBe(0);
+      const envelope = JSON.parse(out.join("")) as { route_health: unknown; harnesses: unknown[] };
+      expect(envelope.route_health).toEqual(health);
+      expect(envelope).toHaveProperty("route_health_problem", null);
+      expect(envelope.harnesses).toHaveLength(1);
+    },
+  );
 
   it("names an older engine without the read (404) in both forms instead of failing doctor", async () => {
     const older = () => new Response("no such route", { status: 404 });
     serve({ status: "ok", message: null }, older);
     expect(await doctorCommand(parseArgs(["doctor", "--harness", "claude"]), false)).toBe(0);
-    expect(out.join("")).toContain("? route health: unavailable from this engine version");
+    expectSection(["? route health: unavailable from this engine version"]);
     out.length = 0;
     serve({ status: "ok", message: null }, older);
     expect(await doctorCommand(parseArgs(["doctor", "--harness", "claude", "--json"]), true)).toBe(
       0,
     );
-    expect((JSON.parse(out.join("")) as { route_health: unknown }).route_health).toBeNull();
-    expect(
-      (JSON.parse(out.join("")) as { route_health_problem: unknown }).route_health_problem,
-    ).toBeNull();
+    expect(JSON.parse(out.join(""))).toMatchObject({
+      route_health: null,
+      route_health_problem: null,
+    });
   });
 
   // #569: the read runs after the other sections are collected; its failure must
@@ -250,12 +324,33 @@ describe("the human doctor output and the configured-model verdict (INV-104)", (
     );
     expect(await doctorCommand(parseArgs(["doctor", "--harness", "claude"]), false)).toBe(0);
     const text = out.join("");
-    expect(text).toContain(
-      "route health, last 7 days: 402 run(s) over 2 route(s), 2 with failures\n",
-    );
-    expect(text).toContain("    agy readonly: 200/201 failed (>99%)\n");
-    expect(text).toContain("    claude readonly: 1/201 failed (<1%)\n");
+    expectSection([
+      "route health, last 7 days: 402 run(s) over 2 route(s), 2 with failures",
+      "    agy readonly: 200/201 failed (>99%)",
+      "    claude readonly: 1/201 failed (<1%)",
+    ]);
     expect(text).not.toContain("(0%)");
     expect(text).not.toContain("(100%)");
+
+    for (const [failed, runs, share] of [
+      [1, 201, "<1%"],
+      [1, 200, "1%"],
+      [199, 200, ">99%"],
+      [201, 201, "100%"],
+    ] as const) {
+      out.length = 0;
+      serve({ status: "ok" }, () =>
+        jsonResponse({
+          ...routeHealth,
+          scannedRuns: runs,
+          routes: [{ ...route("codex", failed, runs), access: "full" }],
+        }),
+      );
+      expect(await doctorCommand(parseArgs(["doctor", "--harness", "claude"]), false)).toBe(0);
+      expectSection([
+        `route health, last 7 days: ${runs} run(s) over 1 route(s), 1 with failures`,
+        `    codex full: ${failed}/${runs} failed (${share})`,
+      ]);
+    }
   });
 });

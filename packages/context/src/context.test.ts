@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   mkdirSync,
@@ -10,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { TaskContract } from "@claudexor/schema";
 import { discoverAgentsFiles, loadAgentsInstructions } from "./agents.js";
 import { buildScopeAtlas, contextSymlinkDenyReason } from "./atlas.js";
@@ -22,8 +23,6 @@ import {
   verifySealedEvidencePacket,
   writeEvidencePacket,
 } from "./evidence.js";
-import { rmSync as __rmSyncReap } from "node:fs";
-import { afterAll as __afterAllReap } from "vitest";
 
 // W-h: reap every temp dir this suite creates so the gate stops leaking tmpdirs.
 const __reapDirs: string[] = [];
@@ -32,8 +31,8 @@ function reapMk(...args: Parameters<typeof mkdtempSync>): string {
   __reapDirs.push(dir);
   return dir;
 }
-__afterAllReap(() => {
-  for (const dir of __reapDirs.splice(0)) __rmSyncReap(dir, { recursive: true, force: true });
+afterAll(() => {
+  for (const dir of __reapDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 function tmp(): string {
@@ -80,12 +79,18 @@ describe("ScopeAtlas", () => {
     writeFileSync(join(repo, "pnpm-lock.yaml"), "lock\n");
 
     const res = await buildScopeAtlas(repo, { tokenLimit: 5 });
-    const byPath = Object.fromEntries(res.atlas.map((e) => [e.path, e.disposition]));
-    expect(byPath[".env"]).not.toBe("sensitive");
-    expect(byPath["logo.png"]).toBe("binary");
-    expect(byPath["pnpm-lock.yaml"]).toBe("manifest_only");
-    expect(res.atlas.length).toBe(5); // every file accounted for
-    expect(res.omitted.length).toBeGreaterThanOrEqual(1); // budget forced omission
+    expect(res.atlas).toHaveLength(5);
+    expect(Object.fromEntries(res.atlas.map((entry) => [entry.path, entry]))).toMatchObject({
+      ".env": { disposition: "full" },
+      "logo.png": { disposition: "binary" },
+      "pnpm-lock.yaml": { disposition: "manifest_only" },
+      "src/a.ts": { disposition: "omitted", reason: "token_budget" },
+      "src/b.ts": { disposition: "omitted", reason: "token_budget" },
+    });
+    expect(res.omitted).toEqual([
+      { path: "src/a.ts", reason: "token budget exceeded", replacement: "index" },
+      { path: "src/b.ts", reason: "token budget exceeded", replacement: "index" },
+    ]);
   });
 
   it("maps credential-named and credential-shaped project files like any other (INV-146)", async () => {
@@ -120,6 +125,8 @@ describe("AGENTS.md discovery", () => {
     const docs = discoverAgentsFiles(repo, join(repo, "pkg"));
     expect(docs.map((d) => d.content)).toEqual(["ROOT RULES", "PKG RULES"]);
     const { text } = loadAgentsInstructions(repo, join(repo, "pkg"));
+    expect(text).toContain("ROOT RULES");
+    expect(text).toContain("PKG RULES");
     expect(text.indexOf("ROOT RULES")).toBeLessThan(text.indexOf("PKG RULES"));
   });
 });
@@ -136,9 +143,15 @@ describe("ContextPack", () => {
       mode: { kind: "agent" },
       user_intent: { raw: "x" },
     });
-    const pack = await buildContextPack(repo, contract, { tokenLimit: 100_000 });
+    const build = () => buildContextPack(repo, contract, { tokenLimit: 100_000 });
+    const pack = await build();
+    const file = { path: "x.ts", hash: `sha256:${digest("export const x = 1;\n")}` };
+    expect(pack.files.included).toEqual([file]);
+    expect(pack.atlas).toMatchObject([{ ...file, disposition: "full" }]);
     expect(pack.hash).toMatch(/^sha256:/);
-    expect(pack.atlas.length).toBeGreaterThanOrEqual(1);
+    expect((await build()).hash).toBe(pack.hash);
+    writeFileSync(join(repo, "x.ts"), "export const x = 2;\n");
+    expect((await build()).hash).not.toBe(pack.hash);
   });
 
   it("reports what the pack actually observed for an explicit mandatory path", async () => {
@@ -194,12 +207,9 @@ describe("ContextPack", () => {
 });
 
 describe("assertMandatoryContext (uniform preflight)", () => {
-  it("is a no-op when no mandatory files are configured (fresh repo never gated)", () => {
-    expect(() => assertMandatoryContext(tmp(), [])).not.toThrow();
-  });
-
-  it("passes when every explicitly-configured mandatory file exists", () => {
+  it("allows an empty mandatory list and an explicitly required file that exists", () => {
     const repo = tmp();
+    expect(() => assertMandatoryContext(repo, [])).not.toThrow();
     writeFileSync(join(repo, "README.md"), "# r\n");
     expect(() => assertMandatoryContext(repo, ["README.md"])).not.toThrow();
   });
@@ -306,43 +316,30 @@ describe("assertMandatoryContext (uniform preflight)", () => {
 });
 
 describe("evidence packet", () => {
-  it("verifies a sealed packet by manifest and digest, not by what its diff looks like (INV-146)", () => {
+  it.each([
+    ["ordinary", undefined],
+    [
+      "credential-shaped",
+      `diff --git a/t.ts b/t.ts\n+expect(auth).toBe("Bearer ${"f".repeat(32)}");\n`,
+    ],
+  ] as const)("returns the exact %s sealed diff and rejects tampering (INV-146)", (_kind, diff) => {
     const dir = join(tmp(), "packet");
-    const fixture = `+expect(auth).toBe("Bearer ${"f".repeat(32)}");\n`;
-    const ids = {
-      baseSha: "a".repeat(40),
-      candidateSha: "b".repeat(40),
-      candidateTree: "c".repeat(40),
-    };
-    const manifestSha256 = writeSealedPacket(dir, {
-      ...ids,
-      diff: `diff --git a/t.ts b/t.ts\n${fixture}`,
-    });
+    const baseSha = "a".repeat(40);
+    const candidateSha = "b".repeat(40);
+    const candidateTree = "c".repeat(40);
+    const ids = { baseSha, candidateSha, candidateTree };
+    const manifestSha256 = writeSealedPacket(dir, diff ? { ...ids, diff } : ids);
     expect(
       verifySealedEvidencePacket({
         evidenceDir: dir,
         ...ids,
         expectedManifestSha256: manifestSha256,
       }),
-    ).toMatchObject({ manifestSha256 });
-  });
-
-  it("verifies one sealed manifest/FREEZE contract and rejects a tampered packet", () => {
-    const dir = join(tmp(), "packet");
-    const baseSha = "a".repeat(40);
-    const candidateSha = "b".repeat(40);
-    const candidateTree = "c".repeat(40);
-    const manifestSha256 = writeSealedPacket(dir, { baseSha, candidateSha, candidateTree });
-
-    expect(
-      verifySealedEvidencePacket({
-        evidenceDir: dir,
-        candidateSha,
-        candidateTree,
-        expectedManifestSha256: manifestSha256,
-      }),
-    ).toMatchObject({ baseSha, candidateSha, candidateTree, manifestSha256 });
-
+    ).toMatchObject({
+      ...ids,
+      manifestSha256,
+      diff: diff ?? "diff --git a/a b/a\n",
+    });
     writeFileSync(join(dir, "TESTS.txt"), "tampered\n");
     expect(() =>
       verifySealedEvidencePacket({ evidenceDir: dir, candidateSha, candidateTree }),
@@ -408,6 +405,11 @@ describe("evidence packet", () => {
 
     const hash = "e".repeat(64);
     expect(validatePacketManifest(`${hash}  ..\/escape\n`, [])).toMatchObject({ ok: false });
+    const badPath = validatePacketManifest(`${hash}  ../escape\n`, [
+      { path: "../escape", sha256: hash },
+    ]);
+    expect(badPath.ok).toBe(false);
+    expect(badPath.reasons).toContain("invalid manifest path '../escape'");
 
     const stale = join(tmp(), "stale-packet");
     writeSealedPacket(stale, {
@@ -426,11 +428,15 @@ describe("evidence packet", () => {
     ).toThrow(/FREEZE\.json base SHA must be exactly 40/);
   });
 
-  it("writes mandatory files and preflight passes", () => {
+  it("requires the generated diff summary for a complete packet", () => {
     const dir = join(tmp(), ".adversarial-review");
     writeEvidencePacket(dir, { userIntent: "do X", diff: "diff --git a b\n" });
     expect(preflightEvidence(dir).ok).toBe(true);
     expect(readFileSync(join(dir, "DIFF_SUMMARY.md"), "utf8")).toContain("Digest: sha256:");
+    rmSync(join(dir, "DIFF_SUMMARY.md"));
+    const pf = preflightEvidence(dir);
+    expect(pf.ok).toBe(false);
+    expect(pf.missing).toContain("DIFF_SUMMARY.md");
   });
 
   it("preflight fails closed when a mandatory file is missing", () => {
@@ -438,15 +444,6 @@ describe("evidence packet", () => {
     const pf = preflightEvidence(dir);
     expect(pf.ok).toBe(false);
     expect(pf.missing).toContain("USER_INTENT.md");
-  });
-
-  it("treats generated diff summary as mandatory evidence", () => {
-    const dir = join(tmp(), ".adversarial-review");
-    writeEvidencePacket(dir, { userIntent: "do X", diff: "diff --git a b\n" });
-    rmSync(join(dir, "DIFF_SUMMARY.md"));
-    const pf = preflightEvidence(dir);
-    expect(pf.ok).toBe(false);
-    expect(pf.missing).toContain("DIFF_SUMMARY.md");
   });
 
   it("persists credential-shaped diff, prose and path evidence exactly (INV-146)", () => {
@@ -466,29 +463,26 @@ describe("evidence packet", () => {
     });
     expect(readFileSync(join(dir, "DIFF.patch"), "utf8")).toBe(diff);
     expect(readFileSync(join(dir, "DIFF_SHA256.txt"), "utf8")).toBe(`sha256:${digest(diff)}\n`);
-    for (const file of [
-      "USER_INTENT.md",
-      "FORBIDDEN_FINDINGS.md",
-      "PLAN_ACCEPTED.md",
-      "TESTS.txt",
-      "DECIDED_TRADEOFFS.md",
-      "RUNTIME.md",
-    ]) {
-      const text = readFileSync(join(dir, file), "utf8");
-      expect(text, file).toContain(fakeKey);
-      expect(text, file).not.toContain("[redacted]");
-    }
+    for (const [file, body] of [
+      ["USER_INTENT.md", `Use ${fakeKey} in the repro`],
+      ["FORBIDDEN_FINDINGS.md", `Do not ignore ${fakeKey}`],
+      ["PLAN_ACCEPTED.md", `## Plan\nCheck ${fakeKey}`],
+      ["TESTS.txt", `TOKEN=${fakeKey} pnpm test`],
+      ["DECIDED_TRADEOFFS.md", `Accepted ${fakeKey}`],
+      ["RUNTIME.md", `stdout ${fakeKey}`],
+    ] as const)
+      expect(readFileSync(join(dir, file), "utf8"), file).toBe(body + "\n");
     expect(JSON.parse(readFileSync(join(dir, "FILES_TO_READ_WHOLE.txt"), "utf8"))).toEqual(paths);
   });
 
-  it("reports raw patch stats in the redacted diff summary", () => {
+  it("reports UTF-8 patch bytes and lines in the diff summary", () => {
     const dir = join(tmp(), ".adversarial-review");
-    const diff = `diff --git a/config.example b/config.example\n@@ -1 +1 @@\n-OLD=1\n+TOKEN=example-value\n`;
+    const diff = `diff --git a/config.example b/config.example\n@@ -1 +1 @@\n-OLD=1\n+TOKEN=example-valüe\n`;
     writeEvidencePacket(dir, { userIntent: "do X", diff });
 
     const summary = readFileSync(join(dir, "DIFF_SUMMARY.md"), "utf8");
-    expect(summary).toContain(`- Patch bytes: ${Buffer.byteLength(diff, "utf8")}`);
-    expect(summary).toContain(`- Patch lines: ${diff.split(/\r?\n/).length}`);
+    expect(summary.split("\n")).toContain("- Patch bytes: 86");
+    expect(summary.split("\n")).toContain("- Patch lines: 5");
     expect(summary).toContain("config.example -> config.example");
   });
 
@@ -518,24 +512,16 @@ describe("atlas walker symlink safety", () => {
     const outside = reapMk(join(tmpdir(), "claudexor-atlas-outside-"));
     writeFileSync(join(outside, "secret.txt"), "outside\n");
     symlinkSync(outside, join(dir, "escape"));
-    const { buildScopeAtlas } = await import("./atlas.js");
     const atlas = await buildScopeAtlas(dir);
     const paths = atlas.atlas.map((e) => e.path);
     expect(paths).toContain("real.txt");
     expect(paths.some((p) => p.includes("secret.txt"))).toBe(false);
     expect(paths.some((p) => p.startsWith("loop/"))).toBe(false);
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(outside, { recursive: true, force: true });
   });
 });
 
 describe("atlas symlink containment (R33 gate finding)", () => {
   it("a TRACKED symlink pointing outside the tree is excluded, never read into the pack", async () => {
-    const { writeFileSync, symlinkSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { execFileSync } = await import("node:child_process");
-    const { buildScopeAtlas } = await import("./atlas.js");
     const outside = reapMk(join(tmpdir(), "cx-outside-"));
     writeFileSync(join(outside, "host-secret.txt"), "HOST SECRET CONTENT\n");
     const repo = reapMk(join(tmpdir(), "cx-symlink-"));
@@ -554,21 +540,22 @@ describe("atlas symlink containment (R33 gate finding)", () => {
     expect(leak?.reason).toBe("symlink target is unavailable within the allowed root");
     // The out-of-tree content never lands anywhere in the atlas result.
     expect(JSON.stringify(res).includes("HOST SECRET CONTENT")).toBe(false);
-    // The in-tree symlink still maps normally.
-    const alias = res.atlas.find((e) => e.path === "alias.txt");
-    expect(alias?.disposition === "excluded" ? (alias?.reason ?? "") : "").not.toContain("outside");
-    // In-tree credential-named files and links to them are ordinary project files.
-    expect(res.atlas.find((e) => e.path === ".env")?.disposition).toBe("full");
-    expect(res.atlas.find((e) => e.path === "env-alias")?.disposition).not.toBe("excluded");
+    for (const [path, content] of [
+      ["alias.txt", "in-tree content\n"],
+      [".env", "SECRET=1\n"],
+      ["env-alias", "SECRET=1\n"],
+    ] as const) {
+      const hash = `sha256:${digest(content)}`;
+      expect(res.atlas).toContainEqual(
+        expect.objectContaining({ path, hash, disposition: "full" }),
+      );
+      expect(res.included).toContainEqual({ path, hash });
+    }
   });
 });
 
 describe("atlas fallback-walker symlink containment", () => {
   it("a NON-git tree with an out-of-tree symlink never maps it; in-tree symlinks map", async () => {
-    const { writeFileSync, symlinkSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { buildScopeAtlas } = await import("./atlas.js");
     const outside = reapMk(join(tmpdir(), "cx-w-outside-"));
     writeFileSync(join(outside, "secret.txt"), "WALKER SECRET\n");
     const root = reapMk(join(tmpdir(), "cx-w-root-")); // NOT a git repo -> fallback walker
@@ -578,7 +565,9 @@ describe("atlas fallback-walker symlink containment", () => {
     const res = await buildScopeAtlas(root);
     const paths = res.atlas.map((e) => e.path);
     expect(paths).not.toContain("leak.txt"); // walker never surfaced it
-    expect(paths).toContain("alias.txt"); // in-tree symlink maps
+    const file = { path: "alias.txt", hash: `sha256:${digest("content\n")}` };
+    expect(res.atlas).toContainEqual(expect.objectContaining({ ...file, disposition: "full" }));
+    expect(res.included).toContainEqual(file);
     expect(JSON.stringify(res).includes("WALKER SECRET")).toBe(false);
   });
 });

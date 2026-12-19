@@ -1,18 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ControlRunStartRequest,
   ControlThreadTurnRequest,
-  RecordedControlRunStartRequest,
   SCHEMA_VERSION,
   Thread,
 } from "@claudexor/schema";
-import { resolveContinuationBody } from "./run-continuation-start.js";
-import { handleRunRetryRoute, type RunRetryRouteContext } from "./run-retry-routes.js";
-import type { DaemonRunRecord } from "./daemon-server.js";
 import { normalizeRunStart } from "./run-start.js";
 import { handleThreadTurnCreate, type ThreadTurnRouteCtx } from "./thread-turn-routes.js";
 
@@ -148,93 +144,6 @@ describe("a strict thread turn names its own route before sticky defaults", () =
   });
 });
 
-const predecessorDaemon = (params: Record<string, unknown>) => ({
-  async list() {
-    return [{ id: "job-a", runId: "run-a", state: "failed", params }];
-  },
-});
-
-describe("continueFrom inherits the captured lifetime", () => {
-  it("a bare {continueFrom} body inherits the predecessor's value", async () => {
-    const resolved = RecordedControlRunStartRequest.parse(
-      await resolveContinuationBody(predecessorDaemon({ promptCacheTtl: "1h", mode: "agent" }), {
-        continueFrom: "run-a",
-      }),
-    );
-    expect(resolved).toMatchObject({ continueFrom: "run-a", promptCacheTtl: "1h" });
-  });
-
-  it("an explicit value in the continuation body wins", async () => {
-    const resolved = await resolveContinuationBody(predecessorDaemon({ promptCacheTtl: "1h" }), {
-      continueFrom: "run-a",
-      promptCacheTtl: "5m",
-    });
-    expect(resolved).toMatchObject({ promptCacheTtl: "5m" });
-  });
-
-  it("a Default predecessor leaves the continuation on Default", async () => {
-    const resolved = await resolveContinuationBody(predecessorDaemon({ mode: "agent" }), {
-      continueFrom: "run-a",
-    });
-    expect(resolved).not.toHaveProperty("promptCacheTtl");
-  });
-});
-
-function retryFixture(frozen: "5m" | "1h" | null, recorded: Record<string, unknown>) {
-  const root = mkdtempSync(join(tmpdir(), "retry-prompt-cache-"));
-  roots.push(root);
-  mkdirSync(join(root, "context"));
-  writeFileSync(
-    join(root, "context", "task.yaml"),
-    [
-      "schema_version: 2",
-      "task_id: task-source",
-      "created_at: 2026-10-21T00:00:00.000Z",
-      "repo:",
-      `  root: ${JSON.stringify(root)}`,
-      "  base_ref: HEAD",
-      "mode:",
-      "  kind: agent",
-      "user_intent:",
-      "  raw: work",
-      ...(frozen ? [`prompt_cache_ttl: ${frozen}`] : []),
-      "tests:",
-      "  commands: []",
-      "",
-    ].join("\n"),
-  );
-  const source = {
-    id: "source-job",
-    runId: "source",
-    runDir: root,
-    state: "succeeded",
-    params: {
-      prompt: "work",
-      mode: "agent",
-      scope: { kind: "project", root },
-      execution: { isolation: "envelope" },
-      ...recorded,
-    },
-  } as DaemonRunRecord;
-  const enqueue = vi.fn(async (_params: unknown) => ({ id: "retry-job" }));
-  const ctx = {
-    daemon: {
-      enqueue,
-      findAccepted: vi.fn(async () => null),
-    } as unknown as RunRetryRouteContext["daemon"],
-    findRun: async () => source,
-    waitForRunStart: async () => ({ id: "retry-job", runId: "retry", state: "running" }),
-    serializeThreadMutation: async (_id, work) => work(),
-    json: vi.fn(),
-    requestError: (_res, error) => {
-      throw error;
-    },
-    services: { preflightRunRequirements: vi.fn(async () => {}) },
-  } as RunRetryRouteContext;
-  const req = { headers: { "idempotency-key": "exact-retry" } } as unknown as IncomingMessage;
-  return { ctx, req, enqueue };
-}
-
 const strictRoute = {
   harnesses: ["worker"],
   primaryHarness: "worker",
@@ -255,32 +164,5 @@ describe("explicit strict model wire controls", () => {
     expect(() =>
       parse({ prompt: "work", mode: "ask", ...strictRoute, models: { worker: "decoy" } }),
     ).toThrow("strictModel requires one explicit harness and one explicit model");
-  });
-
-  it("retains strict opt-in through Exact Retry", async () => {
-    const f = retryFixture(null, strictRoute);
-    await handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse);
-    expect(f.enqueue.mock.calls[0]?.[0]).toMatchObject({ ...strictRoute, retryOf: "source" });
-  });
-});
-
-describe("Exact Retry keeps the captured lifetime", () => {
-  it.each([
-    ["recorded explicit value", "1h", { promptCacheTtl: "1h" }, "1h"],
-    ["frozen value of a request that omitted it", "1h", {}, "1h"],
-    ["explicit recorded value over the frozen one", "1h", { promptCacheTtl: "5m" }, "5m"],
-  ] as const)("replays the %s", async (_label, frozen, recorded, expected) => {
-    const f = retryFixture(frozen, recorded);
-    await handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse);
-    expect(f.enqueue.mock.calls[0]?.[0]).toMatchObject({
-      promptCacheTtl: expected,
-      retryOf: "source",
-    });
-  });
-
-  it("a Default source retries on Default", async () => {
-    const f = retryFixture(null, {});
-    await handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse);
-    expect(f.enqueue.mock.calls[0]?.[0]).not.toHaveProperty("promptCacheTtl");
   });
 });

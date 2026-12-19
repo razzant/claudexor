@@ -243,10 +243,7 @@ interface KilledUpload {
   done: { receivedBytes: number; sha256: string } | undefined;
 }
 
-function driveKill(mode: "mid" | "done"): {
-  result: Promise<KilledUpload>;
-  child: ChildProcess;
-} {
+function driveKill(mode: "mid" | "done"): Promise<KilledUpload> {
   const parent = freshRoot("cx-upload-kill-");
   const daemonDir = join(parent, "daemon");
   const script = join(parent, "child.mjs");
@@ -264,8 +261,7 @@ function driveKill(mode: "mid" | "done"): {
   child.stderr!.on("data", (chunk: string) => {
     stderr += chunk;
   });
-  const result = new Promise<KilledUpload>((resolve, reject) => {
-    const fail = (error: Error) => reject(error);
+  return new Promise<KilledUpload>((resolve, reject) => {
     child.stdout!.on("data", (chunk: string) => {
       buffered += chunk;
       const lines = buffered.split("\n");
@@ -283,16 +279,15 @@ function driveKill(mode: "mid" | "done"): {
     });
     child.once("exit", (code, signal) => {
       if (signal === "SIGKILL" && uploadId) resolve({ uploadId, daemonDir, done });
-      else fail(new Error(`child exited early (code ${code}, signal ${signal}): ${stderr}`));
+      else reject(new Error(`child exited early (code ${code}, signal ${signal}): ${stderr}`));
     });
   });
-  return { result, child };
 }
 
 describeStore("an interrupted upload restarts from byte zero", () => {
   it("kill during the PUT reopens the upload at byte zero", async () => {
     assertFreshStoreDist();
-    const killed = await driveKill("mid").result;
+    const killed = await driveKill("mid");
     const reopened = await resourceFixture(join(killed.daemonDir, ".."));
     fixtures.push(reopened);
     expect(reopened.resources.status(killed.uploadId)).toMatchObject({
@@ -303,7 +298,7 @@ describeStore("an interrupted upload restarts from byte zero", () => {
 
   it("kill after the finish receipt keeps the part and its hash", async () => {
     assertFreshStoreDist();
-    const killed = await driveKill("done").result;
+    const killed = await driveKill("done");
     expect(killed.done?.receivedBytes).toBe(8);
     const reopened = await resourceFixture(join(killed.daemonDir, ".."));
     fixtures.push(reopened);
@@ -410,7 +405,7 @@ async function until(label: string, predicate: () => boolean, timeoutMs: number)
 describe("libuv pool under blocked upload writes", () => {
   async function probe(kind: "four" | "pool"): Promise<void> {
     const pool = libuvPoolSize();
-    const slots = poolWriteSlots();
+    const slots = Math.max(1, pool - 2);
     const concurrency = kind === "four" ? 4 : pool;
     const held = await holdPoolWrites(concurrency);
     try {
@@ -465,13 +460,9 @@ describe("libuv pool under blocked upload writes", () => {
     }
   }
 
-  it("answers dns.lookup while four upload writes are held", async () => {
-    await probe("four");
-  });
-
-  it("answers dns.lookup while one upload write per pool thread is waiting", async () => {
-    await probe("pool");
-  });
+  // At libuv's default size these two loads use exactly the same four FIFOs.
+  const loads: Array<"four" | "pool"> = libuvPoolSize() === 4 ? ["pool"] : ["four", "pool"];
+  it.each(loads)("answers dns.lookup with blocked upload writes (%s)", probe);
 
   it.skipIf(!sqliteAvailable)(
     "cancels an upload waiting for a pool slot before any blocked write finishes",

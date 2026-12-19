@@ -17,12 +17,25 @@ const message = (text: string, extra: Record<string, unknown> = {}) => ({
  * invisible in all four harness suites at once.
  */
 describe("streamExpectationViolations", () => {
-  it("counts the typed final and reports it as the last message", () => {
-    const events = [message("narrating"), message("the answer", { final: true })];
-    expect(
-      streamExpectationViolations(events, { final_messages: 1, final_is_last_message: true }),
-    ).toEqual([]);
-  });
+  it.each([
+    {
+      events: [message("narrating"), message("the answer", { final: true })],
+      count: 1,
+      last: true,
+      wrong: 0,
+    },
+    { events: [message("part one"), message("part two")], count: 0, last: false, wrong: 1 },
+  ])(
+    "checks a stream with $count final messages and final_is_last_message=$last",
+    ({ events, count, last, wrong }) => {
+      expect(
+        streamExpectationViolations(events, { final_messages: count, final_is_last_message: last }),
+      ).toEqual([]);
+      expect(
+        streamExpectationViolations(events, { final_messages: wrong, final_is_last_message: last }),
+      ).toEqual([`final_messages: expected ${wrong}, got ${count}`]);
+    },
+  );
 
   it("a display delta AFTER the final means the final was not the last word", () => {
     // Counts alone cannot see this: one final, one delta, both as declared —
@@ -39,13 +52,6 @@ describe("streamExpectationViolations", () => {
         final_is_last_message: true,
       }),
     ).toEqual(["final_is_last_message: expected true, got false"]);
-  });
-
-  it("a markerless stream honestly declares no final", () => {
-    const events = [message("part one"), message("part two")];
-    expect(
-      streamExpectationViolations(events, { final_messages: 0, final_is_last_message: false }),
-    ).toEqual([]);
   });
 
   it("started_events pins the run-level start count exactly", () => {

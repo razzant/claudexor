@@ -34,28 +34,6 @@ function req(overrides: Partial<ContinuityRequest>): ContinuityRequest {
 }
 
 describe("continuity checkpoint math (INV-137)", () => {
-  it("a thread's first turn is fresh — no packet, no delta", () => {
-    const r = buildContinuation(req({ priorTurns: [] }));
-    expect(r.disclosure.kind).toBe("fresh");
-    expect(r.disclosure.packetTurns).toBe(0);
-    expect(r.packetMarkdown).toBeNull();
-  });
-
-  it("in-lane native resume with checkpoint == head-1 gets NO packet", () => {
-    // priorTurns excludes the current turn; its last entry IS head-1.
-    const prior = [turn("t1", "one"), turn("t2", "two")];
-    const r = buildContinuation(
-      req({
-        priorTurns: prior,
-        laneCheckpointTurnId: "t2",
-        nativeResumeAvailable: true,
-      }),
-    );
-    expect(r.disclosure.kind).toBe("native_resume");
-    expect(r.disclosure.packetTurns).toBe(0);
-    expect(r.packetMarkdown).toBeNull();
-  });
-
   it("a gap (checkpoint older than head) carries only the delta as a packet", () => {
     const prior = [turn("t1", "one"), turn("t2", "two"), turn("t3", "three")];
     const r = buildContinuation(
@@ -71,17 +49,6 @@ describe("continuity checkpoint math (INV-137)", () => {
     expect(r.packetMarkdown).toContain("two");
     expect(r.packetMarkdown).toContain("three");
     expect(r.packetMarkdown).not.toContain("### Turn 1\n\n**User asked:**\n\none");
-  });
-
-  it("a lane that never ran (no checkpoint, no native resume) carries the whole prior conversation", () => {
-    const prior = [turn("t1", "one"), turn("t2", "two")];
-    const r = buildContinuation(
-      req({ priorTurns: prior, laneCheckpointTurnId: null, nativeResumeAvailable: false }),
-    );
-    expect(r.disclosure.kind).toBe("packet");
-    expect(r.disclosure.packetTurns).toBe(2);
-    expect(r.packetMarkdown).toContain("one");
-    expect(r.packetMarkdown).toContain("two");
   });
 
   it("without a reachable native session the stale checkpoint is ignored — full packet", () => {
@@ -130,22 +97,6 @@ describe("continuity checkpoint math (INV-137)", () => {
 });
 
 describe("continuity packet budget + fallback (INV-137)", () => {
-  it("collapses older turns to one-liners past the total budget and marks summarized", () => {
-    // Each turn ~10 KiB verbatim; 6 turns blow the 24 KiB budget.
-    const big = "x".repeat(6 * 1024);
-    const prior = Array.from({ length: 6 }, (_, i) => turn(`t${i + 1}`, `prompt ${i + 1}`, big));
-    const r = buildContinuation(
-      req({ priorTurns: prior, laneCheckpointTurnId: null, nativeResumeAvailable: false }),
-    );
-    expect(r.disclosure.kind).toBe("packet");
-    expect(r.disclosure.packetTurns).toBe(6);
-    expect(r.disclosure.summarized).toBe(true);
-    expect(r.packetMarkdown).toContain("condensed");
-    // The oldest turn is a one-liner (prompt truncated), the newest verbatim.
-    expect(r.packetMarkdown).toMatch(/- Turn 1 — user: prompt 1/);
-    expect(Buffer.byteLength(r.packetMarkdown ?? "", "utf8")).toBeGreaterThan(0);
-  });
-
   it("bounds a long thread's one-line entries, keeping the newest and naming the omitted oldest", () => {
     const line = "q".repeat(200);
     const prior = Array.from({ length: 120 }, (_, i) =>
@@ -185,21 +136,12 @@ describe("continuity packet budget + fallback (INV-137)", () => {
     const r = buildContinuation(
       req({ priorTurns: prior, laneCheckpointTurnId: null, nativeResumeAvailable: false }),
     );
-    expect(r.disclosure.summarized).toBe(false);
-    expect(r.packetMarkdown).toContain("**User asked:**");
-    expect(r.packetMarkdown).not.toContain("condensed");
-  });
-
-  it("bounds a single oversized turn's verbatim content", () => {
-    const huge = "y".repeat(TOTAL_BUDGET_BYTES * 2);
-    const r = buildContinuation(
-      req({
-        priorTurns: [turn("t1", "big", huge)],
-        laneCheckpointTurnId: null,
-        nativeResumeAvailable: false,
-      }),
+    expect(r.disclosure).toMatchObject({ kind: "packet", packetTurns: 2, summarized: false });
+    expect(r.packetMarkdown).toContain(
+      "### Turn 1\n\n**User asked:**\n\none\n\n**The assistant answered:**\n\nshort a\n\n" +
+        "### Turn 2\n\n**User asked:**\n\ntwo\n\n**The assistant answered:**\n\nshort b\n",
     );
-    expect(r.packetMarkdown).toContain("[truncated]");
+    expect(r.packetMarkdown).not.toContain("condensed");
   });
 
   it("appends the active plan pointer and workspace anchor sections", () => {
@@ -223,7 +165,7 @@ describe("continuity packet budget + fallback (INV-137)", () => {
 });
 
 describe("workspace anchor observations (INV-137)", () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => vi.restoreAllMocks(), 0);
 
   it.each([
     { head: null, status: null, dirtyCount: null },
@@ -257,51 +199,43 @@ describe("workspace anchor observations (INV-137)", () => {
     if (dirtyCount === null) expect(result.packetMarkdown).not.toContain("0 file(s)");
   });
 
-  it("unknown anchor facts do not change fresh or native-resume selection", () => {
-    const anchor = { headSha: null, dirtyCount: null };
-    const fresh = buildContinuation(req({ anchor }));
-    expect(fresh.disclosure.kind).toBe("fresh");
-    expect(fresh.packetMarkdown).toBeNull();
-    const native = buildContinuation(
-      req({
-        priorTurns: [turn("t1", "one")],
-        laneCheckpointTurnId: "t1",
-        nativeResumeAvailable: true,
-        anchor,
-      }),
-    );
-    expect(native.disclosure.kind).toBe("native_resume");
-    expect(native.packetMarkdown).toBeNull();
-  });
+  it.each([
+    {
+      label: "absent",
+      anchor: null,
+      priorTurns: [turn("t1", "one"), turn("t2", "two")],
+      checkpoint: "t2",
+    },
+    {
+      label: "unknown",
+      anchor: { headSha: null, dirtyCount: null },
+      priorTurns: [turn("t1", "one")],
+      checkpoint: "t1",
+    },
+  ])(
+    "keeps fresh and current native turns packet-free with an $label anchor",
+    ({ anchor, priorTurns, checkpoint }) => {
+      const fresh = buildContinuation(req({ anchor }));
+      expect(fresh.disclosure).toMatchObject({ kind: "fresh", packetTurns: 0 });
+      expect(fresh.packetMarkdown).toBeNull();
+      const native = buildContinuation(
+        req({
+          priorTurns,
+          laneCheckpointTurnId: checkpoint,
+          nativeResumeAvailable: true,
+          anchor,
+        }),
+      );
+      expect(native.disclosure).toMatchObject({ kind: "native_resume", packetTurns: 0 });
+      expect(native.packetMarkdown).toBeNull();
+    },
+  );
 });
 
 describe("continuity summary plan + injection (INV-137, V9c)", () => {
   const big = "x".repeat(6 * 1024);
   const collapsing = (): ContinuityTurn[] =>
     Array.from({ length: 6 }, (_, i) => turn(`t${i + 1}`, `prompt ${i + 1}`, big));
-
-  it("planContinuation exposes the collapse boundary + collapsed prefix", () => {
-    const plan = planContinuation(
-      req({ priorTurns: collapsing(), laneCheckpointTurnId: null, nativeResumeAvailable: false }),
-    );
-    expect(plan.kind).toBe("packet");
-    expect(plan.delta).toHaveLength(6);
-    expect(plan.collapsedPrefix.length).toBeGreaterThan(0);
-    // The boundary is the LAST collapsed turn's id — the summary cache key.
-    expect(plan.summaryUpToTurnId).toBe(plan.collapsedPrefix[plan.collapsedPrefix.length - 1].id);
-  });
-
-  it("planContinuation reports no boundary when nothing collapses", () => {
-    const plan = planContinuation(
-      req({
-        priorTurns: [turn("t1", "one", "short"), turn("t2", "two", "short")],
-        laneCheckpointTurnId: null,
-        nativeResumeAvailable: false,
-      }),
-    );
-    expect(plan.summaryUpToTurnId).toBeNull();
-    expect(plan.collapsedPrefix).toHaveLength(0);
-  });
 
   it("planContinuation matches the boundary buildContinuation actually renders", () => {
     const request = req({
@@ -310,12 +244,23 @@ describe("continuity summary plan + injection (INV-137, V9c)", () => {
       nativeResumeAvailable: false,
     });
     const plan = planContinuation(request);
-    // The mechanical packet collapses EXACTLY the planned prefix as one-liners.
+    // Only five answers at the 4 KiB verbatim allowance fit in 24 KiB with their headings.
+    expect(plan.kind).toBe("packet");
+    expect(plan.delta.map((t) => t.id)).toEqual(["t1", "t2", "t3", "t4", "t5", "t6"]);
+    expect(plan.collapsedPrefix.map((t) => t.id)).toEqual(["t1"]);
+    expect(plan.summaryUpToTurnId).toBe("t1");
     const mech = buildContinuation(request);
-    expect(mech.disclosure.summarized).toBe(true);
-    for (const t of plan.collapsedPrefix) {
-      expect(mech.packetMarkdown).toContain(`user: ${t.prompt}`);
-    }
+    expect(mech.disclosure).toMatchObject({ kind: "packet", packetTurns: 6, summarized: true });
+    expect(mech.packetMarkdown).toContain("condensed");
+    expect(mech.packetMarkdown?.match(/^- Turn \d+ — user: prompt \d+|^### Turn \d+$/gm)).toEqual([
+      "- Turn 1 — user: prompt 1",
+      "### Turn 2",
+      "### Turn 3",
+      "### Turn 4",
+      "### Turn 5",
+      "### Turn 6",
+    ]);
+    expect(mech.packetMarkdown).toContain("### Turn 6\n\n**User asked:**\n\nprompt 6\n");
   });
 
   it("a cached summary matching the boundary REPLACES the one-liner collapse", () => {
@@ -366,6 +311,9 @@ describe("continuity summary plan + injection (INV-137, V9c)", () => {
       laneCheckpointTurnId: null,
       nativeResumeAvailable: false,
     });
+    const plan = planContinuation(request);
+    expect(plan.summaryUpToTurnId).toBeNull();
+    expect(plan.collapsedPrefix).toEqual([]);
     const r = buildContinuation({
       ...request,
       cachedSummary: { upToTurnId: "t1", text: "should not appear" },
@@ -450,6 +398,10 @@ describe("#405 a turn without a final answer, past the output allowance", () => 
     );
     expect(named).not.toContain("ANSWER-END");
     expect(packetOf([turn("t1", "q", answer)])).toContain("z\n…[truncated]\n");
+    const huge = "y".repeat(TOTAL_BUDGET_BYTES * 2);
+    expect(packetOf([turn("t1", "big", huge)])).toContain(
+      `\n\n${"y".repeat(4096)}\n…[truncated]\n`,
+    );
   });
 
   it("a collapsed entry keeps the end of its output, not the retained file's preamble, and names the file", () => {
@@ -583,7 +535,9 @@ describe("the inline copy a prompt carries beside a summary stays bounded (raw A
     const listed = inline.split("\n").filter((l) => l.startsWith("- Turn "));
     expect(listed.length).toBeGreaterThan(0);
     for (const line of listed) expect(line).toContain("assistant (ended without a final answer)");
-    expect(lineOf(inline, last! + 2)).toBe(lineOf(r.packetMarkdown ?? "", last! + 2));
+    const next = last! + 2;
+    expect(listed[0]).toContain(`- Turn ${next} — user: ${next} q`);
+    expect(listed[0]).toBe(lineOf(r.packetMarkdown ?? "", next));
   });
 
   it("cuts an oversized cached summary inline and keeps it whole in THREAD.md", () => {
@@ -600,6 +554,8 @@ describe("the inline copy a prompt carries beside a summary stays bounded (raw A
 
   it("matches THREAD.md when no inline trimming is needed, and is absent with no packet", () => {
     const fallback = buildContinuation(req({ priorTurns: thread(8, () => true) }));
+    expect(fallback.inlineMarkdown).toContain("### Turn 1\n\n**User asked:**\n\n1 q");
+    expect(fallback.inlineMarkdown).toContain("### Turn 8\n\n**User asked:**\n\n8 q");
     expect(fallback.inlineMarkdown).toBe(fallback.packetMarkdown);
     expect(buildContinuation(req({})).inlineMarkdown).toBeNull();
   });

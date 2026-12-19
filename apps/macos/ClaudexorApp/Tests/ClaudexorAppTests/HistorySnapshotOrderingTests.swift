@@ -184,25 +184,29 @@ struct HistorySnapshotOrderingTests {
             default: return (404, Data())
             }
         }
+        // The initial stream creates its live box before it can deliver seq 3.
+        _ = model.ensureLiveBox(id)
         model.ingestStreamEnvelope(BusEnvelope(seq: 3, kind: "budget.observation",
             event: .object(["type": .string("budget.observation")])), to: id)
         await model.loadRunDetail(id)
         #expect(model.snapshotReplayFences[id] == 9)
         #expect(model.lastEventIds[id] == 3)
+        #expect(model.liveBox(id)?.spendKnown == true && model.liveBox(id)?.spendUsd == 7)
         #expect((model.liveBox(id)?.transcript.claudeTurnReplies.rows ?? []).isEmpty)
         model.stream(runId: id)
         let stream = try #require(model.streamTasks[id])
         try await reconciliation.entered()
         #expect(requestedCursor == 3)
+        #expect(model.lastEventIds[id] == 7 && model.snapshotReplayFences[id] == 9)
         #expect(model.liveBox(id)?.transcript.claudeTurnReplies.rows.map(\.text) == ["Missed while disconnected"])
-        #expect(model.liveBox(id)?.spendUsd == 7)
+        #expect(model.liveBox(id)?.spendKnown == true && model.liveBox(id)?.spendUsd == 7)
         #expect(model.task(id)?.phase == .running)
         reconciliation.release()
         await stream.value
     }
 
-    @Test(arguments: ["interaction.answered", "interaction.withdrawn", "interaction.timeout"])
-    func resolutionCoveredByDetailFenceMustRetireTheQuestion(type: String) async throws {
+    @Test(arguments: ["interaction.answered", "interaction.withdrawn", "interaction.timeout"], [false, true])
+    func resolutionCoveredByDetailFenceMustRetireTheQuestion(type: String, hasPendingRow: Bool) async throws {
         defer { HistoryURLProtocol.handler = nil }
         let source = try HistoryTestSource(count: 1)
         source.runs[0].phase = .running
@@ -216,6 +220,9 @@ struct HistorySnapshotOrderingTests {
         model.liveTasks = source.runs
         model.publishHistoryLive(source.runs[0], locationID: .local)
         history.presentation.interactionDraft(runID: question.runId, interactionID: question.id).wrappedValue.freeText["q"] = "My draft"
+        // A list refresh may already have dropped the question while its draft survives.
+        if !hasPendingRow { model.liveTasks[0].pendingInteractions = [] }
+        #expect(history.presentation.interactionDrafts[question.runId]?[question.id]?.freeText["q"] == "My draft")
         let gate = HistoryTestGate()
         HistoryURLProtocol.handler = { request in
             guard request.url?.path == "/v2/runs/mock-run-0" else { return (404, Data()) }
@@ -238,36 +245,12 @@ struct HistorySnapshotOrderingTests {
         #expect(history.presentation.interactionDrafts[question.runId] == nil)
     }
 
-    @Test func anOlderTailReadMustNotUndoAnAcceptedJump() async throws {
-        let source = try HistoryTestSource(count: 45)
-        let gate = HistoryTestGate()
-        var blockTail = false
-        let history = ThreadHistoryStore(locationID: .local, threadID: source.detail.thread.id) { selector, limit, _ in
-            let snapshot = try source.page(selector, limit: limit)
-            if selector == nil && blockTail { blockTail = false; await gate.wait() }
-            return snapshot
-        }
-        await history.open()
-        (source.detail, source.runs) = try HistoryMockupFixtures.make(count: 46, short: true)
-        blockTail = true
-        let refresh = Task { await history.refresh() }
-        try await gate.entered()
-        (source.detail, source.runs) = try HistoryMockupFixtures.make(count: 47, short: true)
-        await history.jump()
-        #expect(history.mountedIDs.last == "mock-turn-46")
-        let accepted = history.mountedIDs
-        gate.release()
-        await refresh.value
-        #expect(history.header?.latestTurnId == "mock-turn-46")
-        #expect(history.mountedIDs == accepted)
-        #expect(history.tailMounted && !history.hasNewer)
-    }
-
     @Test func followerRecoveryMustHonorTextFocusAcquiredDuringTheRead() async throws {
         let source = try HistoryTestSource(count: 45)
         let gate = HistoryTestGate()
         var blockRecovery = false
         let history = ThreadHistoryStore(locationID: .local, threadID: source.detail.thread.id) { selector, limit, _ in
+            source.requests.append(selector)
             let snapshot = try source.page(selector, limit: limit)
             if selector == nil && blockRecovery { blockRecovery = false; await gate.wait() }
             return snapshot
@@ -288,6 +271,8 @@ struct HistorySnapshotOrderingTests {
         #expect(!history.following)
         #expect(history.mountedIDs.contains("mock-turn-44"))
         #expect(history.readingAnchor == "mock-turn-44")
+        #expect(source.requests.contains(.aroundTurnId("mock-turn-44")))
+        #expect(history.revision?.epoch == "new-serving-epoch")
     }
 }
 

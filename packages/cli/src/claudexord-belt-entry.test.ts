@@ -29,6 +29,7 @@ describe("claudexord belt self-entry", () => {
     expect(isBeltServeInvocation([])).toBe(false);
     expect(isBeltServeInvocation(["mcp", "serve"])).toBe(false);
     expect(isBeltServeInvocation(["--probe", "mcp", "serve-belt"])).toBe(false);
+    expect(isBeltServeInvocation(["mcp", "serve-belt", "extra"])).toBe(false);
   });
 
   it("reserves every setup shape for the shared attach owner and never starts the daemon", async () => {

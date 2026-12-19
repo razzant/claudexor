@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { PassThrough } from "node:stream";
+import { receiveThreadItem } from "./test-support/thread-export.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   EngineStore,
@@ -168,20 +168,19 @@ async function fixture() {
   return { root, graph, service, thread, lanes, seed };
 }
 
-async function receive(
-  service: Awaited<ReturnType<typeof fixture>>["service"],
-  threadId: string,
-  exportId: string,
-  itemId: string,
+async function nativeBytes(
+  f: Awaited<ReturnType<typeof fixture>>,
+  manifest: Awaited<ReturnType<typeof f.service.threadExportManifest>>,
+  rel: string,
 ) {
-  const chunks: Buffer[] = [];
-  const headers: Record<string, unknown> = {};
-  const res = Object.assign(new PassThrough(), {
-    writeHead: (_status: number, values: Record<string, unknown>) => Object.assign(headers, values),
-  });
-  res.on("data", (chunk: Buffer) => chunks.push(chunk));
-  await service.transferThreadExportItem(threadId, exportId, itemId, res as never);
-  return { bytes: Buffer.concat(chunks), etag: String(headers["ETag"]).replaceAll('"', "") };
+  const item = manifest.items.find((entry) => entry.path === `native/claude/default/${rel}`);
+  expect(item).toBeDefined();
+  return (await receiveThreadItem(f.service, f.thread.id, manifest.exportId, item!.itemId)).bytes;
+}
+
+function expectRecorded(file: Recording["files"][number], bytes: Buffer) {
+  expect(bytes.length).toBe(file.sizeBytes);
+  expect(createHash("sha256").update(bytes).digest("hex")).toBe(file.sha256);
 }
 
 async function storeRoot(): Promise<string> {
@@ -195,27 +194,24 @@ describe("a recorded Claude session", () => {
   it("publishes structure only: the checked-in fixture holds no recorded value", () => {
     if (process.env["CLAUDEXOR_TEST_REAL_CLAUDE_FIXTURE"]) return;
     const recorded = recording();
-    const strings = new Set<string>();
-    const visit = (value: unknown): void => {
-      if (typeof value === "string") strings.add(value);
-      else if (Array.isArray(value)) value.forEach(visit);
-      else if (value && typeof value === "object") Object.values(value).forEach(visit);
+    const spill = `projects/-fixture-cwd/${recorded.sessionId}/tool-results/spilled.txt`;
+    const visit = (value: unknown, key?: string): void => {
+      if (typeof value === "string") {
+        if (value === "x" || (key === "type" && /^[a-z][a-z0-9_-]{0,40}$/.test(value))) return;
+        if (key === "sessionId") expect(value).toBe(recorded.sessionId);
+        else if (key === "version") expect(value).toBe("2.1.316");
+        else if (key === "persistedOutputPath") expect(value).toBe(spill);
+        else expect.fail(`unexpected value in fixture field ${key}`);
+      } else if (Array.isArray(value)) value.forEach((v) => visit(v));
+      else if (value && typeof value === "object")
+        for (const [field, child] of Object.entries(value)) visit(child, field);
     };
     const transcript = recorded.files.find((file) => file.rel.endsWith(".jsonl"))!;
     for (const line of readFileSync(join(recorded.storeDir, transcript.rel), "utf8")
       .trim()
       .split("\n"))
       visit(JSON.parse(line));
-    const allowed = new Set([
-      "x",
-      "2.1.316",
-      recorded.sessionId,
-      `projects/-fixture-cwd/${recorded.sessionId}/tool-results/spilled.txt`,
-    ]);
-    // Only placeholders and short lowercase vendor discriminators.
-    expect(
-      [...strings].filter((text) => !allowed.has(text) && !/^[a-z][a-z0-9_-]{0,40}$/.test(text)),
-    ).toEqual([]);
+    expect(readFileSync(join(recorded.storeDir, spill), "utf8")).toBe("x\n");
   });
 
   it("declares the platform its provenance records, and nothing else", async () => {
@@ -258,15 +254,10 @@ describe("a recorded Claude session", () => {
         .map((item) => item.path.replace("native/claude/default/", ""))
         .sort(),
     ).toEqual(recorded.files.map((file) => file.rel).sort());
-    const transcript = manifest.items.find(
-      (item) => item.plane === "native" && item.path.endsWith(".jsonl"),
-    )!;
-    const held = await onPlatform(other, () =>
-      receive(f.service, f.thread.id, manifest.exportId, transcript.itemId),
-    );
-    expect(createHash("sha256").update(held.bytes).digest("hex")).toBe(
-      recorded.files.find((file) => file.rel.endsWith(".jsonl"))!.sha256,
-    );
+    for (const file of recorded.files) {
+      const bytes = await onPlatform(other, () => nativeBytes(f, manifest, file.rel));
+      expectRecorded(file, bytes);
+    }
   });
 
   it("exports byte-exact, qualifies, retires, and stays readable after its sources are gone", async ({
@@ -303,19 +294,23 @@ describe("a recorded Claude session", () => {
     const digests: { itemId: string; sha256: string; sizeBytes: number; plane: string }[] = [];
     for (const item of manifest.items) {
       if (item.kind !== "file") continue;
-      const { bytes, etag } = await receive(f.service, f.thread.id, manifest.exportId, item.itemId);
+      const { bytes, sha256 } = await receiveThreadItem(
+        f.service,
+        f.thread.id,
+        manifest.exportId,
+        item.itemId,
+      );
       received.set(item.path, bytes);
       digests.push({
         itemId: item.itemId,
-        sha256: etag,
+        sha256,
         sizeBytes: bytes.length,
         plane: item.plane,
       });
     }
     for (const file of recorded.files) {
       const bytes = received.get(`native/claude/default/${file.rel}`)!;
-      expect(bytes.length).toBe(file.sizeBytes);
-      expect(createHash("sha256").update(bytes).digest("hex")).toBe(file.sha256);
+      expectRecorded(file, bytes);
     }
 
     const receipt = await f.service.retireThread(f.thread.id, {
@@ -328,9 +323,12 @@ describe("a recorded Claude session", () => {
     expect(receipt.operation).toMatchObject({ outcome: "accepted" });
     expect(existsSync(f.lanes)).toBe(false);
     // Retirement never touches an account store: the vendor's own files remain.
-    expect(existsSync(join(store, recorded.files[0]!.rel))).toBe(true);
+    for (const file of recorded.files) {
+      const exported = received.get(`native/claude/default/${file.rel}`)!;
+      expect(readFileSync(join(store, file.rel)).equals(exported)).toBe(true);
+    }
 
-    // Offline: what was received reads with the store, lane and engine gone.
+    // Parse the received transcript without reopening the source files.
     rmSync(store, { recursive: true, force: true });
     const transcript = recorded.files.find((file) => file.rel.endsWith(".jsonl"))!;
     const lines = received
@@ -394,7 +392,7 @@ describe("what that recording does not prove stays a named gap", () => {
     f.seed(id);
     expect(await gaps(f)).toContain(rel(id));
     const manifest = await f.service.threadExportManifest(f.thread.id);
-    expect(manifest.items.map((item) => item.path)).toContain(`native/claude/default/${rel(id)}`);
+    expect((await nativeBytes(f, manifest, rel(id))).equals(Buffer.from("content\n"))).toBe(true);
   });
 
   it("a store file its own transcript names that the export does not carry", async () => {
@@ -447,41 +445,40 @@ describe("what that recording does not prove stays a named gap", () => {
       expect.objectContaining({ code: "native_session_missing", subject: id }),
     ]);
     // What remains is still carried byte-exact.
-    for (const rel of rels(id))
-      expect(manifest.items.map((item) => item.path)).toContain(`native/claude/default/${rel}`);
+    for (const rel of rels(id)) {
+      const expected = rel.endsWith(".jsonl") ? transcript(id) : "spilled\n";
+      expect((await nativeBytes(f, manifest, rel)).equals(Buffer.from(expected))).toBe(true);
+    }
   });
 
+  const invalid = "not UTF-8 JSON records";
   it.each([
-    [
-      "a row that is not JSON",
-      (ref: string) => `{"type":"user","version":"2.1.316","planFilePath":${JSON.stringify(ref)}`,
-    ],
+    ["a row that is not JSON", (): string => '{"type":"user","version":"2.1.316"', invalid],
     [
       "a row over the read bound",
-      (ref: string) =>
-        JSON.stringify({
-          type: "user",
-          version: "2.1.316",
-          planFilePath: ref,
-          pad: "x".repeat(9 << 20),
-        }),
+      (): string => JSON.stringify({ type: "user", version: "2.1.316", pad: "x".repeat(9 << 20) }),
+      "over 8388608 bytes",
     ],
-    ["a row that is not a record", () => "123"],
-  ])("%s after a valid row leaves qualification incomplete", async (_name, row) => {
-    const f = await fixture();
-    const id = SID();
-    const store = await storeRoot();
-    put(
-      join(store, "projects", "-w", `${id}.jsonl`),
-      `${transcript(id)}${row(join(store, "plans", "hidden.md"))}\n`,
-    );
-    f.seed(id);
-    const manifest = await f.service.threadExportManifest(f.thread.id);
-    expect(manifest.retirable).toBe(false);
-    expect(beyondPlatform(manifest)).toEqual([
-      expect.objectContaining({ code: "native_format_unqualified", subject: id }),
-    ]);
-  });
+    ["a row that is not a record", (): string => "123", invalid],
+  ] as const)(
+    "%s after a valid row leaves qualification incomplete",
+    async (_name, row, reason) => {
+      const f = await fixture();
+      const id = SID();
+      const store = await storeRoot();
+      put(join(store, "projects", "-w", `${id}.jsonl`), `${transcript(id)}${row()}\n`);
+      f.seed(id);
+      const manifest = await f.service.threadExportManifest(f.thread.id);
+      expect(manifest.retirable).toBe(false);
+      expect(beyondPlatform(manifest)).toEqual([
+        expect.objectContaining({
+          code: "native_format_unqualified",
+          subject: id,
+          message: expect.stringContaining(reason),
+        }),
+      ]);
+    },
+  );
 
   it("an account store that cannot be resolved, beside a complete copy", async () => {
     const f = await fixture();

@@ -7,11 +7,14 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { sha256 } from "@claudexor/util";
 import { DecisionRecord, makeOutcomeFacts, WorkProduct } from "@claudexor/schema";
 import {
   captureWorkingTreeTransient,
@@ -30,19 +33,11 @@ import {
   verifyAndDeliver,
 } from "./index.js";
 
-// The commit each publication scan passed, as the delivery received it.
-const scanned: string[] = [];
-vi.mock("./publication-gate.js", async (original) => {
-  const actual = await original<typeof import("./publication-gate.js")>();
-  return {
-    ...actual,
-    gatePublication: async (...args: Parameters<typeof actual.gatePublication>) => {
-      const gate = await actual.gatePublication(...args);
-      if (gate.ok) scanned.push(gate.commit);
-      return gate;
-    },
-  };
-});
+import * as publication from "./publication-gate.js";
+import * as scanner from "./publication-scan.js";
+
+const gate = vi.spyOn(publication, "gatePublication");
+const scan = vi.spyOn(scanner, "scanPublication");
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -151,13 +146,29 @@ describe("verifyAndDeliver of an object result (rev 14 A, C, D, G)", () => {
     const f = await fixture((tree) =>
       writeFileSync(join(tree, "a.txt"), lines(60, { 10: "candidate" })),
     );
+    const head = git(f.repo, ["rev-parse", "HEAD"]);
     writeFileSync(join(f.repo, "a.txt"), lines(60, { 10: "user" }));
+    for (const mode of ["commit", "apply"] as const) {
+      const conflict = await verifyAndDeliver(f.repo, f, { mode, owner: f.repo });
+      expect(conflict).toMatchObject({ applied: false, refused: true, treeMutated: false });
+      expect(conflict.refusal).toMatchObject({ code: "delivery_conflict", paths: ["a.txt"] });
+      expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe(lines(60, { 10: "user" }));
+    }
+
+    // Clean composition, unrelated local edit: only commit admission should refuse.
+    writeFileSync(join(f.repo, "a.txt"), lines(60));
+    writeFileSync(join(f.repo, "keep.txt"), "user keep\n");
     const dirty = await verifyAndDeliver(f.repo, f, { mode: "commit", owner: f.repo });
-    expect(dirty.applied).toBe(false);
-    const conflict = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.repo });
-    expect(conflict).toMatchObject({ applied: false, refused: true, treeMutated: false });
-    expect(conflict.refusal).toMatchObject({ code: "delivery_conflict", paths: ["a.txt"] });
-    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe(lines(60, { 10: "user" }));
+    expect(dirty).toMatchObject({
+      applied: false,
+      detail: expect.stringContaining("working tree is dirty"),
+      finalVerify: { attempted: true, applied_cleanly: true },
+    });
+    expect(dirty.commit).toBeUndefined();
+    expect(git(f.repo, ["rev-parse", "HEAD"])).toBe(head);
+    expect(git(f.repo, ["diff", "--cached", "--name-only"])).toBe("");
+    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe(lines(60));
+    expect(readFileSync(join(f.repo, "keep.txt"), "utf8")).toBe("user keep\n");
   });
 
   it("a dry-run check under core.splitIndex=true writes no shared index into the user's Git directory", async () => {
@@ -201,15 +212,25 @@ describe("verifyAndDeliver of an object result (rev 14 A, C, D, G)", () => {
     expect((await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.repo })).applied).toBe(
       true,
     );
+    const file = join(f.repo, "n.txt");
+    expect(readFileSync(file, "utf8")).toBe("n\n");
+    utimesSync(file, 946684800, 946684800);
+    const { ino, mtimeNs } = statSync(file, { bigint: true });
+    const unchanged = () => {
+      expect(readFileSync(file, "utf8")).toBe("n\n");
+      expect(statSync(file, { bigint: true })).toMatchObject({ ino, mtimeNs });
+    };
     expect(await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.repo })).toMatchObject({
       applied: true,
       alreadyApplied: true,
       treeMutated: false,
     });
+    unchanged();
     expect(await checkResultOnTarget(f.repo, f.result)).toMatchObject({
       ok: true,
       alreadyApplied: true,
     });
+    unchanged();
   });
 
   it("applies and reverts an unrendered result (no patch view) through the same entry (F14)", async () => {
@@ -247,6 +268,8 @@ describe("verifyAndDeliver of an object result (rev 14 A, C, D, G)", () => {
       refusal: { code: "pr_unrendered_result" },
     });
     expect(refused.publicationRefusal).toBeUndefined();
+    expect(gate).not.toHaveBeenCalled();
+    expect(scan).not.toHaveBeenCalled();
     expect(refused.detail).toContain("nothing was scanned or sent");
     expect(git(unrendered.repo, ["branch", "--list"])).toBe("* main");
   });
@@ -302,6 +325,12 @@ describe("verifyAndDeliver of an object result (rev 14 A, C, D, G)", () => {
     ] as const)("%s %j", async (mode, extra) => {
       const f = await empty();
       const before = f.state();
+      if (mode === "apply" && !("protectedApply" in extra)) {
+        const check = await checkResultOnTarget(f.repo, f.result);
+        expect(check).toMatchObject({ ok: false, code: 1 });
+        expect(check.stderr).toContain("empty result");
+        expect(f.state()).toEqual(before);
+      }
       const delivered = await verifyAndDeliver(f.repo, f, { mode, owner: f.repo, ...extra });
       expect(delivered).toMatchObject({ applied: false, refused: true, treeMutated: false });
       expect(delivered.detail).toContain("empty result");
@@ -319,13 +348,6 @@ describe("verifyAndDeliver of an object result (rev 14 A, C, D, G)", () => {
       const delivered = await verifyAndDeliver(f.repo, f, { mode: "apply", owner: f.repo });
       expect(delivered).toMatchObject({ applied: false, refused: true, treeMutated: false });
       expect(f.state()).toEqual(before);
-    });
-
-    it("the dry run answers the same, instead of a clean check apply then refuses", async () => {
-      const f = await empty();
-      const check = await checkResultOnTarget(f.repo, f.result);
-      expect(check).toMatchObject({ ok: false, code: 1 });
-      expect(check.stderr).toContain("empty result");
     });
   });
 
@@ -375,12 +397,14 @@ describe("a Git result's pr goes through the publication scanner (INV-146)", () 
     const before = f.local();
     const remoteBefore = f.refs();
     const saved = process.env.CLAUDEXOR_BETTERLEAKS_PATH;
+    const scannerConfigDir = mkdtempSync(join(tmpdir(), "cx-no-scanner-"));
+    dirs.push(scannerConfigDir);
     delete process.env.CLAUDEXOR_BETTERLEAKS_PATH;
     try {
       const res = await verifyAndDeliver(f.repo, f, {
         mode: "pr",
         owner: f.repo,
-        scannerConfigDir: mkdtempSync(join(tmpdir(), "cx-no-scanner-")),
+        scannerConfigDir,
       });
       expect(res).toMatchObject({ mode: "pr", applied: false, refused: true, treeMutated: false });
       expect(res.publicationRefusal?.code).toBe("publication_scan_unavailable");
@@ -426,7 +450,6 @@ describe("a Git result's pr goes through the publication scanner (INV-146)", () 
     chmodSync(join(home, ".local", "bin", "gh"), 0o755);
     const body = join(home, "body.md");
     writeFileSync(body, "the scanned body\n");
-    scanned.length = 0;
     const previous = process.env.HOME;
     process.env.HOME = home;
     let res: Awaited<ReturnType<typeof verifyAndDeliver>>;
@@ -449,7 +472,12 @@ describe("a Git result's pr goes through the publication scanner (INV-146)", () 
     ).trim();
     expect(pushed).toBe(res.commit);
     // The object pushed is the object the gate scanned, not a rebuilt twin.
-    expect(scanned).toEqual([pushed]);
+    expect(gate).toHaveBeenCalledOnce();
+    expect(scan.mock.calls.map(([{ logOpts }]) => logOpts.split(" ")[0])).toEqual([pushed]);
+    expect(gate.mock.settledResults[0]).toMatchObject({
+      type: "fulfilled",
+      value: { ok: true, commit: pushed },
+    });
     const gh = JSON.parse(readFileSync(join(home, "gh-record.json"), "utf8")) as {
       args: string[];
       body: string | null;
@@ -496,9 +524,25 @@ describe("decisions and integrity bind the result digest v1 (rev 11 E)", () => {
     operatorDecision: { action: "accept_risk", patch_sha256: patchDigest },
   });
 
-  it("an accept_risk bound to digest v1 unblocks; one bound to a patch digest does not", () => {
+  it("an accept_risk bound to digest v1 unblocks while one bound to a patch digest does not", async () => {
     expect(validateApplyGate(input(result.digest))).toBeNull();
-    expect(validateApplyGate(input(`sha256:${"0".repeat(64)}`))).toContain("Accept the risk");
+    expect(validateApplyGate(input(`sha256:${"0".repeat(64)}`))).toEqual(
+      expect.stringContaining("Accept the risk"),
+    );
+
+    const f = await fixture((tree) => writeFileSync(join(tree, "n.txt"), "n\n"));
+    const patch = f.renderedPatch!;
+    expect(patch).toContain("n.txt");
+    const view = sha256(patch);
+    const rendered = (identity: string) => ({
+      ...input(identity, { git_result: f.result, patch_sha256: view }),
+      originalRepoRoot: f.repo,
+      targetRepoRoot: f.repo,
+      gitResult: f.result,
+      patch,
+    });
+    expect(validateApplyGate(rendered(f.result.digest))).toBeNull();
+    expect(validateApplyGate(rendered(view))).toEqual(expect.stringContaining("Accept the risk"));
   });
 
   it("a work product whose recorded result differs from the run's result is refused", () => {

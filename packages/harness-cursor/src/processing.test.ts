@@ -1,10 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HarnessModel, ProcessingPreference } from "@claudexor/schema";
-import {
-  cursorLimitScopeModel,
-  cursorProcessingModels,
-  prepareCursorProcessing,
-} from "./processing.js";
+import { cursorProcessingModels, prepareCursorProcessing } from "./processing.js";
 import { createCursorAdapter } from "./index.js";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import type { CliRunLoopOptions } from "@claudexor/core";
@@ -16,7 +12,7 @@ const models = [
   "claude-fable-5-1-high",
 ].map((id) => HarnessModel.parse({ id }));
 
-/** Frozen `cursor@valintine` slice: a standard and a fast grok-4.7 family. */
+/** Frozen account catalog with standard and fast grok-4.7 families. */
 const grok = [
   "grok-4.7-low",
   "grok-4.7-medium",
@@ -43,32 +39,53 @@ function adapterCapturing(
   });
 }
 
+function request(model: string, effort?: string | null, overrides: Partial<HarnessRunSpec> = {}) {
+  return HarnessRunSpec.parse({
+    session_id: "s-family",
+    intent: "implement",
+    prompt: "test",
+    cwd: "/repo",
+    access: "workspace_write",
+    auth_preference: "api_key",
+    model_hint: model,
+    ...(effort ? { effort_hint: effort } : {}),
+    ...overrides,
+  });
+}
+
+/** Check the single --model argument at dispatch, independently of the receipt. */
+async function dispatch(spec: HarnessRunSpec, expected: string, catalog?: HarnessModel[]) {
+  const sent: CliRunLoopOptions[] = [];
+  const list = vi.fn(async () => catalog ?? []);
+  const adapter = adapterCapturing(list, (opts) => sent.push(opts));
+  const events: HarnessEvent[] = [];
+  for await (const event of adapter.run(spec)) events.push(event);
+  expect(events.map((e) => e.type)).toEqual(["completed"]);
+  expect(list).toHaveBeenCalledTimes(catalog === undefined ? 0 : 1);
+  expect(sent).toHaveLength(1);
+  const call = sent[0]!;
+  expect(call.args.filter((arg) => arg === "--model")).toHaveLength(1);
+  expect(call.args[call.args.indexOf("--model") + 1]).toBe(expected);
+  expect(call.args.some((arg) => arg.includes("family/"))).toBe(false);
+  return call;
+}
+
 describe("Cursor processing uses listed same-effort variants", () => {
   it("dispatches prepared native variant without rewriting the requested cognitive model", async () => {
-    let captured: CliRunLoopOptions | undefined;
     const prepared = prepareCursorProcessing("fast", "cursor-grok-4.6-xhigh", models);
-    const adapter = adapterCapturing(
-      async () => {
-        throw new Error("prepared dispatch must not rediscover");
-      },
-      (opts) => (captured = opts),
-    );
-    const spec = HarnessRunSpec.parse({
-      session_id: "s",
-      intent: "implement",
-      prompt: "test",
-      cwd: "/repo",
-      access: "workspace_write",
-      auth_preference: "api_key",
-      model_hint: "cursor-grok-4.6-xhigh",
-      processing: prepared.receipt,
-      processing_cost_basis: prepared.costBasis,
+    expect(prepared).toMatchObject({
+      model: "cursor-grok-4.6-xhigh-fast",
+      receipt: { submitted: "fast", observed: "unknown" },
+      costBasis: { kind: "unknown" },
     });
-    for await (const _event of adapter.run(spec)) {
-      /* consume */
-    }
-    expect(captured?.args[captured.args.indexOf("--model") + 1]).toBe("cursor-grok-4.6-xhigh-fast");
-    expect(captured?.spec.model_hint).toBe("cursor-grok-4.6-xhigh");
+    const call = await dispatch(
+      request("cursor-grok-4.6-xhigh", null, {
+        processing: prepared.receipt,
+        processing_cost_basis: prepared.costBasis,
+      }),
+      "cursor-grok-4.6-xhigh-fast",
+    );
+    expect(call.spec.model_hint).toBe("cursor-grok-4.6-xhigh");
   });
   it("honors no-paid policy on an existing Fast selection only through a real ordinary pair", () => {
     expect(
@@ -80,13 +97,6 @@ describe("Cursor processing uses listed same-effort variants", () => {
     expect(
       prepareCursorProcessing(undefined, "cursor-grok-4.6-high-fast", models, false).model,
     ).toBe("cursor-grok-4.6-high-fast");
-  });
-  it("selects an actual pair and keeps billing and execution unknown", () => {
-    expect(prepareCursorProcessing("fast", "cursor-grok-4.6-xhigh", models)).toMatchObject({
-      model: "cursor-grok-4.6-xhigh-fast",
-      receipt: { submitted: "fast", observed: "unknown" },
-      costBasis: { kind: "unknown" },
-    });
   });
   it("does not invent a suffix or borrow another effort's variant", () => {
     expect(prepareCursorProcessing("fast", "claude-fable-5-1-high", models).model).toBe(
@@ -101,9 +111,16 @@ describe("Cursor processing uses listed same-effort variants", () => {
     ).toBe("cursor-grok-4.6-xhigh");
   });
   it("preserves deliberately selected native Fast while Economy never creates Fast", () => {
-    expect(
-      prepareCursorProcessing("standard", "cursor-grok-4.6-xhigh-fast", models).receipt,
-    ).toMatchObject({ submitted: "fast", reason: "native_explicit" });
+    expect(prepareCursorProcessing("standard", "cursor-grok-4.6-xhigh-fast", models)).toMatchObject(
+      {
+        model: "cursor-grok-4.6-xhigh-fast",
+        receipt: {
+          submitted: "fast",
+          submittedNative: "cursor-grok-4.6-xhigh-fast",
+          reason: "native_explicit",
+        },
+      },
+    );
     expect(prepareCursorProcessing("economy", "cursor-grok-4.6-xhigh", models).model).toBe(
       "cursor-grok-4.6-xhigh",
     );
@@ -123,8 +140,15 @@ describe("Cursor processing uses listed same-effort variants", () => {
       });
     // A deliberately selected native Fast model stays the existing exact choice.
     expect(
-      prepareCursorProcessing("ultrafast", "cursor-grok-4.6-xhigh-fast", models).receipt,
-    ).toMatchObject({ submitted: "fast", reason: "native_explicit" });
+      prepareCursorProcessing("ultrafast", "cursor-grok-4.6-xhigh-fast", models),
+    ).toMatchObject({
+      model: "cursor-grok-4.6-xhigh-fast",
+      receipt: {
+        submitted: "fast",
+        submittedNative: "cursor-grok-4.6-xhigh-fast",
+        reason: "native_explicit",
+      },
+    });
     expect(prepareCursorProcessing("ultrafast", "claude-fable-5-1-high", models)).toMatchObject({
       model: "claude-fable-5-1-high",
       receipt: {
@@ -153,9 +177,9 @@ describe("Cursor processing uses listed same-effort variants", () => {
     expect(prepareCursorProcessing("fast", "cursor-grok-4.6-xhigh", []).model).toBe(
       "cursor-grok-4.6-xhigh",
     );
-    expect(
-      cursorProcessingModels(models).find((m) => m.id === "claude-fable-5-1-high")?.processing,
-    ).toBeUndefined();
+    const unpaired = cursorProcessingModels(models).find((m) => m.id === "claude-fable-5-1-high");
+    expect(unpaired).toEqual(HarnessModel.parse({ id: "claude-fable-5-1-high" }));
+    expect(unpaired?.processing).toBeUndefined();
   });
 });
 
@@ -164,44 +188,80 @@ describe("Cursor effort selects the listed variant of the model's family (one pr
     expect(createCursorAdapter().effortParameter).toBe("--model");
   });
 
-  it("model == receipt.submittedNative == argv --model; the effort receipt is the level token", async () => {
-    let captured: CliRunLoopOptions | undefined;
-    const prepared = prepareCursorProcessing(undefined, "grok-4.7-high", grok, true, "max");
-    expect(prepared.model).toBe("grok-4.7-xhigh");
-    expect(prepared.receipt.submittedNative).toBe("grok-4.7-xhigh");
-    expect(prepared.effort).toMatchObject({
-      requested: "max",
+  it.each([
+    {
+      model: "grok-4.7-high",
+      effort: "max",
+      list: grok,
+      id: "grok-4.7-xhigh",
       submitted: "xhigh",
       resolution: "downward",
-      parameter: "--model",
       source: "account_catalog",
-    });
-    const adapter = adapterCapturing(
-      async () => {
-        throw new Error("prepared dispatch must not rediscover");
-      },
-      (opts) => (captured = opts),
-    );
-    const spec = HarnessRunSpec.parse({
-      session_id: "s-effort",
-      intent: "implement",
-      prompt: "test",
-      cwd: "/repo",
-      access: "workspace_write",
-      auth_preference: "api_key",
-      model_hint: "grok-4.7-high",
-      effort_hint: "max",
-      processing: prepared.receipt,
-      processing_cost_basis: prepared.costBasis,
-    });
-    for await (const _event of adapter.run(spec)) {
-      /* consume */
-    }
-    expect(captured?.args[captured.args.indexOf("--model") + 1]).toBe(prepared.model);
-    // The caller's own hint is the requested id; the final id lives in the receipt.
-    expect(captured?.spec.model_hint).toBe("grok-4.7-high");
-    expect(captured?.spec.processing?.submittedNative).toBe("grok-4.7-xhigh");
-  });
+    },
+    {
+      model: "family/grok-4.7",
+      effort: "max",
+      list: grok,
+      id: "grok-4.7-xhigh",
+      submitted: "xhigh",
+      resolution: "downward",
+      source: "account_catalog",
+    },
+    {
+      model: "grok-4.7-high",
+      effort: null,
+      list: grok,
+      id: "grok-4.7-high",
+      submitted: null,
+      resolution: "omitted",
+      source: "adapter",
+    },
+    {
+      model: "grok-4.7-xhigh-fast",
+      effort: "ulta",
+      list: grok,
+      id: "grok-4.7-xhigh-fast",
+      submitted: null,
+      resolution: "omitted",
+      source: "account_catalog",
+      note: "outside the shared preference order",
+    },
+    {
+      model: "grok-4.7-high",
+      effort: "max",
+      list: [],
+      id: "grok-4.7-high",
+      submitted: null,
+      resolution: "omitted",
+      source: "adapter",
+      note: "--list-models",
+    },
+  ])(
+    "dispatches $model at $effort with the prepared $resolution receipt",
+    async ({ model, effort, list, id, submitted, resolution, source, note }) => {
+      const prepared = prepareCursorProcessing(undefined, model, list, true, effort);
+      expect(prepared.model).toBe(id);
+      expect(prepared.receipt.submittedNative).toBe(id);
+      if (model === "family/grok-4.7") expect(prepared.receipt.submitted).toBe("standard");
+      expect(prepared.effort).toMatchObject({
+        requested: effort,
+        submitted,
+        resolution,
+        source,
+        parameter: "--model",
+      });
+      if (note) expect(prepared.effort.reason).toContain(note);
+      const call = await dispatch(
+        request(model, effort, {
+          processing: prepared.receipt,
+          processing_cost_basis: prepared.costBasis,
+        }),
+        id,
+      );
+      expect(call.spec.model_hint).toBe(model);
+      expect(call.spec.processing?.submittedNative).toBe(id);
+    },
+  );
 
   it("applies the level first and the fast/standard pair after it", () => {
     expect(prepareCursorProcessing("fast", "grok-4.7-high", grok, true, "low")).toMatchObject({
@@ -233,118 +293,42 @@ describe("Cursor effort selects the listed variant of the model's family (one pr
   });
 
   it("a direct run with only an effort prepares itself from the live list and sends the selected id", async () => {
-    let captured: CliRunLoopOptions | undefined;
-    let listed = 0;
-    const adapter = adapterCapturing(
-      async () => {
-        listed += 1;
-        return grok;
-      },
-      (opts) => (captured = opts),
-    );
-    const spec = HarnessRunSpec.parse({
-      session_id: "s-direct",
-      intent: "implement",
-      prompt: "test",
-      cwd: "/repo",
-      access: "workspace_write",
-      auth_preference: "api_key",
-      model_hint: "grok-4.7-high",
-      effort_hint: "max",
-    });
-    for await (const _event of adapter.run(spec)) {
-      /* consume */
-    }
-    expect(listed).toBe(1);
-    expect(captured?.args[captured.args.indexOf("--model") + 1]).toBe("grok-4.7-xhigh");
-    expect(captured?.spec.processing).toMatchObject({
+    const captured = await dispatch(request("grok-4.7-high", "max"), "grok-4.7-xhigh", grok);
+    expect(captured.spec.processing).toMatchObject({
       requested: null,
       submittedNative: "grok-4.7-xhigh",
-    });
-  });
-
-  it("an unknown word or an empty account list keeps the id, omitted, with a note — the run proceeds", () => {
-    const unknown = prepareCursorProcessing(undefined, "grok-4.7-xhigh-fast", grok, true, "ulta");
-    expect(unknown.model).toBe("grok-4.7-xhigh-fast");
-    expect(unknown.effort).toMatchObject({
-      requested: "ulta",
-      submitted: null,
-      resolution: "omitted",
-    });
-    expect(unknown.effort?.reason).toContain("outside the shared preference order");
-    const empty = prepareCursorProcessing(undefined, "grok-4.7-high", [], true, "max");
-    expect(empty.model).toBe("grok-4.7-high");
-    expect(empty.effort).toMatchObject({
-      requested: "max",
-      submitted: null,
-      resolution: "omitted",
-    });
-    expect(empty.effort?.reason).toContain("--list-models");
-  });
-
-  it("without an effort the compound id is sent exactly as written", () => {
-    expect(prepareCursorProcessing(undefined, "grok-4.7-high", grok)).toMatchObject({
-      model: "grok-4.7-high",
-      effort: { requested: null, submitted: null, resolution: "omitted" },
     });
   });
 });
 
 describe("Cursor preparation hands its own catalog read to the per-spawn gate", () => {
-  it("returns exactly the rows it selected from, out of the same single read", async () => {
-    // Synthetic Cursor-style rows; no recorded real catalog/init pair exists.
-    const labelled = [
-      HarnessModel.parse({ id: "gpt-5.5-high", label: "GPT-5.5 High" }),
-      HarnessModel.parse({ id: "gpt-5.5-high-fast", label: "GPT-5.5 High Fast" }),
-    ];
-    let listed = 0;
-    const adapter = adapterCapturing(
-      async () => {
-        listed += 1;
-        return labelled;
-      },
-      () => undefined,
-    );
-    const prepared = await adapter.prepareProcessing!({
-      cwd: "/repo",
-      authPreference: "api_key",
-      model: "gpt-5.5-high",
-      effort: null,
-    });
-    expect(listed).toBe(1);
-    expect(prepared.model).toBe("gpt-5.5-high");
-    expect(prepared.catalog).toEqual(labelled);
+  it.each([
+    {
+      request: { model: "gpt-5.5-high", effort: null, authPreference: "api_key" as const },
+      selected: "gpt-5.5-high",
+      // Synthetic labels, independent of the family catalog below.
+      rows: [
+        HarnessModel.parse({ id: "gpt-5.5-high", label: "GPT-5.5 High" }),
+        HarnessModel.parse({ id: "gpt-5.5-high-fast", label: "GPT-5.5 High Fast" }),
+      ],
+    },
+    {
+      request: { model: "family/grok-4.7", effort: "xhigh" },
+      selected: "grok-4.7-xhigh",
+      rows: grok,
+    },
+  ])("returns the entire single read for $request.model", async ({ request, selected, rows }) => {
+    const snapshot = structuredClone(rows);
+    const list = vi.fn(async () => rows);
+    const adapter = adapterCapturing(list, () => undefined);
+    const prepared = await adapter.prepareProcessing!({ cwd: "/repo", ...request });
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(prepared.model).toBe(selected);
+    expect(prepared.catalog).toEqual(snapshot);
   });
 });
 
 describe("Cursor family/<key> selectors choose a listed member, never the bare key", () => {
-  const directSpec = (model: string, effort?: string) =>
-    HarnessRunSpec.parse({
-      session_id: "s-family",
-      intent: "implement",
-      prompt: "test",
-      cwd: "/repo",
-      access: "workspace_write",
-      auth_preference: "api_key",
-      model_hint: model,
-      ...(effort ? { effort_hint: effort } : {}),
-    });
-
-  it("family/grok-4.7 + effort selects the standard listed level and keeps the selector as requested", () => {
-    const prepared = prepareCursorProcessing(undefined, "family/grok-4.7", grok, true, "max");
-    expect(prepared.model).toBe("grok-4.7-xhigh");
-    expect(prepared.receipt).toMatchObject({
-      submittedNative: "grok-4.7-xhigh",
-      submitted: "standard",
-    });
-    expect(prepared.effort).toMatchObject({
-      requested: "max",
-      submitted: "xhigh",
-      resolution: "downward",
-      parameter: "--model",
-    });
-  });
-
   it("the Processing policy runs on the chosen member exactly as for a native id", () => {
     expect(prepareCursorProcessing("fast", "family/grok-4.7", grok, true, "low").model).toBe(
       "grok-4.7-low-fast",
@@ -380,64 +364,60 @@ describe("Cursor family/<key> selectors choose a listed member, never the bare k
     );
   });
 
+  it("resolves the family selector from the live list on a direct run", async () => {
+    const selector = "family/grok-4.7";
+    const call = await dispatch(request(selector, "medium"), "grok-4.7-medium", grok);
+    expect(call.spec.model_hint).toBe(selector);
+  });
+
   it.each([
-    ["no effort", grok, null, "no effort was requested"],
-    ["an empty list", [], "high", "answer was empty"],
-    ["an unlisted family", grok, "high", 'lists no level variant of family "grok-9"'],
-  ] as const)("%s → typed refusal before any spawn", (name, list, effort, why) => {
-    const model = name === "an unlisted family" ? "family/grok-9" : "family/grok-4.7";
-    expect(() => prepareCursorProcessing(undefined, model, [...list], true, effort)).toThrow(why);
-  });
+    { model: "family/grok-4.7", effort: "medium", id: "grok-4.7-medium", scope: "grok-4.7-medium" },
+    { model: "grok-4.7-high", id: "grok-4.7-high", scope: "grok-4.7-high" },
+    {
+      model: "family/grok-4.7",
+      effort: "low",
+      fast: true,
+      id: "grok-4.7-low-fast",
+      scope: "grok-4.7-low-fast",
+    },
+    { model: "grok-4.7-low", fast: true, id: "grok-4.7-low-fast", scope: "grok-4.7-low" },
+  ])(
+    "scopes a vendor limit for $model sent as $id to $scope",
+    async ({ model, effort, fast, id, scope }) => {
+      const LIMIT =
+        "ActionRequiredError: You've hit your usage limit. Switch to a different model or set a Spend Limit to continue.";
+      const spec = request(model, effort, fast ? { processing_preference: "fast" } : {});
+      const call = await dispatch(spec, id, effort || fast ? grok : undefined);
+      const failure = call.parseStderrFailure?.(LIMIT, spec.session_id);
+      expect(failure?.rate_limit?.applies_to_models).toEqual([scope]);
+    },
+  );
 
-  it("a direct run resolves from the live list; argv never carries the selector", async () => {
-    let captured: CliRunLoopOptions | undefined;
-    const adapter = adapterCapturing(
-      async () => grok,
-      (opts) => (captured = opts),
-    );
-    for await (const _event of adapter.run(directSpec("family/grok-4.7", "medium"))) {
-      /* consume */
-    }
-    expect(captured?.args[captured.args.indexOf("--model") + 1]).toBe("grok-4.7-medium");
-    expect(captured?.args.some((arg) => arg.includes("family/"))).toBe(false);
-    expect(captured?.spec.model_hint).toBe("family/grok-4.7");
-  });
-
-  it("a vendor limit on a family run is scoped to the submitted member, a native run's to its id", async () => {
-    const LIMIT =
-      "ActionRequiredError: You've hit your usage limit. Switch to a different model or set a Spend Limit to continue.";
-    const scopeOf = async (model: string, effort?: string) => {
-      let captured: CliRunLoopOptions | undefined;
-      const adapter = adapterCapturing(
-        async () => grok,
-        (opts) => (captured = opts),
-      );
-      for await (const _event of adapter.run(directSpec(model, effort))) {
-        /* consume */
-      }
-      return captured?.parseStderrFailure?.(LIMIT, "s-family")?.rate_limit?.applies_to_models;
-    };
-    // The vendor received grok-4.7-medium: never the selector, never the whole family.
-    expect(await scopeOf("family/grok-4.7", "medium")).toEqual(["grok-4.7-medium"]);
-    // A legacy native id keeps its requested-id scope, byte for byte.
-    expect(await scopeOf("grok-4.7-high")).toEqual(["grok-4.7-high"]);
-    expect(cursorLimitScopeModel("family/grok-4.7", "grok-4.7-low-fast")).toBe("grok-4.7-low-fast");
-    expect(cursorLimitScopeModel("grok-4.7-low", "grok-4.7-low-fast")).toBe("grok-4.7-low");
-  });
-
-  it("a direct run without an effort is refused and nothing is spawned (never `--model grok-4.7`)", async () => {
-    let spawned = 0;
-    const adapter = adapterCapturing(
-      async () => grok,
-      () => (spawned += 1),
-    );
+  it.each([
+    { model: "family/grok-4.7", list: grok, why: "no effort was requested", reads: 0 },
+    { model: "family/grok-4.7", list: [], effort: "high", why: "answer was empty", reads: 1 },
+    {
+      model: "family/grok-9",
+      list: grok,
+      effort: "high",
+      why: 'lists no level variant of family "grok-9"',
+      reads: 1,
+    },
+  ])("refuses $model before dispatch when $why", async ({ model, list, effort, why, reads }) => {
+    const read = vi.fn(async () => list);
+    const send = vi.fn();
+    const adapter = adapterCapturing(read, send);
     const consume = async () => {
-      for await (const _event of adapter.run(directSpec("family/grok-4.7"))) {
+      for await (const _event of adapter.run(request(model, effort))) {
         /* consume */
       }
     };
-    await expect(consume()).rejects.toMatchObject({ code: "model_selection_required" });
-    expect(spawned).toBe(0);
+    await expect(consume()).rejects.toMatchObject({
+      code: "model_selection_required",
+      message: expect.stringContaining(why),
+    });
+    expect(read).toHaveBeenCalledTimes(reads);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("a blank or unplaceable effort refuses before the catalog is read", async () => {
@@ -454,7 +434,7 @@ describe("Cursor family/<key> selectors choose a listed member, never the bare k
         adapter.prepareProcessing!({ cwd: "/repo", model: "family/grok-4.7", effort }),
       ).rejects.toMatchObject({ code: "model_selection_required" });
       const consume = async () => {
-        for await (const _event of adapter.run(directSpec("family/grok-4.7", effort))) {
+        for await (const _event of adapter.run(request("family/grok-4.7", effort))) {
           /* consume */
         }
       };
@@ -465,19 +445,5 @@ describe("Cursor family/<key> selectors choose a listed member, never the bare k
       } else await expect(consume()).rejects.toThrow(/effort must be a lowercase slug/);
       expect(reads).toBe(0);
     }
-  });
-
-  it("the adapter's prepareProcessing hands the same read back for the per-spawn gate", async () => {
-    const adapter = adapterCapturing(
-      async () => grok,
-      () => undefined,
-    );
-    const prepared = await adapter.prepareProcessing!({
-      cwd: "/repo",
-      model: "family/grok-4.7",
-      effort: "xhigh",
-    });
-    expect(prepared.model).toBe("grok-4.7-xhigh");
-    expect(prepared.catalog?.map((row) => row.id)).toContain("grok-4.7-xhigh");
   });
 });

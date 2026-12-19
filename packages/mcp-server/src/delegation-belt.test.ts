@@ -1,15 +1,12 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { DELEGATION_ENV } from "@claudexor/util";
 import {
   DEFAULT_MAX_SUBRUNS,
   beltClaudexorTools,
   delegationBudgetDraw,
-  delegationDepthRefusal,
   delegationEnv,
-  evaluateBeltRun,
   newBeltLedger,
   readDelegationPolicy,
-  subRunCountRefusal,
   type DelegationPolicy,
 } from "./delegation-belt.js";
 import type { RunnerFn } from "./index.js";
@@ -57,22 +54,6 @@ describe("delegation belt policy (D32)", () => {
     });
     expect(request?.execution as object).not.toHaveProperty("workspaceRoot");
   });
-  it("refuses depth > 0 (nesting is limited to depth 1)", () => {
-    expect(delegationDepthRefusal(0)).toBeNull();
-    expect(delegationDepthRefusal(1)).toMatch(/depth 1/);
-    expect(delegationDepthRefusal(2)).toMatch(/may not itself delegate/);
-  });
-
-  it("caps the sub-run count per parent", () => {
-    expect(subRunCountRefusal(0, 8)).toBeNull();
-    expect(subRunCountRefusal(7, 8)).toBeNull();
-    const refusal = subRunCountRefusal(8, 8);
-    expect(refusal).toMatch(/cap reached \(8\/8\)/);
-    expect(refusal).not.toMatch(/budget|raise/i);
-    expect(refusal).toMatch(/start a new parent run/);
-    expect(subRunCountRefusal(9, 8)).not.toBeNull();
-  });
-
   it("draws each sub-run budget from the parent headroom, refusing when exhausted", () => {
     // Unlimited parent => unlimited sub-runs.
     expect(delegationBudgetDraw({ kind: "unlimited" }, 0)).toEqual({
@@ -89,27 +70,6 @@ describe("delegation belt policy (D32)", () => {
     const exhausted = delegationBudgetDraw({ kind: "finite", maxUsd: 1 }, 1);
     expect(exhausted.refusal).toMatch(/no parent budget headroom/);
     expect(exhausted.budget).toEqual({ kind: "finite", maxUsd: 0 });
-  });
-
-  it("evaluateBeltRun combines the three guards (depth, count, budget)", () => {
-    const ledger = newBeltLedger();
-    // Grant path.
-    const grant = evaluateBeltRun(unlimited, ledger);
-    expect(grant).toEqual({ budget: { kind: "unlimited" } });
-    // Depth wins.
-    expect(evaluateBeltRun({ ...unlimited, depth: 1 }, ledger)).toHaveProperty("refusal");
-    expect(evaluateBeltRun({ ...unlimited, repoRoot: null }, ledger)).toHaveProperty("refusal");
-    // Count wins.
-    expect(
-      evaluateBeltRun(unlimited, { started: DEFAULT_MAX_SUBRUNS, committedUsd: 0 }),
-    ).toHaveProperty("refusal");
-    // Budget wins.
-    expect(
-      evaluateBeltRun(
-        { ...unlimited, parentBudget: { kind: "finite", maxUsd: 1 } },
-        { started: 0, committedUsd: 1 },
-      ),
-    ).toHaveProperty("refusal");
   });
 
   it("reads the delegation policy from env and FAILS CLOSED on missing/garbage", () => {
@@ -143,9 +103,11 @@ describe("delegation belt policy (D32)", () => {
 
 describe("delegation belt tool surface (D32)", () => {
   it("exposes EXACTLY the six scoped tools — no apply/decision/thread/settings", () => {
-    const names = beltClaudexorTools(async () => ({}), unlimited)
+    const runner = vi.fn();
+    const names = beltClaudexorTools(runner, unlimited)
       .map((t) => t.name)
       .sort();
+    expect(runner).not.toHaveBeenCalled();
     expect(names).toEqual([
       "claudexor_ask",
       "claudexor_best_of",
@@ -186,6 +148,7 @@ describe("delegation belt tool surface (D32)", () => {
       repoPath: "/tmp/project",
       delegatedFromRunId: "run-parent",
       prompt: "fix the bug",
+      execution: { isolation: "envelope" },
       paidBudget: { kind: "finite", maxUsd: 1 },
     });
     // The belt committed the sub-run's real spend against the headroom.
@@ -202,7 +165,7 @@ describe("delegation belt tool surface (D32)", () => {
     let started = 0;
     const runner: RunnerFn = async () => {
       started += 1;
-      await gate;
+      if (started === 1) await gate;
       return { runId: `sub-${started}`, status: "succeeded", spendUsd: 0.3 };
     };
     const ledger = newBeltLedger();
@@ -364,48 +327,57 @@ describe("delegation belt tool surface (D32)", () => {
     },
   );
 
-  it("refuses further sub-runs once the count cap is hit (server-side, not trusting the harness)", async () => {
-    let runs = 0;
-    const runner: RunnerFn = async () => {
-      runs += 1;
-      return { runId: `sub-${runs}`, status: "succeeded", spendUsd: 0 };
-    };
-    const tools = beltClaudexorTools(runner, {
-      parentRunId: "run-parent",
-      repoRoot: "/tmp/project",
-      depth: 0,
-      maxSubRuns: 2,
-      parentBudget: { kind: "unlimited" },
-    });
-    const run = tools.find((t) => t.name === "claudexor_run")!;
-    await run.handler({ prompt: "a" }, {});
-    await run.handler({ prompt: "b" }, {});
-    await expect(run.handler({ prompt: "c" }, {})).rejects.toMatchObject({
-      code: "delegation_policy_denied",
-      message: expect.stringMatching(/cap reached \(2\/2\)/),
-    });
-    expect(runs).toBe(2); // the third never reached the runner
-  });
+  it.each([
+    { limit: 2, started: 0, available: 2, cap: "2/2" },
+    { limit: DEFAULT_MAX_SUBRUNS, started: 0, available: 8, cap: "8/8" },
+    { limit: 8, started: 7, available: 1, cap: "8/8" },
+    { limit: 8, started: 8, available: 0, cap: "8/8" },
+    { limit: 8, started: 9, available: 0, cap: "9/8" },
+  ])(
+    "enforces the sub-run cap from $started of $limit used slots",
+    async ({ limit, started, available, cap }) => {
+      const runner = vi.fn<RunnerFn>(async () => ({
+        runId: "sub-1",
+        status: "succeeded",
+        spendUsd: 0,
+      }));
+      const tools = beltClaudexorTools(
+        runner,
+        { ...unlimited, maxSubRuns: limit },
+        { started, committedUsd: 0 },
+      );
+      const run = tools.find((t) => t.name === "claudexor_run")!;
+      for (let i = 0; i < available; i++) {
+        await run.handler({ prompt: `task ${i}` }, {});
+        expect(runner.mock.calls[i]![0].paidBudget).toEqual({ kind: "unlimited" });
+      }
+      const blocked = run.handler({ prompt: "one too many" }, {});
+      await expect(blocked).rejects.toMatchObject({
+        code: "delegation_policy_denied",
+        message: expect.stringContaining(`cap reached (${cap})`),
+      });
+      await expect(blocked).rejects.toThrow(/start a new parent run/);
+      await expect(blocked).rejects.not.toThrow(/budget|raise/i);
+      expect(runner).toHaveBeenCalledTimes(available);
+    },
+  );
 
-  it("refuses every sub-run when injected at depth > 0 (defense-in-depth)", async () => {
-    let runs = 0;
-    const runner: RunnerFn = async () => {
-      runs += 1;
-      return {};
-    };
-    const tools = beltClaudexorTools(runner, {
-      parentRunId: "run-parent",
-      repoRoot: "/tmp/project",
-      depth: 1,
-      maxSubRuns: 8,
-      parentBudget: { kind: "unlimited" },
-    });
-    const ask = tools.find((t) => t.name === "claudexor_ask")!;
-    await expect(ask.handler({ prompt: "q" }, {})).rejects.toMatchObject({
+  it.each([0, 1, 2])("allows Delegate Ask only at depth zero (depth %i)", async (depth) => {
+    const runner = vi.fn(async () => ({ runId: "sub-1", status: "succeeded", spendUsd: 0 }));
+    const ask = beltClaudexorTools(runner, { ...unlimited, depth }).find(
+      (t) => t.name === "claudexor_ask",
+    )!;
+    const pending = ask.handler({ prompt: "q" }, {});
+    if (depth === 0) {
+      await pending;
+      expect(runner).toHaveBeenCalledOnce();
+      return;
+    }
+    await expect(pending).rejects.toMatchObject({
       code: "delegation_policy_denied",
-      message: expect.stringMatching(/limited to depth 1/),
+      message: expect.stringMatching(/limited to depth 1.*may not itself delegate/),
     });
-    expect(runs).toBe(0);
+    expect(runner).not.toHaveBeenCalled();
   });
 
   it("refuses before enqueue when the engine did not bind an original project root", async () => {
@@ -429,29 +401,6 @@ describe("delegation belt tool surface (D32)", () => {
   });
 
   it("read tools pass through to the daemon recovery projections without policy gating", async () => {
-    const modes: string[] = [];
-    const parents: unknown[] = [];
-    const runner: RunnerFn = async (params) => {
-      const input = params as { mode: string; delegatedFromRunId?: unknown };
-      modes.push(input.mode);
-      parents.push(input.delegatedFromRunId);
-      return { runId: "sub-1", status: "running", summary: "in progress" };
-    };
-    const tools = beltClaudexorTools(runner, {
-      parentRunId: "run-parent",
-      repoRoot: "/tmp/project",
-      depth: 1,
-      maxSubRuns: 0,
-      parentBudget: { kind: "finite", maxUsd: 0 },
-    });
-    await tools.find((t) => t.name === "claudexor_run_status")!.handler({ runId: "sub-1" }, {});
-    await tools.find((t) => t.name === "claudexor_run_result")!.handler({ runId: "sub-1" }, {});
-    // Read tools work even under the most restrictive policy (they never spawn).
-    expect(modes).toEqual(["__run_status", "__run_result"]);
-    expect(parents).toEqual(["run-parent", "run-parent"]);
-  });
-
-  it("run_result preserves a failed child's typed failure for the parent harness", async () => {
     const failure = {
       phase: "execute",
       category: "auth",
@@ -465,28 +414,29 @@ describe("delegation belt tool surface (D32)", () => {
       runDir: "/tmp/sub-failed",
       nextActions: ["Log in again"],
     };
-    const tools = beltClaudexorTools(
-      async () => ({
-        runId: "sub-failed",
-        status: "failed",
-        summary: "delegated child failed",
-        failure,
-      }),
-      {
-        parentRunId: "run-parent",
-        repoRoot: "/tmp/project",
-        depth: 1,
-        maxSubRuns: 0,
-        parentBudget: { kind: "finite", maxUsd: 0 },
-      },
+    const runner = vi.fn<RunnerFn>(async ({ runId }) =>
+      runId === "sub-failed"
+        ? { runId, status: "failed", summary: "delegated child failed", failure }
+        : { runId, status: "running", summary: "in progress" },
     );
-
-    const output = await tools
-      .find((tool) => tool.name === "claudexor_run_result")!
-      .handler({ runId: "sub-failed" }, {});
-
-    expect(output).not.toBeTypeOf("string");
-    expect(typeof output === "string" ? null : output.structured?.["failure"]).toEqual(failure);
+    const tools = beltClaudexorTools(runner, {
+      parentRunId: "run-parent",
+      repoRoot: "/tmp/project",
+      depth: 1,
+      maxSubRuns: 0,
+      parentBudget: { kind: "finite", maxUsd: 0 },
+    });
+    const result = tools.find((t) => t.name === "claudexor_run_result")!;
+    await tools.find((t) => t.name === "claudexor_run_status")!.handler({ runId: "sub-1" }, {});
+    await result.handler({ runId: "sub-1" }, {});
+    const failed = await result.handler({ runId: "sub-failed" }, {});
+    expect(runner.mock.calls.map(([p]) => [p.mode, p.runId, p.delegatedFromRunId])).toEqual([
+      ["__run_status", "sub-1", "run-parent"],
+      ["__run_result", "sub-1", "run-parent"],
+      ["__run_result", "sub-failed", "run-parent"],
+    ]);
+    expect(failed).toMatchObject({ text: expect.stringContaining("delegated child failed") });
+    expect(typeof failed === "string" ? null : failed.structured?.["failure"]).toEqual(failure);
   });
 
   it("refuses unscoped status/result reads when the belt has no parent id", async () => {

@@ -9,6 +9,7 @@
  */
 import {
   existsSync,
+  readFileSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -21,6 +22,7 @@ import { join, relative, sep } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
 import { codexContinuity } from "./continuity.js";
+import { codexRolloutParts } from "./rollout-file.js";
 import {
   codexRolloutCursor,
   codexTranscriptModel,
@@ -94,20 +96,42 @@ const facts = (home: string) => ({
 });
 const UNKNOWN = { model: null, used: null, vendor: null };
 
-describe("Codex rollout readers take the newest logical part (#573)", () => {
-  it("a newest part that exists only compressed leaves every fact unknown, never an older part's", () => {
-    const { home } = codexHome([
-      ["27", ".jsonl", OLD],
-      ["28", ".jsonl.zst", "compressed bytes, never decoded"],
-    ]);
-    expect(facts(home)).toEqual(UNKNOWN);
-  });
+it("finds the newest-day rollout after reading only the directories on its path", () => {
+  const id = "0199abcd-0000-7111-8222-333344445555";
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "codex-rollout-locator-")));
+  roots.push(home);
+  for (const year of ["2025", "2026"])
+    for (const month of ["01", "02", "03"])
+      for (const day of ["01", "02", "03", "04", "05"]) {
+        const dir = join(home, "sessions", year, month, day);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, `rollout-${year}-${month}-${day}T10-00-00-other-${day}.jsonl`), "");
+      }
+  const newest = join(home, "sessions", "2026", "03", "05");
+  writeFileSync(
+    join(newest, `rollout-2026-03-05T10-00-00-${id}.jsonl`),
+    JSON.stringify({ type: "turn_context", payload: { turn_id: "t1", model: "gpt-x" } }) + "\n",
+  );
+  const older = join(home, "sessions", "2025", "01", "01");
+  writeFileSync(join(older, `rollout-2025-01-01T10-00-00-${id}.jsonl.zst`), "z");
+  listed.length = 0;
+  expect(codexTranscriptModel(home, id)).toBe("gpt-x");
+  const sessions = join(home, "sessions");
+  expect(listed).toEqual([sessions, join(sessions, "2026"), join(sessions, "2026", "03"), newest]);
+  // Continuity still walks the whole tree and names every part.
+  expect(codexRolloutParts(home, id).map((part) => part.path)).toEqual([
+    join(newest, `rollout-2026-03-05T10-00-00-${id}.jsonl`),
+    join(older, `rollout-2025-01-01T10-00-00-${id}.jsonl.zst`),
+  ]);
+});
 
+describe("Codex rollout readers take the newest logical part (#573)", () => {
   it("reads the newest part's plain sibling, and a run's cursor reaches it once it exists", () => {
     const { home, paths } = codexHome([
       ["27", ".jsonl", OLD],
       ["28", ".jsonl.zst", "compressed bytes, never decoded"],
     ]);
+    expect(facts(home)).toEqual(UNKNOWN);
     const cursor = codexRolloutCursor();
     expect(codexTranscriptRateLimits(home, THREAD, cursor)).toBeNull();
     // The same part's plain representation: a sibling, not an older part.
@@ -162,6 +186,8 @@ describe("Codex rollout readers take the newest logical part (#573)", () => {
     expect(located).toMatchObject({ found: true, file: newest, sidecars: [older] });
     if (!located.found) throw new Error("not located");
     const target = codexHome([]);
+    const snapshot = source.paths.map((path) => readFileSync(path));
+    const copies = source.paths.map((path) => join(target.home, relative(source.home, path)));
     const moved = await codexContinuity.move(
       { file: located.file, sidecars: located.sidecars, nativeSessionId: THREAD },
       fromEnv,
@@ -169,7 +195,12 @@ describe("Codex rollout readers take the newest logical part (#573)", () => {
       "/w",
     );
     expect(moved).toMatchObject({ ok: true, resumeRef: { nativeSessionId: THREAD } });
-    for (const part of [older!, newest!])
-      expect(existsSync(join(target.home, relative(source.home, part)))).toBe(true);
+    expect(source.paths.map(existsSync)).toEqual([true, true]);
+    expect(source.paths.map((path) => readFileSync(path))).toEqual(snapshot);
+    expect(copies.map((path) => readFileSync(path))).toEqual(snapshot);
+    if (!moved.ok) throw new Error(moved.reason);
+    await moved.retire?.();
+    expect(source.paths.map(existsSync)).toEqual([false, false]);
+    expect(copies.map((path) => readFileSync(path))).toEqual(snapshot);
   });
 });

@@ -423,7 +423,12 @@ it("runs the built daemon's writer lease through its default endpoint and stop p
       "stop",
       "--json",
     ]);
-    expect(failedStop.code).not.toBe(0);
+    expect(failedStop).toMatchObject({ code: 1, signal: null });
+    expect(JSON.parse(failedStop.stdout)).toMatchObject({
+      ok: false,
+      exitCode: 1,
+      message: expect.stringContaining("claudexord not reachable"),
+    });
     expect(readFileSync(ownerPath, "utf8")).toBe(legacyBytes);
     expect(readdirSync(anchor).sort()).toEqual(anchorEntries);
     expectAuthorityUnchanged();

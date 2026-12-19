@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -18,6 +26,8 @@ import {
 import { reapScopeMembers } from "@claudexor/core";
 import { sqlFixture } from "./store/test-support/sql-fixture.js";
 import { DaemonServer, type RunContext } from "./server.js";
+import { deadlineOptions } from "./test-support/run-deadline-daemon.js";
+import { frozenClock, type Clock } from "./test-support/run-deadline-faults.js";
 import { DeferredMessages } from "./deferred-messages.js";
 import { SqlCommandStore } from "./store/commands.js";
 import { SqlDeferredMessages } from "./store/deferred-messages.js";
@@ -58,6 +68,7 @@ function barrier() {
 async function fixture(
   mode: "ask" | "agent" = "ask",
   options: {
+    deadlineClock?: Clock;
     custody?: boolean;
     failure?: boolean;
     outcome?: Record<string, unknown>;
@@ -76,6 +87,8 @@ async function fixture(
   const capture = vi.fn(async (record, input) =>
     CapturedRunStart.parse({
       ...(record.params as object),
+      // Continuations inherit the deadline through the scheduler's predecessor record.
+      ...(options.deadlineClock ? { deadline: undefined } : {}),
       ...input.controls,
       continueFrom: record.runId ?? record.id,
       prompt: input.prompt,
@@ -88,6 +101,9 @@ async function fixture(
     token: "test",
     commands: sql.graph.commands,
     maxConcurrent: options.maxConcurrent ?? 2,
+    ...(options.deadlineClock
+      ? { runDeadlines: deadlineOptions(root, options.deadlineClock) }
+      : {}),
     deferredStart: () => ({ capture, validate }),
     ...(options.replacement
       ? {
@@ -185,12 +201,15 @@ async function fixture(
           },
         },
         null,
+        () => ctx.deadlineScope?.terminalCommitted(),
       );
       return sql.graph.commands.findById(ctx.jobId)!.get(ctx.jobId)!.result;
     },
   });
   cleanups.push(() => daemon.stop());
+  if (options.deadlineClock) await daemon.deadlines.startup();
   const request = ControlRunStartRequest.parse({
+    ...(options.deadlineClock ? { deadline: { at: options.deadlineClock.iso(60_000) } } : {}),
     mode,
     prompt: "first",
     execution:
@@ -259,6 +278,37 @@ describe("deferred promotion in the existing daemon queue", () => {
       expect(f.started).toHaveLength(2);
     },
   );
+  it("accepts a deferred successor but never launches it if the inherited deadline elapsed during validation", async () => {
+    const time = frozenClock();
+    const at = time.iso(60_000);
+    const f = await fixture("ask", { deadlineClock: time });
+    const { draft } = await f.create();
+    f.validate.mockImplementation(async () => time.advance(61_000));
+    f.done.release();
+    await vi.waitFor(() => expect(f.read(draft.draftId).state).not.toBe("waiting"));
+    const dispatched = f.read(draft.draftId);
+    expect(dispatched.state).toBe("dispatched");
+    const id = dispatched.successorJobId!;
+    const client = new DaemonLocalClient(() => f.daemon);
+    expect(await client.runDeadline(f.initial.id, { action: "read" })).toMatchObject({
+      at,
+      state: "closed",
+    });
+    await vi.waitFor(async () => expect((await client.status(id)).state).not.toBe("queued"));
+    expect(await client.status(id)).toMatchObject({
+      state: "cancelled",
+      errorCode: "run_deadline_expired",
+      errorStatus: 409,
+      errorRetryable: false,
+    });
+    expect(await client.runDeadline(id, { action: "read" })).toMatchObject({
+      at,
+      state: "expired",
+      successorOf: f.initial.id,
+    });
+    expect(f.started).toHaveLength(1);
+  });
+
   it("stays waiting for native retry-shaped progress, then holds an actual failure", async () => {
     const f = await fixture("ask", { failure: true });
     const draft = (await f.create()).draft;
@@ -269,7 +319,6 @@ describe("deferred promotion in the existing daemon queue", () => {
     expect(f.started).toHaveLength(1);
   });
   it.each([
-    [{ custody: false }, "settlement_unknown"],
     [
       {
         outcome: {
@@ -337,8 +386,13 @@ describe("deferred promotion in the existing daemon queue", () => {
       const f = await fixture("ask", { custody: false });
       const draft = (await f.create()).draft;
       f.done.release();
-      await vi.waitFor(() => expect(f.read(draft.draftId).hold?.code).toBe("settlement_unknown"));
-      return { f, draft, runDir: join(f.root, f.initial.id) };
+      await vi.waitFor(() => expect(f.read(draft.draftId).state).not.toBe("waiting"));
+      const record = f.sql.graph.commands.findById(f.initial.id)!.get(f.initial.id)!;
+      expect(f.read(draft.draftId).hold?.code, JSON.stringify(record)).toBe("settlement_unknown");
+      expect(f.started).toHaveLength(1);
+      const runDir = join(f.root, f.initial.id);
+      expect(existsSync(join(runDir, "final/process_scope.yaml"))).toBe(false);
+      return { f, draft, runDir };
     }
 
     it("returns the unchanged draft visibly once its scope is proved empty", async () => {
@@ -451,6 +505,7 @@ describe("deferred promotion in the existing daemon queue", () => {
       const f = await fixture();
       const draft = (await f.create()).draft;
       const preflight = barrier();
+      cleanups.push(preflight.release);
       f.validate.mockImplementation(async () => preflight.promise);
       f.done.release();
       await vi.waitFor(() => expect(f.validate).toHaveBeenCalled());
@@ -488,21 +543,25 @@ describe("deferred promotion in the existing daemon queue", () => {
   it("publishes the same committed receipt after an acceptance notification throws", async () => {
     const f = await fixture();
     const draft = (await f.create()).draft;
+    const lost = vi.fn(() => {
+      throw new Error("lost notification");
+    });
     const original = SqlCommandStore.prototype.acceptInTx;
-    vi.spyOn(SqlCommandStore.prototype, "acceptInTx").mockImplementation(function (
+    const accepts = vi.spyOn(SqlCommandStore.prototype, "acceptInTx").mockImplementation(function (
       this: SqlCommandStore,
-      tx,
-      prepared,
+      ...args
     ) {
-      const accepted = original.call(this, tx, prepared);
-      tx.changes.afterCommit(() => {
-        throw new Error("lost notification");
-      });
+      const accepted = original.apply(this, args);
+      args[0].changes.afterCommit(lost);
       return accepted;
     });
     f.done.release();
     await vi.waitFor(() => expect(f.read(draft.draftId).state).toBe("dispatched"));
+    await f.daemon.deferred.drained();
+    expect(lost).toHaveBeenCalledOnce();
+    expect(accepts.mock.calls[0]?.[2]).toEqual({ owner: "deferred_message", id: draft.draftId });
     expect(f.started).toHaveLength(2);
+    expect(f.read(draft.draftId).successorJobId).toBe(f.started[1]!.ctx.jobId);
     expect((await f.create()).draft.successorJobId).toBe(f.started[1]!.ctx.jobId);
   });
   it("refuses raw Delegate/belt/child mutations and caller-owned snapshot injection before capture", async () => {
@@ -617,6 +676,7 @@ describe("deferred promotion in the existing daemon queue", () => {
     });
     const collection = await http("/runs");
     expect(collection.status).toBe(200);
+    expect(collection.body.runs).toContainEqual(expect.objectContaining({ jobId: f.initial.id }));
     expect(JSON.stringify(collection.body)).not.toContain('"verify"');
     expect(JSON.stringify(collection.body)).not.toContain('"capturedStart"');
     f.capture.mockRejectedValue(new Error("capture revoked"));
@@ -633,18 +693,27 @@ describe("deferred promotion in the existing daemon queue", () => {
         "succeeded",
       ),
     );
+    const publish = vi.fn();
     const afterRestart = new DeferredMessages({
       commands: f.sql.graph.commands,
       preparation: () => ({ capture: f.capture, validate: f.validate }),
       active: () => false,
       stopped: () => false,
-      publish: vi.fn(),
+      publish,
     });
     expect(afterRestart.read(draft.draftId)).toMatchObject({
       state: "held",
       hold: { code: "restart_requires_controller" },
     });
     await afterRestart.settled(f.initial.id);
+    expect(publish).not.toHaveBeenCalled();
+    expect(f.validate).not.toHaveBeenCalled();
+    expect(f.read(draft.draftId)).toMatchObject({
+      state: "held",
+      hold: { code: "restart_requires_controller" },
+      successorJobId: null,
+    });
+    expect(f.sql.records().map((row) => row.id)).toEqual([f.initial.id]);
     expect(f.started).toHaveLength(1);
   });
 });
@@ -672,6 +741,8 @@ describe("public Stop of a predecessor with a next message", () => {
       return { status: response.status, body: (await response.json()) as any };
     };
   }
+  const stopFence = (f: Fixture) =>
+    (f.daemon.deferred as unknown as { stopped: Set<string> }).stopped;
   const state = (f: Fixture, id: string) =>
     f.sql.graph.commands.queries.select({ ids: [id] })[0]?.state;
   const commands = (f: Fixture) =>
@@ -711,16 +782,16 @@ describe("public Stop of a predecessor with a next message", () => {
     const f = await fixture();
     const stop = await publicStop(f);
     const draft = (await f.create()).draft;
-    const preflight = barrier();
-    f.validate.mockImplementation(async () => preflight.promise);
-    f.done.release();
-    await vi.waitFor(() => expect(f.validate).toHaveBeenCalled());
-    expect(state(f, f.initial.id)).toBe("succeeded");
+    const preflight = await validating(f);
     const stopped = await stop(f.initial.id);
-    preflight.release();
-    await vi.waitFor(() => expect(f.validate).toHaveResolved());
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(f.read(draft.draftId)).toMatchObject({ state: "held", successorJobId: null });
+    expect(stopFence(f).has(draft.draftId)).toBe(false);
+    await afterValidation(preflight, f);
+    expect(stopFence(f).size).toBe(0);
+    expect(f.read(draft.draftId)).toMatchObject({
+      state: "held",
+      hold: { code: "stop_requested" },
+      successorJobId: null,
+    });
     expect(f.started).toHaveLength(1);
     expect(commands(f)).toBe(1);
     expect(stopped).toMatchObject({
@@ -857,8 +928,8 @@ describe("public Stop of a predecessor with a next message", () => {
   }
   async function afterValidation(preflight: ReturnType<typeof barrier>, f: Fixture) {
     preflight.release();
-    await vi.waitFor(() => expect(f.validate).toHaveResolved());
-    await new Promise((resolve) => setImmediate(resolve));
+    await f.daemon.deferred.drained();
+    expect(f.validate).toHaveResolved();
   }
   const unsaved = (draftId: string) => ({
     code: "next_message_hold_failed",
@@ -889,7 +960,10 @@ describe("public Stop of a predecessor with a next message", () => {
     const preflight = await validating(f);
     failHoldOnce();
     const stopped = await stop(f.initial.id);
+    expect(stopFence(f).has(draft.draftId)).toBe(true);
+    expect(f.read(draft.draftId).state).toBe("waiting");
     await afterValidation(preflight, f);
+    expect(stopFence(f).size).toBe(0);
     expect(f.started).toHaveLength(1);
     expect(commands(f)).toBe(1);
     expect(f.read(draft.draftId)).toMatchObject({
@@ -905,15 +979,14 @@ describe("public Stop of a predecessor with a next message", () => {
     const f = await fixture();
     const draft = (await f.create()).draft;
     failHoldOnce();
-    const outcome = await f.daemon
-      .dispatch("claudexor.cancel", { id: f.initial.id })
-      .catch((error: unknown) => error);
+    await expect(f.daemon.dispatch("claudexor.cancel", { id: f.initial.id })).rejects.toMatchObject(
+      { ...unsaved(draft.draftId), status: 503 },
+    );
     expect(f.started[0]!.ctx.signal.aborted).toBe(true);
     await vi.waitFor(() => expect(f.read(draft.draftId).state).toBe("held"));
     expect(f.read(draft.draftId).hold?.code).toBe("stop_requested");
     expect(f.started).toHaveLength(1);
     expect(commands(f)).toBe(1);
-    expect(outcome).toMatchObject({ ...unsaved(draft.draftId), status: 503 });
   });
 
   it("raw daemon cancel during validation reports the unsaved hold and never sends the draft", async () => {
@@ -921,9 +994,9 @@ describe("public Stop of a predecessor with a next message", () => {
     const draft = (await f.create()).draft;
     const preflight = await validating(f);
     failHoldOnce();
-    const outcome = await f.daemon
-      .dispatch("claudexor.cancel", { id: f.initial.id })
-      .catch((error: unknown) => error);
+    await expect(f.daemon.dispatch("claudexor.cancel", { id: f.initial.id })).rejects.toMatchObject(
+      { ...unsaved(draft.draftId), status: 503 },
+    );
     await afterValidation(preflight, f);
     expect(f.started).toHaveLength(1);
     expect(commands(f)).toBe(1);
@@ -932,7 +1005,6 @@ describe("public Stop of a predecessor with a next message", () => {
       hold: { code: "stop_requested" },
       successorJobId: null,
     });
-    expect(outcome).toMatchObject({ ...unsaved(draft.draftId), status: 503 });
   });
 
   // No hold can ever be saved, while acceptance and every other write still
@@ -956,35 +1028,26 @@ describe("public Stop of a predecessor with a next message", () => {
     );
   }
 
-  it.each(["held", "clear", "settle"] as const)(
-    "retires the temporary Stop fence after authoritative %s without sending the draft",
-    async (retirement) => {
-      const f = await fixture();
-      const stop = await publicStop(f);
-      const draft = (await f.create()).draft;
-      const preflight = await validating(f);
-      const stopped = (f.daemon as unknown as { deferred: { stopped: Set<string> } }).deferred
-        .stopped;
-      if (retirement !== "held") failHoldOnce();
-      const outcome = await stop(f.initial.id);
-      expect(outcome.status).toBe(retirement === "held" ? 200 : 503);
-      if (retirement !== "held") {
-        expect(stopped.has(draft.draftId)).toBe(true);
-        expect(f.read(draft.draftId).state).toBe("waiting");
-      }
-      if (retirement === "clear")
-        await f.mutate({
-          request: { action: "clear", draftId: draft.draftId, expectedRevision: 1 },
-          idempotencyKey: "clear-fenced",
-        });
-      if (retirement !== "settle") expect(stopped.has(draft.draftId)).toBe(false);
-      await afterValidation(preflight, f);
-      expect(stopped.size).toBe(0);
-      expect(f.read(draft.draftId).state).toBe(retirement === "clear" ? "cleared" : "held");
-      expect(f.started).toHaveLength(1);
-      expect(commands(f)).toBe(1);
-    },
-  );
+  it("retires the temporary Stop fence on clear before validation finishes", async () => {
+    const f = await fixture();
+    const stop = await publicStop(f);
+    const draft = (await f.create()).draft;
+    const preflight = await validating(f);
+    failHoldOnce();
+    expect((await stop(f.initial.id)).status).toBe(503);
+    expect(stopFence(f).has(draft.draftId)).toBe(true);
+    expect(f.read(draft.draftId).state).toBe("waiting");
+    await f.mutate({
+      request: { action: "clear", draftId: draft.draftId, expectedRevision: 1 },
+      idempotencyKey: "clear-fenced",
+    });
+    expect(stopFence(f).has(draft.draftId)).toBe(false);
+    await afterValidation(preflight, f);
+    expect(stopFence(f).size).toBe(0);
+    expect(f.read(draft.draftId).state).toBe("cleared");
+    expect(f.started).toHaveLength(1);
+    expect(commands(f)).toBe(1);
+  });
 
   it("repeated raw cancels retry a hold that can never be saved and never send or claim the draft", async () => {
     const f = await fixture();
@@ -993,16 +1056,18 @@ describe("public Stop of a predecessor with a next message", () => {
     const writes = failEveryHold();
     for (const attempt of [1, 2]) {
       const before = writes.mock.calls.length;
-      const outcome = await f.daemon
-        .dispatch("claudexor.cancel", { id: f.initial.id })
-        .catch((error: unknown) => error);
-      expect(outcome, `raw cancel ${attempt}`).toMatchObject({
-        ...unsaved(draft.draftId),
-        status: 503,
-      });
+      await expect(
+        f.daemon.dispatch("claudexor.cancel", { id: f.initial.id }),
+        `raw cancel ${attempt}`,
+      ).rejects.toMatchObject({ ...unsaved(draft.draftId), status: 503 });
       expect(writes.mock.calls.length, `raw cancel ${attempt}`).toBeGreaterThan(before);
     }
-    await afterValidation(preflight, f);
+    preflight.release();
+    await expect(f.daemon.deferred.drained()).rejects.toMatchObject({
+      code: "store_full",
+      status: 507,
+    });
+    expect(f.validate).toHaveResolved();
     expect(f.started).toHaveLength(1);
     expect(commands(f)).toBe(1);
     expect(f.read(draft.draftId)).toMatchObject({
@@ -1061,10 +1126,12 @@ describe("public Stop of a predecessor with a next message", () => {
   it("a store-recovery shutdown still tolerates a hold the corrupt store cannot save", async () => {
     const f = await fixture();
     const draft = (await f.create()).draft;
-    vi.spyOn(SqlDeferredMessages.prototype, "hold").mockImplementationOnce(() => {
+    const corrupt = vi.fn(() => {
       throw new StoreCorruptError("fixture: corrupt page");
     });
+    vi.spyOn(SqlDeferredMessages.prototype, "hold").mockImplementationOnce(corrupt);
     await f.daemon.stopForStoreRecovery();
+    expect(corrupt).toHaveBeenCalledOnce();
     expect(f.started[0]!.ctx.signal.aborted).toBe(true);
     expect(state(f, f.initial.id)).not.toBe("running");
     expect(f.read(draft.draftId).hold?.code).toBe("shutdown");
@@ -1128,6 +1195,7 @@ describe("the production stop's fence while a retention pass is held (#603)", ()
     const { f, pass, runtime, replace } = await replaceable();
     await idlePredecessor(f);
     const staging = barrier();
+    cleanups.push(staging.release);
     const original = SqlCommandStore.prototype.stageAcceptance;
     const stage = vi
       .spyOn(SqlCommandStore.prototype, "stageAcceptance")
@@ -1162,6 +1230,7 @@ describe("the production stop's fence while a retention pass is held (#603)", ()
       const { f, pass, runtime, replace } = await replaceable();
       await idlePredecessor(f);
       const holding = barrier();
+      cleanups.push(holding.release);
       const reached = vi.fn();
       if (step === "validate")
         f.validate.mockImplementationOnce(async () => {

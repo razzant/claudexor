@@ -125,14 +125,24 @@ it("lists all threads in order but reads attention artifacts only for succeeded 
     }),
   );
   const running = record("running", "running");
-  const threads = [blocked, clean, running].map((r, i) => ({
-    id: `thread-${i}`,
-    mode: "agent",
-    run_ids: [old.id, r.id],
-    head_run_id: r.id,
-    created_at: "2026-10-01T00:00:00Z",
-    updated_at: `2026-10-0${3 - i}T00:00:00Z`,
-  }));
+  const head = record("shared");
+  const threads = [
+    ...[blocked, clean, running].map((r, i) => ({
+      id: `thread-${i}`,
+      mode: "agent",
+      run_ids: [old.id, r.id],
+      head_run_id: r.id,
+      created_at: "2026-10-01T00:00:00Z",
+      updated_at: `2026-10-0${3 - i}T00:00:00Z`,
+    })),
+    ...[null, "missing", head.id, head.id].map((id, i) => ({
+      id: `t-${i}`,
+      mode: "agent",
+      head_run_id: id,
+      created_at: "2026-10-01T00:00:00Z",
+      updated_at: "2026-10-01T00:00:00Z",
+    })),
+  ];
   const problems = [
     {
       projectId: "missing",
@@ -142,7 +152,7 @@ it("lists all threads in order but reads attention artifacts only for succeeded 
     },
   ];
   await withServer(
-    [old, blocked, clean, running],
+    [old, blocked, clean, running, head],
     { listThreads: async () => ({ threads, problems }) },
     async (get, queries) => {
       io.reads = [];
@@ -153,9 +163,13 @@ it("lists all threads in order but reads attention artifacts only for succeeded 
         ["thread-0", true],
         ["thread-1", false],
         ["thread-2", false],
+        ["t-0", false],
+        ["t-1", false],
+        ["t-2", true],
+        ["t-3", true],
       ]);
       expect(body.problems).toEqual(problems);
-      expect(queries).toEqual([{ ids: [blocked.id, clean.id, running.id] }]);
+      expect(queries).toEqual([{ ids: ["blocked", "clean", "running", "missing", "shared"] }]);
       expect(io.reads.some((p) => p.startsWith(blocked.runDir!))).toBe(true);
       expect(
         io.reads.filter((p) => p.startsWith(old.runDir!) || p.startsWith(running.runDir!)),
@@ -320,27 +334,4 @@ it("observes active task and unparseable structured-output publication without a
   } finally {
     log.dispose();
   }
-});
-
-it("deduplicates addressed heads while preserving null, missing and duplicate thread rows", async () => {
-  const head = record("shared");
-  const threads = [null, "missing", head.id, head.id].map((id, i) => ({
-    id: `t-${i}`,
-    mode: "agent",
-    head_run_id: id,
-    created_at: "2026-10-01T00:00:00Z",
-    updated_at: "2026-10-01T00:00:00Z",
-  }));
-  await withServer([head], { listThreads: async () => ({ threads }) }, async (get, queries) => {
-    const response = await get("/v2/threads");
-    expect(response.status).toBe(200);
-    const body = ControlThreadListResponse.parse(await response.json());
-    expect(body.threads.map((t) => [t.id, t.needsHuman])).toEqual([
-      ["t-0", false],
-      ["t-1", false],
-      ["t-2", true],
-      ["t-3", true],
-    ]);
-    expect(queries).toEqual([{ ids: ["missing", "shared"] }]);
-  });
 });

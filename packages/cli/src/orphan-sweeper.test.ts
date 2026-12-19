@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -64,7 +65,6 @@ function recordProject(root: string): () => string[] {
 describe("crash-GC live-owner guard", () => {
   it("keeps envelopes whose recorded owner process is ALIVE and sweeps dead/markerless ones", async () => {
     const root = initRepo();
-    const stateDir = mkdtempSync(join(tmpdir(), "claudexor-sweep-state-"));
     try {
       // Live owner: THIS test process (same pid + command name).
       const live = envelope(root, "task-live", "a01", {
@@ -92,13 +92,11 @@ describe("crash-GC live-owner guard", () => {
       expect(actions.some((a) => a.includes("disposed orphan envelope task-dead/a01"))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
-      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
   it("without start-time proof: a live pid keeps only a FRESH envelope; a stale one is swept (bounded credential retention)", async () => {
     const root = initRepo();
-    const stateDir = mkdtempSync(join(tmpdir(), "claudexor-sweep-state-"));
     try {
       // Live pid, NO recorded start time (legacy/ps-less marker), fresh dir -> kept.
       const fresh = envelope(root, "task-fresh", "a01", { pid: process.pid, started: null });
@@ -137,18 +135,17 @@ describe("crash-GC live-owner guard", () => {
       expect(existsSync(nested)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
-      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
   it("is strictly read-only on a clean root: no journal file is created and nothing is swept (C1b)", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "claudexor-sweep-state-"));
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", stateDir);
     try {
       // A FRESH root has no journal tree at all. The sweep runs between the
       // startup's read-only preparation and its prepared activation, so any
       // file it creates here fails activation's revalidation and traps the
       // root on the recovery plane.
-      const journalRoot = join(realpathSync(stateDir), "journal");
       const actions = await sweepOrphanWorkspaces({
         // An unreadable command projection means no sweep, never a journal read.
         knownProjectRoots: () => {
@@ -158,15 +155,15 @@ describe("crash-GC live-owner guard", () => {
       // No project root is known on a clean root, so no envelope/branch action
       // may appear (the shared tmpdir ro-home sweep is environment-owned).
       expect(actions.filter((action) => !action.includes("stale tmp dir"))).toEqual([]);
-      expect(existsSync(journalRoot)).toBe(false);
+      expect(readdirSync(stateDir)).toEqual([]);
     } finally {
+      vi.unstubAllEnvs();
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
   it("startup sweep removes a dead in-place run's marked artifact child and preserves siblings", async () => {
     const root = initRepo();
-    const stateDir = mkdtempSync(join(tmpdir(), "claudexor-sweep-state-"));
     try {
       const artifactRoot = join(root, ".claudexor-artifacts");
       mkdirSync(artifactRoot);
@@ -202,7 +199,6 @@ describe("crash-GC live-owner guard", () => {
       expect(readFileSync(userFile, "utf8")).toBe("preserve me\n");
     } finally {
       rmSync(root, { recursive: true, force: true });
-      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 });
@@ -255,37 +251,21 @@ describe("crash-GC of the one-shot namespace (#503)", () => {
   };
   const sweep = () => sweepOrphanWorkspaces({ knownProjectRoots: () => [] });
 
-  it("disposes an orphan of the plain store", () =>
-    inConfig(async (_config, tree) => {
-      const base = oneShotEnvelope(oneShotRuntimeDir(), tree);
-      const actions = await sweep();
-      expect(existsSync(base)).toBe(false);
-      expect(actions).toContain(`disposed orphan envelope task-one/a01 under ${tree}`);
-    }));
-
-  it("never follows a linked store, and leaves what it links to intact", () =>
+  it.each(["store", "workspaces"])("leaves a linked one-shot %s and its target intact", (level) =>
     inConfig(async (config, tree) => {
       const moved = join(config, "another-store");
       const base = oneShotEnvelope(moved, tree);
-      symlinkSync(moved, oneShotRuntimeDir());
+      const store = oneShotRuntimeDir();
+      if (level === "workspaces") mkdirSync(store);
+      const linked = level === "store" ? store : join(store, "workspaces");
+      symlinkSync(level === "store" ? moved : join(moved, "workspaces"), linked);
       const actions = await sweep();
-      expect(existsSync(base)).toBe(true);
-      expect(actions).toContain(`kept namespace ${oneShotRuntimeDir()}: not a plain directory`);
-      expect(actions.filter((action) => action.includes("task-one"))).toEqual([]);
-    }));
-
-  it("never follows a linked workspaces directory of a plain store", () =>
-    inConfig(async (config, tree) => {
-      const moved = join(config, "another-store");
-      const base = oneShotEnvelope(moved, tree);
-      mkdirSync(oneShotRuntimeDir());
-      const linked = join(oneShotRuntimeDir(), "workspaces");
-      symlinkSync(join(moved, "workspaces"), linked);
-      const actions = await sweep();
+      expect(lstatSync(linked).isSymbolicLink()).toBe(true);
       expect(existsSync(base)).toBe(true);
       expect(actions).toContain(`kept namespace ${linked}: not a plain directory`);
       expect(actions.filter((action) => action.includes("task-one"))).toEqual([]);
-    }));
+    }),
+  );
 });
 
 describe("crash-GC stays inside the namespace it sweeps (#503)", () => {
@@ -557,6 +537,10 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       });
       const base = envelopeBaseOf(env);
       expect(base.startsWith(relocated)).toBe(true);
+      // The private clone has no branch in the project. Leave a real, older attempt ref there.
+      const branch = "claudexor/task-relocated/a01";
+      execFileSync("git", ["-C", tree, "branch", branch]);
+      expect(attemptBranches(tree)).toContain(branch);
       const owner = JSON.parse(readFileSync(join(base, "owner.json"), "utf8")) as object;
       writeFileSync(
         join(base, "owner.json"),
@@ -567,17 +551,35 @@ describe("crash-GC follows no link below the config root (#503)", () => {
 
       expect(actions).toContain(`disposed orphan envelope task-relocated/a01 under ${tree}`);
       expect(existsSync(base)).toBe(false);
-      expect(attemptBranches(tree)).not.toContain("claudexor/task-relocated/a01");
+      expect(attemptBranches(tree)).not.toContain(branch);
       expect(actions.join("\n")).not.toContain(LINK_REFUSED);
     }));
 
   it("still disposes against the recorded execution root of a project's own namespace", () =>
     inStores(async ({ tree, plain }) => {
-      const logical = orphanAt(join(projectRuntimeDir(tree), "workspaces"), "task-exec", plain);
+      const runtimeRoot = projectRuntimeDir(tree);
+      const manager = new WorkspaceManager(plain, { runtimeRoot });
+      const env = await manager.create({ taskId: "task-exec", attemptId: "a01", inPlace: true });
+      const logical = join(runtimeRoot, "workspaces", "task-exec", "a01");
+      const owned = manager.ensureArtifactDirectory(env);
+      expect(existsSync(owned)).toBe(true);
+      expect(owned.startsWith(join(plain, ".claudexor-artifacts"))).toBe(true);
+      writeFileSync(
+        join(logical, "owner.json"),
+        JSON.stringify({
+          pid: 999_999_990,
+          started: "Thu Jan  1 00:00:00 1970",
+          envelope_id: env.id,
+          workspace_mode: "in_place",
+          execution_root: plain,
+        }) + "\n",
+      );
       const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
       expect(existsSync(logical)).toBe(false);
       expect(actions).toContain(`disposed orphan envelope task-exec/a01 under ${plain}`);
-      expect(readFileSync(join(plain, "a.txt"), "utf8")).toBe("a\n");
+      expect(existsSync(owned)).toBe(false);
+      for (const folder of [tree, plain])
+        expect(readFileSync(join(folder, "a.txt"), "utf8")).toBe("a\n");
     }));
 });
 

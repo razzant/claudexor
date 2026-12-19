@@ -27,6 +27,7 @@ import {
   validateReleaseAttestation,
   validateReleaseInput,
   verifyArchivedReleaseAttestationSignature,
+  verifyReleaseAttestationSignature,
 } from "../../../scripts/lib/release-review-contract.mjs";
 import { bundleReleaseReviewVerifier } from "../../../scripts/lib/release-review-runtime.mjs";
 
@@ -106,7 +107,7 @@ function fixture() {
   return { attestation, authority, resign };
 }
 
-describe("operator owner-review publishing contract", () => {
+describe("historical owner-review evidence and release input", () => {
   it("requires the exact successful full-gate receipt shape", () => {
     const receipt = {
       program: "pnpm",
@@ -209,6 +210,14 @@ describe("operator owner-review publishing contract", () => {
     ["boolean review scope", (a: any) => (a.payload.reviews[0].reviewScope = false)],
     ["non-ISO start", (a: any) => (a.payload.reviews[0].startedAt = "yesterday")],
     [
+      "parseable but noncanonical start",
+      (a: any) => (a.payload.reviews[0].startedAt = "2026-08-06T00:00:00Z"),
+    ],
+    [
+      "short overlapping execution",
+      (a: any) => (a.payload.reviews[1].completedAt = "2026-08-06T00:00:01.500Z"),
+    ],
+    [
       "implausible wall time",
       (a: any) => (a.payload.reviews[0].completedAt = a.payload.reviews[0].startedAt),
     ],
@@ -250,7 +259,9 @@ describe("operator owner-review publishing contract", () => {
     const { attestation, authority, resign } = fixture();
     const forged = structuredClone(attestation);
     mutate(forged);
-    expect(validateReleaseAttestation(resign(forged), authority, expected).ok).toBe(false);
+    const signed = resign(forged);
+    expect(verifyReleaseAttestationSignature(signed, authority).ok).toBe(true);
+    expect(validateReleaseAttestation(signed, authority, expected).ok).toBe(false);
   });
 
   it("requires exactly the two ordered independent reviewer slots", () => {
@@ -475,15 +486,30 @@ describe("operator owner-review sealer", () => {
       }
 
       const keys = generateKeyPairSync("ed25519");
-      write(
-        authorityPath,
-        json({
-          schemaVersion: 1,
-          keyId: "fixture-key",
-          algorithm: "Ed25519",
-          publicKeyPem: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
-        }),
-      );
+      const authority = {
+        schemaVersion: 1,
+        keyId: "fixture-key",
+        algorithm: "Ed25519",
+        publicKeyPem: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
+      };
+      write(authorityPath, json(authority));
+      const checkedAttestation = (text: string) => {
+        const sealed = JSON.parse(text);
+        expect(
+          validateReleaseAttestation(sealed, authority, {
+            candidateSha: sha,
+            candidateTree: tree,
+            candidateVersion: CLAUDEXOR_VERSION,
+          }),
+        ).toEqual({ ok: true, reasons: [] });
+        expect(sealed.payload.evidence).toEqual({ manifestSha256, diffSha256, reviewWaveId: wave });
+        expect(sealed.payload.fullGate).toMatchObject({
+          receiptSha256: hash(gateBytes),
+          stdoutSha256: gate.stdout.sha256,
+          stderrSha256: gate.stderr.sha256,
+        });
+        return sealed;
+      };
       write(privateKeyPath, keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
       chmodSync(privateKeyPath, 0o600);
       const runSealer = (output: string, receipt = gatePath, base64Out?: string) =>
@@ -510,7 +536,7 @@ describe("operator owner-review sealer", () => {
       const result = runSealer(out);
       expect(result.stderr).toBe("");
       expect(result.status).toBe(0);
-      expect(JSON.parse(readFileSync(out, "utf8"))).toMatchObject({
+      expect(checkedAttestation(readFileSync(out, "utf8"))).toMatchObject({
         schemaVersion: 7,
         payload: {
           candidateSha: sha,
@@ -571,26 +597,10 @@ describe("operator owner-review sealer", () => {
       expect(runtimeDriftRefused.stderr).toContain("drifted after full gate");
       write(verifierPath, verifierBytes);
       const sameOutput = join(root, "same-output.json");
-      const sameOutputRefused = spawnSync(
-        process.execPath,
-        [
-          sealer,
-          "--full-gate-receipt",
-          gatePath,
-          "--evidence-dir",
-          evidence,
-          "--review-artifacts",
-          artifacts,
-          "--private-key",
-          privateKeyPath,
-          "--authority",
-          authorityPath,
-          "--out",
-          sameOutput,
-          "--base64-out",
-          `${root}/unused/../same-output.json`,
-        ],
-        { cwd: candidate, encoding: "utf8" },
+      const sameOutputRefused = runSealer(
+        sameOutput,
+        gatePath,
+        `${root}/unused/../same-output.json`,
       );
       expect(sameOutputRefused.status).toBe(1);
       expect(sameOutputRefused.stderr).toContain("must be different paths");
@@ -603,71 +613,46 @@ describe("operator owner-review sealer", () => {
       expect(reportDriftRefused.stderr).toContain("does not match its metadata binding");
       write(solReportPath, reports.sol);
 
-      // A verdict outside pass|warn refuses (fail-closed blocking verdicts).
       const solMetadataPath = join(reviewerDirs.sol, "metadata.json");
-      write(solMetadataPath, json({ ...metadataFor("sol"), verdict: "block" }));
-      const blockingRefused = runSealer(join(root, "blocking-refused.json"));
-      expect(blockingRefused.status).toBe(1);
-      expect(blockingRefused.stderr).toContain("is not pass or warn");
-
-      // A family outside the approved set refuses without guessing from slugs.
-      write(solMetadataPath, json({ ...metadataFor("sol"), model_family: "other-model" }));
-      const substituteRefused = runSealer(join(root, "substitute-refused.json"));
-      expect(substituteRefused.status).toBe(1);
-      expect(substituteRefused.stderr).toContain("outside the owner-approved set");
-
-      write(
-        solMetadataPath,
-        json({ ...metadataFor("sol"), model_family: "fable-5", model: "vendor/fable-5" }),
+      const metadata = metadataFor("sol");
+      const refuseMetadata = (name: string, value: object, reason: string) => {
+        write(solMetadataPath, json(value));
+        const refusal = runSealer(join(root, `${name}-refused.json`));
+        expect(refusal.status, name).toBe(1);
+        expect(refusal.stderr, name).toContain(reason);
+      };
+      refuseMetadata("blocking", { ...metadata, verdict: "block" }, "is not pass or warn");
+      refuseMetadata(
+        "substitute",
+        { ...metadata, model_family: "other-model" },
+        "outside the owner-approved set",
       );
-      const duplicateFamilyRefused = runSealer(join(root, "duplicate-family-refused.json"));
-      expect(duplicateFamilyRefused.status).toBe(1);
-      expect(duplicateFamilyRefused.stderr).toContain("model families must be distinct");
-
+      refuseMetadata(
+        "duplicate-family",
+        { ...metadata, model_family: "fable-5", model: "vendor/fable-5" },
+        "model families must be distinct",
+      );
       for (const field of ["model", "harness"] as const) {
-        write(solMetadataPath, json({ ...metadataFor("sol"), [field]: "  " }));
-        const blankRefused = runSealer(join(root, `blank-${field}-refused.json`));
-        expect(blankRefused.status).toBe(1);
-        expect(blankRefused.stderr).toContain(`${field} must be a nonempty string`);
+        refuseMetadata(
+          `blank-${field}`,
+          { ...metadata, [field]: "  " },
+          `${field} must be a nonempty string`,
+        );
       }
-
-      // Non-overlapping executions refuse: the pair must run concurrently.
-      write(
-        solMetadataPath,
-        json({
-          ...metadataFor("sol"),
+      refuseMetadata(
+        "overlap",
+        {
+          ...metadata,
           started_at: "2026-08-06T00:20:00.000Z",
           completed_at: "2026-08-06T00:30:00.000Z",
-        }),
+        },
+        "did not overlap",
       );
-      const overlapRefused = runSealer(join(root, "overlap-refused.json"));
-      expect(overlapRefused.status).toBe(1);
-      expect(overlapRefused.stderr).toContain("did not overlap");
-
-      // A delta review scope refuses: both slots must review the full context.
-      write(solMetadataPath, json({ ...metadataFor("sol"), review_scope: "delta" }));
-      const deltaScopeRefused = runSealer(join(root, "delta-scope-refused.json"));
-      expect(deltaScopeRefused.status).toBe(1);
-      expect(deltaScopeRefused.stderr).toContain("is not full");
-
-      // A boolean review scope refuses the same way.
-      write(solMetadataPath, json({ ...metadataFor("sol"), review_scope: false }));
-      const falseScopeRefused = runSealer(join(root, "false-scope-refused.json"));
-      expect(falseScopeRefused.status).toBe(1);
-      expect(falseScopeRefused.stderr).toContain("is not full");
-
-      // A missing review_scope refuses on the exact-key metadata shape.
-      const { review_scope: _omitted, ...withoutScope } = metadataFor("sol");
-      write(solMetadataPath, json(withoutScope));
-      const missingScopeRefused = runSealer(join(root, "missing-scope-refused.json"));
-      expect(missingScopeRefused.status).toBe(1);
-      expect(missingScopeRefused.stderr).toContain("metadata shape is invalid");
-
-      // An extra unknown metadata key refuses: nothing is silently ignored.
-      write(solMetadataPath, json({ ...metadataFor("sol"), full_context: true }));
-      const extraKeyRefused = runSealer(join(root, "extra-key-refused.json"));
-      expect(extraKeyRefused.status).toBe(1);
-      expect(extraKeyRefused.stderr).toContain("metadata shape is invalid");
+      refuseMetadata("delta-scope", { ...metadata, review_scope: "delta" }, "is not full");
+      refuseMetadata("false-scope", { ...metadata, review_scope: false }, "is not full");
+      const { review_scope: _omitted, ...withoutScope } = metadata;
+      refuseMetadata("missing-scope", withoutScope, "metadata shape is invalid");
+      refuseMetadata("extra-key", { ...metadata, full_context: true }, "metadata shape is invalid");
       write(solMetadataPath, json(metadataFor("sol")));
 
       // A report quoting credential-shaped synthetic fixtures (review evidence
@@ -686,11 +671,12 @@ describe("operator owner-review sealer", () => {
       expect(fixtureSealed.stderr).toBe("");
       expect(fixtureSealed.status).toBe(0);
       const sealedJson = readFileSync(fixtureOut, "utf8");
-      expect(JSON.parse(sealedJson).payload.reviews[1]).toMatchObject({
+      expect(checkedAttestation(sealedJson).payload.reviews[1]).toMatchObject({
         slot: "reviewer-2",
         reportSha256: hash(fixtureReport),
       });
       const sealedBase64 = Buffer.from(readFileSync(fixtureBase64, "utf8").trim(), "base64");
+      expect(sealedBase64.equals(Buffer.from(sealedJson.trim()))).toBe(true);
       for (const published of [sealedJson, sealedBase64.toString("utf8")])
         for (const fragment of ["Quoted fixtures", fixtureBearer, fixtureKey])
           expect(published).not.toContain(fragment);
@@ -709,6 +695,7 @@ describe("operator owner-review sealer", () => {
       rmSync(join(reviewerDirs.fable, "report.md"));
       const missingRefused = runSealer(join(root, "missing-refused.json"));
       expect(missingRefused.status).toBe(1);
+      expect(missingRefused.stderr).toContain("report.md");
       write(join(reviewerDirs.fable, "report.md"), reports.fable);
 
       // Different slugs, families and harnesses seal without an alias catalog.
@@ -731,11 +718,9 @@ describe("operator owner-review sealer", () => {
       expect(alternateResult.stderr).toBe("");
       expect(alternateResult.status).toBe(0);
       expect(
-        JSON.parse(readFileSync(alternateOut, "utf8")).payload.reviews.map((review: any) => [
-          review.modelFamily,
-          review.model,
-          review.harness,
-        ]),
+        checkedAttestation(readFileSync(alternateOut, "utf8")).payload.reviews.map(
+          (review: any) => [review.modelFamily, review.model, review.harness],
+        ),
       ).toEqual([
         ["fable-5", "claude-fable-5-thinking-medium", "cursor"],
         ["kimi-k3", "moonshot/kimi-k3", "another-harness"],

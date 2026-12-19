@@ -12,6 +12,13 @@ const metered = (estimatedUsd: number | null = null) =>
     estimatedUsd,
   });
 
+// Let queued continuations run before releasing the child.
+const stillWaiting = (drain: Promise<void>) =>
+  Promise.race([
+    drain.then(() => false),
+    new Promise<boolean>((resolve) => setImmediate(() => resolve(true))),
+  ]);
+
 describe("DelegationBudgetAuthority", () => {
   it("attaches admitted children to one shared hard cap and local totals", () => {
     const authority = new DelegationBudgetAuthority();
@@ -72,14 +79,17 @@ describe("DelegationBudgetAuthority", () => {
     authority.registerParent("parent", root);
     authority.noteChildAccepted("parent", "job-child");
     const child = authority.attachChild("parent", "job-child", "child", "task");
-    child.reserve({
+    const reservation = child.reserve({
       taskId: "task",
       intent: "implement",
       harnessId: "child",
       cost: metered(0.8),
     });
+    expect(reservation.granted).toBe(true);
+    expect(root.remainingUsd()).toBeCloseTo(0.2);
     authority.beginParentClose("parent");
     const drained = authority.waitForChildren("parent", 1_000);
+    expect(await stillWaiting(drained)).toBe(true);
     authority.releaseRun("child");
     await expect(drained).resolves.toBeUndefined();
     expect(root.remainingUsd()).toBe(1);
@@ -93,26 +103,36 @@ describe("DelegationBudgetAuthority", () => {
     authority.noteChildAccepted("parent", "job-queued");
     authority.beginParentClose("parent");
     const drained = authority.waitForChildren("parent", 1_000);
+    expect(await stillWaiting(drained)).toBe(true);
     authority.cancelAcceptedChild("parent", "job-queued");
     await expect(drained).resolves.toBeUndefined();
   });
 
   it("signals every admission and waits for delayed child settlement before draining", async () => {
-    let authority!: DelegationBudgetAuthority;
+    let finish!: () => void;
+    const released = new Promise<void>((resolve) => (finish = resolve));
     const cancelled: string[] = [];
-    authority = new DelegationBudgetAuthority({
-      cancelAdmission: async (admissionId) => {
-        cancelled.push(admissionId);
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        authority.releaseRun("child");
+    const authority = new DelegationBudgetAuthority({
+      cancelAdmission: async (id) => {
+        cancelled.push(id);
+        await released;
+        if (id === "job-child") authority.releaseRun("child");
+        else authority.cancelAcceptedChild("parent", id);
       },
     });
     authority.registerParent("parent", new BudgetLedger());
     authority.noteChildAccepted("parent", "job-child");
     authority.attachChild("parent", "job-child", "child", "task-child");
+    authority.noteChildAccepted("parent", "queued");
     authority.beginParentClose("parent");
-    await expect(authority.waitForChildren("parent", 1_000)).resolves.toBeUndefined();
-    expect(cancelled).toEqual(["job-child"]);
+    const drained = authority.waitForChildren("parent", 1_000);
+    try {
+      expect(await stillWaiting(drained)).toBe(true);
+      expect(cancelled.sort()).toEqual(["job-child", "queued"]);
+    } finally {
+      finish();
+    }
+    await expect(drained).resolves.toBeUndefined();
   });
 
   it("attempts every child cancellation even when one daemon cancellation throws synchronously", async () => {

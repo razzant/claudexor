@@ -55,6 +55,7 @@ import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
  */
 type Frame = Record<string, unknown>;
 type Behavior =
+  | { exhaustsAt: number }
   | "refuse"
   | "refuse_wire"
   | "refuse_queued"
@@ -109,7 +110,7 @@ afterEach(
 
 /** The scripted vendor app-server of one spawn; it also writes that turn's rollout record. */
 function vendor(
-  behavior: Behavior,
+  scenario: Behavior,
   home: string,
   threadSeq: () => string,
   cwd: string,
@@ -125,6 +126,7 @@ function vendor(
       wake?.();
       wake = undefined;
     };
+    const behavior = typeof scenario === "string" ? scenario : "succeed";
     const failed = behavior !== "succeed" && behavior !== "review_clean";
     const splitTransport = behavior === "transport_split" || behavior === "transport_split_quota";
     const rollout = (
@@ -190,6 +192,20 @@ function vendor(
               item("item/completed", { ...command, status: "completed", exitCode: 0 }),
             );
           }
+          if (typeof scenario === "object")
+            push({
+              method: "account/rateLimits/updated",
+              params: {
+                rateLimits: {
+                  limitId: "codex",
+                  primary: {
+                    usedPercent: 100,
+                    windowDurationMins: 300,
+                    resetsAt: scenario.exhaustsAt,
+                  },
+                },
+              },
+            });
           if (behavior === "succeed" || behavior === "review_clean") {
             const text = behavior === "succeed" ? "done" : "```json\n[]\n```";
             push(item("item/completed", { type: "agentMessage", id: "answer", text }), {
@@ -537,7 +553,7 @@ function fixture(
 }
 
 /**
- * The installed Ouroboros consumer's ONE reader of window-exhausted run failures,
+ * The legacy Ouroboros reader of window-exhausted run failures,
  * mirrored byte-for-byte in behavior (`ouroboros/gateways/claudexor.py`
  * `_window_exhausted_refusal` and `WINDOW_EXHAUSTED_CODES`, cross-repo contract
  * B1, at fee36369): `subscription_window_exhausted` ALWAYS becomes the class that
@@ -616,46 +632,46 @@ describe("Codex typed usage refusal, adapter → orchestrator → daemon (#558, 
     expect(pool.result.lifecycle).toBe("succeeded");
   });
 
-  it("the installed Ouroboros reader never takes the unknown reopening for a timer that heals, while a known window still is one", async () => {
-    const f = fixture({ a: () => "refuse_after_progress", b: () => "succeed", c: () => "succeed" });
-    const later = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
-    // b: a vendor window the vendor dated (the poller's own spent window).
-    f.quota.upsert({
-      subject: {
-        harness: "codex",
-        credential_route: "vendor_native",
-        plan_label: null,
-        subject_id: "b",
-      },
-      constraints: [
-        {
-          id: "primary",
-          label: "5 hour",
-          used_ratio: 1,
-          window_seconds: 18_000,
-          resets_at: later,
-          cooldown_until: null,
-        },
-      ],
-      source: "codex_app_server",
-      observed_at: new Date().toISOString(),
-      freshness: "fresh",
+  it("keeps a known Codex reset distinct from an unknown reopening for the legacy Ouroboros reader", async () => {
+    const resetSeconds = Math.floor(Date.now() / 1000) + 3600;
+    const reset = new Date(resetSeconds * 1000).toISOString();
+    const f = fixture({
+      a: () => "refuse_after_progress",
+      b: () => ({ exhaustsAt: resetSeconds }),
+      c: () => "succeed",
     });
+    // A dated window on a neighbour must never date the refusal on a.
+    const observed = await f.runOnce("b");
+    expect(observed.spawns).toEqual([{ profile: "b", resume: null }]);
+    expect(observed.result.lifecycle).toBe("succeeded");
 
     const immediate = await f.runOnce("a");
-    expect(immediate.failure).not.toBeNull();
+    const undated = {
+      code: null,
+      resetsAt: null,
+      category: "harness_unavailable",
+      quotaRefusal: { basis: "provider_cooldown" },
+    };
+    expect(immediate.spawns).toEqual([{ profile: "a", resume: null }]);
+    expect(immediate.failure).toMatchObject(undated);
     expect(oldOuroborosHealsOnTimer(immediate.failure!)).toBe(false);
     const preflight = await f.runOnce("a");
     expect(preflight.spawns).toEqual([]);
+    expect(preflight.failure).toMatchObject(undated);
     expect(oldOuroborosHealsOnTimer(preflight.failure!)).toBe(false);
 
     // Control: the dated vendor window keeps today's timer meaning and its reset.
     const known = await f.runOnce("b");
     expect(known.spawns).toEqual([]);
-    expect(known.failure).toMatchObject({ code: "subscription_window_exhausted", resetsAt: later });
+    expect(known.failure).toMatchObject({
+      code: "subscription_window_exhausted",
+      resetsAt: reset,
+      quotaRefusal: { basis: "provider_window", constraintId: "codex:primary", usedRatio: 1 },
+    });
     expect(oldOuroborosHealsOnTimer(known.failure!)).toBe(true);
 
-    // A pool with the unknown refusal beside a dated member never dates the pool.
+    // A full account read can report a different window with its own reset.
+    const later = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
     f.quota.upsert({
       subject: {
         harness: "codex",
@@ -677,6 +693,17 @@ describe("Codex typed usage refusal, adapter → orchestrator → daemon (#558, 
       observed_at: new Date().toISOString(),
       freshness: "fresh",
     });
+
+    const full = await f.runOnce("c");
+    expect(full.spawns).toEqual([]);
+    expect(full.failure).toMatchObject({
+      code: "subscription_window_exhausted",
+      resetsAt: later,
+      quotaRefusal: { basis: "provider_window", constraintId: "primary", usedRatio: 1 },
+    });
+    expect(oldOuroborosHealsOnTimer(full.failure!)).toBe(true);
+
+    // Neither date gives the entire pool a known reopening.
     const pool = await f.runOnce();
     expect(pool.spawns).toEqual([]);
     expect(pool.failure).toMatchObject({ code: "credential_pool_exhausted", resetsAt: null });
@@ -713,6 +740,15 @@ describe("Codex typed usage refusal, adapter → orchestrator → daemon (#558, 
     expect(first.spawns).toEqual([{ profile: "a", resume: null }]);
     expect(first.failure).toMatchObject({ code: null, resetsAt: null });
     expect(oldOuroborosHealsOnTimer(first.failure!)).toBe(false);
+    const constraints = f.quota
+      .read()
+      .snapshots.filter((s) => s.subject.harness === "codex" && s.subject.subject_id === "a")
+      .flatMap((s) => s.constraints);
+    // The typed rollout record alone cools the account; its words add no plain cooldown.
+    expect(constraints).toEqual([
+      expect.objectContaining({ id: REOPENING_UNKNOWN_COOLDOWN_ID, resets_at: null }),
+    ]);
+    expect(Date.parse(constraints[0]?.cooldown_until ?? "")).toBeGreaterThan(Date.now());
     const next = await f.runOnce("a");
     expect(next.spawns).toEqual([]);
     expect(next.failure).toMatchObject({
@@ -1216,7 +1252,7 @@ describe("a Codex failure's own cause reaches the run's readers (#633, #635, #62
     expect(reportedCause(run.failure!.safeMessage)).toContain("final/retained-output.md");
   });
 
-  it("#644 shape, unchanged since 5.1.0: credits out with no numbers stays a typed refusal with no reset, window or balance invented", async () => {
+  it("#644 credits out with no numbers keeps the cause in every reader without inventing a reset or balance", async () => {
     const f = fixture({ a: () => "refuse_credits" });
     const run = await f.runOnce("a");
     // One fake turn, ended (systemError, then the process closes), before any other.
@@ -1247,12 +1283,8 @@ describe("a Codex failure's own cause reaches the run's readers (#633, #635, #62
     expect(resources.diagnostics?.value).toContainEqual(
       expect.objectContaining({ code: "workspace_member_credits_depleted" }),
     );
-    expect((await f.runOnce("a")).spawns).toEqual([]);
-  });
 
-  it("#644 shape, new: the record, the job error and every reader name the vendor's own code and words", async () => {
-    const f = fixture({ a: () => "refuse_credits" });
-    const run = await f.runOnce("a");
+    // The same refusal reaches both API versions and the two MCP projections.
     const cause = `(vendor codex_rollout: usage_limit_exceeded, "${CREDITS}")`;
     expect(run.failure!.safeMessage.split("\n")[0]).toContain(cause);
     expect(run.result.summary.split("\n")[0]).toContain(cause);
@@ -1264,5 +1296,7 @@ describe("a Codex failure's own cause reaches the run's readers (#633, #635, #62
     const summary = read.detail["summary"] as Record<string, unknown>;
     expect(String(summary["error"]).split("\n")[0]).toContain(cause);
     expect(reportedCause(run.failure!.safeMessage)).toContain(cause);
+
+    expect((await f.runOnce("a")).spawns).toEqual([]);
   });
 });

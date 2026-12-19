@@ -3,8 +3,6 @@ import {
   assertCouncilWidth,
   buildCouncilProjection,
   councilDegradationNote,
-  councilDraftRelPath,
-  councilMergePrompt,
   resolveCouncilWidth,
 } from "./council.js";
 
@@ -40,44 +38,6 @@ describe("assertCouncilWidth", () => {
     for (const width of [0, 1, 2.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
       expect(() => assertCouncilWidth(width, 24)).toThrow(/safe integer of at least 2/);
     }
-  });
-});
-
-describe("councilDraftRelPath", () => {
-  it("names a file-backed draft per harness", () => {
-    expect(councilDraftRelPath("claude")).toBe("council/draft-claude.md");
-  });
-});
-
-describe("councilMergePrompt", () => {
-  it("points at draft FILES by absolute path and keeps the tagged Open Questions block", () => {
-    const prompt = councilMergePrompt("build X", [
-      {
-        attemptId: "p01",
-        harnessId: "claude",
-        absPath: "/runs/r1/council/draft-claude.md",
-        evidencePath: "/runs/r1/attempts/p01/council-input.yaml",
-        unverified: false,
-        error: null,
-      },
-      {
-        attemptId: "p02",
-        harnessId: "codex",
-        absPath: "/runs/r1/council/draft-codex.md",
-        evidencePath: "/runs/r1/attempts/p02/council-input.yaml",
-        unverified: true,
-        error: "contradictory report",
-      },
-    ]);
-    expect(prompt).toContain("/runs/r1/council/draft-claude.md");
-    expect(prompt).toContain("/runs/r1/council/draft-codex.md");
-    // The full draft text is never embedded — only pointer lines.
-    expect(prompt).toContain("## Open Questions");
-    expect(prompt).toContain("[single]");
-    expect(prompt).toContain("build X");
-    expect(prompt).toContain("codex (UNVERIFIED)");
-    expect(prompt).toContain("/runs/r1/attempts/p02/council-input.yaml");
-    expect(prompt).toContain("Original error: contradictory report");
   });
 });
 

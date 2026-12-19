@@ -417,9 +417,10 @@ describe("CLI and MCP consumers of the additive read", () => {
     await currentDaemon(optInRead);
     let out = capture();
     expect(await profilesCommandWithDeps(parseArgs(["profiles"]), false)).toBe(0);
-    expect(out()).toContain(
-      "    recent refusal · claude-fable-5-1 · capability_refused (model_not_found) · observed 2026-10-13T08:30:00.000Z, expires 2099-01-01T00:00:00.000Z",
-    );
+    const refusal =
+      "recent refusal · claude-fable-5-1 · capability_refused (model_not_found) · observed 2026-10-13T08:30:00.000Z, expires 2099-01-01T00:00:00.000Z";
+    expect(out()).toContain(`    ${refusal}`);
+    expect(out().match(/recent refusal · claude-fable-5-1/g)).toHaveLength(1);
     // The soft pre-progress mark, capability mark, overload mark and duplicate identity keep their own lines.
     expect(out()).toContain("    recent refusal · claude-opus-5-5 · observed");
     expect(out()).toContain(
@@ -434,7 +435,8 @@ describe("CLI and MCP consumers of the additive read", () => {
     vi.restoreAllMocks();
     out = capture();
     expect(await accountsCommandWithDeps(parseArgs(["accounts"]), false)).toBe(0);
-    expect(out()).toContain("recent refusal · claude-fable-5-1 · capability_refused");
+    expect(out()).toContain(refusal);
+    expect(out().match(/recent refusal · claude-fable-5-1/g)).toHaveLength(1);
     vi.restoreAllMocks();
     out = capture();
     expect(await accountsCommandWithDeps(parseArgs(["accounts", "--json"]), true)).toBe(0);

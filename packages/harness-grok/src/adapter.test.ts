@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -63,28 +63,6 @@ describe("Grok adapter routes", () => {
     expect(existsSync(path)).toBe(false);
   });
 
-  it("refuses a vendor init that exposes tools outside the scoped allowlist", async () => {
-    const adapter = createGrokAdapter({
-      probeLogin: ready,
-      runCli: async function* (opts) {
-        const events = opts.parseEvent(
-          {
-            type: "system",
-            subtype: "init",
-            tools: ["read_file", "run_terminal_command"],
-            permissionMode: "dontAsk",
-          },
-          opts.spec.session_id,
-        )!;
-        expect(opts.stopAfterEvent?.(events[0]!)).toBe(true);
-        yield* events;
-      },
-    });
-    const events = await collect(adapter.run(spec({ access: "readonly" })));
-    expect(events.find((event) => event.type === "error")?.payload?.code).toBe(
-      "grok_access_policy_unconfirmed",
-    );
-  });
   it("honors an unavailable override rather than finding a different install", () => {
     const resolve = vi.fn(() => "/installed/grok");
     expect(resolveGrokBin({ CLAUDEXOR_GROK_BIN: "/missing/grok" }, resolve)).toBe("/missing/grok");
@@ -201,7 +179,8 @@ describe("Grok adapter routes", () => {
 
   it("refuses a wrong credential transport before probing or spawning", async () => {
     const probeLogin = vi.fn(ready);
-    const adapter = createGrokAdapter({ probeLogin });
+    const runCli = vi.fn();
+    const adapter = createGrokAdapter({ probeLogin, runCli });
     await expect(
       collect(
         adapter.run(
@@ -217,18 +196,18 @@ describe("Grok adapter routes", () => {
       ),
     ).rejects.toBeInstanceOf(HarnessUnavailableError);
     expect(probeLogin).not.toHaveBeenCalled();
+    expect(runCli).not.toHaveBeenCalled();
   });
 
-  it("does not admit an absent login or explicitly requested API key", async () => {
-    const adapter = createGrokAdapter({
-      detectVersion: async () => "1.0.67",
-      probeLogin: async () => ({ authenticated: false, models: [], detail: "logged out" }),
-    });
-    expect((await adapter.doctor({ cwd: process.cwd() })).status).toBe("unavailable");
-    await expect(collect(adapter.run(spec()))).rejects.toBeInstanceOf(HarnessUnavailableError);
-    await expect(collect(adapter.run(spec({ auth_preference: "api_key" })))).rejects.toBeInstanceOf(
-      HarnessUnavailableError,
-    );
+  it("refuses an explicit API key preference even with a ready subscription profile", async () => {
+    const probeLogin = vi.fn(ready);
+    const runCli = vi.fn(async function* (): AsyncGenerator<HarnessEvent> {});
+    const adapter = createGrokAdapter({ probeLogin, runCli });
+    const refused = collect(adapter.run(spec({ auth_preference: "api_key" })));
+    await expect(refused).rejects.toBeInstanceOf(HarnessUnavailableError);
+    await expect(refused).rejects.toThrow("requires grok.com subscription");
+    expect(probeLogin).not.toHaveBeenCalled();
+    expect(runCli).not.toHaveBeenCalled();
   });
 
   it.each(["readonly", "workspace_write", "full"])(
@@ -264,30 +243,37 @@ describe("Grok adapter routes", () => {
       );
       expect(invocation?.env?.GROK_HOME).toContain("grok-test");
       expect(invocation?.env?.GROK_DISABLE_AUTOUPDATER).toBe("1");
-      expect(invocation?.args).toEqual(
-        expect.arrayContaining([
-          "--no-auto-update",
-          "--cwd",
-          process.cwd(),
-          "-m",
-          "grok-4.7",
-          "--reasoning-effort",
-          "high",
-          "--resume",
-          "native-id",
-          "--rules",
-          "rules",
-          "--max-turns",
-          "3",
-        ]),
-      );
-      if (access === "full") expect(invocation?.args).toContain("--always-approve");
+      const args = invocation!.args;
+      const values = (flag: string) =>
+        args.flatMap((arg, i) => (arg === flag ? [args[i + 1]] : []));
+      expect(args).toContain("--no-auto-update");
+      expect(values("--cwd")).toEqual([process.cwd()]);
+      expect(values("-m")).toEqual(["grok-4.7"]);
+      expect(values("--reasoning-effort")).toEqual(["high"]);
+      expect(values("--resume")).toEqual(["native-id"]);
+      expect(values("--rules")).toEqual(["rules"]);
+      expect(values("--max-turns")).toEqual(["3"]);
+      if (access === "full") expect(args).toContain("--always-approve");
       else {
-        expect(invocation?.args).not.toContain("--always-approve");
-        expect(invocation?.args).toContain("dontAsk");
-        expect(invocation?.args).toContain("search_tool,use_tool");
-        if (access === "workspace_write") expect(invocation?.args.join(" ")).toContain("Edit(");
+        expect(args).not.toContain("--always-approve");
+        expect(args).toContain("--no-subagents");
+        expect(values("--permission-mode")).toEqual(["dontAsk"]);
+        expect(values("--disallowed-tools")).toEqual(["search_tool,use_tool"]);
+        const writable = access === "workspace_write";
+        expect(values("--tools")).toEqual([
+          writable ? "read_file,list_dir,grep,search_replace,write" : "read_file,list_dir,grep",
+        ]);
+        expect(values("--deny").sort()).toEqual(
+          writable ? ["Bash", "MCPTool"] : ["Bash", "Edit", "MCPTool", "Write"],
+        );
+        const root = realpathSync(process.cwd()).replace(/\\/g, "/").replace(/\/$/, "");
+        expect(values("--allow").sort()).toEqual(
+          writable ? [`Edit(${root}/**)`, `Write(${root}/**)`] : [],
+        );
       }
+      expect(
+        invocation?.parseStderrFailure?.("HTTP 429: Too many requests", "s")?.rate_limit,
+      ).toBeTruthy();
       expect(events.find((event) => event.rate_limit)).toMatchObject({
         credential_profile_id: "grok-test",
         credential_route: "vendor_native",

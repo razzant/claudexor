@@ -2,9 +2,17 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { primaryOutputCandidatesForCli, primaryOutputForCli } from "./primary-output.js";
+import { primaryOutputForCli } from "./primary-output.js";
 
 const tempRoots: string[] = [];
+
+function createRun() {
+  const root = mkdtempSync(join(tmpdir(), "claudexor-cli-primary-output-"));
+  tempRoots.push(root);
+  const finalDir = join(root, "final");
+  mkdirSync(finalDir);
+  return { root, finalDir };
+}
 
 afterEach(() => {
   for (const root of tempRoots.splice(0)) {
@@ -13,34 +21,27 @@ afterEach(() => {
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 describe("primaryOutputForCli", () => {
-  it("prefers an agent answer artifact before summary or patch output", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-cli-primary-output-"));
-    tempRoots.push(root);
-    const finalDir = join(root, "final");
-    mkdirSync(finalDir, { recursive: true });
-    writeFileSync(join(finalDir, "answer.md"), "agent answer\n");
+  it("uses the agent answer before the patch and never promotes the legacy summary", () => {
+    const { root, finalDir } = createRun();
     writeFileSync(join(finalDir, "summary.md"), "summary text\n");
-    writeFileSync(join(finalDir, "patch.diff"), "diff --git a/a b/a\n");
+    expect(primaryOutputForCli(root, "agent")).toBeNull();
 
-    expect(primaryOutputForCli(root, "agent")).toMatchObject({
+    const patch = { kind: "patch", path: "final/patch.diff", text: "diff --git a/a b/a\n" };
+    writeFileSync(join(finalDir, "patch.diff"), patch.text);
+    expect(primaryOutputForCli(root, "agent")).toEqual(patch);
+
+    writeFileSync(join(finalDir, "answer.md"), "agent answer\n");
+    expect(primaryOutputForCli(root, "agent")).toEqual({
       kind: "answer",
       path: "final/answer.md",
       text: "agent answer\n",
     });
-  });
-
-  it("keeps answer first in the default write-mode candidate order (summary.md retired, V8)", () => {
-    expect(primaryOutputCandidatesForCli("agent").map((candidate) => candidate.path)).toEqual([
-      "final/answer.md",
-      "final/patch.diff",
-    ]);
+    writeFileSync(join(finalDir, "answer.md"), " \n");
+    expect(primaryOutputForCli(root, "agent")).toEqual(patch);
   });
 
   it("promotes a cancelled Ask summary as a diagnostic without promoting successful summaries", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-cli-primary-output-"));
-    tempRoots.push(root);
-    const finalDir = join(root, "final");
-    mkdirSync(finalDir, { recursive: true });
+    const { root, finalDir } = createRun();
     writeFileSync(join(finalDir, "summary.md"), "Ask was cancelled while waiting for input.\n");
 
     expect(primaryOutputForCli(root, "ask", { lifecycle: "cancelled" })).toMatchObject({
@@ -51,10 +52,7 @@ describe("primaryOutputForCli", () => {
   });
 
   it("uses immutable presentation facts instead of re-selecting an earlier output", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-cli-primary-output-"));
-    tempRoots.push(root);
-    const finalDir = join(root, "final");
-    mkdirSync(finalDir, { recursive: true });
+    const { root, finalDir } = createRun();
     writeFileSync(join(finalDir, "answer.md"), "Earlier answer\n");
     writeFileSync(join(finalDir, "summary.md"), "Late diagnostic\n");
 
@@ -74,9 +72,7 @@ describe("primaryOutputForCli", () => {
   });
 
   it("renders a typed RunFailure using its safe message", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-cli-primary-output-"));
-    tempRoots.push(root);
-    mkdirSync(join(root, "final"), { recursive: true });
+    const { root } = createRun();
 
     expect(
       primaryOutputForCli(root, "agent", {

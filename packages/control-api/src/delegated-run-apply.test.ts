@@ -355,6 +355,23 @@ describe("delegated run results through HTTP apply consumers", () => {
     "accept_clean_patch uses the caller workspace (explicit: %s)",
     async (explicit) => {
       const f = await fixture();
+      if (explicit) {
+        const wrong = await f.request(
+          "/decision",
+          { action: "accept_clean_patch", target: { kind: "project", root: f.author } },
+          "wrong-root",
+        );
+        expect(wrong.status).toBe(200);
+        expect(await wrong.json()).toMatchObject({
+          accepted: false,
+          status: "rejected",
+          message: expect.stringContaining("does not match the work product source"),
+        });
+        for (const root of [f.workspace, f.author]) {
+          expect(await readFile(join(root, "document.txt"), "utf8")).toBe("baseline\n");
+          await expect(readFile(join(root, "new.bin"))).rejects.toMatchObject({ code: "ENOENT" });
+        }
+      }
       const body = {
         action: "accept_clean_patch",
         ...(explicit ? { target: { kind: "project", root: f.workspace } } : {}),

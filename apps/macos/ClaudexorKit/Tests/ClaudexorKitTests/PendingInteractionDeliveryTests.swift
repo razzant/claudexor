@@ -115,7 +115,9 @@ import Testing
         {"id":"tn-0","threadId":"th-1","runId":"run-0","prompt":"go","createdAt":"t",
          "run":{"state":"running","waitingOnUser":true}}
         """#.utf8))
-        #expect(legacy.run?.asyncQuestionsOnly == nil)
+        let legacyCard = try #require(legacy.run)
+        #expect(legacyCard.waitingOnUser == true)
+        #expect(legacyCard.asyncQuestionsOnly == nil)
         // A present false re-encodes as false, so the generated fixtures round-trip.
         let encoded = try JSONEncoder().encode(try JSONDecoder().decode(TurnRunCard.self, from: Data(#"""
         {"state":"running","waitingOnUser":false,"asyncQuestionsOnly":false}
@@ -137,9 +139,11 @@ import Testing
         // The turn card adapter keeps the flag.
         #expect(asyncTurn.turnInfo.run?.asyncQuestionsOnly == true)
         let legacy = try Self.historyPage(editingRuns: { run in run["asyncQuestionsOnly"] = nil })
-        let legacyRun = try #require(legacy.turns.compactMap(\.run).first)
+        let legacyTurn = try #require(legacy.turns.first { $0.id == asyncTurn.id })
+        let legacyRun = try #require(legacyTurn.run)
         #expect(legacyRun.asyncQuestionsOnly == nil)
-        #expect(legacy.turns.first { $0.run != nil }?.turnInfo.run?.asyncQuestionsOnly == nil)
+        let card = try #require(legacyTurn.turnInfo.run)
+        #expect(card.asyncQuestionsOnly == nil)
     }
 
     /// The one derivation: loaded questions decide; with none loaded the engine's

@@ -1,3 +1,4 @@
+import { basename, isAbsolute } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   browserMcpCommand,
@@ -14,7 +15,8 @@ describe("pinned Browser MCP command", () => {
   it("uses the local launcher and never a package-manager alias", () => {
     const command = browserMcpCommand({ output_dir: "/tmp/browser-output", headless: true });
     expect(command.command).toBe(process.execPath);
-    expect(command.args[0]).toContain("browser-mcp-launcher");
+    expect(isAbsolute(command.args[0]!)).toBe(true);
+    expect(basename(command.args[0]!)).toBe("browser-mcp-launcher.js");
     expect(command.args.join(" ")).not.toContain("@latest");
     expect(command.args.join(" ")).not.toContain("npx");
     expect(command.args).toContain("--headless");

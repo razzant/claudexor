@@ -80,6 +80,7 @@ import Testing
         let concurrency = try #require(decoded.runtime?.concurrency)
         #expect(concurrency.configured.maxConcurrent == .unlimited)
         #expect(concurrency.configured.maxConcurrentNonModelJobs == .finite(24))
+        #expect(concurrency.configured.maxConcurrentModelOperations == .unlimited)
         #expect(concurrency.configured.sources?["max_concurrent"] == .config)
         #expect(concurrency.configured.sources?["max_concurrent_model_operations"] == .default)
         #expect(concurrency.effective.maxConcurrentModelOperations == nil)

@@ -60,14 +60,27 @@ describe("DELETE /v2/projects/:id trashed-thread opt-in (#333)", () => {
       options ? { ...receipt, purgedThreads: [] } : receipt,
     );
     const call = await serve(service);
-    const plain = await call("/projects/prj-1");
-    expect(plain.status).toBe(200);
-    expect(await plain.json()).toEqual(receipt);
-    expect(service.mock.calls[0]).toEqual(["prj-1"]);
-    const opted = await call("/projects/prj-1?trashedThreads=purge");
-    expect(opted.status).toBe(200);
-    expect(await opted.json()).toEqual({ ...receipt, purgedThreads: [] });
-    expect(service.mock.calls[1]).toEqual(["prj-1", { trashedThreads: "purge" }]);
+    for (const suffix of [
+      "",
+      "?trashedThread=purge",
+      "?TrashedThreads=purge",
+      "?trashed_threads=purge",
+      "?purge=true",
+      "?unrelated=1",
+    ]) {
+      service.mockClear();
+      const response = await call("/projects/prj-1" + suffix);
+      expect(response.status, suffix).toBe(200);
+      expect(await response.json()).toEqual(receipt);
+      expect(service.mock.calls, suffix).toStrictEqual([["prj-1"]]);
+    }
+    for (const query of ["trashedThreads=purge", "unrelated=1&trashedThreads=purge"]) {
+      service.mockClear();
+      const response = await call(`/projects/prj-1?${query}`);
+      expect(response.status, query).toBe(200);
+      expect(await response.json()).toEqual({ ...receipt, purgedThreads: [] });
+      expect(service.mock.calls, query).toStrictEqual([["prj-1", { trashedThreads: "purge" }]]);
+    }
   });
 
   it("refuses a repeated or inexact opt-in value before the service runs", async () => {
@@ -87,28 +100,6 @@ describe("DELETE /v2/projects/:id trashed-thread opt-in (#333)", () => {
       expect(await response.json()).toMatchObject({ code: "invalid_request" });
     }
     expect(service).not.toHaveBeenCalled();
-  });
-
-  it("keeps ignoring other query parameters, so a misspelled name gets the default removal", async () => {
-    const service = vi.fn(async (_id: unknown, options?: unknown) =>
-      options ? { ...receipt, purgedThreads: [] } : receipt,
-    );
-    const call = await serve(service);
-    for (const query of [
-      "trashedThread=purge",
-      "TrashedThreads=purge",
-      "trashed_threads=purge",
-      "purge=true",
-      "unrelated=1",
-    ]) {
-      const response = await call(`/projects/prj-1?${query}`);
-      expect(response.status, query).toBe(200);
-      expect(await response.json()).toEqual(receipt);
-      expect(service.mock.lastCall, query).toEqual(["prj-1"]);
-    }
-    const opted = await call("/projects/prj-1?unrelated=1&trashedThreads=purge");
-    expect(opted.status).toBe(200);
-    expect(service.mock.lastCall).toEqual(["prj-1", { trashedThreads: "purge" }]);
   });
 
   it("keeps typed refusals and rejects a receipt outside the contract", async () => {

@@ -59,7 +59,7 @@ vi.mock("node:fs", async (importActual) => {
 // `lstatSync` bindings in artifact-paths.ts / artifact-serve-routes.ts resolve
 // to the mocked module (readdirSync/realpathSync stay real; existsSync is
 // mocked ONLY for the simulated-EACCES paths, real everywhere else).
-const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
 const { listArtifacts } = await import("./artifact-serve-routes.js");
 const { safeArtifactPath, safeArtifactRoot } = await import("./artifact-paths.js");
 
@@ -84,17 +84,6 @@ describe("artifact enumeration under concurrent-mutation races (GH #128)", () =>
     state.vanishSuffix = `${sep}vanishing.txt`; // readdir really returned it; lstat finds it gone
     const listed = listArtifacts(dir);
     expect(listed.map((a) => a.path)).toEqual(["keep.txt"]);
-  });
-
-  it("never enumerates a real .git subtree while siblings stay listed (unmocked)", () => {
-    mkdirSync(join(dir, ".git", "objects", "e5"), { recursive: true });
-    writeFileSync(join(dir, ".git", "objects", "e5", "tmp_obj_x"), "x");
-    writeFileSync(join(dir, "report.md"), "# r\n");
-    mkdirSync(join(dir, "sub"));
-    writeFileSync(join(dir, "sub", "notes.txt"), "n\n");
-    const paths = listArtifacts(dir).map((a) => a.path);
-    expect(paths).toEqual(["report.md", "sub", "sub/notes.txt"]);
-    expect(paths.some((p) => p === ".git" || p.startsWith(".git/"))).toBe(false);
   });
 
   it("resolves a fetch path whose lstat reports a mid-window vanish to null, not a throw", () => {

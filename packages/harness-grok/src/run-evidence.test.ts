@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   EffortPreferenceRejectedError,
+  HarnessUnavailableError,
   canonicalIsolationLocator,
   composeSpawnEnv,
   type CliRunLoopOptions,
@@ -113,15 +114,24 @@ describe("pre-run login evidence", () => {
     expect(runCli).not.toHaveBeenCalled();
   });
 
-  it("still refuses before spawning on an explicit vendor sign-in refusal", async () => {
-    const runCli = vi.fn();
-    const adapter = createGrokAdapter({
-      probeLogin: async () => ({ authenticated: false, models: [], detail: "logged out" }),
-      runCli,
-    });
-    await expect(collect(adapter.run(spec()))).rejects.toThrow("logged out");
-    expect(runCli).not.toHaveBeenCalled();
-  });
+  it.each(["explain", "implement"])(
+    "refuses %s before spawning on an explicit vendor sign-in refusal",
+    async (intent) => {
+      const runCli = vi.fn();
+      const adapter = createGrokAdapter({
+        probeLogin: async () => ({ authenticated: false, models: [], detail: "logged out" }),
+        runCli,
+      });
+      const refusal = collect(
+        adapter.run(
+          spec({ intent, ...(intent === "implement" ? { access: "workspace_write" } : {}) }),
+        ),
+      );
+      await expect(refusal).rejects.toThrow("logged out");
+      await expect(refusal).rejects.toBeInstanceOf(HarnessUnavailableError);
+      expect(runCli).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("Grok argument size preflight", () => {
@@ -262,6 +272,15 @@ describe("credential source evidence", () => {
       credential_profile_id: "grok-evidence",
     });
     expect(events.find((event) => event.final)?.text).toBe("OK");
+    for (const event of events)
+      expect(event.processing_cost_basis, event.type).toMatchObject({
+        kind: "included",
+        debit: "unobserved",
+      });
+    const usage = events.filter((event) => event.type === "usage");
+    expect(usage).toHaveLength(1);
+    expect(usage[0]?.usage).toBeDefined();
+    expect(usage[0]?.usage?.cost_usd).toBeUndefined();
   });
 
   it("keeps the source unknown when Grok does not report it", async () => {
@@ -278,14 +297,22 @@ describe("credential source evidence", () => {
   });
 
   // `user` is the guide's API-key value; any other value is unverified too.
-  it.each(["user", "api_key"])(
-    "stops before any answer when Grok reports source %s",
-    async (source) => {
+  it.each([
+    ["user", "readonly", {}],
+    ["api_key", "readonly", {}],
+    ["user", "readonly", { tools: ["read_file", "list_dir", "grep", "run_terminal_cmd"] }],
+    ["user", "readonly", { permissionMode: "default" }],
+    ["user", "workspace_write", { tools: "read_file" }],
+  ] as const)(
+    "stops on source %s before considering %s tool policy %j",
+    async (source, access, policy) => {
       const [init, ...rest] = recorded("ask.jsonl") as Record<string, unknown>[];
       const events = await collect(
-        replay([{ ...init, apiKeySource: source }, ...rest]).run(spec()),
+        replay([{ ...init, ...policy, apiKeySource: source }, ...rest]).run(spec({ access })),
       );
-      const refusal = events.find((event) => event.type === "error");
+      const errors = events.filter((event) => event.type === "error");
+      expect(errors).toHaveLength(1);
+      const [refusal] = errors;
       expect(refusal?.payload).toMatchObject({
         code: "grok_credential_source_unconfirmed",
         reported_source: source,
@@ -305,58 +332,33 @@ describe("credential source evidence", () => {
     },
   );
 
-  it.each([
-    ["readonly", { tools: ["read_file", "list_dir", "grep", "run_terminal_cmd"] }],
-    ["readonly", { permissionMode: "default" }],
-    ["workspace_write", { tools: "read_file" }],
-  ] as const)(
-    "%s: a reported key source is the typed refusal even when the tool policy also differs (%j)",
-    async (access, policy) => {
-      const [init, ...rest] = recorded("ask.jsonl") as Record<string, unknown>[];
-      const events = await collect(
-        replay([{ ...init, ...policy, apiKeySource: "user" }, ...rest]).run(spec({ access })),
-      );
-      const errors = events.filter((event) => event.type === "error");
-      expect(errors).toHaveLength(1);
-      expect(errors[0]?.payload).toMatchObject({
-        code: "grok_credential_source_unconfirmed",
-        reported_source: "user",
-      });
-      expect(errors[0]?.request_refusal).toMatchObject({
-        kind: "credential_source_unconfirmed",
-        reported_source: "user",
-      });
-      expect(events.some((event) => event.final || event.type === "usage")).toBe(false);
-    },
-  );
-
-  it("keeps a tool-policy contradiction under session login an untyped access refusal (control)", async () => {
+  it("keeps a scoped tool contradiction an untyped access refusal, even without source evidence", async () => {
     const [init, ...rest] = recorded("ask.jsonl") as Record<string, unknown>[];
-    for (const frame of [
-      { ...init, permissionMode: "default" },
-      { ...init, permissionMode: "default", apiKeySource: undefined },
-    ]) {
-      const events = await collect(replay([frame, ...rest]).run(spec()));
+    for (const [intent, frame] of [
+      ["explain", { ...init, permissionMode: "default" }],
+      ["explain", { ...init, permissionMode: "default", apiKeySource: undefined }],
+      [
+        "implement",
+        {
+          type: "system",
+          subtype: "init",
+          tools: ["read_file", "run_terminal_command"],
+          permissionMode: "dontAsk",
+        },
+      ],
+    ] as const) {
+      const events = await collect(replay([frame, ...rest]).run(spec({ intent })));
       const errors = events.filter((event) => event.type === "error");
       expect(errors).toHaveLength(1);
       expect(errors[0]?.payload?.code).toBe("grok_access_policy_unconfirmed");
       expect(errors[0]?.request_refusal).toBeUndefined();
-      expect(events.some((event) => event.final)).toBe(false);
+      expect(events.at(-1)).toBe(errors[0]);
+      expect(events.some((event) => event.final || event.type === "usage")).toBe(false);
     }
   });
 });
 
 describe("subscription cost basis", () => {
-  it("marks native work included with an unobserved debit, never a priced charge", async () => {
-    const events = await collect(replay(recorded("ask.jsonl")).run(spec()));
-    for (const event of events)
-      expect(event.processing_cost_basis, event.type).toMatchObject({
-        kind: "included",
-        debit: "unobserved",
-      });
-    expect(events.find((event) => event.type === "usage")?.usage?.cost_usd).toBeUndefined();
-  });
-
   it("prepares the same basis for engine routing and discloses an unavailable tier", async () => {
     const adapter = createGrokAdapter({ probeLogin: ready });
     const prepared = await adapter.prepareProcessing!({
@@ -382,20 +384,20 @@ describe("subscription cost basis", () => {
   });
 });
 
-describe("web_fetch under a web-off policy", () => {
-  /** The child env exactly as the run loop composes it from the parent. */
-  async function childEnv(extra: Record<string, unknown>) {
-    let invocation: CliRunLoopOptions | undefined;
-    const adapter = createGrokAdapter({
-      probeLogin: ready,
-      runCli: async function* (opts) {
-        invocation = opts;
-      },
-    });
-    await collect(adapter.run(spec(extra)));
-    return { args: invocation!.args, env: composeSpawnEnv("mirror_native", invocation!.env) };
-  }
+/** The child env exactly as the run loop composes it from the parent. */
+async function childEnv(extra: Record<string, unknown>) {
+  let invocation: CliRunLoopOptions | undefined;
+  const adapter = createGrokAdapter({
+    probeLogin: ready,
+    runCli: async function* (opts) {
+      invocation = opts;
+    },
+  });
+  await collect(adapter.run(spec(extra)));
+  return { args: invocation!.args, env: composeSpawnEnv("mirror_native", invocation!.env) };
+}
 
+describe("web_fetch under a web-off policy", () => {
   it.each([
     ["full", { tool_permission_policy: { web: "off", allow: [], deny: [] } }],
     ["full", { external_context_policy: "off" }],
@@ -446,12 +448,12 @@ describe("workspace roots that a permission rule cannot carry", () => {
 });
 
 describe("applied HOME evidence", () => {
-  it("names the profile HOME its child actually receives", () => {
+  it("names the profile HOME its child actually receives", async () => {
     const adapter = createGrokAdapter();
-    const live = spec({ env: { HOME: "/engine/lane/home" } });
-    expect(adapter.childHome?.(live)).toBe(
-      canonicalIsolationLocator(profile.isolation_locator!, "test"),
-    );
+    const extra = { env: { HOME: "/engine/lane/home" } };
+    const reported = adapter.childHome?.(spec(extra));
+    expect(reported).toBe(canonicalIsolationLocator(profile.isolation_locator!, "test"));
+    expect((await childEnv(extra)).env.HOME).toBe(reported);
     expect(adapter.childHome?.(spec({ credential_profile: null }))).toBeNull();
   });
 });

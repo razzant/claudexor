@@ -220,6 +220,17 @@ async function fixture() {
   return { ...daemon, peer, harnessEvents, channels };
 }
 
+const journal = (runDir: string) =>
+  readFileSync(join(runDir, "events.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type: string; payload: Record<string, any> });
+
+function expectNoWithdrawal(events: ReturnType<typeof journal>) {
+  expect(events.map((event) => event.type)).not.toContain("interaction.withdrawn");
+  expect(events.map((event) => event.payload.reason)).not.toContain("request_withdrawn");
+}
+
 const answerBody = (questionId: string, label: string) => ({
   answers: [{ questionId, selectedLabels: [label] }],
 });
@@ -259,6 +270,16 @@ describe("native Codex approvals through the existing interaction surfaces", () 
       answers: [{ questionId: interaction!.questions[0].id, selectedLabels: ["Accept request"] }],
     });
     expect(late.result.isError).toBe(true);
+    expect(late.result.structuredContent).toMatchObject({
+      failure: {
+        code: "already_resolved",
+        context: {
+          runId: run.runId,
+          interactionId: interaction!.interactionId,
+          status: "already_resolved",
+        },
+      },
+    });
     f.peer.finishTurn(turnId, "The server withdrew its request");
     expect((await f.terminal(run.id)).state).toBe("succeeded");
     expect(decisionsFor(f.peer.writes, "mcp-stale")).toEqual([]);
@@ -510,6 +531,16 @@ describe("native Codex approvals through the existing interaction surfaces", () 
       answers: [{ questionId: question.id, selectedLabels: ["Authorize one retry"] }],
     });
     expect(late.result.isError).toBe(true);
+    expect(late.result.structuredContent).toMatchObject({
+      failure: {
+        code: "already_resolved",
+        context: {
+          runId: run.runId,
+          interactionId: interaction!.interactionId,
+          status: "already_resolved",
+        },
+      },
+    });
     expect(
       f.peer.writes.filter((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
     ).toHaveLength(1);
@@ -533,8 +564,10 @@ describe("native Codex approvals through the existing interaction surfaces", () 
       `/runs/${run.runId}/interactions/${interaction!.interactionId}/answer`,
       answerBody(interaction!.questions[0].id, "Authorize one retry"),
     );
-    expect(late.status).toBeGreaterThanOrEqual(400);
-    expect(late.body.context?.accepted ?? false).toBe(false);
+    expect(late).toMatchObject({
+      status: 409,
+      body: { context: { accepted: false, status: "already_resolved" } },
+    });
     expect(
       f.peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
     ).toBe(false);
@@ -542,9 +575,14 @@ describe("native Codex approvals through the existing interaction surfaces", () 
     expect(f.harnessEvents.filter((event) => event.final).map((event) => event.text)).toEqual([
       "Done except the denied check",
     ]);
-    const events = readFileSync(join(run.runDir, "events.jsonl"), "utf8");
-    expect(events).not.toContain('"type":"interaction.withdrawn"');
-    expect(events).not.toContain('"reason":"request_withdrawn"');
+    const events = journal(run.runDir);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "interaction.requested",
+        payload: expect.objectContaining({ interaction_id: interaction!.interactionId }),
+      }),
+    );
+    expectNoWithdrawal(events);
   }, 20_000);
 
   it("lets a hard time limit stop the run while a native approval waits, without approving it", async () => {
@@ -563,12 +601,19 @@ describe("native Codex approvals through the existing interaction surfaces", () 
       `/runs/${run.runId}/interactions/${interaction!.interactionId}/answer`,
       answerBody(interaction!.questions[0].id, "Approve once"),
     );
-    expect(late.status).toBeGreaterThanOrEqual(400);
+    expect(late).toMatchObject({
+      status: 409,
+      body: { context: { accepted: false, status: "already_resolved" } },
+    });
     expect(decisionsFor(f.peer.writes, "srv-deadline")).toEqual([]);
-    const events = readFileSync(join(run.runDir, "events.jsonl"), "utf8");
-    expect(events).toMatch(/"control":\{"kind":"time_limit","action":"reached"\}/);
-    expect(events).not.toContain('"type":"interaction.withdrawn"');
-    expect(events).not.toContain('"reason":"request_withdrawn"');
+    const events = journal(run.runDir);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "control.applied",
+        payload: expect.objectContaining({ control: { kind: "time_limit", action: "reached" } }),
+      }),
+    );
+    expectNoWithdrawal(events);
   }, 20_000);
 });
 
@@ -582,12 +627,6 @@ describe("Codex async questions through the existing interaction surfaces (#628)
     '[{"answer":"Customers","question":"Who should receive the launch update?","questionItemId":"[\\"request_user_input_async\\",\\"audience-question\\",0]"}]' +
     "\n</send_user_message_question_reply>";
   const steers = (writes: Frame[]) => writes.filter((frame) => frame["method"] === "turn/steer");
-  const journal = (runDir: string) =>
-    readFileSync(join(runDir, "events.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string; payload: Record<string, any> });
-
   it("answers one pending async question over HTTP as the agent's next message, never holding the run", async () => {
     const f = await fixture();
     const mcp = mcpWire(cleanups);
@@ -801,11 +840,14 @@ describe("Codex async questions through the existing interaction surfaces (#628)
       `/runs/${run.runId}/interactions/${pending!.interactionId}/answer`,
       answerBody(QUESTION_ID, "Customers"),
     );
-    expect(late.status).toBeGreaterThanOrEqual(400);
-    expect(late.body.context?.accepted ?? false).toBe(false);
+    expect(late).toMatchObject({
+      status: 409,
+      body: { context: { accepted: false, status: "already_resolved" } },
+    });
     expect(steers(f.peer.writes)).toEqual([]);
-    const events = readFileSync(join(run.runDir, "events.jsonl"), "utf8");
-    expect(events).not.toContain('"type":"interaction.withdrawn"');
-    expect(events).not.toContain('"type":"interaction.answered"');
+    const events = journal(run.runDir);
+    expect(
+      events.filter((event) => event.type.startsWith("interaction.")).map((event) => event.type),
+    ).toEqual(["interaction.requested"]);
   }, 20_000);
 });

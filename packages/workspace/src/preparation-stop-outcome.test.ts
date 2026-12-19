@@ -18,6 +18,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -132,6 +133,20 @@ const unconfirmedStop = (alive: boolean) => {
   };
   return { termination, exit: () => exit() };
 };
+/** The release criterion as on Windows: no group probe, no census, the pid probe from `inUse`. */
+const win32Quiet =
+  (inUse: ReadonlySet<number> = new Set()) =>
+  (facts: Parameters<typeof realCore.preparationQuiet>[0]) =>
+    realCore.preparationQuiet(facts, {
+      platform: "win32",
+      probePidAlive: (pid) => inUse.has(pid),
+    });
+/** An unconfirmed stop as Windows reports it: no process group. */
+const windowsStop = (alive: boolean) => {
+  const stop = unconfirmedStop(alive);
+  return { ...stop, termination: { ...stop.termination, groups: [] } as CaptureTermination };
+};
+
 const stoppedResult = (termination: CaptureTermination): CaptureResult => ({
   code: null,
   signal: "SIGKILL",
@@ -220,7 +235,9 @@ describe("the stop outcome survives workspace wrappers (#694 r10)", () => {
     const { termination } = unconfirmedStop(false);
     intercept = (args) =>
       args.includes("status") ? Promise.resolve(stoppedResult(termination)) : undefined;
-    const error = await gitEnv(repo, ["status"], {}).catch((e: unknown) => e);
+    const pending = gitEnv(repo, ["status"], {});
+    await expect(pending).rejects.toBeInstanceOf(realCore.WorkspaceError);
+    const error = await pending.catch((e: unknown) => e);
     expect(error).not.toBeInstanceOf(PreparationStopped);
     expect(unconfirmedTerminationOf(error)).toBe(termination);
   });
@@ -336,55 +353,42 @@ describe("envelope status must be observed successfully", () => {
 });
 
 describe("private resources wait for a direct Git a stop left running (r10 A)", () => {
-  it("the scratch index stays until the stopped add exits, then goes", async () => {
-    const repo = mkdtempSync(join(tmpdir(), "cx-stop-scratch-"));
-    dirs.push(repo);
-    sh(repo, ["init", "-q"]);
-    writeFileSync(join(repo, "a.txt"), "a\n");
-    sh(repo, ["add", "-A"]);
-    sh(repo, ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base"]);
-    writeFileSync(join(repo, "b.txt"), "dirty\n");
-    const controller = new AbortController();
-    const stop = unconfirmedStop(true);
-    let scratch = "";
-    intercept = (args, opts) => {
-      const index = opts.env?.["GIT_INDEX_FILE"];
-      if (!args.includes("add") || !index) return undefined;
-      scratch = dirname(index);
-      controller.abort("stop");
-      return Promise.resolve(stoppedResult(stop.termination));
-    };
-    const error = await stashCreate(repo, {}, [], [], controller.signal).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(PreparationTerminationUnconfirmed);
-    expect(scratch).toContain("claudexor-snapshot-index-");
-    await new Promise((r) => setTimeout(r, 50));
-    expect(existsSync(scratch)).toBe(true);
-    stop.exit();
-    await vi.waitFor(() => expect(existsSync(scratch)).toBe(false), { timeout: 5_000 });
-  });
-
-  it("an exited direct Git leaves nothing to wait for: the scratch index goes at once", async () => {
-    const repo = mkdtempSync(join(tmpdir(), "cx-stop-scratch2-"));
-    dirs.push(repo);
-    sh(repo, ["init", "-q"]);
-    writeFileSync(join(repo, "a.txt"), "a\n");
-    sh(repo, ["add", "-A"]);
-    sh(repo, ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base"]);
-    writeFileSync(join(repo, "b.txt"), "dirty\n");
-    const controller = new AbortController();
-    const stop = unconfirmedStop(false);
-    let scratch = "";
-    intercept = (args, opts) => {
-      const index = opts.env?.["GIT_INDEX_FILE"];
-      if (!args.includes("add") || !index) return undefined;
-      scratch = dirname(index);
-      controller.abort("stop");
-      return Promise.resolve(stoppedResult(stop.termination));
-    };
-    await stashCreate(repo, {}, [], [], controller.signal).catch(() => {});
-    expect(scratch).toContain("claudexor-snapshot-index-");
-    expect(existsSync(scratch)).toBe(false);
-  });
+  it.each([true, false])(
+    "releases the scratch index when the stopped add has exited (still running at stop: %s)",
+    async (alive) => {
+      const repo = mkdtempSync(join(tmpdir(), "cx-stop-scratch-"));
+      dirs.push(repo);
+      sh(repo, ["init", "-q"]);
+      writeFileSync(join(repo, "a.txt"), "a\n");
+      sh(repo, ["add", "-A"]);
+      sh(repo, ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base"]);
+      writeFileSync(join(repo, "b.txt"), "dirty\n");
+      const controller = new AbortController();
+      const stop = unconfirmedStop(alive);
+      let scratch = "";
+      intercept = (args, opts) => {
+        const index = opts.env?.["GIT_INDEX_FILE"];
+        if (!args.includes("add") || !index) return undefined;
+        scratch = dirname(index);
+        controller.abort("stop");
+        return Promise.resolve(stoppedResult(stop.termination));
+      };
+      const pending = stashCreate(repo, {}, [], [], controller.signal);
+      await expect(pending).rejects.toBeInstanceOf(PreparationTerminationUnconfirmed);
+      expect(unconfirmedTerminationOf(await pending.catch((e: unknown) => e))).toBe(
+        stop.termination,
+      );
+      expect(scratch).toContain("claudexor-snapshot-index-");
+      if (!alive) {
+        expect(existsSync(scratch)).toBe(false);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      expect(existsSync(scratch)).toBe(true);
+      stop.exit();
+      await vi.waitFor(() => expect(existsSync(scratch)).toBe(false), { timeout: 5_000 });
+    },
+  );
 
   it("the staging producer retains its real current child through confirmation and prune until exit, then cleans up", async () => {
     const { confirmStagingRelease } = await import("./staging-owner.js");
@@ -441,7 +445,10 @@ describe("private resources wait for a direct Git a stop left running (r10 A)", 
           readWriter: null,
         });
       for (let attempt = 0; attempt < 2; attempt++) {
-        expect(await confirm()).toMatchObject({ outcome: "refused" });
+        expect(await confirm()).toMatchObject({
+          outcome: "refused",
+          reasons: [expect.stringContaining("transfer into it is still under way")],
+        });
         const record = JSON.parse(readFileSync(ownerPath, "utf8"));
         record.operator_release = {
           generation: stagingGeneration(record),
@@ -449,12 +456,21 @@ describe("private resources wait for a direct Git a stop left running (r10 A)", 
           observation: { reasons: [] },
         };
         writeFileSync(ownerPath, JSON.stringify(record));
-        await pruneObjectStore({ store: dest, graceMs: 0, objectFormat: "sha1" });
+        // Both entries are old enough for this prune. Only the active one stays.
+        const old = new Date(Date.now() - 60_000);
+        const neighbor = join(dest, "objects", "tmp_sibling");
+        mkdirSync(neighbor);
+        utimesSync(neighbor, old, old);
+        utimesSync(dirname(ownerPath), old, old);
+        const result = await pruneObjectStore({ store: dest, graceMs: 0, objectFormat: "sha1" });
+        expect(result.yielded).toBe(false);
+        expect(existsSync(neighbor)).toBe(false);
         expect(staging()).toEqual([name]);
-        expect(child.exitCode).toBeNull();
+        expect([child.exitCode, child.signalCode]).toEqual([null, null]);
       }
       child.stdin.end();
       await directExit;
+      expect([child.exitCode, child.signalCode]).toEqual([0, null]);
       for (let end = Date.now() + 5_000; staging().length > 0 && Date.now() < end;)
         await new Promise((r) => setTimeout(r, 10));
       expect(staging()).toEqual([]);
@@ -703,20 +719,6 @@ describe("Windows step boundaries (r10 E)", () => {
     stderr: "",
     termination: { status: "confirmed", proof: "group_empty" },
   });
-  /** The release criterion as on Windows: no group probe, no census, the pid probe from `inUse`. */
-  const win32Quiet =
-    (inUse: ReadonlySet<number> = new Set()) =>
-    (facts: Parameters<typeof realCore.preparationQuiet>[0]) =>
-      realCore.preparationQuiet(facts, {
-        platform: "win32",
-        probePidAlive: (pid) => inUse.has(pid),
-      });
-  /** An unconfirmed stop as Windows reports it: no process group. */
-  const windowsStop = (alive: boolean) => {
-    const stop = unconfirmedStop(alive);
-    return { ...stop, termination: { ...stop.termination, groups: [] } as CaptureTermination };
-  };
-
   it.each(["linux", "win32"] as const)(
     "%s (injected): Stop during the worktree add baseline starts no Git child or hook",
     async (platform) => {
@@ -887,12 +889,19 @@ describe("Windows step boundaries (r10 E)", () => {
       continued: false,
     });
     expect(existsSync(threadPreparationRecordPath(tree))).toBe(false);
+    const records: ReturnType<typeof readThreadPreparation>[] = [];
+    intercept = (args, opts) => {
+      if ((!records.length && opts.env?.["GIT_INDEX_FILE"]) || isAdd(args))
+        records.push(readThreadPreparation(tree));
+      return undefined;
+    };
     const next = await ensureThreadWorktree(repo, "th-unproven", {
       platform: "win32",
       quiet: win32Quiet(),
     });
     expect(next.created).toBe(true);
-    // The new preparation's record never carried the old confirmation.
+    expect(records).toMatchObject([{ early: true }, { own_registration: true }]);
+    for (const record of records) expect(record).not.toHaveProperty("operator_release");
     expect(existsSync(threadPreparationRecordPath(tree))).toBe(false);
 
     // Negative control: the same stop where the release's read PROVED the end is
@@ -1000,13 +1009,15 @@ describe("Windows step boundaries (r10 E)", () => {
     expect(existsSync(threadPreparationRecordPath(tree))).toBe(true);
     // This daemon sees the process exit: the record no longer waits on its pid.
     exit();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(() =>
+      expect(readThreadPreparation(tree)?.held?.direct_exit_observed_at).toBeTypeOf("number"),
+    );
     expect(readThreadPreparation(tree)?.held).not.toHaveProperty("direct_writer_pid");
-    intercept = null;
     await expect(
       ensureThreadWorktree(repo, "th-writer", { platform: "win32", quiet: win32Quiet(inUse) }),
     ).rejects.toMatchObject({ context: { release_requires: "operator_confirmation" } });
     expect(snapshots).toBe(seen);
+    intercept = null;
     expect(await confirmAsInspected(repo, tree, win32Quiet(inUse))).toMatchObject({
       outcome: "released",
       basis: "operator_confirmed",
@@ -1162,15 +1173,6 @@ describe("an unconfirmed time bound during the first initialization (#694 V16)",
     commit: { initialized: true, baseline_committed: false, failed_stage: "commit" },
     head: { initialized: true, baseline_committed: true, failed_stage: "head" },
   };
-  /** The release criterion as on Windows (no group probe, no census), as in r10 E. */
-  const win32Quiet = () => (facts: Parameters<typeof realCore.preparationQuiet>[0]) =>
-    realCore.preparationQuiet(facts, { platform: "win32", probePidAlive: () => false });
-  /** An unconfirmed stop as Windows reports it: no process group. */
-  const windowsStop = (alive: boolean) => {
-    const stop = unconfirmedStop(alive);
-    return { ...stop, termination: { ...stop.termination, groups: [] } as CaptureTermination };
-  };
-
   it.for(
     (["init", "add", "commit", "head"] as const).flatMap((stage) =>
       (["linux", "win32"] as const).map((platform) => [stage, platform] as const),

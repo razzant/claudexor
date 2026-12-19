@@ -68,3 +68,31 @@ export function vendorFixture() {
   };
   return { home, program, installed, options };
 }
+
+/** Minimal PE signature for Windows selection on a synthetic filesystem.
+ * The fake launcher never executes these bytes. */
+export function writeWindowsImage(path: string) {
+  const bytes = Buffer.alloc(512);
+  bytes.write("MZ");
+  bytes.writeUInt32LE(128, 60);
+  bytes.write("PE\0\0", 128);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+}
+
+export function writeNpmLauncher(path: string) {
+  writeFileSync(
+    path,
+    [
+      "@ECHO off",
+      "GOTO start",
+      ":find_dp0",
+      "SET dp0=%~dp0",
+      "EXIT /b",
+      ":start",
+      "SETLOCAL",
+      "CALL :find_dp0",
+      '"%dp0%\\node_modules\\@fixture\\harness\\bin\\fixture-harness.exe"   %*',
+    ].join("\r\n"),
+  );
+}

@@ -8,9 +8,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { delimiter, join, relative } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  atRiskNodeAdvisory,
   brokenInstallAdvisory,
   harnessBinaryIdentity,
   harnessBinaryIdentityOnPath,
@@ -182,11 +183,19 @@ describe("resolveHarnessBinary", () => {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "tool-exact"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
-    // First entry wins; the managed prefixes are NOT prepended (a managed
-    // `tool-exact` could not shadow the caller's own PATH here).
-    expect(harnessBinaryIdentityOnPath("tool-exact", b)?.path).toBe(
-      realpathSync(join(b, "tool-exact")),
-    );
+    const home = join(root, "managed-home");
+    const managed = fakeBin(join(home, ".claudexor", "node", "bin"), "tool-exact");
+    try {
+      vi.stubEnv("HOME", home);
+      expect(harnessBinaryIdentity("tool-exact", { HOME: home, PATH: b })?.path).toBe(
+        realpathSync(managed),
+      );
+      expect(harnessBinaryIdentityOnPath("tool-exact", b)?.path).toBe(
+        realpathSync(join(b, "tool-exact")),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
     expect(harnessBinaryIdentityOnPath("tool-exact", [a, b].join(delimiter))?.path).toBe(
       realpathSync(join(a, "tool-exact")),
     );
@@ -366,20 +375,23 @@ describe("managedRunnerNodeDir (QA-022 grandchild-shell Node anchor)", () => {
     return p;
   }
 
-  it("returns the dir of a spawnable, non-Homebrew running Node", () => {
-    const dir = join(root, "app", "Resources");
-    const exec = fakeNode(dir);
-    expect(managedRunnerNodeDir(exec, "darwin")).toBe(dir);
-  });
-
   it("returns null for an at-risk Homebrew Node (prepending it would poison the shell)", () => {
-    // Not on disk here, but the path shape alone is the at-risk signal.
-    expect(managedRunnerNodeDir("/opt/homebrew/bin/node", "darwin")).toBeNull();
-    expect(managedRunnerNodeDir("/opt/homebrew/Cellar/node/25.8.1/bin/node", "darwin")).toBeNull();
+    for (const entry of ["/opt/homebrew/bin/node", "/opt/homebrew/Cellar/node/25.8.1/bin/node"]) {
+      expect(atRiskNodeAdvisory(entry, "darwin")).not.toBeNull();
+      expect(managedRunnerNodeDir(entry, "darwin")).toBeNull();
+    }
+    const dir = join(root, "Cellar", "node", "25.8.1", "bin");
+    const exec = fakeNode(dir);
+    expect(managedRunnerNodeDir(exec, "linux")).toBe(dir);
+    expect(managedRunnerNodeDir(exec, "darwin")).toBeNull();
   });
 
   it("returns null for a non-absolute or non-launchable execPath", () => {
     expect(managedRunnerNodeDir("node", "darwin")).toBeNull();
+    const dir = join(root, "local");
+    const exec = fakeNode(dir);
+    expect(managedRunnerNodeDir(exec, "darwin")).toBe(dir);
+    expect(managedRunnerNodeDir(relative(process.cwd(), exec), "darwin")).toBeNull();
     expect(managedRunnerNodeDir(join(root, "missing", "node"), "darwin")).toBeNull();
   });
 
@@ -431,6 +443,14 @@ describe("managedRunnerNodeDir (QA-022 grandchild-shell Node anchor)", () => {
     expect(entries).toContain(join(home, ".claudexor", "node", "bin"));
     expect(entries).toContain("/opt/homebrew/bin");
     expect(entries).toContain("/usr/bin");
+    const cellar = fakeNode(join(root, "Cellar", "node", "25.8.1", "bin"));
+    for (const risky of ["/opt/homebrew/bin/node", cellar]) {
+      expect(
+        normalizedHarnessPath({ HOME: home, PATH: "/usr/bin" }, risky, "darwin").split(
+          delimiter,
+        )[0],
+      ).toBe(join(home, ".claudexor", "node", "bin"));
+    }
   });
 
   it("normalizedHarnessPath de-dupes when the runner dir equals the managed-bin dir", () => {
@@ -441,13 +461,6 @@ describe("managedRunnerNodeDir (QA-022 grandchild-shell Node anchor)", () => {
     const entries = normalizedHarnessPath(env, exec, "darwin").split(delimiter);
     expect(entries[0]).toBe(managedBin);
     expect(entries.filter((e) => e === managedBin)).toHaveLength(1);
-  });
-
-  it("normalizedHarnessPath falls back to the guessed order when no safe runner exists", () => {
-    const home = join(root, "home3");
-    const env = { HOME: home, PATH: "/usr/bin" } as NodeJS.ProcessEnv;
-    const entries = normalizedHarnessPath(env, "/opt/homebrew/bin/node", "darwin").split(delimiter);
-    expect(entries[0]).toBe(join(home, ".claudexor", "node", "bin"));
   });
 });
 

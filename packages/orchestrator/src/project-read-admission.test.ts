@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 /** The real raw-API manifest and doctor (degraded: key present, unsmoked);
- * dispatch and inventory are recorded instead of reaching the network. */
+ * dispatch is recorded and inventory stays offline. */
 function openRouter(dispatched: HarnessRunSpec[]): HarnessAdapter {
   const adapter = createRawApiAdapter({
     id: "openrouter",
@@ -41,7 +41,12 @@ function openRouter(dispatched: HarnessRunSpec[]): HarnessAdapter {
     keyEnv: "CLAUDEXOR_TEST_OPENROUTER_KEY",
     defaultModel: "vendor/operator-choice",
   });
-  adapter.models = async () => [];
+  // This adapter has a typed catalog, which takes precedence over models().
+  adapter.modelCatalog = async () => ({
+    status: "unavailable",
+    failure: { cause: "network", httpStatus: null, detail: "offline catalog" },
+  });
+
   adapter.run = async function* (spec) {
     dispatched.push(spec);
     const ts = new Date().toISOString();

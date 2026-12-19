@@ -9,7 +9,7 @@ import { createPartition } from "./partitions.js";
 import { payloadRef, readResourceRow } from "./resource-rows.js";
 import { createSqlDaemonServices } from "./sql-daemon-services.js";
 import { EngineStore } from "./store.js";
-import { chunks } from "./test-support/resource-fixture.js";
+import { chunks, uploadBindingCount } from "./test-support/resource-fixture.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
 const READY = "2026-01-01T00:00:00.000Z";
@@ -208,6 +208,7 @@ describe("model response expiry through the SQL composition", () => {
       interrupted: false,
     });
     expect(f.bindings(op.request)).toBe(2);
+    expect(uploadBindingCount(f)).toBe(2);
     expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual([
       op.id,
     ]);
@@ -216,6 +217,7 @@ describe("model response expiry through the SQL composition", () => {
       [],
     );
     expect(f.bindings(op.request)).toBe(0);
+    expect(uploadBindingCount(f)).toBe(0);
   });
 
   it("retries failed expiry after reopen using the persisted receipt date", async () => {
@@ -247,6 +249,7 @@ describe("model response expiry through the SQL composition", () => {
       interrupted: false,
     });
     f.setNow("2026-04-02T01:00:00.000Z");
+    expect(uploadBindingCount(f)).toBe(4);
     expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual([
       op.id,
     ]);
@@ -256,6 +259,7 @@ describe("model response expiry through the SQL composition", () => {
     );
     expect(f.bindings(op.request)).toBe(0);
     expect(f.bindings(op.response)).toBe(0);
+    expect(uploadBindingCount(f)).toBe(0);
     expect(f.operations.reconcileResources().released).toEqual([]);
     expect(f.resolveModel).not.toHaveBeenCalled();
   });

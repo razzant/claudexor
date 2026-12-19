@@ -19,10 +19,22 @@ function run({ rate, seconds, slow = false, failFlush = false }) {
         `import { EngineStore } from ${JSON.stringify(store.href)};
 ${
   slow
-    ? `const transaction = EngineStore.prototype.transaction;
+    ? `import { MaintenanceController } from ${JSON.stringify(new URL("maintenance.js", store).href)};
+// The first transaction creates the nine partitions. Count completed writes
+// separately so a final integrity check or flush cannot stand in for a tick.
+let writes = -1;
+for (const [owner, name] of [[EngineStore, "flushed"], [MaintenanceController, "integrityCheck"]]) {
+  const original = owner.prototype[name];
+  owner.prototype[name] = function (...args) {
+    console.error(name + " at write " + writes);
+    return original.apply(this, args);
+  };
+}
+const transaction = EngineStore.prototype.transaction;
 const wait = new Int32Array(new SharedArrayBuffer(4));
 EngineStore.prototype.transaction = function (...args) {
   const result = transaction.apply(this, args);
+  writes++;
   Atomics.wait(wait, 0, 0, 25);
   return result;
 };
@@ -66,7 +78,17 @@ ${
         roots: readdirSync(root).filter((name) => name.startsWith("cx-store-bench-")),
       };
     expect(result.status, result.stderr).toBe(0);
-    return JSON.parse(result.stdout.trim().split("\n").at(-1));
+    const report = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    if (slow) {
+      for (const operation of ["integrityCheck", "flushed"]) {
+        const calls = [...result.stderr.matchAll(new RegExp(`${operation} at write (\\d+)`, "g"))];
+        expect(
+          calls.some(([, n]) => Number(n) > 0 && Number(n) < report.i_commit.n),
+          operation,
+        ).toBe(true);
+      }
+    }
+    return report;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -134,13 +134,12 @@ describe("SQL ResourceStore contract", () => {
       const second = await resourceFixture(path);
       fixtures.push(second);
       expect((await second.obligations.completeOpen()).failed).toEqual([]);
-      expect(
-        second.resources.readModel({
-          resourceId: receipt.resourceId,
-          sha256: receipt.sha256,
-          sizeBytes: size,
-        }),
-      ).toEqual(bytes);
+      const restored = second.resources.readModel({
+        resourceId: receipt.resourceId,
+        sha256: receipt.sha256,
+        sizeBytes: size,
+      });
+      expect(restored.equals(bytes)).toBe(true);
       expect(
         second.resources.finalize(initial.uploadId, undefined, `binary-final-${size}`),
       ).toEqual(receipt);
@@ -235,6 +234,9 @@ describe("SQL ResourceStore contract", () => {
     expect(f.resources.readModel(a)).toEqual(bytes);
     expect(() => f.resources.resolve([{ resourceId: a.resourceId }])).toThrow(/purpose/);
     expect(() => f.resources.readModel({ ...a, sizeBytes: 1 })).toThrow(/does not match/);
+    expect(() => f.resources.readModel({ ...a, sha256: `sha256:${"0".repeat(64)}` })).toThrow(
+      expect.objectContaining({ code: "resource_digest_mismatch", status: 409 }),
+    );
     await f.tick();
     f.resources.releaseModel(a);
     await f.resources.drainCleanup();

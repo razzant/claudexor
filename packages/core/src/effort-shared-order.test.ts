@@ -100,6 +100,7 @@ describe("no new refusals; unknown words stay refused only where a knob exists",
     expect(check.status).toBe("rejected");
     if (check.status !== "rejected") throw new Error("expected a rejection");
     expect(check.message).toContain("cannot place");
+    expect(check.message).toContain("(advertised: low, medium, high, xhigh, max)");
     expect(check.message).toContain("outside the shared preference order");
     expect(normalizeEffort("ulta", CLAUDE_SNAPSHOT, effortLadders([CLAUDE_SNAPSHOT]))).toBeNull();
   });
@@ -150,19 +151,23 @@ describe("contradictions never let the shared order invent a rank", () => {
     expect(resolveEffort("high", ["low", "high"], ladders)).toMatchObject({ effort: "high" });
   });
 
-  it("a vendor order that contradicts the shared order keeps its own in-vendor clamp", () => {
-    // This vendor ranks minimal ABOVE low. Inside its ladder it wins: minimal
-    // on a model advertising low/medium clamps DOWN to low along the vendor order.
-    const ladders = effortLadders([["low", "minimal", "medium"]]);
-    expect(ladders.vendor).toEqual(["low", "minimal", "medium"]);
-    expect(ladders.shared).toEqual([]);
-    expect(resolveEffort("minimal", ["low", "medium"], ladders)).toMatchObject({
+  it.each([false, true])("keeps the contradictory vendor order with extra level = %s", (extra) => {
+    // This vendor ranks minimal ABOVE low. Only its own order can place it.
+    const vendor = extra ? ["low", "minimal", "medium", "turbo"] : ["low", "minimal", "medium"];
+    const advertised = extra ? ["low", "medium", "turbo"] : ["low", "medium"];
+    const ladders = effortLadders([vendor]);
+    expect(ladders).toEqual({ vendor, shared: [] });
+    expect(resolveEffort("minimal", advertised, ladders)).toMatchObject({
       status: "ok",
       effort: "low",
       placedBy: "vendor",
     });
-    // ...while a word only the shared order knows cannot be placed: refused as today.
-    expect(resolveEffort("ultra", ["low", "medium"], ladders).status).toBe("rejected");
+    expect(resolveEffort("ultra", advertised, ladders).status).toBe("rejected");
+    if (extra)
+      expect(resolveEffort("turbo", advertised, ladders)).toMatchObject({
+        effort: "turbo",
+        clamped: false,
+      });
   });
 
   it.each([
@@ -184,30 +189,21 @@ describe("contradictions never let the shared order invent a rank", () => {
     }
   });
 
-  it("keeps a contradictory vendor order for its own words despite an extra vendor level", () => {
-    const ladders = effortLadders([["low", "minimal", "medium", "turbo"]]);
-    expect(resolveEffort("minimal", ["low", "medium", "turbo"], ladders)).toMatchObject({
-      effort: "low",
-      placedBy: "vendor",
-    });
-    expect(resolveEffort("turbo", ["low", "medium", "turbo"], ladders)).toMatchObject({
-      effort: "turbo",
-      clamped: false,
-    });
-  });
-
   it("a bare ladder is vendor-only: no shared fallback is implied", () => {
     expect(resolveEffort("ultra", CLAUDE_SNAPSHOT, CLAUDE_SNAPSHOT).status).toBe("rejected");
     expect(resolveEffort("none", CLAUDE_SNAPSHOT).status).toBe("rejected");
+    const gap = ["low", "medium", "high", "max"];
+    expect(normalizeEffort("xhigh", gap)).toBeNull();
+    expect(resolveEffort("xhigh", gap).status).toBe("rejected");
   });
 });
 
 describe("combinatorial probe: every (route, word) pair keeps the invariants", () => {
-  const words = [...EFFORT_PREFERENCE_ORDER, "ulta", "hyperdrive"];
+  const scale = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+  const words = [...scale, "ulta", "hyperdrive"];
   const ranges: (readonly string[])[] = [];
-  for (let start = 0; start < EFFORT_PREFERENCE_ORDER.length; start += 1)
-    for (let end = start + 1; end <= EFFORT_PREFERENCE_ORDER.length; end += 1)
-      ranges.push(EFFORT_PREFERENCE_ORDER.slice(start, end));
+  for (let start = 0; start < scale.length; start++)
+    for (let end = start + 1; end <= scale.length; end++) ranges.push(scale.slice(start, end));
   const routes = ranges.flatMap((advertised) => [
     { advertised, raw: [advertised] },
     { advertised, raw: [advertised, [...EFFORT_PREFERENCE_ORDER.slice(2)]] }, // a low..ultra sibling
@@ -226,12 +222,24 @@ describe("combinatorial probe: every (route, word) pair keeps the invariants", (
   );
 
   it(`holds across ${routes.length * words.length} combinations`, () => {
+    expect(EFFORT_PREFERENCE_ORDER).toEqual(scale);
     let shared = 0;
     for (const route of routes) {
       const ladders = effortLadders(route.raw);
       for (const word of words) {
         const check = resolveEffort(word, route.advertised, ladders);
         const receipt = effortReceipt(check, word, "live_probe", "knob");
+        // On a contiguous interval an outside preference can only land at the nearer endpoint.
+        if (ranges.includes(route.advertised) && scale.includes(word)) {
+          const first = route.advertised[0]!;
+          const last = route.advertised.at(-1)!;
+          const expected = route.advertised.includes(word)
+            ? word
+            : scale.indexOf(word) < scale.indexOf(first)
+              ? first
+              : last;
+          expect(receipt.submitted, `${word} on ${first}..${last}`).toBe(expected);
+        }
         // An order can place the word only if it ranks the word AND some advertised level.
         const places = (ladder: readonly string[]) =>
           ladder.includes(word) && route.advertised.some((level) => ladder.includes(level));

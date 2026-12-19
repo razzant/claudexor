@@ -147,8 +147,12 @@ describe("timeline text metadata across native parser and event-log projection",
         ) ?? [],
     );
     const rows = timelineEvents({}, runEvents("claude", events));
-    expect(rows.every((row) => row.textKind === "message" && row.textDelta)).toBe(true);
-    expect(rows.map((row) => row.detail).join("")).toBe("claude text");
+    expect(rows.map((row) => [row.textKind, row.textDelta, row.detail])).toEqual([
+      ["message", true, "cla"],
+      ["message", true, "ude"],
+      ["message", true, " "],
+      ["message", true, "text"],
+    ]);
   });
 
   it("carries Claude speech keys, the CLI's abandon marker and the unkeyed final from native frames through events.jsonl to timeline rows (issue1698)", () => {
@@ -260,7 +264,12 @@ describe("timeline text metadata across native parser and event-log projection",
         payload: { type: "thinking", text: "not a harness text event", payload: { delta: true } },
       },
     ]);
-    expect(rows.every((row) => row.textKind === null && row.textDelta === false)).toBe(true);
+    expect(rows.map((row) => [row.title, row.textKind, row.textDelta])).toEqual([
+      ["legacy text", null, false],
+      ["legacy title only", null, false],
+      ["working", null, false],
+      ["not a harness text event", null, false],
+    ]);
     const legacy = ControlTimelineEvent.parse({ type: "harness.event", title: "old row" });
     expect(legacy.textKind).toBeNull();
     expect(legacy.textDelta).toBe(false);

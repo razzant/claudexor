@@ -14,6 +14,7 @@ import {
   type LiveMessageResult,
 } from "@claudexor/core";
 import {
+  COMMAND_EXIT_OBSERVED,
   HarnessRunSpec,
   type HarnessEvent,
   type InteractionAnswerSet,
@@ -291,6 +292,12 @@ function expectRecordedQuotaWindows(events: HarnessEvent[]): void {
   }
 }
 
+// Only a foreground completion can certify that a command ended (#450).
+const commandResults = (events: HarnessEvent[]) =>
+  events.filter((event) => event.type === "tool_result" && event.tool?.kind === "command");
+const commandRows = (events: HarnessEvent[]) =>
+  events.map((event) => [event.tool?.use_id, event.tool?.status, event.payload?.["code"]]);
+
 describe("claude live-input recordings (2.1.283), replayed through the real adapter", () => {
   it("fold: a message written while a tool runs is queued (accepted) and consumed inside the same turn (one delivered receipt, one result that names the prompt and closes stdin)", async () => {
     const name = "stream-json/recorded-live-fold-2.1.283.jsonl";
@@ -331,6 +338,10 @@ describe("claude live-input recordings (2.1.283), replayed through the real adap
     expect(stats.toolCalls).toBe(2);
     expect(stats.toolResults).toBe(2);
     expect(stats.statuslessToolResults).toBe(0);
+    expect(commandRows(commandResults(events))).toEqual([
+      ["toolu_fixture-4", "ok", COMMAND_EXIT_OBSERVED],
+      ["toolu_fixture-5", "ok", COMMAND_EXIT_OBSERVED],
+    ]);
     // One result → the full cumulative cost, once.
     expect(events.filter((e) => e.type === "usage").map((e) => e.usage?.cost_usd)).toEqual([
       0.20760599999999998,
@@ -340,7 +351,6 @@ describe("claude live-input recordings (2.1.283), replayed through the real adap
     expect(answer.text()).toContain("MANGO");
     // Every recorded frame is recognized (replay echo, command_lifecycle,
     // task frames, rate-limit heartbeat): nothing dropped, exit 0, no error.
-    expect(events.at(-1)).toMatchObject({ type: "completed", payload: { exit_code: 0 } });
     expect(events.at(-1)?.payload).not.toHaveProperty("harness_reported_error");
     expectCleanEnd(events);
   }, 20_000);
@@ -375,6 +385,9 @@ describe("claude live-input recordings (2.1.283), replayed through the real adap
     ]);
     expect(streamExpectationViolations(events, expectations)).toEqual([]);
     expect(validateTypedStream(events).started).toBe(1);
+    expect(commandRows(commandResults(events))).toEqual([
+      ["toolu_fixture-4", "ok", COMMAND_EXIT_OBSERVED],
+    ]);
     // total_cost_usd is cumulative (0.0963518 → 0.114749): the second usage is
     // the DELTA, so the orchestrator's sum equals the CLI's final total.
     const costs = events.filter((e) => e.type === "usage").map((e) => e.usage?.cost_usd ?? 0);
@@ -433,12 +446,19 @@ describe("claude live input: the current prompt's own result ends the session (#
           "the question asked during the prompt's work reaches the channel",
         )
         .toEqual(["Which rollout should I use?"]);
-      expect
-        .soft(
-          run.responses.map((frame) => frame["response"]?.["response"]?.["behavior"]),
-          "its answer reaches the CLI",
-        )
-        .toEqual(["allow"]);
+      expect.soft(run.responses, "the reply sent for the current question").toMatchObject([
+        {
+          type: "control_response",
+          response: {
+            request_id: "req-ask-536",
+            subtype: "success",
+            response: { behavior: "allow" },
+          },
+        },
+      ]);
+      expect.soft(run.responses[0]?.response?.response?.updatedInput?.answers).toEqual({
+        "Which rollout should I use?": "Canary",
+      });
       expectCleanEnd(run.events);
       // The message is consumed once, by the running turn.
       expect(
@@ -642,6 +662,11 @@ describe("claude live input: the quota refusal of its own command closes stdin o
     // The partial work and each refused turn's own failure stay as parsed, and the
     // stream ends with the process's own exit.
     expect(run.events.filter((e) => e.type === "file_change")).toHaveLength(1);
+    const handoff = commandResults(run.events);
+    expect(commandRows(handoff)).toEqual([["toolu_fixture-q2", "ok", undefined]]);
+    expect(handoff[0]).not.toHaveProperty("payload");
+    expect(handoff[0]?.tool).not.toHaveProperty("command_outcome");
+    expect(handoff[0]?.tool).not.toHaveProperty("exit_code");
     const errors = run.events.filter((e) => e.type === "error");
     expect(errors.map((e) => e.payload?.["api_error_status"])).toEqual([429, 429, 429]);
     expect(terminal(run.events)?.payload?.["exit_code"]).toBe(0);

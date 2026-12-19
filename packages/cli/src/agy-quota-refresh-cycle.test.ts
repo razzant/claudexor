@@ -32,6 +32,7 @@ import type { QuotaSubject } from "@claudexor/schema";
 import { QuotaRegistry } from "../../daemon/src/quota-registry.js";
 import { DurableJournal } from "../../daemon/src/store/test-support/fixtures/legacy/journal/index.js";
 import type { QuotaRefreshDiagnostic } from "./quota-refresh-diagnostics.js";
+import { refreshAgyQuota } from "./agy-quota-source.js";
 import { quotaRefreshers } from "./quota-refreshers.js";
 
 type AgyPrintCommandResult = Awaited<ReturnType<typeof runAgyPrintCommand>>;
@@ -94,8 +95,8 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-/** Enabled AGY config_dir_login profiles, each with its own HOME. */
-function writeProfiles(ids: readonly string[]): void {
+/** AGY config_dir_login profiles, each with its own HOME. */
+function writeProfiles(ids: readonly string[], enabled = true): void {
   const rows: string[] = [];
   for (const id of ids) {
     const home = join(root, "profiles", id);
@@ -106,7 +107,7 @@ function writeProfiles(ids: readonly string[]): void {
       `    display_name: ${id}`,
       "    credential_kind: config_dir_login",
       `    isolation_locator: ${JSON.stringify(home)}`,
-      "    enabled: true",
+      `    enabled: ${enabled}`,
     );
   }
   writeFileSync(
@@ -141,18 +142,20 @@ describe("AGY refresh cycle through the production registration, one binding (#2
   // this layer runs on Windows as well.
   const BIN = join(tmpdir(), "agy-not-spawned");
   let calls: { bin: string; command: string; home: string }[] = [];
+  let quotaReply: string;
 
   beforeEach(() => {
     writeProfiles(["prof-a"]);
     process.env.CLAUDEXOR_AGY_BIN = BIN;
     calls = [];
+    quotaReply = QUOTA;
     printSeam.fake = async (bin, command, env) => {
       calls.push({ bin, command, home: basename(String(env.HOME)) });
       return {
         kind: "completed",
         code: 0,
         signal: null,
-        stdout: `${command === "/model" ? MODEL : QUOTA}\n`,
+        stdout: `${command === "/model" ? MODEL : quotaReply}\n`,
         stderr: "",
       };
     };
@@ -178,6 +181,48 @@ describe("AGY refresh cycle through the production registration, one binding (#2
     expect(records[0]!.operationId).toBeTruthy();
     expect(records[1]!.operationId).toBe(records[0]!.operationId);
     expect(records.every((r) => r.source === "agy_command_usage" && !r.foreground)).toBe(true);
+  });
+
+  it.each([
+    [
+      '{"status":"ERROR","error":"authentication required. Run agy to log in"}',
+      "auth_revoked",
+      /authentication required/i,
+    ],
+    ['{"status":"ERROR","error":"network down"}', "refresh_failed", /unsuccessful status/],
+    ["not json", "refresh_failed", /not valid JSON/],
+    ["{}", "refresh_failed", /no status/],
+    ['{"command":{"data":{"groups":[]}}}', "refresh_failed", /no status/],
+    ['{"status":"SUCCESS","command":{"data":{"groups":[]}}}', "refresh_failed", /no windows/],
+  ] as const)(
+    "returns a typed absence without a model read for %s",
+    async (reply, reason, detail) => {
+      quotaReply = reply;
+      const out = await agyRefresher().refresh({ foreground: true });
+      expect(calls.map((c) => c.command)).toEqual(["/quota"]);
+      expect(out.snapshots).toEqual([]);
+      expect(out.absences).toMatchObject([
+        { subject: { subject_id: "prof-a" }, reason, detail: expect.stringMatching(detail) },
+      ]);
+    },
+  );
+
+  it("does not probe either ambiguous Windows binding", async () => {
+    writeProfiles(["prof-a", "prof-b"]);
+    const out = await refreshAgyQuota({ platform: "win32" });
+    expect(calls).toEqual([]);
+    expect(out.snapshots).toEqual([]);
+    expect(out.absences?.map((a) => [a.subject.subject_id, a.reason]).sort()).toEqual([
+      ["prof-a", "credential_profile_ambiguous"],
+      ["prof-b", "credential_profile_ambiguous"],
+    ]);
+  });
+
+  it("does not probe a disabled Windows binding", async () => {
+    writeProfiles(["prof-a"], false);
+    const out = await refreshAgyQuota({ platform: "win32" });
+    expect(calls).toEqual([]);
+    expect(out).toEqual({ snapshots: [], absences: [] });
   });
 
   it("a not-due account is not probed and keeps no refresh-gap absence", async () => {

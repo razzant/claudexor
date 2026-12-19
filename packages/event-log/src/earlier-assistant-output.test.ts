@@ -173,22 +173,20 @@ describe("Cursor earlier assistant output (#756)", () => {
       ...whole(report),
       payload: { buffered: true, model_call_id },
     });
-    expect(
-      bodies(
-        project(
-          start,
-          handoff(),
-          snapshot("call-1"),
-          tool,
-          snapshot("call-2"),
-          tool,
-          snapshot("call-2"),
-          notice,
-          final(amendment),
-          complete,
-        ),
-      ),
-    ).toEqual([report, report]);
+    const text = project(
+      start,
+      handoff(),
+      snapshot("call-1"),
+      tool,
+      snapshot("call-2"),
+      tool,
+      snapshot("call-2"),
+      notice,
+      final(amendment),
+      complete,
+    );
+    expect(bodies(text)).toEqual([report, report]);
+    expect(text?.match(/^### Events .+$/gm)).toEqual(["### Events 3–3", "### Events 5–7"]);
   });
 
   it("anchors to the matching handoff despite intervening unrelated tools", () => {
@@ -317,6 +315,9 @@ describe("Cursor earlier assistant output (#756)", () => {
     expect(project(...initiated, final(amendment))).toBeNull();
     expect(project(...initiated, { ...final(amendment), after_stop: true }, complete)).toBeNull();
     expect(project(...initiated, final(report), final(amendment), complete)).toBeNull();
+    const first = final("A separate final.");
+    expect(bodies(project(...initiated, first, complete))).toEqual([report]);
+    expect(project(...initiated, first, final(amendment), complete)).toBeNull();
     expect(project(...initiated, final(amendment), { type: "error" }, complete)).toBeNull();
     expect(project(...initiated, { ...final(amendment), payload: {} }, complete)).toBeNull();
   });

@@ -86,12 +86,9 @@ function validAgentPatch(): RunFacts {
 }
 
 describe("RunFacts invariant validator (GH #29)", () => {
-  it("accepts a successful solo plan with a canonical deliverable", () => {
-    expect(validateRunFactsInvariants(validPlan())).toEqual(validPlan());
-  });
-
   it("keeps presentation optional for legacy receipts and validates new receipts", () => {
     const legacy = validPlan();
+    expect(validateRunFactsInvariants(legacy)).toEqual(validPlan());
     expect(legacy.presentation).toBeUndefined();
     expect(
       validateRunFactsInvariants({
@@ -160,6 +157,18 @@ describe("RunFacts invariant validator (GH #29)", () => {
     };
 
     expect(validateRunFactsInvariants(council).participants.planners).toBe(2);
+    for (const [receipt, planners] of [
+      [base, 2],
+      [council, 3],
+      [council, 4],
+    ] as const) {
+      expect(() =>
+        validateRunFactsInvariants({
+          ...receipt,
+          participants: { ...receipt.participants, planners },
+        }),
+      ).toThrow(/does not match planner roles/);
+    }
   });
 
   it("rejects a succeeded plan whose canonical deliverable is absent", () => {
@@ -266,6 +275,12 @@ describe("RunFacts invariant validator (GH #29)", () => {
       },
     });
     expect(receipt.deliverable.producer_attempt_id).toBeNull();
+    expect(() =>
+      validateRunFactsInvariants({
+        ...receipt,
+        deliverable: { ...receipt.deliverable, producer_attempt_id: "missing" },
+      }),
+    ).toThrow(/deliverable producer must exist/);
   });
 
   it("rejects a known failed producer on any succeeded deliverable but permits honest failed partial work", () => {
@@ -368,33 +383,15 @@ describe("RunFacts invariant validator (GH #29)", () => {
 
     expect(receipt.deliverable.present).toBe(false);
     expect(receipt.review.state).toBe("blocked");
-  });
-
-  it("rejects a planner count inflated by merge/reviewer attempts", () => {
-    const base = validPlan();
-    expect(() =>
-      validateRunFactsInvariants({
-        ...base,
-        participants: { ...base.participants, planners: 2 },
-      }),
-    ).toThrow(/does not match planner roles/);
-  });
-  it("rejects configured/passed gates that claim checks were not configured", () => {
-    const base = validPlan();
-    expect(() =>
-      validateRunFactsInvariants({
-        ...base,
-        outcome: makeOutcomeFacts("succeeded", { checks: "not_configured" }),
-        gates: {
-          configured: true,
-          required: 1,
-          total: 1,
-          executed: true,
-          state: "passed",
-          receipt_attempt_id: "p01",
-        },
-      }),
-    ).toThrow(/outcome.checks=passed/);
+    const presentation = {
+      state: "diagnostic",
+      primary: { kind: "diagnostic", path: "final/summary.md" },
+    };
+    expect(validateRunFactsInvariants({ ...receipt, presentation })).toMatchObject({
+      presentation,
+      deliverable: { present: false },
+      review: { state: "blocked" },
+    });
   });
 
   it("accepts a zero-gate succeeded terminal whose deterministic checks failed closed", () => {
@@ -476,6 +473,12 @@ describe("RunFacts invariant validator (GH #29)", () => {
       },
     });
     expect(receipt.gates).toMatchObject({ configured: true, executed: true, state: "passed" });
+    expect(() =>
+      validateRunFactsInvariants({
+        ...receipt,
+        outcome: makeOutcomeFacts("succeeded", { checks: "not_configured" }),
+      }),
+    ).toThrow(/outcome.checks=passed/);
   });
 
   it("rejects a succeeded receipt whose gates belong to a losing attempt", () => {
@@ -671,90 +674,50 @@ describe("RunFacts invariant validator (GH #29)", () => {
     ).toThrow(/reason=no_changes requires outcome.noChanges=true/);
   });
 
-  it("binds reason=input_required to an attesting needs_input work_state", () => {
-    const base = validPlan();
-    const needsInputOutcome = makeOutcomeFacts("succeeded", {
+  it.each([
+    { reason: "input_required", state: "needs_input" },
+    { reason: "work_incomplete", state: "incomplete" },
+  ] as const)("binds reason=$reason to an attesting $state work_state", ({ reason, state }) => {
+    const outcome = makeOutcomeFacts("succeeded", {
       noChanges: true,
-      reason: "input_required",
+      reason,
       work_state: {
-        state: "needs_input",
+        state,
         source: "constrained",
-        required_inputs: [{ kind: "file", locator: "config.yaml", description: "configuration" }],
+        ...(state === "needs_input"
+          ? {
+              required_inputs: [
+                { kind: "file", locator: "config.yaml", description: "configuration" },
+              ],
+            }
+          : {}),
       },
     });
-    const needsInputReceipt = {
-      ...base,
-      outcome: needsInputOutcome,
-      required_actions: requiredActionsFor(needsInputOutcome, false),
+    const receipt = {
+      ...validPlan(),
+      outcome,
+      required_actions: requiredActionsFor(outcome, false),
     };
-
-    expect(validateRunFactsInvariants(needsInputReceipt).outcome.reason).toBe("input_required");
+    expect(validateRunFactsInvariants(receipt).outcome.reason).toBe(reason);
     expect(() =>
       validateRunFactsInvariants({
-        ...needsInputReceipt,
-        outcome: makeOutcomeFacts("succeeded", {
-          noChanges: true,
-          reason: "input_required",
-        }),
+        ...receipt,
+        outcome: makeOutcomeFacts("succeeded", { noChanges: true, reason }),
         required_actions: [],
       }),
-    ).toThrow(/reason=input_required requires outcome.work_state.state=needs_input/);
-
-    const missingReasonOutcome = makeOutcomeFacts("succeeded", {
+    ).toThrow(`reason=${reason} requires outcome.work_state.state=${state}`);
+    const missingReason = makeOutcomeFacts("succeeded", {
       noChanges: true,
-      work_state: needsInputOutcome.work_state,
+      work_state: outcome.work_state,
     });
     expect(() =>
       validateRunFactsInvariants({
-        ...needsInputReceipt,
-        outcome: missingReasonOutcome,
-        required_actions: requiredActionsFor(missingReasonOutcome, false),
+        ...receipt,
+        outcome: missingReason,
+        required_actions: requiredActionsFor(missingReason, false),
       }),
     ).toThrow(
-      /work_state.state=needs_input requires reason input_required, review_blocked, or checks_failed/,
-    );
-  });
-
-  it("binds reason=work_incomplete to an attesting incomplete work_state", () => {
-    const base = validPlan();
-    const incompleteOutcome = makeOutcomeFacts("succeeded", {
-      noChanges: true,
-      reason: "work_incomplete",
-      work_state: {
-        state: "incomplete",
-        source: "constrained",
-      },
-    });
-    const incompleteReceipt = {
-      ...base,
-      outcome: incompleteOutcome,
-      required_actions: requiredActionsFor(incompleteOutcome, false),
-    };
-
-    expect(validateRunFactsInvariants(incompleteReceipt).outcome.reason).toBe("work_incomplete");
-    expect(() =>
-      validateRunFactsInvariants({
-        ...incompleteReceipt,
-        outcome: makeOutcomeFacts("succeeded", {
-          noChanges: true,
-          reason: "work_incomplete",
-        }),
-        required_actions: [],
-      }),
-    ).toThrow(/reason=work_incomplete requires outcome.work_state.state=incomplete/);
-
-    const missingReasonOutcome = makeOutcomeFacts("succeeded", {
-      noChanges: true,
-      work_state: incompleteOutcome.work_state,
-    });
-    expect(() =>
-      validateRunFactsInvariants({
-        ...incompleteReceipt,
-        outcome: missingReasonOutcome,
-        required_actions: requiredActionsFor(missingReasonOutcome, false),
-      }),
-    ).toThrow(
-      /work_state.state=incomplete requires reason work_incomplete, review_blocked, or checks_failed/,
+      `work_state.state=${state} requires reason ${reason}, review_blocked, or checks_failed`,
     );
   });
 
@@ -888,7 +851,7 @@ describe("RunFacts invariant validator (GH #29)", () => {
     ).toThrow(/required actions remain/);
   });
 
-  it("allows positive apply eligibility only for agent patch or files deliverables", () => {
+  it("refuses positive eligibility on plans and answers but allows files without a decision", () => {
     const eligibility = {
       eligible: true as const,
       state: "ok" as const,
@@ -924,7 +887,7 @@ describe("RunFacts invariant validator (GH #29)", () => {
     ).not.toThrow();
   });
 
-  it("accepts hash-bound risk eligibility only on a needs-decision outcome", () => {
+  it("records pending verification under a decision only on a needs-decision outcome", () => {
     const base = validAgentPatch();
     const blocked = makeOutcomeFacts("succeeded", {
       review: "blocked",
@@ -945,7 +908,17 @@ describe("RunFacts invariant validator (GH #29)", () => {
       },
       required_actions: requiredActionsFor(blocked, true),
     });
-    expect(receipt.apply.eligibility?.eligible).toBe(true);
+    expect(receipt.apply).toMatchObject({
+      eligibility: { eligible: true, state: "verify_pending" },
+      operator_decision_present: true,
+    });
+    expect(() =>
+      validateRunFactsInvariants({
+        ...receipt,
+        apply: { ...receipt.apply, operator_decision_present: false },
+        required_actions: requiredActionsFor(blocked, false),
+      }),
+    ).toThrow(/canonical eligibility state/);
 
     expect(() =>
       validateRunFactsInvariants({
@@ -980,6 +953,11 @@ describe("RunFacts invariant validator (GH #29)", () => {
       required_actions: requiredActionsFor(cleanOutcome, false),
     };
     expect(validateRunFactsInvariants(clean).apply.eligibility?.eligible).toBe(true);
+    const files = {
+      ...clean,
+      deliverable: { ...clean.deliverable, kind: "files", path: "final/files/manifest.json" },
+    };
+    expect(validateRunFactsInvariants(files).apply.eligibility?.eligible).toBe(true);
 
     const unreviewed = {
       ...clean,
@@ -1044,6 +1022,30 @@ describe("RunFacts invariant validator (GH #29)", () => {
 
   it("rejects duplicate blocker and action ids", () => {
     const base = validPlan();
+    const blocked = makeOutcomeFacts("succeeded", { review: "blocked", reason: "review_blocked" });
+    const repeatedActions = [
+      { id: "record_operator_decision", detail: "one" },
+      { id: "record_operator_decision", detail: "two" },
+    ];
+    const duplicateBlockers = {
+      ...base,
+      outcome: blocked,
+      review: { state: "blocked", blocker_ids: ["finding-1", "finding-1"], blockers: 2 },
+      required_actions: requiredActionsFor(blocked, false),
+    };
+    for (const [input, violation] of [
+      [duplicateBlockers, "review.blocker_ids must be unique"],
+      [{ ...base, required_actions: repeatedActions }, "required_actions ids must be unique"],
+    ] as const) {
+      let refusal: unknown;
+      try {
+        validateRunFactsInvariants(input);
+      } catch (error) {
+        refusal = error;
+      }
+      expect(refusal).toBeInstanceOf(RunFactsInvariantError);
+      expect(refusal).toMatchObject({ violations: expect.arrayContaining([violation]) });
+    }
     expect(() =>
       validateRunFactsInvariants({
         ...base,
@@ -1052,10 +1054,7 @@ describe("RunFacts invariant validator (GH #29)", () => {
           blocker_ids: ["finding-1", "finding-1"],
           blockers: 2,
         },
-        required_actions: [
-          { id: "record_operator_decision", detail: "one" },
-          { id: "record_operator_decision", detail: "two" },
-        ],
+        required_actions: repeatedActions,
       }),
     ).toThrow(RunFactsInvariantError);
   });
@@ -1089,19 +1088,19 @@ describe("validateRunFactsReceipt (the shared pure read-back owner, S2)", () => 
   });
 
   it("refuses a wrong-shape value with the typed run_facts_invalid refusal", () => {
-    expect(() => validateRunFactsReceipt({ run_id: "partial" })).toThrow(RunFactsInvalidError);
-    expect(() => validateRunFactsReceipt({ run_id: "partial" })).toThrow(
-      /canonical RunFacts receipt is invalid/,
-    );
+    let refusal: unknown;
     try {
       validateRunFactsReceipt({ run_id: "partial" });
     } catch (error) {
-      expect(error).toMatchObject({
-        code: "run_facts_invalid",
-        retryable: false,
-        evidenceRefs: ["final/run_facts.yaml"],
-      });
+      refusal = error;
     }
+    expect(refusal).toBeInstanceOf(RunFactsInvalidError);
+    expect(refusal).toMatchObject({
+      message: expect.stringContaining("canonical RunFacts receipt is invalid"),
+      code: "run_facts_invalid",
+      retryable: false,
+      evidenceRefs: ["final/run_facts.yaml"],
+    });
   });
 
   it("refuses an identity contradicting the caller's authority, including lifecycle", () => {

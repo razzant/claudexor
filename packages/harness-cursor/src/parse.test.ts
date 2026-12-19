@@ -66,7 +66,9 @@ describe("parseCursorEvent", () => {
       payload: { buffered: true, model_call_id: "mc1" },
     });
     const flush = parse({ type: "assistant", message: { content: [{ text: "chunk" }] } }, "s1");
-    expect(flush?.[0]?.payload?.["delta"]).toBeUndefined();
+    expect(flush?.[0]).toMatchObject({ type: "message", text: "chunk" });
+    expect(flush?.[0]?.payload?.delta).toBeUndefined();
+    expect(flush?.[0]?.payload?.buffered).toBeUndefined();
 
     expect(events.find((e) => e.type === "started")?.observed_model).toBe("gpt-5");
     const call = events.find((e) => e.type === "tool_call");
@@ -77,11 +79,13 @@ describe("parseCursorEvent", () => {
     expect(result?.tool?.status).toBe("ok");
     expect(result?.tool?.use_id).toBe("c1");
     expect(events.find((e) => e.type === "file_change")?.payload?.["path"]).toBe("a.ts");
-    // the final `result` text must surface as a message
-    expect(events.filter((e) => e.type === "message").map((e) => e.text)).toContain("All done");
   });
 
-  it("maps failed tool calls to error tool_results", () => {
+  it.each([
+    { subtype: "failed", result: { error: "exit 1" } },
+    { subtype: "failed", result: {} },
+    { subtype: "completed", result: { error: "exit 1" } },
+  ])("maps shell $subtype with $result to an error tool result", ({ subtype, result }) => {
     const parse = createCursorParser();
     parse(
       {
@@ -95,10 +99,10 @@ describe("parseCursorEvent", () => {
     const out = parse(
       {
         type: "tool_call",
-        subtype: "failed",
+        subtype,
         call_id: "c2",
         tool_call: {
-          shellToolCall: { args: { command: "pnpm test" }, result: { error: "exit 1" } },
+          shellToolCall: { args: { command: "pnpm test" }, result },
         },
       },
       "s1",
@@ -106,10 +110,14 @@ describe("parseCursorEvent", () => {
     expect(out[0]?.type).toBe("tool_result");
     expect(out[0]?.tool?.status).toBe("error");
     expect(out[0]?.tool?.kind).toBe("command");
-    expect(out[0]?.tool?.error_summary).toContain("exit 1");
+    if (result.error) expect(out[0]?.tool?.error_summary).toContain("exit 1");
   });
 
-  it("maps native completed-tool failure payloads to error, never ok", () => {
+  it.each([
+    { exitCode: 1, error: "Invalid arguments: path required" },
+    { error: "Invalid arguments: path required" },
+    { exitCode: 1 },
+  ])("maps a completed edit with failure %j to an error", (failure) => {
     const parse = createCursorParser();
     parse(
       {
@@ -128,14 +136,16 @@ describe("parseCursorEvent", () => {
         tool_call: {
           editToolCall: {
             args: { path: "game.js" },
-            result: { failure: { exitCode: 1, error: "Invalid arguments: path required" } },
+            result: { failure },
           },
         },
       },
       "s1",
     ) as HarnessEvent[];
+    expect(out[0]?.type).toBe("tool_result");
     expect(out[0]?.tool?.status).toBe("error");
     expect(out[0]?.tool?.error_summary).toContain("failure");
+    if (failure.error) expect(out[0]?.tool?.error_summary).toContain(failure.error);
   });
 
   it("maps rejected tool calls to denied diagnostics, not ok", () => {
@@ -171,15 +181,13 @@ describe("parseCursorEvent", () => {
   });
 
   it("maps current permissionDenied tool results to denied diagnostics, never ok or error", () => {
-    const variants = [
-      {
-        command: "printf DENIED_FIXTURE_COMMAND",
-        workingDirectory: "/repo",
-        error: "Shell access is unavailable in Ask mode",
-        isReadonly: true,
-      },
-      true,
-    ];
+    const denied = {
+      command: "printf DENIED_FIXTURE_COMMAND",
+      workingDirectory: "/repo",
+      error: "Shell access is unavailable in Ask mode",
+      isReadonly: true,
+    };
+    const variants = [denied, true, { ...denied, error: denied.error + "!".repeat(400) }];
 
     for (const permissionDenied of variants) {
       const parse = createCursorParser();
@@ -226,7 +234,8 @@ describe("parseCursorEvent", () => {
 
   it("maps error events and counts unknown shapes as null", () => {
     const out = parseCursorEvent({ type: "error", message: "boom" }, "s1") as HarnessEvent[];
-    expect(out[0]?.type).toBe("error");
+    expect(out[0]).toMatchObject({ type: "error", error: "boom" });
+    expect(parseCursorEvent({ type: "brand_new_event" }, "s1")).toBeNull();
   });
 
   it("skips only strict user prompt echoes", () => {
@@ -342,19 +351,16 @@ describe("parseCursorEvent", () => {
     expect(absent.some((event) => event.type === "usage")).toBe(false);
   });
 
-  it("an is_error result is never a typed final — its prose rides a status event, not a message (sol #1 + A3)", () => {
-    const failed = parseCursorEvent(
-      { type: "result", subtype: "error", is_error: true, result: "partial" },
-      "s1",
-    ) as HarnessEvent[];
-    // A3 deliverable hygiene: no message at all — the answer assembly must
-    // never adopt a failed result's prose as answer material.
+  it.each([
+    { subtype: "error", is_error: true },
+    { subtype: "success", is_error: true },
+    { subtype: "error", is_error: false },
+  ])("keeps a failed result out of the answer ($subtype, is_error=$is_error)", (flags) => {
+    const failed = parseCursorEvent({ type: "result", ...flags, result: "partial" }, "s1")!;
     expect(failed.some((e) => e.type === "message")).toBe(false);
-    const status = failed.find((e) => e.payload?.["non_success_result"] === true);
-    expect(status?.type).toBe("status");
-    expect(status?.text).toBe("partial");
-    expect(failed.some((e) => e.type === "error")).toBe(true);
-    expect(parseCursorEvent({ type: "brand_new_event" }, "s1")).toBeNull();
+    const status = failed.find((e) => e.payload?.non_success_result === true);
+    expect(status).toMatchObject({ type: "status", text: "partial" });
+    if (flags.subtype === "error") expect(failed.some((e) => e.type === "error")).toBe(true);
   });
 
   it("uses the last complete assistant message as final, not Cursor's concatenated result", () => {

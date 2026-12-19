@@ -1,15 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { cooled, familyRepo, familyProfiles } from "../test-support/family-accounts.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { selectModelFamilyVariant, type HarnessAdapter } from "@claudexor/core";
 import {
   ConformanceReport,
-  CredentialProfile,
+  type CredentialProfile,
   HarnessManifest,
-  REOPENING_UNKNOWN_COOLDOWN_ID,
   isModelFamilySelector,
   type CredentialProfileStatus,
   type HarnessModel,
@@ -26,11 +24,6 @@ import { Orchestrator } from "./orchestrator.js";
  * `recentAskReadinessMaxAgeMs`), so an unpinned fresh Ask under `auto` takes
  * the recent-readiness route of the ordinary account choice.
  */
-const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-}, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
-
 const CATALOGS: Record<string, string[]> = {
   a: ["grok-4.7-low", "grok-4.7-high"],
   b: ["grok-4.7-low", "grok-4.7-high", "grok-5-high"],
@@ -40,60 +33,9 @@ const LATER = "2098-06-01T00:00:00.000Z";
 
 type Readiness = "ready" | "signed_out" | "unknown";
 
-/** `models` null = the whole account cools; `until` "unknown" = no reopening. */
-function cooled(profileId: string, models: string[] | null, until: string): QuotaSnapshot {
-  return {
-    subject: {
-      harness: "carrier",
-      credential_route: "vendor_native",
-      subject_id: profileId,
-      plan_label: null,
-    },
-    constraints: [
-      {
-        id: until === "unknown" ? REOPENING_UNKNOWN_COOLDOWN_ID : `cooldown-${profileId}`,
-        label: "model cooldown",
-        used_ratio: null,
-        window_seconds: null,
-        resets_at: null,
-        cooldown_until: until === "unknown" ? "2099-01-01T00:00:00.000Z" : until,
-        applies_to_models: models,
-      },
-    ],
-    source: "cursor_rate_limit",
-    observed_at: new Date().toISOString(),
-    freshness: "fresh",
-  } as QuotaSnapshot;
-}
-
 function setup(disabled: readonly string[], rotation: readonly string[] = []) {
-  const root = mkdtempSync(join(tmpdir(), "family-pool-causes-"));
-  roots.push(root);
-  execFileSync("git", ["init", "-q", "-b", "main", root]);
-  writeFileSync(join(root, "README.md"), "fixture\n");
-  execFileSync("git", ["-C", root, "add", "README.md"]);
-  execFileSync("git", [
-    "-C",
-    root,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.test",
-    "commit",
-    "-qm",
-    "base",
-  ]);
-  const profiles = ["a", "b"].map((id) => {
-    mkdirSync(join(root, "homes", id), { recursive: true });
-    return CredentialProfile.parse({
-      profile_id: id,
-      harness_id: "carrier",
-      display_name: id,
-      credential_kind: "config_dir_login",
-      isolation_locator: join(root, "homes", id),
-      enabled: !disabled.includes(id),
-    });
-  });
+  const root = familyRepo();
+  const profiles = familyProfiles(root, ["a", "b"], disabled);
   writeFileSync(
     join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
     JSON.stringify({
@@ -285,7 +227,7 @@ describe("M1: an Antigravity fresh Ask whose remaining account is not ready", ()
     // a's spent member is quota; b's sign-out is no quota evidence.
     expect(run.result.summary).toContain("the available accounts cannot serve this request");
     expect(run.result.summary).not.toContain("has no ready account");
-    expect(run.poolEvents().at(-1)).toMatchObject({ harness_id: "carrier", resets_at: SOON });
+    expect(run.poolEvents()).toMatchObject([{ harness_id: "carrier", resets_at: SOON }]);
   });
 
   it("explicit, b unknown: retryable readiness with no pool reset, a's reset and b's cause recorded", async () => {
@@ -360,45 +302,51 @@ describe("M1: an Antigravity fresh Ask whose remaining account is not ready", ()
     });
   }
 
-  it("control: the first choice still refuses an Ask no account is ready for, naming each row", async () => {
-    const run = await ask({
-      agy: true,
-      aReadiness: "signed_out",
-      b: "signed_out",
-      model: "family/grok-4.7",
-      snapshots: [],
-    });
-    expect(run.sent).toEqual([]);
-    expect(run.result.lifecycle).toBe("failed");
-    expect(run.result.summary).toContain("carrier has no ready account (a: not signed in; b:");
-    expect(run.failure()?.["code"]).not.toBe("credential_pool_exhausted");
-  });
-
-  it("control: the first choice still says readiness is unknown when no check answered", async () => {
-    const run = await ask({
-      agy: true,
-      aReadiness: "unknown",
-      b: "unknown",
-      model: "family/grok-4.7",
-      snapshots: [],
-    });
-    expect(run.sent).toEqual([]);
-    expect(run.result.summary).toContain("carrier sign-in readiness is unknown");
-    expect(run.failure()?.["code"]).not.toBe("credential_pool_exhausted");
-  });
+  it.each([
+    ["signed_out", "carrier has no ready account (a: not signed in; b: not signed in)", undefined],
+    [
+      "unknown",
+      "carrier sign-in readiness is unknown (a: the sign-in check did not answer; b: the sign-in check did not answer)",
+      { state: "unknown", retryable: true },
+    ],
+  ] as const)(
+    "names both rows and their readiness on the first choice (%s)",
+    async (readiness, message, expected) => {
+      const run = await ask({
+        agy: true,
+        aReadiness: readiness,
+        b: readiness,
+        model: "family/grok-4.7",
+        snapshots: [],
+      });
+      expect(run.sent).toEqual([]);
+      expect(run.result.lifecycle).toBe("failed");
+      expect(run.result.summary).toContain(message);
+      const failure = run.failure();
+      expect(failure).toMatchObject({
+        category: "harness_unavailable",
+        code: null,
+        resetsAt: null,
+      });
+      expect(failure?.["credentialReadiness"]).toEqual(expected);
+    },
+  );
 });
 
 describe("M2: an account that is not ready still states a pool cause, never a reset", () => {
-  it("a lacks the family, b signed out: the pool verdict, not a's catalog refusal", async () => {
-    const run = await ask({ b: "signed_out", model: "family/grok-5", snapshots: [] });
-    expect(run.sent).toEqual([]);
-    expect(run.result.lifecycle).toBe("failed");
-    expect(run.failure()).toMatchObject({
-      code: "credential_pool_exhausted",
-      category: "harness_unavailable",
-      resetsAt: null,
-    });
-  });
+  it.each([{ rotation: undefined }, { rotation: ["a", "b"] }])(
+    "counts a signed-out row even when a lacks the family (rotation=$rotation)",
+    async ({ rotation }) => {
+      const run = await ask({ rotation, b: "signed_out", model: "family/grok-5", snapshots: [] });
+      expect(run.sent).toEqual([]);
+      expect(run.result.lifecycle).toBe("failed");
+      expect(run.failure()).toMatchObject({
+        code: "credential_pool_exhausted",
+        category: "harness_unavailable",
+        resetsAt: null,
+      });
+    },
+  );
 
   it("the same pool in an implicit Auto pool: the lane is omitted, a healthy sibling answers", async () => {
     const run = await ask({
@@ -407,76 +355,53 @@ describe("M2: an account that is not ready still states a pool cause, never a re
       model: "family/grok-5",
       snapshots: [],
     });
+    expect(run.sent).toEqual([]);
     expect(run.result.lifecycle, run.result.summary).toBe("succeeded");
     expect(run.siblingSent).toHaveLength(1);
   });
 
-  it("a's member cooled, b signed out: the pool verdict with a's reset, b kept as a cause", async () => {
-    const run = await ask({
-      b: "signed_out",
-      model: "family/grok-4.7",
-      snapshots: [cooled("a", ["grok-4.7-high"], LATER)],
-    });
-    expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: LATER });
-    expect(run.result.summary).toContain("the available accounts cannot serve this request");
-  });
+  it.each([
+    ["a dated member", LATER, [], LATER],
+    ["an earlier window on the signed-out row", LATER, [cooled("b", null, SOON)], LATER],
+    ["an undated refusal", "unknown", [], null],
+  ] as const)(
+    "keeps b as a cause without borrowing its date (%s)",
+    async (_case, until, other, reset) => {
+      const run = await ask({
+        b: "signed_out",
+        model: "family/grok-4.7",
+        snapshots: [cooled("a", ["grok-4.7-high"], until), ...other],
+      });
+      expect(run.sent).toEqual([]);
+      expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: reset });
+      expect(run.result.summary).toContain("the available accounts cannot serve this request");
+    },
+  );
 
-  it("a signed-out account's own earlier window promises no reopening", async () => {
-    const run = await ask({
-      b: "signed_out",
-      model: "family/grok-4.7",
-      snapshots: [cooled("a", ["grok-4.7-high"], LATER), cooled("b", null, SOON)],
-    });
-    expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: LATER });
-  });
+  it.each([{ rotation: ["a"] }, { disabled: ["b"] }])(
+    "excludes %j without turning a catalog refusal into pool exhaustion",
+    async (options) => {
+      const run = await ask({ ...options, model: "family/grok-5", snapshots: [] });
+      expect(run.sent).toEqual([]);
+      expect(run.failure()).toMatchObject({ code: "model_selection_required" });
+      expect(run.poolEvents()).toEqual([]);
+    },
+  );
 
-  it("a's member refused with no reopening: the pool's reset stays unknown", async () => {
-    const run = await ask({
-      b: "signed_out",
-      model: "family/grok-4.7",
-      snapshots: [cooled("a", ["grok-4.7-high"], "unknown")],
-    });
-    expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: null });
-  });
-
-  it("a lacks the family, b healthy but outside the rotation policy: a's catalog refusal stands", async () => {
-    const run = await ask({ rotation: ["a"], model: "family/grok-5", snapshots: [] });
-    expect(run.sent).toEqual([]);
-    expect(run.failure()).toMatchObject({ code: "model_selection_required" });
-    expect(run.poolEvents()).toEqual([]);
-  });
-
-  it("implicit Auto: an account outside the policy weighs as a disabled one, never as unavailable", async () => {
-    const outside = await ask({
-      rotation: ["a"],
-      implicit: true,
-      model: "family/grok-5",
-      snapshots: [],
-    });
-    const disabled = await ask({
-      disabled: ["b"],
-      implicit: true,
-      model: "family/grok-5",
-      snapshots: [],
-    });
-    expect(outside.result.lifecycle).toBe(disabled.result.lifecycle);
-    expect(outside.siblingSent).toEqual(disabled.siblingSent);
-    expect(outside.failure()?.["code"]).toBe(disabled.failure()?.["code"]);
-  });
-
-  it("control: b inside the rotation policy and signed out is still a pool cause", async () => {
-    const run = await ask({
-      rotation: ["a", "b"],
-      b: "signed_out",
-      model: "family/grok-5",
-      snapshots: [],
-    });
-    expect(run.failure()).toMatchObject({
-      code: "credential_pool_exhausted",
-      category: "harness_unavailable",
-      resetsAt: null,
-    });
-  });
+  it.each([{ rotation: ["a"] }, { disabled: ["b"] }])(
+    "implicit Auto also preserves the catalog refusal with %j",
+    async (options) => {
+      const run = await ask({ ...options, implicit: true, model: "family/grok-5", snapshots: [] });
+      expect(run.sent).toEqual([]);
+      expect(run.siblingSent).toEqual([]);
+      expect(run.result.lifecycle).toBe("failed");
+      expect(run.failure()).toMatchObject({
+        code: "model_selection_required",
+        category: "config_error",
+      });
+      expect(run.poolEvents()).toEqual([]);
+    },
+  );
 
   it("native: an account outside the rotation policy is no cause of an exhausted pool", async () => {
     const run = await ask({
@@ -488,12 +413,6 @@ describe("M2: an account that is not ready still states a pool cause, never a re
     // Same verdict and reset; b no longer reads as an unavailable account.
     expect(run.failure()).toMatchObject({ code: "credential_pool_exhausted", resetsAt: LATER });
     expect(run.result.summary).toContain("the available accounts have an active quota limit");
-  });
-
-  it("control: a disabled account is no cause, so a's catalog refusal stands", async () => {
-    const run = await ask({ disabled: ["b"], model: "family/grok-5", snapshots: [] });
-    expect(run.sent).toEqual([]);
-    expect(run.failure()).toMatchObject({ code: "model_selection_required" });
   });
 });
 
@@ -511,16 +430,6 @@ describe("N1: the run's pool event states the pool its failure states", () => {
     const run = await ask({ model: "family/grok-9", snapshots: [] });
     expect(run.failure()).toMatchObject({ code: "model_selection_required" });
     expect(run.poolEvents()).toEqual([]);
-  });
-
-  it("M1's Ask pool verdict is recorded once, with its reset", async () => {
-    const run = await ask({
-      agy: true,
-      b: "signed_out",
-      model: "family/grok-4.7",
-      snapshots: [cooled("a", ["grok-4.7-high"], SOON)],
-    });
-    expect(run.poolEvents()).toEqual([expect.objectContaining({ resets_at: SOON })]);
   });
 
   it("control: an ordinary native request's exhausted pool keeps its own event and reset", async () => {

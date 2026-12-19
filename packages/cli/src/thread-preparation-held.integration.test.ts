@@ -109,9 +109,10 @@ async function identified(pid: number): Promise<{ pid: number; start: string }> 
 afterEachClosed(async () => {
   spare.pid = null;
   unprovable.on = false;
-  await endOwn();
   const ownedRemovals = removals.splice(0).reverse();
-  for (const fn of cleanups.splice(0).reverse()) await fn();
+  const ownedCleanups = cleanups.splice(0).reverse();
+  await endIdentified(own.splice(0));
+  for (const fn of ownedCleanups) await fn();
   return () => {
     for (const remove of ownedRemovals) remove();
     for (const key of ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"])

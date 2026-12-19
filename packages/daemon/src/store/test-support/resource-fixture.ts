@@ -10,6 +10,12 @@ export function builtWorker(name: string): string {
   if (!existsSync(path)) throw new Error(`build the daemon before this test: ${path}`);
   return path;
 }
+/** Finish currently queued writes in a fixture with manual flusher ticks. */
+export async function tickStore(store: EngineStore) {
+  const done = store.flushed();
+  store.flusherControl.tick();
+  await done;
+}
 export async function resourceFixture(
   root: string,
   options: { manualTick?: boolean; now?: () => Date; clear?: boolean } = {},
@@ -37,11 +43,7 @@ export async function resourceFixture(
     obligations,
     resources,
     logs,
-    async tick() {
-      const done = store.flushed();
-      store.flusherControl.tick();
-      await done;
-    },
+    tick: () => tickStore(store),
     /** One close: a later caller gets its outcome, not a success it never saw (#376). */
     close() {
       return (closing ??= (async () => {
@@ -68,3 +70,13 @@ export async function uploaded(f: ResourceFixture, key = "create") {
   await f.resources.write(status.uploadId, chunks("test"));
   return status;
 }
+
+/** Count bindings even when their target upload is gone. */
+export const uploadBindingCount = (f: Pick<ResourceFixture, "store">) =>
+  Number(
+    (
+      f.store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='upload'").get() as {
+        n: number;
+      }
+    ).n,
+  );

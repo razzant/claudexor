@@ -218,7 +218,7 @@ describe("managed bytes published from the write-time digest", () => {
   const blob = (f: Engine, resource: { sha256: string }) =>
     join(f.sql.store.paths.blobs, resource.sha256.slice("sha256:".length));
 
-  it("frees the part and the bytes of an ID released before publication cleared", async () => {
+  it("frees the part and the bytes when an import is released immediately", async () => {
     const f = await engine();
     const resource = await f.importManaged("import", "released at once\n");
     // No wait: this release may land before the publication's durability barrier clears.

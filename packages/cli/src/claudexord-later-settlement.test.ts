@@ -15,7 +15,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fstatSync,
+  openSync,
+  statSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -608,13 +612,20 @@ describe.skipIf(process.platform === "win32")("claudexord's later settlement", (
     );
     // Reported and retired by the daemon; its file still holds the row it could not rewrite.
     expect(f.entries()).toEqual([expect.objectContaining({ marker: run.marker })]);
-    const reported = readFileSync(join(run.runDir, LATER_RECORD), "utf8");
-
-    rmdirSync(`${f.index}.tmp`);
-    await f.wait(() => (f.entries().length === 0 ? true : null), "the repeated write to land");
-    await pause(2_500);
-    expect(readFileSync(join(run.runDir, LATER_RECORD), "utf8")).toBe(reported);
-    expect(JSON.parse(reported)).toMatchObject({ attempt: 1, outcome: { settled: true } });
+    // A second publication can be byte-identical. Keep the first inode open across the retry.
+    const path = join(run.runDir, LATER_RECORD);
+    const fd = openSync(path, "r");
+    try {
+      const reported = readFileSync(fd, "utf8");
+      rmdirSync(`${f.index}.tmp`);
+      await f.wait(() => (f.entries().length === 0 ? true : null), "the repeated write to land");
+      await pause(2_500);
+      expect(readFileSync(path, "utf8")).toBe(reported);
+      expect(statSync(path, { bigint: true }).ino).toBe(fstatSync(fd, { bigint: true }).ino);
+      expect(JSON.parse(reported)).toMatchObject({ attempt: 1, outcome: { settled: true } });
+    } finally {
+      closeSync(fd);
+    }
     expect(f.log.match(/later attempt \d+/g)).toEqual(["later attempt 1"]);
     expect(f.log).not.toContain("is owed");
     expect(f.log.match(/changes stay unpublished/g)).toHaveLength(1);

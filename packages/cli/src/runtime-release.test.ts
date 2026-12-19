@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { RuntimeUpdateAuthority } from "@claudexor/util";
+import { CLAUDEXOR_VERSION, type RuntimeUpdateAuthority } from "@claudexor/util";
 import { checkRuntimeUpdate, releaseStats, type FetchLike } from "./release.js";
 
 const fixtureDir = resolve(
@@ -26,23 +26,14 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 /** Route stub: map a URL substring to a Response (or a thrown error). */
-function stubFetch(routes: { match: string; respond: () => Response }[]): {
-  fetchImpl: FetchLike;
-  calls: string[];
-} {
-  const calls: string[] = [];
-  const fetchImpl = (async (input: Parameters<FetchLike>[0]) => {
+function stubFetch(routes: { match: string; respond: () => Response }[]): FetchLike {
+  return async (input) => {
     const url = String(input);
-    calls.push(url);
     const route = routes.find((r) => url.includes(r.match));
     if (!route) throw new Error(`unexpected fetch: ${url}`);
     return route.respond();
-  }) as FetchLike;
-  return { fetchImpl, calls };
+  };
 }
-
-// The signed fixture is the trusted manifest; tests inject its TEST authority.
-const MANIFEST = SIGNED_MANIFEST;
 
 const latestRelease = (assetName = "runtime-manifest.json") =>
   jsonResponse({
@@ -52,53 +43,36 @@ const latestRelease = (assetName = "runtime-manifest.json") =>
     ],
   });
 
+function manifestFetch(manifest: unknown = SIGNED_MANIFEST): FetchLike {
+  return stubFetch([
+    { match: "/releases/latest", respond: latestRelease },
+    { match: "runtime-manifest.json", respond: () => jsonResponse(manifest) },
+  ]);
+}
+
 describe("checkRuntimeUpdate", () => {
-  it("reports an available update when the manifest is newer than the running engine", async () => {
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      { match: "runtime-manifest.json", respond: () => jsonResponse(MANIFEST) },
-    ]);
-    const check = await checkRuntimeUpdate({
-      fetchImpl,
-      currentVersion: "3.0.0",
-      authority: TEST_AUTHORITY,
-    });
-    expect(check.source).toBe("github");
-    expect(check.updateAvailable).toBe(true);
-    expect(check.latestVersion).toBe("3.4.0");
-    expect(check.minAppVersion).toBe("2.1.0");
-    expect(check.notes).toBe(SIGNED_MANIFEST.notes);
-  });
-
-  it("reports current when the running engine matches the latest manifest", async () => {
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      { match: "runtime-manifest.json", respond: () => jsonResponse(MANIFEST) },
-    ]);
-    const check = await checkRuntimeUpdate({
-      fetchImpl,
-      currentVersion: "3.4.0",
-      authority: TEST_AUTHORITY,
-    });
-    expect(check.updateAvailable).toBe(false);
-    expect(check.source).toBe("github");
-  });
-
-  it("never claims an update when the running engine is NEWER than the manifest", async () => {
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      { match: "runtime-manifest.json", respond: () => jsonResponse(MANIFEST) },
-    ]);
-    const check = await checkRuntimeUpdate({
-      fetchImpl,
-      currentVersion: "3.9.0",
-      authority: TEST_AUTHORITY,
-    });
-    expect(check.updateAvailable).toBe(false);
-  });
+  it.each([
+    ["3.0.0", true],
+    ["3.4.0", false],
+    ["3.9.0", false],
+  ] as const)(
+    "compares running %s with the signed release",
+    async (currentVersion, updateAvailable) => {
+      const check = await checkRuntimeUpdate({
+        fetchImpl: manifestFetch(),
+        currentVersion,
+        authority: TEST_AUTHORITY,
+      });
+      expect(check.source).toBe("github");
+      expect(check.updateAvailable).toBe(updateAvailable);
+      expect(check.latestVersion).toBe("3.4.0");
+      expect(check.minAppVersion).toBe("2.1.0");
+      expect(check.notes).toBe(SIGNED_MANIFEST.notes);
+    },
+  );
 
   it("degrades to unavailable (not a false verdict) when GitHub errors", async () => {
-    const { fetchImpl } = stubFetch([
+    const fetchImpl = stubFetch([
       { match: "/releases/latest", respond: () => jsonResponse({}, 503) },
     ]);
     const check = await checkRuntimeUpdate({ fetchImpl, currentVersion: "3.0.0" });
@@ -109,7 +83,7 @@ describe("checkRuntimeUpdate", () => {
   });
 
   it("degrades to unavailable when the release has no runtime-manifest asset yet", async () => {
-    const { fetchImpl } = stubFetch([
+    const fetchImpl = stubFetch([
       { match: "/releases/latest", respond: () => latestRelease("some-other-asset.txt") },
     ]);
     const check = await checkRuntimeUpdate({ fetchImpl, currentVersion: "3.0.0" });
@@ -118,31 +92,19 @@ describe("checkRuntimeUpdate", () => {
   });
 
   it("rejects a malformed manifest (bad sha256) as unavailable", async () => {
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      {
-        match: "runtime-manifest.json",
-        respond: () => jsonResponse({ ...MANIFEST, sha256: "not-a-digest" }),
-      },
-    ]);
     const check = await checkRuntimeUpdate({
-      fetchImpl,
+      fetchImpl: manifestFetch({ ...SIGNED_MANIFEST, sha256: "not-a-digest" }),
       currentVersion: "3.0.0",
       authority: TEST_AUTHORITY,
     });
     expect(check.source).toBe("unavailable");
-    // Fail-closed: a mutated field breaks both the shape and the signature.
-    expect(check.detail.toLowerCase()).toContain("check failed");
+    expect(check.updateAvailable).toBe(false);
+    expect(check.detail).toContain("check failed: sha256 must be 64 lowercase hex chars");
   });
 
   it("REFUSES a tampered manifest whose signature no longer matches (D-2 fail-closed)", async () => {
-    const tampered = { ...MANIFEST, notes: "attacker-swapped release notes" };
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      { match: "runtime-manifest.json", respond: () => jsonResponse(tampered) },
-    ]);
     const check = await checkRuntimeUpdate({
-      fetchImpl,
+      fetchImpl: manifestFetch({ ...SIGNED_MANIFEST, notes: "attacker-swapped release notes" }),
       currentVersion: "3.0.0",
       authority: TEST_AUTHORITY,
     });
@@ -152,10 +114,7 @@ describe("checkRuntimeUpdate", () => {
   });
 
   it("REFUSES a manifest signed by an unknown key (D-2 fail-closed)", async () => {
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      { match: "runtime-manifest.json", respond: () => jsonResponse(MANIFEST) },
-    ]);
+    const fetchImpl = manifestFetch();
     // Verify against the PRODUCTION authority (default) — the fixture is signed
     // by the TEST key, so the keyId does not match the pinned authority.
     const check = await checkRuntimeUpdate({ fetchImpl, currentVersion: "3.0.0" });
@@ -176,10 +135,7 @@ describe("checkRuntimeUpdate", () => {
   // QA-033a: the update decision must compare the RUNNING engine (handshake),
   // never relabel the executing CLI package as the running engine.
   it("uses the handshake running-engine version, not the CLI package (QA-033a)", async () => {
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      { match: "runtime-manifest.json", respond: () => jsonResponse(MANIFEST) },
-    ]);
+    const fetchImpl = manifestFetch();
     const check = await checkRuntimeUpdate({
       fetchImpl,
       runningEngineVersion: "3.0.3",
@@ -195,10 +151,7 @@ describe("checkRuntimeUpdate", () => {
   // check must not silently substitute the CLI version nor say "running ... is
   // current".
   it("reports an unknown running engine and honest copy when no daemon is reachable", async () => {
-    const { fetchImpl } = stubFetch([
-      { match: "/releases/latest", respond: latestRelease },
-      { match: "runtime-manifest.json", respond: () => jsonResponse(MANIFEST) },
-    ]);
+    const fetchImpl = manifestFetch();
     const check = await checkRuntimeUpdate({
       fetchImpl,
       runningEngineVersion: null,
@@ -209,14 +162,15 @@ describe("checkRuntimeUpdate", () => {
     // Never the false-negative "running <v> is current" the CLI-version relabel produced.
     expect(check.detail).not.toContain("is current");
     expect(check.detail.toLowerCase()).toContain("engine not running");
-    // cliVersion is always the executing package constant, never relabelled.
-    expect(typeof check.cliVersion).toBe("string");
+    expect(check.cliVersion).toBe(CLAUDEXOR_VERSION);
+    expect(check.currentVersion).toBe(CLAUDEXOR_VERSION);
+    expect(check.latestVersion).toBe("3.4.0");
   });
 });
 
 describe("releaseStats", () => {
   it("reports the app-installer allowlist sum plus the raw all-asset total", async () => {
-    const { fetchImpl } = stubFetch([
+    const fetchImpl = stubFetch([
       {
         match: "/releases?",
         respond: () =>
@@ -253,7 +207,7 @@ describe("releaseStats", () => {
   });
 
   it("reports null per source on failure without fabricating a zero", async () => {
-    const { fetchImpl } = stubFetch([
+    const fetchImpl = stubFetch([
       { match: "/releases?", respond: () => jsonResponse({}, 403) },
       { match: "api.npmjs.org", respond: () => jsonResponse({}, 500) },
     ]);

@@ -13,7 +13,7 @@ import {
   ModelCatalogEntry,
 } from "@claudexor/schema";
 import { createCodexModelAdapter, parseCodexModelCatalog } from "./model.js";
-import { CODEX_REQUEST_COMPRESSION_ENV, codexRequestCompression } from "./request-compression.js";
+import { CODEX_REQUEST_COMPRESSION_ENV } from "./request-compression.js";
 import {
   CODEX_HTTP_CLIENT_VERSION,
   type CodexCatalogClientVersion,
@@ -21,6 +21,7 @@ import {
 import { CODEX_MODEL_INVENTORY } from "./processing-session.js";
 import { CODEX_VENDOR_CLI_VERSION } from "./vendor-cli-version.js";
 import { requestBodyText } from "./test-support/request-body.js";
+import { nativeItems, frame, stream } from "./test-support/responses-stream.js";
 
 // The request compressor, observable: a test can act while it is in flight.
 vi.mock("node:zlib", async (original) => {
@@ -105,7 +106,7 @@ function setup(
   );
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     if (init?.method === "POST") {
-      expect(onDispatch).toHaveBeenCalledTimes(1);
+      expect.soft(onDispatch).toHaveBeenCalledTimes(1);
       return respond(init);
     }
     return Response.json(catalog);
@@ -154,47 +155,42 @@ function setup(
   };
 }
 
+const tiered = (...ids: string[]) =>
+  Response.json({
+    models: catalog.models.map((model) => ({
+      ...model,
+      service_tiers: ids.map((id) => ({ id })),
+    })),
+  });
+
+// These tests observe the decoded POST after invoke, outside the adapter's error handling.
+function singlePost(f: ReturnType<typeof setup>) {
+  const sends = f.fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
+  expect(sends).toHaveLength(1);
+  expect(f.onDispatch).toHaveBeenCalledTimes(1);
+  return JSON.parse(String(sends[0]![1]?.body)) as Record<string, unknown>;
+}
+
 describe("processing on the physical Codex model request", () => {
   it.each([
-    {
-      preference: "economy",
-      native: "flex",
-      status: 429,
-      vendorCode: "resource_unavailable",
-      refusal: "capacity",
-    },
-    {
-      preference: "economy",
-      native: "flex",
-      status: 400,
-      vendorCode: "unsupported_parameter",
-      refusal: "unsupported",
-    },
-    {
-      preference: "fast",
-      native: "priority",
-      status: 400,
-      vendorCode: "unsupported_parameter",
-      refusal: "unsupported",
-    },
+    ["economy", "flex", 429, "resource_unavailable", "capacity", "parameter"],
+    ["economy", "flex", 429, "resource_unavailable", "capacity", "reset"],
+    ["economy", "flex", 400, "unsupported_parameter", "unsupported", "parameter"],
+    ["fast", "priority", 400, "unsupported_parameter", "unsupported", "parameter"],
+    ["ultrafast", "ultrafast", 400, "unsupported_parameter", "unsupported", "no headers"],
   ] as const)(
-    "returns a confirmed $refusal refusal for submitted $native without another send",
-    async ({ preference, native, status, vendorCode, refusal }) => {
+    "reports %s submitted as %s on HTTP %i with %s (%s, %s)",
+    async (preference, native, status, vendorCode, refusal, variant) => {
       const requestId = "req_00000000000000000000000000000003";
-      const fixture = setup((init) => {
-        expect(JSON.parse(String(init?.body)).service_tier).toBe(native);
-        return Response.json(
-          { error: { code: vendorCode, param: "service_tier" } },
-          { status, headers: { "x-request-id": requestId, "retry-after": "2" } },
-        );
-      });
+      const error =
+        variant === "reset"
+          ? { code: vendorCode, resets_at: 1900000000 }
+          : { code: vendorCode, param: "service_tier" };
+      const headers =
+        variant === "parameter" ? { "x-request-id": requestId, "retry-after": "2" } : undefined;
+      const fixture = setup(() => Response.json({ error }, { status, headers }));
       fixture.fetcher.mockResolvedValueOnce(
-        Response.json({
-          models: catalog.models.map((model) => ({
-            ...model,
-            service_tiers: [{ id: "flex" }, { id: "priority" }],
-          })),
-        }),
+        preference === "ultrafast" ? tiered("ultrafast", "priority") : tiered("flex", "priority"),
       );
       fixture.request.options.processingPreference = preference;
       const result = await fixture.adapter.invoke(fixture.request, fixture.context);
@@ -206,9 +202,9 @@ describe("processing on the physical Codex model request", () => {
           context: {
             httpStatus: status,
             vendorCode,
-            parameter: "service_tier",
-            requestId,
-            retryAfterMs: 2000,
+            ...(variant === "parameter"
+              ? { parameter: "service_tier", requestId, retryAfterMs: 2000 }
+              : {}),
             generationStarted: false,
             processingFallback: "standard",
             processingRefusal: refusal,
@@ -222,44 +218,46 @@ describe("processing on the physical Codex model request", () => {
         },
         cost: { knowledge: "unknown", cashUsd: null },
       });
-      expect(fixture.onDispatch).toHaveBeenCalledTimes(1);
-      expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-        1,
-      );
+      expect(singlePost(fixture).service_tier).toBe(native);
+      if (variant === "reset") expect(result.problem?.context).not.toHaveProperty("resetsAt");
       expect(ModelCallResult.safeParse(result).success).toBe(true);
     },
   );
 
   it.each([
-    { status: 429, code: "rate_limit_exceeded", param: "service_tier", preference: "economy" },
-    { status: 429, code: "insufficient_quota", param: "service_tier", preference: "economy" },
-    { status: 429, code: "resource_unavailable", param: "service_tier", preference: "fast" },
-    { status: 500, code: "resource_unavailable", param: "service_tier", preference: "economy" },
-    { status: 403, code: "resource_unavailable", param: "service_tier", preference: "economy" },
-    { status: 400, code: "unsupported_parameter", param: "temperature", preference: "economy" },
-    { status: 400, code: "invalid_value", param: "service_tier", preference: "economy" },
-    { status: 400, code: "unsupported_parameter", param: "serviceTier", preference: "economy" },
-    { status: 400, code: "unsupported_parameter", param: "service_tier", preference: "standard" },
+    [429, "rate_limit_exceeded", "service_tier", "economy", "flex", "rate_limited"],
+    [429, "insufficient_quota", "service_tier", "economy", "flex", "subscription_window_exhausted"],
+    [429, "resource_unavailable", "service_tier", "fast", "priority", "rate_limited"],
+    [429, "resource_unavailable", "service_tier", "ultrafast", "ultrafast", "rate_limited"],
+    [500, "resource_unavailable", "service_tier", "economy", "flex", "provider_failed"],
+    [403, "resource_unavailable", "service_tier", "economy", "flex", "provider_refused"],
+    [400, "unsupported_parameter", "temperature", "economy", "flex", "unsupported_parameter"],
+    [400, "invalid_value", "service_tier", "economy", "flex", "invalid_request"],
+    [400, "unsupported_parameter", "serviceTier", "economy", "flex", "unsupported_parameter"],
+    [400, "unsupported_parameter", "service_tier", "standard", "default", "unsupported_parameter"],
+    [429, "opaque_backend_code", undefined, "economy", "flex", "rate_limited"],
   ] as const)(
-    "does not assert non-generation for $status/$code/$param on $preference",
-    async ({ status, code, param, preference }) => {
-      const fixture = setup(() => Response.json({ error: { code, param } }, { status }));
+    "keeps HTTP %i with %s (param=%s, preference=%s) without a processing fallback",
+    async (status, code, param, preference, native, expected) => {
+      const error = param === undefined ? { code, type: "resource_unavailable" } : { code, param };
+      const fixture = setup(() => Response.json({ error }, { status }));
       fixture.fetcher.mockResolvedValueOnce(
-        Response.json({
-          models: catalog.models.map((model) => ({
-            ...model,
-            service_tiers: [{ id: "flex" }, { id: "priority" }],
-          })),
-        }),
+        preference === "ultrafast" ? tiered("ultrafast", "priority") : tiered("flex", "priority"),
       );
       fixture.request.options.processingPreference = preference;
       const result = await fixture.adapter.invoke(fixture.request, fixture.context);
-      expect(result.problem?.code).not.toBe("processing_unavailable");
-      expect(result.problem?.context).not.toHaveProperty("generationStarted");
-      expect(result.problem?.context).not.toHaveProperty("processingFallback");
-      expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-        1,
-      );
+      expect(singlePost(fixture).service_tier).toBe(native);
+      expect(result).toMatchObject({
+        outcome: "failed",
+        problem: { code: expected, context: { httpStatus: status } },
+      });
+      const detail = result.problem?.context;
+      if (param === undefined) {
+        expect(detail?.diagnosticVendorType).toBe("resource_unavailable");
+        expect(detail).not.toHaveProperty("vendorCode");
+      } else expect(detail?.vendorCode).toBe(code);
+      expect(detail).not.toHaveProperty("generationStarted");
+      expect(detail).not.toHaveProperty("processingFallback");
     },
   );
 
@@ -281,9 +279,7 @@ describe("processing on the physical Codex model request", () => {
         expect(result).not.toHaveProperty("processing");
         expect(result.cost).not.toHaveProperty("processing");
       }
-      expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-        1,
-      );
+      expect(singlePost(fixture).service_tier).toBe("flex");
     },
   );
 
@@ -294,26 +290,24 @@ describe("processing on the physical Codex model request", () => {
           `data: ${JSON.stringify({ type: "response.failed", response: { error: { code: "resource_unavailable" } } })}\n\n`,
         ),
     );
-    fixture.fetcher.mockResolvedValueOnce(
-      Response.json({
-        models: catalog.models.map((model) => ({ ...model, service_tiers: [{ id: "flex" }] })),
-      }),
-    );
+    fixture.fetcher.mockResolvedValueOnce(tiered("flex"));
     fixture.request.options.processingPreference = "economy";
     const result = await fixture.adapter.invoke(fixture.request, fixture.context);
-    expect(result.problem?.code).not.toBe("processing_unavailable");
+    expect(singlePost(fixture).service_tier).toBe("flex");
+    expect(result).toMatchObject({
+      outcome: "failed",
+      problem: {
+        code: "provider_failed",
+        context: { vendorCode: "resource_unavailable", terminalStatus: "failed" },
+      },
+    });
     expect(result.problem?.context).not.toHaveProperty("generationStarted");
-    expect(fixture.onDispatch).toHaveBeenCalledTimes(1);
-    expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-      1,
-    );
   });
 
   it("does not infer a Flex refusal from advisory intent when the actual request fell back to default", async () => {
-    const fixture = setup((init) => {
-      expect(JSON.parse(String(init?.body))).not.toHaveProperty("service_tier");
-      return Response.json({ error: { code: "resource_unavailable" } }, { status: 429 });
-    });
+    const fixture = setup(() =>
+      Response.json({ error: { code: "resource_unavailable" } }, { status: 429 }),
+    );
     fixture.request.options.processingPreference = "economy";
     const result = await fixture.adapter.invoke(fixture.request, fixture.context);
     expect(result.processing).toMatchObject({
@@ -322,23 +316,22 @@ describe("processing on the physical Codex model request", () => {
       submittedNative: null,
     });
     expect(result.problem?.context).not.toHaveProperty("generationStarted");
-    expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-      1,
-    );
+    expect(singlePost(fixture)).not.toHaveProperty("service_tier");
+    expect(result).toMatchObject({
+      outcome: "failed",
+      problem: {
+        code: "rate_limited",
+        context: { httpStatus: 429, vendorCode: "resource_unavailable" },
+      },
+    });
   });
 
   it("translates an advertised Fast preference but reports the provider's Standard fallback", async () => {
-    const fixture = setup((init) => {
-      expect(JSON.parse(String(init?.body)).service_tier).toBe("priority");
-      return terminal();
-    });
-    fixture.fetcher.mockResolvedValueOnce(
-      Response.json({
-        models: catalog.models.map((model) => ({ ...model, service_tiers: [{ id: "priority" }] })),
-      }),
-    );
+    const fixture = setup();
+    fixture.fetcher.mockResolvedValueOnce(tiered("priority"));
     fixture.request.options.processingPreference = "fast";
     const result = await fixture.adapter.invoke(fixture.request, fixture.context);
+    expect(singlePost(fixture).service_tier).toBe("priority");
     expect(result.processing).toMatchObject({
       requested: "fast",
       submitted: "fast",
@@ -347,8 +340,7 @@ describe("processing on the physical Codex model request", () => {
     expect(result.cost.processing?.kind).toBe("unknown");
   });
   it("retains exact native override over Standard and does not retry unknown transport", async () => {
-    const fixture = setup((init) => {
-      expect(JSON.parse(String(init?.body)).service_tier).toBe("priority");
+    const fixture = setup(() => {
       throw new Error("unknown after send");
     });
     fixture.request.options.processingPreference = "standard";
@@ -361,9 +353,8 @@ describe("processing on the physical Codex model request", () => {
       reason: "native_explicit",
     });
     expect(result.outcome).toBe("unknown");
-    expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-      1,
-    );
+    expect(singlePost(fixture).service_tier).toBe("priority");
+    expect(result.problem?.code).toBe("transport_unknown");
   });
   it.each([
     { tier: "flex", status: 400 },
@@ -377,8 +368,7 @@ describe("processing on the physical Codex model request", () => {
       // known-unsupported refusal exists at this seam; a provider refusal stays
       // the provider's typed problem, with no Claudexor claim about generation
       // and no Standard follow-up.
-      const fixture = setup((init) => {
-        expect(JSON.parse(String(init?.body)).service_tier).toBe(tier);
+      const fixture = setup(() => {
         return status === 200
           ? terminal()
           : Response.json(
@@ -386,46 +376,28 @@ describe("processing on the physical Codex model request", () => {
               { status },
             );
       });
-      fixture.fetcher.mockResolvedValueOnce(
-        Response.json({
-          models: catalog.models.map((model) => ({
-            ...model,
-            service_tiers: [{ id: "priority" }],
-          })),
-        }),
-      );
+      fixture.fetcher.mockResolvedValueOnce(tiered("priority"));
       fixture.request.options.serviceTier = tier;
       const result = await fixture.adapter.invoke(fixture.request, fixture.context);
-      expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-        1,
-      );
+      expect(singlePost(fixture).service_tier).toBe(tier);
       if (status === 200) {
         expect(result.problem).toBeNull();
       } else {
-        expect(result.problem?.code).not.toBe("processing_unavailable");
+        expect(result).toMatchObject({
+          outcome: "failed",
+          problem: {
+            code: "unsupported_parameter",
+            context: { httpStatus: 400, vendorCode: "unsupported_parameter" },
+          },
+        });
         expect(result.problem?.context).not.toHaveProperty("generationStarted");
         expect(result.problem?.context).not.toHaveProperty("processingFallback");
       }
     },
   );
-  it("keeps old serviceTier-only clients on the strict legacy response shape", async () => {
-    const fixture = setup();
-    fixture.request.options.serviceTier = "priority";
-    const result = await fixture.adapter.invoke(fixture.request, fixture.context);
-    expect(result).not.toHaveProperty("processing");
-    expect(result.cost).not.toHaveProperty("processing");
-    expect(ModelCallResult.omit({ processing: true }).strict().parse(result)).toEqual(result);
-  });
 });
 
 describe("Ultrafast on a live Codex model turn", () => {
-  const tiered = (...ids: string[]) =>
-    Response.json({
-      models: catalog.models.map((model) => ({
-        ...model,
-        service_tiers: ids.map((id) => ({ id })),
-      })),
-    });
   const answered = (tier: string, turnState: string) =>
     withHeader(
       new Response(
@@ -612,30 +584,6 @@ describe("Ultrafast on a live Codex model turn", () => {
       reason: "native_explicit",
     });
   });
-
-  it("classifies only a confirmed pre-generation Ultrafast refusal as advisory", async () => {
-    const refused = (status: number, code: string) => {
-      const fixture = setup((init) => {
-        expect(JSON.parse(String(init?.body)).service_tier).toBe("ultrafast");
-        return Response.json({ error: { code, param: "service_tier" } }, { status });
-      });
-      fixture.fetcher.mockResolvedValueOnce(tiered("ultrafast", "priority"));
-      fixture.request.options.processingPreference = "ultrafast";
-      return fixture.adapter.invoke(fixture.request, fixture.context);
-    };
-    expect((await refused(400, "unsupported_parameter")).problem).toMatchObject({
-      code: "processing_unavailable",
-      context: {
-        generationStarted: false,
-        processingFallback: "standard",
-        processingRefusal: "unsupported",
-      },
-    });
-    // Capacity refusal is documented as uncharged for Flex only.
-    const capacity = await refused(429, "resource_unavailable");
-    expect(capacity.problem?.code).not.toBe("processing_unavailable");
-    expect(capacity.problem?.context).not.toHaveProperty("generationStarted");
-  });
 });
 
 describe("exact-profile Codex model catalog", () => {
@@ -690,8 +638,10 @@ describe("exact-profile Codex model catalog", () => {
     const second = await fixture.adapter.catalog(fixture.context);
     expect(second.provenance).toBe("provider_http");
     expect(Date.parse(second.observedAt)).toBeGreaterThan(Date.parse(first.observedAt));
-    expect(fixture.fetcher).toHaveBeenCalledTimes(2);
-    expect(fixture.fetcher.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+    expect(fixture.fetcher.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual([
+      "GET",
+      "GET",
+    ]);
     expect(fixture.onDispatch).not.toHaveBeenCalled();
   });
   it("derives the default from vendor priority and picker visibility, not the first row", () => {
@@ -783,9 +733,13 @@ describe("single-generation Codex adapter", () => {
           messages: [
             {
               role: "assistant",
-              content: [{ type: "text", text: "Menu. " }, refusal],
+              content: [{ type: "text", text: "Menu. " }, structuredClone(refusal)],
               ...(useNative && {
-                nativeContinuation: { route, format: "codex.responses.v1", payload: [native] },
+                nativeContinuation: {
+                  route,
+                  format: "codex.responses.v1",
+                  payload: [structuredClone(native)],
+                },
               }),
             },
           ],
@@ -825,52 +779,109 @@ describe("single-generation Codex adapter", () => {
         ? new Response("{}", { status: 429, headers: { "content-type": "application/json" } })
         : Response.json(catalog),
     );
+    const previous = structuredClone(first.nativeContinuation);
     const refused = await fixture.adapter.invoke(
       { ...fixture.request, nativeContinuation: first.nativeContinuation },
       fixture.context,
     );
+    const sends = fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(sends).toHaveLength(2);
+    expect(new Headers(sends[1]![1]?.headers).get("x-codex-turn-state")).toBe("first-token");
+    expect(refused).toMatchObject({
+      outcome: "failed",
+      problem: { code: "rate_limited", context: { httpStatus: 429 } },
+    });
     expect(refused.route.model).toBeNull();
-    expect(refused.nativeContinuation).toEqual(first.nativeContinuation);
+    expect(refused.nativeContinuation).toEqual(previous);
   });
 
-  it("binds the live turn to the model that ANSWERED, so a substituted turn is not replayed back onto it", async () => {
-    const substituted = () =>
-      new Response(
-        `data: ${JSON.stringify({
-          type: "response.completed",
-          response: {
-            model: "model-two",
-            output: [native],
-            reasoning: { effort: "medium" },
-            service_tier: "standard",
-            usage: { input_tokens: 10, output_tokens: 4 },
-          },
-        })}\n\n`,
+  it.each([false, true])(
+    "restarts on the requested model after substitution (carry history %s)",
+    async (history) => {
+      const substituted = () =>
+        history
+          ? stream(
+              frame({
+                type: "response.completed",
+                response: { model: "model-two", output: nativeItems },
+              }),
+            )
+          : new Response(
+              `data: ${JSON.stringify({
+                type: "response.completed",
+                response: {
+                  model: "model-two",
+                  output: [native],
+                  reasoning: { effort: "medium" },
+                  service_tier: "standard",
+                  usage: { input_tokens: 10, output_tokens: 4 },
+                },
+              })}\n\n`,
+            );
+      const fixture = setup(() => withHeader(substituted(), "substituted-token"));
+      const first = await fixture.adapter.invoke(
+        { ...fixture.request, nativeContinuation: null },
+        fixture.context,
       );
-    const fixture = setup(() => withHeader(substituted(), "substituted-token"));
-    const first = await fixture.adapter.invoke(
-      { ...fixture.request, nativeContinuation: null },
-      fixture.context,
-    );
-    expect(first.route.model).toBe("model-two");
-    // The header was captured before the body named the model; the continuation
-    // still names what answered, so asking for model-one again starts fresh.
-    expect(first.nativeContinuation).toEqual({
-      route: { ...first.route, model: "model-two" },
-      format: "codex.turn.v1",
-      payload: { turnState: "substituted-token" },
-    });
-    fixture.fetcher.mockImplementation(async (_url, init) =>
-      init?.method === "POST" ? withHeader(terminal(), "fresh-token") : Response.json(catalog),
-    );
-    const second = await fixture.adapter.invoke(
-      { ...fixture.request, nativeContinuation: first.nativeContinuation },
-      fixture.context,
-    );
-    const sends = fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(new Headers(sends[1][1]!.headers).get("x-codex-turn-state")).toBeNull();
-    expect(second.nativeContinuation?.payload).toEqual({ turnState: "fresh-token" });
-  });
+      expect(first.route.model).toBe("model-two");
+      // The header was captured before the body named the model; the continuation
+      // still names what answered, so asking for model-one again starts fresh.
+      expect(first.nativeContinuation).toEqual({
+        route: { ...first.route, model: "model-two" },
+        format: "codex.turn.v1",
+        payload: { turnState: "substituted-token" },
+      });
+      fixture.fetcher.mockImplementation(async (_url, init) =>
+        init?.method === "POST" ? withHeader(terminal(), "fresh-token") : Response.json(catalog),
+      );
+      expect(first.message?.nativeContinuation?.route).toEqual({
+        ...first.route,
+        model: "model-two",
+      });
+      const second = await fixture.adapter.invoke(
+        {
+          ...fixture.request,
+          nativeContinuation: first.nativeContinuation,
+          ...(history
+            ? {
+                messages: [
+                  { role: "user" as const, content: "user" },
+                  first.message!,
+                  { role: "tool" as const, tool_call_id: "call_original", content: "result" },
+                ],
+                tools: [],
+                toolChoice: "auto" as const,
+                options: {},
+              }
+            : {}),
+        },
+        fixture.context,
+      );
+      const sends = fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
+      expect(sends).toHaveLength(2);
+      const sent = sends[1]![1]!;
+      expect(new Headers(sent.headers).get("x-codex-turn-state")).toBeNull();
+      expect(second.nativeContinuation?.payload).toEqual({ turnState: "fresh-token" });
+      const body = JSON.parse(String(sent.body));
+      expect(body.model).toBe("model-one");
+      if (history)
+        expect(body.input).toEqual([
+          { type: "message", role: "user", content: [{ type: "input_text", text: "user" }] },
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "готово 🐍" }],
+          },
+          {
+            type: "function_call",
+            call_id: "call_original",
+            name: "inspect",
+            arguments: '{ "path": "a" }',
+          },
+          { type: "function_call_output", call_id: "call_original", output: "result" },
+        ]);
+    },
+  );
   it("captures the first header, replays it across explicit tool/steering calls, and resets on a new caller turn", async () => {
     const fixture = setup(() => withHeader(terminal(), "first-token"));
     const request = {
@@ -1056,6 +1067,8 @@ describe("single-generation Codex adapter", () => {
       { ...fixture.request, nativeContinuation: null },
       fixture.context,
     );
+    expect(result.outcome).toBe("completed");
+    expect(singlePost(fixture).model).toBe("model-one");
     expect(result.nativeContinuation).toBeNull();
   });
   it("reuses this operation's exact catalog after a fresh auth read, without another GET", async () => {
@@ -1170,7 +1183,7 @@ describe("single-generation Codex adapter", () => {
       });
       expect(fixture.onDispatch).not.toHaveBeenCalled();
       expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
-      expect(JSON.stringify(result)).not.toContain(cacheKey);
+      expect(JSON.stringify(result)).not.toContain(JSON.stringify(cacheKey).slice(1, -1));
       expect(request.options.cacheKey).toBe(cacheKey);
     },
   );
@@ -1198,12 +1211,13 @@ describe("single-generation Codex adapter", () => {
     });
     expect(input.filter((item: { type: string }) => item.type === "function_call")).toHaveLength(1);
   });
-  it.each([{ maxOutputTokens: 32 }, { temperature: 0 }])(
+  it.each([{ maxOutputTokens: 1 }, { maxOutputTokens: 32 }, { temperature: 0 }])(
     "refuses explicit unsupported %j before all I/O",
     async (options) => {
       const fixture = setup();
       const result = await fixture.adapter.invoke({ ...fixture.request, options }, fixture.context);
       expect(result.problem?.code).toBe("unsupported_parameter");
+      expect(result.problem?.message).toContain("does not support");
       expect(result.outcome).toBe("failed");
       expect(fixture.onDispatch).not.toHaveBeenCalled();
       expect(fixture.fetcher).not.toHaveBeenCalled();
@@ -1408,38 +1422,6 @@ describe("single-generation Codex adapter", () => {
     expect(f.onDispatch).not.toHaveBeenCalled();
     expect(JSON.stringify(result)).not.toContain("Catalog fixture.");
   });
-  it("reads the provider's 408 as a request it did not receive: not delivered, retryable, one POST", async () => {
-    const requestId = "req_00000000000000000000000000000004";
-    const fixture = setup(() =>
-      Response.json(
-        { error: { message: "DO_NOT_EXPOSE_BODY", code: "request_timeout" } },
-        { status: 408, headers: { "x-request-id": requestId, "retry-after": "2" } },
-      ),
-    );
-    const result = await fixture.adapter.invoke(fixture.request, fixture.context);
-    expect(result.outcome).toBe("failed");
-    expect(result.problem).toMatchObject({
-      code: "transport_not_delivered",
-      retryable: true,
-      context: {
-        httpStatus: 408,
-        // The refusal's own facts stay beside the delivery fact.
-        requestId,
-        vendorCode: "request_timeout",
-        retryAfterMs: 2_000,
-        generationStarted: false,
-        requestDelivery: {
-          state: "not_delivered",
-          basis: "http_408",
-          bodyBytes: expect.any(Number),
-        },
-      },
-    });
-    expect(fixture.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
-      1,
-    );
-    expect(JSON.stringify(result)).not.toContain("DO_NOT_EXPOSE_BODY");
-  });
   it.each([400, 409, 413])(
     "keeps HTTP %s a provider refusal, never a delivery fact",
     async (status) => {
@@ -1529,8 +1511,14 @@ describe("single-generation Codex adapter", () => {
     });
   });
   it("keeps network loss after dispatch unknown and never sends another POST", async () => {
+    const order: string[] = [];
     const fixture = setup(() => {
+      order.push("POST");
       throw new Error("network loss");
+    });
+    fixture.onDispatch.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      order.push("dispatched");
     });
     const result = await fixture.adapter.invoke(fixture.request, fixture.context);
     expect(result.outcome).toBe("unknown");
@@ -1539,7 +1527,11 @@ describe("single-generation Codex adapter", () => {
     expect(result.problem?.message).toBe(
       "The Codex generation outcome is unknown; it was not retried.",
     );
-    expect(fixture.fetcher).toHaveBeenCalledTimes(2);
+    expect(fixture.fetcher.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual([
+      "GET",
+      "POST",
+    ]);
+    expect(order).toEqual(["dispatched", "POST"]);
     expect(result.cost.cashUsd).toBeNull();
   });
   it("a failed dispatch callback does not send a generation", async () => {
@@ -1547,30 +1539,39 @@ describe("single-generation Codex adapter", () => {
     fixture.onDispatch.mockRejectedValue(new Error("journal failed"));
     const result = await fixture.adapter.invoke(fixture.request, fixture.context);
     expect(result.outcome).toBe("failed");
-    expect(fixture.fetcher).toHaveBeenCalledTimes(1);
+    expect(fixture.onDispatch).toHaveBeenCalledOnce();
+    expect(fixture.fetcher.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET"]);
   });
-  it("does not replace requested options with inferred actual values", async () => {
-    const fixture = setup();
-    fixture.fetcher.mockResolvedValueOnce(
-      Response.json({
-        models: [
-          {
-            ...catalog.models[0],
-            supported_reasoning_levels: [{ effort: "medium" }, { effort: "high" }],
-          },
-        ],
-      }),
-    );
-    const result = await fixture.adapter.invoke(
-      { ...fixture.request, options: { reasoningEffort: "high", serviceTier: "priority" } },
-      fixture.context,
-    );
-    expect(JSON.parse(fixture.fetcher.mock.calls[1][1]!.body as string)).toMatchObject({
-      reasoning: { effort: "high" },
-      service_tier: "priority",
-    });
-    expect(result.appliedOptions).toEqual({ reasoningEffort: "medium", serviceTier: "standard" });
-  });
+  it.each(["medium", "high"] as const)(
+    "keeps legacy %s/priority separate from applied options",
+    async (reasoningEffort) => {
+      const fixture = setup();
+      if (reasoningEffort === "high")
+        fixture.fetcher.mockResolvedValueOnce(
+          Response.json({
+            models: [
+              {
+                ...catalog.models[0],
+                supported_reasoning_levels: [{ effort: "medium" }, { effort: "high" }],
+              },
+            ],
+          }),
+        );
+      const result = await fixture.adapter.invoke(
+        { ...fixture.request, options: { reasoningEffort, serviceTier: "priority" } },
+        fixture.context,
+      );
+      expect(singlePost(fixture)).toMatchObject({
+        reasoning: { effort: reasoningEffort },
+        service_tier: "priority",
+      });
+      expect(result.outcome).toBe("completed");
+      expect(result.appliedOptions).toEqual({ reasoningEffort: "medium", serviceTier: "standard" });
+      expect(result).not.toHaveProperty("processing");
+      expect(result.cost).not.toHaveProperty("processing");
+      expect(ModelCallResult.omit({ processing: true }).strict().parse(result)).toEqual(result);
+    },
+  );
   it("cancellation before preparation makes no network call", async () => {
     const fixture = setup(),
       controller = new AbortController();
@@ -1597,33 +1598,23 @@ describe("single-generation Codex adapter", () => {
 describe("declared input modalities", () => {
   const png = "data:image/png;base64,aGVsbG8=";
   it.each([
-    { name: "image-capable list", declared: ["text", "image"], expected: ["text", "image"] },
-    { name: "text-only list", declared: ["text"], expected: ["text"] },
-    { name: "padded nonblank entry", declared: [" image "], expected: [" image "] },
-    {
-      name: "open vocabulary",
-      declared: ["text", "audio", "Image"],
-      expected: ["text", "audio", "Image"],
-    },
-    { name: "missing field", declared: undefined, expected: [] },
-    { name: "null", declared: null, expected: [] },
-    { name: "empty list", declared: [], expected: [] },
-    { name: "string", declared: "image", expected: [] },
-    { name: "map", declared: { text: true }, expected: [] },
-    { name: "list with an object entry", declared: ["text", { type: "image" }], expected: [] },
-    { name: "list with a null entry", declared: ["image", null], expected: [] },
-    { name: "list with an empty entry", declared: ["text", ""], expected: [] },
-    { name: "list with a blank entry", declared: ["text", " \t"], expected: [] },
-  ])("reads $name as $expected, never a filtered subset", ({ declared, expected }) => {
-    const [entry] = parseCodexModelCatalog({ models: [{ slug: "m", input_modalities: declared }] });
-    expect(ModelCatalogEntry.parse(entry).inputModalities).toEqual(expected);
-  });
-  it.each([
     { name: "image-capable", modalities: ["text", "image"], expected: ["text", "image"] },
     { name: "text-only", modalities: ["text"], expected: ["text"] },
+    { name: "padded", modalities: [" image "], expected: [" image "] },
+    {
+      name: "open vocabulary",
+      modalities: ["text", "audio", "Image"],
+      expected: ["text", "audio", "Image"],
+    },
     { name: "missing", modalities: undefined, expected: [] },
+    { name: "null", modalities: null, expected: [] },
     { name: "empty", modalities: [], expected: [] },
+    { name: "string", modalities: "image", expected: [] },
+    { name: "map", modalities: { text: true }, expected: [] },
     { name: "mixed-invalid", modalities: ["text", { type: "image" }], expected: [] },
+    { name: "null entry", modalities: ["image", null], expected: [] },
+    { name: "empty entry", modalities: ["text", ""], expected: [] },
+    { name: "blank entry", modalities: ["text", " \t"], expected: [] },
     { name: "unlisted-model", modalities: ["text"], expected: ["text"], model: "unlisted" },
   ])(
     "sends user, tool and replayed images unchanged for a $name catalog",
@@ -1638,7 +1629,7 @@ describe("declared input modalities", () => {
       expect(discovered.models.map((entry) => entry.id).includes(model)).toBe(
         model === "model-one",
       );
-      expect(discovered.models[0]?.inputModalities).toEqual(expected);
+      expect(ModelCatalogEntry.parse(discovered.models[0]).inputModalities).toEqual(expected);
       const replayed = [
         { type: "reasoning", encrypted_content: "OPAQUE+/==" },
         { type: "message", role: "user", content: [{ type: "input_image", image_url: png }] },
@@ -1667,7 +1658,7 @@ describe("declared input modalities", () => {
                   accountFingerprint: discovered.accountFingerprint,
                   model,
                 },
-                payload: replayed,
+                payload: structuredClone(replayed),
               },
             },
             {
@@ -1716,7 +1707,7 @@ describe("the inference request body on the wire", () => {
   afterEach(() => void vi.unstubAllEnvs());
 
   /** The POST exactly as the adapter hands it to fetch: headers and raw body bytes. */
-  async function wire(requestCompression?: () => boolean) {
+  async function wire(requestCompression?: () => boolean, reply?: () => Response) {
     const sent: Array<{ headers: Headers; bytes: Buffer }> = [];
     const fixture = setup(undefined, undefined, undefined, requestCompression);
     const adapter = createCodexModelAdapter({
@@ -1726,68 +1717,79 @@ describe("the inference request body on the wire", () => {
           headers: new Headers(init.headers),
           bytes: Buffer.from(await new Response(init.body).arrayBuffer()),
         });
-        return terminal();
+        return reply ? reply() : terminal();
       },
       readAuthFile: fixture.readAuthFile,
       now: () => 1900000000000,
       clientVersion: async () => VERIFIED_CLIENT,
       ...(requestCompression ? { requestCompression } : {}),
     });
+    onTestFinished(() => adapter.close?.());
     const result = await adapter.invoke(fixture.request, fixture.context);
-    expect(result.outcome).toBe("completed");
+    expect(fixture.onDispatch).toHaveBeenCalledOnce();
     expect(sent).toHaveLength(1);
-    return sent[0]!;
+    return { ...sent[0]!, result };
   }
 
-  it("is zstd by default: the declared encoding and length are those of the bytes sent", async () => {
-    const { headers, bytes } = await wire();
-    expect(headers.get("content-encoding")).toBe("zstd");
-    expect(headers.get("content-length")).toBe(String(bytes.length));
-    const json = zstdDecompressSync(bytes).toString("utf8");
-    expect(JSON.parse(json)).toMatchObject({ model: "model-one", store: false, stream: true });
-    // Not the JSON itself under another name.
-    expect(bytes.equals(Buffer.from(json, "utf8"))).toBe(false);
-  });
+  it.each([undefined, "", "on", "1"])(
+    "sends zstd bytes with the encoded length (switch %j)",
+    async (value) => {
+      vi.stubEnv(CODEX_REQUEST_COMPRESSION_ENV, value);
+      const { headers, bytes, result } = await wire();
+      expect(result.outcome).toBe("completed");
+      expect(headers.get("content-encoding")).toBe("zstd");
+      expect(headers.get("content-length")).toBe(String(bytes.length));
+      const json = zstdDecompressSync(bytes).toString("utf8");
+      expect(JSON.parse(json)).toMatchObject({ model: "model-one", store: false, stream: true });
+      // Not the JSON itself under another name.
+      expect(bytes.equals(Buffer.from(json, "utf8"))).toBe(false);
+    },
+  );
 
-  it("is the plain JSON, with no content encoding, when the switch is off", async () => {
-    const { headers, bytes } = await wire(() => false);
-    expect(headers.has("content-encoding")).toBe(false);
-    expect(headers.get("content-length")).toBe(String(bytes.length));
-    expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({ model: "model-one" });
-  });
+  it.each(["off", " OFF ", "0", "false", "No", "injected"])(
+    "sends plain JSON without content encoding (switch %j)",
+    async (value) => {
+      const injected = value === "injected";
+      vi.stubEnv(CODEX_REQUEST_COMPRESSION_ENV, injected ? "on" : value);
+      const { headers, bytes, result } = await wire(injected ? () => false : undefined);
+      expect(result.outcome).toBe("completed");
+      expect(headers.has("content-encoding")).toBe(false);
+      expect(headers.get("content-length")).toBe(String(bytes.length));
+      expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({ model: "model-one" });
+    },
+  );
 
-  it.each([
-    ["off", false],
-    [" OFF ", false],
-    // What an operator types from memory in an outage.
-    ["0", false],
-    ["false", false],
-    ["No", false],
-    [undefined, true],
-    ["", true],
-    ["on", true],
-    ["1", true],
-  ] as const)("reads the switch %j from the environment as compression %s", (value, expected) => {
-    expect(
-      codexRequestCompression(
-        value === undefined ? {} : { [CODEX_REQUEST_COMPRESSION_ENV]: value },
-      ),
-    ).toBe(expected);
-  });
-
-  it("counts the bytes as sent in its delivery facts", async () => {
-    const lengths: number[] = [];
-    const fixture = setup((init) => {
-      lengths.push(Number(new Headers(init?.headers).get("content-length")));
-      return Response.json({ error: { message: "request timeout" } }, { status: 408 });
-    });
-    const result = await fixture.adapter.invoke(fixture.request, fixture.context);
-    const plain = Buffer.byteLength(
-      fixture.fetcher.mock.calls.find(([, init]) => init?.method === "POST")![1]!.body as string,
-    );
-    expect(lengths[0]).toBeLessThan(plain);
-    expect(result.problem?.context.requestDelivery).toMatchObject({ bodyBytes: lengths[0] });
-  });
+  it.each(["with details", "without a code"])(
+    "keeps the send size and non-delivery on a single HTTP 408 %s",
+    async (kind) => {
+      const requestId = "req_00000000000000000000000000000004";
+      const { headers, bytes, result } = await wire(undefined, () =>
+        kind === "with details"
+          ? Response.json(
+              { error: { message: "DO_NOT_EXPOSE_BODY", code: "request_timeout" } },
+              { status: 408, headers: { "x-request-id": requestId, "retry-after": "2" } },
+            )
+          : Response.json({ error: { message: "request timeout" } }, { status: 408 }),
+      );
+      expect(headers.get("content-encoding")).toBe("zstd");
+      expect(headers.get("content-length")).toBe(String(bytes.length));
+      expect(bytes.length).toBeLessThan(zstdDecompressSync(bytes).length);
+      expect(result.outcome).toBe("failed");
+      expect(result.problem).toMatchObject({
+        code: "transport_not_delivered",
+        retryable: true,
+        context: {
+          httpStatus: 408,
+          generationStarted: false,
+          ...(kind === "with details"
+            ? { requestId, vendorCode: "request_timeout", retryAfterMs: 2000 }
+            : {}),
+          requestDelivery: { state: "not_delivered", basis: "http_408", bodyBytes: bytes.length },
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain("DO_NOT_EXPOSE_BODY");
+    },
+  );
 
   it.each([
     ["just before the body is encoded", false],
@@ -1994,19 +1996,40 @@ describe("raw catalog read ownership", () => {
         const f = setup();
         const ready = deferred<void>();
         const body = deferred<Response>();
-        f.fetcher.mockImplementationOnce(async () => {
+        const text = deferred<string>();
+        const slow = Response.json(catalog);
+        const read = vi.spyOn(slow, "text").mockReturnValue(text.promise);
+        f.fetcher.mockImplementationOnce(() => {
           ready.resolve();
-          if (phase === "request") return body.promise;
-          return { ok: true, text: () => new Promise(() => {}) } as unknown as Response;
+          return body.promise;
         });
-        const pending = f.adapter.catalog(f.context).catch((e) => e);
+        let settled = false;
+        const pending = f.adapter
+          .catalog(f.context)
+          .catch((error) => error)
+          .finally(() => {
+            settled = true;
+          });
         await ready.promise;
-        await vi.advanceTimersByTimeAsync(CODEX_CATALOG_TRANSPORT_MS + 1);
+        const signal = f.fetcher.mock.calls[0]![1]!.signal!;
+        await vi.advanceTimersByTimeAsync(17000);
+        if (phase === "body") {
+          body.resolve(slow);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(read).toHaveBeenCalledOnce();
+        }
+        // One minute from the request, including time spent waiting for headers.
+        await vi.advanceTimersByTimeAsync(59999 - 17000);
+        expect(signal.aborted).toBe(false);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(2);
+        expect(signal.aborted).toBe(true);
+        expect(settled).toBe(true);
         expect(await pending).toMatchObject({
           problem: { code: "catalog_unavailable", retryable: true },
         });
-        expect(f.fetcher.mock.calls[0]![1]!.signal!.aborted).toBe(true);
         body.resolve(Response.json(catalog));
+        text.resolve(JSON.stringify(catalog));
         await expect(f.adapter.catalog(f.context)).resolves.toMatchObject({
           models: [{ id: "model-one" }],
         });
@@ -2025,12 +2048,12 @@ describe("raw catalog read ownership", () => {
         ready.resolve();
         return body.promise;
       });
-      const pending = f.adapter.catalog(f.context);
+      const pending = f.adapter.catalog(f.context).catch((error: unknown) => error);
       await ready.promise;
-      await vi.advanceTimersByTimeAsync(CODEX_CATALOG_TRANSPORT_MS - 1);
+      await vi.advanceTimersByTimeAsync(59999);
       expect(f.fetcher.mock.calls[0]![1]!.signal!.aborted).toBe(false);
       body.resolve(Response.json(catalog));
-      expect((await pending).models).toHaveLength(1);
+      await expect(pending).resolves.toMatchObject({ models: [{ id: "model-one" }] });
     } finally {
       vi.useRealTimers();
     }
@@ -2055,8 +2078,13 @@ describe("remembered catalog (INV-135, owner decision 2026-11-18)", () => {
   it("answers the same full key within the doctor TTL of the read's start; a hit never renews it", async () => {
     const f = setup(undefined, undefined, known());
     const context = { ...f.context, reuseCatalog: true, credentialGeneration: 1 };
+    const start = clock.now;
+    f.fetcher.mockImplementationOnce(async () => {
+      clock.now += Math.floor(DOCTOR_TTL_MS / 2);
+      return Response.json(catalog);
+    });
     const first = await f.adapter.catalog(context);
-    clock.now += DOCTOR_TTL_MS - 1;
+    clock.now = start + DOCTOR_TTL_MS - 1;
     expect(await f.adapter.catalog(context)).toEqual(first);
     expect(gets(f)).toBe(1);
     clock.now += 1;
@@ -2134,30 +2162,24 @@ describe("remembered catalog (INV-135, owner decision 2026-11-18)", () => {
   });
 
   it.each([
-    [
-      "the model is not found (404)",
-      404,
-      { error: { code: "model_not_found", message: "no" } },
-      true,
-    ],
-    ["the account is not signed in (401)", 401, { error: { code: "fixture" } }, true],
-    ["the account is refused (403)", 403, { error: { code: "fixture" } }, true],
-    [
-      "the request is malformed (400)",
-      400,
-      { error: { code: "invalid_request", param: "input" } },
-      false,
-    ],
-    ["a rate limit (429)", 429, { error: { code: "fixture" } }, false],
-    ["a server failure (500)", 500, { error: { code: "fixture" } }, false],
-  ])(
-    "a generation refusal saying %s drops the remembered catalog: %s",
-    async (_label, status, body, drops) => {
+    [404, "model_capability_refused", true, { error: { code: "model_not_found", message: "no" } }],
+    [401, "auth_required", true, { error: { code: "fixture" } }],
+    [403, "provider_refused", true, { error: { code: "fixture" } }],
+    [400, "invalid_request", false, { error: { code: "invalid_request", param: "input" } }],
+    [429, "rate_limited", false, { error: { code: "fixture" } }],
+    [500, "provider_failed", false, { error: { code: "fixture" } }],
+  ] as const)(
+    "HTTP %i reports %s (drop the remembered catalog: %s)",
+    async (status, expected, drops, body) => {
       const f = setup(() => Response.json(body, { status }), undefined, known());
       const context = { ...f.context, reuseCatalog: true, credentialGeneration: 1 };
       await f.adapter.catalog(context);
       const result = await f.adapter.invoke(f.request, context);
-      expect(result.outcome).toBe("failed");
+      expect(singlePost(f).model).toBe("model-one");
+      expect(result).toMatchObject({
+        outcome: "failed",
+        problem: { code: expected, context: { httpStatus: status } },
+      });
       expect(gets(f)).toBe(1);
       await f.adapter.catalog(context);
       expect(gets(f)).toBe(drops ? 2 : 1);
@@ -2239,24 +2261,39 @@ describe("remembered catalog (INV-135, owner decision 2026-11-18)", () => {
     expect(gets(f)).toBe(1);
   });
 
-  it("a terminal stream refusal of the model drops the remembered catalog", async () => {
-    const f = setup(
-      () =>
-        new Response(
-          `data: ${JSON.stringify({
-            type: "response.failed",
-            response: { status: "failed", error: { code: "model_not_found", message: "gone" } },
-          })}\n\n`,
-        ),
-      undefined,
-      known(),
-    );
-    const context = { ...f.context, reuseCatalog: true, credentialGeneration: 1 };
-    await f.adapter.catalog(context);
-    expect((await f.adapter.invoke(f.request, context)).problem?.code).toBe("model_unavailable");
-    await f.adapter.catalog(context);
-    expect(gets(f)).toBe(2);
-  });
+  it.each([
+    "gone",
+    "The 'model-one' model is not supported when using Codex with a ChatGPT account.",
+  ])(
+    "a model refusal inside HTTP 200 invalidates the catalog without a pre-generation claim (%s)",
+    async (message) => {
+      const f = setup(
+        () =>
+          new Response(
+            `data: ${JSON.stringify({
+              type: "response.failed",
+              response: { status: "failed", error: { code: "model_not_found", message } },
+            })}\n\n`,
+          ),
+        undefined,
+        known(),
+      );
+      const context = { ...f.context, reuseCatalog: true, credentialGeneration: 1 };
+      await f.adapter.catalog(context);
+      const result = await f.adapter.invoke(f.request, context);
+      expect(singlePost(f).model).toBe("model-one");
+      expect(result).toMatchObject({
+        outcome: "failed",
+        problem: {
+          code: "model_unavailable",
+          context: { vendorCode: "model_not_found", terminalStatus: "failed" },
+        },
+      });
+      expect(result.problem?.context).not.toHaveProperty("generationStarted");
+      await f.adapter.catalog(context);
+      expect(gets(f)).toBe(2);
+    },
+  );
 
   it("a changed program drops it, even with no read in flight and the same program again", async () => {
     const f = setup(undefined, undefined, known());
@@ -2412,7 +2449,8 @@ describe("a catalog read that never reached the provider", () => {
     ]) {
       f.fetcher.mockRejectedValueOnce(error);
       const refusal = await f.adapter.catalog(f.context).catch((caught: unknown) => caught);
-      expect(refusal).toMatchObject({ problem: { code: "catalog_unavailable", context: {} } });
+      expect(refusal).toMatchObject({ problem: { code: "catalog_unavailable" } });
+      expect(refusal).toHaveProperty("problem.context", {});
     }
   });
 });

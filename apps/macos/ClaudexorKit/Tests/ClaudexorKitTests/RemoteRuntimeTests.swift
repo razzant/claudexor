@@ -51,13 +51,6 @@ import Testing
             signature: "")
     }
 
-    @Test func selectsAllFourTargets() {
-        let value = manifest()
-        for target in RemoteRuntimeTarget.allCases {
-            #expect(value.asset(for: target)?.target == target)
-        }
-    }
-
     /// Byte-for-byte lock between RemoteRuntime.signingBytes() and the mjs
     /// canonicalJson (scripts/lib/remote-runtime-manifest-contract.mjs). The
     /// fixture scrambles key order and exercises raw multibyte UTF-8, a char
@@ -80,10 +73,13 @@ import Testing
     }
 
     @Test func swiftVerifiesTheJavaScriptSignedFourTargetFixture() throws {
-        let value = RemoteRuntimeManifestV1.verified(
-            try fixture("valid-manifest"), authority: try testAuthority())
-        #expect(value?.version == "3.4.0")
-        #expect(value?.assets.map(\.target) == RemoteRuntimeTarget.allCases)
+        let value = try #require(RemoteRuntimeManifestV1.verified(
+            try fixture("valid-manifest"), authority: try testAuthority()))
+        #expect(value.version == "3.4.0")
+        #expect(value.assets.map(\.target) == RemoteRuntimeTarget.allCases)
+        for asset in value.assets {
+            #expect(value.asset(for: asset.target) == asset)
+        }
     }
 
     @Test func signatureRejectsTamperedRemoteAssetDigest() throws {

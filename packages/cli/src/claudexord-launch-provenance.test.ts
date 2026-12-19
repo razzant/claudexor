@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { CLAUDEXOR_VERSION } from "@claudexor/util";
 import { describe, expect, it } from "vitest";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
@@ -83,51 +84,39 @@ function diagnosticRecords(config: string): Array<Record<string, unknown>> {
 }
 
 describe("daemon startup diagnostics ownership (C8)", () => {
-  it("a started daemon writes private diagnostic records with full launch provenance", async () => {
-    const config = freshRoot();
-    const daemon = spawnDaemon(config, {
-      CLAUDEXOR_DAEMON_LAUNCH_SOURCE: "cli_ensure_daemon",
-    });
-    await waitFor(
-      () =>
-        daemon.exitCode === null && existsSync(join(config, "daemon", "control-api.json"))
-          ? true
-          : null,
-      "the daemon to come up",
-    );
-    const records = await waitFor(() => {
-      const found = diagnosticRecords(config);
-      return found.length > 0 ? found : null;
-    }, "structured diagnostic records in claudexord.log");
-    const provenance = records.find((record) => record.launchSource === "cli_ensure_daemon");
-    expect(provenance, "no record carries the launch source").toBeDefined();
-    expect(provenance).toMatchObject({
-      launchSource: "cli_ensure_daemon",
-      pid: daemon.pid,
-      stage: expect.stringMatching(/^[a-z0-9][a-z0-9._-]*$/) as unknown,
-    });
-    expect(typeof provenance?.runtimeVersion).toBe("string");
-    expect(typeof provenance?.buildSha).toBe("string");
-    expect(typeof provenance?.entryPath).toBe("string");
-    expect(typeof provenance?.dataRoot).toBe("string");
-    daemon.kill("SIGTERM");
-  }, 40_000);
-
-  it("an unset launch source records as 'unknown' instead of failing startup", async () => {
-    const config = freshRoot();
-    const daemon = spawnDaemon(config);
-    await waitFor(
-      () =>
-        daemon.exitCode === null && existsSync(join(config, "daemon", "control-api.json"))
-          ? true
-          : null,
-      "the daemon to come up",
-    );
-    const records = await waitFor(() => {
-      const found = diagnosticRecords(config);
-      return found.length > 0 ? found : null;
-    }, "structured diagnostic records in claudexord.log");
-    expect(records.some((record) => record.launchSource === "unknown")).toBe(true);
-    daemon.kill("SIGTERM");
-  }, 40_000);
+  it.each(["cli_ensure_daemon", undefined])(
+    "a started daemon records full launch provenance (source: %s)",
+    async (source) => {
+      const config = freshRoot();
+      const buildSha = "b".repeat(40);
+      const daemon = spawnDaemon(config, {
+        CLAUDEXOR_BUILD_SHA: buildSha,
+        ...(source ? { CLAUDEXOR_DAEMON_LAUNCH_SOURCE: source } : {}),
+      });
+      await waitFor(
+        () =>
+          daemon.exitCode === null && existsSync(join(config, "daemon", "control-api.json"))
+            ? true
+            : null,
+        "the daemon to come up",
+      );
+      const records = await waitFor(() => {
+        const found = diagnosticRecords(config);
+        return found.length > 0 ? found : null;
+      }, "structured diagnostic records in claudexord.log");
+      expect(records[0]!.stage).toBe("root_authority_won");
+      for (const record of records)
+        expect(record).toMatchObject({
+          launchSource: source ?? "unknown",
+          pid: daemon.pid,
+          runtimeVersion: CLAUDEXOR_VERSION,
+          buildSha,
+          entryPath: daemonEntry,
+          dataRoot: join(config, "daemon"),
+          stage: expect.stringMatching(/^[a-z0-9][a-z0-9._-]*$/),
+        });
+      daemon.kill("SIGTERM");
+    },
+    40_000,
+  );
 });

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ControlOperationCatalog } from "@claudexor/schema";
 import { DaemonControlApiServer, type DaemonControlApiOptions } from "./daemon-server.js";
 import { OPERATION_CATALOG } from "./operation-catalog.js";
 
@@ -24,7 +25,7 @@ async function fixture(services: DaemonControlApiOptions["services"]) {
   });
   servers.push(server);
   const address = await server.start();
-  return async (path: string, body: unknown, headers: Record<string, string> = {}) => {
+  return async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
     const response = await fetch(`http://${address.host}:${address.port}/v2${path}`, {
       method: body === undefined ? "GET" : "POST",
       headers: {
@@ -35,29 +36,34 @@ async function fixture(services: DaemonControlApiOptions["services"]) {
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    return { status: response.status, body: (await response.json()) as Record<string, any> };
+    return { status: response.status, body: await response.json() };
   };
 }
 
-describe("POST /v2/uploads/imports", () => {
-  it("is the cataloged keyed-import feature marker", async () => {
-    const descriptor = OPERATION_CATALOG.operations.find(
-      (operation) => operation.method === "POST" && operation.path === "/v2/uploads/imports",
-    );
-    expect(descriptor).toMatchObject({
+it("advertises keyed import and naturally idempotent release in both operation catalogs", async () => {
+  const call = await fixture({});
+  const live = await call("/operations");
+  expect(live.status).toBe(200);
+  for (const catalog of [OPERATION_CATALOG, ControlOperationCatalog.parse(live.body)]) {
+    const post = (path: string) =>
+      catalog.operations.find((op) => op.method === "POST" && op.path === path);
+    expect(post("/v2/uploads/imports")).toMatchObject({
       id: "post:uploads.imports",
       requestSchema: "ControlUploadImportRequest",
       responseSchema: "ControlUploadImport",
       mutability: "mutating",
       idempotency: "key_required",
     });
-    const call = await fixture({});
-    const live = await call("/operations", undefined);
-    expect(live.body.operations.map((operation: { id: string }) => operation.id)).toContain(
-      "post:uploads.imports",
-    );
-  });
+    expect(post("/v2/resources/:id/release")).toMatchObject({
+      requestSchema: "ControlResourceReleaseRequest",
+      responseSchema: "ControlResourceRelease",
+      mutability: "mutating",
+      idempotency: "natural",
+    });
+  }
+});
 
+describe("POST /v2/uploads/imports", () => {
   it("passes the exact request and key to the upload owner and validates its answer", async () => {
     const importUpload = vi.fn(async () => state);
     const call = await fixture({ importUpload });
@@ -104,13 +110,66 @@ describe("POST /v2/uploads/imports", () => {
       status: 409,
       body: { code: "store_mismatch" },
     });
-    expect(await call("/uploads/imports", request, headers)).toMatchObject({
+    const changed = { ...request, content: { ...content, sha256: `sha256:${"3".repeat(64)}` } };
+    expect(await call("/uploads/imports", changed, headers)).toMatchObject({
       status: 409,
       body: { code: "upload_import_content_conflict", context: { uploadId: "upl-1", content } },
     });
-    expect(await call("/uploads/imports", request, headers)).toMatchObject({
+    const { content: _content, ...lookup } = request;
+    expect(await call("/uploads/imports", lookup, headers)).toMatchObject({
       status: 404,
       body: { code: "upload_import_not_found" },
+    });
+    expect(importUpload.mock.calls).toEqual(
+      [request, changed, lookup].map((input) => [{ ...input, name: "" }, "k"]),
+    );
+  });
+});
+
+describe("POST /v2/resources/:id/release (#249)", () => {
+  const sha256 = `sha256:${"2".repeat(64)}`;
+  const receipt = {
+    storeId,
+    resourceId: "res-1",
+    sha256,
+    state: "released",
+    releasedAt: "2026-11-04T12:00:00.000Z",
+  };
+  it("passes the id and exact body to the owner, needs no key and validates the receipt", async () => {
+    const releaseResource = vi.fn(async () => receipt);
+    const call = await fixture({ releaseResource });
+    const body = { expectedStoreId: storeId, sha256 };
+    expect(await call("/resources/res-1/release", body)).toEqual({ status: 200, body: receipt });
+    expect(releaseResource).toHaveBeenCalledExactlyOnceWith("res-1", body);
+    // A receipt that violates its schema is never forwarded as success.
+    releaseResource.mockResolvedValueOnce({ ...receipt, state: "ready" });
+    expect(await call("/resources/res-1/release", body)).toMatchObject({
+      status: 500,
+      body: { code: "invalid_service_response" },
+    });
+    // Unknown fields and a missing store are refused before the owner runs.
+    releaseResource.mockClear();
+    expect((await call("/resources/res-1/release", { ...body, force: true })).status).toBe(400);
+    expect((await call("/resources/res-1/release", { sha256 })).status).toBe(400);
+    expect(releaseResource).not.toHaveBeenCalled();
+  });
+
+  it("keeps the owner's typed refusals on the wire", async () => {
+    const refusal = (code: string, status: number) =>
+      Object.assign(new Error(code), { code, status });
+    const releaseResource = vi
+      .fn()
+      .mockRejectedValueOnce(refusal("resource_lifetime_indefinite", 409))
+      .mockRejectedValueOnce(refusal("store_mismatch", 409));
+    const call = await fixture({ releaseResource });
+    const body = { expectedStoreId: storeId, sha256 };
+    expect(await call("/resources/res-1/release", body)).toMatchObject({
+      status: 409,
+      body: { code: "resource_lifetime_indefinite" },
+    });
+    expect(await call("/resources/res-1/release", body)).toMatchObject({
+      status: 409,
+      body: { code: "store_mismatch" },
     });
   });
 });

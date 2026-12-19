@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { CredentialProfile } from "@claudexor/schema";
 import { userConfigDir } from "@claudexor/util";
+import { shellQuote } from "../../core/src/test-support/process-fixtures.js";
 import { detectGrokVersion } from "./bin.js";
 import { createGrokAdapter } from "./index.js";
 import { probeGrokLogin } from "./models.js";
@@ -64,7 +65,12 @@ const profile = (): CredentialProfile => ({
 describe.skipIf(!posix)("Grok login probe outcomes (real process capture)", () => {
   it("asks the official CLI even when the private auth.json layout changed", async () => {
     authFile({ session: { token: "synthetic-placeholder" } });
-    fakeGrok(`echo "${BANNER}"; echo " - grok-4.7"; echo " * grok-4.7-build-fast (default)"`);
+    fakeGrok(`
+      [ "$#" -eq 1 ] && [ "$1" = models ] || exit 2
+      [ "$HOME" = ${shellQuote(realpathSync(home))} ] || exit 3
+      [ "$GROK_HOME" = "$HOME/.grok" ] || exit 4
+      echo "${BANNER}"; echo " - grok-4.7"; echo " * grok-4.7-build-fast (default)"
+    `);
     const probe = await probeGrokLogin(grokProfileEnv(home));
     expect(probe).toMatchObject({ authenticated: true });
     expect(probe.models.map((model) => model.id)).toEqual(["grok-4.7", "grok-4.7-build-fast"]);
@@ -102,7 +108,7 @@ describe.skipIf(!posix)("Grok login probe outcomes (real process capture)", () =
     authFile(RECOGNIZED_AUTH);
     fakeGrok("sleep 30");
     const probe = await probeGrokLogin(grokProfileEnv(home), undefined, 300);
-    expect(probe).toMatchObject({ authenticated: false, failed: true });
+    expect(probe).toMatchObject({ authenticated: false, failed: true, timedOut: true });
     expect(probe.detail).toMatch(/did not answer/);
   }, 40_000);
 
