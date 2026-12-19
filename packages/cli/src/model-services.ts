@@ -1,6 +1,7 @@
 import type { ModelAdapter } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
 import { ModelOperations, ModelCapabilityLedger } from "@claudexor/daemon";
+import { createClaudeModelAdapter } from "@claudexor/harness-claude";
 import { createCodexModelAdapter } from "@claudexor/harness-codex";
 import type { AccountPoolCause } from "@claudexor/orchestrator";
 import {
@@ -48,12 +49,18 @@ import {
 } from "./model-clean-sibling.js";
 import type { Dependencies, ModelSource } from "./model-service-dependencies.js";
 
+/** The raw model transports a host offers when the caller names none. */
+export function defaultModelSources(): ModelSource[] {
+  return [
+    { adapter: createCodexModelAdapter(), label: "Codex", credentialHarness: "codex" },
+    { adapter: createClaudeModelAdapter(), label: "Claude", credentialHarness: "claude" },
+  ];
+}
+
 /** Model transport composition shares account, quota, command, and retention owners
  * with Agents. It never starts an Agent Run or creates another routing ledger. */
 export function createModelServices(deps: Dependencies) {
-  const sources = deps.sources ?? [
-    { adapter: createCodexModelAdapter(), label: "Codex", credentialHarness: "codex" },
-  ];
+  const sources = deps.sources ?? defaultModelSources();
   const registry = deps.registry ?? buildRegistry({ includeFakes: false });
   const config = deps.config ?? (() => loadConfigCached(noProjectRepoRoot()).global);
   const { unusable, observations } = deps;

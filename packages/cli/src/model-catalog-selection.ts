@@ -34,6 +34,19 @@ import {
 
 const SUBSTITUTION_KINDS: ReadonlySet<SoftObservationKind> = new Set(["substituted"]);
 
+/** One phrasing of the client a catalog was served to. Codex keeps its own
+ * HTTP client-version wording; every other source names only what it declared. */
+export function describeCatalogClient(
+  sourceId: string,
+  catalog: Pick<ControlModelCatalogResponse, "clientVersion" | "clientVersionSource">,
+): string {
+  if (sourceId === "codex") return describeCodexClientVersion(catalog);
+  if (!catalog.clientVersion) return `the ${sourceId} model source`;
+  return `the ${sourceId} model source (client_version ${catalog.clientVersion}${
+    catalog.clientVersionSource === "installed_cli" ? ", the installed CLI" : ""
+  })`;
+}
+
 export interface ModelCatalogSelection {
   profile: CredentialProfile;
   catalog: ControlModelCatalogResponse;
@@ -229,7 +242,7 @@ export async function selectModelCatalog(args: {
     if (!listed && args.adapter.inventoryAbsence !== "advisory") {
       const refusal = ControlProblem.parse({
         code: "model_unavailable",
-        message: `The selected account does not advertise the requested model in its catalog as served to ${describeCodexClientVersion(catalog)}`,
+        message: `The selected account does not advertise the requested model in its catalog as served to ${describeCatalogClient(args.adapter.id, catalog)}`,
         retryable: false,
         context: {
           source: args.adapter.id,
