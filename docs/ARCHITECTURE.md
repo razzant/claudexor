@@ -4086,7 +4086,7 @@ image blocks, user audio and replayable native continuations alike. The provider
 decides whether to accept the request. Catalog metadata does not prove that the
 model received or understood a particular input.
 
-The optional `ModelAdapter.audioInput` declaration describes the adapter's
+The optional `audioInput` field on `ModelAdapter` describes the adapter's
 input contract, separately negotiated on the account view of `model-sources`
 ([caller instructions](INTEGRATIONS.md#caller-owned-model-operations)). Codex
 validates one bounded caller-supplied WAV per request in `response-content.ts`

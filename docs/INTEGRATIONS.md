@@ -35,8 +35,8 @@ metadata, request and result shapes, status, cancellation and ACK. Discover
 [typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals).
 
 For **Codex audio input**, check that `GET /v2/operations` lists the
-`includeAudioInput` query parameter on `GET /v2/model-sources`. Only then call
-`GET /v2/model-sources?view=accounts&includeAudioInput=true` and inspect
+`includeAudioInput` query parameter on `GET /v2/model-sources`. Only then
+request that endpoint with `view=accounts` and `includeAudioInput=true`. Inspect
 `sources[].audioInput` on the `codex` row. Without this opt-in the source
 responses keep their previous shapes. A missing declaration means the caller
 cannot assume audio transport. A declaration says nothing about a particular
