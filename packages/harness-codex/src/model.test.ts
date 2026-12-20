@@ -21,6 +21,7 @@ import {
 import { CODEX_MODEL_INVENTORY } from "./processing-session.js";
 import { CODEX_VENDOR_CLI_VERSION } from "./vendor-cli-version.js";
 import { requestBodyText } from "./test-support/request-body.js";
+import { wav } from "./test-support/wav.js";
 import { nativeItems, frame, stream } from "./test-support/responses-stream.js";
 
 // The request compressor, observable: a test can act while it is in flight.
@@ -170,6 +171,48 @@ function singlePost(f: ReturnType<typeof setup>) {
   expect(f.onDispatch).toHaveBeenCalledTimes(1);
   return JSON.parse(String(sends[0]![1]?.body)) as Record<string, unknown>;
 }
+
+describe("audio on the physical Codex model request", () => {
+  it("rejects malformed audio before dispatch without exposing data", async () => {
+    const f = setup();
+    const data = "not-audio-private-content";
+    f.request.messages.push({
+      role: "user",
+      content: [{ type: "input_audio", input_audio: { format: "wav", data } }],
+    });
+    const result = await f.adapter.invoke(f.request, f.context);
+    expect(result).toMatchObject({ outcome: "failed", problem: { code: "invalid_request" } });
+    expect(JSON.stringify(result)).not.toContain(data);
+    expect(f.onDispatch).not.toHaveBeenCalled();
+    expect(f.fetcher.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+
+  it("keeps an audio refusal without retrying as text or exposing media", async () => {
+    const data = wav().toString("base64");
+    const param = "input[2].content[0].audio_url";
+    const f = setup(() =>
+      Response.json(
+        { error: { code: "unsupported_parameter", param, message: data } },
+        { status: 400 },
+      ),
+    );
+    f.request.messages.push({
+      role: "user",
+      content: [{ type: "input_audio", input_audio: { format: "wav", data } }],
+    });
+    const result = await f.adapter.invoke(f.request, f.context);
+    expect(result).toMatchObject({
+      outcome: "failed",
+      problem: { code: "unsupported_parameter", context: { parameter: param } },
+    });
+    expect(JSON.stringify(result)).not.toContain(data);
+    expect(singlePost(f).input).toContainEqual({
+      type: "message",
+      role: "user",
+      content: [{ type: "input_audio", audio_url: `data:audio/wav;base64,${data}` }],
+    });
+  });
+});
 
 describe("processing on the physical Codex model request", () => {
   it.each([

@@ -79,6 +79,7 @@ const parameters = new Set([
   "input[0].content[0].type",
   "input[0].content[0].text",
   "input[0].content[0].image_url",
+  "input[0].content[0].audio_url",
   "input[0].content[0].detail",
   "input[0].content[0].refusal",
   "input[0].output[0]",

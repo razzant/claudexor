@@ -34,6 +34,28 @@ metadata, request and result shapes, status, cancellation and ACK. Discover
 `typedRefusals` on the create operation before requesting
 [typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals).
 
+For **Codex audio input**, check that `GET /v2/operations` lists the
+`includeAudioInput` query parameter on `GET /v2/model-sources`. Only then call
+`GET /v2/model-sources?view=accounts&includeAudioInput=true` and inspect
+`sources[].audioInput` on the `codex` row. Without this opt-in the source
+responses keep their previous shapes. A missing declaration means the caller
+cannot assume audio transport. A declaration says nothing about a particular
+model, subscription or account accepting the data.
+
+Send a user `content` part of the form
+`{"type":"input_audio","input_audio":{"format":"wav","data":"<base64>"}}`
+in the existing `ModelCallRequest` resource, alongside text and `image_url`
+parts in the desired order. Use standard padded base64 without a URL prefix.
+The Codex adapter declares `encoding: pcm_s16le`, `sampleRateHz: 16000`,
+`channels: 1`, `maxSeconds: 600` and `maxBlocks: 1`. Use a finalized RIFF/WAVE
+file with a 16-byte PCM `fmt ` chunk followed by a nonempty `data` chunk,
+accurate lengths and no extra chunks. The limit covers the entire request,
+including history. Assistant continuations cannot carry input audio. A caller
+supplying a new clip after tool results must omit
+earlier audio blocks from that request. Invalid input fails before inference
+dispatch. A provider refusal is returned without a text-only retry. The caller
+owns any frame selection or transcoding; this does not add video transport.
+
 Keep the operation id to recover an unacknowledged reply within 30 days of
 readiness, or a settled receipt within 24 hours of acknowledgement or expiry.
 A later miss leaves dispatch unknown. Accept the digest-bound result into

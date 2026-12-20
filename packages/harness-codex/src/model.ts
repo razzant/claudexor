@@ -42,6 +42,7 @@ import { boundReached, CODEX_RESPONSE_BOUNDS } from "./response-bounds.js";
 import { textAccountDenialProblem } from "./response-failure.js";
 import { codexModelEffortResolution } from "./model-effort.js";
 import { createCodexImageFacet } from "./images.js";
+import { CODEX_AUDIO_INPUT } from "./response-content.js";
 import { codexCreditsDepleted } from "./quota.js";
 
 const ENDPOINT = "https://chatgpt.com/backend-api/codex";
@@ -117,6 +118,7 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
   const requestCompression = deps.requestCompression ?? codexRequestCompression;
   return {
     id: "codex",
+    audioInput: CODEX_AUDIO_INPUT,
     // Same managed account, auth and delivery owners; a different wire.
     image: createCodexImageFacet(deps, authorize, catalogFor.forget),
     close: catalogFor.close,

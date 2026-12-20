@@ -79,24 +79,27 @@ export async function handleModelRoute(
     if (!services?.modelSources) return false;
     const input = await routeValue(ctx, res, 400, () => {
       const query = new URL(req.url ?? "/", "http://localhost");
-      assertOnlyQueryParams(query, ["view"]);
-      return catalogView(query);
+      assertOnlyQueryParams(query, ["view", "includeAudioInput"]);
+      const view = catalogView(query);
+      const audio = optionalBooleanQuery(query, "includeAudioInput") === true;
+      if (audio && view !== "accounts") throw new Error("includeAudioInput requires view=accounts");
+      return { view, audio };
     });
     if (!input.ok) return true;
     const value = await routeValue(ctx, res, 500, () =>
-      input.value === "accounts" ? services.modelSources!("accounts") : services.modelSources!(),
+      input.value.view === "accounts"
+        ? services.modelSources!("accounts")
+        : services.modelSources!(),
     );
     if (!value.ok) return true;
-    return serviceResponse(ctx, res, "modelSources", () =>
-      ctx.json(
-        res,
-        200,
-        (input.value === "accounts"
-          ? ControlModelSourcesAccountsResponse
-          : ControlModelSourcesResponse
-        ).parse(value.value),
-      ),
-    );
+    return serviceResponse(ctx, res, "modelSources", () => {
+      if (input.value.view !== "accounts")
+        return ctx.json(res, 200, ControlModelSourcesResponse.parse(value.value));
+      const { sources } = ControlModelSourcesAccountsResponse.parse(value.value);
+      return ctx.json(res, 200, {
+        sources: input.value.audio ? sources : sources.map(({ audioInput: _, ...row }) => row),
+      });
+    });
   }
   const catalogMatch = /^\/model-sources\/([^/]+)\/models$/.exec(path);
   if (method === "GET" && catalogMatch) {
@@ -432,6 +435,12 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
         enum: ["accounts"],
         description:
           "Opt in to account catalog and processing transport capabilities; omitted preserves the legacy source shape.",
+      }),
+      queryParam({
+        name: "includeAudioInput",
+        enum: ["true", "false"],
+        description:
+          "With view=accounts, include declared user audio input transport limits. Not model or account entitlement. Omitted or false preserves the existing source shape.",
       }),
     ],
   },

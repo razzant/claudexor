@@ -4081,10 +4081,19 @@ capabilities, not raw model sources.
 
 Catalog `inputModalities` is declared metadata (the `ModelCatalogEntry` field
 states its semantics), not an admission gate: a text-only list or a missing model
-row never stops a request on modality grounds. User and tool image blocks and
-replayable native continuations are serialized and sent exactly as for any model, and the
-provider's own answer decides. The declaration does not prove that a given image
-reached or was understood by the model.
+row never stops a request on modality grounds. This applies to user and tool
+image blocks, user audio and replayable native continuations alike. The provider
+decides whether to accept the request. Catalog metadata does not prove that the
+model received or understood a particular input.
+
+The optional `ModelAdapter.audioInput` declaration describes the adapter's
+input contract, separately negotiated on the account view of `model-sources`
+([caller instructions](INTEGRATIONS.md#caller-owned-model-operations)). Codex
+validates one bounded caller-supplied WAV per request in `response-content.ts`
+and projects it in place to Responses `input_audio` with an `audio_url` of
+`data:audio/wav;base64,…`. No path lookup, remote audio fetch, transcoding or
+tool execution is involved. The limits bound decoding in this adapter, not the
+size of a provider request or the cost of parsing the model-purpose resource.
 
 The optional top-level `nativeContinuation` carries live transport state in the
 same private request/result resources, apart from historical assistant

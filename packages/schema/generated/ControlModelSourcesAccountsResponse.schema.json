@@ -40,6 +40,45 @@
                 "type": "boolean",
                 "const": true
               },
+              "audioInput": {
+                "type": "object",
+                "properties": {
+                  "format": {
+                    "type": "string",
+                    "const": "wav"
+                  },
+                  "encoding": {
+                    "type": "string",
+                    "const": "pcm_s16le"
+                  },
+                  "sampleRateHz": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "channels": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "maxSeconds": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "maxBlocks": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "required": [
+                  "format",
+                  "encoding",
+                  "sampleRateHz",
+                  "channels",
+                  "maxSeconds",
+                  "maxBlocks"
+                ],
+                "additionalProperties": false,
+                "description": "Only with includeAudioInput=true and a source that declares audio input."
+              },
               "imageGeneration": {
                 "type": "object",
                 "properties": {

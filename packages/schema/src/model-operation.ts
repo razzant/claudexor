@@ -38,6 +38,29 @@ export const ImageGenerationCapability = z
   );
 export type ImageGenerationCapability = z.infer<typeof ImageGenerationCapability>;
 
+/** An optional user content block on the existing ModelCallRequest wire. */
+export const ModelAudioInput = z
+  .object({
+    type: z.literal("input_audio"),
+    input_audio: z.object({ format: z.literal("wav"), data: z.string().min(1) }).strict(),
+  })
+  .strict();
+
+export const AudioInputCapability = z
+  .object({
+    format: ModelAudioInput.shape.input_audio.shape.format,
+    encoding: z.literal("pcm_s16le"),
+    sampleRateHz: z.number().int().positive(),
+    channels: z.number().int().positive(),
+    maxSeconds: z.number().int().positive(),
+    maxBlocks: z.number().int().positive(),
+  })
+  .strict()
+  .describe(
+    "User input_audio blocks with input_audio: { format, data } (canonical base64 WAV). Limits apply per model request. Transport only, not a model or account entitlement.",
+  );
+export type AudioInputCapability = z.infer<typeof AudioInputCapability>;
+
 /** The query value that selects the image schema on the existing model-operation POST. */
 export const MODEL_OPERATION_IMAGE_KIND = "image" as const;
 export const ModelOperationRequestKind = z.literal(MODEL_OPERATION_IMAGE_KIND);
@@ -333,6 +356,9 @@ export const ControlModelSourcesAccountsResponse = z
       ControlModelSourcesResponse.shape.sources.element.extend({
         processingPreferences: z.array(ProcessingPreference),
         accountCatalog: z.literal(true),
+        audioInput: AudioInputCapability.optional().describe(
+          "Only with includeAudioInput=true and a source that declares audio input.",
+        ),
         imageGeneration: ImageGenerationCapability.optional().describe(
           "Add-only: present when this source declares image generation/edit operations.",
         ),

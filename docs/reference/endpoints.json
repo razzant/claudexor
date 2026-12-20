@@ -986,6 +986,18 @@
           ],
           "schema_ref": null,
           "description": "Opt in to account catalog and processing transport capabilities; omitted preserves the legacy source shape."
+        },
+        {
+          "name": "includeAudioInput",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "With view=accounts, include declared user audio input transport limits. Not model or account entitlement. Omitted or false preserves the existing source shape."
         }
       ],
       "response_schema": "ControlModelSourcesQueryResponse",

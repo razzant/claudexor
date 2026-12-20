@@ -383,6 +383,7 @@ export function createModelServices(deps: Dependencies) {
             ? {
                 processingPreferences: ["standard", "fast", "ultrafast", "economy"],
                 accountCatalog: true,
+                ...(adapter.audioInput ? { audioInput: adapter.audioInput } : {}),
                 // Structural declaration from the adapter; absent means no image operations.
                 ...(adapter.image ? { imageGeneration: adapter.image.capability } : {}),
               }

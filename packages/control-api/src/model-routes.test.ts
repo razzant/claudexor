@@ -565,6 +565,14 @@ describe("raw model operation HTTP surface", () => {
       maxInputImagesProvenance: "fixture",
       supportedOptions: ["size", "quality", "background", "n"],
     };
+    const audioInput = {
+      format: "wav",
+      encoding: "pcm_s16le",
+      sampleRateHz: 16000,
+      channels: 1,
+      maxSeconds: 600,
+      maxBlocks: 1,
+    };
     const modelSources = vi.fn(async (view?: "accounts") => ({
       sources: [
         view
@@ -572,6 +580,7 @@ describe("raw model operation HTTP surface", () => {
               ...source,
               processingPreferences: ["standard", "fast", "economy"],
               accountCatalog: true,
+              audioInput,
               imageGeneration: structuredClone(imageGeneration),
             }
           : source,
@@ -590,6 +599,18 @@ describe("raw model operation HTTP surface", () => {
         imageGeneration,
       },
     ]);
+    expect(
+      await (await f.request("/model-sources?view=accounts&includeAudioInput=false")).json(),
+    ).toEqual(accounts);
+    expect(
+      await (await f.request("/model-sources?view=accounts&includeAudioInput=true")).json(),
+    ).toEqual({
+      sources: [{ ...accounts.sources[0], audioInput }],
+    });
+    const sources = OPERATION_CATALOG.operations.find((op) => op.path === "/v2/model-sources");
+    expect(sources?.parameters).toContainEqual(
+      expect.objectContaining({ name: "includeAudioInput", enum: ["true", "false"] }),
+    );
     const legacy = (await (await f.request("/model-sources/codex/models")).json()) as {
       models: Array<Record<string, unknown>>;
     };
@@ -619,7 +640,14 @@ describe("raw model operation HTTP surface", () => {
     ]) {
       expect((await f.request(`/model-sources/codex/models?${query}`)).status).toBe(400);
     }
-    for (const query of ["view=unknown", "view=accounts&view=accounts", "extra=true"]) {
+    for (const query of [
+      "view=unknown",
+      "view=accounts&view=accounts",
+      "extra=true",
+      "includeAudioInput=true",
+      "view=accounts&includeAudioInput=yes",
+      "view=accounts&includeAudioInput=true&includeAudioInput=false",
+    ]) {
       expect((await f.request(`/model-sources?${query}`)).status).toBe(400);
     }
     const descriptor = OPERATION_CATALOG.operations.find(

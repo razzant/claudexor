@@ -57,6 +57,8 @@ import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { createModelServices } from "./model-services.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 import { requestBodyText } from "../../harness-codex/src/test-support/request-body.js";
+import { wav } from "../../harness-codex/src/test-support/wav.js";
+import { chunks } from "../../daemon/src/store/test-support/resource-fixture.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 const removals: Array<() => void> = [];
@@ -534,6 +536,132 @@ describe("production model service composition", () => {
     });
   });
 
+  async function codexFixture(provider: typeof fetch) {
+    const adapter = createCodexModelAdapter({
+      fetch: provider,
+      now: () => 1900000000000,
+      clientVersion: async () => ({ version: "0.156.1", source: "verified_transport" }),
+      readAuthFile: async () =>
+        JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: {
+            account_id: "fixture",
+            id_token: `fixture.${Buffer.from('{"sub":"fixture"}').toString("base64url")}.signature`,
+            access_token: `fixture.${Buffer.from('{"exp":2100000000}').toString("base64url")}.signature`,
+          },
+        }),
+    });
+    const f = await fixture({ adapter });
+    // The real adapter validates its managed home, unlike the fixture's fake
+    // adapter. Keep both profile and auth resolution under this test's root.
+    process.env.CLAUDEXOR_CONFIG_DIR = f.root;
+    return f;
+  }
+
+  it("carries a full 600-second WAV and frames in order through a streamed model resource", async () => {
+    const data = wav(16000 * 600).toString("base64");
+    const frame = "data:image/jpeg;base64,AABB";
+    const call = { name: "video_read", arguments: '{"start":3}' };
+    let posted;
+    const provider = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method !== "POST")
+        return Response.json({
+          models: [{ slug: "test-model", input_modalities: ["text", "image"] }],
+        });
+      const { input, tools } = JSON.parse(await requestBodyText(init));
+      // Avoid retaining or diffing a 25 MB string on assertion failure.
+      const audio = input[2].content[2];
+      audio.audio_url = audio.audio_url === `data:audio/wav;base64,${data}`;
+      posted = { input, tools };
+      return new Response(
+        `data: ${JSON.stringify({ type: "response.completed", response: { model: "test-model", output: [] } })}\n\n`,
+      );
+    });
+    const f = await codexFixture(provider);
+    expect((await f.services.routes.modelSources()).sources[0]).not.toHaveProperty("audioInput");
+    expect((await f.services.routes.modelSources("accounts")).sources[0]).toMatchObject({
+      id: "codex",
+      audioInput: {
+        format: "wav",
+        encoding: "pcm_s16le",
+        sampleRateHz: 16000,
+        channels: 1,
+        maxSeconds: 600,
+        maxBlocks: 1,
+      },
+    });
+    expect(provider).not.toHaveBeenCalled();
+    const request = ModelCallRequest.parse({
+      source: "codex",
+      model: "test-model",
+      account: { mode: "pin", profileId: "a" },
+      messages: [
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "c1", type: "function", function: call }],
+        },
+        { role: "tool", tool_call_id: "c1", content: "3 s" },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "start" },
+            { type: "image_url", image_url: { url: frame, detail: "low" } },
+            { type: "input_audio", input_audio: { format: "wav", data } },
+            { type: "text", text: "end" },
+          ],
+        },
+      ],
+      tools: [
+        { type: "function", function: { name: "video_read", parameters: { type: "object" } } },
+      ],
+    });
+    const bytes = Buffer.from(JSON.stringify(request));
+    const store = f.resources();
+    const { uploadId } = store.create(
+      {
+        purpose: "model",
+        kind: "file",
+        mime: "application/json",
+        name: "input.json",
+        sizeBytes: bytes.length,
+      },
+      randomUUID(),
+    );
+    await store.write(uploadId, chunks(bytes));
+    const { resourceId, sha256, sizeBytes } = store.finalize(uploadId, undefined, randomUUID());
+    const started = await f.services.routes.createModelOperation(
+      { resourceId, sha256, sizeBytes },
+      randomUUID(),
+    );
+    await vi.waitFor(
+      async () =>
+        expect((await f.services.routes.getModelOperation(started.id)).state).toBe("succeeded"),
+      { timeout: 10000 },
+    );
+    expect(posted).toEqual({
+      input: [
+        { type: "function_call", call_id: "c1", ...call },
+        { type: "function_call_output", call_id: "c1", output: "3 s" },
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "start" },
+            { type: "input_image", image_url: frame, detail: "low" },
+            { type: "input_audio", audio_url: true },
+            { type: "input_text", text: "end" },
+          ],
+        },
+      ],
+      tools: [
+        { type: "function", name: "video_read", parameters: { type: "object" }, strict: false },
+      ],
+    });
+    expect(provider.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(f.agentRunner).not.toHaveBeenCalled();
+  });
+
   it("preserves raw Ultra preference order through catalog parsing into the only generation", async () => {
     const provider = vi.fn<typeof fetch>(async (_url, init) => {
       if (init?.method !== "POST")
@@ -560,24 +688,7 @@ describe("production model service composition", () => {
         })}\n\n`,
       );
     });
-    const adapter = createCodexModelAdapter({
-      fetch: provider,
-      now: () => 1900000000000,
-      clientVersion: async () => ({ version: "0.156.1", source: "verified_transport" }),
-      readAuthFile: async () =>
-        JSON.stringify({
-          auth_mode: "chatgpt",
-          tokens: {
-            account_id: "fixture",
-            id_token: `fixture.${Buffer.from('{"sub":"fixture"}').toString("base64url")}.signature`,
-            access_token: `fixture.${Buffer.from('{"exp":2100000000}').toString("base64url")}.signature`,
-          },
-        }),
-    });
-    const f = await fixture({ adapter });
-    // The real adapter validates its managed home, unlike the fixture's fake
-    // adapter. Keep both profile and auth resolution under this test's root.
-    process.env.CLAUDEXOR_CONFIG_DIR = f.root;
+    const f = await codexFixture(provider);
     const request = ModelCallRequest.parse({
       source: "codex",
       model: "test-model",

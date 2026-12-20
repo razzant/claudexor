@@ -1,4 +1,5 @@
 import type {
+  AudioInputCapability,
   ControlModelCatalogResponse,
   CredentialProfile,
   ImageCallRequest,
@@ -64,5 +65,7 @@ export interface ModelAdapter {
     >,
   ): Promise<ControlModelCatalogResponse>;
   invoke(request: ModelCallRequest, context: ModelAdapterContext): Promise<ModelCallResult>;
+  /** Structural transport only; never inferred from a model's advertised modalities. */
+  readonly audioInput?: AudioInputCapability;
   readonly image?: ModelImageFacet;
 }
