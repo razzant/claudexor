@@ -28,11 +28,14 @@ Browser navigation or rendered app behavior.
 ## Caller-Owned Model Operations
 
 Callers that own their conversation and tools use the authenticated model
-operation API. Codex supplies raw-model inference. Other harnesses expose Agent
-capabilities. The catalog and generated schemas define upload purpose, account
-metadata, request and result shapes, status, cancellation and ACK. Discover
-`typedRefusals` on the create operation before requesting
-[typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals).
+operation API. Codex supplies raw-model inference. Claude Code is an optional
+second source that an operator turns on explicitly (see
+[Claude Code model source](#claude-code-model-source)); other harnesses expose
+Agent capabilities. The catalog and generated schemas define upload purpose,
+account metadata, request and result shapes, status, cancellation and ACK.
+Discover `typedRefusals` on the create operation before requesting
+[typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals). Only the
+caller executes proposed functions.
 
 Keep the operation id to recover an unacknowledged reply within 30 days of
 readiness, or a settled receipt within 24 hours of acknowledgement or expiry.
@@ -76,9 +79,9 @@ generate and edit on one managed account, made before the SQL store; the
 
 Selected-account discovery can negotiate `includeAdmission=true` with an exact
 `requestedModel`. Its `admission` reports the source's inventory-absence policy
-after account admission: Codex permits an explicit model absent from a successful
-catalog. Keep unknown model metadata unknown, and keep acquisition failures
-distinct. The response adds declared client-version facts; without the opt-in,
+after account admission: Codex and Claude Code permit an explicit model absent
+from a successful catalog. Keep unknown model metadata unknown, and keep
+acquisition failures distinct. The response adds declared client-version facts; without the opt-in,
 the legacy envelope remains unchanged. This is permission to attempt, not evidence
 that a generation completed or that an older uncertain request can be replayed.
 For credit-aware catalog selection, negotiate the optional `creditClient`
@@ -183,6 +186,98 @@ For an unlisted raw model, ordinary explicit effort is forwarded exactly with
 adapter-sourced submission evidence and unconfirmed model support. Ultra cannot
 be mapped without a known generation ladder and returns an unsupported-option
 refusal; an account's unrelated model ladder is not a substitute.
+
+### Claude Code model source
+
+For your own local use, set `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on` in your daemon's
+environment and restart it. This enables `claude` for **all authenticated clients
+of that daemon**, including any connected through a tunnel. Keep the daemon and
+its token private. Without this opt-in `GET /v2/model-sources` omits `claude`
+and requests for it return `model_source_unavailable`.
+
+Check that your account and deployment are authorized before enabling this.
+Anthropic's
+[credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+distinguish individual use from routing requests for other users, and its
+[Agent SDK terms](https://code.claude.com/docs/en/agent-sdk/overview#get-started)
+require prior approval to offer claude.ai login or rate limits in another
+product. Claudexor provides no such approval. Do not offer access to others.
+
+The source admits only a managed claude.ai sign-in held by a Claudexor profile.
+Create it in a terminal with `claudexor auth login claude` for the default
+profile, or with `claudexor profiles add claude <profile-id>` followed by
+`claudexor profiles login claude <profile-id>` for another account. The CLI's
+ordinary home login and API-key or OAuth-token profiles are not eligible.
+Each step launches the user's unmodified `claude` once for inference, without
+its tools, settings sources or session persistence. Only that CLI may
+retry, continue an interrupted reply or correct structured output inside the
+launch ([INV-014](../CLAUDEXOR_BIBLE.md)); the
+[mechanism](ARCHITECTURE.md#caller-owned-model-operations) is in the
+architecture reference. For a caller this means:
+
+- Allow for startup latency. A healthy step can first run three `auth status`
+  checks (account admission, catalog and dispatch) and a prompt-free picker
+  read. Cold preparation may also query `--help` and `--version` with provider
+  keys and selectors removed. Only the inference launch receives the conversation.
+- Repeated requests can consume extra quota. `usage` gives the CLI's top-level
+  counters. They can omit auxiliary calls that contribute to `total_cost_usd`.
+  A helper in `modelUsage` does not identify the answering model. On a visible
+  repeat, `cost.provenance` describes the
+  reported responses, retries and continuations and, when known, the last
+  response's input. Billing stays `unknown`; `valuationUsd` is an estimate only
+  when every reported model gives a list-price basis, otherwise null.
+- A text reply that the CLI cut and then resumed returns `incomplete` with no
+  message, because the stream does not show whether the next response continued
+  or restarted it, and the quota may already be spent. Any other doubtful stream
+  is withheld the same way. Creating another operation to try again is your
+  decision.
+- Functions travel as text. A structured reply is accepted only from the CLI's
+  native structured-output carrier, which enforces one fixed top-level shape.
+  The engine also checks declared function names, object arguments and required
+  properties, so validate arguments against your own schema before executing a
+  call. A function with `strict: true` is refused as `unsupported_parameter`
+  while functions are offered (`toolChoice: "none"` omits them).
+- Send images inline as base64 data URLs (PNG, JPEG, GIF or WebP, at most 5 MiB
+  each and 20 per conversation, `detail` omitted or `auto`). PDFs, other files
+  and remote URLs are refused as `unsupported_input` before dispatch and never
+  stripped. `maxOutputTokens`, `temperature`, `serviceTier` and
+  `processingPreference` are refused as `unsupported_parameter`; `cacheKey` is
+  accepted and not applied (Codex submits it). `reasoningEffort` resolves against
+  the installed CLI's `--effort` list.
+- A historical `messages[].nativeContinuation`, such as a Codex turn's, is refused
+  as `invalid_continuation` before dispatch: this source cannot replay it, and
+  sending only the turn's text would change the input. Resend the turn without the
+  field for stateless replay. The request's own `nativeContinuation` is accepted
+  and ignored; the result carries null when the request carried the field.
+- The CLI places the prompt-cache breakpoints. On stock CLI 2.1.353 against a
+  loopback provider the two system-prompt breakpoints stayed stable across
+  launches and the history breakpoint moved as the conversation grew, so budget
+  for resending the whole history at every step. Real cache hits and
+  subscription usage have not been measured.
+- Three views list Claude models and answer different questions. A selected-account
+  read of the `claude` source catalog captures the CLI picker afresh (identical
+  reads in flight share one capture) and shows its live rows only, with
+  `provenance: "claude_cli_initialize"` and `observedAt` set to the capture's
+  start. The source's `view=accounts` instead shows each account's retained display
+  observation, failures included: the first read acquires it and later reads reuse
+  it with its original `observedAt` until an observed credential change, an
+  explicit Accounts refresh or a restart discards it. Check `observedAt`; only the
+  selected-account read is current, and it is the one a model operation selects
+  on. A row shows that the picker lists the model for that login, not
+  entitlement; context window, output limit and input modalities stay unknown, and
+  an explicit model the picker omits is still attempted. The Agent catalog
+  (`GET /v2/harnesses/:id/models`, id `claude`) adds frozen hint rows and caches
+  for an hour, and its account view keeps retained observations. Use the Agent
+  views to choose Agent models and the source views to decide what a model
+  operation can run.
+- A rejected window can return `subscription_window_exhausted`, with `resetsAt`
+  when reported and `quotaScope` for a model-specific window. An Opus window
+  also applies to `default` when the picker resolves it to Opus. A refusal of
+  the whole subscription, including an organization disabling access, applies
+  to every model on that login.
+- With `captureFailureEvidence`, a failed or incomplete step returns the
+  launch's stdout (stream-json frames, including a reply the engine withheld)
+  as private `failureEvidence`. Treat it as conversation data.
 
 ## Embedded Engine Runtime
 
@@ -4314,6 +4409,7 @@ subscription sessions are always preferred.
 | `CLAUDEXOR_CODEX_API_KEY` / `CLAUDEXOR_ANTHROPIC_API_KEY` / `CLAUDEXOR_CURSOR_API_KEY` | adapters | Claudexor-scoped API-key overrides (take precedence over provider env names). |
 | `CLAUDEXOR_CODEX_MODEL` | codex adapter | Default model override for the codex route. |
 | `CLAUDEXOR_CODEX_REQUEST_COMPRESSION` | codex model adapter | `off` (also `0`, `false`, `no`; any case) sends the caller-owned model request body as plain JSON; unset or any other value keeps it zstd-compressed (`Content-Encoding: zstd`). An operator's switch for a provider or an intermediary that stops accepting compressed requests. The daemon reads its own environment at each model call, so set it where the daemon is launched: it takes effect when the daemon is restarted with it. |
+| `CLAUDEXOR_CLAUDE_MODEL_SOURCE` | CLI model services | `on` (also `1`, `true`, `yes`; any case) adds Claude Code to the caller-owned model sources; unset or any other value keeps Codex as the only one. Read when the daemon composes its services, so set it where the daemon is launched and restart it. Behavior, limits and sign-in commands: [Claude Code model source](#claude-code-model-source). |
 | `CLAUDEXOR_CODEX_NATIVE_HOME` / `CLAUDEXOR_CLAUDE_NATIVE_DIR` | adapters | Explicit Claudexor-owned Codex profile or Claude native config directory overrides. |
 | `CLAUDEXOR_FAKE_NATIVE_STORE` | fake harness | Test fixture store where `fake-session` writes its own session files; absent means none are written. |
 | `CLAUDEXOR_PROFILE_LOCATOR` | engine → adapter `continuity` (internal, never a child env) | The registry `isolation_locator` of the credential profile whose store holds (or will hold) a native session, named by the engine on the EnvMap it hands to the adapter's `continuity.locate` / `continuity.move`; the adapter maps it onto its own vendor store variable. Users never set it. |

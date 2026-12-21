@@ -8,6 +8,7 @@
  */
 import { join } from "node:path";
 import { isDelayedLoopWindow, LOOP_FACTS_WINDOW_MS, startLoopFacts } from "@claudexor/daemon";
+import { reclaimClaudeModelScratch } from "@claudexor/harness-claude";
 import { loopStallMessage } from "./daemon-rare-history.js";
 import { logLine } from "./log-line.js";
 import { PidsSnapshotWriter, reapRecordedOrphans, writePidsSnapshot } from "./orphan-reaper.js";
@@ -60,7 +61,7 @@ function lifecycleDiagnostic(
 }
 
 /** Pre-start: kill surviving children of a previous daemon life, then GC
- * envelopes/branches/tmp-homes nothing owns anymore. */
+ * envelopes/branches/tmp-homes and model-call prompt files nothing owns anymore. */
 export async function runStartupCrashGc(
   deps: Pick<LifecycleDeps, "daemonDir" | "diagnostics" | "logPath"> & {
     /** Scope roots of the stage-2 prepared global command projection. */
@@ -74,6 +75,10 @@ export async function runStartupCrashGc(
   const pidsPath = join(deps.daemonDir, "pids.json");
   for (const action of reapRecordedOrphans(pidsPath)) {
     lifecycleDiagnostic(deps, { stage: "crash_gc_reaper", message: `reaper: ${action}` });
+  }
+  // A crashed life's Claude Code prompt files, once their owner is gone.
+  for (const action of reclaimClaudeModelScratch()) {
+    lifecycleDiagnostic(deps, { stage: "crash_gc_claude_scratch", message: `claude: ${action}` });
   }
   if (deps.runScopes) {
     try {

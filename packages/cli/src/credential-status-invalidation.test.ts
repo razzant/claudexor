@@ -11,13 +11,14 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { updateGlobalConfig } from "@claudexor/config";
 import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
-import { createClaudeAdapter } from "@claudexor/harness-claude";
+import { createClaudeAdapter, probeAuthStatus } from "@claudexor/harness-claude";
 import type { CredentialProfile } from "@claudexor/schema";
 import { CLAUDE_INIT_REQUEST_ID } from "../../harness-claude/src/interactive.js";
 import {
   bustCredentialStatusCaches,
   setupLoginObserver,
   bustLoginCredentialState,
+  type CredentialMutationSubject,
 } from "./credential-status-invalidation.js";
 import { observedUpdate } from "./setup-credential-window.js";
 import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
@@ -509,5 +510,50 @@ describe("an AGY login preserves known refusals unless binding changes or fresh 
         .snapshots.find((s) => s.source === "agy_rate_limit" && s.subject.subject_id === "acct-a")
         ?.constraints ?? [],
     ).toEqual([]);
+  });
+});
+
+describe("a credential mutation ends only the Claude login reads it can change", () => {
+  const other = {
+    ...work,
+    profile_id: "other",
+    isolation_locator: join(work.isolation_locator as string, "..", "other"),
+  } as CredentialProfile;
+  let previous: CredentialProfile[] = [];
+  beforeAll(() => {
+    updateGlobalConfig((cfg) => {
+      previous = cfg.credential_profiles;
+      return { ...cfg, credential_profiles: [work, other, keyed] };
+    });
+  });
+  afterAll(() => updateGlobalConfig((cfg) => ({ ...cfg, credential_profiles: previous })));
+  const quota = () => ({ noteCredentialChange() {} }) as unknown as QuotaRegistry;
+  const authed = '{"loggedIn":true,"authMethod":"claude.ai"}';
+
+  it.each<[string, CredentialMutationSubject | undefined, boolean]>([
+    ["another harness's profile", { harnessId: "codex", profileId: "work" }, false],
+    ["a secret", { secretName: "anthropic:keyed" }, false],
+    ["a key row", { harnessId: "claude", profileId: "keyed" }, false],
+    ["another login", { harnessId: "claude", profileId: "other", keepsBinding: true }, false],
+    ["this login's toggle", { harnessId: "claude", profileId: "work", keepsBinding: true }, true],
+    ["this login's removal", { harnessId: "claude", profileId: "work", removedRow: work }, true],
+    ["an unresolvable Claude profile", { harnessId: "claude", profileId: "missing" }, true],
+    ["no subject (a login lifecycle, settings)", undefined, true],
+  ])("%s", async (_label, subject, ends) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const read = probeAuthStatus(stub.bin, {
+      configDir: work.isolation_locator as string,
+      runCapture: async () => {
+        await gate;
+        return { code: 0, signal: null, stdout: authed, stderr: "" };
+      },
+    });
+    try {
+      bustCredentialStatusCaches(quota, accounts, subject);
+    } finally {
+      release();
+    }
+    expect((await read).probeError).toBe(ends ? "claude auth status probe aborted" : null);
   });
 });

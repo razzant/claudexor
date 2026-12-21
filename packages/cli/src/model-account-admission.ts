@@ -14,6 +14,7 @@ import {
   resolveCredentialProfile,
   composeCredentialProfileEvidence,
   applicableCredentialUnusable,
+  pinnedVerificationSuffix,
   vendorCredentialObservation,
   type VendorQuotaObservations,
 } from "@claudexor/orchestrator";
@@ -78,26 +79,31 @@ async function admitModelAccount(args: {
         // needed to rediscover it, and the resolver still composes live evidence.
         if (credentialRefusal(source.adapter.id, profile, quotaEvidence(), unusable.live(), model))
           return probeCredentialProfileStatus(profile, undefined);
-        program ??= observeHarnessProgram(adapter.program);
+        // A profile without reusable file identity needs no version child.
+        if (adapter.credentialProfileIdentity) program ??= observeHarnessProgram(adapter.program);
         return readiness.probe(profile, adapter, signal, { observed: program });
       }
     : undefined;
   if (pinnedProfile) {
-    // Preserve a confirmed sign-in remedy across subsequent pinned calls.
+    // Preserve a confirmed sign-in remedy across subsequent pinned calls, and
+    // one recorded while the probe ran: it is judged on the snapshots composed.
     // Local probe failures and generic unavailability do not prove revocation.
-    const refusal = credentialRefusal(
-      source.adapter.id,
-      pinnedProfile,
-      quotaEvidence(),
-      unusable.live(),
-      model,
-    );
-    if (refusal) throw refusal;
+    const refuse = (
+      quota: VendorQuotaObservations,
+      live: readonly CredentialUnusableObservation[],
+    ) => {
+      const refusal = credentialRefusal(source.adapter.id, pinnedProfile, quota, live, model, true);
+      if (refusal) throw refusal;
+    };
+    refuse(quotaEvidence(), unusable.live());
     const raw = await probeCredentialProfileStatus(pinnedProfile, probe);
     signal.throwIfAborted();
+    const quota = quotaEvidence();
+    const live = unusable.live();
+    refuse(quota, live);
     const status = composeCredentialProfileEvidence(raw, {
-      quota: quotaEvidence(),
-      unusable: unusable.live(),
+      quota,
+      unusable: live,
       model,
       route: "vendor_native",
     });
@@ -126,7 +132,8 @@ function pinnedRow(cfg: GlobalConfig, harnessId: string, profileId: string): Cre
 }
 
 /** A live credential verdict outranks local login readiness: a revocation is a
- * sign-in remedy with its date; any other unusable verdict leaves no verified login.
+ * sign-in remedy with its date; any other unusable verdict leaves no verified login
+ * (a strict pin also names a stored verification hold, as run admission does).
  * The probe shortcut, pin admission and the post-wait re-check share this refusal. */
 function credentialRefusal(
   sourceId: string,
@@ -134,6 +141,7 @@ function credentialRefusal(
   quota: VendorQuotaObservations,
   unusable: readonly CredentialUnusableObservation[],
   model: string | null,
+  pinned = false,
 ): Error | null {
   const dead = applicableCredentialUnusable(profile, {
     quota,
@@ -145,7 +153,10 @@ function credentialRefusal(
   const observedAt =
     (dead?.code === "auth_revoked" ? dead.observed_at : null) ??
     (vendor?.outcome === "revoked" ? vendor.observed_at : null);
-  if (!observedAt) return dead ? modelError("auth_unavailable", NO_LOGIN) : null;
+  if (!observedAt)
+    return dead
+      ? modelError("auth_unavailable", NO_LOGIN + (pinned ? pinnedVerificationSuffix(dead) : ""))
+      : null;
   const message = "The pinned managed model account requires sign-in";
   return modelRefusal({
     code: "auth_required",
@@ -176,8 +187,9 @@ async function liveAccountRefusal(args: {
   creditAdmission?: AccountResolutionContext["creditAdmission"];
   observations?: AccountResolutionContext["observations"];
   fingerprints?: AccountResolutionContext["fingerprints"];
+  pinnedProfile?: CredentialProfile | null;
 }): Promise<ModelAccountJudgement> {
-  const { harnessId, model, quota, unusable } = args;
+  const { harnessId, model, quota, unusable, pinnedProfile } = args;
   if (args.config.harnesses[harnessId]?.enabled === false) throw sourceDisabled();
   let row: CredentialProfile;
   try {
@@ -185,7 +197,7 @@ async function liveAccountRefusal(args: {
   } catch (error) {
     return { refusal: error as Error };
   }
-  const refusal = credentialRefusal(args.sourceId, row, quota, unusable, model);
+  const refusal = credentialRefusal(args.sourceId, row, quota, unusable, model, !!pinnedProfile);
   if (refusal) return { refusal };
   let creditAdmission: CreditAdmission | undefined;
   try {

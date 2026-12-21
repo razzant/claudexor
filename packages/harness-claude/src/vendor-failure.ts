@@ -7,10 +7,12 @@ import { claudeEntitlementDenial, isClaudeEntitlementDenial } from "./retry-sign
 
 /** The API's own code for a Claude subscription its organization does not
  * allow this client to use (HTTP 403 in the recorded shape). */
-const CLAUDE_SUBSCRIPTION_DENIED_CODE = "oauth_not_allowed_for_organization";
+export const CLAUDE_SUBSCRIPTION_DENIED_CODE = "oauth_not_allowed_for_organization";
 /** The API's own code for an account whose replies the vendor holds until a
  * verification step (HTTP 403 in the observed shape). */
-const CLAUDE_VERIFICATION_REQUIRED_CODE = "verification_required";
+export const CLAUDE_VERIFICATION_REQUIRED_CODE = "verification_required";
+/** The API's own code for a model this Claude Code version may not request. */
+export const CLAUDE_VERSION_TOO_OLD_CODE = "claude_code_version_too_old" as const;
 
 /** Native stdout result evidence, not a search through model prose. Older
  * CLIs retain the API sentence but omit api_error_code; that remains unknown
@@ -65,10 +67,10 @@ export function withClaudeApiFailureParser(
       source: "claude_stdout",
     });
     const refusal =
-      code === "claude_code_version_too_old"
+      code === CLAUDE_VERSION_TOO_OLD_CODE
         ? {
             kind: "vendor_cli_too_old" as const,
-            native_code: "claude_code_version_too_old" as const,
+            native_code: CLAUDE_VERSION_TOO_OLD_CODE,
             source: "claude_stdout" as const,
             binary_path: binaryPath,
             installed_version: installedVersion,

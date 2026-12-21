@@ -2,10 +2,12 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } f
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PROVIDER_SECRET_ENV } from "@claudexor/core";
 import {
   CLAUDE_KEYCHAIN_BRIDGE_ENV,
   claudeNativeHomeEnv,
   defaultNativeClaudeConfigDir,
+  selectorFreeEnv,
 } from "./native-home.js";
 
 const roots: string[] = [];
@@ -106,5 +108,49 @@ describe("Claude-only macOS Keychain bridge (INV-067)", () => {
     const result = claudeNativeHomeEnv({ HOME: scoped }, { platform: "darwin", userHome: real });
     expect(result.HOME).toBe(scoped);
     expect(result[CLAUDE_KEYCHAIN_BRIDGE_ENV]).toBe("unavailable");
+  });
+});
+
+describe("selector-free preparation env", () => {
+  it("nulls inherited and given selectors and keeps PATH, the config dir and the rest", () => {
+    vi.stubEnv("ANTHROPIC_PROFILE", "work");
+    vi.stubEnv("anthropic_custom_headers", "x-api-key: k");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh");
+    const given = {
+      PATH: "/run/bin",
+      CLAUDE_CONFIG_DIR: "/profile/a",
+      CLAUDE_CODE_USE_VERTEX: "1",
+    };
+    const env = selectorFreeEnv(given);
+    expect(env).toMatchObject({
+      ANTHROPIC_PROFILE: null,
+      anthropic_custom_headers: null,
+      CLAUDE_CODE_OAUTH_REFRESH_TOKEN: null,
+      CLAUDE_CODE_USE_VERTEX: null,
+      PATH: "/run/bin",
+      CLAUDE_CONFIG_DIR: "/profile/a",
+    });
+    expect(given.CLAUDE_CODE_USE_VERTEX).toBe("1");
+  });
+
+  it("nulls every provider credential, inherited or given; PATH and the config dir stay", () => {
+    // Synthetic placeholders only: preparation reads need no credential at all.
+    vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-key");
+    vi.stubEnv("codex_access_token", "synthetic-codex-token");
+    const env = selectorFreeEnv({
+      PATH: "/run/bin",
+      CLAUDE_CONFIG_DIR: "/profile/a",
+      OPENAI_API_KEY: "synthetic-given-key",
+      openai_api_key: "synthetic-other-spelling",
+    });
+    expect(env).toMatchObject({
+      OPENAI_API_KEY: null,
+      openai_api_key: null,
+      CODEX_ACCESS_TOKEN: null,
+      codex_access_token: null,
+      PATH: "/run/bin",
+      CLAUDE_CONFIG_DIR: "/profile/a",
+    });
+    for (const name of PROVIDER_SECRET_ENV) expect(env[name]).toBeNull();
   });
 });

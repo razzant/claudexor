@@ -20,7 +20,6 @@ import { Orchestrator, type RunInput } from "./orchestrator.js";
 /** The reviewed shared launches (`sharedLaunch` names): nothing else may launch unmarked. */
 const SHARED = new Set([
   "cursor-status",
-  "claude-auth-status",
   "claude-model-probe",
   "claude-help-probe",
   "program-version",

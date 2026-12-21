@@ -106,7 +106,7 @@ export const ModelMessage = z
   })
   .strict()
   .describe(
-    "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten.",
+    "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten. Claude refuses historical nativeContinuation as invalid_continuation. Codex requires matching source, account, profile and valid native state. For a different or undisclosed producing model it sends the turn's canonical content and tool calls instead, refusing if neither is available.",
   );
 export type ModelMessage = z.infer<typeof ModelMessage>;
 
@@ -148,7 +148,7 @@ export const ModelCallOptions = z
   })
   .strict()
   .describe(
-    "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference, while unsupported other explicit options refuse before inference.",
+    "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference. Another explicit option the selected source cannot honor refuses before inference, except cacheKey: Codex submits it as its session and prompt-cache key, while Claude Code accepts it and does not apply it.",
   );
 export type ModelCallOptions = z.infer<typeof ModelCallOptions>;
 
@@ -172,14 +172,16 @@ export const ModelCallRequest = z
   })
   .strict()
   .describe(
-    "One model generation request, stored only in a model-purpose payload outside the command journal.",
+    "Request for one model generation, or for one Claude Code launch when the opt-in claude source serves it, stored only in a model-purpose payload outside the command journal.",
   );
 export type ModelCallRequest = z.infer<typeof ModelCallRequest>;
 
 export const ModelUsage = TokenUsage.extend({
   cache_write_tokens: z.number().int().nonnegative().nullable().default(null),
   reasoning_tokens: z.number().int().nonnegative().nullable().default(null),
-}).describe("Provider-reported counters for one generation; missing counters remain null.");
+}).describe(
+  "Provider-reported counters for one operation. Claude Code's top-level usage may span several requests and omit auxiliary work listed only in modelUsage. Missing counters remain null.",
+);
 export type ModelUsage = z.infer<typeof ModelUsage>;
 
 export const ModelCostEvidence = CostEvidence.extend({
@@ -369,18 +371,19 @@ export const ControlModelCatalogResponse = z
     ),
     /** The backend may vary discovery by this declared client version;
      * absence is not proof of a minimum-version or entitlement refusal.
-     * Null only for catalogs handed over by an older engine. */
+     * Null when the source declares none (a CLI-served source such as
+     * Claude Code) and for catalogs handed over by an older engine. */
     clientVersion: NonBlankString.nullable()
       .default(null)
       .describe(
-        "Client version the transport declared when it read this catalog; server discovery may vary with it. Null for catalogs from an older engine.",
+        "Client version the transport declared when it read this catalog; server discovery may vary with it. Null is valid when the source declares none, as for a CLI-served source such as Claude Code, and for catalogs from an older engine.",
       ),
     clientVersionSource: z
       .enum(["verified_transport", "installed_cli"])
       .nullable()
       .default(null)
       .describe(
-        "Where the declared client version came from: verified_transport (the version this Claudexor release verified its HTTP transport against) or installed_cli (a newer installed Codex CLI raised it). Null for catalogs from an older engine.",
+        "Where the declared client version came from: verified_transport (the version this Claudexor release verified its HTTP transport against) or installed_cli (a newer installed Codex CLI raised it). Null when no version was declared.",
       ),
     admission: z
       .object({

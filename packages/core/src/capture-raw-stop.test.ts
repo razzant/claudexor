@@ -283,4 +283,29 @@ describe.runIf(posix)("runCaptureRaw stop outcome (#694)", () => {
       directExited: true,
     });
   });
+
+  it("a read the drain cut keeps its bytes but reports no EOF", async () => {
+    const controller = new AbortController();
+    const r = await runCaptureRaw(
+      process.execPath,
+      [
+        "-e",
+        // Hold the pipe briefly even after the parent exits. The timer also
+        // bounds the fixture's lifetime if the test itself is interrupted.
+        `const g=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},3000)'],{stdio:['ignore','inherit','inherit']});process.stdout.write('prefix');g.unref();`,
+      ],
+      {
+        abortSignal: controller.signal,
+        processGroups: new ProcessGroupService({ identity: unknownIdentity }),
+        onOutput: () => controller.abort("stop"),
+        exitDrainMs: 100,
+        exitDrainMaxMs: 1_000,
+        stdoutBytes: true,
+      },
+    );
+    expect(r.stdoutBytes).toEqual(Buffer.from("prefix"));
+    expect(r.drain).toBe("truncated");
+    expect(r.stdoutEnded).toBe(false);
+    expect(r.stdout).toBe("");
+  });
 });

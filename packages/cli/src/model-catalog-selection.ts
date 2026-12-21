@@ -26,6 +26,7 @@ import { bindModelAccountEvidence } from "./model-account-evidence.js";
 import type { ModelAccountJudgement } from "./model-account-admission.js";
 import { modelCreditMatchesRoute } from "./model-credit-admission.js";
 import {
+  catalogChanged,
   modelError,
   modelRefusal,
   refusalProblem,
@@ -34,20 +35,47 @@ import {
 
 const SUBSTITUTION_KINDS: ReadonlySet<SoftObservationKind> = new Set(["substituted"]);
 
+/** One phrasing of the client a catalog was served to. Codex keeps its own
+ * HTTP client-version wording; every other source names only what it declared. */
+export function describeCatalogClient(
+  sourceId: string,
+  catalog: Pick<ControlModelCatalogResponse, "clientVersion" | "clientVersionSource">,
+): string {
+  if (sourceId === "codex") return describeCodexClientVersion(catalog);
+  if (!catalog.clientVersion) return `the ${sourceId} model source`;
+  return `the ${sourceId} model source (client_version ${catalog.clientVersion}${
+    catalog.clientVersionSource === "installed_cli" ? ", the installed CLI" : ""
+  })`;
+}
+
 export interface ModelCatalogSelection {
   profile: CredentialProfile;
   catalog: ControlModelCatalogResponse;
+  /** The adapter's own object for that read (`ModelAdapterContext.catalogRead`). */
+  catalogRead?: object;
   reason: ModelRoutingEvidence["selectionReason"];
   /** The selected account needed credits during that account's live recheck. */
   creditAdmission?: CreditAdmission;
   /** A shared-endpoint outage PROVEN while selecting. The operation carries
    * it, so no later catalog read may follow a proven shared outage. */
   catalogOutage?: Error;
-  /** For generation only: bound at the original read, not rebuilt after an outage. */
+  /** For a read that names a model: bound at that read (its credential
+   * generation and catalog revision, with or without an account fingerprint),
+   * never rebuilt later, so a read that changed since is a proven change. */
   binding?: ReturnType<ModelCapabilityLedger["bind"]>;
 }
 
-type CatalogRead = Pick<ModelCatalogSelection, "catalog" | "binding">;
+type CatalogRead = Pick<ModelCatalogSelection, "catalog" | "catalogRead" | "binding">;
+
+/** Whether the clean-alternative scan passed an account that may still serve:
+ * its read (`seen`) is not proven stale now. A catalog that changed during the
+ * scan does not count and is not read again; an unknown generation proves nothing. */
+export function capableAlternative(
+  capabilities: Pick<ModelCapabilityLedger, "changed">,
+  seen: ReadonlyArray<ModelCatalogSelection["binding"]>,
+): boolean {
+  return seen.some((binding) => binding === undefined || !capabilities.changed(binding));
+}
 
 /** Live per-operation discovery. Listed beats advisory misses; marks beat
  * neither. Preference orders within a tier. A pin keeps exact admission. */
@@ -64,7 +92,8 @@ export async function selectModelCatalog(args: {
   warn?: (message: string) => void;
   excluded?: Set<string>;
   excludedFingerprint?: string | null;
-  /** Generation can reuse a fallback after a shared outage only with an account binding. */
+  /** Generation can reuse a fallback after a shared outage only when its read
+   * is bound to a known account (a fingerprint). */
   requireBoundFallbackOnOutage?: boolean;
   /** Generation reserves an eligible candidate without restarting discovery. */
   reserve?: (selection: ModelCatalogSelection) => boolean;
@@ -80,13 +109,20 @@ export async function selectModelCatalog(args: {
   fingerprints?: () => ReadonlyMap<string, string>;
   /** Record an accepted catalog's verified fingerprint into the shared observation ledger. */
   onFingerprint?: (profileId: string, fingerprint: string | null, generation: number) => void;
-  /** The picked account's own live facts after a wait. */
-  recheck: (profile: CredentialProfile, useCredits: boolean) => Promise<ModelAccountJudgement>;
+  /** The picked account's own live facts after a wait, given the read being
+   * judged (the adapter's own object), whose resolution of the selector counts too. */
+  recheck: (
+    profile: CredentialProfile,
+    useCredits: boolean,
+    catalogRead?: object,
+  ) => Promise<ModelAccountJudgement>;
   /** A pin can use its consent directly; Auto first exhausts ordinary choices. */
   allowCredits?: boolean;
-  /** Set when the clean-alternative scan passes an account with no capability row:
-   * a soft observation may belong to one request, so that account may still serve. */
-  seen?: { capable: boolean };
+  /** Filled by the clean-alternative scan with the binding of each read it passes
+   * with no capability row: a soft observation may belong to one request, so that
+   * account may still serve while its read is not proven stale (capableAlternative).
+   * A read already proven stale is not reported; none is read again. */
+  seen?: Array<ModelCatalogSelection["binding"]>;
   admissionCauses?: ReadonlySet<AccountPoolCause>;
   pick: (
     excluded: Set<string>,
@@ -104,7 +140,21 @@ export async function selectModelCatalog(args: {
     fallback.sort((a, b) => a.priority - b.priority || a.bound - b.bound).shift();
   let lastBusy: ModelCatalogSelection | undefined;
   let useCredits = args.allowCredits === true && args.account.mode === "pin";
+  // Nothing is selected on a read a newer, different read of that account
+  // proved stale, and no other read is made for it. An unknown generation
+  // proves nothing.
+  const stale = ({ binding }: Pick<CatalogRead, "binding">) =>
+    binding !== undefined && args.capabilities.changed(binding);
+  const fresh = (selection: ModelCatalogSelection): ModelCatalogSelection => {
+    if (stale(selection)) throw catalogChanged();
+    return selection;
+  };
+  // Judged before a reservation exists, so a refusal leaves none behind. The
+  // clean-alternative scan sends nothing: it passes over a stale read and goes
+  // on, so a later clean account still answers it.
   const reserve = (selection: ModelCatalogSelection): boolean => {
+    if (args.unmarkedOnly && stale(selection)) return false;
+    fresh(selection);
     if (!args.reserve || args.reserve(selection)) return true;
     lastBusy = selection;
     return false;
@@ -114,7 +164,7 @@ export async function selectModelCatalog(args: {
   const judge = async (profile: CredentialProfile, read: CatalogRead) => {
     const { catalog } = read;
     const id = profile.profile_id;
-    let { refusal, creditAdmission } = await args.recheck(profile, useCredits);
+    let { refusal, creditAdmission } = await args.recheck(profile, useCredits, read.catalogRead);
     args.signal.throwIfAborted();
     if (
       (creditAdmission && !modelCreditMatchesRoute(creditAdmission, catalog)) ||
@@ -156,7 +206,7 @@ export async function selectModelCatalog(args: {
       if (!candidate) {
         // A busy probe alone did not bar generation when the catalog was healthy.
         const busy = lastBusy && (await rechecked(lastBusy));
-        if (busy) return { ...busy, reason: "marked_fallback" };
+        if (busy) return fresh({ ...busy, reason: "marked_fallback" });
         // Reconsider only spent-window refusals, not failed catalogs or other
         // exclusions. The shared pool still decides eligibility and order.
         if (args.allowCredits && !useCredits) {
@@ -207,9 +257,18 @@ export async function selectModelCatalog(args: {
       // pick and read again after the shared endpoint is proven down.
       for (let candidate = nextFallback(); candidate; candidate = nextFallback()) {
         args.signal.throwIfAborted();
-        if (args.requireBoundFallbackOnOutage && !candidate.selection.binding) continue;
+        if (args.requireBoundFallbackOnOutage && !candidate.selection.binding?.fingerprint)
+          continue;
         const selection = await rechecked(candidate.selection);
-        if (!selection || (selection.binding && !args.capabilities.current(selection.binding)))
+        // Generation and credits keep a bound read only while it is current.
+        // An ordinary catalog read passes over only a proven stale binding.
+        if (
+          !selection ||
+          (selection.binding &&
+            (args.requireBoundFallbackOnOutage || args.allowCredits
+              ? !args.capabilities.current(selection.binding)
+              : args.capabilities.changed(selection.binding)))
+        )
           continue;
         const kept = {
           ...selection,
@@ -220,16 +279,16 @@ export async function selectModelCatalog(args: {
       args.signal.throwIfAborted();
       throw sharedCatalogOutage(outage, refusals, args.admissionCauses);
     }
-    const { catalog, binding } = read;
+    const { catalog, catalogRead, binding } = read;
     const { refusal, creditAdmission } = await judge(profile, read);
-    if (refusal) continue;
+    if (refusal || (args.unmarkedOnly && stale(read))) continue;
     if (args.excludedFingerprint && catalog.accountFingerprint === args.excludedFingerprint)
       continue;
     const listed = args.model === null || catalog.models.some((m) => m.id === args.model);
     if (!listed && args.adapter.inventoryAbsence !== "advisory") {
       const refusal = ControlProblem.parse({
         code: "model_unavailable",
-        message: `The selected account does not advertise the requested model in its catalog as served to ${describeCodexClientVersion(catalog)}`,
+        message: `The selected account does not advertise the requested model in its catalog as served to ${describeCatalogClient(args.adapter.id, catalog)}`,
         retryable: false,
         context: {
           source: args.adapter.id,
@@ -243,7 +302,8 @@ export async function selectModelCatalog(args: {
       refusals.set(profile.profile_id, refusal);
       continue;
     }
-    if (args.account.mode === "pin") return { profile, catalog, creditAdmission, reason: "pinned" };
+    if (args.account.mode === "pin")
+      return fresh({ profile, catalog, catalogRead, binding, creditAdmission, reason: "pinned" });
     const state = args.capabilities.state(args.harnessId, profile.profile_id, args.model);
     const now = Date.now();
     const obsRows = args.observations?.();
@@ -284,6 +344,7 @@ export async function selectModelCatalog(args: {
       const preferred = {
         profile,
         catalog,
+        catalogRead,
         binding,
         creditAdmission,
         reason: "preferred",
@@ -292,7 +353,9 @@ export async function selectModelCatalog(args: {
       continue;
     }
     if (args.unmarkedOnly && (state !== null || yielded || substituted)) {
-      if (state === null && args.seen) args.seen.capable = true;
+      // By its read's binding: a catalog that changes after this is judged when
+      // the report is read (capableAlternative).
+      if (state === null) args.seen?.push(binding);
       continue;
     }
     const marked =
@@ -311,7 +374,14 @@ export async function selectModelCatalog(args: {
           : args.account.preferredProfileId === profile.profile_id
             ? "preferred"
             : "listed";
-    const selected: ModelCatalogSelection = { profile, catalog, binding, creditAdmission, reason };
+    const selected: ModelCatalogSelection = {
+      profile,
+      catalog,
+      catalogRead,
+      binding,
+      creditAdmission,
+      reason,
+    };
     if (listed && !marked) {
       if (reserve(selected)) return selected;
       continue;
@@ -377,14 +447,17 @@ async function readCatalog(
       evidence.honorCatalog(catalog.observedAt);
     const recorded = args.capabilities.observeCatalog(args.harnessId, catalog, generation);
     if (recorded) args.onFingerprint?.(profile.profile_id, catalog.accountFingerprint, generation);
-    const binding =
-      recorded &&
-      (args.requireBoundFallbackOnOutage || args.allowCredits) &&
-      catalog.accountFingerprint &&
-      args.model
+    // Every read that names a model is bound at this read, even with no
+    // fingerprint (Claude names none): a retained fallback whose catalog another
+    // read later changed is refused, and so is a read that finished after a
+    // newer, different one was recorded. A display that names none is not.
+    const binding = args.model
+      ? recorded
         ? args.capabilities.bind(args.harnessId, catalog, args.model)
-        : undefined;
-    return binding ? { catalog, binding } : { catalog };
+        : args.capabilities.bindSuperseded(args.harnessId, catalog, generation, args.model)
+      : undefined;
+    // The adapter's own object stays beside the validated copy (catalogRead).
+    return binding ? { catalog, catalogRead: value, binding } : { catalog, catalogRead: value };
   } catch (error) {
     const parsed = ControlProblem.safeParse(
       error && typeof error === "object" && "problem" in error ? error.problem : null,

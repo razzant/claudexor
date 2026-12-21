@@ -1,6 +1,7 @@
 import type { ModelAdapter } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
 import { ModelOperations, ModelCapabilityLedger } from "@claudexor/daemon";
+import { createClaudeModelAdapter } from "@claudexor/harness-claude";
 import { createCodexModelAdapter } from "@claudexor/harness-codex";
 import type { AccountPoolCause } from "@claudexor/orchestrator";
 import {
@@ -28,7 +29,11 @@ import {
   withImageAccountEvidence,
 } from "./model-account-evidence.js";
 import { modelOperationControlServices } from "./model-operation-control.js";
-import { selectModelCatalog, type ModelCatalogSelection } from "./model-catalog-selection.js";
+import {
+  capableAlternative,
+  selectModelCatalog,
+  type ModelCatalogSelection,
+} from "./model-catalog-selection.js";
 import {
   contentRefusalOutcome,
   historyBoundTo,
@@ -40,7 +45,7 @@ import { modelCreditFor, modelCreditGate } from "./model-credit-admission.js";
 import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { creditApprovalForClient } from "./credit-admission.js";
 import { modelCredentialRead } from "./model-credential-read.js";
-import { modelError } from "./model-service-refusals.js";
+import { catalogChanged, modelError } from "./model-service-refusals.js";
 import {
   otherCleanAccountsAvailable,
   recordModelAttemptEvidence,
@@ -48,12 +53,31 @@ import {
 } from "./model-clean-sibling.js";
 import type { Dependencies, ModelSource } from "./model-service-dependencies.js";
 
+const SOURCE_ON = new Set(["on", "1", "true", "yes"]);
+
+/** The raw model transports a host offers when the caller names none: Codex,
+ * and Claude Code only when the operator turned it on with
+ * `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on`. That source launches the user's own
+ * Claude Code once per model step, and the CLI may repeat its request inside
+ * that launch. It submits no processing preference. */
+export function defaultModelSources(env: NodeJS.ProcessEnv = process.env): ModelSource[] {
+  const sources: ModelSource[] = [
+    { adapter: createCodexModelAdapter(), label: "Codex", credentialHarness: "codex" },
+  ];
+  if (SOURCE_ON.has(env["CLAUDEXOR_CLAUDE_MODEL_SOURCE"]?.trim().toLowerCase() ?? ""))
+    sources.push({
+      adapter: createClaudeModelAdapter(),
+      label: "Claude",
+      credentialHarness: "claude",
+      processingPreferences: [],
+    });
+  return sources;
+}
+
 /** Model transport composition shares account, quota, command, and retention owners
  * with Agents. It never starts an Agent Run or creates another routing ledger. */
 export function createModelServices(deps: Dependencies) {
-  const sources = deps.sources ?? [
-    { adapter: createCodexModelAdapter(), label: "Codex", credentialHarness: "codex" },
-  ];
+  const sources = deps.sources ?? defaultModelSources();
   const registry = deps.registry ?? buildRegistry({ includeFakes: false });
   const config = deps.config ?? (() => loadConfigCached(noProjectRepoRoot()).global);
   const { unusable, observations } = deps;
@@ -62,6 +86,25 @@ export function createModelServices(deps: Dependencies) {
   const readiness = new ModelLoginReadiness(capabilities.credentials);
   const { admitAccount, recheck, pickAccount, quotaEvidence, admissionEvidence } =
     createModelAccountAdmission({ deps, capabilities, config, registry, readiness });
+  /** The picked account's live facts for the caller's selector and, when the
+   * selected read resolved it, for that exact model too: a `default` that is
+   * Opus meets a weekly Opus window. An unresolved selector names no model;
+   * requests, routes and marks keep the caller's selector. */
+  const judgeModel = async (
+    source: ModelSource,
+    admitted: Parameters<typeof recheck>[0],
+    model: string | null,
+    catalogRead: object | undefined,
+    profileId: string,
+    credit: Parameters<typeof recheck>[4],
+  ) => {
+    const asked = await recheck(admitted, model, "text", profileId, credit);
+    const exact =
+      model !== null && catalogRead ? source.adapter.resolvedModel?.(catalogRead, model) : null;
+    if (asked.refusal || !exact || exact === model) return asked;
+    const resolved = await recheck(admitted, exact, "text", profileId, credit);
+    return resolved.refusal ? resolved : asked;
+  };
   const readSignal = (signal?: AbortSignal) =>
     signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
   const getSource = (id: string): ModelSource => {
@@ -85,7 +128,7 @@ export function createModelServices(deps: Dependencies) {
       reserve?: Parameters<typeof selectModelCatalog>[0]["reserve"];
       correlatedRetry?: boolean;
       unmarkedOnly?: boolean;
-      seen?: { capable: boolean };
+      seen?: Array<ModelCatalogSelection["binding"]>;
       poolEvents?: ModelRoutingEvidence["poolEvents"];
       boundHistory?: (profileId: string, fingerprint: string | null) => boolean;
       /** Per-request credit consent; absent keeps every ordinary refusal. */
@@ -116,8 +159,15 @@ export function createModelServices(deps: Dependencies) {
         onFingerprint: (profileId, fp, generation) =>
           observations.noteFingerprint(source.credentialHarness, profileId, fp, generation),
         allowCredits: creditFor !== undefined,
-        recheck: (profile, useCredits) =>
-          recheck(admitted, model, "text", profile.profile_id, useCredits ? creditFor : undefined),
+        recheck: (profile, useCredits, catalogRead) =>
+          judgeModel(
+            source,
+            admitted,
+            model,
+            catalogRead,
+            profile.profile_id,
+            useCredits ? creditFor : undefined,
+          ),
         ...options,
         admissionCauses,
         pick: (excluded, catalogRefusals, useCredits) =>
@@ -221,16 +271,13 @@ export function createModelServices(deps: Dependencies) {
       const binding = reserved ?? bindingOf(selected);
       try {
         signal.throwIfAborted();
-        if (capabilities.changed(binding))
-          throw modelError(
-            "auth_changed",
-            "The selected account changed after catalog discovery; try a new operation.",
-          );
+        if (capabilities.changed(binding)) throw catalogChanged();
       } catch (error) {
         if (reserved) capabilities.release(reserved, operationId, false);
         throw error;
       }
-      const { profile, catalog, catalogOutage, admitted, creditAdmission, creditFor } = selected;
+      const { profile, catalog, catalogRead, catalogOutage, admitted, creditAdmission, creditFor } =
+        selected;
       let contentRefused = false;
       const release = () => capabilities.release(binding, operationId, !contentRefused);
       signal.addEventListener("abort", release, { once: true });
@@ -245,10 +292,11 @@ export function createModelServices(deps: Dependencies) {
           catalog,
           credentialChanged: () => capabilities.changed(binding),
           judge: () =>
-            recheck(
+            judgeModel(
+              source,
               admitted,
               request.model,
-              "text",
+              catalogRead,
               profile.profile_id,
               // This send cannot turn into a paid selection during preparation.
               creditAdmission ? creditFor : undefined,
@@ -272,11 +320,21 @@ export function createModelServices(deps: Dependencies) {
                 ...context,
                 signal: readSignal(context.signal),
                 catalog,
+                ...(catalogRead ? { catalogRead } : {}),
                 onContentRefusal: () => {
                   contentRefused = true;
                   context.onContentRefusal?.();
                 },
                 onCreditDepletion: (at) => creditDepletion?.(at),
+                onRateLimits: (events) => {
+                  try {
+                    evidence.rateLimits(events);
+                  } catch (error) {
+                    deps.warn?.(
+                      `Model quota evidence was not recorded: ${redactSecrets(String(error))}`,
+                    );
+                  }
+                },
                 onDispatch: async (route) => {
                   const bound = bindModelCreditDepletion(profile, route, deps);
                   await context.onDispatch(route);
@@ -284,7 +342,8 @@ export function createModelServices(deps: Dependencies) {
                   dispatched = true;
                 },
               });
-              const result = withModelMismatch(served, input.model);
+              const stated = source.adapter.statesModelMismatch === true;
+              const result = withModelMismatch(served, input.model, stated);
               const refusal = dispatched && contentRefusalOutcome(result, contentRefused, routing);
               if (refusal) {
                 contentRefused = true;
@@ -298,6 +357,7 @@ export function createModelServices(deps: Dependencies) {
                 result,
                 observations,
                 obsBinding,
+                statedModelMismatch: stated && capabilities.current(binding),
                 evidence,
                 warn: deps.warn,
               });
@@ -313,6 +373,7 @@ export function createModelServices(deps: Dependencies) {
                   observationBinding: obsBinding,
                   routing,
                   dispatched,
+                  statedModelMismatch: stated,
                   otherCleanAccounts: () =>
                     otherCleanAccountsAvailable({
                       harnessId: source.credentialHarness,
@@ -332,7 +393,7 @@ export function createModelServices(deps: Dependencies) {
                     // A fallback may reach generation using its already-read catalog.
                     // A later refusal cannot justify another sweep of the failed endpoint.
                     if (catalogOutage) return { clean: false, capable: false };
-                    const seen = { capable: false };
+                    const seen: Array<ModelCatalogSelection["binding"]> = [];
                     try {
                       await resolve(source, { mode: "auto" }, input.model, signal, {
                         reuseCatalog: true,
@@ -343,7 +404,7 @@ export function createModelServices(deps: Dependencies) {
                       });
                       return { clean: true, capable: true };
                     } catch {
-                      return { clean: false, capable: seen.capable };
+                      return { clean: false, capable: capableAlternative(capabilities, seen) };
                     }
                   },
                 });
@@ -375,13 +436,18 @@ export function createModelServices(deps: Dependencies) {
     loginReadiness: readiness,
     routes: {
       modelSources: async (view?: "accounts") => ({
-        sources: sources.map(({ adapter, label, credentialHarness }) => ({
+        sources: sources.map(({ adapter, label, credentialHarness, processingPreferences }) => ({
           id: adapter.id,
           label,
           credentialHarness,
           ...(view === "accounts"
             ? {
-                processingPreferences: ["standard", "fast", "ultrafast", "economy"],
+                processingPreferences: processingPreferences ?? [
+                  "standard",
+                  "fast",
+                  "ultrafast",
+                  "economy",
+                ],
                 accountCatalog: true,
                 // Structural declaration from the adapter; absent means no image operations.
                 ...(adapter.image ? { imageGeneration: adapter.image.capability } : {}),

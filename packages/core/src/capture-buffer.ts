@@ -14,31 +14,36 @@ export class CaptureOutputExceeded extends Error {
   }
 }
 
-/** Owns all exact-capture buffers; an overflow releases both streams at once. */
+/** Owns all exact-capture buffers. An overflow refuses the chunk before it is
+ * held and leaves the in-budget bytes to the owner, which releases both
+ * streams at once (`clear`), after keeping what it reports as evidence. */
 export class CaptureBuffers {
   private chunks: Record<Stream, Buffer[]> = { stdout: [], stderr: [] };
-  private bytes = 0;
+  private byteCount = 0;
   constructor(private readonly budget = CAPTURE_BUFFER_BUDGET_BYTES) {}
   get bufferedBytes(): number {
-    return this.bytes;
+    return this.byteCount;
   }
 
   append(stream: Stream, chunk: Buffer): void {
-    if (chunk.length > this.budget - this.bytes) {
-      this.clear();
+    if (chunk.length > this.budget - this.byteCount)
       throw new CaptureOutputExceeded(stream, this.budget);
-    }
-    this.bytes += chunk.length;
+    this.byteCount += chunk.length;
     this.chunks[stream].push(chunk);
   }
 
+  /** The stream's exact bytes, in one copy. */
+  bytes(stream: Stream): Buffer {
+    return Buffer.concat(this.chunks[stream]);
+  }
+
   text(stream: Stream): string {
-    return Buffer.concat(this.chunks[stream]).toString("utf8");
+    return this.bytes(stream).toString("utf8");
   }
 
   clear(): void {
     this.chunks.stdout.length = this.chunks.stderr.length = 0;
-    this.bytes = 0;
+    this.byteCount = 0;
   }
 }
 

@@ -4,6 +4,7 @@ import { nowIso, redactSecrets } from "@claudexor/util";
 import { canonicalIsolationLocator } from "@claudexor/core";
 import { namespacedSecretRefBase } from "@claudexor/secrets";
 import { claudeNativeEnv, resolveClaudeBin, type ClaudeProfileRuntimeDeps } from "./index.js";
+import { selectorFreeEnv } from "./native-home.js";
 
 /**
  * Canonicalize a profile's isolation locator (INV-135): absolute, trailing
@@ -111,8 +112,12 @@ export async function probeClaudeCredentialProfile(
   try {
     if (profile.credential_kind === "config_dir_login") {
       const dir = canonicalProfileConfigDir(profile.isolation_locator ?? "");
+      // Readiness is the login in this dir, not whatever the daemon inherited:
+      // a selector (ANTHROPIC_PROFILE, a custom header, an OAuth refresh token)
+      // would answer for another credential or route. The run path above keeps
+      // the selectors its spec carries and re-proves the login at dispatch.
       const probe = await runtime.probeAuthStatus(resolveClaudeBin(), {
-        env: claudeNativeEnv(undefined, dir),
+        env: selectorFreeEnv(claudeNativeEnv(undefined, dir)),
         configDir: dir,
         abortSignal,
       });

@@ -1468,11 +1468,14 @@ prompt. The Antigravity entry of the
 deployment order.
 Claude's native `auth status` probe keeps that distinction under transient
 child-process or Keychain transport failure: concurrent reads of one exact
-`(binary, config-dir)` store share one bounded probe, a retry stays inside the
+store with matching launcher, program, provider selectors and working directory
+share one bounded probe, a retry stays inside the
 original ten-second budget, and a positive result may be reused only as a
-typed, process-local stale observation for at most one minute. Daemon-observed
-login, profile, or secret mutations clear that observation (including
-an in-flight probe); an external vendor login/logout may remain visible for the
+typed, process-local stale observation for at most one minute. A change to a
+Claude login profile clears its store's observation and pending probes. Other
+profiles and secrets leave them alone. A global invalidation (login lifecycle,
+settings change or unknown store) clears all. An external vendor login/logout
+may remain visible for the
 bounded grace window. Stale evidence is never reported as a fresh passed login
 and does not alter profile selection or paid-route policy: an already explicit
 pin or durable thread binding may keep its exact config-dir route alive for
@@ -2318,8 +2321,11 @@ time; contacts covering different boundaries stay separate until one actual
 contact covers both, because combining their maxima would fabricate a recovery
 that never happened. The bounded
 collection counts retained contacts, not only account keys. Only an observed
-model heals a model-scoped refusal; the request does not prove which model was
-served. Credential mutation windows still make observations ineligible while the
+model heals a model-scoped refusal by default; the request does not prove which
+model was served. A completed Claude model operation with usage and an explicit
+adapter match under its still-current catalog can also heal a refusal for the
+requested selector. The same dispatch and observation time cover both identities.
+Credential mutation windows still make observations ineligible while the
 vendor may be changing the store. External native changes not observed by that
 lifecycle remain a limitation until a covering vendor observation or expiry; this
 is not a token-change detector.
@@ -3752,8 +3758,11 @@ Claude's producer is the prompt-free `initialize` handshake of the installed
 `claude` binary (`harness-claude/src/model-probe.ts`): one stdin frame, the
 picker rows of the `control_response` (`value`, `displayName`, `resolvedModel`),
 exit on EOF, never `--model` (the CLI echoes it as a row), `--setting-sources ""`
-and `--strict-mcp-config` (no hooks or settings echo), model-override env
-scrubbed. Scopes (owner decision 2026-09-24): a `config_dir_login` profile is
+and `--strict-mcp-config` (no hooks or settings echo). The raw-model source
+removes every `ANTHROPIC_*`, `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_OAUTH_*`
+variable; Agent discovery scopes now drop those selectors too, except a credential
+scope's own key. Agent doctor/readiness (config-dir) ignores inherited selectors,
+while an Agent run keeps its own and re-proves the login at start. Scopes (owner decision 2026-09-24): a `config_dir_login` profile is
 probed under its own config dir and keychain bridge, an `api_key`/`oauth_token`
 profile with its own credential in its runs' env var under a scratch HOME (cache
 keyed by profile id, never a secret), so the account view carries the account's
@@ -3785,7 +3794,8 @@ schedule. After a change the daemon does not observe (BACKLOG W-f, a vendor
 logout), `models()` keeps the previous rows until its first call past the hour, an
 observed invalidation, a changed binary or a daemon restart; its `fresh` bypass
 serves only a direct adapter caller, since no daemon models route accepts it and
-no production read passes it. The account view adds a retained observation of its
+no Agent read passes it (the raw Claude Code catalog below probes separately).
+The account view adds a retained observation of its
 own with no expiry (`accountObservations`): it keeps those rows past the hour until
 an observed invalidation, harness maintenance, an explicit Accounts refresh
 (`snapshot=true`), a changed profile row or a restart discards it, and a refresh
@@ -3797,6 +3807,113 @@ that binary. Two stated bounds: the memo is one slot (a patched run alternating
 with host-keyed callers re-reads `--help`, one bounded spawn per alternation),
 and a relative patch PATH entry resolves as the daemon sees it, so a binary
 reachable only through a project-relative entry falls back to the snapshot ladder.
+
+The opt-in Claude Code raw-model source (`CLAUDEXOR_CLAUDE_MODEL_SOURCE`,
+`harness-claude/src/model.ts`) is the one exception to a single provider
+generation (INV-014). An operation is bounded by one launch of the user's
+unmodified `claude` binary, and only that CLI may retry, continue an interrupted
+reply or correct structured output inside the launch. Claudexor never launches
+it again, retries generation, switches the model, compacts or runs the caller's
+tools. The source is off by default and offers no processing preferences. It
+admits only a `config_dir_login` profile, the managed claude.ai sign-in made
+with Claudexor's own login commands. The adapter refuses an `api_key` or
+`oauth_token` profile as `auth_required` before any probe or launch, but the
+daemon filters those profiles earlier (`model-account-admission.ts`): a pin
+surfaces `model_account_unavailable` and Auto excludes them. The model path reads,
+injects and forwards no token and removes every inherited `ANTHROPIC_*`,
+`CLAUDE_CODE_USE_*` or `CLAUDE_CODE_OAUTH_*` variable (any case), so no key,
+profile, endpoint, cloud route or model override can stand in for that sign-in.
+The daemon's Claude quota refresher is a separate reader and still reads each
+config dir's OAuth token transiently (see Design constraints). Right before the
+launch `claude auth status` runs again with the same launcher, working directory
+and environment as inference. An observed program change invalidates that
+proof through the dispatch write. A logout or
+a login other than claude.ai stops it as `auth_required`, an unreadable or only
+cached verdict as retryable `credential_probe_failed`, and an `apiProvider`
+other than `firstParty` as `credential_source_unconfirmed`, all before dispatch.
+A launch whose `init` reports an `apiKeySource` other than `none` has its reply
+withheld under that code.
+
+Each step launches `claude -p` once with stream-json input and output,
+`--tools ""`, `--strict-mcp-config`, `--setting-sources ""`,
+`--disable-slash-commands`, `--no-session-persistence` and `--max-turns 1` (two
+for a structured reply, which adds a fixed `--json-schema`), with compaction,
+model fallback and auto-memory turned off through the CLI's own environment
+settings (the stream, not the setting, decides whether they held), in one stable
+empty directory under the native state root. The system prompt (transport rules, the
+caller's functions and leading instructions) is written to a mode-0600 file in
+a per-call directory there and deleted after the launch. It is a transient
+on-disk copy of caller content outside the model request resource; a crashed
+daemon's leftovers are removed at the next start once their owning process is
+gone (`reclaimClaudeModelScratch`). History is stateless (no `--resume`): one
+user frame holds each canonical record as one JSON line (U+0085, U+2028 and
+U+2029 escaped) and each image as a base64 `image` block right after its own
+part, and with unchanged rules and functions the prompt prefix stays identical
+as history grows. The CLI, not Claudexor, places the prompt-cache breakpoints.
+On stock CLI 2.1.353 against a loopback provider the two system-prompt
+breakpoints matched across launches and the history breakpoint moved beyond the
+common prefix. No real cache hit or subscription usage has been measured, and
+`cacheKey` is accepted and not applied. The CLI can also declare a reserved
+`DeferredToolPlaceholder` beside `StructuredOutput` without listing it in
+`init`; it counts as a tool violation only if it runs.
+
+This source checks login and runs a prompt-free `initialize` under the profile's
+config dir. It uses no stored picker result or in-flight Agent probe. Concurrent
+source reads can share one capture for the same profile, known credential
+generation and observed program version. Each caller gets its own catalog and
+the selector resolutions from that read. Their digest participates in the
+internal catalog binding even if all public rows stay the same. The catalog carries
+`provenance: "claude_cli_initialize"` and the capture's start
+as `observedAt`. Only `live` picker rows count; hint-only rows answer a
+retryable `catalog_unavailable` and a logout `auth_required`. Entries state no
+context window, output limit or input modality and list the installed CLI's
+`--effort` ladder, unverified for the account. A row shows that the picker lists
+the model for this login, not entitlement or a successful generation, so
+`inventoryAbsence` is advisory: an explicit model the picker omits is still sent
+unchanged, after accounts that list it. Through dispatch, quota checks include
+the model the selected picker resolved, so `default` can meet an Opus window.
+The native rate-limit reader reports measurements and refusals to the same
+credential binding even if no terminal follows. Windows are dated as their lines
+arrive on stdout. Within one launch, each refused scope keeps its latest reset.
+A terminal quota refusal is
+`subscription_window_exhausted`, with the reported reset, scope and constraints
+when available. `quotaWindows` preserves simultaneous scopes and resets; the
+longest reported wait heads the problem. An organization disabling subscription
+access or a required verification can refuse the login for every model as an
+`entitlementDenial`.
+
+A text reply is the text of one provider response, the last attempt when the CLI
+retried the request (`api_retry`), and `result` must equal that text or its last
+block. Responses are never joined: after a cut the CLI asks the model to resume
+(an `isSynthetic` user turn), and the next response may continue or start over
+without the stream showing which. That reply is withheld as `incomplete` with no
+message or tool call, although the cut and resumed requests may already have
+used quota. Two responses on any other boundary, any other `result`, an
+unreadable line or a second result are withheld the same way. A text reply
+completes only on `end_turn` or `stop_sequence`. A structured reply (functions
+offered and `toolChoice` not `none`) is read only from the CLI's native
+structured-output carrier, whose fixed schema does not enforce each function's
+own parameters: the adapter checks the top-level shape, declared function names,
+object arguments and required properties, derives deterministic call ids and
+refuses `strict: true` on an offered function as `unsupported_parameter`. It
+completes on `tool_use`, `end_turn` or `stop_sequence` and is withheld without
+one of them. A compaction boundary makes the answer incomplete; a subsequent
+typed failure takes precedence over `context_overflow`. `usage` is the
+CLI's top-level count, with input, cache-read and cache-write tokens summed
+into `input_tokens`. It can span several requests and omit auxiliary work
+listed only in `modelUsage`. Cost provenance states the responses,
+retries and resume turns the CLI reported (a request it repeated without
+reporting is not counted), the last response's input and distinct responding
+models when they differ. `total_cost_usd` is an estimated valuation only if all
+reported `modelUsage` rows give `costBasis: list`. Cash is unknown. A launch that
+never started is `transport_not_delivered` with no generation; an API error or a
+missing result after any output is `incomplete` with generation `started`, never
+retryable. A failed retry without output, a truncated capture or conflicting
+results cannot establish that no generation started. Remote URLs,
+non-`auto` detail, files, other part types and images outside the CLI's declared
+types and limits are typed `unsupported_input`, never stripped;
+`processingPreference`, `maxOutputTokens`, `temperature` and `serviceTier` are
+refused as `unsupported_parameter`.
 
 Codex's account rows and per-model effort come from one `model/list` read of the
 installed CLI (`harness-codex/src/effort-probe.ts`): a prompt-free `app-server`
@@ -3825,8 +3942,10 @@ account view's retained observation keeps those rows past the ten minutes on the
 terms stated above for Claude, and a refresh inside them retains the adapter's
 still-cached rows again.
 
-The engine also accepts one raw model generation independently of Agent Runs.
-`ModelAdapter` in core and the model-operation schemas define caller-owned
+The engine also accepts a raw model step independently of Agent Runs. It
+dispatches at most once (INV-014): one provider generation or, for the opt-in
+Claude Code source above, one launch of the user's CLI. `ModelAdapter` in core
+and the model-operation schemas define caller-owned
 messages, function tools, tool choice, generation options, account selection,
 native continuation and the observed result. The caller keeps its system prompt,
 conversation, tool execution and cognitive loop; no Run, Thread, plan, workspace,
@@ -3917,8 +4036,14 @@ exclusions: a change about another
 account neither restarts the selection nor re-reads a catalog, and an account
 whose read failed is not tried again. A pool refusal reports the causes of its
 own decision, so an account blocked now reports that block rather than an
-earlier refusal of the same selection. Each consumer then performs its own
-bind/reserve/changed and release.
+earlier refusal of the same selection. Model-constrained reads bind to the
+catalog revision at selection, including GET admission and alternative-account
+checks. A newer, different read of the same account can make the binding stale;
+a selection cannot return on a proven stale binding. Identical reads can share
+the revision, and unknown generations do not prove a change. A display that
+names no model needs no such binding. Generation also reserves and releases its
+own slot. An observed Claude CLI replacement voids a selected Claude catalog
+before inference, even if the picker read has already completed.
 The public catalog GET may reuse a dated positive login probe. It reads the catalog
 physically and cancels on HTTP disconnect. Accounts retains its display observation
 until invalidation. Refresh checks the login physically, and the first catalog read
@@ -3945,8 +4070,11 @@ of this operation: concurrent probes can sum above the elapsed `totalMs`, and a
 wait that joined a shared read measures only its remaining part. `catalogRead`
 covers the adapter read; its nested `catalogTransport` measures the vendor
 fetch/body wait, including a shared read. `loginProbe` counts physical login
-probes this operation launched or joined; `loginReady` counts readiness reused
-without a probe. Steps overlap and must not be summed.
+probes this operation launched or joined directly. A login probe inside a
+shared Claude catalog read contributes to `loginProbe` only for the operation
+that initiated the read. Joiners measure their wait in `catalogRead`.
+`loginReady` counts readiness reused without a probe. Steps overlap and must
+not be summed.
 Process `eventLoopActiveMs`/`eventLoopIdleMs` use the same utilization source as
 loop-facts; `childLaunches`/`childLaunchMs` measure launches including synchronous
 leader identity capture. These process deltas include other concurrent work
@@ -3982,7 +4110,8 @@ defines the qualifying failures, correlation, mark settlement, episode start
 (`modelMarks[].since`) and remaining alternatives. An explicit
 [content refusal](MODEL_CAPABILITY_ROUTING.md#content-refusals) ends the request
 without changing account evidence or granting a retry. Each operation still
-dispatches at most once.
+dispatches at most once (INV-014); the Claude Code source counts one CLI launch,
+inside which the CLI may repeat requests.
 
 The process-local capability ledger has a four-hour TTL
 (`MODEL_CAPABILITY_TTL_MS`). Expiry admits one concurrent probe. Service clears
@@ -4015,8 +4144,9 @@ the same SQL daemon with a mocked adapter covers unrecognized refusals (service
 elsewhere confirms a mark, a second refusal marks nothing, every excluded failure
 class leaves ordering unchanged) and the soft-before-mark fallback order.
 
-Its single inference POST follows a committed dispatch receipt and a completed
-`flushed()` barrier. A barrier failure or cancellation while the adapter still
+The Codex transport's single inference POST, like the Claude Code launch,
+follows a committed dispatch receipt and a completed `flushed()` barrier. A
+barrier failure or cancellation while the adapter still
 waits inside that callback sends nothing and keeps `not_started` with the attempt
 stamp and route; once the callback returns, an uncertain outcome stays unknown.
 The JSON body is compressed before that receipt (zstd level 3,
@@ -4076,14 +4206,16 @@ the model's token capacity. Responses SSE is translated structurally, including
 image blocks, original tool IDs and complete native output items. Unknown
 model/window/usage/cash stays unknown; `maxOutputTokens` and `temperature` are
 explicit unsupported options, not silently dropped, and CLI compaction percentages
-do not reduce catalog capacity. Other installed harnesses remain Agent
-capabilities, not raw model sources.
+do not reduce catalog capacity. Outside Codex and the opt-in Claude Code
+source, installed harnesses expose only Agent capabilities.
 
 Catalog `inputModalities` is declared metadata (the `ModelCatalogEntry` field
 states its semantics), not an admission gate: a text-only list or a missing model
 row never stops a request on modality grounds. User and tool image blocks and
 replayable native continuations are serialized and sent exactly as for any model, and the
-provider's own answer decides. The declaration does not prove that a given image
+provider's own answer decides; the Claude Code transport also refuses what it cannot
+carry (files, PDFs, remote image URLs and over-limit images) as `unsupported_input`
+before dispatch. The declaration does not prove that a given image
 reached or was understood by the model.
 
 The optional top-level `nativeContinuation` carries live transport state in the
@@ -4162,7 +4294,11 @@ the optional private `failureEvidence` in `ModelCallResult` holds every byte
 returned to the reader, encoded reversibly, plus the original exception, causes
 and aggregate members. SSE, non-success inference HTTP bodies and post-dispatch
 fetch errors share one capture owner. An absent response contributes zero body
-bytes. `bodyComplete` means observed reader EOF, independently of provider
+bytes. For the Claude Code source the reader is the launch's stdout capture: the
+exact stream-json bytes, including a reply Claudexor withheld, with stage
+`claude_cli_stdout` (`claude_cli_launch` when the CLI never started); stderr
+appears only as a redacted tail of at most 500 characters in the problem
+context. `bodyComplete` means observed reader EOF, independently of provider
 terminal framing; an unreceived suffix is never claimed captured. Successful
 completed results carry no duplicate wire. The evidence follows the existing
 result resource, GET, ACK and expiry; only compact structural diagnostics enter
@@ -4201,7 +4337,9 @@ candidate, while a pin refuses with that same typed refusal. A failed quota
 observation feeds the pool's existing quota owner, with no second retry planner
 or account store. Cooldown evidence is written only when the vendor named a reset
 time or retry delay; a refusal carrying neither creates no cooldown rather than a
-block until an invented time. Pool refusal is projected
+block until an invented time. The exception is a refusing Claude Code window,
+which records the undated cooldown a native Claude session records, scoped to
+the models that window binds. Pool refusal is projected
 from typed per-account causes: an all-quota pool is
 `subscription_window_exhausted`, an all-authentication pool is `auth_required`,
 and a mixed, unknown, empty or disabled pool stays unavailable with compact
@@ -4238,9 +4376,13 @@ version could open it, and it reports such operations as not found.
 A terminal response may disclose a model other than the requested one, with no
 error and nothing in the account's quota. The result then carries the optional
 `modelMismatch` fact (`requested`, `observed`), set only for a completed or
-incomplete response whose known observed model differs by exact id; outcome,
-message, usage and custody are unchanged, and the engine neither retries nor
-discards the generation. Accepting it or creating another operation is the
+incomplete response whose known observed model differs by exact id, or by the
+adapter's own verdict. Claude Code reports the final provider response's model
+and resolves aliases through the catalog that selected the account. A context
+suffix such as `[1m]` is ignored; a dated id can match an undated one, but two
+different dates cannot match. The adapter returns `null` on a match and omits
+the field when it cannot tell. Outcome, message, usage and custody are unchanged, and the engine
+neither retries nor discards the generation. Accepting it or creating another operation is the
 caller's choice. The same composition point records a
 `ModelSubstitutionObservation` in the daemon's in-memory
 `AccountObservationLedger`: bounded (64 rows per kind), newest-wins per verified
@@ -4262,8 +4404,9 @@ Runs do not pass substitutions.
 
 Catalog `provenance: "provider_http"` means the adapter read and validated a
 successful upstream HTTP catalog response at `observedAt`; reuse keeps that time.
-Other provenance values, including historical diagnostic strings, certify no
-provider contact. The control API forwards these adapter-owned fields without
+Other provenance values, including `claude_cli_initialize` (a local capture of
+the installed Claude CLI's model picker) and historical diagnostic strings,
+certify no provider contact. The control API forwards these adapter-owned fields without
 turning loopback reachability into upstream evidence, and catalog failure returns
 the typed problem, never a refreshed timestamp on an earlier catalog.
 

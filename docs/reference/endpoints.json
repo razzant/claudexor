@@ -710,7 +710,7 @@
       "path": "/v2/model-operations",
       "mutating": true,
       "applicability": "global",
-      "summary": "Accept one idempotent model generation without an agent run.",
+      "summary": "Accept one idempotent model generation or Claude Code launch without an agent run.",
       "auth": "loopback_bearer",
       "request_schema": "ControlModelOperationCreateRequest",
       "parameters": [

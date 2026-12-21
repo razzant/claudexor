@@ -20,16 +20,24 @@
  * generation, but the binding's last-served facts stay. The Cursor status cache
  * and the Claude model picker cache are dropped with the Claude auth-status LKG;
  * all three are this process's caches, so a change another process makes
- * (the direct profile login above) is not observed here.
+ * (the direct profile login above) is not observed here. The auth-status half
+ * is per login store: a Claude profile's change ends only its own store's reads
+ * and grace, a secret or another harness's row none, and a change without a
+ * known store (a login lifecycle, settings) every store's.
  * The Codex model and effort catalog goes with them, under the same limit.
  */
 import { loadConfig } from "@claudexor/config";
 import { invalidateDoctorCache } from "@claudexor/core";
-import { clearClaudeAuthStatusCache, clearClaudeModelProbeCache } from "@claudexor/harness-claude";
+import {
+  canonicalProfileConfigDir,
+  clearClaudeAuthStatusCache,
+  clearClaudeModelProbeCache,
+} from "@claudexor/harness-claude";
 import { clearCodexEffortCache } from "@claudexor/harness-codex";
 import { clearCursorStatusCache } from "@claudexor/harness-cursor";
 import type { AccountEvidence, QuotaRegistry } from "@claudexor/daemon";
 import type { AuthReadinessService } from "@claudexor/gateway";
+import type { CredentialProfile } from "@claudexor/schema";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { locatorIsDefaultNativeStore } from "./accounts-unified-migration.js";
 import { forgetClaudeOauthRejections } from "./claude-oauth-usage.js";
@@ -38,10 +46,38 @@ import { invalidateStatusProjections } from "./status-projection-cache.js";
 import type { CredentialStateChangeCallback } from "./setup-credential-window.js";
 
 /** The credential a control-API mutation touched: one registered profile
- * (`keepsBinding`: its kind, locator, secret name and creation are unchanged),
- * or a secret name whose subjects are resolved through the registry. */
+ * (`keepsBinding`: its kind, locator, secret name and creation are unchanged;
+ * `removedRow`: the row a removal already took out of the registry), or a
+ * secret name whose subjects are resolved through the registry. */
 export type CredentialMutationSubject =
-  { harnessId: string; profileId: string; keepsBinding?: boolean } | { secretName: string };
+  | {
+      harnessId: string;
+      profileId: string;
+      keepsBinding?: boolean;
+      removedRow?: CredentialProfile;
+    }
+  | { secretName: string };
+
+/** The login store a mutation changed, as `claude auth status` reads it: a
+ * Claude profile's config dir; null when no such read sees the change (a secret
+ * never enters one, nor another harness's or a key or token row); undefined,
+ * every store, when no subject or an unresolvable one (fail-open). */
+function claudeLoginStore(subject?: CredentialMutationSubject): string | null | undefined {
+  if (!subject) return undefined;
+  if (!("harnessId" in subject) || subject.harnessId !== "claude") return null;
+  const { profileId, removedRow } = subject;
+  try {
+    const row =
+      removedRow ??
+      loadConfig(noProjectRepoRoot()).global.credential_profiles.find(
+        (profile) => profile.harness_id === "claude" && profile.profile_id === profileId,
+      );
+    if (row && row.credential_kind !== "config_dir_login") return null;
+    return row?.isolation_locator ? canonicalProfileConfigDir(row.isolation_locator) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function bustCredentialStatusCaches(
   quotaRegistry: () => QuotaRegistry,
@@ -49,9 +85,11 @@ export function bustCredentialStatusCaches(
   subject?: CredentialMutationSubject,
 ): void {
   // Auth-status keeps a short process-local LKG only to survive a transient
-  // probe transport error. Any explicit credential mutation must invalidate it
-  // before status/probe consumers can observe the changed store.
-  clearClaudeAuthStatusCache();
+  // probe transport error. An explicit credential mutation invalidates it, and
+  // ends the in-flight reads, of the store it changed before status/probe
+  // consumers can observe that store; other stores' reads keep running.
+  const loginStore = claudeLoginStore(subject);
+  if (loginStore !== null) clearClaudeAuthStatusCache(loginStore);
   // The Claude picker is cached per profile scope, whose key a login, logout or
   // new secret keeps while changing the account behind it (#572).
   clearClaudeModelProbeCache();

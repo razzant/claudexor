@@ -6,6 +6,13 @@ export function modelError(code: string, message: string, status = 409): Error {
   return Object.assign(new Error(message), { code, status, retryable: false });
 }
 
+/** A selected read the account's newer catalog or credential proved stale. */
+export const catalogChanged = () =>
+  modelError(
+    "auth_changed",
+    "The selected account changed after catalog discovery; try a new operation.",
+  );
+
 /** A refusal's own typed problem, or one stating its code and message. */
 export const refusalProblem = (error: Error & { code?: string; problem?: unknown }) =>
   ControlProblem.safeParse(error.problem).data ??

@@ -1,14 +1,20 @@
-import { observeHarnessProgram, sharedLaunch } from "@claudexor/core";
+import { createHmac, randomBytes } from "node:crypto";
+import { observeHarnessProgram } from "@claudexor/core";
 import { CLAUDE_PROGRAM } from "./program.js";
 import type { CaptureResult } from "@claudexor/core";
 import type { AuthSourceReadiness, HarnessEvent } from "@claudexor/schema";
 import {
+  ReadInvalidated,
+  SharedRead,
+  composeSpawnEnv,
   credentialMutationWindowOpen,
   isExecutableFormatError,
   labelStreams,
+  normalizeThroughExistingAncestor,
   runCapture,
 } from "@claudexor/core";
 import { nowIso, redactSecrets } from "@claudexor/util";
+import { CLAUDE_PROVIDER_SELECTOR, selectorFreeEnv } from "./native-home.js";
 
 /**
  * Native-session probe with a distinct PROBE-FAILURE state (same contract as
@@ -21,6 +27,9 @@ export interface ClaudeAuthStatusProbe {
   authed: boolean;
   authMethod: string | null;
   probeError: string | null;
+  /** The API provider the verdict names (`firstParty` for Anthropic's own
+   * API); absent when the CLI does not report one. */
+  apiProvider?: string;
   /** True only when the result came from the bounded LKG grace window. */
   stale?: boolean;
   /** Age of the LKG auth verdict in milliseconds, when `stale` is true. */
@@ -45,6 +54,9 @@ const CLAUDE_AUTH_STATUS_RETRY_DELAY_MS = 50;
 interface ClaudeAuthStatusCoordinatorOptions {
   env: Record<string, string | null | undefined>;
   configDir: string;
+  /** Where the child runs and a relative binary resolves: a model step's own
+   * launch directory. Absent, the daemon's. Reads in different ones never share. */
+  cwd?: string;
   abortSignal?: AbortSignal;
   runCapture?: typeof runCapture;
 }
@@ -123,6 +135,7 @@ export function staleClaudeAuthStatusEvent(sessionId: string, ageMs?: number): H
 }
 
 interface CachedAuthStatus {
+  configDir: string;
   result: ClaudeAuthStatusProbe;
   checkedAt: number;
 }
@@ -133,26 +146,54 @@ interface ProbeAttempt {
   detail: string;
 }
 
-let generation = 0;
+/** A pending program lookup has not yet joined SharedRead. A store change
+ * drops its ticket, and completion releases it even on a failed lookup. */
+const resolving = new Set<{ configDir: string }>();
 const cache = new Map<string, CachedAuthStatus>();
-interface PendingProbe {
-  promise: Promise<ClaudeAuthStatusProbe>;
-  controller: AbortController;
-}
-const pending = new Map<string, PendingProbe>();
+/** In-flight child per exact (store, program, selectors, cwd): raw I/O only. It
+ * ends when its last waiter leaves or on invalidation; nothing outlives it. */
+const reads = new SharedRead<ClaudeAuthStatusProbe>();
+/** Keys the selector digest: process-local, never stored or logged. */
+const selectorDigestKey = randomBytes(32);
 
-/** Test seam for isolating the process-local cache between focused cases. */
-export function clearClaudeAuthStatusCache(): void {
-  generation += 1;
-  cache.clear();
-  // An explicit credential mutation must also stop an in-flight probe from
-  // repopulating the just-invalidated LKG with a pre-mutation verdict.
-  for (const { controller } of pending.values()) controller.abort("credential state changed");
-  pending.clear();
+/**
+ * An explicit credential mutation drops the last-known-good verdicts of the
+ * login store it touched (`configDir`, compared as the filesystem resolves it;
+ * every store without one) and ends that store's in-flight probes, so none
+ * repopulates the grace with a pre-mutation verdict. Other stores keep theirs.
+ */
+export function clearClaudeAuthStatusCache(configDir?: string): void {
+  if (configDir === undefined) {
+    resolving.clear();
+    cache.clear();
+    reads.invalidate();
+    return;
+  }
+  const target = normalizeThroughExistingAncestor(configDir);
+  const sameDir = (dir: string) => normalizeThroughExistingAncestor(dir) === target;
+  for (const ticket of resolving) if (sameDir(ticket.configDir)) resolving.delete(ticket);
+  for (const [key, entry] of cache) if (sameDir(entry.configDir)) cache.delete(key);
+  reads.invalidate(sameDir);
 }
 
-function cacheKey(bin: string, configDir: string): string {
-  return JSON.stringify([bin, configDir]);
+/**
+ * The provider selectors set in the env the child actually receives (the same
+ * composition the capture applies), names AND values, as one keyed digest: some
+ * values are credentials, so none is stored. The verdict names the provider
+ * those select, so reads that could reach different providers never share a
+ * child or a last-known-good verdict: a model step's selector-free read stays
+ * apart from an Agent read that keeps, say, `ANTHROPIC_PROFILE`, and two Agent
+ * reads with different values of it stay apart too. Windows names fold to one case.
+ */
+function providerSelectorDigest(env: Record<string, string | null | undefined>): string {
+  const pairs = Object.entries(composeSpawnEnv("mirror_native", env))
+    .filter(([name, value]) => value !== undefined && CLAUDE_PROVIDER_SELECTOR.test(name))
+    .map(([name, value]) =>
+      JSON.stringify([process.platform === "win32" ? name.toUpperCase() : name, value]),
+    );
+  return createHmac("sha256", selectorDigestKey)
+    .update(JSON.stringify([...new Set(pairs)].sort()))
+    .digest("hex");
 }
 
 function probeErrorDetail(capture: CaptureResult): string {
@@ -179,6 +220,7 @@ function typedVerdict(capture: CaptureResult): ClaudeAuthStatusProbe | null {
     const verdict = JSON.parse(capture.stdout.trim()) as {
       loggedIn?: unknown;
       authMethod?: unknown;
+      apiProvider?: unknown;
     };
     if (typeof verdict.loggedIn === "boolean" && typeof verdict.authMethod === "string") {
       return {
@@ -186,6 +228,7 @@ function typedVerdict(capture: CaptureResult): ClaudeAuthStatusProbe | null {
         authed: verdict.loggedIn && verdict.authMethod === "claude.ai",
         authMethod: verdict.authMethod,
         probeError: null,
+        ...(typeof verdict.apiProvider === "string" ? { apiProvider: verdict.apiProvider } : {}),
       };
     }
   } catch {
@@ -218,6 +261,7 @@ async function attempt(
   try {
     const result = await capture(bin, ["auth", "status"], {
       env: options.env,
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       timeoutMs,
       abortSignal: options.abortSignal,
       cancelSignal: "SIGTERM",
@@ -256,7 +300,12 @@ async function probeUnshared(
     // invalidate an older positive cache entry, so it cannot resurrect a
     // session that the vendor explicitly says is gone.
     if (!latest.result.authed) cache.delete(key);
-    else if (settled()) cache.set(key, { result: latest.result, checkedAt: Date.now() });
+    else if (settled())
+      cache.set(key, {
+        configDir: options.configDir,
+        result: latest.result,
+        checkedAt: Date.now(),
+      });
     return latest.result;
   }
 
@@ -276,7 +325,12 @@ async function probeUnshared(
 
   if (latest.result !== undefined) {
     if (!latest.result.authed) cache.delete(key);
-    else if (settled()) cache.set(key, { result: latest.result, checkedAt: Date.now() });
+    else if (settled())
+      cache.set(key, {
+        configDir: options.configDir,
+        result: latest.result,
+        checkedAt: Date.now(),
+      });
     return latest.result;
   }
 
@@ -308,41 +362,54 @@ async function probeUnshared(
 
 /**
  * Probe one exact `(binary, config-dir)` store.  Concurrent callers share one
- * child process.  The lock is intentionally process-local and auth-status-only;
- * full Claude runs are not serialized, and no cross-process lock or new wire
- * schema is required for this recovery path.
+ * child process, and each waits on its own signal: the child ends when its
+ * last waiter leaves (no retry, no cache from it), never while another reader
+ * still waits.  The coordination is process-local and auth-status-only; full
+ * Claude runs are not serialized and no cross-process lock or wire schema is
+ * required for this recovery path.
  */
 export async function probeClaudeAuthStatus(
   bin: string,
   options: ClaudeAuthStatusCoordinatorOptions,
 ): Promise<ClaudeAuthStatusProbe> {
-  if (options.abortSignal?.aborted) {
+  const signal = options.abortSignal;
+  if (signal?.aborted) return abortedProbe();
+  const store = options.configDir;
+  const ticket = { configDir: store };
+  resolving.add(ticket);
+  let program;
+  try {
+    // Version discovery needs the launcher and its cwd, not the Agent's login settings.
+    program = await observeHarnessProgram(CLAUDE_PROGRAM, selectorFreeEnv(options.env), bin, {
+      cwd: options.cwd,
+    });
+    if (!resolving.has(ticket) || signal?.aborted) return abortedProbe();
+  } finally {
+    resolving.delete(ticket);
+  }
+  const key = JSON.stringify([
+    bin,
+    store,
+    program.key,
+    providerSelectorDigest(options.env),
+    options.cwd ?? null,
+  ]);
+  try {
+    // Shared by every caller, so the child carries no caller's abort signal
+    // or run marker: only its own, ended by its last waiter or invalidation.
+    const verdict = await reads.read(store, key, signal ?? new AbortController().signal, (own) =>
+      probeUnshared(bin, { ...options, abortSignal: own }, key),
+    );
+    return signal?.aborted ? abortedProbe() : verdict;
+  } catch (err) {
+    if (signal?.aborted || err instanceof ReadInvalidated) return abortedProbe();
     return {
       loggedIn: false,
       authed: false,
       authMethod: null,
-      probeError: "claude auth status probe aborted",
+      probeError: thrownErrorDetail(err),
     };
   }
-  const startedGeneration = generation;
-  const program = await observeHarnessProgram(CLAUDE_PROGRAM, options.env, bin);
-  if (generation !== startedGeneration) return abortedProbe();
-  const key = JSON.stringify([cacheKey(bin, options.configDir), program.key]);
-  const inFlight = pending.get(key);
-  if (inFlight !== undefined) return awaitProbe(inFlight.promise, options.abortSignal);
-  // The underlying operation uses its own signal.  A caller cancelling its
-  // wait must not cancel the child process shared with a second caller.
-  const operationAbort = new AbortController();
-  // Shared by every caller, so it carries no caller's run marker either: the
-  // first caller's run ending must not end it for the others.
-  const operation = sharedLaunch("claude-auth-status", () =>
-    probeUnshared(bin, { ...options, abortSignal: operationAbort.signal }, key),
-  );
-  const promise = operation.finally(() => {
-    if (pending.get(key)?.promise === promise) pending.delete(key);
-  });
-  pending.set(key, { promise, controller: operationAbort });
-  return awaitProbe(promise, options.abortSignal);
 }
 
 function abortedProbe(): ClaudeAuthStatusProbe {
@@ -352,37 +419,4 @@ function abortedProbe(): ClaudeAuthStatusProbe {
     authMethod: null,
     probeError: "claude auth status probe aborted",
   };
-}
-
-async function awaitProbe(
-  promise: Promise<ClaudeAuthStatusProbe>,
-  signal?: AbortSignal,
-): Promise<ClaudeAuthStatusProbe> {
-  if (!signal) return promise;
-  if (signal.aborted) return abortedProbe();
-  return new Promise<ClaudeAuthStatusProbe>((resolve) => {
-    let settled = false;
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
-    const finish = (result: ClaudeAuthStatusProbe) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(signal.aborted ? abortedProbe() : result);
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(abortedProbe());
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(finish, (err) =>
-      finish({
-        loggedIn: false,
-        authed: false,
-        authMethod: null,
-        probeError: thrownErrorDetail(err),
-      }),
-    );
-  });
 }

@@ -50,6 +50,7 @@ export {
   claudeAccountIdentity,
   defaultNativeClaudeConfigDir,
   claudeNativeEnv,
+  selectorFreeEnv,
 } from "./native-home.js";
 import {
   claudeNativeAccess,
@@ -107,6 +108,11 @@ import { createClaudeLiveInput, type ClaudeLiveInput } from "./live-input.js";
 import { withClaudeInstructionsFile } from "./instructions-file.js";
 import { CLAUDE_MODEL_INVENTORY, probeClaudeModels } from "./model-probe.js";
 export { clearClaudeModelProbeCache } from "./model-probe.js";
+export {
+  claudeModelScratchRoot,
+  createClaudeModelAdapter,
+  reclaimClaudeModelScratch,
+} from "./model.js";
 import { claudePersistence } from "./continuity.js";
 
 export const CLAUDE_PROVIDER_ENV_DENYLIST = PROVIDER_SECRET_ENV.filter(
@@ -119,6 +125,8 @@ export const selectClaudeRunAuthRoute = selectStrictAuthRoute;
 /** Options for probing the default or explicitly selected native Claude store. */
 export interface ClaudeAuthStatusProbeOptions {
   env?: Record<string, string | null | undefined>;
+  /** Use the launch's directory for both program observation and auth status. */
+  cwd?: string;
   /** Explicit CLAUDE_CONFIG_DIR for the probe (INV-135): a credential-profile
    * probe must inspect its own store, never the default's. */
   configDir?: string;
@@ -136,6 +144,7 @@ export async function probeAuthStatus(
     return await probeClaudeAuthStatus(bin, {
       env,
       configDir,
+      cwd: options.cwd,
       abortSignal: options.abortSignal,
       runCapture: options.runCapture,
     });
@@ -236,8 +245,7 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
       }
       const apiKey = runtime.anthropicApiKey() !== null;
       const readonlyProfile = await runtime.probeReadonlyProfile();
-      // The ladder belongs to the INSTALLED CLI, so read it from that binary
-      // rather than declaring one version's list for every version.
+      // The ladder belongs to the INSTALLED CLI: read it there, not from one version's list.
       const efforts = await runtime.probeEffortLevels();
       const native = await runtime.probeAuthStatus(resolveClaudeBin(), { env: claudeNativeEnv() });
       // A stale result is only bounded last-known-good evidence for an

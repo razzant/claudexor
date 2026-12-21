@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bindCredentialMutationWindow, type SpawnOptions } from "@claudexor/core";
+import { probeAuthStatus } from "./index.js";
 import {
   CLAUDE_AUTH_STATUS_CACHE_TTL_MS,
   CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS,
@@ -65,6 +66,102 @@ describe("Claude auth-status resilience", () => {
     });
     await Promise.all([first, second]);
     expect(calls).toBe(2);
+  });
+
+  it.each([
+    { label: "a named provider", value: "bedrock", expected: { apiProvider: "bedrock" } },
+    { label: "Anthropic's own API", value: "firstParty", expected: { apiProvider: "firstParty" } },
+    { label: "a number", value: 42, expected: {} },
+    { label: "an object", value: { name: "vertex" }, expected: {} },
+    { label: "null", value: null, expected: {} },
+    { label: "no field", value: undefined, expected: {} },
+  ])("reports apiProvider only when the verdict names it as text: $label", async (row) => {
+    const verdict = { loggedIn: true, authMethod: "claude.ai", apiProvider: row.value };
+    const probe = await probeClaudeAuthStatus(
+      "/bin/claude",
+      options(async () => result(JSON.stringify(verdict))),
+    );
+    expect(probe).toEqual({
+      loggedIn: true,
+      authed: true,
+      authMethod: "claude.ai",
+      probeError: null,
+      ...row.expected,
+    });
+  });
+
+  it("never lets reads that may select different providers share a child", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const envs: Array<SpawnOptions["env"]> = [];
+    const runCapture = async (_bin: string, _args: string[], opts?: SpawnOptions) => {
+      envs.push(opts?.env);
+      await gate;
+      return result('{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}');
+    };
+    const read = (env: Record<string, string | null>) =>
+      probeClaudeAuthStatus("/bin/claude", { ...options(runCapture), env });
+    // Selector names AND values key the read: two values of one selector read
+    // apart, while equal values, and reads differing only in a variable that
+    // selects no provider, share one child.
+    const reads = [
+      read({ ANTHROPIC_PROFILE: "work" }),
+      read({ ANTHROPIC_PROFILE: "other" }),
+      read({ ANTHROPIC_PROFILE: "work" }),
+      read({ ANTHROPIC_PROFILE: null }),
+      read({ ANTHROPIC_PROFILE: null, DISABLE_AUTOUPDATER: "1" }),
+    ];
+    await vi.waitFor(() => expect(envs).toHaveLength(3));
+    release();
+    await Promise.all(reads);
+    expect(envs).toHaveLength(3);
+    expect(new Set(envs.map((env) => env?.ANTHROPIC_PROFILE))).toEqual(
+      new Set(["work", "other", null]),
+    );
+  });
+
+  it("never lets one selector value's last-known-good verdict grace another value", async () => {
+    let calls = 0;
+    const runCapture = async () => {
+      calls += 1;
+      return calls === 1
+        ? result('{"loggedIn":true,"authMethod":"claude.ai"}')
+        : result("", { code: null, signal: "SIGKILL" });
+    };
+    const read = (value: string) =>
+      probeClaudeAuthStatus("/bin/claude", {
+        ...options(runCapture),
+        env: { ANTHROPIC_PROFILE: value },
+      });
+    expect((await read("work")).authed).toBe(true);
+    const other = await read("other");
+    expect(other.stale).toBeUndefined();
+    expect(other).toMatchObject({ authed: false, probeError: expect.stringContaining("SIGKILL") });
+    expect(await read("work")).toMatchObject({ authed: true, stale: true, probeError: null });
+    expect(calls).toBe(5);
+  });
+
+  it("runs the child in the caller's cwd and shares it only within that cwd", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cwds: Array<string | undefined> = [];
+    const runCapture = async (_bin: string, _args: string[], opts?: SpawnOptions) => {
+      cwds.push(opts?.cwd);
+      await gate;
+      return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+    };
+    const read = (cwd?: string) =>
+      probeAuthStatus("/bin/claude", { ...options(runCapture), ...(cwd ? { cwd } : {}) });
+    const reads = [read("/scratch/one"), read("/scratch/one"), read("/scratch/two"), read()];
+    await vi.waitFor(() => expect(cwds).toHaveLength(3));
+    release();
+    await Promise.all(reads);
+    expect(cwds).toHaveLength(3);
+    expect(new Set(cwds)).toEqual(new Set(["/scratch/one", "/scratch/two", undefined]));
   });
 
   it("retries once for a transport failure, then accepts a typed verdict", async () => {
@@ -266,6 +363,55 @@ describe("Claude auth-status resilience", () => {
     await expect(second).resolves.toMatchObject({ authed: true, probeError: null });
   });
 
+  it("starts no child for a caller that left while the program was observed", async () => {
+    const controller = new AbortController();
+    const capture = vi.fn(async () => result('{"loggedIn":true,"authMethod":"claude.ai"}'));
+    const pending = probeClaudeAuthStatus("/bin/claude", {
+      ...options(capture),
+      abortSignal: controller.signal,
+    });
+    controller.abort();
+    await expect(pending).resolves.toMatchObject({
+      probeError: "claude auth status probe aborted",
+    });
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("stops the child when its last waiter leaves and keeps nothing from it", async () => {
+    let childSignal: AbortSignal | undefined;
+    let calls = 0;
+    const runCapture = async (_bin: string, _args: string[], opts?: SpawnOptions) => {
+      calls += 1;
+      childSignal = opts?.abortSignal;
+      await new Promise<void>((resolve) =>
+        opts?.abortSignal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      // A verdict that lands after the stop must not count.
+      return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+    };
+    const first = new AbortController();
+    const second = new AbortController();
+    const reads = [first, second].map((controller) =>
+      probeClaudeAuthStatus("/bin/claude", {
+        ...options(runCapture),
+        abortSignal: controller.signal,
+      }),
+    );
+    const aborted = { probeError: "claude auth status probe aborted" };
+    await vi.waitFor(() => expect(childSignal).toBeDefined());
+    first.abort();
+    await expect(reads[0]).resolves.toMatchObject(aborted);
+    expect(childSignal!.aborted).toBe(false); // another reader still waits
+    second.abort();
+    await expect(reads[1]).resolves.toMatchObject(aborted);
+    expect(childSignal!.aborted).toBe(true);
+    expect(calls).toBe(1);
+    const failed = vi.fn(async () => result("", { code: null, signal: "SIGKILL" }));
+    const next = await probeClaudeAuthStatus("/bin/claude", options(failed));
+    expect(next.stale).toBeUndefined();
+    expect(next.authed).toBe(false);
+  });
+
   it.each(["immediately", "during the retry"])(
     "withholds stale login from a caller cancelling %s",
     async (when) => {
@@ -334,6 +480,45 @@ describe("Claude auth-status resilience", () => {
       expect(next.stale).toBeUndefined();
       expect(next.probeError).toContain("SIGKILL");
       expect(failed).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["resolving", "capturing"])(
+    "ends only the changed store's probe and grace while %s",
+    async (phase) => {
+      const authed = async () => result('{"loggedIn":true,"authMethod":"claude.ai"}');
+      const other = { ...options(authed), configDir: "/owned/profiles/other" };
+      // Both stores hold the positive verdict a transport failure may lean on.
+      await probeClaudeAuthStatus("/bin/claude", options(authed));
+      await probeClaudeAuthStatus("/bin/claude", other);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const capture = vi.fn(async () => {
+        await gate;
+        return authed();
+      });
+      const changed = probeClaudeAuthStatus("/bin/claude", { ...other, runCapture: capture });
+      const kept = probeClaudeAuthStatus("/bin/claude", options(capture));
+      try {
+        if (phase === "capturing") await vi.waitFor(() => expect(capture).toHaveBeenCalledTimes(2));
+        clearClaudeAuthStatusCache("/owned/profiles/other/");
+      } finally {
+        release();
+      }
+      expect((await changed).probeError).toBe("claude auth status probe aborted");
+      expect(await kept).toEqual({
+        loggedIn: true,
+        authed: true,
+        authMethod: "claude.ai",
+        probeError: null,
+      });
+      const failed = vi.fn(async () => result("", { code: null, signal: "SIGKILL" }));
+      const lost = await probeClaudeAuthStatus("/bin/claude", { ...other, runCapture: failed });
+      expect(lost.stale).toBeUndefined();
+      expect(await probeClaudeAuthStatus("/bin/claude", options(failed))).toMatchObject({
+        stale: true,
+        authed: true,
+      });
     },
   );
 

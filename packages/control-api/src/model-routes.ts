@@ -478,7 +478,7 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
     ...MODEL_OPERATION_POST,
     path: "/v2/model-operations",
     mutability: "mutating",
-    summary: "Accept one idempotent model generation without an agent run.",
+    summary: "Accept one idempotent model generation or Claude Code launch without an agent run.",
     completion: "durable_handle",
   },
   {

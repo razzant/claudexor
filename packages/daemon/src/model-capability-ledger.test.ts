@@ -169,6 +169,21 @@ describe("temporary model capability evidence", () => {
     f.credentials.clearSubject("codex", "a");
     expect(f.ledger.current(f.bind())).toBe(false);
   });
+  it("binds a read a newer one superseded: current if identical, changed if different", () => {
+    const f = fixture();
+    const older = { ...f.catalog };
+    f.tick(1);
+    f.observe();
+    const generation = f.credentials.generation("codex", "a");
+    expect(f.ledger.observeCatalog("codex", older, generation)).toBe(false);
+    expect(f.ledger.current(f.ledger.bindSuperseded("codex", older, generation, "m")!)).toBe(true);
+    const moved = { ...older, capabilityFingerprint: "plan-pro" };
+    expect(f.ledger.changed(f.ledger.bindSuperseded("codex", moved, generation, "m")!)).toBe(true);
+    // An unknown or moved generation stays with the generation fence.
+    expect(f.ledger.bindSuperseded("codex", moved, Number.NaN, "m")).toBeUndefined();
+    f.credentials.clearSubject("codex", "a");
+    expect(f.ledger.bindSuperseded("codex", moved, generation, "m")).toBeUndefined();
+  });
   it("does not clear a newer concurrent failure with an older success", () => {
     const f = fixture();
     const old = f.bind();

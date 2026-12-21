@@ -9,13 +9,15 @@ import type {
   ModelOperationPersistence,
   QuotaRegistry,
 } from "@claudexor/daemon";
-import type { GlobalConfig, JobAdmission } from "@claudexor/schema";
+import type { GlobalConfig, JobAdmission, ProcessingPreference } from "@claudexor/schema";
 import { accountsMigrationGate } from "./accounts-unified-migration.js";
 
 export interface ModelSource {
   adapter: ModelAdapter;
   label: string;
   credentialHarness: string;
+  /** What the source can submit; absent keeps every preference. */
+  processingPreferences?: ProcessingPreference[];
 }
 
 export type Dependencies = ModelOperationPersistence &

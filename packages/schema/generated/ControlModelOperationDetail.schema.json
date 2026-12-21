@@ -411,7 +411,7 @@
             "process"
           ],
           "additionalProperties": false,
-          "description": "Preparation timings in milliseconds, frozen at dispatch or pre-dispatch failure. totalMs is elapsed time; each step's totalMs is the summed waits of this operation, so concurrent waits can sum above elapsed time and a wait that joined a shared read counts only its remaining part. Steps overlap. loginProbe counts physical login probes this operation launched or joined; loginReady counts reused readiness. Process deltas include concurrent operations, not attributed CPU cost."
+          "description": "Preparation timings in milliseconds, frozen at dispatch or pre-dispatch failure. totalMs is elapsed time; each step's totalMs is the summed waits of this operation, so concurrent waits can sum above elapsed time and a wait that joined a shared read counts only its remaining part. Steps overlap. loginProbe counts physical login probes this operation launched or joined directly. For a probe inside a shared Claude catalog read, only the initiating operation records loginProbe; another operation's wait appears in catalogRead. loginReady counts reused readiness. Process deltas include concurrent operations, not attributed CPU cost."
         },
         "response": {
           "anyOf": [
@@ -583,7 +583,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Provider-reported counters for one generation; missing counters remain null."
+          "description": "Provider-reported counters for one operation. Claude Code's top-level usage may span several requests and omit auxiliary work listed only in modelUsage. Missing counters remain null."
         },
         "cost": {
           "anyOf": [
