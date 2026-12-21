@@ -112,10 +112,9 @@ describe("SQL finalize transaction and recovery contract", () => {
     );
     expect(() => f.resources.cancel(initial.uploadId)).toThrow(/finalization has already started/);
     link.mockRestore();
-    expect(f.resources.finalize(initial.uploadId, undefined, "finalize")).toEqual(
-      pending.finalization!.result,
-    );
-    expect(f.resources.readModel(payloadRef(pending.finalization!.result)).toString()).toBe("test");
+    const receipt = pending.finalization!.result;
+    expect(f.resources.finalize(initial.uploadId, undefined, "finalize")).toEqual(receipt);
+    expect(f.resources.readModel(payloadRef(receipt)).toString()).toBe("test");
     expect(count(f, "resource")).toBe(1);
     expect(count(f, "idempotency")).toBe(2);
     expect(f.obligations.open()[0]?.state).toBe("materialized");
@@ -125,6 +124,17 @@ describe("SQL finalize transaction and recovery contract", () => {
     expect(f.obligations.open()).toEqual([]);
     expect(readUploadRow(f.store, initial.uploadId)?.finalizeSha).toBeNull();
     expect(existsSync(join(f.store.paths.uploads, `${initial.uploadId}.part`))).toBe(false);
+
+    // Replay after release must return the same receipts without publishing again.
+    f.resources.releaseModel(payloadRef(receipt));
+    await f.tick();
+    await f.resources.drainCleanup();
+    const relink = vi.spyOn(f.blobs, "publishLink");
+    expect(f.resources.finalize(initial.uploadId, undefined, "finalize")).toEqual(receipt);
+    expect(relink).not.toHaveBeenCalled();
+    expect(count(f, "resource")).toBe(1);
+    expect(existsSync(f.blobs.filePath(receipt.sha256.slice(7)))).toBe(false);
+    expect(f.resources.create(uploadRequest, "create")).toEqual(initial);
   });
 
   it.each(["before-tx1", "after-tx1", "after-link", "after-tx2"])(
@@ -147,16 +157,32 @@ describe("SQL finalize transaction and recovery contract", () => {
         if (phase === "after-tx2")
           first.resources.finalize(initial.uploadId, undefined, "finalize");
         else
-          expect(() => first.resources.finalize(initial.uploadId, undefined, "finalize")).toThrow();
+          expect(() => first.resources.finalize(initial.uploadId, undefined, "finalize")).toThrow(
+            phase === "after-tx1" ? "injected link EIO" : "tx2 failure",
+          );
       }
       const saved = readUploadRow(first.store, initial.uploadId)?.finalization?.result;
+      if (phase === "before-tx1") expect(saved).toBeUndefined();
+      else {
+        expect(saved).toBeDefined();
+        expect(existsSync(first.blobs.filePath(saved!.sha256.slice(7)))).toBe(
+          phase !== "after-tx1",
+        );
+      }
       expect(existsSync(join(first.store.paths.uploads, `${initial.uploadId}.part`))).toBe(true);
       await first.close();
       const second = await open(path);
       const recovery = await second.obligations.completeOpen();
-      expect(recovery.failed).toEqual([]);
+      const publication = { kind: "publish_blob", key: initial.uploadId };
+      expect(recovery).toEqual({
+        failed: [],
+        unhandled: [],
+        completed: phase === "before-tx1" ? [] : [publication],
+      });
+      if (phase !== "before-tx1")
+        expect(second.resources.readModel(payloadRef(saved!)).toString()).toBe("test");
       const receipt = second.resources.finalize(initial.uploadId, undefined, "finalize");
-      if (saved) expect(receipt).toEqual(saved);
+      if (phase !== "before-tx1") expect(receipt).toEqual(saved);
       expect(second.resources.create(uploadRequest, "create")).toEqual(initial);
       expect(second.resources.readModel(payloadRef(receipt)).toString()).toBe("test");
       expect(count(second, "resource")).toBe(1);
@@ -179,7 +205,12 @@ describe("SQL finalize transaction and recovery contract", () => {
       throw new Error("recovery materialize interrupted");
     });
     const report = await second.obligations.completeOpen();
-    expect(report.failed).toHaveLength(1);
+    const publication = { kind: "publish_blob", key: initial.uploadId };
+    expect(report).toEqual({
+      completed: [],
+      unhandled: [],
+      failed: [{ ...publication, error: "recovery materialize interrupted" }],
+    });
     expect(second.obligations.open()[0]).toMatchObject({
       state: "pending",
       materializedGeneration: null,
@@ -189,7 +220,11 @@ describe("SQL finalize transaction and recovery contract", () => {
     expect(second.obligations.open()).toHaveLength(1);
     await second.close();
     const third = await open(path);
-    expect((await third.obligations.completeOpen()).failed).toEqual([]);
+    expect(await third.obligations.completeOpen()).toEqual({
+      completed: [publication],
+      unhandled: [],
+      failed: [],
+    });
     const receipt = third.resources.finalize(initial.uploadId, undefined, "finalize");
     expect(third.resources.readModel(payloadRef(receipt)).toString()).toBe("test");
     expect(count(third, "resource")).toBe(1);
@@ -218,21 +253,5 @@ describe("SQL finalize transaction and recovery contract", () => {
     expect(statSync(blob).nlink).toBe(1);
     expect(readUploadRow(f.store, initial.uploadId)?.finalizeSha).toBeNull();
     expect(f.resources.readModel(payloadRef(receipt)).toString()).toBe("test");
-  });
-
-  it("released receipts replay without relinking or new resource allocation", async () => {
-    const f = await open();
-    const initial = await uploaded(f);
-    const receipt = f.resources.finalize(initial.uploadId, undefined, "finalize");
-    await f.tick();
-    f.resources.releaseModel(payloadRef(receipt));
-    await f.tick();
-    await f.resources.drainCleanup();
-    const link = vi.spyOn(f.blobs, "publishLink");
-    expect(f.resources.finalize(initial.uploadId, undefined, "finalize")).toEqual(receipt);
-    expect(link).not.toHaveBeenCalled();
-    expect(count(f, "resource")).toBe(1);
-    expect(existsSync(f.blobs.filePath(receipt.sha256.slice(7)))).toBe(false);
-    expect(f.resources.create(uploadRequest, "create")).toEqual(initial);
   });
 });

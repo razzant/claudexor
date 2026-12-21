@@ -17,7 +17,7 @@ import {
   HarnessRunSpec,
   type HarnessEvent,
   type InteractionAnswerSet,
-  type InteractionRequest,
+  InteractionRequest,
 } from "@claudexor/schema";
 import { describe, expect, it } from "vitest";
 import { runCodexAppServer, type CodexAppServerRunInput } from "./app-server-run.js";
@@ -141,7 +141,7 @@ function codexPeer(options: { steer?: "accept" | "refuse" | "silent" } = {}) {
       turnId: string,
       itemId: string,
       questions: unknown,
-      extra: { threadId?: string; item?: Frame } = {},
+      extra: { threadId?: string; item?: Frame; startedOnly?: boolean } = {},
     ) {
       const text = Array.isArray(questions)
         ? (questions as Question[])
@@ -160,7 +160,7 @@ function codexPeer(options: { steer?: "accept" | "refuse" | "silent" } = {}) {
       };
       const params = { threadId: extra.threadId ?? "root", turnId, item };
       push({ method: "item/started", params });
-      push({ method: "item/completed", params });
+      if (!extra.startedOnly) push({ method: "item/completed", params });
     },
     /** An ordinary agent message in the recorded 0.162.1 layout. */
     say(turnId: string, id: string, text: string) {
@@ -174,8 +174,8 @@ function codexPeer(options: { steer?: "accept" | "refuse" | "silent" } = {}) {
       });
     },
     /** The userMessage echo of a steered message. */
-    echo(turnId: string, clientId: string, text: string) {
-      for (const method of ["item/started", "item/completed"])
+    echo(turnId: string, clientId: string, text: string, completedOnly: boolean) {
+      for (const method of completedOnly ? ["item/completed"] : ["item/started", "item/completed"])
         push({
           method,
           params: {
@@ -308,118 +308,110 @@ const finals = (events: HarnessEvent[]) =>
 const started = (event: HarnessEvent) => event.type === "started";
 
 describe("Codex async questions in an app-server run", () => {
-  it("asks the pinned scenario's question once, keeps working, and steers the answer as the native reply", async () => {
-    const peer = codexPeer();
-    const surface = answerSurface();
-    const run = start(peer, surface.channel);
-    await run.seen(started);
-    peer.ask("turn-1", "audience-question", SCENARIO);
-    const asked = await bounded(surface.nth(0));
-    expect(asked.request).toEqual({
-      interaction_id: expect.any(String),
-      source_tool: "request_user_input_async",
-      delivery: "async",
-      questions: [
-        {
-          id: '["request_user_input_async","audience-question",0]',
-          question: QUESTION,
-          header: null,
-          options: [
-            { label: "Internal team", description: null },
-            { label: "Customers", description: null },
-          ],
-          multi_select: false,
+  it.each([false, true])(
+    "asks once, keeps working and steers the pinned native reply (completed-only echo %s)",
+    async (completedOnly) => {
+      const peer = codexPeer();
+      const surface = answerSurface();
+      const run = start(peer, surface.channel);
+      await run.seen(started);
+      peer.ask("turn-1", "audience-question", SCENARIO);
+      const asked = await bounded(surface.nth(0));
+      expect(InteractionRequest.parse(asked.request)).toEqual(asked.request);
+      expect(asked.request).toEqual({
+        interaction_id: expect.any(String),
+        source_tool: "request_user_input_async",
+        delivery: "async",
+        questions: [
+          {
+            id: '["request_user_input_async","audience-question",0]',
+            question: QUESTION,
+            header: null,
+            options: [
+              { label: "Internal team", description: null },
+              { label: "Customers", description: null },
+            ],
+            multi_select: false,
+          },
+        ],
+      });
+      expect(asked.signal?.aborted).toBe(false);
+      // The event pump keeps running while nobody has answered.
+      peer.say("turn-1", "working", "I drafted a short launch update.");
+      await run.seen((event) => event.text === "I drafted a short launch update.");
+      expect(peer.steers()).toEqual([]);
+
+      const id = asked.request.interaction_id;
+      const messageId = `interaction-answer:${id}`;
+      asked.answer(answers(asked.request, [[0, ["Customers"], null]]));
+      expect(await bounded(peer.written((frame) => frame["method"] === "turn/steer"))).toEqual({
+        id: expect.any(Number),
+        method: "turn/steer",
+        params: {
+          threadId: "root",
+          expectedTurnId: "turn-1",
+          clientUserMessageId: messageId,
+          input: [{ type: "text", text: SCENARIO_REPLY, text_elements: [] }],
         },
-      ],
-    });
-    expect(asked.signal?.aborted).toBe(false);
-    // The event pump keeps running while nobody has answered.
-    peer.say("turn-1", "working", "I drafted a short launch update.");
-    await run.seen((event) => event.text === "I drafted a short launch update.");
-    expect(peer.steers()).toEqual([]);
+      });
+      await run.seen((event) => receipts([event]).length > 0);
+      peer.echo("turn-1", messageId, SCENARIO_REPLY, completedOnly);
+      peer.say("turn-1", "answered", "Here is the launch update for customers.");
+      await run.seen((event) => event.text === "Here is the launch update for customers.");
+      expect(run.events.filter((event) => code(event) === "live_input_delivered")).toHaveLength(1);
+      peer.completeTurn("turn-1");
+      const events = await bounded(run.done);
 
-    const id = asked.request.interaction_id;
-    const messageId = `interaction-answer:${id}`;
-    asked.answer(answers(asked.request, [[0, ["Customers"], null]]));
-    expect(await bounded(peer.written((frame) => frame["method"] === "turn/steer"))).toEqual({
-      id: expect.any(Number),
-      method: "turn/steer",
-      params: {
-        threadId: "root",
-        expectedTurnId: "turn-1",
-        clientUserMessageId: messageId,
-        input: [{ type: "text", text: SCENARIO_REPLY, text_elements: [] }],
-      },
-    });
-    await run.seen((event) => receipts([event]).length > 0);
-    peer.echo("turn-1", messageId, SCENARIO_REPLY);
-    await run.seen((event) => code(event) === "live_input_delivered");
-    peer.say("turn-1", "answered", "Here is the launch update for customers.");
-    peer.completeTurn("turn-1");
-    const events = await bounded(run.done);
-
-    const carrier = events.findIndex((event) => event.payload?.["delivery"] === "async");
-    expect(events[carrier]).toEqual({
-      type: "message",
-      session_id: "session-async",
-      ts: expect.any(String),
-      text: `${QUESTION}\n- Internal team\n- Customers`,
-      payload: { delivery: "async", item_id: "audience-question" },
-    });
-    expect(requested(events).map((event) => event.interaction)).toEqual([asked.request]);
-    // Native acceptance and the committed echo are separate records; neither claims compliance.
-    expect(receipts(events).map((event) => event.payload)).toEqual([
-      {
-        code: "interaction_answer_steer",
-        interaction_id: id,
-        message_id: messageId,
-        outcome: "accepted",
-        native_turn_id: "turn-1",
-      },
-    ]);
-    const delivered = events.filter((event) => code(event) === "live_input_delivered");
-    expect(delivered.map((event) => event.payload)).toEqual([
-      { code: "live_input_delivered", message_id: messageId, native_turn_id: "turn-1" },
-    ]);
-    expect(finals(events)).toEqual(["Here is the launch update for customers."]);
-    const order = [
-      carrier,
-      events.indexOf(requested(events)[0]!),
-      events.indexOf(receipts(events)[0]!),
-      events.indexOf(delivered[0]!),
-      events.findIndex((event) => event.final),
-    ];
-    expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(events.at(-1)).toMatchObject({ type: "completed" });
-    expect(events.at(-1)?.payload?.["harness_reported_error"]).toBeUndefined();
-    expect(peer.steers()).toHaveLength(1);
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
-  });
-
-  it("never lets a question become the final answer, and withdraws it when its turn ends", async () => {
-    const peer = codexPeer();
-    const surface = answerSurface({ ignoreWithdrawal: true });
-    const run = start(peer, surface.channel);
-    await run.seen(started);
-    peer.say("turn-1", "draft", "Drafted the update.");
-    peer.ask("turn-1", "late-question", SCENARIO);
-    const asked = await bounded(surface.nth(0));
-    peer.completeTurn("turn-1");
-    const events = await bounded(run.done);
-    expect(finals(events)).toEqual(["Drafted the update."]);
-    expect(asked.signal?.aborted).toBe(true);
-    // An answer that arrives after the run closed sends nothing.
-    asked.answer(answers(asked.request, [[0, ["Customers"], null]]));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(peer.steers()).toEqual([]);
-    expect(events.at(-1)).toMatchObject({ type: "completed" });
-  });
+      const carrier = events.findIndex((event) => event.payload?.["delivery"] === "async");
+      expect(events[carrier]).toEqual({
+        type: "message",
+        session_id: "session-async",
+        ts: expect.any(String),
+        text: `${QUESTION}\n- Internal team\n- Customers`,
+        payload: { delivery: "async", item_id: "audience-question" },
+      });
+      expect(requested(events).map((event) => event.interaction)).toEqual([asked.request]);
+      // Native acceptance and the committed echo are separate records; neither claims compliance.
+      expect(receipts(events).map((event) => event.payload)).toEqual([
+        {
+          code: "interaction_answer_steer",
+          interaction_id: id,
+          message_id: messageId,
+          outcome: "accepted",
+          native_turn_id: "turn-1",
+        },
+      ]);
+      const delivered = events.filter((event) => code(event) === "live_input_delivered");
+      expect(delivered[0]).toMatchObject({ type: "status", session_id: "session-async" });
+      expect(delivered.map((event) => event.payload)).toEqual([
+        { code: "live_input_delivered", message_id: messageId, native_turn_id: "turn-1" },
+      ]);
+      expect(finals(events)).toEqual(["Here is the launch update for customers."]);
+      const order = [
+        carrier,
+        events.indexOf(requested(events)[0]!),
+        events.indexOf(receipts(events)[0]!),
+        events.indexOf(delivered[0]!),
+        events.findIndex((event) => event.final),
+      ];
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(events.at(-1)).toMatchObject({ type: "completed" });
+      expect(events.at(-1)?.payload?.["harness_reported_error"]).toBeUndefined();
+      expect(peer.steers()).toHaveLength(1);
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
+    },
+  );
 
   it("opens one question per native item: item/started and replays of the same id open none", async () => {
     const peer = codexPeer();
     const surface = answerSurface();
     const run = start(peer, surface.channel);
     await run.seen(started);
+    peer.ask("turn-1", "dup", SCENARIO, { startedOnly: true });
+    peer.say("turn-1", "between", "Still preparing the question.");
+    await run.seen((event) => event.text === "Still preparing the question.");
+    expect(surface.asked).toEqual([]);
+    expect(requested(run.events)).toEqual([]);
     peer.ask("turn-1", "dup", SCENARIO);
     peer.ask("turn-1", "dup", SCENARIO);
     peer.say("turn-1", "after", "Kept working.");
@@ -484,6 +476,17 @@ describe("Codex async questions in an app-server run", () => {
       "bad",
     ],
     [{ id: "", questions: SCENARIO }, "the async question item has no id", undefined],
+    [{ id: "bad", questions: {} }, "the async question item carries no question list", "bad"],
+    [
+      { id: "bad", questions: [{ title: "ok" }, { title: "Pick", options: [""] }] },
+      "question 1 has options that are not non-empty strings",
+      "bad",
+    ],
+    [
+      { id: "bad", questions: [{ title: "Pick", options: [{ label: "A" }] }] },
+      "question 0 has options that are not non-empty strings",
+      "bad",
+    ],
   ])(
     "reports an unreadable carrier %j instead of inventing a question",
     async (item, reason, itemId) => {
@@ -659,31 +662,41 @@ describe("Codex async questions in an app-server run", () => {
     const surface = answerSurface();
     const run = start(peer, surface.channel);
     await run.seen(started);
-    for (const id of ["silent", "declined", "malformed", "oversized"])
+    for (const id of ["silent", "declined", "malformed", "oversized", "empty"])
       peer.ask("turn-1", id, SCENARIO);
-    const [, declined, malformed, oversized] = await Promise.all(
-      [0, 1, 2, 3].map((index) => bounded(surface.nth(index))),
+    const [, declined, malformed, oversized, empty] = await Promise.all(
+      [0, 1, 2, 3, 4].map((index) => bounded(surface.nth(index))),
     );
+    empty!.answer(null);
     declined!.answer({ interaction_id: declined!.request.interaction_id, answers: [] });
     malformed!.answer({ interaction_id: 7, answers: "Customers" });
     oversized!.answer(answers(oversized!.request, [[0, [], "a".repeat(1_048_577)]]));
-    await run.seen((event) => receipts(run.events).length === 2);
+    await run.seen(() => receipts(run.events).length >= 2);
     peer.completeTurn("turn-1");
     const events = await bounded(run.done);
     expect(peer.steers()).toEqual([]);
-    expect(
-      receipts(events).map((event) => [
-        event.payload?.["interaction_id"],
-        event.payload?.["reason"],
-      ]),
-    ).toEqual([
-      [malformed!.request.interaction_id, "the answer set is not a valid interaction answer set"],
+    expect(receipts(events)).toEqual(
       [
-        oversized!.request.interaction_id,
-        expect.stringMatching(/^the reply is \d+ Unicode scalars; Codex accepts at most 1048576$/),
-      ],
-    ]);
-    expect(receipts(events).every((event) => event.payload?.["outcome"] === "not_sent")).toBe(true);
+        [malformed!.request.interaction_id, "the answer set is not a valid interaction answer set"],
+        [
+          oversized!.request.interaction_id,
+          "the reply is 1048780 Unicode scalars; Codex accepts at most 1048576",
+        ],
+      ].map(([id, reason]) =>
+        expect.objectContaining({
+          type: "status",
+          session_id: "session-async",
+          text: `answer to async question ${id} as the agent's next message: not sent: ${reason}`,
+          payload: {
+            code: "interaction_answer_steer",
+            interaction_id: id,
+            message_id: `interaction-answer:${id}`,
+            outcome: "not_sent",
+            reason,
+          },
+        }),
+      ),
+    );
   });
 
   it("records a refused steer as rejected without failing the run", async () => {
@@ -698,8 +711,20 @@ describe("Codex async questions in an app-server run", () => {
     peer.say("turn-1", "final", "Done.");
     peer.completeTurn("turn-1");
     const events = await bounded(run.done);
-    expect(receipts(events).map((event) => event.payload)).toMatchObject([
-      { outcome: "rejected", reason: "rpc_refused" },
+    const id = asked.request.interaction_id;
+    expect(receipts(events)).toEqual([
+      expect.objectContaining({
+        type: "status",
+        session_id: "session-async",
+        text: `answer to async question ${id} as the agent's next message: rejected (rpc_refused)`,
+        payload: {
+          code: "interaction_answer_steer",
+          interaction_id: id,
+          message_id: `interaction-answer:${id}`,
+          outcome: "rejected",
+          reason: "rpc_refused",
+        },
+      }),
     ]);
     expect(events.at(-1)?.payload?.["harness_reported_error"]).toBeUndefined();
     expect(finals(events)).toEqual(["Done."]);
@@ -746,31 +771,42 @@ describe("Codex async questions and the run's answer (#628)", () => {
   };
   const carrierText = `${QUESTION}\n- Internal team\n- Customers`;
 
-  it("leaves no answer material when the turn's only agent text was a question, which stays visible", async () => {
-    const peer = codexPeer();
-    const surface = answerSurface();
-    const run = start(peer, surface.channel);
-    await run.seen(started);
-    peer.ask("turn-1", "audience-question", SCENARIO);
-    await bounded(surface.nth(0));
-    peer.completeTurn("turn-1");
-    const events = await bounded(run.done);
-    const answer = answerOf(events);
-    expect(answer.hasFinal()).toBe(false);
-    expect(answer.text()).toBe("");
-    expect(acceptedTryOutput(answer, false)).toBe("");
-    // It is still the run's evidence: the visible message and its interaction.
-    expect(events.filter((event) => event.type === "message").map((event) => event.text)).toEqual([
-      carrierText,
-    ]);
-    expect(requested(events)).toHaveLength(1);
-  });
+  it.each([true, false])(
+    "keeps async text visible and out of the answer (has questions %s)",
+    async (hasQuestions) => {
+      const peer = codexPeer();
+      const surface = answerSurface();
+      const run = start(peer, surface.channel);
+      await run.seen(started);
+      peer.ask(
+        "turn-1",
+        "audience-question",
+        SCENARIO,
+        hasQuestions ? {} : { item: { questions: null } },
+      );
+      if (hasQuestions) await bounded(surface.nth(0));
+      peer.completeTurn("turn-1");
+      const events = await bounded(run.done);
+      const answer = answerOf(events);
+      expect(answer.hasFinal()).toBe(false);
+      expect(answer.text()).toBe("");
+      expect(acceptedTryOutput(answer, false)).toBe("");
+      // Notes and questions remain visible. Only questions open an interaction.
+      expect(events.filter((event) => event.type === "message").map((event) => event.text)).toEqual(
+        [carrierText],
+      );
+      expect(requested(events)).toHaveLength(hasQuestions ? 1 : 0);
+      expect(surface.asked).toHaveLength(hasQuestions ? 1 : 0);
+      expect(unavailable(events)).toEqual([]);
+      expect(events.filter((event) => event.type === "error")).toEqual([]);
+    },
+  );
 
   it.each(["final", "narration"] as const)(
     "keeps only the ordinary %s as answer material beside a question",
     async (kind) => {
       const peer = codexPeer();
-      const surface = answerSurface();
+      const surface = answerSurface({ ignoreWithdrawal: kind === "final" });
       const run = start(peer, surface.channel);
       await run.seen(started);
       if (kind === "final") peer.say("turn-1", "draft", "Drafted the update.");
@@ -784,7 +820,7 @@ describe("Codex async questions and the run's answer (#628)", () => {
           },
         });
       peer.ask("turn-1", "audience-question", SCENARIO);
-      await bounded(surface.nth(0));
+      const asked = await bounded(surface.nth(0));
       peer.completeTurn("turn-1");
       const events = await bounded(run.done);
       const answer = answerOf(events);
@@ -793,6 +829,14 @@ describe("Codex async questions and the run's answer (#628)", () => {
       expect(answer.text()).toBe(ordinary);
       expect(acceptedTryOutput(answer, false)).toBe(ordinary);
       expect(events.some((event) => event.text === carrierText)).toBe(true);
+      expect(finals(events)).toEqual(kind === "final" ? ["Drafted the update."] : []);
+      expect(asked.signal?.aborted).toBe(true);
+      expect(events.at(-1)?.type).toBe("completed");
+      if (kind === "final") {
+        asked.answer(answers(asked.request, [[0, ["Customers"], null]]));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(peer.steers()).toEqual([]);
+      }
     },
   );
 });

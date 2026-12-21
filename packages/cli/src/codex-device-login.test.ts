@@ -180,7 +180,7 @@ describe("codex device-login transport core (D-17)", () => {
     if (start.kind !== "started") throw new Error("unreachable");
     const done = start.awaitCompletion();
     // A completion for a DIFFERENT login is ignored; the matching one resolves.
-    server.notify("account/login/completed", { loginId: "other" });
+    server.notify("account/login/completed", { loginId: "other", success: false });
     server.notify("account/login/completed", { loginId: "login-9" });
     expect(await done).toEqual({ kind: "completed" });
   });

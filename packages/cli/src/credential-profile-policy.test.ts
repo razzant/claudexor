@@ -112,9 +112,9 @@ describe("platform credential-profile cardinality", () => {
     );
   });
 
-  it("leaves Darwin/Linux multi-profile behavior unbounded", () => {
-    registerConfigDirProfile({ harnessId: "agy", profileId: "a", platform: "darwin" });
-    registerConfigDirProfile({ harnessId: "agy", profileId: "b", platform: "darwin" });
+  it.each(["darwin", "linux"] as const)("allows multiple agy profiles on %s", (platform) => {
+    registerConfigDirProfile({ harnessId: "agy", profileId: "a", platform });
+    registerConfigDirProfile({ harnessId: "agy", profileId: "b", platform });
     expect(loadConfig(noProjectRepoRoot()).global.credential_profiles).toHaveLength(2);
   });
 
@@ -266,33 +266,7 @@ describe("platform credential-profile cardinality", () => {
     expect(loadConfig(noProjectRepoRoot()).global.credential_profiles).toEqual([]);
   });
 
-  it("projects every ambiguous row unavailable/not_run without invoking agy", async () => {
-    const marker = join(root, "vendor-called");
-    const bin = join(root, "fake-agy");
-    writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`);
-    const previousBin = process.env.CLAUDEXOR_AGY_BIN;
-    process.env.CLAUDEXOR_AGY_BIN = bin;
-    try {
-      registerConfigDirProfile({ harnessId: "agy", profileId: "a", platform: "darwin" });
-      registerConfigDirProfile({ harnessId: "agy", profileId: "b", platform: "darwin" });
-      const registry = loadConfig(noProjectRepoRoot()).global.credential_profiles;
-      const projected = await Promise.all(
-        registry.map((profile) => profileAccountProjection(profile, registry, "win32")),
-      );
-      expect(
-        projected.map((entry) => [entry.status.availability, entry.status.verification]),
-      ).toEqual([
-        ["unavailable", "not_run"],
-        ["unavailable", "not_run"],
-      ]);
-      expect(existsSync(marker)).toBe(false);
-    } finally {
-      if (previousBin === undefined) delete process.env.CLAUDEXOR_AGY_BIN;
-      else process.env.CLAUDEXOR_AGY_BIN = previousBin;
-    }
-  });
-
-  it("probes disabled isolated bindings but keeps disabled OS-user bindings dormant", async () => {
+  it("probes isolated agy profiles but skips disabled and ambiguous OS-user bindings", async () => {
     const marker = join(root, "vendor-called");
     const bin = join(root, "fake-agy");
     writeFileSync(
@@ -319,12 +293,26 @@ describe("platform credential-profile cardinality", () => {
       expect(existsSync(marker)).toBe(true);
 
       rmSync(marker, { force: true });
-      const shared = await profileAccountProjection(disabled, [disabled], "win32");
+      const shared = await profileAccountProjection(disabled, [disabled], "win32", true);
       expect(shared.status).toMatchObject({
         availability: "unavailable",
         verification: "not_run",
       });
       expect(shared.status.detail).toContain("disabled and was not probed");
+      expect(existsSync(marker)).toBe(false);
+
+      // The registry still holds the enabled original, not the disabled copy.
+      registerConfigDirProfile({ harnessId: "agy", profileId: "second", platform: "darwin" });
+      const registry = loadConfig(noProjectRepoRoot()).global.credential_profiles;
+      const projected = await Promise.all(
+        registry.map((profile) => profileAccountProjection(profile, registry, "win32", true)),
+      );
+      expect(
+        projected.map((entry) => [entry.status.availability, entry.status.verification]),
+      ).toEqual([
+        ["unavailable", "not_run"],
+        ["unavailable", "not_run"],
+      ]);
       expect(existsSync(marker)).toBe(false);
     } finally {
       if (previousBin === undefined) delete process.env.CLAUDEXOR_AGY_BIN;

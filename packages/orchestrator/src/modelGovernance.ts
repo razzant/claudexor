@@ -407,6 +407,7 @@ export async function* runModelGovernedRoute(
     fallbackFrom?: string | null | undefined;
     onHandoff?: (handoff: ModelHandoff) => void;
     telemetry?: AttemptTelemetry;
+    context?: import("@claudexor/core").HarnessRunContext;
   } = {},
 ): AsyncIterable<HarnessEvent> {
   const missingModel = missingRouteModel(routed.adapter, spec.model_hint);
@@ -556,7 +557,9 @@ export async function* runModelGovernedRoute(
   const sent = truth?.observation ? withDispatchModelCatalog(spec, truth.observation) : spec;
   dispatch.onHandoff?.(engineModelHandoff(dispatch.fallbackFrom, sent, rows, preparedEffort));
   const events = stampObservedModelCatalogMatch(
-    routed.adapter.run(sent),
+    dispatch.context && routed.adapter.runWithContext
+      ? routed.adapter.runWithContext(sent, dispatch.context)
+      : routed.adapter.run(sent),
     catalog,
     sent.credential_profile?.profile_id ?? null,
   );

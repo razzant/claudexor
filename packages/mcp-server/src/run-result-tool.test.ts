@@ -3,14 +3,13 @@
  * that asks; every other read keeps its run-id-only input and exact keys. The
  * declared outputSchema admits the address or a typed gap, never error text.
  */
-import { PassThrough } from "node:stream";
-import { createInterface } from "node:readline";
+import { wireCall } from "../test-support/wire.js";
 import { describe, expect, it, vi } from "vitest";
 import { FINAL_MESSAGES_PATH, RunFailure, ThreadHistoryPage } from "@claudexor/schema";
 import { released664Reader } from "../../schema/fixtures/released-6.6.4.js";
 import { releasedRunReader } from "../../schema/fixtures/run-results-6.2.0.js";
 import { beltClaudexorTools, type DelegationPolicy } from "./delegation-belt.js";
-import { defaultClaudexorTools, serveClaudexorMcp, type McpTool, type RunnerFn } from "./index.js";
+import { defaultClaudexorTools, type RunnerFn } from "./index.js";
 
 const pointer = {
   path: FINAL_MESSAGES_PATH,
@@ -20,52 +19,6 @@ const pointer = {
   sha256: `sha256:${"d".repeat(64)}`,
   throughEventSeq: 5,
 };
-
-/** One tools/call over the real stdio wire of the served factory. */
-async function wireCall(
-  tools: McpTool[],
-  args: Record<string, unknown>,
-  name = "claudexor_run_result",
-  protocolVersion = "2025-06-18",
-) {
-  const read = new PassThrough();
-  const write = new PassThrough();
-  const handle = serveClaudexorMcp({ version: "0.0.0-test", tools, transport: { read, write } });
-  const lines = createInterface({ input: write });
-  const responses = lines[Symbol.asyncIterator]();
-  async function receive(id: number | string) {
-    for (;;) {
-      const next = await responses.next();
-      if (next.done) throw new Error("MCP transport closed before the response");
-      const body = JSON.parse(next.value) as {
-        id?: unknown;
-        result?: Record<string, unknown>;
-        error?: unknown;
-      };
-      if (body.id === id) return body;
-    }
-  }
-  const send = (message: unknown) => read.write(`${JSON.stringify(message)}\n`);
-  send({
-    jsonrpc: "2.0",
-    id: "init",
-    method: "initialize",
-    params: {
-      protocolVersion,
-      capabilities: {},
-      clientInfo: { name: "test-host", version: "1.0" },
-    },
-  });
-  try {
-    await receive("init");
-    send({ jsonrpc: "2.0", method: "notifications/initialized" });
-    send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
-    return await receive(1);
-  } finally {
-    await handle.close();
-    lines.close();
-  }
-}
 
 const policy: DelegationPolicy = {
   parentRunId: "run-parent",

@@ -71,11 +71,14 @@ struct WebAccessFactsTests {
         let read = AppModel.liveTask(from: try summary(
             ["harnessId": "codex", "observedModel": "m", "adapterHandoff": true, "verified": true]))
         let kept = AppModel.mergeRefreshedTask(summary: try summary(nil), existing: read)
-        #expect(kept.observedModel == "m" && kept.routeProof == .verified && kept.modelRoute == read.modelRoute)
+        let receipt = try #require(read.modelRoute)
+        #expect(kept.observedModel == "m" && kept.routeProof == .verified && kept.modelRoute == receipt)
         // An older daemon's route carries no handoff key: its unknown model is the answer.
         let older = try summary(["harnessId": "codex", "observedModel": "first", "verified": true])
         let replaced = AppModel.mergeRefreshedTask(summary: older, existing: read)
         #expect(replaced.observedModel == nil && replaced.routeProof == .unverified)
+        let replacement = try #require(older.route)
+        #expect(replaced.modelRoute == replacement)
         #expect(replaced.modelRoute?.harnessId == nil)
     }
 
@@ -90,7 +93,9 @@ struct WebAccessFactsTests {
             summary["route"] = route
             let decoded = try JSONDecoder().decode(RunSummary.self, from: JSONSerialization.data(withJSONObject: summary))
             let facts = RunFacts.headerDetails(AppModel.liveTask(from: decoded))
-            let fact = try #require(facts.first { $0.id == "engine_route_fallback" })
+            let routes = facts.filter { $0.id == "engine_route" || $0.id == "engine_route_fallback" }
+            #expect(routes.map(\.id) == ["engine_route_fallback"])
+            let fact = try #require(routes.first)
             let label = proven ? "Fallback harness + model" : "Fallback harness + model override?"
             #expect(fact.text == "\(label) · codex/fourth")
             let help = try #require(fact.help)
@@ -105,7 +110,9 @@ struct WebAccessFactsTests {
                 summary["route"] = route
                 let defaultRun = try JSONDecoder().decode(RunSummary.self, from: JSONSerialization.data(withJSONObject: summary))
                 let defaultFacts = RunFacts.headerDetails(AppModel.liveTask(from: defaultRun))
-                #expect(defaultFacts.first { $0.id == "engine_route_fallback" }?.text == "Fallback harness · codex/default")
+                let returned = defaultFacts.filter { $0.id == "engine_route" || $0.id == "engine_route_fallback" }
+                #expect(returned.map(\.id) == ["engine_route_fallback"])
+                #expect(returned.first?.text == "Fallback harness · codex/default")
             }
         }
     }

@@ -1,25 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   ensureDaemon: vi.fn(),
   controlApiFetch: vi.fn(),
-  print: vi.fn(),
-  printJson: vi.fn(),
-  printUsageError: vi.fn(() => 2),
 }));
 
 vi.mock("./daemon-run.js", () => ({ ensureDaemon: mocks.ensureDaemon }));
 vi.mock("./live.js", () => ({ controlApiFetch: mocks.controlApiFetch }));
-vi.mock("./cli-io.js", async () => {
-  const real = await vi.importActual<typeof import("./cli-io.js")>("./cli-io.js");
-  return {
-    ...real,
-    print: mocks.print,
-    printJson: mocks.printJson,
-    printUsageError: mocks.printUsageError,
-  };
-});
 
+import { captureText } from "./test-support/command-output.js";
 import { CONTROL_STORE_IDENTITY_HEADER } from "@claudexor/schema";
 import { parseArgs } from "./args.js";
 import { retryCommand, runAgainCommand } from "./retry-command.js";
@@ -34,6 +23,7 @@ function problem(status: number, body: Record<string, unknown>): Response {
 
 describe("retryCommand surfaces a typed refusal's message, not just its status", () => {
   let stderrText = "";
+  afterEach(() => vi.restoreAllMocks());
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -78,11 +68,14 @@ describe("retryCommand surfaces a typed refusal's message, not just its status",
       storeId: "22222222-2222-4222-8222-222222222222",
     };
     mocks.controlApiFetch.mockResolvedValue(Response.json(receipt));
-    expect(await retryCommand(parseArgs(["retry", "run-d1"]), true)).toBe(0);
+    const { code, text } = await captureText(() =>
+      retryCommand(parseArgs(["retry", "run-d1", "--json"]), true),
+    );
+    expect(code).toBe(0);
     expect(mocks.controlApiFetch.mock.lastCall?.[2]).toMatchObject({
       headers: { [CONTROL_STORE_IDENTITY_HEADER]: "1" },
     });
-    expect(mocks.printJson).toHaveBeenCalledWith(receipt);
+    expect(JSON.parse(text)).toEqual(receipt);
   });
 
   it("keeps the typed problem fields in the JSON envelope", async () => {
@@ -98,19 +91,21 @@ describe("retryCommand surfaces a typed refusal's message, not just its status",
       }),
     );
 
-    expect(await retryCommand(parseArgs(["retry", "run-d1"]), true)).toBe(1);
-    expect(mocks.printJson).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ok: false,
-        code: "trust_full_access_required",
-        message: "claudexor retry: full access is required for this project",
-        // Legacy alias: consumers that read `error` off the CLI envelope keep working.
-        error: "claudexor retry: full access is required for this project",
-        retryable: false,
-        requiredActions: ["grant full access to this project"],
-        context: { retryOf: "run-d1" },
-      }),
+    const { code, text } = await captureText(() =>
+      retryCommand(parseArgs(["retry", "run-d1", "--json"]), true),
     );
+    expect(code).toBe(1);
+    expect(JSON.parse(text)).toEqual({
+      exitCode: 1,
+      ok: false,
+      code: "trust_full_access_required",
+      message: "claudexor retry: full access is required for this project",
+      // Legacy alias: consumers that read `error` off the CLI envelope keep working.
+      error: "claudexor retry: full access is required for this project",
+      retryable: false,
+      requiredActions: ["grant full access to this project"],
+      context: { retryOf: "run-d1" },
+    });
   });
 
   it("still reads a legacy `error`-only body, so an old sender does not regress", async () => {
@@ -133,8 +128,8 @@ describe("retryCommand surfaces a typed refusal's message, not just its status",
       }),
     );
 
-    expect(await retryCommand(parseArgs(["retry", "run-d1"]), false)).toBe(0);
-    expect(mocks.print).toHaveBeenCalledWith("retry run-d1: queued (job-9)");
+    const result = await captureText(() => retryCommand(parseArgs(["retry", "run-d1"]), false));
+    expect(result).toEqual({ code: 0, text: "retry run-d1: queued (job-9)\n" });
   });
 
   it("run-again reports its refusal the same way", async () => {

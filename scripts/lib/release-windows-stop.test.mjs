@@ -40,7 +40,12 @@ const stillAlive = {
 
 describe("assembled Windows smoke daemon stop loop", () => {
   it("is cut from the exact release step", () => {
-    const loop = stopLoop();
+    const lf = readFileSync(join(repoRoot, ".github", "workflows", "release.yml"), "utf8").replace(
+      /\r\n/g,
+      "\n",
+    );
+    const loop = stopLoop(lf);
+    expect(stopLoop(lf.replace(/\n/g, "\r\n"))).toBe(loop);
     expect(loop).toContain("& node $entry --stop $env:VERSION $env:PREPARED_SHA");
     expect(loop.trimEnd().split("\n").at(-1)).toContain("$daemon.WaitForExit(");
   });
@@ -201,11 +206,6 @@ describe.each([
 
   it("extracts the literal script without its indentation or checkout CR", () => {
     expect(stepRunScript(checkout(step))).toBe("first\nsecond");
-  });
-
-  it("extracts the actual release stop loop on either checkout", () => {
-    const workflow = readFileSync(join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
-    expect(stopLoop(checkout(workflow))).toBe(stopLoop(checkout(workflow).replace(/\r\n/g, "\n")));
   });
 });
 

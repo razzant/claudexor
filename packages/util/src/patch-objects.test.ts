@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { prunePatchObjects, writePatchObject } from "./patch-objects.js";
 import { sha256 } from "./index.js";
 
@@ -58,6 +58,9 @@ describe("immutable patch publication", () => {
     );
     expect(fs.readFileSync(legacy, "utf8")).toBe("legacy bytes\n");
     expect(await prunePatchObjects(dir, false)).toBe(0);
+    expect(fs.readFileSync(legacy, "utf8")).toBe("legacy bytes\n");
+    expect(fs.readFileSync(join(dir, "display.patch"), "utf8")).toBe("+[redacted]\n");
+    expect(fs.readFileSync(join(dir, "exact.patch"), "utf8")).toBe("+original bytes\n");
   });
 
   it("replaces a mismatching cache inode without changing any existing hardlink", () => {
@@ -121,18 +124,29 @@ describe("immutable patch publication", () => {
     const anchor = join(dir, "anchors", "objects", "a.patch");
     writePatchObject(dir, run, "shared bytes", { durable: false });
     expect(fs.fsyncSync).not.toHaveBeenCalled();
-    const ino = fs.statSync(run).ino;
-    const flushed: { ino: number; file: boolean; anchorExists: boolean }[] = [];
+    const { dev, ino } = fs.statSync(run);
+    const flushed: { dev: number; ino: number; file: boolean; anchorExists: boolean }[] = [];
     const original = vi.mocked(fs.fsyncSync).getMockImplementation()!;
     vi.mocked(fs.fsyncSync).mockImplementation((fd) => {
       const stat = fs.fstatSync(fd);
-      flushed.push({ ino: stat.ino, file: stat.isFile(), anchorExists: fs.existsSync(anchor) });
+      flushed.push({
+        dev: stat.dev,
+        ino: stat.ino,
+        file: stat.isFile(),
+        anchorExists: fs.existsSync(anchor),
+      });
       original(fd);
     });
     writePatchObject(dir, anchor, "shared bytes");
-    expect(fs.statSync(anchor).ino).toBe(ino);
-    expect(flushed).toContainEqual({ ino, file: true, anchorExists: false });
-    expect(flushed.some((entry) => !entry.file && entry.anchorExists)).toBe(true);
+    expect(fs.statSync(anchor)).toMatchObject({ dev, ino });
+    expect(flushed).toContainEqual({ dev, ino, file: true, anchorExists: false });
+    const parent = fs.statSync(dirname(anchor));
+    expect(flushed).toContainEqual({
+      dev: parent.dev,
+      ino: parent.ino,
+      file: false,
+      anchorExists: true,
+    });
     expect(fs.readFileSync(anchor, "utf8")).toBe("shared bytes");
   });
 });

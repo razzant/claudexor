@@ -84,34 +84,76 @@ describe("daemon native account observation composition", () => {
     ]);
   });
 
-  it("keeps running-session quota through an unrelated login while refusing stale authentication proof", () => {
-    const { quota, factory } = fixture();
-    const observer = factory({
-      harnessId: "cursor",
-      profileId: "work",
-      route: "vendor_native",
-      requestedModel: "model-a",
-    });
-    credentialUnusableLedger.noteCredentialChange();
-    observer.observe(cooldown("vendor_native"));
-    observer.observe({
-      ...cooldown("vendor_native"),
-      rate_limit: undefined,
-      status: { kind: "api_retry", error_category: "authentication_failed" },
-    });
-    observer.observe({
-      type: "completed",
-      session_id: "fixture",
-      ts: new Date().toISOString(),
-      payload: { exit_code: 1 },
-    });
-    observer.finish();
-    expect(quota.read().snapshots).toMatchObject([
-      { subject: { harness: "cursor", subject_id: "work" } },
-    ]);
-    expect(credentialUnusableLedger.live()).toEqual([]);
-    expect(credentialUnusableLedger.honored()).toEqual([]);
-  });
+  it.each(["model-a", null])(
+    "keeps running-session quota across a credential change and rejects stale authentication proof (model %s)",
+    (requestedModel) => {
+      const registered = vi.fn(unreadable);
+      const { quota, factory } = fixture(registered);
+      const subject: CredentialExecutionSubject =
+        requestedModel === null
+          ? dispatched(null)
+          : { harnessId: "cursor", profileId: "work", route: "vendor_native", requestedModel };
+      for (const stale of [true, false]) {
+        const observer = factory(subject);
+        const success = factory({ ...subject, profileId: "spare", registration: undefined });
+        if (stale)
+          credentialUnusableLedger.noteCredentialChange(
+            requestedModel === null ? null : { harnessId: "codex", profileId: "unrelated" },
+          );
+        if (stale) observer.observe(cooldown("vendor_native"));
+        observer.observe({
+          ...cooldown("vendor_native"),
+          rate_limit: undefined,
+          status: { kind: "api_retry", error_category: "authentication_failed" },
+        });
+        observer.observe({
+          type: "completed",
+          session_id: "fixture",
+          ts: new Date().toISOString(),
+          payload: { exit_code: 1 },
+        });
+        observer.finish();
+        success.observe({
+          type: "usage",
+          session_id: "served",
+          ts: new Date().toISOString(),
+          usage: { input_tokens: 1, output_tokens: 1 },
+        });
+        success.finish();
+
+        expect(credentialUnusableLedger.live()).toMatchObject(
+          stale
+            ? []
+            : [
+                {
+                  harness_id: "cursor",
+                  profile_id: "work",
+                  model: null,
+                  code: "auth_revoked",
+                  source: "attempt_stream",
+                },
+              ],
+        );
+        expect(credentialUnusableLedger.honored()).toMatchObject(
+          stale
+            ? []
+            : [
+                {
+                  harness_id: "cursor",
+                  profile_id: "spare",
+                  model: null,
+                  credential_route: "vendor_native",
+                },
+              ],
+        );
+      }
+      expect(quota.read().snapshots).toMatchObject([
+        { subject: { harness: "cursor", subject_id: "work", credential_route: "vendor_native" } },
+      ]);
+      expect(held(quota)).toEqual(["Cooldown"]);
+      expect(registered).not.toHaveBeenCalled();
+    },
+  );
 
   it("rejects foreign event identity while preserving the bound profile", () => {
     const { quota, factory } = fixture();
@@ -206,19 +248,13 @@ describe("a late Cursor invoice and the dispatched registration (#318)", () => {
   });
 
   it("a current generation records the hold without reading the registry", () => {
-    const { quota, factory } = fixture(unreadable);
-    const observer = factory(dispatched(null));
-    observer.observe(invoice());
-    expect(held(quota)).toEqual([HOLD]);
-  });
-
-  it("a moved generation keeps ordinary quota observations without a registry proof", () => {
-    const { quota, factory } = fixture(unreadable);
-    const observer = factory(dispatched(null));
-    credentialUnusableLedger.noteCredentialChange();
-    observer.observe(cooldown("vendor_native"));
-    expect(quota.read().snapshots).toMatchObject([{ subject: { subject_id: "work" } }]);
-    expect(held(quota)).not.toContain(HOLD);
+    for (const created of [null, STAMP]) {
+      const registered = vi.fn(unreadable);
+      const { quota, factory } = fixture(registered);
+      factory(dispatched(created)).observe(invoice());
+      expect(held(quota)).toEqual([HOLD]);
+      expect(registered).not.toHaveBeenCalled();
+    }
   });
 });
 
@@ -260,11 +296,15 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
   });
 
   it("ingests AGY reactive 429 on current generation without reading registry, and across binding-preserving edits while registration is unchanged", () => {
-    const { quota: q1, factory: f1 } = fixture(unreadable);
-    f1(agyDispatched(null)).observe(agyQuota429());
-    expect(q1.read().snapshots).toMatchObject([
-      { subject: { harness: "agy", subject_id: "acct-a" }, source: "agy_rate_limit" },
-    ]);
+    for (const created of [null, STAMP]) {
+      const registered = vi.fn(unreadable);
+      const { quota, factory } = fixture(registered);
+      factory(agyDispatched(created)).observe(agyQuota429());
+      expect(quota.read().snapshots).toMatchObject([
+        { subject: { harness: "agy", subject_id: "acct-a" }, source: "agy_rate_limit" },
+      ]);
+      expect(registered).not.toHaveBeenCalled();
+    }
 
     const { quota: q2, factory: f2 } = fixture(() => [
       { ...agyRow, display_name: "renamed", enabled: false },
@@ -327,10 +367,11 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
     ["unscoped AGY login", "agy", null, "darwin", false],
     ["sibling AGY login on win32 os_user store", "agy", "acct-b", "win32", false],
   ])(
-    "scopes late AGY 429 retention across %s (retained=%s)",
+    "scopes late AGY 429 and continuation eligibility across %s",
     (_label, loginHarness, loginProfile, platform, expectedRetained) => {
       const { quota, factory } = fixture(() => [agyRow]);
       const observer = factory(agyDispatched());
+      expect(observer.bindingCurrent?.()).toBe(true);
       const readiness = { invalidate: vi.fn() };
       bustLoginCredentialState(
         () => quota,
@@ -341,8 +382,13 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
         false,
         platform,
       );
+      expect(observer.bindingCurrent?.()).toBe(expectedRetained);
       observer.observe(agyQuota429());
-      expect(quota.read().snapshots.length > 0).toBe(expectedRetained);
+      expect(quota.read().snapshots).toMatchObject(
+        expectedRetained
+          ? [{ subject: { harness: "agy", subject_id: "acct-a" }, source: "agy_rate_limit" }]
+          : [],
+      );
     },
   );
 
@@ -357,8 +403,16 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
       route: "vendor_native",
       requestedModel: null,
     });
-    // bind() (2 harnesses) + AGY's single initial bindingGeneration() check.
+    expect(codexObs.bindingCurrent).toBeUndefined();
+    // Both bind once. Only AGY consults the profile's continuation fence.
     expect(windowChecks).toHaveBeenCalledTimes(3);
+    expect(windowChecks.mock.calls).toEqual(
+      expect.arrayContaining([
+        ["agy", undefined],
+        ["agy", "acct-a"],
+        ["codex", undefined],
+      ]),
+    );
     windowChecks.mockClear();
 
     for (let i = 0; i < 50; i += 1) {
@@ -383,48 +437,6 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
       true,
     ],
     [
-      "a sibling AGY profile login",
-      () =>
-        bustLoginCredentialState(
-          () => fixture().quota,
-          accounts,
-          { invalidate: vi.fn() },
-          "agy",
-          "acct-b",
-          false,
-          "darwin",
-        ),
-      true,
-    ],
-    [
-      "an unrelated harness login",
-      () =>
-        bustLoginCredentialState(
-          () => fixture().quota,
-          accounts,
-          { invalidate: vi.fn() },
-          "codex",
-          "cx-1",
-          false,
-          "darwin",
-        ),
-      true,
-    ],
-    [
-      "a login of the dispatched profile",
-      () =>
-        bustLoginCredentialState(
-          () => fixture().quota,
-          accounts,
-          { invalidate: vi.fn() },
-          "agy",
-          "acct-a",
-          false,
-          "darwin",
-        ),
-      false,
-    ],
-    [
       "a binding-replacing profile mutation",
       () => credentialUnusableLedger.clearSubject("agy", "acct-a", false),
       false,
@@ -435,21 +447,13 @@ describe("late AGY reactive quota and the dispatched registration (#819)", () =>
       false,
     ],
   ])(
-    "an AGY execution's continuation fence after %s is current=%s (first-dispatch binding, this profile only)",
+    "an AGY execution's continuation fence after %s (first-dispatch binding, this profile only)",
     (_label, change, current) => {
       const { factory } = fixture(() => [agyRow]);
       const observer = factory(agyDispatched());
       expect(observer.bindingCurrent?.()).toBe(true);
       change();
       expect(observer.bindingCurrent?.()).toBe(current);
-      // Other harnesses' observers carry no fence (no in-call continuation sends).
-      const codex = factory({
-        harnessId: "codex",
-        profileId: "cx-1",
-        route: "vendor_native",
-        requestedModel: null,
-      });
-      expect(codex.bindingCurrent).toBeUndefined();
     },
   );
 });

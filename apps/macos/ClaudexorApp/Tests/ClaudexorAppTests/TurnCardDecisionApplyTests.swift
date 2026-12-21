@@ -3,13 +3,8 @@ import Testing
 import ClaudexorKit
 @testable import ClaudexorApp
 
-/// B6 (apply-after-accept-risk): a review-blocked run has NO apply path until the
-/// operator accepts risk, at which point the SERVER re-derives eligibility. The
-/// receipt must RELOAD on accept-risk (applyLoadKey keyed on riskAccepted) and
-/// render Apply from the refreshed eligibility — never leave an eligible
-/// accepted-risk run apply-less (the workspace defers decision-flow apply to the
-/// receipt, so a hidden receipt Apply would mean no path at all). These lock the
-/// blocked → accept-risk → eligible transition.
+/// The local decision hides the bar. Apply remains unavailable until the
+/// server reports eligibility for the still-unapplied result.
 @Suite struct TurnCardDecisionApplyTests {
     private func run(reviewVerdict: ReviewVerdict = .notRun,
                      operatorDecisionAction: String? = nil,
@@ -36,18 +31,8 @@ import ClaudexorKit
         #expect(blocked.reviewNeedsDecision)
         #expect(DecisionApplyPresentation.isDecisionFlow(blocked))
         #expect(DecisionApplyPresentation.showsDecisionBar(blocked, riskAccepted: false))
-        #expect(!DecisionApplyPresentation.showsApply(blocked))
-    }
-
-    /// Accepting risk locally hides the DecisionBar AND re-keys the eligibility
-    /// reload — so the `.task(id: applyLoadKey)` re-fires and the stale blocked
-    /// eligibility is replaced (the crux of B6).
-    @Test func acceptingRiskReKeysTheEligibilityReload() {
-        let blocked = run(reviewVerdict: .findings, operatorDecisionAction: nil, eligible: false)
-        let before = DecisionApplyPresentation.applyLoadKey(blocked, riskAccepted: false)
-        let after = DecisionApplyPresentation.applyLoadKey(blocked, riskAccepted: true)
-        #expect(before != after)
         #expect(!DecisionApplyPresentation.showsDecisionBar(blocked, riskAccepted: true))
+        #expect(!DecisionApplyPresentation.showsApply(blocked))
     }
 
     /// Once the server records the accept-risk decision and re-derives

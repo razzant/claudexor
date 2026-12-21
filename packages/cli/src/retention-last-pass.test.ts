@@ -1,9 +1,10 @@
 import { expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlGcReceipt, GcHoldClass } from "@claudexor/schema";
-import { RETENTION_AGE_REVISIT_MS } from "@claudexor/daemon";
+import { logLine } from "./log-line.js";
+import { logPath, RETENTION_AGE_REVISIT_MS } from "@claudexor/daemon";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { chunks, uploadRequest } from "../../daemon/src/store/test-support/resource-fixture.js";
 import { afterRetention, serializeRetention } from "./retention-lifetime.js";
@@ -20,6 +21,7 @@ afterEachClosed(async () => {
   // This test's removals, taken before its closes: a later test never runs them.
   const ownedRemovals = removals.splice(0).reverse();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const close of cleanup.splice(0).reverse()) await close();
   return () => {
     for (const remove of ownedRemovals) remove();
@@ -122,16 +124,23 @@ it("reports no known completion on an initial failure and reads a legacy summary
 it("persists held class/count/since through reopen and log truncation; preview preserves it and a clean pass clears it", async () => {
   const { root, sql } = await fixture();
   const held = receipt();
+  vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
+  const log = logPath();
+  expect(log).toBe(join(root, "daemon", "claudexord.log"));
+  logLine(log, "missing_partition: /fixture/root");
+  expect(readFileSync(log, "utf8")).toContain("missing_partition");
   held.held.roots = 2;
   held.holds = [{ class: "missing_partition", count: 2, example: "/fixture/root" }];
   await recordLastRetention(async () => held, sql.store)({ dry_run: false });
   const first = readLastRetention(sql.store)!;
   expect(first.outcome).toBe("held");
-  expect(first.holds[0]?.count).toBe(2);
-  const since = first.holds[0]!.since;
-  expect(since).toBe(first.started_at);
+  expect(first.holds).toEqual([
+    { class: "missing_partition", count: 2, example: "/fixture/root", since: first.started_at },
+  ]);
+  const since = first.started_at;
   await sql.close();
-  writeFileSync(join(root, "daemon.log"), "");
+  truncateSync(log, 0);
+  expect(readFileSync(log, "utf8")).toBe("");
   const reopened = await sqlFixture(root);
   cleanup.push(() => reopened.close());
   expect(readLastRetention(reopened.store)).toEqual(first);
@@ -237,7 +246,8 @@ it("periodic retention uses the daemon's history policy and releases cancelled i
       token: "fixture",
       maxHistory: 0,
       idempotencyRetentionMs: 0,
-      now: () => new Date(Date.now() + 31 * 24 * 60 * 60 * 1000),
+      // Inside the default 30-day window: only this daemon's zero interval expires the id.
+      now: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
     },
     authReadiness: () => ({ invalidate() {} }),
     agent: () => async () => ({ lifecycle: "succeeded" }),
@@ -319,10 +329,12 @@ it("bounds accumulated diagnostics to 16 KiB and never reports truncation or err
   await recordLastRetention(async () => data, sql.store)({ dry_run: false });
   const last = readLastRetention(sql.store)!;
   expect(last.outcome).toBe("truncated");
-  expect(last.holds.every((hold) => hold.count === 10)).toBe(true);
+  expect(last.holds.map((hold) => [hold.class, hold.count]).sort()).toEqual(
+    GcHoldClass.options.map((kind) => [kind, 10]).sort(),
+  );
   expect(last.errors.count).toBe(200);
   expect(Buffer.byteLength(JSON.stringify(last))).toBeLessThanOrEqual(16 * 1024);
-  await recordLastRetention(
+  const preview = recordLastRetention(
     afterRetention(
       async () => receipt(),
       () => {
@@ -330,7 +342,8 @@ it("bounds accumulated diagnostics to 16 KiB and never reports truncation or err
       },
     ),
     sql.store,
-  )({ dry_run: true }).catch(() => {});
+  );
+  await expect(preview({ dry_run: true })).rejects.toThrow("outer failure");
   expect(readLastRetention(sql.store)).toEqual(last);
   const errors = receipt();
   errors.errors = ["cannot clean"];
@@ -382,6 +395,15 @@ it("carries every absent hold class and conservative counts only while truncated
   previous.holds = GcHoldClass.options.map((kind) => ({ class: kind, count: 1, example: kind }));
   await recordLastRetention(async () => previous, sql.store)({ dry_run: false });
   const first = readLastRetention(sql.store)!;
+  expect(first.held).toEqual({ roots: 2, native_homes: 3 });
+  expect(first.holds).toEqual(
+    GcHoldClass.options.map((kind) => ({
+      class: kind,
+      count: 1,
+      example: kind,
+      since: first.started_at,
+    })),
+  );
   const partial = receipt();
   partial.truncated = true;
   partial.held = { roots: 1, native_homes: 1 };
@@ -400,7 +422,7 @@ it("carries every absent hold class and conservative counts only while truncated
   expect(readLastRetention(sql.store)).toMatchObject({
     outcome: "held",
     held: partial.held,
-    holds: [expected[0]],
+    holds: [{ ...partial.holds[0], since: first.started_at }],
   });
 });
 it.each(["cancel-inventory", "throw-before-inventory"])(
@@ -415,6 +437,11 @@ it.each(["cancel-inventory", "throw-before-inventory"])(
     ];
     await recordLastRetention(async () => held, sql.store)({ dry_run: false });
     const previous = readLastRetention(sql.store)!;
+    expect(previous.held).toEqual({ roots: 2, native_homes: 1 });
+    expect(previous.holds).toEqual([
+      { class: "missing_partition", count: 2, example: "/held", since: previous.started_at },
+      { class: "native_home_veto", count: 1, example: "/native", since: previous.started_at },
+    ]);
     let enter!: () => void;
     const entered = new Promise<void>((resolve) => {
       enter = resolve;
@@ -462,23 +489,10 @@ it.each(["cancel-inventory", "throw-before-inventory"])(
 );
 it.each([
   "not JSON",
+  JSON.stringify({ outcome: "future_outcome" }),
   JSON.stringify({ outcome: "future_outcome", holds: [{ class: "future_class" }] }),
-])("replaces an unreadable stored record without wedging retention: %s", async (value) => {
-  const { sql } = await fixture();
-  sql.store.transaction(() =>
-    sql.store.prepare("INSERT INTO meta(key,value) VALUES('retention_last_pass',?)").run(value),
-  );
-  const run = vi.fn(async () => receipt());
-  await recordLastRetention(run, sql.store)({ dry_run: false });
-  expect(run).toHaveBeenCalledTimes(1);
-  expect(readLastRetention(sql.store)).toMatchObject({
-    outcome: "completed",
-    freed_bytes: 17,
-    holds: [],
-  });
-});
-it.each(["not JSON", JSON.stringify({ outcome: "future_outcome" })])(
-  "GET returns null with a diagnostic for an unreadable record without running GC: %s",
+])(
+  "GET reports an unreadable record without running GC and the next pass replaces it: %s",
   async (value) => {
     const { root, sql } = await fixture();
     sql.store.transaction(() =>
@@ -508,6 +522,14 @@ it.each(["not JSON", JSON.stringify({ outcome: "future_outcome" })])(
     expect(
       sql.store.prepare("SELECT value FROM meta WHERE key='retention_last_pass'").get(),
     ).toEqual({ value });
+    const pass = vi.fn(async () => receipt());
+    await recordLastRetention(pass, sql.store)({ dry_run: false });
+    expect(pass).toHaveBeenCalledTimes(1);
+    expect(readLastRetention(sql.store)).toMatchObject({
+      outcome: "completed",
+      freed_bytes: 17,
+      holds: [],
+    });
   },
 );
 it("propagates a write failure without replacing the preceding durable record", async () => {

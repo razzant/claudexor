@@ -106,6 +106,8 @@ export interface RunOwnedSpawn<T extends ChildProcess> {
 export interface RunOwnedSpawnOptions {
   /** Register the child in the process registry under this name (and its marker). */
   register?: string;
+  /** Called synchronously when the OS created this child, before further I/O. */
+  onLaunched?: () => void;
   /** Test seam: the underlying spawn (default `node:child_process` spawn). */
   spawnFn?: (binary: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
 }
@@ -133,6 +135,7 @@ export function spawnRunOwned<T extends ChildProcess = ChildProcess>(
   for (const observer of launchObservers) observer({ binary, args, marker, shared: store?.shared });
   const launch = enterScopeCgroup({ binary, args: [...args] }, env);
   const child = (run.spawnFn ?? spawn)(launch.binary, launch.args, { ...options, env }) as T;
+  if (typeof child.pid === "number" && child.pid > 0) run.onLaunched?.();
   const registration =
     run.register !== undefined && typeof child.pid === "number"
       ? registerChildProcess(child.pid, run.register, marker)

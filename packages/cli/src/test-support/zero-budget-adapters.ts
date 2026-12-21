@@ -74,7 +74,7 @@ function recorded(real: HarnessAdapter): HarnessAdapter {
   void _program;
   const observeCatalog = (spec?: HarnessModelSpec) =>
     zero.catalogs.push({ harness: id, diagnosticGeneration: spec?.diagnosticGeneration ?? null });
-  return {
+  const observed: HarnessAdapter = {
     ...adapter,
     doctor: async (spec) => {
       zero.doctors.push({ harness: id, diagnosticGeneration: spec.diagnosticGeneration ?? null });
@@ -158,6 +158,10 @@ function recorded(real: HarnessAdapter): HarnessAdapter {
       } as HarnessEvent;
     },
   };
+  // The engine may send a fresh Claude try through the contextual entrypoint
+  // to record writer exit. Intercept that same physical send as well.
+  if (real.runWithContext) observed.runWithContext = (spec) => observed.run(spec);
+  return observed;
 }
 
 /**

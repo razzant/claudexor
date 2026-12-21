@@ -22,22 +22,24 @@ import {
   setGlobalGenerationInTx,
 } from "@claudexor/daemon";
 import type { HarnessEvent } from "@claudexor/schema";
-import {
-  DECLINE_MESSAGE,
-  handleControlRequestFrame,
-} from "../../harness-claude/src/interactive.js";
-import { unavailableDenyMessage } from "../../harness-claude/src/question-outcome.js";
+import { handleControlRequestFrame } from "../../harness-claude/src/interactive.js";
+import { DECLINED, CHANNEL_FAILURE } from "./test-support/claude-question-replies.js";
 import { interactionChannelFor } from "../../orchestrator/src/interaction.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
 const closers: Array<() => void | Promise<void>> = [];
+const roots: string[] = [];
 afterEachClosed(async () => {
+  const owned = roots.splice(0);
   for (const close of closers.splice(0).reverse()) await close();
+  return () => {
+    for (const root of owned) rmSync(root, { recursive: true, force: true });
+  };
 });
 
 async function sqlRegistry() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cx-surface-failure-")));
-  closers.push(() => rmSync(root, { recursive: true, force: true }));
+  roots.push(root);
   const store = await EngineStore.open({
     daemonDir: root,
     workerEntry: resolve(import.meta.dirname, "../../daemon/dist/store/flusher-worker.js"),
@@ -172,13 +174,13 @@ function expectChannelFailureRecorded(
         request_id: "ask-1",
         response: {
           behavior: "deny",
-          message: unavailableDenyMessage("answer_channel_failed"),
+          message: CHANNEL_FAILURE,
           interrupt: false,
         },
       },
     },
   ]);
-  expect.soft(asked.writes[0]).not.toContain(DECLINE_MESSAGE);
+  expect.soft(asked.writes[0]).not.toContain(DECLINED);
 }
 
 const ANSWER = {
@@ -215,6 +217,9 @@ it("rejects the Claude adapter's request with the registry's cause instead of a 
     },
     {
       emit: (type: string, payload: Record<string, unknown>) => events.push({ type, payload }),
+      emitLanded: async (type: string, payload: Record<string, unknown>) => {
+        events.push({ type, payload });
+      },
     } as never,
     runId,
     "task",
@@ -273,7 +278,9 @@ it("withdraws a registered question whose announcement the journal refused, so n
   expectChannelFailureRecorded(asked, appendFailure.message);
 
   // The failure to record the question stays this request's failure, itself.
-  expect(asked.settlements).toEqual([{ kind: "rejected", error: appendFailure }]);
+  expect(asked.settlements).toHaveLength(1);
+  const settlement = asked.settlements[0]!;
+  expect(settlement.kind === "rejected" && settlement.error).toBe(appendFailure);
   expect(appended).toEqual(["interaction.requested"]);
   // The registry had accepted the question before the append failed. Nothing
   // will read an answer to it, so it is withdrawn: not pending, durably

@@ -2,7 +2,13 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import { RunFailure, RunTelemetry, makeOutcomeFacts, type HarnessEvent } from "@claudexor/schema";
+import {
+  RunFailure,
+  RunTelemetry,
+  makeOutcomeFacts,
+  type HarnessEvent,
+  type RunReason,
+} from "@claudexor/schema";
 import { convergenceAuthor } from "./candidateTerminals.js";
 import type { CandidateRun } from "./candidateEvidence.js";
 import { InRunContinuity } from "./inrun-continuity.js";
@@ -31,10 +37,25 @@ function* unpaid(emit: Emit): Generator<HarnessEvent> {
 }
 
 /** An untyped failure; eligible for structural rotation before work starts. */
-function* broke(emit: Emit): Generator<HarnessEvent> {
+function* broke(emit: Emit, attemptId?: string): Generator<HarnessEvent> {
   yield emit({ type: "started" });
   yield emit({ type: "error", error: "stream broke" });
-  yield emit({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } });
+  yield emit({
+    type: "completed",
+    payload: {
+      exit_code: 1,
+      harness_reported_error: true,
+      ...(attemptId
+        ? {
+            vendor_failure: {
+              code: "failed-" + attemptId,
+              message: "cause for " + attemptId,
+              source: "codex_rollout",
+            },
+          }
+        : {}),
+    },
+  });
 }
 
 const failureOf = (o: Outcome) =>
@@ -53,8 +74,8 @@ describe("a failure names its author, never a diagnostic stand-in", () => {
       profiles: ["a"],
       maxRetries: 0,
       input: { n: 2, inPlace: false, review: true, synthesis: "never" },
-      script: function* ({ emit }) {
-        yield* broke(emit);
+      script: function* ({ emit, spec }) {
+        yield* broke(emit, basename(dirname(spec.cwd)));
       },
     });
     expect(o.spawns, o.result.summary).toHaveLength(2);
@@ -63,28 +84,20 @@ describe("a failure names its author, never a diagnostic stand-in", () => {
     expect(failure.attemptId).toBeNull();
     expect(failure.attemptIsAuthor).toBeUndefined();
     expect(failure.vendorFailure).toBeNull();
+    expect(failure.poolAttempts).toMatchObject([
+      {
+        attemptId: "a01",
+        vendorFailure: { code: "failed-a01", message: "cause for a01", source: "codex_rollout" },
+      },
+      {
+        attemptId: "a02",
+        vendorFailure: { code: "failed-a02", message: "cause for a02", source: "codex_rollout" },
+      },
+    ]);
     // Both candidates ran on the one lane: only that is named.
     expect(failure.harnessId).toBe("fake");
     expect(failure.rawDetailRef).toMatch(/^attempts\/a0\d\/attempt\.yaml$/);
     expect(existsSync(join(o.result.runDir, failure.rawDetailRef!))).toBe(true);
-  });
-
-  it("deep scan: a lone failed scout is the failure's author", async () => {
-    const o = await run({
-      mode: "ask",
-      profiles: ["a"],
-      maxRetries: 0,
-      input: { deepScan: true, n: 1 },
-      script: function* ({ emit }) {
-        yield* broke(emit);
-      },
-    });
-    expect(o.result.lifecycle).toBe("failed");
-    expect(failureOf(o)).toMatchObject({
-      attemptId: "a01",
-      attemptIsAuthor: true,
-      harnessId: "fake",
-    });
   });
 
   it("Ask: a session handoff that fails to settle fails the attempt with its route", async () => {
@@ -119,6 +132,30 @@ describe("a failure names its author, never a diagnostic stand-in", () => {
       finish.mockRestore();
     }
   });
+
+  it("deep scan: a lone failed scout owns its voiced failure and vendor record", async () => {
+    const o = await run({
+      mode: "ask",
+      profiles: ["a"],
+      maxRetries: 0,
+      input: { deepScan: true, n: 1 },
+      script: function* ({ emit }) {
+        yield* broke(emit, "a01");
+      },
+    });
+    expect(o.spawns).toHaveLength(1);
+    expect(o.result.lifecycle).toBe("failed");
+    const failure = failureOf(o);
+    expect(failure).toMatchObject({
+      category: "harness_error",
+      code: null,
+      attemptId: "a01",
+      attemptIsAuthor: true,
+      harnessId: "fake",
+      vendorFailure: { code: "failed-a01", message: "cause for a01", source: "codex_rollout" },
+    });
+    expect(failure.safeMessage).toContain("a01/fake: stream broke");
+  });
 });
 
 describe("the convergence terminal names the last attempt only for its own failure", () => {
@@ -141,10 +178,10 @@ describe("the convergence terminal names the last attempt only for its own failu
   });
 
   const last = { attemptId: "a02", harnessId: "fake", errored: true } as CandidateRun;
-  const author = (lifecycle: "failed" | "cancelled", reason: string | null, decision = false) =>
+  const author = (lifecycle: "failed" | "cancelled", reason: RunReason, decision = false) =>
     convergenceAuthor(
       last,
-      makeOutcomeFacts(lifecycle, { reason } as never),
+      makeOutcomeFacts(lifecycle, { reason }),
       decision,
       lifecycle === "failed" ? "stream broke" : null,
       undefined,
@@ -153,7 +190,7 @@ describe("the convergence terminal names the last attempt only for its own failu
   it.each([
     ["budget exhausted", author("failed", "budget_exhausted")],
     ["budget overshoot", author("failed", "budget_overshoot")],
-    ["cancelled", author("cancelled", "cancelled")],
+    ["cancelled", author("cancelled", "user_cancelled")],
     ["needs a decision", author("failed", "not_converged", true)],
   ])("%s: no attempt is the author", (_case, named) => {
     expect(named).toEqual({ harnessId: null, attemptId: null });
@@ -181,9 +218,12 @@ describe("an unpaid-invoice refusal leads to the invoice, not a reinstall", () =
     expect(o.result.lifecycle).toBe("failed");
     expect(o.spawns, o.result.summary).toHaveLength(1);
     const failure = failureOf(o);
-    if (lane.mode === "plan") {
-      expect(failure).toMatchObject({ phase: "harness", attemptId: "p01", harnessId: "fake" });
-    }
+    expect(failure).toMatchObject({
+      phase: "harness",
+      attemptId: lane.mode === "plan" ? "p01" : "a01",
+      attemptIsAuthor: true,
+      harnessId: "fake",
+    });
     const actions = failure.nextActions;
     expect(actions[0]).toMatch(INVOICE);
     expect(actions.join(" ")).not.toMatch(/install/);
@@ -272,6 +312,7 @@ describe("an unpaid-invoice refusal leads to the invoice, not a reinstall", () =
     expect(failure.attemptId).toBeNull();
     expect(failure.attemptIsAuthor).toBeUndefined();
     expect(failure.code).toBeNull();
+    expect(failure.vendorFailure).toBeNull();
     expect(failure.safeMessage).toContain("stream broke");
     expect(failure.nextActions[0]).toMatch(INVOICE);
     expect(failure.nextActions).toContain("Inspect the other failed attempts in diagnostics");

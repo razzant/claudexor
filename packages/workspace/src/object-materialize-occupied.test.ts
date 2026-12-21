@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
 import {
-  existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -199,6 +198,8 @@ describe.skipIf(process.platform === "win32")("a path the result adds", () => {
 
     expect(written).toEqual({ ok: true, changed: 3, treeMutated: true });
     expect(readFileSync(join(repo, "new/deep/file.txt"), "utf8")).toBe("new\n");
+    expect(readFileSync(join(repo, "kept.txt"), "utf8")).toBe("changed\n");
+    expect(lstatSync(join(repo, "old.txt"), { throwIfNoEntry: false })).toBeUndefined();
   });
 
   it("delivers a new file into an ignored directory, leaving what the directory holds", async () => {
@@ -226,6 +227,7 @@ describe.skipIf(process.platform === "win32")("a path the result adds", () => {
       changed: 1,
       treeMutated: true,
     });
+    expect(readFileSync(join(repo, "empty/new.txt"), "utf8")).toBe("delivered\n");
   });
 
   it("delivers a tracked file turning into a directory, and a tracked directory into a file", async () => {
@@ -280,7 +282,6 @@ describe.skipIf(process.platform === "win32")("a path the result adds", () => {
 
     expect(written).toMatchObject({ ok: true, treeMutated: true });
     expect(readFileSync(join(repo, "dir/a.txt"), "utf8")).toBe("new spelling\n");
-    expect(existsSync(join(repo, "dir/a.txt"))).toBe(true);
   });
 
   it("on a filesystem that folds case, a rename that only changes case is no occupied path", async () => {

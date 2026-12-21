@@ -1,11 +1,9 @@
-import Foundation
+import SwiftUI
 import Testing
 import ClaudexorKit
 @testable import ClaudexorApp
 
-/// D17: the plan question card's answer collection is a PURE composer —
-/// completeness (which questions still need an answer) and the follow-up
-/// plan-turn prompt encoding are unit-tested here; the view is only collection.
+/// D17: answer completeness and the exact follow-up plan prompt.
 @Suite struct PlanQuestionCardTests {
     private func single(_ id: String, _ prompt: String, _ opts: [(String, String)]) -> PlanQuestion {
         PlanQuestion(id: id, kind: "single", prompt: prompt,
@@ -56,73 +54,23 @@ import ClaudexorKit
             [legacy], selections: [:], freeText: ["q1": "Use a flat file"]))
     }
 
-    private func answerTurn(
-        id: String,
-        source: String?,
-        runId: String? = nil,
-        retryable: Bool? = nil
-    ) -> ThreadTurnInfo {
-        ThreadTurnInfo(
-            id: id,
-            threadId: "thread-1",
-            runId: runId,
-            parentRunId: "plan-1",
-            answersPlanRunId: source,
-            planRunId: nil,
-            kind: "followup",
-            prompt: "Answers to your plan questions:\n- Store? → SQLite",
-            run: nil,
-            enqueueError: retryable.map {
-                TurnEnqueueErrorInfo(
-                    message: "refused",
-                    retryable: $0,
-                    failedAt: "2026-08-02T00:00:00Z")
-            },
-            createdAt: "2026-08-02T00:00:00Z")
-    }
-
-    @Test func submittedStateComesFromTheDurableAnswerTurnRelation() throws {
-        let unrelated = answerTurn(id: "u", source: "other", runId: "run-u")
-        let nonRetryable = answerTurn(id: "n", source: "plan-1", retryable: false)
-        let accepted = answerTurn(id: "a", source: "plan-1", runId: "run-a")
-        let selected = try #require(PlanAnswerSubmission.acceptedTurn(
-            sourcePlanRunId: "plan-1",
-            turns: [unrelated, nonRetryable, accepted]))
-        #expect(selected.id == "a")
-    }
-
-    @Test func queuedAndRetryableAnswerTurnsAlsoSuppressDuplicateSubmission() {
-        let queued = answerTurn(id: "q", source: "plan-1")
-        #expect(PlanAnswerSubmission.acceptedTurn(
-            sourcePlanRunId: "plan-1", turns: [queued])?.id == "q")
-
-        let retryable = answerTurn(id: "r", source: "plan-1", retryable: true)
-        #expect(PlanAnswerSubmission.acceptedTurn(
-            sourcePlanRunId: "plan-1", turns: [retryable])?.id == "r")
-
-        let failed = answerTurn(id: "f", source: "plan-1", retryable: false)
-        #expect(PlanAnswerSubmission.acceptedTurn(
-            sourcePlanRunId: "plan-1", turns: [failed]) == nil)
-    }
-
     @Test func encodeUsesOptionLabelsAndAppendsFreeText() {
         let qs = [
             single("q1", "Which store?", [("a", "SQLite"), ("b", "Postgres")]),
-            multi("q2", "Which targets?", [("x", "macOS"), ("y", "iOS"), ("z", "Linux")]),
+            multi("q2", "Which targets?", [("z", "macOS"), ("y", "iOS"), ("x", "Linux")]),
             text("q3", "Any constraints?"),
         ]
         let prompt = PlanAnswerComposer.encode(
             qs,
             selections: ["q1": ["b"], "q2": ["x", "z"]],
             freeText: ["q3": "no external network"])
-        // Labels, not raw ids; the leading line names the intent.
-        #expect(prompt.hasPrefix("Answers to your plan questions:\n"))
-        #expect(prompt.contains("Which store? → Postgres"))
-        // Multi answers join with commas (order follows the option list).
-        #expect(prompt.contains("Which targets? → macOS, Linux"))
-        #expect(prompt.contains("Any constraints? → no external network"))
-        // Raw option ids never leak into the prompt.
-        #expect(!prompt.contains("→ b"))
+        // Match the exact follow-up prompt, including option order (z before x).
+        #expect(prompt == """
+            Answers to your plan questions:
+            - Which store? → Postgres
+            - Which targets? → macOS, Linux
+            - Any constraints? → no external network
+            """)
     }
 
     @Test func ownWordsOverrideAStaleChipSelection() {
@@ -140,24 +88,57 @@ import ClaudexorKit
         let prompt = PlanAnswerComposer.encode(qs, selections: [:], freeText: [:])
         #expect(prompt.contains("Store? → (no answer)"))
     }
+}
 
-    /// The gate that drives the card's presence and the destructive override:
-    /// only a `needs_answers` plan run with parsed questions raises the card.
-    @Test func needsAnswersGateMatchesPlanReadiness() {
-        let qs = [single("q1", "Store?", [("a", "SQLite")])]
-        var task = TaskRun(
-            id: "r1", title: "t", prompt: "", mode: .plan, phase: .succeeded,
-            project: "p", harnesses: [.claude], n: 1, createdAt: .now, updatedAt: .now,
-            spendUsd: 0, capUsd: 0, routeProof: .verified, attentionNote: nil,
-            plan: [], activity: [], candidates: [], findings: [], diff: [])
-        task.planQuestions = qs
-        task.planReadiness = PlanReadiness(state: "needs_answers", questionCount: 1)
-        let raises = { (t: TaskRun) in
-            t.mode == .plan && t.planReadiness?.state == "needs_answers" && !t.planQuestions.isEmpty
+extension KeyboardFocusTests {
+    @MainActor @Test func needsAnswersGateMatchesPlanReadiness() async throws {
+        let source = try HistoryTestSource(count: 1)
+        source.runs[0].mode = .plan
+        source.runs[0].planQuestions = [
+            PlanQuestion(id: "q", kind: "single", prompt: "Store?",
+                         options: [PlanQuestionOption(id: "a", label: "SQLite")], allowText: true)
+        ]
+        let target = TurnStartTarget.existing(locationID: .local, threadID: source.detail.thread.id,
+                                              repoRoot: nil, workspaceMode: "in_place", eligibleHarnesses: [])
+        let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
+        func labels() async throws -> [String] {
+            let history = try source.store(loaded: true)
+            model.selectedHistory = history
+            let row = try #require(history.rows.first)
+            let card = TurnCard(turn: row.turnInfo, target: target, routingOptions: TurnOptions(),
+                                executionRoot: nil, historyRow: row)
+            let text = await hostedLabels(card.environment(model).environment(ConversationPresentation()), width: 900)
+            #expect(text.contains(row.prompt))
+            return text
         }
-        #expect(raises(task))
-        // A ready plan never raises the card (implement is not overridden).
-        task.planReadiness = PlanReadiness(state: "ready", questionCount: 0)
-        #expect(!raises(task))
+
+        source.runs[0].planReadiness = PlanReadiness(state: "ready", questionCount: 0)
+        let ready = try await labels()
+        #expect(!ready.contains("The plan needs your answers"))
+        #expect(ready.contains("Implement plan"))
+
+        source.runs[0].planReadiness = PlanReadiness(state: "needs_answers", questionCount: 1)
+        let open = try await labels()
+        #expect(open.contains("The plan needs your answers"))
+        #expect(open.contains("Store?"))
+        #expect(open.contains("Submit answers"))
+        #expect(open.contains("Implement anyway"))
+        #expect(!open.contains("Answers submitted"))
+
+        let answer = "Use a flat file"
+        source.transform = { page in
+            var turns = page["turns"] as! [[String: Any]]
+            turns[0]["answeredByTurnId"] = "reply"
+            turns[0]["answeredByPrompt"] = [
+                "id": "reply", "prompt": answer,
+                "promptInfo": ["textBytes": answer.utf8.count, "totalTextBytes": answer.utf8.count, "truncated": false]
+            ] as [String: Any]
+            page["turns"] = turns
+        }
+        let submitted = try await labels()
+        #expect(submitted.contains("Answers submitted"))
+        #expect(submitted.contains(answer))
+        #expect(!submitted.contains("Submit answers"))
+        #expect(!submitted.contains("Store?"))
     }
 }

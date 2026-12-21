@@ -8,12 +8,30 @@ import {
   ControlProblem,
   CredentialProfile,
   type ControlModelCatalogResponse,
-  type ModelCatalogEntry,
+  type ModelAccountChoice,
 } from "@claudexor/schema";
 import type { ModelAdapter } from "@claudexor/core";
-import { selectModelCatalog, type ModelCatalogSelection } from "./model-catalog-selection.js";
+import {
+  capableAlternative,
+  selectModelCatalog,
+  type ModelCatalogSelection,
+} from "./model-catalog-selection.js";
+import { poolExhausted } from "./model-service-refusals.js";
 
 const harnessId = "codex";
+/** A catalog row naming the requested model. */
+const LISTED: ControlModelCatalogResponse["models"][number] = {
+  id: "test-model",
+  label: null,
+  isDefault: true,
+  contextWindow: null,
+  maxContextWindow: null,
+  maxOutputTokens: null,
+  inputModalities: [],
+  reasoningEfforts: [],
+  defaultReasoningEffort: null,
+  supportedOptions: [],
+};
 
 function profile(id: string): CredentialProfile {
   return CredentialProfile.parse({
@@ -25,24 +43,40 @@ function profile(id: string): CredentialProfile {
   });
 }
 
-function entry(id: string): ModelCatalogEntry {
-  return {
-    id,
-    label: null,
-    isDefault: true,
-    contextWindow: 272000,
-    maxContextWindow: 872000,
-    maxOutputTokens: null,
-    inputModalities: ["text"],
-    reasoningEfforts: ["medium"],
-    defaultReasoningEffort: "medium",
-    supportedOptions: [],
-  };
-}
-
-function catalog(id: string, models: string[]): ControlModelCatalogResponse {
-  return {
-    source: harnessId,
+async function select(options: {
+  accounts: string[];
+  recheck?: (id: string) => Error | null;
+  account?: ModelAccountChoice;
+  requireBoundFallbackOnOutage?: boolean;
+  /** Recorded before selection: a newer read of account a, with these fields. */
+  newer?: Partial<ControlModelCatalogResponse>;
+  /** Then a login holds the mutation window: the read's generation is unknown. */
+  unknownGeneration?: boolean;
+  /** The model source (adapter id) serving the catalog; the login stays Codex's. */
+  source?: string;
+  inventoryAbsence?: ModelAdapter["inventoryAbsence"];
+  /** The clean-alternative scan, and its report of the accounts it passed. */
+  unmarkedOnly?: boolean;
+  seen?: Array<ModelCatalogSelection["binding"]>;
+  /** Accounts whose catalog lists the model. */
+  listed?: string[];
+  /** Accounts with a live soft refusal observation for the model (no capability row). */
+  marked?: string[];
+  /** Record a newer catalog while the selection awaits its live recheck. */
+  during?: (id: string, move: (id: string) => void) => void;
+  /** No account left is the pool's own exhaustion, so retained fallbacks are tried. */
+  exhausted?: boolean;
+}) {
+  let mutating = false;
+  const unusable = new CredentialUnusableLedger(undefined, () => mutating);
+  const capabilities = new ModelCapabilityLedger(unusable.credentials, () => Date.now());
+  const quota = () => ({ ingest: () => {} }) as unknown as QuotaRegistry;
+  const reads: string[] = [];
+  const picks: string[] = [];
+  const rechecks: string[] = [];
+  const source = options.source ?? harnessId;
+  const catalogOf = (id: string): ControlModelCatalogResponse => ({
+    source,
     credentialProfileId: id,
     accountFingerprint: id,
     observedAt: new Date().toISOString(),
@@ -50,70 +84,61 @@ function catalog(id: string, models: string[]): ControlModelCatalogResponse {
     provenance: "provider_http",
     clientVersion: "0.156.1",
     clientVersionSource: "verified_transport",
-    models: models.map(entry),
-  };
-}
-
-/** The refusal the live Codex transport raises when its catalog read never
- * reached the provider; `scope` marks the failure as the shared endpoint's. */
-function networkRefusal(code: string, scope?: string): Error {
-  return Object.assign(new Error("fetch failed"), {
-    problem: ControlProblem.parse({
-      code: "catalog_unavailable",
-      message: `The model provider could not be reached from this machine (${code}).`,
-      retryable: true,
-      context: scope
-        ? { cause: "network", errorCode: code, networkScope: scope }
-        : { cause: "network", errorCode: code },
-    }),
+    models: options.listed?.includes(id) ? [LISTED] : [],
   });
-}
-
-/** The pool's own refusal, as the account layer projects it. */
-function poolNetworkRefusal(): Error {
-  return Object.assign(new Error("pool exhausted"), {
-    problem: ControlProblem.parse({
-      code: "catalog_unavailable",
-      message:
-        "The model provider could not be reached from this machine (ENOTFOUND); every account it read failed to connect",
-      retryable: true,
-      context: {
-        source: harnessId,
-        poolCause: "network",
-        cause: "network",
-        errorCode: "ENOTFOUND",
-        poolCauses: [],
+  const move = (id: string) =>
+    capabilities.observeCatalog(
+      harnessId,
+      {
+        ...catalogOf(id),
+        observedAt: new Date(Date.now() + 60_000).toISOString(),
+        capabilityFingerprint: "moved-default",
       },
-    }),
-  });
-}
-
-async function select(options: {
-  accounts: string[];
-  inventoryAbsence?: "advisory" | "authoritative";
-  read: (profile: CredentialProfile) => Promise<ControlModelCatalogResponse>;
-  recheck?: (profile: CredentialProfile) => Error | null;
-  poolRefusal?: Error;
-}) {
-  const unusable = new CredentialUnusableLedger();
-  const capabilities = new ModelCapabilityLedger(unusable.credentials, () => Date.now());
-  const quota = () => ({ ingest: () => {} }) as unknown as QuotaRegistry;
-  const reads: string[] = [];
-  const picks: string[] = [];
-  const rechecks: string[] = [];
-  const accounts = [...options.accounts];
-  const adapter = {
-    id: harnessId,
-    inventoryAbsence: options.inventoryAbsence,
-    catalog: async ({ profile: selected }: { profile: CredentialProfile }) => {
-      reads.push(selected.profile_id);
-      return options.read(selected);
+      unusable.credentials.generation(harnessId, id),
+    );
+  const marks = (options.marked ?? []).map((id) => ({
+    kind: "refused" as const,
+    harness_id: harnessId,
+    profile_id: id,
+    requested_model: "test-model",
+    account_fingerprint: id,
+    observed_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+  }));
+  const adapter: ModelAdapter = {
+    id: source,
+    inventoryAbsence: options.inventoryAbsence ?? "advisory",
+    catalog: async ({ profile: selected }): Promise<ControlModelCatalogResponse> => {
+      const id = selected.profile_id;
+      reads.push(id);
+      if (id === "b")
+        throw Object.assign(new Error("fetch failed"), {
+          problem: ControlProblem.parse({
+            code: "catalog_unavailable",
+            message: "The model provider could not be reached from this machine (ENOTFOUND).",
+            retryable: true,
+            context: { cause: "network", errorCode: "ENOTFOUND", networkScope: "shared_endpoint" },
+          }),
+        });
+      return catalogOf(id);
     },
     invoke: vi.fn(),
-  } as unknown as ModelAdapter;
+  };
+  if (options.newer)
+    capabilities.observeCatalog(
+      harnessId,
+      {
+        ...catalogOf("a"),
+        observedAt: new Date(Date.now() + 60_000).toISOString(),
+        ...options.newer,
+      },
+      unusable.credentials.generation(harnessId, "a"),
+    );
+  mutating = options.unknownGeneration === true;
   const pick = async (excluded: Set<string>) => {
-    const next = accounts.find((id) => !excluded.has(id));
-    if (!next) throw options.poolRefusal ?? poolNetworkRefusal();
+    const next = options.accounts.find((id) => !excluded.has(id));
+    if (!next && options.exhausted) throw poolExhausted(source, null, new Map());
+    if (!next) throw new Error("unexpected pick after the outage");
     picks.push(next);
     return profile(next);
   };
@@ -123,123 +148,61 @@ async function select(options: {
     selection = await selectModelCatalog({
       adapter,
       harnessId,
-      account: { mode: "auto" },
+      account: options.account ?? { mode: "auto" },
       model: "test-model",
       signal: new AbortController().signal,
       capabilities,
       unusable,
       quota,
+      requireBoundFallbackOnOutage: options.requireBoundFallbackOnOutage,
+      unmarkedOnly: options.unmarkedOnly,
+      seen: options.seen,
+      observations: () => marks,
       recheck: async (selected: CredentialProfile) => {
         rechecks.push(selected.profile_id);
-        return { refusal: options.recheck?.(selected) ?? null };
+        options.during?.(selected.profile_id, move);
+        return { refusal: options.recheck?.(selected.profile_id) ?? null };
       },
       pick,
     });
   } catch (caught) {
     error = caught;
   }
-  return { selection, error, reads, picks, rechecks };
+  return { selection, error, reads, picks, rechecks, capabilities };
 }
 
 describe("selectModelCatalog and a proven shared-endpoint failure", () => {
-  it("stops picking and reading after the shared endpoint is proven unreachable", async () => {
-    const run = await select({
-      accounts: ["a", "b", "c"],
-      read: async () => {
-        throw networkRefusal("ENOTFOUND", "shared_endpoint");
-      },
-    });
-    expect(run.reads).toEqual(["a"]);
-    expect(run.picks).toEqual(["a"]);
-    expect(run.error).toMatchObject({
-      problem: {
-        code: "catalog_unavailable",
-        retryable: true,
-        context: { poolCause: "network", cause: "network", errorCode: "ENOTFOUND", poolCauses: [] },
-      },
-    });
-  });
-
-  it("keeps trying the other accounts after an account-scoped refusal", async () => {
-    const run = await select({
-      accounts: ["a", "b"],
-      read: async () => {
-        throw networkRefusal("ECONNREFUSED");
-      },
-    });
-    expect(run.reads).toEqual(["a", "b"]);
-    expect(run.picks).toEqual(["a", "b"]);
-    expect(run.error).toMatchObject({
-      problem: { code: "catalog_unavailable", context: { poolCause: "network" } },
-    });
-  });
-
-  it("keeps today's behaviour for a provider HTTP answer", async () => {
-    const run = await select({
-      accounts: ["a", "b"],
-      poolRefusal: Object.assign(new Error("pool exhausted"), {
-        problem: ControlProblem.parse({
-          code: "credential_pool_exhausted",
-          message: "No managed account can currently serve this model request",
-          retryable: false,
-          context: { source: harnessId, poolCause: "unavailable", resetsAt: null },
-        }),
-      }),
-      read: async () => {
-        throw Object.assign(new Error("catalog refusal"), {
-          problem: ControlProblem.parse({
-            code: "catalog_unavailable",
-            message: "Codex did not return a model catalog.",
-            retryable: false,
-            context: {},
-          }),
-        });
-      },
-    });
-    expect(run.reads).toEqual(["a", "b"]);
-    expect(run.error).toMatchObject({
-      problem: { code: "credential_pool_exhausted", context: { poolCause: "unavailable" } },
-    });
-  });
-
-  it("returns the selected account in the ordinary case", async () => {
-    const run = await select({
-      accounts: ["a", "b"],
-      read: async (selected) => catalog(selected.profile_id, ["test-model"]),
-    });
-    expect(run.reads).toEqual(["a"]);
-    expect(run.picks).toEqual(["a"]);
-    expect(run.error).toBeUndefined();
-    expect(run.selection?.profile.profile_id).toBe("a");
-    expect(run.selection?.reason).toBe("listed");
-  });
-
-  it("keeps an advisory candidate usable and rechecks it", async () => {
-    const run = await select({
-      accounts: ["a", "b", "unread"],
-      inventoryAbsence: "advisory",
-      read: async (selected) => {
-        if (selected.profile_id === "b") throw networkRefusal("ENOTFOUND", "shared_endpoint");
-        return catalog(selected.profile_id, []);
-      },
-    });
-    expect(run.reads).toEqual(["a", "b"]);
-    expect(run.picks).toEqual(["a", "b"]);
-    expect(run.rechecks).toEqual(["a", "a"]);
-    expect(run.error).toBeUndefined();
-    expect(run.selection?.profile.profile_id).toBe("a");
-    expect(run.selection?.reason).toBe("unlisted_fallback");
-  });
+  it.each([false, true])(
+    "rechecks the advisory fallback and carries the shared outage (unread sibling=%s)",
+    async (unread) => {
+      const run = await select({
+        accounts: unread ? ["a", "b", "unread"] : ["a", "b"],
+      });
+      expect(run.reads).toEqual(["a", "b"]);
+      expect(run.picks).toEqual(["a", "b"]);
+      expect(run.rechecks).toEqual(["a", "a"]);
+      expect(run.error).toBeUndefined();
+      expect(run.selection?.profile.profile_id).toBe("a");
+      expect(run.selection?.reason).toBe("unlisted_fallback");
+      expect(run.selection?.catalogOutage).toMatchObject({
+        problem: {
+          code: "catalog_unavailable",
+          retryable: true,
+          context: {
+            poolCause: "network",
+            cause: "network",
+            errorCode: "ENOTFOUND",
+            networkScope: "shared_endpoint",
+          },
+        },
+      });
+    },
+  );
 
   it("keeps a newly refused fallback's cause without claiming a verdict for unread profiles", async () => {
     let rechecks = 0;
     const run = await select({
       accounts: ["a", "b", "unread"],
-      inventoryAbsence: "advisory",
-      read: async (selected) => {
-        if (selected.profile_id === "b") throw networkRefusal("ENOTFOUND", "shared_endpoint");
-        return catalog(selected.profile_id, []);
-      },
       recheck: () =>
         ++rechecks === 1
           ? null
@@ -256,31 +219,116 @@ describe("selectModelCatalog and a proven shared-endpoint failure", () => {
       },
     });
   });
+});
 
-  it("carries the proven shared-endpoint outage with the fallback it keeps", async () => {
+describe("the clean-alternative scan", () => {
+  it("continues to a clean sibling when a catalog changed during its live recheck", async () => {
     const run = await select({
-      accounts: ["a", "b"],
-      inventoryAbsence: "advisory",
-      read: async (selected) => {
-        if (selected.profile_id === "b") throw networkRefusal("ENOTFOUND", "shared_endpoint");
-        return catalog(selected.profile_id, []);
+      accounts: ["a", "c"],
+      listed: ["a", "c"],
+      unmarkedOnly: true,
+      during: (id, move) => {
+        if (id === "a") move(id);
       },
     });
-    // The already-read candidate stays usable; the proven outage travels
-    // with it, so the operation never reads the network again.
-    expect(run.reads).toEqual(["a", "b"]);
     expect(run.error).toBeUndefined();
-    expect(run.selection?.profile.profile_id).toBe("a");
-    expect(run.selection?.catalogOutage).toMatchObject({
-      problem: {
-        code: "catalog_unavailable",
-        retryable: true,
-        context: {
-          poolCause: "network",
-          cause: "network",
-          errorCode: "ENOTFOUND",
-          networkScope: "shared_endpoint",
+    expect(run.selection?.profile.profile_id).toBe("c");
+    expect(run.reads).toEqual(["a", "c"]);
+  });
+
+  it.each(["none", "during its recheck", "after reporting it"] as const)(
+    "counts a soft-marked account only while its read may still serve: change=%s",
+    async (when) => {
+      const seen: Array<ModelCatalogSelection["binding"]> = [];
+      const run = await select({
+        accounts: ["a", "c"],
+        listed: ["a", "c"],
+        marked: ["a"],
+        unmarkedOnly: true,
+        exhausted: true,
+        seen,
+        recheck: (id) =>
+          id === "c" ? Object.assign(new Error("login lost"), { code: "auth_required" }) : null,
+        during: (id, move) => {
+          if (when === "during its recheck" && id === "a") move("a");
+          if (when === "after reporting it" && id === "c") move("a");
         },
+      });
+      expect(run.selection).toBeUndefined();
+      expect(run.reads).toEqual(["a", "c"]);
+      expect(seen).toHaveLength(when === "during its recheck" ? 0 : 1);
+      expect(capableAlternative(run.capabilities, seen)).toBe(when === "none");
+    },
+  );
+});
+
+describe("selectModelCatalog for a pinned account", () => {
+  it("keeps the read's own binding, so a catalog changed after it is a proven change", async () => {
+    const run = await select({
+      accounts: ["a"],
+      account: { mode: "pin", profileId: "a" },
+      requireBoundFallbackOnOutage: true,
+    });
+    expect(run.error).toBeUndefined();
+    expect(run.selection?.reason).toBe("pinned");
+    const binding = run.selection?.binding;
+    expect(binding).toBeDefined();
+    expect(run.capabilities.changed(binding!)).toBe(false);
+    // A concurrent catalog read records a newer revision of this account's catalog.
+    run.capabilities.observeCatalog(
+      harnessId,
+      { ...run.selection!.catalog, capabilityFingerprint: "moved-default" },
+      run.capabilities.credentials.generation(harnessId, "a"),
+    );
+    expect(run.capabilities.changed(binding!)).toBe(true);
+  });
+
+  it.each([
+    ["an identical", "current", { newer: {} }],
+    ["a different", "stale", { newer: { capabilityFingerprint: "moved-default" } }],
+    [
+      "a different",
+      "unknown",
+      { newer: { capabilityFingerprint: "moved-default" }, unknownGeneration: true },
+    ],
+  ] as const)(
+    "judges a read that finished after %s newer read was recorded (%s generation)",
+    async (_n, outcome, options) => {
+      // A generation and an ordinary read that names a model alike.
+      for (const requireBoundFallbackOnOutage of [true, undefined]) {
+        const run = await select({
+          accounts: ["a"],
+          account: { mode: "pin", profileId: "a" },
+          requireBoundFallbackOnOutage,
+          ...options,
+        });
+        // No other read is made for a refused one.
+        expect(run.reads).toEqual(["a"]);
+        if (outcome === "stale") {
+          expect(run.selection).toBeUndefined();
+          expect(run.error).toMatchObject({ code: "auth_changed" });
+          continue;
+        }
+        expect(run.error).toBeUndefined();
+        const binding = run.selection?.binding;
+        if (outcome === "unknown") expect(binding).toBeUndefined();
+        else expect(run.capabilities.changed(binding!)).toBe(false);
+      }
+    },
+  );
+
+  it("names the requested source in its catalog miss", async () => {
+    const run = await select({
+      accounts: ["a"],
+      account: { mode: "pin", profileId: "a" },
+      source: "claude",
+      inventoryAbsence: "authoritative",
+    });
+    expect(run.selection).toBeUndefined();
+    expect(run.error).toMatchObject({
+      problem: {
+        code: "model_unavailable",
+        context: { source: "claude", credentialProfileId: "a", requestedModel: "test-model" },
       },
     });
   });

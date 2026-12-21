@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -23,7 +23,6 @@ import {
   observeAuthSwitch,
   observeBudgetSignals,
   promptWithEngineConstraints,
-  promptWithGateArgvDisclosure,
   safeErrorMessage,
   winnerNeedsHuman,
 } from "./runSupport.js";
@@ -103,22 +102,13 @@ describe("safeErrorMessage (a thrown value never reports as no error)", () => {
     // repo's own secret scan (CI step 1), which is the same convention the
     // redaction tests below and in attemptFinalize.test.ts already follow.
     const fakeToken = ["sk-ant", "1234567890abcdefghij"].join("-");
-    expect(safeErrorMessage(new Error(`token ${fakeToken}`))).not.toContain(fakeToken);
+    const message = safeErrorMessage(new Error(`token ${fakeToken}`));
+    expect(message).not.toContain(fakeToken);
+    expect(message).toBe("token [redacted]");
   });
 });
 
 describe("promptWithEngineConstraints (QA-022: protected paths + gate argv in one seam)", () => {
-  it("appends the gate argv even when there are no protected paths", () => {
-    const out = promptWithEngineConstraints(
-      "task",
-      [],
-      [],
-      [],
-      [{ program: "node", args: ["--test"] }],
-    );
-    expect(out).toContain('- ["node","--test"]');
-  });
-
   it("renders protected-path constraints AND the gate argv together", () => {
     const out = promptWithEngineConstraints(
       "task",
@@ -130,6 +120,7 @@ describe("promptWithEngineConstraints (QA-022: protected paths + gate argv in on
     expect(out).toContain("Protected paths:");
     expect(out).toContain("- config/**");
     expect(out).toContain("Auto-protected paths:");
+    expect(out.split("\n")).toContain("- test/**");
     expect(out).toContain('- ["make","check"]');
   });
 
@@ -138,47 +129,48 @@ describe("promptWithEngineConstraints (QA-022: protected paths + gate argv in on
   });
 });
 
-describe("promptWithGateArgvDisclosure (QA-022 FIX B: candidate sees the exact gate argv)", () => {
-  it("returns the prompt unchanged when there are no gates", () => {
-    expect(promptWithGateArgvDisclosure("do the task", [])).toBe("do the task");
-  });
-
-  it("appends each gate as an exact JSON argv list (no shell string)", () => {
-    const out = promptWithGateArgvDisclosure("do the task", [
-      {
-        program: "/Applications/Claudexor.app/Contents/Resources/node",
-        args: ["--test", "test/counter.test.js"],
-      },
-    ]);
-    expect(out).toContain("do the task");
-    expect(out).toContain(
-      '- ["/Applications/Claudexor.app/Contents/Resources/node","--test","test/counter.test.js"]',
+describe("exact gate argv in the candidate prompt (QA-022)", () => {
+  it("lists every gate in order without protected paths", () => {
+    const out = promptWithEngineConstraints(
+      "do the task",
+      [],
+      [],
+      [],
+      [
+        { program: "node", args: ["--test"] },
+        {
+          program: "/Applications/Claudexor.app/Contents/Resources/node",
+          args: ["--test", "test/counter.test.js"],
+        },
+        { program: "make", args: [] },
+      ],
     );
+    expect(out).toContain("do the task");
+    expect(out.split("\n").filter((line) => line.startsWith("- ["))).toEqual([
+      '- ["node","--test"]',
+      '- ["/Applications/Claudexor.app/Contents/Resources/node","--test","test/counter.test.js"]',
+      '- ["make"]',
+    ]);
     // The exact program the deterministic gate runs must be reusable verbatim.
     expect(out).toContain("do not substitute a bare `node`/`npm`");
-  });
-
-  it("renders a program with no args as a single-element argv", () => {
-    const out = promptWithGateArgvDisclosure("x", [{ program: "make", args: [] }]);
-    expect(out).toContain('- ["make"]');
   });
 
   it("discloses a credential-shaped argv token exactly, as the gate runner executes it (INV-146)", async () => {
     // Assembled at runtime so the source never holds a contiguous token at rest.
     const fakeToken = ["sk-ant", "1234567890abcdefghij"].join("-");
-    // A fixture assertion: exit 0 only when it receives the exact argument.
+    const args = [fakeToken, "second argument"];
     const gate = {
       id: "fixture",
       program: process.execPath,
       args: [
         "-e",
-        "process.exit(process.argv[1] === process.argv[2] ? 0 : 1)",
-        fakeToken,
-        fakeToken,
+        `require("node:fs").appendFileSync("argv.jsonl",JSON.stringify(process.argv.slice(1))+"\\n")`,
+        ...args,
       ],
     };
-    const out = promptWithGateArgvDisclosure("x", [gate]);
+    const out = promptWithEngineConstraints("x", [], [], [], [gate]);
     const line = out.split("\n").find((entry) => entry.startsWith("- ["));
+    expect(line).toBeDefined();
     const disclosed = JSON.parse(line!.slice(2)) as string[];
     expect(disclosed).toEqual([gate.program, ...gate.args]);
     // Reusing the disclosed argv verbatim runs exactly what the gate runner runs.
@@ -190,7 +182,13 @@ describe("promptWithGateArgvDisclosure (QA-022 FIX B: candidate sees the exact g
       );
       expect(actual?.status).toBe("passed");
       expect(reused?.status).toBe("passed");
+      expect(actual?.command).toBe(line!.slice(2));
       expect(reused?.command).toBe(actual?.command);
+      const received = readFileSync(join(cwd, "argv.jsonl"), "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((row) => JSON.parse(row));
+      expect(received).toEqual([args, args]);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -529,11 +527,13 @@ describe("observeAuthSwitch journals its marker aside (#704)", () => {
     async (otherLost) => {
       const dir = mkdtempSync(join(tmpdir(), "cx-auth-switch-"));
       const path = join(dir, "events.jsonl");
+      const markers: unknown[] = [];
       const log = new EventLog(
         path,
         "run-1",
         "task-1",
         (event) => {
+          if (event.type === "route.fallback.auth_switched") markers.push(event.payload);
           const refused = otherLost
             ? event.payload["text"] === "lost"
             : event.type === "route.fallback.auth_switched";
@@ -571,6 +571,17 @@ describe("observeAuthSwitch journals its marker aside (#704)", () => {
             type: "run.completed",
           });
         }
+        await orderedAppender.drained(path);
+        expect(markers).toMatchObject([
+          {
+            attempt_id: "a01",
+            from_harness: "codex",
+            to_harness: "codex",
+            from_auth_mode: "local_session",
+            to_auth_mode: "api_key",
+            reason: "auth_unavailable",
+          },
+        ]);
       } finally {
         log.dispose();
         await orderedAppender.settledUnder(dir).catch(() => undefined);

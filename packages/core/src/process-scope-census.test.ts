@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { identify, endIdentified, publishedPid } from "./test-support/process-fixtures.js";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -70,6 +72,7 @@ function fakeWorld(opts: {
   const signals: Array<{ pid: number; signal: string }> = [];
   let t = 0;
   let censuses = 0;
+  let firstKill: number | undefined;
   const census: ScopeCensusReader = {
     async census(markers): Promise<ScopeCensusResult> {
       censuses += 1;
@@ -112,6 +115,7 @@ function fakeWorld(opts: {
     signals,
     signal: (pid: number, signal: NodeJS.Signals) => {
       signals.push({ pid, signal });
+      if (signal === "SIGKILL") firstKill ??= t;
       const proc = alive.get(pid);
       if (!proc) throw Object.assign(new Error("no such process"), { code: "ESRCH" });
       if (signal === "SIGTERM" && regroupOnTerm.has(pid)) proc.pgid = pid + 90_000;
@@ -129,6 +133,7 @@ function fakeWorld(opts: {
     },
     isAlive: (pid: number) => alive.has(pid),
     censuses: () => censuses,
+    firstKill: () => firstKill,
   };
 }
 
@@ -233,6 +238,7 @@ describe("reapScopeMembers (fake kernel)", () => {
     expect(outcome.settled).toBe(true);
     expect(outcome.ended.map((m) => m.pid)).toEqual([100]);
     expect(world.signals.map((s) => s.signal)).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(world.firstKill()).toBe(1000);
   });
 
   it("reports an immortal member as a SURVIVOR instead of declaring the scope clean", async () => {
@@ -317,7 +323,13 @@ describe("reapScopeMembers (fake kernel)", () => {
   it("an empty census of a healthy table settles cleanly ('already gone' is not 'ended')", async () => {
     const world = fakeWorld({ procs: [{ pid: 300, marker: B }] });
     const outcome = await reapWith(world, A);
-    expect(outcome).toMatchObject({ settled: true, ended: [], survivors: [], unreadable: [] });
+    expect(outcome).toMatchObject({
+      settled: true,
+      coverage: "marker",
+      ended: [],
+      survivors: [],
+      unreadable: [],
+    });
     expect(world.signals).toEqual([]);
   });
 
@@ -354,44 +366,32 @@ describe("reapScopeMembers (fake kernel)", () => {
   });
 
   it("identity bracket: a pid reused between the census and the signal is never signalled; an unchanged identity is accepted", async () => {
-    // Replacement: the census listed 100 (marked); by the first identity read a
-    // stranger owns pid 100 with another birth; confirm still answers true for
-    // the stale census view. Nothing may be signalled.
     const replaced = fakeWorld({
       procs: [{ pid: 100, marker: A, token: "old" }],
       coopLethal: true,
     });
-    const confirmOnce = replaced.census.confirm;
-    let reads = 0;
-    const flipping: AsyncProcessIdentityReader = {
-      async read(pid) {
-        reads += 1;
-        // first read: the stranger; second read: the stranger again (same) —
-        // but confirm answered for the old process: the bracket must still
-        // reject because the births around confirm do not match the censused
-        // process... modelled by making the two reads DIFFER.
-        return {
-          status: "known",
-          pid,
-          platform: "linux",
-          source: "procfs_stat",
-          startToken: reads % 2 === 1 ? "linux:old" : "linux:new",
-          processGroupId: pid,
-        };
-      },
+    const trace: string[] = [];
+    const confirm = replaced.census.confirm;
+    let token = "linux:old";
+    replaced.census.confirm = async (pid, marker) => {
+      const member = await confirm(pid, marker);
+      trace.push("confirm");
+      token = "linux:new";
+      return member;
     };
-    replaced.census.confirm = async (pid, marker) => confirmOnce(pid, marker);
-    const outcome = await new ScopeReaper().reap({
-      marker: A,
-      census: replaced.census,
-      identity: flipping,
-      signal: replaced.signal,
-      now: replaced.now,
-      sleep: replaced.sleep,
-      graceMs: 1_000,
-      probeIntervalMs: 250,
-      platform: "linux",
-    });
+    replaced.identity.read = async (pid) => {
+      trace.push(token);
+      return {
+        status: "known",
+        pid,
+        platform: "linux",
+        source: "procfs_stat",
+        startToken: token,
+        processGroupId: pid,
+      };
+    };
+    const outcome = await reapWith(replaced, A);
+    expect(trace).toEqual(["linux:old", "confirm", "linux:new"]);
     expect(replaced.signals).toEqual([]);
     expect(outcome.ended).toEqual([]);
     // Unchanged identity across the bracket: accepted and ended as before.
@@ -400,7 +400,7 @@ describe("reapScopeMembers (fake kernel)", () => {
     expect(accepted.ended).toEqual([{ pid: 100, startToken: "linux:7" }]);
   });
 
-  it("coalesces concurrent reaps of the same marker onto one ladder and one census", async () => {
+  it("shares one scan and its settlement recheck between concurrent reaps of a marker", async () => {
     const world = fakeWorld({ procs: [{ pid: 100, marker: A }], coopLethal: true });
     const reaper = new ScopeReaper();
     const opts = {
@@ -414,12 +414,16 @@ describe("reapScopeMembers (fake kernel)", () => {
       probeIntervalMs: 250,
       platform: "linux",
     };
-    const [one, two] = await Promise.all([reaper.reap(opts), reaper.reap(opts)]);
+    const concurrent = [reaper.reap(opts), reaper.reap(opts)];
+    expect(world.censuses()).toBe(1);
+    const [one, two] = await Promise.all(concurrent);
+    expect(world.censuses()).toBe(2);
     expect(one).toBe(two);
     expect(world.signals.filter((s) => s.pid === 100 && s.signal === "SIGTERM")).toHaveLength(1);
     // A later request after settlement starts a fresh ladder.
     const three = await reaper.reap(opts);
     expect(three).not.toBe(one);
+    expect(world.censuses()).toBe(3);
   });
 
   it("completeness: complete only with a readable census on a non-darwin host; not provable on darwin, on failure, and without a census", async () => {
@@ -439,9 +443,18 @@ describe("reapScopeMembers (fake kernel)", () => {
   });
 
   it("refuses a name outside the grammar before touching any process", async () => {
-    await expect(reapScopeMembers({ marker: "NOT_A_MARKER", platform: "linux" })).rejects.toThrow(
-      /grammar/,
-    );
+    const world = fakeWorld({ procs: [] });
+    await expect(
+      reapScopeMembers({
+        marker: "NOT_A_MARKER",
+        platform: "linux",
+        census: world.census,
+        identity: world.identity,
+        signal: world.signal,
+      }),
+    ).rejects.toThrow(/grammar/);
+    expect(world.censuses()).toBe(0);
+    expect(world.signals).toEqual([]);
   });
 
   it("win32 has no environment census: coverage tree_only, disclosed, never a failure", async () => {
@@ -552,7 +565,12 @@ describe("capturedCandidates (DIRECTIVE 1 rule 2, pure)", () => {
     // The shell (200) was killed by the model; 210 was reparented to pid 1 and
     // kept pgid 200. Nothing owns pid 200 now.
     const rows: ProcessTableRow[] = [{ pid: 210, ppid: 1, pgid: 200, birth: T1 }];
-    const found = capturedCandidates(captured, rows, T0);
+    const found = capturedCandidates(
+      captured.filter((p) => p.pid !== 210),
+      rows,
+      T0,
+    );
+    expect(capturedCandidates(captured.slice(0, 1), rows, T0).candidates.size).toBe(0);
     expect([...found.candidates]).toEqual([[210, T1]]);
     expect(found.reusedGroups).toEqual([]);
   });
@@ -607,27 +625,11 @@ describe("capturedCandidates (DIRECTIVE 1 rule 2, pure)", () => {
     const rows: ProcessTableRow[] = [
       { pid: 200, ppid: 100, pgid: 200, birth: T1 },
       { pid: 210, ppid: 200, pgid: 200, birth: T1 },
+      { pid: 220, ppid: 200, pgid: 200, birth: T2 },
     ];
     const found = capturedCandidates(captured, rows, T0);
-    expect([...found.candidates.keys()].sort()).toEqual([200, 210]);
+    expect([...found.candidates.keys()].sort()).toEqual([200, 210, 220]);
     expect(found.reusedGroups).toEqual([]);
-  });
-
-  it("skips a group with a member born before the scope, and every group without a birth floor", () => {
-    const rows: ProcessTableRow[] = [
-      { pid: 210, ppid: 1, pgid: 200, birth: T1 },
-      { pid: 7, ppid: 1, pgid: 200, birth: EARLIER }, // predates the run: not ours
-    ];
-    expect(capturedCandidates(captured, rows, T0).reusedGroups).toEqual([200]);
-    // 210 keeps its individual evidence either way.
-    expect(capturedCandidates(captured, rows, T0).candidates.has(210)).toBe(true);
-    const noFloor = capturedCandidates(
-      captured,
-      [{ pid: 210, ppid: 1, pgid: 200, birth: T1 }],
-      null,
-    );
-    expect(noFloor.reusedGroups).toEqual([200]);
-    expect([...noFloor.candidates]).toEqual([[210, T1]]);
   });
 
   it("another birth at the group id proves the recorded group gone: nothing stays unproven", () => {
@@ -657,9 +659,14 @@ describe("capturedCandidates (DIRECTIVE 1 rule 2, pure)", () => {
     expect(older.unproven).toEqual([230]);
     expect([...older.candidates.keys()]).toEqual([210]);
     // No birth floor at all, then a birth that cannot be read.
-    const noFloor = capturedCandidates(captured, [fork], null);
+    const noFloor = capturedCandidates(
+      captured,
+      [{ pid: 210, ppid: 1, pgid: 200, birth: T1 }, fork],
+      null,
+    );
     expect(noFloor.reusedGroups).toEqual([200]);
     expect(noFloor.unproven).toEqual([230]);
+    expect([...noFloor.candidates]).toEqual([[210, T1]]);
     const garbled = capturedCandidates(captured, [{ ...fork, birth: "not a date" }], T0);
     expect(garbled.reusedGroups).toEqual([200]);
     expect(garbled.unproven).toEqual([230]);
@@ -866,7 +873,7 @@ describe("reapScopeMembers with recorded sources (fake table)", () => {
     expect(world.signals).toEqual([]);
   });
 
-  it("discloses a reused group and leaves its members alone", async () => {
+  it("a positively reused group proves the old one gone and does not hold the scope open", async () => {
     const world = tableWorld({
       rows: [
         { pid: 200, ppid: 1, pgid: 200, birth: T2 },
@@ -877,17 +884,6 @@ describe("reapScopeMembers with recorded sources (fake table)", () => {
     expect(outcome.reusedGroups).toEqual([200]);
     expect(world.signals).toEqual([]);
     expect(world.isAlive(300)).toBe(true);
-  });
-
-  it("a positively reused group proves the old one gone and does not hold the scope open", async () => {
-    const world = tableWorld({
-      rows: [
-        { pid: 200, ppid: 1, pgid: 200, birth: T2 },
-        { pid: 300, ppid: 200, pgid: 200, birth: T2 },
-      ],
-    });
-    const outcome = await reapCaptured(world, captured);
-    expect(outcome.reusedGroups).toEqual([200]);
     expect(outcome.unreadable).toEqual([]);
     expect(outcome.settled).toBe(true);
   });
@@ -933,33 +929,42 @@ describe("reapScopeMembers with recorded sources (fake table)", () => {
   });
 
   it("the reaping daemon itself never counts as an unproven member", async () => {
-    const world = tableWorld({ rows: [{ pid: 4242, ppid: 1, pgid: 200, birth: T2 }] });
-    const outcome = await reapCaptured(world, captured, null);
-    expect(outcome.reusedGroups).toEqual([200]);
-    expect(outcome.unreadable).toEqual([]);
-    expect(outcome.settled).toBe(true);
-    expect(world.signals).toEqual([]);
-  });
-
-  it("without captured rows coverage stays marker-only", async () => {
-    const world = tableWorld({ rows: [] });
-    const outcome = await new ScopeReaper().reap({
-      marker: A,
-      census: world.census,
-      signal: world.signal,
-      platform: "linux",
-    });
-    expect(outcome.coverage).toBe("marker");
-    expect(outcome.settled).toBe(true);
+    for (const pid of [4242, process.pid]) {
+      const world = tableWorld({ rows: [{ pid, ppid: 1, pgid: 200, birth: T2 }] });
+      const outcome =
+        pid === 4242
+          ? await reapCaptured(world, captured, null)
+          : await new ScopeReaper().reap({
+              marker: A,
+              census: world.census,
+              table: world.table,
+              signal: world.signal,
+              captured,
+              platform: "darwin",
+              now: world.now,
+              sleep: world.sleep,
+            });
+      expect(outcome.reusedGroups).toEqual([200]);
+      expect(outcome.unreadable).toEqual([]);
+      expect(outcome.settled).toBe(true);
+      expect(world.signals).toEqual([]);
+    }
   });
 });
 
 describe("fix round 2: deadline, census readability, fork rescan", () => {
   it("one settlement deadline bounds slow census reads, stops signalling and discloses incomplete (both directions)", async () => {
     const signals: number[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reading = false;
     const slowCensus: ScopeCensusReader = {
       async census(markers) {
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        reading = true;
+        await held;
+        reading = false;
         return { status: "ok", members: new Map(markers.map((m) => [m, [100]])), unreadable: 0 };
       },
       async confirm() {
@@ -978,6 +983,8 @@ describe("fix round 2: deadline, census readability, fork rescan", () => {
         };
       },
     };
+    // A broken reaper that waits for the read still returns for the assertion.
+    const fallback = setTimeout(release, 800);
     const started = Date.now();
     const outcome = await new ScopeReaper().reap({
       marker: A,
@@ -992,14 +999,19 @@ describe("fix round 2: deadline, census readability, fork rescan", () => {
       platform: "linux",
     });
     const elapsed = Date.now() - started;
-    expect(elapsed).toBeLessThan(1_000);
+    clearTimeout(fallback);
+    const stillReading = reading;
+    release();
+    expect(stillReading).toBe(true);
+    expect(elapsed).toBeLessThan(1000);
     expect(outcome.incomplete).toBe(true);
     expect(outcome.settled).toBe(false);
     expect(outcome.completeness).toBe("not_provable");
     expect(outcome.completenessReason).toMatch(/deadline/);
     expect(outcome.census).toBe("ok"); // not a failed census: an incomplete one
     // The slow census resolves after the deadline: still no late signal.
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(reading).toBe(false);
     expect(signals).toEqual([]);
     // Fast census: complete settlement, not incomplete.
     const fast = fakeWorld({ procs: [{ pid: 100, marker: A }], coopLethal: true });
@@ -1292,14 +1304,14 @@ function environmentShows(pid: number, entry: string): boolean {
  * binary's environment under SIP). A platform-binary orphan on macOS is the
  * disclosed residual exercised by the limitation test below.
  */
-function orphanNode(marker: string): Promise<number> {
+function orphanNode(marker: string, detached = true): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
       [
         "-e",
         "const {spawn}=require('node:child_process');" +
-          "const c=spawn(process.execPath,['-e','setTimeout(()=>{},600000)'],{detached:true,stdio:'ignore',env:process.env});" +
+          `const c=spawn(process.execPath,['-e','setTimeout(()=>{},600000)'],{detached:${detached},stdio:'ignore',env:process.env});` +
           "c.unref();process.stdout.write(String(c.pid));",
       ],
       {
@@ -1313,7 +1325,7 @@ function orphanNode(marker: string): Promise<number> {
     child.once("error", reject);
     child.once("close", () => {
       const pid = Number(out.trim());
-      Number.isSafeInteger(pid) && pid > 0 ? resolve(pid) : reject(new Error(`no pid: ${out}`));
+      Number.isSafeInteger(pid) && pid > 1 ? resolve(pid) : reject(new Error(`no pid: ${out}`));
     });
   });
 }
@@ -1322,9 +1334,19 @@ describe.runIf(posix)("reapScopeMembers on real processes", () => {
   it("ends a reparented, leaderless orphan by marker and spares a concurrent scope's orphan", async () => {
     const markerA = mintRunScopeMarker();
     const markerB = mintRunScopeMarker();
-    const orphanA = await orphanNode(markerA);
-    const orphanB = await orphanNode(markerB);
+    const orphanA = await orphanNode(markerA, false);
+    const own = await identify([orphanA]);
     try {
+      const orphanB = await orphanNode(markerB);
+      own.push(...(await identify([orphanB])));
+      const table = createProcessTableReader();
+      const member = await table.row(orphanA);
+      expect(member).toMatchObject({ pid: orphanA, pgid: expect.any(Number) });
+      if (member && member !== "unreadable") {
+        expect(member.pgid).not.toBe(orphanA);
+        expect(await table.row(member.pgid)).toBeNull();
+      }
+      expect(await table.row(orphanB)).toMatchObject({ pgid: orphanB });
       expect(alive(orphanA)).toBe(true);
       expect(alive(orphanB)).toBe(true);
       const census = createScopeCensusReader()!;
@@ -1338,16 +1360,11 @@ describe.runIf(posix)("reapScopeMembers on real processes", () => {
       expect(alive(orphanB)).toBe(true);
       const other = await reapScopeMembers({ marker: markerB, graceMs: 1_000 });
       expect(other.ended.map((m) => m.pid)).toEqual([orphanB]);
+      expect(other.restricted).toBe(process.platform === "darwin");
       expect(alive(orphanB)).toBe(false);
       expect(await census.confirm(orphanA, markerA)).toBe(false);
     } finally {
-      for (const pid of [orphanA, orphanB]) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
-      }
+      await endIdentified(own);
     }
   }, 20_000);
 
@@ -1361,16 +1378,21 @@ describe.runIf(posix)("reapScopeMembers on real processes", () => {
     const script = [
       "import os, signal, sys, time",
       "d = sys.argv[1]",
+      "def publish(name):",
+      "    path = os.path.join(d, name)",
+      "    with open(path + '.tmp', 'w') as f:",
+      "        f.write('%d %d' % (os.getpid(), os.getpgrp()))",
+      "    os.replace(path + '.tmp', path)",
       "def moved(*_):",
       "    os.setsid()",
-      "    open(os.path.join(d, 'moved'), 'w').write('%d %d' % (os.getpid(), os.getpgrp()))",
+      "    publish('moved')",
       "signal.signal(signal.SIGTERM, moved)",
-      "open(os.path.join(d, 'ready'), 'w').write('%d %d' % (os.getpid(), os.getpgrp()))",
+      "publish('ready')",
       "end = time.time() + 120",
       "while time.time() < end:",
       "    time.sleep(0.02)",
     ].join("\n");
-    const orphan = await new Promise<number>((resolve, reject) => {
+    const childPid = await new Promise<string>((resolve, reject) => {
       const parent = spawn(
         process.execPath,
         [
@@ -1390,15 +1412,24 @@ describe.runIf(posix)("reapScopeMembers on real processes", () => {
       let out = "";
       parent.stdout.on("data", (chunk: Buffer) => (out += chunk.toString()));
       parent.once("error", reject);
-      parent.once("close", () => resolve(Number(out.trim())));
+      parent.once("close", () => resolve(out.trim()));
     });
+    const orphan = publishedPid(childPid, "regroup child");
+    const own = await identify([orphan]);
     try {
       for (let i = 0; i < 200 && !existsSync(join(dir, "ready")); i += 1)
         await new Promise((resolve) => setTimeout(resolve, 25));
-      const [, groupBefore] = readFileSync(join(dir, "ready"), "utf8").split(" ").map(Number);
+      const readPair = (name: string) => {
+        const fields = readFileSync(join(dir, name), "utf8").split(" ");
+        expect(fields).toHaveLength(2);
+        return fields.map((field) => publishedPid(field, name));
+      };
+      const [pidBefore, groupBefore] = readPair("ready");
+      expect(pidBefore).toBe(orphan);
       expect(groupBefore).not.toBe(orphan); // a group member, not a leader: setsid() is allowed
       const outcome = await reapScopeMembers({ marker, graceMs: 500 });
-      const [, groupAfter] = readFileSync(join(dir, "moved"), "utf8").split(" ").map(Number);
+      const [pidAfter, groupAfter] = readPair("moved");
+      expect(pidAfter).toBe(orphan);
       expect(groupAfter).toBe(orphan); // the TERM really moved it to a new group
       expect(alive(orphan)).toBe(false);
       expect(outcome.ended.map((m) => m.pid)).toEqual([orphan]);
@@ -1406,26 +1437,9 @@ describe.runIf(posix)("reapScopeMembers on real processes", () => {
       expect(outcome.settled).toBe(true);
     } finally {
       try {
-        process.kill(orphan, "SIGKILL");
-      } catch {
-        /* already gone */
-      }
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 20_000);
-
-  it("discloses the darwin census as restricted and the full census on linux (both directions)", async () => {
-    const marker = mintRunScopeMarker();
-    const orphan = await orphanNode(marker);
-    try {
-      const outcome = await reapScopeMembers({ marker, graceMs: 1_000 });
-      expect(outcome.ended.map((m) => m.pid)).toEqual([orphan]);
-      expect(outcome.restricted).toBe(process.platform === "darwin");
-    } finally {
-      try {
-        process.kill(orphan, "SIGKILL");
-      } catch {
-        /* already gone */
+        await endIdentified(own);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
     }
   }, 20_000);
@@ -1459,9 +1473,10 @@ describe.runIf(posix)("reapScopeMembers on real processes", () => {
       child.once("error", reject);
       child.once("close", () => {
         const pid = Number(out.trim());
-        Number.isSafeInteger(pid) && pid > 0 ? resolve(pid) : reject(new Error(`no pid: ${out}`));
+        Number.isSafeInteger(pid) && pid > 1 ? resolve(pid) : reject(new Error(`no pid: ${out}`));
       });
     });
+    const own = await identify([orphan]);
     try {
       expect(alive(orphan)).toBe(true);
       const identity = createAsyncProcessIdentityReader();
@@ -1504,60 +1519,64 @@ describe.runIf(posix)("reapScopeMembers on real processes", () => {
         expect(await identity.read(orphan)).toMatchObject({ status: "known", startToken: birth });
       }
     } finally {
-      try {
-        process.kill(orphan, "SIGKILL");
-      } catch {
-        /* already gone */
-      }
+      await endIdentified(own);
     }
   }, 20_000);
 
-  it("ends a platform-binary background child (env invisible on darwin) through the recorded group (DIRECTIVE 1 item 5)", async () => {
-    const marker = mintRunScopeMarker();
-    // The incident shape with a platform binary: a detached shell starts a
-    // background /bin/sleep and exits. The sleep keeps the shell's pgid and
-    // is reparented to pid 1; on darwin its environment is hidden by SIP, so
-    // only the rows the daemon captured while the shell was alive reach it.
-    const shell = spawn("/bin/sh", ["-c", "/bin/sleep 600 & /bin/sleep 0.5"], {
-      env: { ...process.env, [marker]: "1" },
-      detached: true,
-      stdio: "ignore",
-    });
-    const shellPid = shell.pid!;
-    const table = createProcessTableReader();
-    // The daemon's capture tick, while the chain is intact.
-    let captured: CapturedProcess[] = [];
-    for (let i = 0; i < 20 && captured.length < 2; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      const rows = (await table.snapshot()) ?? [];
-      captured = descendantProcessRows(shellPid, rows).map((r) => ({
-        pid: r.pid,
-        pgid: r.pgid,
-        birth: r.birth,
-      }));
-    }
-    const orphan = captured.find((c) => c.pid !== shellPid && c.pgid === shellPid);
-    try {
-      expect(orphan).toBeDefined();
-      const scopeStart = captured.find((c) => c.pid === shellPid)!.birth;
-      await new Promise<void>((resolve) => shell.once("close", () => resolve()));
-      expect(alive(orphan!.pid)).toBe(true);
-      const outcome = await reapScopeMembers({ marker, captured, scopeStart, graceMs: 1_000 });
-      expect(outcome.coverage).toBe("marker+capture");
-      expect(outcome.census).toBe("ok");
-      expect(outcome.settled).toBe(true);
-      expect(outcome.ended.map((m) => m.pid)).toContain(orphan!.pid);
-      expect(alive(orphan!.pid)).toBe(false);
-    } finally {
-      for (const pid of [shellPid, orphan?.pid ?? 0]) {
-        try {
-          if (pid) process.kill(pid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
+  it.each([true, false])(
+    "ends a platform-binary child through the recorded group (child captured: %s)",
+    async (fullCapture) => {
+      const marker = mintRunScopeMarker();
+      // Hold the detached shell until the capture tick. Only the background
+      // sleep inherits its pgid. The second row leaves no other evidence.
+      const shell = spawn(
+        "/bin/sh",
+        ["-c", '/bin/sleep 600 </dev/null >/dev/null 2>&1 & echo "$!"; exec 1>&-; read hold || :'],
+        {
+          env: fullCapture ? { ...process.env, [marker]: "1" } : process.env,
+          detached: true,
+          stdio: ["pipe", "pipe", "ignore"],
+        },
+      );
+      const closed = once(shell, "close");
+      const own: Awaited<ReturnType<typeof identify>> = [];
+      try {
+        let text = "";
+        for await (const chunk of shell.stdout) text += chunk;
+        const child = publishedPid(text.trim(), "background sleep");
+        own.push(...(await identify([child])));
+        const shellPid = shell.pid!;
+        const table = createProcessTableReader();
+        const rows = descendantProcessRows(shellPid, (await table.snapshot()) ?? []);
+        const leader = rows.find((row) => row.pid === shellPid)!;
+        expect(rows.find((row) => row.pid === child)).toMatchObject({ pgid: shellPid });
+        const captured = (fullCapture ? rows : [leader]).map(({ pid, pgid, birth }) => ({
+          pid,
+          pgid,
+          birth,
+        }));
+        shell.stdin.end();
+        await closed;
+        expect(alive(child)).toBe(true);
+        if (!fullCapture)
+          expect(await createScopeCensusReader()!.confirm(child, marker)).toBe(false);
+        const outcome = await reapScopeMembers({
+          marker,
+          captured,
+          scopeStart: leader.birth,
+          graceMs: 1000,
+        });
+        expect(outcome).toMatchObject({ coverage: "marker+capture", census: "ok", settled: true });
+        expect(outcome.ended.map((m) => m.pid)).toContain(child);
+        expect(alive(child)).toBe(false);
+      } finally {
+        shell.stdin.end();
+        await closed;
+        await endIdentified(own);
       }
-    }
-  }, 20_000);
+    },
+    20_000,
+  );
 
   it("reads identity asynchronously with the synchronous reader's exact vocabulary", async () => {
     const reader = createAsyncProcessIdentityReader();

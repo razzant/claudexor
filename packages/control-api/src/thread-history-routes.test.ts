@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { describe, expect, it, vi } from "vitest";
@@ -7,6 +8,7 @@ import {
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   RunFailure,
+  RunFailureCode,
   ThreadHistoryPage,
   makeOutcomeFacts,
 } from "@claudexor/schema";
@@ -51,6 +53,49 @@ const emptyPage = (threadId: string): ThreadHistoryPage =>
     limitedBy: null,
   });
 
+function withTurn(
+  base: ThreadHistoryPage,
+  outcomeFacts: ReturnType<typeof makeOutcomeFacts> | null,
+  failure: RunFailure | null = null,
+) {
+  const bytes = Buffer.byteLength(failure?.safeMessage ?? "");
+  const count = { value: null, coverage: "unavailable" };
+  return ThreadHistoryPage.parse({
+    ...base,
+    turns: [
+      {
+        id: "turn",
+        threadId: base.threadId,
+        ordinal: 1,
+        revision: base.revision,
+        createdAt: base.header.thread.createdAt,
+        runId: "run-head",
+        runStatus: "available",
+        promptInfo: { textBytes: 0, totalTextBytes: 0, truncated: false },
+        primaryOutput: null,
+        primaryOutputStatus: "none",
+        answeredByTurnId: null,
+        answeredByPrompt: null,
+        planAnswerComplete: true,
+        run: {
+          state: failure ? "failed" : "cancelled",
+          outcomeFacts,
+          failure,
+          runFacts: null,
+          toolCount: count,
+          fileCount: count,
+          applyEligibilityCoverage: "complete",
+          operatorDecisionCoverage: "complete",
+          unverifiedOperatorDecision: null,
+          failureMessageInfo: failure
+            ? { textBytes: bytes, totalTextBytes: bytes, truncated: false }
+            : null,
+        },
+      },
+    ],
+  });
+}
+
 function fixture(available = true) {
   const services = {
     threadHistory: vi.fn((input: { threadId: string }) => emptyPage(input.threadId)),
@@ -69,7 +114,14 @@ function fixture(available = true) {
     await handleThreadHistoryRoute(ctx, "GET", url.split("?")[0]!, req, res);
     return res;
   };
-  return { ctx, services, read };
+  async function history(headers: Record<string, string>, query = "") {
+    ctx.json.mockClear();
+    const res = await read("/threads/t/history" + query, headers);
+    expect(res.getHeader("Vary")).toBe(HISTORY_VARY);
+    expect(ctx.json).toHaveBeenCalledExactlyOnceWith(res, 200, expect.anything());
+    return ctx.json.mock.calls[0]![2] as ThreadHistoryPage;
+  }
+  return { ctx, services, read, history };
 }
 
 describe("history HTTP boundary", () => {
@@ -81,7 +133,7 @@ describe("history HTTP boundary", () => {
     "limit=01",
     "cursor=a&afterTurnId=b",
     "unexpected=true",
-  ])("refuses %s before reading while the valid query still works", async (query) => {
+  ])("refuses %s before reading", async (query) => {
     const f = fixture();
     await f.read(`/threads/t/history?${query}`);
     expect(f.ctx.requestError).toHaveBeenCalledWith(
@@ -91,50 +143,18 @@ describe("history HTTP boundary", () => {
     );
     expect(f.services.threadHistory).not.toHaveBeenCalled();
     expect(f.ctx.json).not.toHaveBeenCalled();
-    await f.read("/threads/t/history?limit=1&beforeTurnId=mounted");
-    expect(f.services.threadHistory).toHaveBeenCalledWith(
-      { threadId: "t", limit: 1, beforeTurnId: "mounted" },
-      false,
-    );
-    expect(f.ctx.json).toHaveBeenCalledWith(expect.anything(), 200, emptyPage("t"));
   });
 
   it("negotiates reply previews per request without changing history selectors", async () => {
     const f = fixture();
     for (const value of ["1", "0", "true"]) {
-      const res = await f.read("/threads/t/history", { [CLAUDE_TURN_REPLIES_HEADER]: value });
-      expect(res.getHeader("Vary")).toBe(HISTORY_VARY);
-      expect(f.services.threadHistory).toHaveBeenLastCalledWith(
+      f.services.threadHistory.mockClear();
+      expect(await f.history({ [CLAUDE_TURN_REPLIES_HEADER]: value })).toEqual(emptyPage("t"));
+      expect(f.services.threadHistory).toHaveBeenCalledExactlyOnceWith(
         { threadId: "t", limit: 20 },
         value === "1",
       );
     }
-  });
-
-  it("negotiates run-deadline/1 facts per request on the same recorded page", async () => {
-    const f = fixture();
-    const page: ThreadHistoryPage = {
-      ...emptyPage("t"),
-      turns: [
-        {
-          run: {
-            outcomeFacts: makeOutcomeFacts("cancelled", { reason: "run_deadline_expired" }),
-            failure: null,
-            runFacts: null,
-          },
-        },
-      ] as unknown as ThreadHistoryPage["turns"],
-    };
-    f.services.threadHistory.mockReturnValue(page);
-    const reasonFor = async (headers: Record<string, string>) => {
-      const res = await f.read("/threads/t/history", headers);
-      expect(res.getHeader("Vary")).toBe(HISTORY_VARY);
-      const body = f.ctx.json.mock.lastCall?.[2] as ThreadHistoryPage;
-      return body.turns[0]?.run?.outcomeFacts?.reason;
-    };
-    expect(await reasonFor({ [CONTROL_CAPABILITIES_HEADER]: "1" })).toBe("run_deadline_expired");
-    expect(await reasonFor({})).toBe("host_cancelled");
-    expect(await reasonFor({ [CONTROL_CAPABILITIES_HEADER]: "0" })).toBe("host_cancelled");
   });
 
   it("negotiates the delivery_unknown failure code per request on the same recorded page", async () => {
@@ -147,23 +167,49 @@ describe("history HTTP boundary", () => {
       safeMessage: "the POST with native media was attempted and may have reached the provider",
       nextActions: ["Check the provider's activity log before running it again"],
     });
-    f.services.threadHistory.mockReturnValue({
-      ...emptyPage("t"),
-      turns: [{ run: { outcomeFacts: null, failure, runFacts: null } }],
-    } as unknown as ThreadHistoryPage);
-    const failureFor = async (headers: Record<string, string>) => {
-      await f.read("/threads/t/history", headers);
-      return (f.ctx.json.mock.lastCall?.[2] as ThreadHistoryPage).turns[0]?.run?.failure;
-    };
-    expect(await failureFor({ [CONTROL_FAILURE_CODES_HEADER]: "1" })).toEqual(failure);
-    const released: Record<string, string>[] = [{}, { [CONTROL_FAILURE_CODES_HEADER]: "0" }];
-    for (const headers of released) {
-      const { requestRefusal: _refusal, ...readable } = failure;
-      expect(await failureFor(headers)).toEqual({ ...readable, code: null });
+    const recorded = structuredClone(failure);
+    const page = withTurn(emptyPage("t"), null, failure);
+    f.services.threadHistory.mockReturnValue(page);
+    for (const version of ["1", "2"]) {
+      const exact = await f.history({ [CONTROL_FAILURE_CODES_HEADER]: version });
+      expect(exact.turns[0]!.run!.failure).toEqual(recorded);
     }
+    const { requestRefusal: _refusal, ...readable } = recorded;
+    for (const headers of [{}, { [CONTROL_FAILURE_CODES_HEADER]: "0" }] as Record<
+      string,
+      string
+    >[]) {
+      const released = await f.history(headers);
+      expect(released.turns[0]!.run!.failure).toEqual({ ...readable, code: null });
+    }
+    expect(page.turns[0]!.run!.failure).toEqual(recorded);
   });
 
-  it("gives the header's head run the same run-deadline/1 form as its rows, without changing the recorded page", async () => {
+  it("projects the Claude journal failure for CLI 6.8.0 and keeps the exact code for version 2", async () => {
+    const f = fixture();
+    const failure = RunFailure.parse({
+      code: "claude_native_resume_journal_unavailable",
+      category: "internal",
+      safeMessage: "Claude was not sent: opening record unavailable",
+      nextActions: ["Check local storage"],
+    });
+    const page = withTurn(emptyPage("t"), null, failure);
+    const recorded = structuredClone(page);
+    f.services.threadHistory.mockReturnValue(page);
+    const failureFor = async (version: string) => {
+      const body = await f.history({ [CONTROL_FAILURE_CODES_HEADER]: version });
+      return ThreadHistoryPage.parse(body).turns[0]!.run!.failure;
+    };
+    // Both closed CLI 6.8.0 readers embed this same code enum.
+    const legacyFailure = RunFailure.extend({
+      code: RunFailureCode.exclude(["claude_native_resume_journal_unavailable"]).nullable(),
+    });
+    expect(legacyFailure.parse(await failureFor("1"))).toEqual({ ...failure, code: null });
+    expect(await failureFor("2")).toEqual(failure);
+    expect(page).toEqual(recorded);
+  });
+
+  it("negotiates deadlines for the head, the visible run or both without changing the page", async () => {
     const deadline = makeOutcomeFacts("cancelled", { reason: "run_deadline_expired" });
     const hostStop = { ...deadline, reason: "host_cancelled" };
     const base = emptyPage("t");
@@ -177,42 +223,39 @@ describe("history HTTP boundary", () => {
         headRunStatus: "available",
       },
     });
-    // The same head run, with a row on the page.
-    const withRow: ThreadHistoryPage = {
-      ...headOnly,
-      turns: [
-        { run: { outcomeFacts: deadline, failure: null, runFacts: null } },
-      ] as unknown as ThreadHistoryPage["turns"],
-    };
-    for (const page of [headOnly, withRow]) {
+    for (const page of [headOnly, withTurn(headOnly, deadline), withTurn(base, deadline)]) {
       const recorded = structuredClone(page);
       const f = fixture();
       f.services.threadHistory.mockReturnValue(page);
-      const bodyFor = async (headers: Record<string, string>) => {
-        await f.read("/threads/t/history", headers);
-        return f.ctx.json.mock.lastCall?.[2] as ThreadHistoryPage;
-      };
-      const exact = await bodyFor({ [CONTROL_CAPABILITIES_HEADER]: "1" });
+      const modern = { [CONTROL_CAPABILITIES_HEADER]: "1" };
+      const exact = await f.history(modern);
       expect(exact).toEqual(recorded);
-      expect(exact.header.headRun?.run.outcomeFacts?.reason).toBe("run_deadline_expired");
-      const legacy = await bodyFor({});
-      expect(legacy).toEqual({
+      if (recorded.header.headRun)
+        expect(exact.header.headRun!.run.outcomeFacts?.reason).toBe("run_deadline_expired");
+      if (recorded.turns.length)
+        expect(exact.turns[0]!.run!.outcomeFacts?.reason).toBe("run_deadline_expired");
+      const head = recorded.header.headRun;
+      const expected = {
         ...recorded,
         header: {
           ...recorded.header,
-          headRun: {
-            runId: "run-head",
-            run: { ...recorded.header.headRun!.run, outcomeFacts: hostStop },
-          },
+          headRun: head ? { ...head, run: { ...head.run, outcomeFacts: hostStop } } : null,
         },
         turns: recorded.turns.map((turn) => ({
           ...turn,
           run: { ...turn.run!, outcomeFacts: hostStop },
         })),
-      });
-      if (page === headOnly) expect(() => ThreadHistoryPage.parse(legacy)).not.toThrow();
+      };
+      for (const headers of [{}, { [CONTROL_CAPABILITIES_HEADER]: "0" }] as Record<
+        string,
+        string
+      >[]) {
+        const legacy = await f.history(headers);
+        expect(legacy).toEqual(expected);
+        expect(() => ThreadHistoryPage.parse(legacy)).not.toThrow();
+      }
       expect(page).toEqual(recorded);
-      expect(await bodyFor({ [CONTROL_CAPABILITIES_HEADER]: "1" })).toEqual(recorded);
+      expect(await f.history(modern)).toEqual(recorded);
     }
   });
 
@@ -226,10 +269,33 @@ describe("history HTTP boundary", () => {
       500,
     );
     const f = fixture();
-    await f.read("/threads/t/turns/turn/prompt?maxBytes=3");
+    const invalid = await f.read("/threads/t/turns/turn/prompt?maxBytes=3");
+    expect(f.ctx.requestError).toHaveBeenCalledExactlyOnceWith(
+      invalid,
+      expect.objectContaining({ code: "invalid_thread_history_query", status: 400 }),
+      500,
+    );
+    expect(f.ctx.json).not.toHaveBeenCalled();
     expect(f.services.threadPromptPart).not.toHaveBeenCalled();
-    await f.read("/threads/t/turns/turn/prompt?maxBytes=4&offset=0");
-    expect(f.services.threadPromptPart).toHaveBeenCalledWith({
+    expect(await f.history({}, "?limit=1&beforeTurnId=mounted")).toEqual(emptyPage("t"));
+    expect(f.services.threadHistory).toHaveBeenCalledExactlyOnceWith(
+      { threadId: "t", limit: 1, beforeTurnId: "mounted" },
+      false,
+    );
+    const part = {
+      threadId: "t",
+      turnId: "turn",
+      text: "test",
+      offset: 0,
+      nextOffset: 4,
+      totalBytes: 4,
+      sha256: createHash("sha256").update("test").digest("hex"),
+    };
+    f.services.threadPromptPart.mockReturnValue(part);
+    f.ctx.json.mockClear();
+    const res = await f.read("/threads/t/turns/turn/prompt?maxBytes=4&offset=0");
+    expect(f.ctx.json).toHaveBeenCalledExactlyOnceWith(res, 200, part);
+    expect(f.services.threadPromptPart).toHaveBeenCalledExactlyOnceWith({
       threadId: "t",
       turnId: "turn",
       maxBytes: 4,

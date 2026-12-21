@@ -1,7 +1,7 @@
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
 import { quotaSnapshotIdentity, type QuotaConstraint, type QuotaSnapshot } from "@claudexor/schema";
 import { QuotaRegistry } from "./quota-registry.js";
@@ -47,6 +47,7 @@ function open(root?: string, folded = false): DurableJournal {
     rootDir: root,
     partition: "global",
     fold: folded ? journalFoldPolicy : undefined,
+    compactionThresholdBytes: folded ? 0 : undefined,
     deferCompaction: true,
   });
   journals.push(journal);
@@ -78,25 +79,6 @@ describe("incremental quota observations", () => {
       journal.records(0, ["quota.snapshot.upserted", "quota.snapshot.scoped_prepared"]),
     ).toEqual([]);
     expect(journal.records(0, ["quota.window.observed"])).toHaveLength(3);
-  });
-
-  it("splits an incremental batch once but still replaces a full source inventory", () => {
-    const registry = new QuotaRegistry(open(), [], () => new Date(NOW));
-    registry.upsert({
-      ...partial("five_hour"),
-      constraints: [window("five_hour"), window("seven_day")],
-    });
-    expect(registry.read().snapshots).toHaveLength(2);
-    registry.upsert({
-      ...partial("five_hour"),
-      source: "claude_oauth_usage",
-      constraints: [window("five_hour"), window("seven_day")],
-    });
-    registry.upsert({ ...partial("five_hour"), source: "claude_oauth_usage", constraints: [] });
-    expect(registry.read().snapshots).toHaveLength(3);
-    expect(
-      registry.read().snapshots.find((r) => r.source === "claude_oauth_usage")?.constraints,
-    ).toEqual([]);
   });
 
   it.each(["refresh_failed", "rate_limited", "probe_skipped_rate_limited"] as const)(
@@ -132,16 +114,19 @@ describe("incremental quota observations", () => {
     },
   );
 
-  it("preserves a persisted polling floor even when a fresh partial window arrives", () => {
+  it("preserves a persisted polling floor even when a fresh partial window arrives", async () => {
+    const refresh = vi.fn(async () => ({ snapshots: [] }));
     const registry = new QuotaRegistry(
       open(),
-      [{ vendor: "claude", refresh: async () => ({ snapshots: [] }) }],
+      [{ vendor: "claude", refresh }],
       () => new Date(NOW),
       () => [subject],
       { load: () => NOW + 3600000 },
     );
     registry.upsert(partial("five_hour"));
     expect(registry.read().absences[0]?.reason).toBe("poll_paced");
+    await expect(registry.pollStale()).resolves.toBe(false);
+    expect(refresh).not.toHaveBeenCalled();
   });
 
   it("replays and folds independent windows, retiring them on remove/recreate", async () => {
@@ -162,11 +147,16 @@ describe("incremental quota observations", () => {
     expect(ordered(reconstructed.snapshots)).toEqual(ordered(expected.snapshots));
     expect(reconstructed.absences).toEqual(expected.absences);
     expect(folded.records(0, ["quota.window.observed"])).toHaveLength(2);
-    await folded.compactInBackground({ stagingDir: join(root, "compaction") });
-    const current = new QuotaRegistry(folded, [], () => new Date(NOW));
+    const stagingDir = join(root, "compaction");
+    mkdirSync(stagingDir, { mode: 0o700 });
+    expect(await folded.compactInBackground({ stagingDir })).toMatchObject({ retainedCount: 3 });
+    folded.close();
+    const compacted = open(root, true);
+    const current = new QuotaRegistry(compacted, [], () => new Date(NOW));
+    expect(ordered(current.read().snapshots)).toEqual(ordered(expected.snapshots));
     current.removeSubject("claude", "work");
     current.upsert(partial("seven_day", NOW + 2000, 0.9));
-    folded.close();
+    compacted.close();
     const replayed = new QuotaRegistry(open(root, true), [], () => new Date(NOW));
     expect(replayed.read().snapshots).toHaveLength(1);
     expect(replayed.read().snapshots[0]?.constraints[0]?.used_ratio).toBe(0.9);
@@ -187,9 +177,26 @@ describe("incremental quota observations", () => {
         constraints: [window("five_hour"), window("seven_day")],
       },
     });
-    expect(registry.read().snapshots).toHaveLength(2);
+    const rows = registry.read().snapshots;
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.subject.subject_id === "exact-profile")).toBe(true);
+    expect(rows.flatMap((row) => row.constraints.map((c) => c.id)).sort()).toEqual([
+      "five_hour",
+      "seven_day",
+    ]);
+    const full = {
+      ...partial("five_hour"),
+      subject: { ...subject, subject_id: "exact-profile" },
+      source: "claude_oauth_usage" as const,
+    };
+    registry.upsert({ ...full, constraints: [window("five_hour"), window("seven_day")] });
     expect(
-      registry.read().snapshots.every((row) => row.subject.subject_id === "exact-profile"),
-    ).toBe(true);
+      registry.read().snapshots.find((row) => row.source === full.source)?.constraints,
+    ).toEqual([window("five_hour"), window("seven_day")]);
+    registry.upsert({ ...full, constraints: [] });
+    const after = registry.read().snapshots;
+    expect(after).toHaveLength(3);
+    expect(after.find((row) => row.source === full.source)?.constraints).toEqual([]);
+    expect(after.filter((row) => row.source === "claude_rate_limit_event")).toEqual(rows);
   });
 });

@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts } from "@claudexor/schema";
 import { timelineEvents } from "./run-timeline.js";
 
+it("fix9 omits Claude's two writer records but keeps an ordinary status", () => {
+  const events = ["claude_native_resume_open", "claude_native_writer_reaped", "other_status"].map(
+    (code) => ({
+      type: "harness.event",
+      payload: { harness_id: "claude", type: "status", title: code, payload: { code } },
+    }),
+  );
+  expect(timelineEvents({}, events).map((row) => row.title)).toEqual(["other_status"]);
+  expect(events).toHaveLength(3);
+});
+
 describe("timeline preparation stop disclosure", () => {
   it("keeps historical held paths separate from an empty terminal list", () => {
     const stop = { survivors: [], unresolved: [], reason: "output_held" };
@@ -210,22 +221,28 @@ describe("timelineEvents projects workspace.prepared (#563)", () => {
     ])[0]!;
 
   it("is a warning naming the missing path and its root when a selection was not found", () => {
-    const missing = row(["new.txt"], {}, ["new.txt"]);
-    expect(missing).toMatchObject({
-      type: "workspace.prepared",
-      attemptId: "a01",
-      severity: "warning",
-      title: "Isolated workspace copy prepared",
-    });
-    expect(missing.detail).toContain('Not found there when the copy was prepared: "new.txt"');
-    expect(missing.detail).toContain("/work/project");
+    for (const missing of [
+      row(["new.txt"], {}, ["new.txt"]),
+      row(["input.txt", "new.txt"], { files: 1 }, ["new.txt"]),
+    ]) {
+      expect(missing).toMatchObject({
+        type: "workspace.prepared",
+        attemptId: "a01",
+        severity: "warning",
+        title: "Isolated workspace copy prepared",
+      });
+      expect(missing.detail).toContain('Not found there when the copy was prepared: "new.txt"');
+      expect(missing.detail).toContain("/work/project");
+    }
     expect(row([], {}, []).severity).toBe("warning");
   });
 
   it("stays informational when every selection was copied, an empty directory included", () => {
     expect(row(["input.txt"], { files: 1 }, []).severity).toBe("info");
     expect(row(["empty"], { directories: 1 }, []).severity).toBe("info");
-    expect(row(["link"], { symlinks: 1 }, []).detail).toContain("copied as links, not followed");
+    const link = row(["link"], { symlinks: 1 }, []);
+    expect(link.severity).toBe("info");
+    expect(link.detail).toContain("copied as links, not followed");
   });
 });
 
@@ -242,7 +259,7 @@ describe("timeline typed harness row facts", () => {
     );
 
   it("projects the event type, reported status and exit code, and the context kind", () => {
-    const rows = withFacts([
+    const events = [
       harness({
         type: "tool_call",
         text: "fixture-cmd --check",
@@ -264,33 +281,32 @@ describe("timeline typed harness row facts", () => {
         },
         payload: { code: "context_compaction_completed", item_id: "compact-1" },
       }),
-    ]);
-    expect(facts(rows)).toEqual([
-      { harnessEventType: "tool_call" },
-      { harnessEventType: "tool_result", toolStatus: "error", toolExitCode: 2 },
-      { harnessEventType: "status", contextKind: "compaction_completed" },
-    ]);
-    // A use id is unique only within one native session: it is not a row fact.
-    expect(rows[0]).not.toHaveProperty("toolUseId");
-  });
-
-  it("builds the facts only for a reader that asked; the default rows keep the released shape", () => {
-    const events = [
       harness({
         type: "tool_result",
         text: "tool_result: error",
         tool: { name: "command", kind: "command", status: "error", exit_code: 2 },
       }),
     ];
-    const [plain] = timelineEvents({}, events);
-    for (const key of ["harnessEventType", "toolStatus", "toolExitCode", "contextKind"])
-      expect(plain).not.toHaveProperty(key);
-    expect(withFacts(events)[0]).toEqual({
-      ...plain,
-      harnessEventType: "tool_result",
-      toolStatus: "error",
-      toolExitCode: 2,
-    });
+    const rows = withFacts(events);
+    expect(facts(rows)).toEqual([
+      { harnessEventType: "tool_call" },
+      { harnessEventType: "tool_result", toolStatus: "error", toolExitCode: 2 },
+      { harnessEventType: "status", contextKind: "compaction_completed" },
+      { harnessEventType: "tool_result", toolStatus: "error", toolExitCode: 2 },
+    ]);
+    // A use id is unique only within one native session: it is not a row fact.
+    expect(rows[0]).not.toHaveProperty("toolUseId");
+    const plain = timelineEvents({}, events);
+    for (const i of [1, 3]) {
+      for (const key of ["harnessEventType", "toolStatus", "toolExitCode", "contextKind"])
+        expect(plain[i]).not.toHaveProperty(key);
+      expect(rows[i]).toEqual({
+        ...plain[i],
+        harnessEventType: "tool_result",
+        toolStatus: "error",
+        toolExitCode: 2,
+      });
+    }
   });
 
   it("reads Claude's legacy PowerShell row as a command, the same name elsewhere as reported", () => {

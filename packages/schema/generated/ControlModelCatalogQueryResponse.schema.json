@@ -74,7 +74,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Client version the transport declared when it read this catalog; server discovery may vary with it. Null for catalogs from an older engine.",
+              "description": "Client version the transport declared when it read this catalog; server discovery may vary with it. Null is valid when the source declares none, as for a CLI-served source such as Claude Code, and for catalogs from an older engine.",
               "default": null
             },
             "clientVersionSource": {
@@ -91,7 +91,7 @@
                 }
               ],
               "default": null,
-              "description": "Where the declared client version came from: verified_transport (the version this Claudexor release verified its HTTP transport against) or installed_cli (a newer installed Codex CLI raised it). Null for catalogs from an older engine."
+              "description": "Where the declared client version came from: verified_transport (the version this Claudexor release verified its HTTP transport against) or installed_cli (a newer installed Codex CLI raised it). Null when no version was declared."
             },
             "admission": {
               "type": "object",

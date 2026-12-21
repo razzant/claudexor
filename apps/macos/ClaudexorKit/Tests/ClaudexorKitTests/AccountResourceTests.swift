@@ -62,6 +62,7 @@ struct AccountResourceTests {
     @Test func targetedProjectionPreservesOtherAccountFacts() throws {
         let response = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(Self.rich.utf8))
         let otherData = Self.rich.replacingOccurrences(of: "future-default", with: "other-disabled")
+            .replacingOccurrences(of: #""available_count":7"#, with: #""available_count":3"#)
         let other = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(otherData.utf8))
         let merged = response.replacingAccount(Self.request.target, in: other,
             reboundSinceRequest: false)
@@ -81,12 +82,16 @@ struct AccountResourceTests {
         resources[0]["resets"] = resets
         document["resources"] = resources
         let incoming = try JSONDecoder().decode(ControlQuotaResponse.self, from: JSONSerialization.data(withJSONObject: document))
-        let merged = incoming.replacingAccount(Self.request.target, in: prior,
-            reboundSinceRequest: false, preferPreviousOnTie: true)
-        #expect(merged.resources?.first?.balances == prior.resources?.first?.balances)
-        #expect(merged.resources?.first?.balances.lastAttemptAt == "2026-10-09T12:10:00Z")
-        #expect(merged.resources?.first?.spending == prior.resources?.first?.spending)
-        #expect(merged.resources?.first?.resets == incoming.resources?.first?.resets)
+        // The balance observations tie. The later failed attempt wins regardless of the tie policy.
+        for preferPrevious in [true, false] {
+            let merged = incoming.replacingAccount(Self.request.target, in: prior,
+                reboundSinceRequest: false, preferPreviousOnTie: preferPrevious)
+            let resource = try #require(merged.resources?.first)
+            #expect(resource.balances == prior.resources?.first?.balances)
+            #expect(resource.balances.lastAttemptAt == "2026-10-09T12:10:00Z")
+            #expect(resource.spending == prior.resources?.first?.spending)
+            #expect(resource.resets == incoming.resources?.first?.resets)
+        }
     }
 
     @Test func generationProtectsUndatedFactsWhileNewerAbsenceReplacesOldQuota() throws {
@@ -117,14 +122,17 @@ struct AccountResourceTests {
         }
         let clear = try cleared(error: reason, checked: "2026-10-09T12:10:00Z")
         let failureAfterClear = try cleared(error: "timeout", checked: "2026-10-09T12:30:00Z")
-        let oldNumbersCheckedLater = try quota(oldJSON
-            .replacingOccurrences(of: #""last_attempt_at":"2026-10-09T12:00:00Z""#,
-                                  with: #""last_attempt_at":"2026-10-09T12:20:00Z""#))
-        let after = oldNumbersCheckedLater.replacingAccount(target, in: failureAfterClear,
-            reboundSinceRequest: false, preferPreviousOnTie: true)
-        #expect(after.resources?.first == failureAfterClear.resources?.first)
-        let winningClear = clear.replacingAccount(target, in: oldNumbersCheckedLater, reboundSinceRequest: false)
-        #expect(winningClear.resources?.first == clear.resources?.first)
+        // A failed refresh of old figures may land on either side of the clear's latest error.
+        for check in ["12:20:00Z", "12:40:00Z"] {
+            let oldNumbersCheckedLater = try quota(oldJSON
+                .replacingOccurrences(of: #""last_attempt_at":"2026-10-09T12:00:00Z""#,
+                                      with: #""last_attempt_at":"2026-10-09T\#(check)""#))
+            let after = oldNumbersCheckedLater.replacingAccount(target, in: failureAfterClear,
+                reboundSinceRequest: false, preferPreviousOnTie: true)
+            #expect(after.resources?.first == failureAfterClear.resources?.first)
+            let winningClear = clear.replacingAccount(target, in: oldNumbersCheckedLater, reboundSinceRequest: false)
+            #expect(winningClear.resources?.first == clear.resources?.first)
+        }
         let newNumbers = try quota(oldJSON
             .replacingOccurrences(of: "2026-10-09T11:00:00Z", with: "2026-10-09T12:15:00Z")
             .replacingOccurrences(of: "2026-10-09T12:00:00Z", with: "2026-10-09T12:15:00Z"))
@@ -165,16 +173,22 @@ struct AccountResourceTests {
         let body = try #require(JSONSerialization.jsonObject(with: ResourceKitProtocol.body(refresh)) as? [String: Any])
         #expect((body["target"] as? [String: String]) == ["harness": "future-provider", "profile_id": "future-default"])
         let atomic = try #require(requests.first { $0.url?.path == "/v2/credential-profiles" })
+        #expect(atomic.httpMethod == "GET")
         #expect(atomic.url?.query == "snapshot=true&view=resources")
         let posts = requests.filter { $0.url?.path == "/v2/account-resets" }
         #expect(posts.count == 2)
         for request in posts {
             #expect(request.httpMethod == "POST")
             #expect(request.value(forHTTPHeaderField: "Idempotency-Key") == "original-key")
-            #expect(try JSONDecoder().decode(ControlAccountResetRequest.self, from: ResourceKitProtocol.body(request)) == Self.request)
+            let bytes = ResourceKitProtocol.body(request)
+            #expect(try JSONDecoder().decode(ControlAccountResetRequest.self, from: bytes) == Self.request)
+            let sent = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            #expect(sent["offer_id"] as? String == "offer-verbatim")
+            #expect(sent["grant_id"] as? String == "grant-specific")
+            #expect(sent["target"] as? [String: String] == ["harness": "future-provider", "profile_id": "future-default"])
         }
         #expect(requests.last?.httpMethod == "GET")
-        #expect(requests.last?.url?.absoluteString.hasSuffix("/id%2Fwith%3Fdelimiters") == true)
+        #expect(requests.last?.url?.absoluteString == "https://engine.invalid/v2/account-resets/id%2Fwith%3Fdelimiters")
     }
 
     @Test func oldCatalogDoesNotOptInFromOperationNameAlone() async throws {
@@ -203,9 +217,10 @@ struct AccountResourceTests {
         let observed = try await client.accountCredits(client: "external-host")
         #expect(observed.accounts.first?.payerLabel == "Previous login")
         #expect(observed.accounts.first?.eligible == false)
-        let after = try await client.updateAccountCredits(ControlAccountCreditsUpdateRequest(
+        let update = ControlAccountCreditsUpdateRequest(
             client: "external-host", harnessId: "codex", profileId: "work", payerId: "payer-old",
-            revision: "original", enabled: false))
+            revision: "original", enabled: false)
+        let after = try await client.updateAccountCredits(update)
         #expect(after.accounts.first?.enabled == false && after.accounts.first?.revision == "revoked")
         let requests = recorder.requests
         #expect(requests.map(\.httpMethod) == ["GET", "GET", "PATCH"])
@@ -215,34 +230,75 @@ struct AccountResourceTests {
         let body = try #require(JSONSerialization.jsonObject(with: ResourceKitProtocol.body(requests[2])) as? [String: Any])
         #expect(Set(body.keys) == ["client", "harnessId", "profileId", "payerId", "revision", "enabled"])
         #expect(body["client"] as? String == "external-host" && body["payerId"] as? String == "payer-old")
+        #expect(body["harnessId"] as? String == "codex" && body["profileId"] as? String == "work")
         #expect(body["revision"] as? String == "original" && body["enabled"] as? Bool == false)
 
-        ResourceKitProtocol.handler = { _ in (200, Data(#"{"operations":[\#(read)]}"#.utf8)) }
-        let partialCapabilities = try await Self.client().accountResourceCapabilities()
-        #expect(!partialCapabilities.accountCredits)
+        ResourceKitProtocol.handler = { request in
+            let other = request.httpMethod == "PATCH" ? revoked : response
+            return (200, Data(other.replacingOccurrences(of: "external-host", with: "another-client").utf8))
+        }
+        do {
+            _ = try await client.accountCredits(client: "external-host")
+            Issue.record("Accepted another client's credit settings")
+        } catch GatewayError.decoding {}
+        do {
+            _ = try await client.updateAccountCredits(update)
+            Issue.record("Accepted another client's confirmation")
+        } catch GatewayError.decoding {}
+
+        let wrongPath = write.replacingOccurrences(of: "/v2/account-credits", with: "/v2/quota")
+        for operations in [read, write, read + "," + wrongPath] {
+            ResourceKitProtocol.handler = { _ in (200, Data(#"{"operations":[\#(operations)]}"#.utf8)) }
+            let partial = try await Self.client().accountResourceCapabilities()
+            #expect(!partial.accountCredits, "\(operations)")
+        }
     }
 
     @Test func creditHeaderIsAnExplicitReadOnlyOptInAndLegacyAmountsStayUnknown() async throws {
         defer { ResourceKitProtocol.handler = nil }
         let recorder = ResourceKitRecorder()
+        let credits = "X-Claudexor-Account-Credits"
         ResourceKitProtocol.handler = { request in
             recorder.record(request)
-            let reply = request.value(forHTTPHeaderField: "X-Claudexor-Account-Credits") == "1"
-                ? #"{"summary":{"runId":"r","state":"failed"},"attemptExecution":[{"attemptId":"try-1","harnessId":"codex","creditAdmissions":[{"client":"external-host","harnessId":"codex","profileId":"work","payerId":"opaque"}]}]}"#
-                : #"{"summary":{"runId":"r","state":"failed"}}"#
+            let reply: String
+            if request.value(forHTTPHeaderField: credits) == "1" {
+                reply = #"{"summary":{"runId":"r","state":"failed"},"attemptExecution":[{"attemptId":"try-1","harnessId":"codex","creditAdmissions":[{"client":"external-host","harnessId":"codex","profileId":"work","payerId":"opaque"}]}]}"#
+            } else if request.url?.query != nil {
+                reply = #"{"summary":{"runId":"r","state":"failed"},"attemptExecution":[{"attemptId":"try-1","harnessId":"codex"}]}"#
+            } else {
+                reply = #"{"summary":{"runId":"r","state":"failed"}}"#
+            }
             return (200, Data(reply.utf8))
         }
         let client = Self.client()
-        #expect(try await client.runDetail(runId: "r").attemptExecution == nil)
-        let detail = try await client.runDetail(runId: "r", includeEarlierAssistantOutput: true,
-                                                includeCreditAdmissions: true)
-        #expect(detail.attemptExecution?.first?.attemptId == "try-1")
-        #expect(detail.attemptExecution?.first?.creditAdmissions?.first?.client == "external-host")
-        #expect(detail.budget == nil)
-        let requests = recorder.requests
-        #expect(requests.count == 2 && requests.allSatisfy { $0.httpMethod == "GET" })
-        #expect(requests.last?.value(forHTTPHeaderField: "X-Claudexor-Quota-Sources") == "1")
-        #expect(requests.last?.url?.query == "includeEarlierAssistantOutput=true")
+        for (earlier, admissions) in [(false, false), (true, false), (false, true), (true, true)] {
+            let detail: RunDetail
+            if !earlier && !admissions {
+                detail = try await client.runDetail(runId: "r")
+            } else {
+                detail = try await client.runDetail(runId: "r", includeEarlierAssistantOutput: earlier,
+                                                   includeCreditAdmissions: admissions)
+            }
+            let request = try #require(recorder.requests.last)
+            #expect(request.httpMethod == "GET" && request.url?.path == "/v2/runs/r")
+            #expect(request.value(forHTTPHeaderField: credits) == (admissions ? "1" : nil))
+            #expect(request.url?.query == (earlier ? "includeEarlierAssistantOutput=true" : nil))
+            #expect(request.value(forHTTPHeaderField: "X-Claudexor-Quota-Sources") == "1")
+            #expect(detail.budget == nil && detail.summary.spendUsd == nil)
+            if earlier || admissions {
+                let attempt = try #require(detail.attemptExecution?.first)
+                #expect(attempt.attemptId == "try-1")
+                if admissions {
+                    #expect(attempt.creditAdmissions == [CreditAdmission(
+                        client: "external-host", harnessId: "codex", profileId: "work", payerId: "opaque")])
+                } else {
+                    #expect(attempt.creditAdmissions == nil)
+                }
+            } else {
+                #expect(detail.attemptExecution == nil)
+            }
+        }
+        #expect(recorder.requests.count == 4)
     }
 
     static func client() -> GatewayClient {

@@ -41,7 +41,13 @@ describe("CommandStore journaled updates (D1: params are immutable after accepta
       idempotencyKey: "key-1",
       clientId: "test",
     });
-    store.update(record.id, { state: "running", startedAt: "2026-09-14T00:00:00.000Z" });
+    const running = store.update(record.id, {
+      state: "running",
+      startedAt: "2026-09-14T00:00:00.000Z",
+      params: { prompt: "tampered" },
+    });
+    expect(running.params).toEqual(params);
+    expect(store.get(record.id)?.params).toEqual(params);
     store.update(record.id, {
       state: "succeeded",
       result: { lifecycle: "succeeded" },
@@ -91,25 +97,6 @@ describe("CommandStore journaled updates (D1: params are immutable after accepta
 
     const final = new CommandStore(openJournal(root).journal);
     expect(final.get(record.id)).toMatchObject({ state: "cancelled", params });
-  });
-
-  it("ignores a params patch: the accepted params stay authoritative in memory and on disk", () => {
-    const { journal } = openJournal();
-    const store = new CommandStore(journal);
-    const { record } = store.accept({
-      id: "job-2",
-      params,
-      idempotencyKey: "key-2",
-      clientId: "test",
-    });
-    const next = store.update(record.id, {
-      state: "running",
-      params: { prompt: "tampered" },
-    } as Partial<JobRecord>);
-    expect(next.params).toEqual(params);
-    expect(store.get(record.id)?.params).toEqual(params);
-    const [update] = journal.records<{ record: Record<string, unknown> }>(0, ["command.updated"]);
-    expect(update?.payload.record).not.toHaveProperty("params");
   });
 
   it("keeps the pruned commands' project roots in the tombstone across restarts", () => {

@@ -15,6 +15,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { provisionedScannerPath, type ScannerRelease } from "@claudexor/delivery";
+import { awaitFixtureEnd, trackScannerChild } from "../../delivery/test-support/scanner-fixture.js";
+import { shellQuote } from "../../core/src/test-support/process-fixtures.js";
 import { parseArgs } from "./args.js";
 import {
   BOOLEAN_FLAGS,
@@ -81,20 +83,6 @@ function fixture() {
 
 const received = () => JSON.parse(stdout) as Record<string, unknown>;
 
-/** Await the end of an owned fixture on every path through its test. One still running after
- * 10 s keeps its root, so nothing is deleted under it, and adds a soft failure that is reported
- * alongside any failure of the test itself. */
-async function awaitFixtureEnd(root: string, what: string, ended: () => boolean): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (!ended() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-  const running = !ended();
-  if (running) {
-    const at = roots.indexOf(root);
-    if (at >= 0) roots.splice(at, 1);
-  }
-  expect.soft(running, `${what} was still running after 10 s, so ${root} was kept`).toBe(false);
-}
-
 describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () => {
   it("answers one JSON receipt for a real preparation, with nothing else on stdout", async () => {
     const f = fixture();
@@ -129,9 +117,11 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
   it("names the download URL it uses, and only then uses the network", async () => {
     const f = fixture();
     const urls: string[] = [];
+    let announced = "";
     const code = await scannerCommand(parseArgs(["scanner", "prepare"]), false, {
       ...f.options,
       fetchImpl: async (url) => {
+        announced = stderr;
         urls.push(String(url));
         return new Response(new Uint8Array(readFileSync(f.archive)));
       },
@@ -140,7 +130,7 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
     expect(urls).toEqual([
       `https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/${f.release.asset}`,
     ]);
-    expect(stderr).toContain(`Downloading ${urls[0]}`);
+    expect(announced).toContain(`Downloading ${urls[0]}`);
   });
 
   it("reuses a prepared copy and says nothing changed", async () => {
@@ -174,18 +164,32 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
     expect(stdout).toContain("warning: `pr` in this environment still refuses");
   });
 
+  // Exercise the shipped pin through the dispatcher on supported POSIX hosts.
+  // Synthetic releases use a different installation directory.
   it("reports a conflict typed, with the remedy, and leaves the bytes", async () => {
     const f = fixture();
-    mkdirSync(dirname(f.binary), { recursive: true });
-    writeFileSync(f.binary, "someone else's tool\n", { mode: 0o755 });
-    expect(await f.prepare(true)).toBe(1);
+    const pinned =
+      ["darwin", "linux"].includes(process.platform) && ["x64", "arm64"].includes(process.arch);
+    const binary = pinned
+      ? join(f.configRoot, "tools", "betterleaks", "1.10.1", HOST_KEY, "betterleaks")
+      : f.binary;
+    mkdirSync(dirname(binary), { recursive: true });
+    writeFileSync(binary, "someone else's tool\n", { mode: 0o755 });
+    const code = pinned
+      ? await dispatchOpsCommand(
+          "scanner",
+          parseArgs(["scanner", "prepare", "--from-archive", f.archive]),
+          true,
+        )
+      : await f.prepare(true);
+    expect(code).toBe(1);
     expect(received()).toMatchObject({
       ok: false,
       exitCode: 1,
       code: "scanner_install_conflict",
-      requiredActions: [expect.stringContaining(dirname(f.binary))],
+      requiredActions: [expect.stringContaining(dirname(binary))],
     });
-    expect(readFileSync(f.binary, "utf8")).toBe("someone else's tool\n");
+    expect(readFileSync(binary, "utf8")).toBe("someone else's tool\n");
   });
 
   it("points a failed download at the offline route", async () => {
@@ -223,27 +227,18 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
     const f = fixture();
     const pidFile = join(f.root, "tar.pid");
     const tarCommand = join(f.root, "slow-tar");
-    writeFileSync(tarCommand, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`, {
+    writeFileSync(tarCommand, `#!/bin/sh\necho $$ > ${shellQuote(pidFile)}\nexec sleep 30\n`, {
       mode: 0o755,
     });
     const before = process.listenerCount("SIGINT");
     const run = f.prepare(true, { tarCommand });
-    // Observed from the start, so cleanup can tell when the command has ended.
-    let ended = false;
-    run.then(
-      () => (ended = true),
-      () => (ended = true),
-    );
+    const child = trackScannerChild(run, pidFile);
     try {
-      const deadline = Date.now() + 15_000;
-      while (!existsSync(pidFile) || readFileSync(pidFile, "utf8").trim() === "") {
-        if (Date.now() > deadline) throw new Error("the extractor did not start");
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+      await child.waitForStart();
       process.emit("SIGINT");
       expect(await run).toBe(1);
       expect(received()).toMatchObject({ ok: false, code: "scanner_prepare_cancelled" });
-      expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
+      expect(child.childEnded()).toBe(true);
       expect(existsSync(dirname(f.binary))).toBe(false);
       expect(readdirSync(dirname(dirname(f.binary))).filter((n) => n.includes("staging"))).toEqual(
         [],
@@ -252,7 +247,12 @@ describe.skipIf(process.platform === "win32")("claudexor scanner prepare", () =>
     } finally {
       // Whatever happened above: interrupt the command while it still listens, and join it.
       if (process.listenerCount("SIGINT") > before) process.emit("SIGINT");
-      await awaitFixtureEnd(f.root, "the interrupted preparation", () => ended);
+      await awaitFixtureEnd(
+        roots,
+        f.root,
+        "the interrupted preparation and its child",
+        child.finished,
+      );
     }
   });
 

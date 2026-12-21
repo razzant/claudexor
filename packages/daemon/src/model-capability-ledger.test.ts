@@ -53,14 +53,25 @@ function fixture() {
 describe("temporary model capability evidence", () => {
   it("demotes only the refused model and exposes a redacted reason, since and probe time", () => {
     const f = fixture();
-    f.refuse();
+    f.ledger.refuse(
+      f.bind(),
+      "one",
+      {
+        ...problem,
+        context: {
+          ...problem.context,
+          providerReason: "model unavailable ghp_" + "a".repeat(36) + " here",
+        },
+      },
+      request,
+    );
     expect(f.ledger.state("codex", "a", "other")).toBeNull();
     expect(f.ledger.live()).toMatchObject([
       {
         profile_id: "a",
         requested_model: "m",
         state: "provisional",
-        provider_reason: "model unavailable",
+        provider_reason: "model unavailable [redacted] here",
         observed_at: "2026-10-20T00:00:00.000Z",
         expires_at: "2026-10-20T04:00:00.000Z",
       },
@@ -158,12 +169,20 @@ describe("temporary model capability evidence", () => {
     f.credentials.clearSubject("codex", "a");
     expect(f.ledger.current(f.bind())).toBe(false);
   });
-  it("ignores a late failure bound before a later successful request", () => {
+  it("binds a read a newer one superseded: current if identical, changed if different", () => {
     const f = fixture();
-    const old = f.bind();
-    f.ledger.served(f.bind());
-    f.refuse("late", old);
-    expect(f.ledger.live()).toEqual([]);
+    const older = { ...f.catalog };
+    f.tick(1);
+    f.observe();
+    const generation = f.credentials.generation("codex", "a");
+    expect(f.ledger.observeCatalog("codex", older, generation)).toBe(false);
+    expect(f.ledger.current(f.ledger.bindSuperseded("codex", older, generation, "m")!)).toBe(true);
+    const moved = { ...older, capabilityFingerprint: "plan-pro" };
+    expect(f.ledger.changed(f.ledger.bindSuperseded("codex", moved, generation, "m")!)).toBe(true);
+    // An unknown or moved generation stays with the generation fence.
+    expect(f.ledger.bindSuperseded("codex", moved, Number.NaN, "m")).toBeUndefined();
+    f.credentials.clearSubject("codex", "a");
+    expect(f.ledger.bindSuperseded("codex", moved, generation, "m")).toBeUndefined();
   });
   it("does not clear a newer concurrent failure with an older success", () => {
     const f = fixture();
@@ -175,8 +194,11 @@ describe("temporary model capability evidence", () => {
   it("an older success cannot roll back the watermark protecting newer service", () => {
     const f = fixture();
     const old = f.bind();
+    const before = f.bind();
     const middle = f.bind();
     f.ledger.served(f.bind());
+    f.refuse("before", before);
+    expect(f.ledger.live()).toEqual([]);
     f.ledger.served(old);
     f.refuse("late", middle);
     expect(f.ledger.live()).toEqual([]);
@@ -195,9 +217,9 @@ describe("temporary model capability evidence", () => {
   });
   it("claims one matching auto retry atomically and rejects a second caller", () => {
     const f = fixture();
-    f.refuse();
+    const expected = { ...f.refuse() };
     const retry = { ...request, retryOfOperationId: "one" };
-    expect(f.ledger.claimRetry(retry, "two")).not.toBeNull();
+    expect(f.ledger.claimRetry(retry, "two")?.binding).toEqual(expected);
     expect(() => f.ledger.claimRetry(retry, "three")).toThrow("unused");
   });
   it.each(["changed_request", "pin", "expired", "identity"])(

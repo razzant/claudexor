@@ -6,6 +6,7 @@ import Testing
         let factory = try SSHCommandFactory(alias: "prod", controlPath: "/tmp/cx/master")
         let master = factory.startMaster(batchMode: true)
         #expect(master.executable == "/usr/bin/ssh")
+        #expect(master.arguments.contains("ControlPath=/tmp/cx/master"))
         #expect(master.arguments.contains("BatchMode=yes"))
         #expect(master.arguments.contains("ControlPersist=yes"))
         #expect(!master.arguments.contains("ControlPersist=600"))
@@ -16,8 +17,12 @@ import Testing
             "-o", "BatchMode=yes", "-o", "LogLevel=ERROR",
             "prod", "true",
         ])
-        #expect(factory.forward(localPort: 4400, remotePort: 3000).arguments.contains(
-            "127.0.0.1:4400:127.0.0.1:3000"))
+        let forward = factory.forward(localPort: 4400, remotePort: 3000)
+        #expect(forward.arguments.contains("127.0.0.1:4400:127.0.0.1:3000"))
+        for command in [factory.checkMaster(), forward, factory.cancelForward(localPort: 4400, remotePort: 3000),
+                        factory.stopMaster()] {
+            #expect(command.arguments.starts(with: ["-S", "/tmp/cx/master"]))
+        }
     }
 
     @Test func nonPTYCommandsRefusePromptsButPTYCommandsKeepThem() throws {
@@ -89,11 +94,15 @@ import Testing
         }
     }
 
-    @Test func overlongDarwinControlPathIsRejectedBeforeOpenSSHLaunch() {
-        let overlong = "/" + String(repeating: "x", count: 103)
-        #expect(overlong.utf8.count == 104)
-        #expect(throws: SSHConfigError.self) {
-            _ = try SSHCommandFactory(alias: "prod", controlPath: overlong)
+    @Test func darwinControlPathIsLimitedTo103BytesBeforeOpenSSHLaunch() throws {
+        let longest = "/" + String(repeating: "x", count: 102)
+        let accepted = try? SSHCommandFactory(alias: "prod", controlPath: longest)
+        #expect(accepted?.controlPath == longest)
+        for overlong in [longest + "x", String(longest.dropLast()) + "é"] {
+            #expect(overlong.utf8.count == 104)
+            #expect(throws: SSHConfigError.self) {
+                _ = try SSHCommandFactory(alias: "prod", controlPath: overlong)
+            }
         }
     }
 }

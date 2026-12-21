@@ -121,20 +121,26 @@ invariant or operator decision before proceeding.
   deep-scan, delegation). No control that selects an account may narrow the
   harness pool; no strategy knob may pin an account. verify: composer and
   accounts UI review; schema separation of routing vs strategy fields.
-- **INV-014** A model operation performs at most one provider generation.
+- **INV-014** A model operation performs at most one provider generation,
+  with one exception: for the explicitly enabled Claude Code source the bound
+  is one inference launch of the user's unmodified CLI. Only that CLI may
+  make additional requests inside the launch to retry, continue an interrupted
+  reply or correct structured output. Report the usage, responses and retries
+  it discloses; unreported attempts stay unknown. This source is off by default.
   Adapters may prepare managed authorization and discover the exact account's
   model catalog beforehand, but never retry generation, switch the model,
-  compact the conversation or execute tools. The existing command store,
+  compact the conversation or execute the caller's tools. The Claude Code
+  launch disables native tools, compaction and model fallback. Withhold a
+  compacted reply and disclose any observed model change. The command store,
   idempotency, cancellation and shutdown own its lifecycle; no second scheduler
   or attempt journal is introduced. The dispatch record is committed and flushed
-  (`flushed()`) before the adapter may POST; an unavailable barrier leaves
+  (`flushed()`) before an inference POST or CLI launch; a failed barrier leaves
   `not_started` with a typed problem and sends nothing. Status and result reads
-  recover that same
-  operation, and an unknown dispatch outcome is never a never-sent/free claim.
+  recover that same operation. Unknown dispatch never means unsent or free.
   Native continuation is retained exactly and bound to its actual account and
   model. Context metadata comes from that route, not CLI compaction policy;
   absent limits and costs remain unknown. verify: model-operations,
-  model-routes and harness-codex model/responses tests.
+  model-routes, harness-codex model/responses and harness-claude model tests.
 
 ## 3. Schema Is The Contract
 

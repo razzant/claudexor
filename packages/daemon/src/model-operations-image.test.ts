@@ -9,6 +9,7 @@ import {
   CredentialProfile,
   ImageCallRequest,
   ImageCallResult,
+  ModelCallRequest,
   ModelOperationParams,
   type ModelPayloadRef,
 } from "@claudexor/schema";
@@ -199,7 +200,12 @@ describe("image requests over the existing model-operation substrate", () => {
     expect(f.sends).toHaveBeenCalledTimes(1);
     expect(f.textInvoke).not.toHaveBeenCalled();
     expect(f.resolveImage).toHaveBeenCalledTimes(1);
+    if (done.response.state !== "ready") throw new Error("expected a ready response");
+    const published = done.response.ref;
+    const expected = Buffer.from(JSON.stringify(imageResult()));
     const stored = f.operations.readResult(created.id);
+    expect(stored.bytes).toEqual(expected);
+    expect(stored.sha256).toBe(sha(expected));
     const parsed = ImageCallResult.parse(JSON.parse(stored.bytes.toString()));
     expect(parsed.images[0]!.dataBase64).toBe(PNG.toString("base64"));
     expect(parsed.requestedModel).toBe("gpt-image-2");
@@ -220,6 +226,9 @@ describe("image requests over the existing model-operation substrate", () => {
     f.operations.acknowledge(created.id, stored.sha256);
     expect(f.operations.inspect(created.id).response.state).toBe("acknowledged");
     expect(() => f.operations.readResult(created.id)).toThrow(/acknowledged or expired/);
+    expect(() => f.resources.readModel(published)).toThrow(
+      expect.objectContaining({ code: "resource_not_found", status: 404 }),
+    );
   });
 
   it("expires image bytes while replay retains the original command and cannot dispatch again", async () => {
@@ -291,18 +300,26 @@ describe("image requests over the existing model-operation substrate", () => {
 
   it("refuses the evidence flags with the image kind and a text-shaped payload before admission", async () => {
     const f = await fixture();
-    await expect(
-      f.operations.create(f.upload(), "image-flags", true, undefined, "image"),
-    ).rejects.toMatchObject({ code: "unsupported_parameter", status: 400 });
-    await expect(
-      f.operations.create(
-        f.upload({ source: "codex", model: "m", account: { mode: "auto" }, messages: [] }),
-        "image-shape",
-        undefined,
-        undefined,
-        "image",
-      ),
-    ).rejects.toMatchObject({ code: "model_request_invalid", status: 400 });
+    const ref = f.upload();
+    for (const [failure, effort, routing, typed] of [
+      [true],
+      [undefined, true],
+      [undefined, undefined, true],
+      [undefined, undefined, undefined, true],
+    ] as const) {
+      await expect(
+        f.operations.create(ref, "image-flags", failure, effort, "image", routing, typed),
+      ).rejects.toMatchObject({ code: "unsupported_parameter", status: 400 });
+    }
+    const text = { source: "codex", model: "m", account: { mode: "auto" }, messages: [] };
+    for (const body of [
+      text,
+      ModelCallRequest.parse({ ...text, messages: [{ role: "user", content: "hello" }] }),
+    ]) {
+      await expect(
+        f.operations.create(f.upload(body), "image-shape", undefined, undefined, "image"),
+      ).rejects.toMatchObject({ code: "model_request_invalid", status: 400 });
+    }
     expect(f.records()).toHaveLength(0);
   });
 

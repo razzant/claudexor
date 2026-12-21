@@ -1,5 +1,28 @@
 # @claudexor/harness-grok
 
+## 6.8.0
+
+### Patch Changes
+
+- 04a4ad7: Explain why Grok Build cannot start a request when its additive rules or serialized output schema alone exceeds a known OS command-line limit. The failure names the argument and its measured size, keeps the original instructions in the run record, and does not retry on another Grok account. Rules that fit are still passed unchanged, separately from the task prompt. Default HTTP and MCP run views keep the explanation and recovery steps without the new failure code or structured refusal. When using `claudexor inspect` on local artifacts, use the CLI version matching the engine that recorded the run.
+
+  Clarify that `--instructions-file` keeps the instruction text off Claudexor's command line. Grok still receives the text via `--rules`.
+
+- Updated dependencies [44f57cf]
+- Updated dependencies [c03da54]
+- Updated dependencies [3018581]
+- Updated dependencies [d0609aa]
+- Updated dependencies [598ec41]
+- Updated dependencies [598ec41]
+- Updated dependencies [04a4ad7]
+- Updated dependencies
+- Updated dependencies [c761f44]
+- Updated dependencies [4aec497]
+- Updated dependencies [598ec41]
+  - @claudexor/schema@6.8.0
+  - @claudexor/core@6.8.0
+  - @claudexor/util@6.8.0
+
 ## 6.7.0
 
 ### Patch Changes

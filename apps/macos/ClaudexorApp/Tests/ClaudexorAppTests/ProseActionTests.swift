@@ -64,8 +64,10 @@ struct ProseActionTests {
         defer { window.close(); view.cancelCopyFeedback() }
         var copied: [String] = []
         view.writeCopiedText = { copied.append($0); return true }
-        let action = try #require(view.codeAccessibilityActions().first)
-        #expect(action.accessibilityLabel() == "Copy code")
+        let actions = view.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityElement }
+            .filter { $0.accessibilityLabel() == "Copy code" }
+        let action = try #require(actions?.first)
+        #expect(action.accessibilityRole() == .button)
         #expect(action.accessibilityPerformPress())
         #expect(copied == ["let x = 1"])
         let event = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero,
@@ -93,6 +95,9 @@ struct ProseActionTests {
         #expect(!start.leading && start.trailing)
         #expect(middle.leading && middle.trailing)
         #expect(end.leading && !end.trailing)
+        #expect(!TurnCard.isLongAnswer("short answer"))
+        #expect(TurnCard.isLongAnswer(String(repeating: "long text ", count: 200)))
+        #expect(TurnCard.isLongAnswer(Array(repeating: "line", count: 20).joined(separator: "\n")))
         #expect(!TurnCard.isLongAnswer(String(repeating: "a", count: 1_200)))
         #expect(TurnCard.isLongAnswer(String(repeating: "a", count: 1_201)))
         #expect(TurnCard.isLongAnswer(Array(repeating: "line", count: 16).joined(separator: "\n")))

@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fileCopyHost, RunContentIndex } from "@claudexor/workspace";
 import { copyReviewEvidencePacket, prepareReviewerWorkspace } from "./reviewerWorkspace.js";
@@ -61,26 +61,34 @@ describe("directory review copies", () => {
     // A packet file the engine rewrites in place stays its own.
     writeFileSync(join(persistent, "DIFF.patch"), "rewritten\n");
     expect(readFileSync(join(f.evidence, "DIFF.patch"), "utf8")).toBe("preview\n");
+
+    // Ordinary packets must not share even the digest-named file.
+    const ordinary = join(temp(), "evidence");
+    await copyReviewEvidencePacket(f.evidence, ordinary);
+    const copy = join(ordinary, f.blob);
+    expect(readFileSync(copy).equals(f.bytes)).toBe(true);
+    if (posix) expect(inode(copy)).not.toBe(inode(join(f.evidence, f.blob)));
+    writeFileSync(copy, "changed");
+    expect(readFileSync(join(f.evidence, f.blob)).equals(f.bytes)).toBe(true);
   });
 
   it("names a blob the run's index verified without reading it; a standalone copy verifies", async () => {
     const f = fixture();
     const blob = join(f.evidence, f.blob);
-    const digest = { sha256: `sha256:${f.blob.split("/").at(-1)}`, sizeBytes: f.bytes.length };
+    const digest = { sha256: `sha256:${basename(f.blob)}`, sizeBytes: f.bytes.length };
     const index = new RunContentIndex();
     index.remember(blob, lstatSync(blob), digest);
     const reads = vi.spyOn(fileCopyHost, "digest");
-    await copyReviewEvidencePacket(f.evidence, join(temp(), "evidence"), false, index);
+    const indexed = join(temp(), "evidence");
+    await copyReviewEvidencePacket(f.evidence, indexed, false, index);
+    expect(existsSync(join(indexed, f.blob))).toBe(true);
+    expect(readFileSync(join(indexed, f.blob)).equals(f.bytes)).toBe(true);
     expect(reads.mock.calls.map(([path]) => String(path))).not.toContain(blob);
-    await copyReviewEvidencePacket(f.evidence, join(temp(), "evidence"), false, true);
+    const standalone = join(temp(), "evidence");
+    await copyReviewEvidencePacket(f.evidence, standalone, false, true);
+    expect(existsSync(join(standalone, f.blob))).toBe(true);
+    expect(readFileSync(join(standalone, f.blob)).equals(f.bytes)).toBe(true);
     expect(reads.mock.calls.map(([path]) => String(path))).toContain(blob);
-  });
-
-  it("an ordinary packet is copied as before, never linked", async () => {
-    const f = fixture();
-    const persistent = join(temp(), "evidence");
-    await copyReviewEvidencePacket(f.evidence, persistent);
-    if (posix) expect(inode(join(persistent, f.blob))).not.toBe(inode(join(f.evidence, f.blob)));
   });
 
   const prepare = (f: ReturnType<typeof fixture>, base: string) =>
@@ -136,16 +144,14 @@ describe("directory review copies", () => {
 
   it("copies a file smaller than the margin whole when free space cannot be read", async () => {
     const f = fixture();
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(null);
     const workspace = await prepare(f, temp());
     expect(workspace.uninspectable).toEqual([]);
-    expect(lstatSync(join(workspace.root, "disk.img")).size).toBe(MiB);
+    expect(readFileSync(join(workspace.root, "disk.img")).equals(f.bytes)).toBe(true);
   });
 
   it("names what cannot fit when free space is too little, keeping no part of it", async () => {
     const f = fixture();
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
     const workspace = await prepare(f, temp());
     const named = workspace.uninspectable.map((file) => `${file.path}: ${file.reason}`);

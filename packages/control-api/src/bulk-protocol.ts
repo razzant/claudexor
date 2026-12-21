@@ -2,6 +2,7 @@ import type {
   ControlPendingInteraction,
   ControlRunSummary,
   DeferredMessageProjection,
+  FailureCodesVersion,
 } from "@claudexor/schema";
 import type { ArtifactReadRequest, ArtifactReadResult } from "./artifact-read.js";
 import type { EventReplayRequest, EventReplayResult } from "./event-replay-batch.js";
@@ -24,8 +25,8 @@ export interface DetailRead {
   /** The reader sent `X-Claudexor-Capabilities: 1`: run-deadline/1 facts as recorded. */
   runDeadlineFacts?: boolean | undefined;
   routeReceipt?: boolean | undefined;
-  /** The reader sent `x-claudexor-failure-codes: 1`: post-6.6.4 codes as recorded. */
-  failureCodes?: boolean | undefined;
+  /** The reader's `x-claudexor-failure-codes` vocabulary, when declared. */
+  failureCodes?: FailureCodesVersion | undefined;
   /** The reader sent `x-claudexor-account-credits: 1`: each attempt also
    * reports the credit admissions it actually selected. */
   accountCredits?: boolean | undefined;

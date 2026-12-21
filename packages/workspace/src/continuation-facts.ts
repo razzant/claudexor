@@ -18,6 +18,7 @@ export interface RecordedStart {
 }
 
 export interface RecordedReceipt {
+  moveUnaccepted?: boolean;
   index: number;
   attemptId: string;
   sessionId: string | null;
@@ -118,7 +119,15 @@ export function addExecutionEvent(
   if (attemptId === null) return;
   if (event.type === "run.continuity") {
     const receipt = RunContinuityReceipt.safeParse(payload["receipt"]).data;
-    if (receipt) fold.receipts.push({ index, attemptId, sessionId, receipt });
+    if (receipt)
+      fold.receipts.push({
+        index,
+        attemptId,
+        sessionId,
+        receipt,
+        moveUnaccepted:
+          payload["move_outcome"] === "reversed" || payload["move_outcome"] === "kept",
+      });
     return;
   }
   if (event.type !== "harness.event") return;
@@ -156,9 +165,10 @@ export function executionFactsOf(fold: ExecutionFold): RunExecutionFacts {
             entry.attemptId === start.attemptId &&
             entry.sessionId === start.sessionId,
         ) ?? null);
-  const accepted = fold.starts.filter(
-    (start) => !receiptOf(start)?.receipt.identityCheck.startsWith("mismatch"),
-  );
+  const accepted = fold.starts.filter((start) => {
+    const fact = receiptOf(start);
+    return !fact?.moveUnaccepted && !fact?.receipt.identityCheck.startsWith("mismatch");
+  });
   return { attempts, progressed, accepted, receipts, recordedWork, receiptOf };
 }
 

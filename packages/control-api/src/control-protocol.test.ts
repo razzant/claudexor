@@ -1,6 +1,7 @@
 import { CONTROL_PROTOCOL_MAJOR, ControlHandshakeResponse } from "@claudexor/schema";
 import { describe, expect, it } from "vitest";
 import { resolveControlProtocol } from "./control-protocol.js";
+import { OPERATION_CATALOG } from "./operation-catalog.js";
 
 const MAJOR = String(CONTROL_PROTOCOL_MAJOR);
 
@@ -61,7 +62,7 @@ describe("control protocol recovery-only gate (issue #165 D5)", () => {
 
   it("keeps the legacy handshake shape for a client that did not opt in to storeId", async () => {
     // The pre-storeId response schema was strict: an unsolicited key would fail an older client.
-    const legacy = ControlHandshakeResponse.omit({ storeId: true }).strict();
+    const legacy = ControlHandshakeResponse.omit({ storeId: true, capabilities: true }).strict();
     for (const wantsStoreId of [false, true]) {
       const result = await boundary({
         method: "POST",
@@ -73,8 +74,10 @@ describe("control protocol recovery-only gate (issue #165 D5)", () => {
       });
       if (result.kind !== "response") throw new Error("handshake did not respond");
       const body = result.body as Record<string, unknown>;
+      expect(result.status).toBe(200);
       expect(Object.hasOwn(body, "storeId")).toBe(wantsStoreId);
       expect(legacy.safeParse(body).success).toBe(!wantsStoreId);
+      expect(body).not.toHaveProperty("capabilities");
       expect(body.servingMode).toBe("recovery_only");
     }
   });
@@ -104,9 +107,19 @@ describe("control protocol recovery-only gate (issue #165 D5)", () => {
   });
 
   it("typed-refuses every product route while serving recovery only", async () => {
-    for (const requestPath of ["/v2/runs", "/v2/threads", "/v2/settings", "/v2/projects"]) {
-      const result = await boundary({ requestPath, servingMode: "recovery_only" });
-      expect(result).toMatchObject({
+    const product = OPERATION_CATALOG.operations.filter(
+      ({ method, path }) =>
+        !path.startsWith("/v2/recovery/") &&
+        !(method === "GET" && (path === "/v2/operations" || path === "/v2/daemon/status")) &&
+        !(method === "POST" && path === "/v2/handshake"),
+    );
+    for (const path of ["/v2/runs", "/v2/threads", "/v2/settings", "/v2/projects"]) {
+      expect(product).toContainEqual(expect.objectContaining({ method: "GET", path }));
+    }
+    for (const { method, path } of product) {
+      const requestPath = path.replace(/:[^/]+/g, "fixture").replace("<path>", "dir/file");
+      const result = await boundary({ method, requestPath, servingMode: "recovery_only" });
+      expect(result, `${method} ${requestPath}`).toMatchObject({
         kind: "response",
         status: 503,
         contentType: "application/problem+json",
@@ -129,6 +142,9 @@ describe("control protocol recovery-only gate (issue #165 D5)", () => {
     await expect(
       boundary({ requestPath: "/v2/operations", servingMode: "recovery_only" }),
     ).resolves.toMatchObject({ kind: "response", status: 200 });
+    await expect(
+      boundary({ requestPath: "/v2/daemon/status", servingMode: "recovery_only" }),
+    ).resolves.toEqual({ kind: "route", path: "/daemon/status" });
   });
 
   it("routes product paths normally once admission is open (and when unwired)", async () => {
@@ -156,8 +172,12 @@ describe("handshake capabilities (run-deadline/1)", () => {
 
   it("keeps the earlier strict shape for a client that did not opt in", async () => {
     const result = await handshake(undefined);
-    expect(result.kind).toBe("response");
-    expect((result as { body: Record<string, unknown> }).body).not.toHaveProperty("capabilities");
+    expect(result).toMatchObject({ kind: "response", status: 200, body: { compatible: true } });
+    if (result.kind !== "response") throw new Error("handshake did not respond");
+    expect(result.body).not.toHaveProperty("capabilities");
+    expect(
+      ControlHandshakeResponse.omit({ capabilities: true }).strict().safeParse(result.body).success,
+    ).toBe(true);
   });
 
   it("names run-deadline/1 and its stop grace on opt-in", async () => {

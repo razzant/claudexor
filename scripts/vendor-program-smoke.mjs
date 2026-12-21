@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Disposable-runner proof of every adapter-declared vendor route on this platform:
- * installation, the program's own update, and replacement of a product-made npm
+ * installation, vendor update, and replacement of a product-made npm
  * copy; on Windows also Cursor's launch from its own installer's folder (#667).
  * Real vendor installers and updaters run. No login or model call. Versions
  * come from the installed program's own answer. Every route is attempted, so one
@@ -36,6 +36,7 @@ import {
   withValues,
   cursorInstallerRefusal,
 } from "./lib/vendor-program-smoke.mjs";
+import { windowsPowerShellEnv } from "./lib/c672-capture-prep.mjs";
 
 const platform = process.platform;
 const win = platform === "win32";
@@ -99,6 +100,22 @@ const present = (path) => {
     throw error;
   }
 };
+const isPosixOpenCode = (program) => !win && program.id === "opencode";
+const openCodeVendorPath = (env) => join(env.HOME, ".opencode/bin/opencode");
+
+// OpenCode 2's installer also writes an opencode2 launcher. Check the script
+// actually run, not just the selected program's version after the operation.
+function assertV1Installer(env, receipt) {
+  const digest = "a2dd59522b9a091b6cdb2e4870c0f2135f7da09807cd5a7e04222d4316925b72";
+  if (
+    receipt.commands.length !== 1 ||
+    receipt.commands[0].script?.sha256 !== digest ||
+    present(`${openCodeVendorPath(env)}2`)
+  )
+    throw new Error(
+      `Unexpected OpenCode installer or V2 launcher: ${JSON.stringify(receipt.commands)}`,
+    );
+}
 
 function cli(env, args, { refusal = false } = {}) {
   const result = spawnSync(
@@ -164,6 +181,7 @@ async function installRoute(program, env) {
     );
   const { ok, harness, dryRun, ...body } = cli(env, ["harness", "install", program.id, "--yes"]);
   const receipt = HarnessMaintenanceEvidence.parse(body);
+  if (isPosixOpenCode(program)) assertV1Installer(env, receipt);
   if (
     !ok ||
     dryRun ||
@@ -207,14 +225,68 @@ async function gitBashInstallRoute(program, env) {
   return { ...(await installRoute(program, gitBash.env)), gitBash: gitBash.control };
 }
 
-/** The installed program's own update verb, under the engine's environment. */
+/** Prove a real old-to-current transition without assuming npm's newest
+ * pointer already has a published asset for this platform. */
+async function openCodeUpdateRoute(program, env, initial) {
+  const path = openCodeVendorPath(env);
+  const seed = "1.19.5";
+  const update = (before, exact) => {
+    const receipt = cli(env, [
+      "harness",
+      "update",
+      program.id,
+      ...(exact ? ["--vendor-version", exact] : []),
+      "--yes",
+    ]);
+    const after = inspectProgramSelection(
+      () => cli(env, ["harness", "inspect", program.id]).harnesses[0],
+    ).selection;
+    const versionProved = exact
+      ? after.version === exact
+      : after.version?.startsWith("1.") &&
+        programUpdateAvailable(program.versionScheme, before.version, after.version) === "yes";
+    if (
+      !receipt.ok ||
+      receipt.outcome !== "changed" ||
+      receipt.before?.path !== path ||
+      receipt.before.version !== before.version ||
+      receipt.after?.path !== path ||
+      after.path !== path ||
+      after.version !== receipt.after.version ||
+      !versionProved
+    )
+      throw new Error(
+        `OpenCode Update did not prove a version change: ${JSON.stringify({ receipt, after })}`,
+      );
+    assertV1Installer(env, receipt);
+    return { receipt, after };
+  };
+
+  if (initial.path !== path || !initial.version?.startsWith("1."))
+    throw new Error(`OpenCode did not select the vendor-installed 1.x: ${JSON.stringify(initial)}`);
+  const seeded = update(initial, seed);
+  const { receipt, after } = update(seeded.after);
+  return {
+    path,
+    outcome: receipt.outcome,
+    runPath: await assertNativeRunSelection(program, after, env, root),
+    before: seeded.after.version,
+    after: after.version,
+    seedCommands: seeded.receipt.commands,
+    commands: receipt.commands,
+  };
+}
+
+/** The installed program's vendor update, under the engine's environment. */
 async function updateRoute(program, env) {
   if (!installed.has(program.id))
     throw new Error("Installation phase did not establish this program on the runner");
-  const row = cli(env, ["harness", "inspect", program.id]).harnesses[0];
+  const inspect = () => cli(env, ["harness", "inspect", program.id]).harnesses[0];
+  const row = isPosixOpenCode(program) ? inspectProgramSelection(inspect) : inspect();
   if (!row.selection.path) throw new Error("no program is selected to update");
   if (!row.actions.update.available)
     throw new Error(`Installed route has no update action: ${row.actions.update.reason}`);
+  if (isPosixOpenCode(program)) return openCodeUpdateRoute(program, env, row.selection);
   const receipt = cli(env, ["harness", "update", program.id, "--yes"], { refusal: true });
   // Compare with the same command outside the engine before blaming the vendor.
   if (!receipt.ok && receipt.problem?.code === "vendor_command_failed" && receipt.after?.version) {
@@ -292,6 +364,17 @@ async function conversionRoute(program) {
   const after = inspectProgramSelection(
     () => cli(env, ["harness", "inspect", program.id]).harnesses[0],
   );
+  if (
+    isPosixOpenCode(program) &&
+    (!receipt.ok ||
+      receipt.outcome !== "changed" ||
+      after.selection.path !== openCodeVendorPath(env) ||
+      !after.selection.version?.startsWith("1."))
+  )
+    throw new Error(
+      `OpenCode npm conversion did not select the vendor-installed 1.x: ${JSON.stringify({ receipt, after: after.selection })}`,
+    );
+  if (isPosixOpenCode(program)) assertV1Installer(env, receipt);
   if (
     after.selection.path !== receipt.after?.path ||
     after.selection.version !== receipt.after?.version
@@ -390,7 +473,9 @@ async function cursorLaunchRoute(program) {
     join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer],
     {
-      env,
+      // Let Windows PowerShell discover its own modules (including Get-FileHash)
+      // rather than inheriting PowerShell 7 module paths from the CI step.
+      env: windowsPowerShellEnv(env).env,
       cwd: root,
       encoding: "utf8",
       timeout: 15 * 60_000,

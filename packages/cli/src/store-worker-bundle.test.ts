@@ -41,7 +41,7 @@ describe("store workers inside the single-file daemon bundle", () => {
         bundle: true,
         platform: "node",
         format: "cjs",
-        target: "node22",
+        target: "node24",
         banner: {
           js: "const CLAUDEXOR_BUNDLE_URL = require('node:url').pathToFileURL(__filename).href;",
         },
@@ -80,13 +80,14 @@ await store.close();
         timeout: 60_000,
       });
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-      expect(JSON.parse(result.stdout.trim())).toEqual({
+      const facts = JSON.parse(result.stdout.trim());
+      expect(facts).toEqual({
         flusher: "up",
         barriers: expect.any(Number),
         integrity: true,
         fact: "ok",
       });
-      expect(JSON.parse(result.stdout.trim()).barriers).toBeGreaterThanOrEqual(1);
+      expect(facts.barriers).toBeGreaterThanOrEqual(1);
       // The worker threads loaded the whole daemon bundle and started nothing durable.
       expect(existsSync(configDir)).toBe(false);
       expect(readdirSync(root).sort()).toEqual(["claudexord.bundle.cjs", "daemon", "driver.mjs"]);

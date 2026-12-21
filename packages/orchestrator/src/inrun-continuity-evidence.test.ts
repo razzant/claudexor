@@ -51,6 +51,8 @@ describe("attempt evidence and begun-try receipts", () => {
           yield emit({ type: "completed" });
         },
       });
+      expect(o.spawns.map((s) => s.resume)).toEqual([null, "sid-good", null]);
+      expect(o.receipts.map((r) => r["carrier"])).toEqual(["native", "packet"]);
       expect(o.spawns[2]!.prompt).toContain("earlier useful findings");
       expect(o.spawns[2]!.prompt).not.toContain("(no output retained)");
       expect(o.spawns[2]!.prompt).not.toContain(

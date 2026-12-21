@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkspaceManager } from "./manager.js";
@@ -65,6 +65,14 @@ describe("directoryPreparation", () => {
       missing_paths: missing,
     });
     // The fact matches what the copy actually holds, never the unselected sibling.
+    const paths = [
+      ...(copied.files ? ["input.txt"] : []),
+      ...(copied.directories ? ["dir"] : []),
+      ...(copied.directories === 2 ? [join("dir", "empty")] : []),
+    ];
+    expect((await readdir(tree, { recursive: true })).sort()).toEqual(paths.sort());
+    if (copied.files) expect(await readFile(join(tree, "input.txt"), "utf8")).toBe("selected\n");
+    if (copied.directories === 2) expect(await readdir(join(tree, "dir/empty"))).toEqual([]);
     await expect(lstat(join(tree, "unselected.txt"))).rejects.toMatchObject({ code: "ENOENT" });
     for (const path of missing)
       await expect(lstat(join(tree, path))).rejects.toMatchObject({ code: "ENOENT" });
@@ -85,6 +93,10 @@ describe("directoryPreparation", () => {
         ...(process.platform === "win32" ? [] : ["link"]),
       ].sort(),
     );
+    expect(await readdir(join(tree, "dir"))).toEqual(["empty"]);
+    expect(await readdir(join(tree, "dir/empty"))).toEqual([]);
+    expect(await readFile(join(tree, "input.txt"), "utf8")).toBe("selected\n");
+    expect(await readFile(join(tree, "unselected.txt"), "utf8")).toBe("not selected\n");
   });
 
   it.skipIf(process.platform === "win32")(

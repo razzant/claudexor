@@ -12,11 +12,12 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const observer = vi.hoisted(() => ({ attempts: [] as string[] }));
+const observer = vi.hoisted(() => ({ attempts: [] as string[], lastArgs: [] as string[] }));
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
-  const spawn = (file: string): never => {
+  const spawn = (file: string, args: string[]): never => {
+    observer.lastArgs = args;
     observer.attempts.push(file);
     throw Object.assign(new Error(`spawn observer blocked ${file}`), { code: "EOBSERVED" });
   };
@@ -63,6 +64,7 @@ beforeEach(() => {
       .replace(/\r?\n/g, "\r\n"),
   );
   observer.attempts.length = 0;
+  observer.lastArgs = [];
   // BIN and the probe memos are module state: load them fresh for each case.
   vi.resetModules();
   vi.stubEnv("CLAUDEXOR_CLAUDE_BIN", "");
@@ -108,6 +110,10 @@ describe("Claude consumers of a placeholder claude.exe", () => {
     writeFileSync(target, image());
     await onWindows(() => detectClaudeVersion(undefined, prefix));
     expect(observer.attempts).toEqual([target]);
+    expect(observer.lastArgs).toContain("--version");
+    await onWindows(() => probeClaudeHelp(undefined, prefix));
+    expect(observer.attempts.at(-1)).toBe(target);
+    expect(observer.lastArgs).toContain("--help");
   });
 
   it("probes a healthy later install instead of an earlier placeholder", async () => {

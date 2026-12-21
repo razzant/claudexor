@@ -114,9 +114,8 @@ struct ProseSelectionWidthTests {
 
     /// Focus moved away; the inactive selection is still drawn and still the reader's place.
     @Test func runDetailsKeepAnInactiveSelection() async throws {
-        try await keepsSelection(from: 620, to: 340, selecting: "Passage 30:", at: 0.82, legacy: false) { window in
-            _ = window.makeFirstResponder(nil)
-        }
+        try await keepsSelection(from: 620, to: 340, selecting: "Passage 30:", at: 0.82,
+                                 legacy: false, inactive: true)
     }
 
     /// An insertion point (a click without a drag) is not a selected passage: the column keeps its
@@ -358,7 +357,7 @@ struct ProseSelectionWidthTests {
     // MARK: Run details
 
     private func keepsSelection(from: CGFloat, to: CGFloat, selecting prefix: String, at fraction: CGFloat,
-                                legacy: Bool, before change: ((NSWindow) -> Void)? = nil) async throws {
+                                legacy: Bool, inactive: Bool = false) async throws {
         let policy = NSApplication.shared.activationPolicy()
         NSApplication.shared.setActivationPolicy(.prohibited)
         defer { NSApplication.shared.setActivationPolicy(policy) }
@@ -376,8 +375,9 @@ struct ProseSelectionWidthTests {
         let scroll = try #require(outerScroll(of: prose))
         try place(prose, in: scroll, at: fraction)
         await settle(host)
-        change?(window)
+        if inactive { try #require(window.makeFirstResponder(nil)) }
         await settle(host)
+        if inactive { try #require(window.firstResponder !== prose) }
         let before = try #require(placement(prose, in: scroll))
         #expect(before.visible, "the selection must be on screen before the width changes: \(before)")
         #expect(prose.selectionAnchor != nil)
@@ -491,7 +491,7 @@ private struct Placement: CustomStringConvertible {
 }
 
 /// The distance from the viewport top to the top of `character`'s line.
-@MainActor private func lineOffset(_ prose: ProseTextView, at character: Int, in scroll: NSScrollView) -> CGFloat? {
+@MainActor func lineOffset(_ prose: ProseTextView, at character: Int, in scroll: NSScrollView) -> CGFloat? {
     guard let layout = prose.layoutManager, let document = scroll.documentView else { return nil }
     let line = layout.lineFragmentUsedRect(forGlyphAt: layout.glyphIndexForCharacter(at: character), effectiveRange: nil)
         .offsetBy(dx: prose.textContainerOrigin.x, dy: prose.textContainerOrigin.y)

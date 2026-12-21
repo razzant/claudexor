@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { parseCodexAccountResources, parseCodexRateLimitsResponse } from "@claudexor/harness-codex";
 import { parseClaudeAccountResources, parseClaudePrepaid } from "./claude-account-resources.js";
-import { nativeResetOutcome } from "./account-reset-services.js";
 import { claudeResourceRequest } from "./claude-resource-transport.js";
 import { legacyQuotaResponse, accountResourcesResponse } from "./quota-services.js";
 import {
@@ -175,7 +174,10 @@ describe("provider account resource codecs", () => {
       "work",
       at,
     );
-    expect(claude.resets?.value?.every((offer) => offer.usable_now === null)).toBe(true);
+    expect(claude.resets?.value).toMatchObject([
+      { id: "claude_granted", usable_now: null },
+      { id: "claude_session_refill", usable_now: null },
+    ]);
     const partial = parseClaudeAccountResources(
       { cedar_ember: { eligible: true, grants: [{}] } },
       "work",
@@ -220,13 +222,6 @@ describe("provider account resource codecs", () => {
       expect.objectContaining({ id: "reset_credits" }),
     );
   });
-  it("keeps Codex same-key confirmation separate from Claude grant ownership uncertainty", () => {
-    expect(nativeResetOutcome("codex", { outcome: "alreadyRedeemed" }).outcome).toBe(
-      "already_redeemed",
-    );
-    expect(nativeResetOutcome("claude", { result: "already_used" }).outcome).toBe("already_used");
-    expect(nativeResetOutcome("claude", { outcome: "reset" }).outcome).toBe("unknown");
-  });
   it("uses native org headers for prepaid reads and never retries or exposes a 403 body", async () => {
     const transport = vi.fn<typeof fetch>(
       async () =>
@@ -240,7 +235,7 @@ describe("provider account resource codecs", () => {
         version: "2.1.295",
         transport,
       }),
-    ).rejects.toThrow("native_account_http_403");
+    ).rejects.toMatchObject({ message: "native_account_http_403", status: 403 });
     expect(transport).toHaveBeenCalledOnce();
     expect(transport.mock.calls[0]?.[1]).toMatchObject({
       method: "GET",

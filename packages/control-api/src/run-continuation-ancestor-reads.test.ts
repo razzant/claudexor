@@ -167,10 +167,19 @@ async function detailPolls(record: Record<string, unknown>, log: string, polls: 
 async function listPolls(record: Record<string, unknown>, log: string) {
   const job = (input: Record<string, unknown>) =>
     ({ kind: "summary", input }) as unknown as Parameters<typeof projectBulkJob>[0];
+  const expected = {
+    summary: {
+      jobId: "B",
+      state: "interrupted",
+      resumable: { session: { nativeSessionId: "sid-A" } },
+    },
+  };
   const cold = await projectBulkJob(job({ record }), async () => null);
+  expect(cold).toMatchObject(expected);
   const counter = countReads(log);
   try {
-    await projectBulkJob(job({ record, cached: cold }), async () => null);
+    const warm = await projectBulkJob(job({ record, cached: cold }), async () => null);
+    expect(warm).toMatchObject(expected);
     return counter.reads.bytes;
   } finally {
     counter.restore();
@@ -193,6 +202,7 @@ describe("hot detail polls of a successor without own work and its inherited anc
     expect(polls.map((poll) => poll.session)).toEqual(["sid-A", "sid-A", "sid-A"]);
     // The first poll folds the whole log once (plus the fold's guard bytes).
     expect(polls[0]!.bytes).toBeGreaterThanOrEqual(size);
+    expect(polls[0]!.bytes).toBeLessThan(size * 1.1);
     // Unchanged polls re-check only the fold's guard bytes, never the history.
     for (const poll of polls.slice(1)) expect(poll.bytes).toBeLessThan(size / 10);
     expect(await listPolls(record, ancestorLog)).toBe(0);

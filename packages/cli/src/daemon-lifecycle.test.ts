@@ -1,9 +1,10 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { loopFacts } from "@claudexor/daemon";
+import { claudeModelScratchRoot } from "@claudexor/harness-claude";
 import { armDaemonLifecycle, runStartupCrashGc } from "./daemon-lifecycle.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
@@ -156,6 +157,7 @@ describe("armDaemonLifecycle", () => {
       const root = reapMk(join(tmpdir(), "claudexor-lifecycle-"));
       const signals = new EventEmitter() as EventEmitter & Pick<NodeJS.Process, "on" | "off">;
       const order: string[] = [];
+      const captureTick = vi.fn(async () => {});
       let settle!: () => void;
       const inflight = new Promise<void>((resolve) => {
         settle = resolve;
@@ -165,6 +167,7 @@ describe("armDaemonLifecycle", () => {
         logPath: join(root, "daemon.log"),
         signals,
         snapshot: () => order.push("final"),
+        scopeCapture: { captureTick },
         pidsWriter: {
           refresh: () => {
             order.push("refresh");
@@ -174,9 +177,14 @@ describe("armDaemonLifecycle", () => {
         },
         beginShutdown: async () => {},
       });
+      vi.advanceTimersByTime(5_000);
+      expect(order).toEqual([]);
+      expect(captureTick).not.toHaveBeenCalled();
       lifecycle.beginPidSnapshots();
       vi.advanceTimersByTime(4_000);
       expect(order).toEqual(["refresh", "refresh"]);
+      vi.advanceTimersByTime(100);
+      expect(captureTick).toHaveBeenCalledTimes(2);
       const finalized = lifecycle.finalize();
       await Promise.resolve();
       // The final synchronous snapshot waits for the periodic write in flight.
@@ -186,6 +194,7 @@ describe("armDaemonLifecycle", () => {
       expect(order).toEqual(["refresh", "refresh", "settled", "final"]);
       vi.advanceTimersByTime(4_000);
       expect(order).toHaveLength(4);
+      expect(captureTick).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
@@ -195,22 +204,57 @@ describe("armDaemonLifecycle", () => {
     const root = reapMk(join(tmpdir(), "claudexor-lifecycle-"));
     const signals = new EventEmitter() as EventEmitter & Pick<NodeJS.Process, "on" | "off">;
     let entered = false;
+    const snapshot = vi.fn(() => {
+      throw new Error("snapshot failed");
+    });
     const lifecycle = armDaemonLifecycle({
       daemonDir: root,
       // A directory cannot be append-opened as a log file.
       logPath: root,
       signals,
-      snapshot: () => {
-        throw new Error("snapshot failed");
-      },
+      snapshot,
       beginShutdown: async () => {
         entered = true;
       },
     });
 
+    lifecycle.beginPidSnapshots();
     signals.emit("SIGTERM");
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(entered).toBe(true);
     await expect(lifecycle.finalize()).resolves.toBeUndefined();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(join(root, "pids.json"));
+  });
+});
+
+describe("runStartupCrashGc", () => {
+  it("reclaims a crashed life's Claude prompt directory, never this life's own", async () => {
+    const scratch = claudeModelScratchRoot();
+    // Synthetic residue: an owner pid no process holds, and this process's own.
+    const crashed = join(scratch, "call-999999990-aB3dE9");
+    const own = join(scratch, `call-${process.pid}-aB3dE9`);
+    for (const dir of [crashed, own]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "system-prompt.txt"), "synthetic prompt");
+    }
+    const records: string[] = [];
+    try {
+      await runStartupCrashGc({
+        daemonDir: reapMk(join(tmpdir(), "claudexor-lifecycle-")),
+        diagnostics: {
+          record: (record) => {
+            records.push(`${record.stage}:${record.message}`);
+            return true;
+          },
+        },
+        knownProjectRoots: () => [],
+      });
+      expect(existsSync(crashed)).toBe(false);
+      expect(existsSync(join(own, "system-prompt.txt"))).toBe(true);
+      expect(records).toContain("crash_gc_claude_scratch:claude: call-999999990-aB3dE9: removed");
+    } finally {
+      rmSync(own, { recursive: true, force: true });
+      rmSync(crashed, { recursive: true, force: true });
+    }
   });
 });

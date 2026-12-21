@@ -3,7 +3,7 @@ import {
   TryModels,
   continuityComparedModel,
   continuityReceipt,
-} from "./inrun-continuity-carrier.js";
+} from "./inrun-continuity-receipt.js";
 import type { HarnessEvent } from "@claudexor/schema";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 
@@ -80,6 +80,28 @@ describe("one try's model evidence (TryModels)", () => {
     const models = new TryModels();
     models.begin("family/grok-4.7");
     models.observe(submitted("grok-4.7-high"));
+    models.observe(
+      ev({
+        observed_model: "Grok 4.7 High",
+        observed_model_catalog_match: {
+          label: "Grok 4.7 High",
+          id: "grok-4.7-high",
+          source: "account_catalog",
+          profile_id: "a",
+        },
+      }),
+    );
+    expect([models.compared, models.observed, models.observedCatalogId]).toEqual([
+      "grok-4.7-high",
+      "Grok 4.7 High",
+      "grok-4.7-high",
+    ]);
+    models.begin("family/grok-4.7");
+    expect([models.compared, models.observed, models.observedCatalogId]).toEqual([
+      null,
+      null,
+      null,
+    ]);
     models.begin("m1");
     models.observe(submitted("m1-fast"));
     models.observe(ev({ observed_model: "" }));

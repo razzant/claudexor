@@ -16,7 +16,6 @@ import {
 import { runCodexAppServer } from "./app-server-run.js";
 import { codexAppServerInput } from "./attachments.js";
 import { createCodexAdapter } from "./index.js";
-import { CODEX_TURN_INPUT_LIMIT } from "./capability-profile.js";
 
 describe("native input refusal", () => {
   it("keeps machine data while refusing to classify identical prose without it", () => {
@@ -45,19 +44,25 @@ describe("native input refusal", () => {
     const replies: string[] = [];
     let wake: (() => void) | undefined;
     let stopped = false;
-    let starts = 0;
+    const lengths: unknown[] = [];
     const spawn: typeof spawnProcess = async function* (_bin, _args, options = {}) {
       options.onSpawn?.({
         write(text) {
           const request = JSON.parse(text);
           if (!request.id) return;
-          const reply =
-            request.method === "turn/start"
-              ? (starts++, { id: request.id, error: nativeError })
-              : {
-                  id: request.id,
-                  result: request.method === "thread/start" ? { thread: { id: "thread" } } : {},
-                };
+          const turn = request.method === "turn/start";
+          if (turn)
+            lengths.push(
+              request.params?.input?.map((item: { type: string; text?: string }) =>
+                item.type === "text" ? item.text?.length : undefined,
+              ),
+            );
+          const reply = turn
+            ? { id: request.id, error: nativeError }
+            : {
+                id: request.id,
+                result: request.method === "thread/start" ? { thread: { id: "thread" } } : {},
+              };
           replies.push(JSON.stringify(reply));
           wake?.();
         },
@@ -84,7 +89,7 @@ describe("native input refusal", () => {
     const events: HarnessEvent[] = [];
     for await (const event of runCodexAppServer({ bin: "codex", args: [], spec, env: {}, spawn }))
       events.push(event);
-    expect(starts).toBe(1);
+    expect(lengths).toEqual([[1048577]]);
     expect(events.find((event) => event.type === "error")?.request_refusal).toMatchObject({
       limit: 1048576,
       actual: 1048577,
@@ -118,7 +123,17 @@ describe("native input refusal", () => {
       });
       const manifest = await adapter.discover();
       expect(manifest?.capability_profile.input_limits).toEqual(
-        version === "codex-cli 0.162.1" ? [CODEX_TURN_INPUT_LIMIT] : undefined,
+        version === "codex-cli 0.162.1"
+          ? [
+              {
+                limit: nativeError.data.max_chars,
+                unit: "unicode_scalars",
+                scope: "turn_text",
+                source: "codex.app-server.turn/start",
+                verified_against: "codex-cli 0.162.1",
+              },
+            ]
+          : undefined,
       );
     },
   );

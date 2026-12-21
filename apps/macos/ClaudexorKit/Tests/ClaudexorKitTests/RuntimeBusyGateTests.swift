@@ -68,7 +68,7 @@ final class BusyStubURLProtocol: URLProtocol, @unchecked Sendable {
             disclosure: AuthSmokeDisclosure(harness: "claude", generatedAt: "2026-07-23T00:00:00Z"),
             state: .disclosed)
         let job = SetupJob(
-            jobId: "j1", harness: .claude, action: .login, state: .running, phase: .launching,
+            jobId: "j1", harness: .claude, action: .login, state: .running, phase: .verifying,
             deadlineAt: nil, outcome: nil, message: "in flight", createdAt: "2026-07-23T00:00:00Z",
             startedAt: "2026-07-23T00:00:01Z", finishedAt: nil, authCapability: capability,
             terminationReconciliation: nil)
@@ -76,23 +76,24 @@ final class BusyStubURLProtocol: URLProtocol, @unchecked Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    @Test func busyWhenAnActiveRunExistsOlderThanTheDefaultPage() async throws {
-        // The UNFILTERED page (newest 200) shows only terminal runs; the OLD
-        // running run is returned ONLY by the state-filtered query — exactly the
-        // case a bare listRuns() would miss.
+    @Test(arguments: ["running", "queued"])
+    func busyWhenAnActiveRunExistsOlderThanTheDefaultPage(_ state: String) async throws {
+        // Only the state filter reaches this run beyond the 200 newest terminal ones.
         let terminal = runs((1...200).map { ("r\($0)", "succeeded") })
         BusyStubURLProtocol.reset([
-            .init(match: "state=running", status: 200, json: runs([("r-old", "running")])),
-            .init(match: "state=queued", status: 200, json: runs([])),
-            .init(match: "/v2/runs?", status: 200, json: terminal),  // unfiltered fallback
+            .init(match: "state=\(state)", status: 200, json: runs([("r-old", state)])),
+            .init(match: "state=", status: 200, json: runs([])),
+            .init(match: "/v2/runs?", status: 200, json: terminal),
+            .init(match: "/v2/setup/jobs", status: 200, json: #"{"jobs":[]}"#),
         ])
         let c = client()
         // The bare page has NO active run…
         let bare = try await c.listRuns()
+        #expect(bare.count == 200)
         #expect(!bare.contains { $0.state == "running" || $0.state == "queued" })
         // …but the busy-gate still finds it via the state filter.
         #expect(try await c.engineHasActiveWork() == true)
-        #expect(BusyStubURLProtocol.seen("state=running"))
+        #expect(BusyStubURLProtocol.seen("state=\(state)"))
     }
 
     @Test func busyWhenASetupJobIsActiveWithZeroActiveRuns() async throws {

@@ -1,3 +1,4 @@
+import { modelFailureErrors } from "@claudexor/core";
 import type { ControlProblem, ModelFailureEvidence } from "@claudexor/schema";
 import {
   errorClassName,
@@ -63,32 +64,7 @@ export class ResponseFailureCapture {
   }
 
   caught(error: unknown): void {
-    const seen = new Set<object>();
-    this.errors = [];
-    this.causeCycle = false;
-    const visit = (error: unknown): void => {
-      const value =
-        error !== null && typeof error === "object" ? (error as Record<string, unknown>) : null;
-      if (value && seen.has(value)) {
-        this.causeCycle = true;
-        return;
-      }
-      if (value) seen.add(value);
-      this.errors.push({
-        name: typeof value?.name === "string" ? value.name : null,
-        message: typeof value?.message === "string" ? value.message : String(error),
-        stack: typeof value?.stack === "string" ? value.stack : null,
-        code:
-          typeof value?.code === "string" ||
-          (typeof value?.code === "number" && Number.isFinite(value.code))
-            ? value.code
-            : null,
-      });
-      if (value && "cause" in value) visit(value.cause);
-      if (error instanceof AggregateError) for (const member of error.errors) visit(member);
-      if (value) seen.delete(value);
-    };
-    visit(error);
+    ({ errors: this.errors, causeCycle: this.causeCycle } = modelFailureErrors(error));
   }
 
   finish<T extends CapturedResult>(result: T): T {

@@ -52,7 +52,7 @@ vi.mock("@claudexor/core", async (original) => {
       fs.readFileSync(0);
       const settings = ${JSON.stringify(settings)};
       const bytes = settings !== null && fs.existsSync(settings) ? fs.readFileSync(settings, 'utf8') : null;
-      fs.writeFileSync(${JSON.stringify(witness)}, JSON.stringify({ settings, bytes }));
+      fs.writeFileSync(${JSON.stringify(witness)}, JSON.stringify({ settings, bytes,home:process.env.HOME }));
       for (const frame of ${JSON.stringify(fixture.frames)}) console.log(JSON.stringify(frame));
       process.stderr.write(${JSON.stringify(fixture.stderr)});
     `,
@@ -70,6 +70,7 @@ function launched(index: number) {
   const seen = JSON.parse(readFileSync(join(fixture.witnessDir, `${index}.json`), "utf8")) as {
     settings: string | null;
     bytes: string | null;
+    home: string;
   };
   return { args, ...seen };
 }
@@ -326,6 +327,15 @@ describe("AGY native permission at the actual consumer boundary", () => {
   );
   it("generic empty SUCCESS without native evidence does not invent permission denial", async () => {
     const out = await run("ask", "empty", false);
+    expect(fixture.spawns.length).toBeGreaterThan(0);
+    expect(
+      out.events.filter((e) => e.type === "harness.event").map((e) => e.payload),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "error",
+        payload: expect.objectContaining({ code: "agy_empty_success" }),
+      }),
+    );
     expect(JSON.stringify(out.events)).not.toContain('"permission_denial"');
     expect(out.resumable).not.toMatchObject({ cause: "permission_denied" });
     expect(out.result.lifecycle).toBe("failed");
@@ -333,8 +343,11 @@ describe("AGY native permission at the actual consumer boundary", () => {
   it("records the profile HOME the agy child actually received, not the engine HOME", async () => {
     const out = await run("agent", "answer", false);
     expect(out.result.lifecycle).toBe("succeeded");
-    const childHome = fixture.spawns[0]!.env?.["HOME"];
-    expect(childHome).toContain(join("profiles", "agy-"));
+    const childHome = launched(0).home;
+    expect(childHome).toBe(fixture.spawns[0]!.env?.["HOME"]);
+    expect(
+      ["a", "b"].map((id) => join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles", `agy-${id}`)),
+    ).toContain(childHome);
     const attempt = new ArtifactStore(out.result.runDir).readYaml<Record<string, unknown>>(
       join(out.result.runDir, "attempts", "a01", "attempt.yaml"),
     );
@@ -348,6 +361,7 @@ describe("AGY native permission at the actual consumer boundary", () => {
     async (mode) => {
       const out = await run(mode, "absent", false);
       expect(out.result.lifecycle).toBe("failed");
+      expect(fixture.spawns).toHaveLength(3);
       expect(existsSync(join(out.finalDir, "answer.md"))).toBe(false);
       expect(out.events.some((event) => event.payload["permission_denial"])).toBe(false);
       expect(
@@ -359,8 +373,10 @@ describe("AGY native permission at the actual consumer boundary", () => {
       ).toBe(fixture.spawns.length);
       // The tool step was progress: same-session continuations, never a fresh replay.
       expect(fixture.spawns[0]!.args).not.toContain("--conversation");
-      for (const spawn of fixture.spawns.slice(1))
+      for (const spawn of fixture.spawns.slice(1)) {
+        expect(spawn.args).toContain("--conversation");
         expect(spawn.args[spawn.args.indexOf("--conversation") + 1]).toBe("fixture");
+      }
       expect(out.resumable).toMatchObject({ cause: "transport" });
       expect(readFileSync(join(out.finalDir, "retained-output.md"), "utf8")).toContain(narration);
     },

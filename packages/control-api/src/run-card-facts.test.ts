@@ -1,8 +1,14 @@
 /** run-deadline/1: a queued run its deadline ended keeps its typed reason on the run read. */
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
+  CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_FAILURE_CODES_VERSION,
+  ControlRunDetail,
   makeOutcomeFacts,
   RunFailure,
+  RunFailureCode,
   threadHistoryForReader,
   type ControlRouteHealth,
   type ThreadHistoryPage,
@@ -14,6 +20,7 @@ import {
   detailForReader,
   legacyRunOutcomeFacts,
   readFailure,
+  readsFailureCodes,
   runFactsForReader,
   varyRunFacts,
 } from "./run-card-facts.js";
@@ -64,9 +71,10 @@ describe("readFailure without run artifacts", () => {
       reason: "run_deadline_expired",
     });
     const legacy = { id: "job-3", state: "cancelled", error: "stopped" };
-    expect(legacyRunOutcomeFacts(legacy, null, readFailure(legacy))?.reason).not.toBe(
-      "run_deadline_expired",
-    );
+    expect(legacyRunOutcomeFacts(legacy, null, readFailure(legacy))).toMatchObject({
+      lifecycle: "cancelled",
+      reason: null,
+    });
   });
 });
 
@@ -81,20 +89,6 @@ describe("run-deadline/1 facts for this answer's reader", () => {
     errorRetryable: false,
   };
 
-  it("keeps every fact as recorded for a reader that opted in", () => {
-    const row = { outcomeFacts: legacyRunOutcomeFacts(expired, null, readFailure(expired)) };
-    expect(runFactsForReader(row, true)).toBe(row);
-    expect(row.outcomeFacts?.reason).toBe("run_deadline_expired");
-  });
-
-  it("reads a deadline stop as the engine's for an earlier reader, never Stop or maxSeconds", () => {
-    const row = { outcomeFacts: legacyRunOutcomeFacts(expired, null, readFailure(expired)) };
-    expect(runFactsForReader(row, false).outcomeFacts).toMatchObject({
-      lifecycle: "cancelled",
-      reason: "host_cancelled",
-    });
-  });
-
   it("leaves Stop, maxSeconds and ordinary outcomes as they are", () => {
     for (const facts of [
       makeOutcomeFacts("cancelled", { reason: "user_cancelled" }),
@@ -102,7 +96,9 @@ describe("run-deadline/1 facts for this answer's reader", () => {
       makeOutcomeFacts("succeeded"),
     ]) {
       const row = { outcomeFacts: facts };
-      expect(runFactsForReader(row, false)).toEqual(row);
+      const before = structuredClone(row);
+      expect(runFactsForReader(row, false)).toEqual(before);
+      expect(row).toEqual(before);
     }
   });
 
@@ -111,6 +107,13 @@ describe("run-deadline/1 facts for this answer's reader", () => {
     expect(detail.summary.outcomeFacts?.reason).toBe("run_deadline_expired");
     expect(detail.outcomeBanner).toBe("Deadline reached");
     expect(detailForReader(detail, true)).toBe(detail);
+    const row = { outcomeFacts: detail.summary.outcomeFacts };
+    expect(runFactsForReader(row, true)).toBe(row);
+    expect(runFactsForReader(row, false).outcomeFacts).toMatchObject({
+      lifecycle: "cancelled",
+      reason: "host_cancelled",
+    });
+    expect(row.outcomeFacts?.reason).toBe("run_deadline_expired");
     const earlier = detailForReader(detail, false);
     expect(releasedRunReader("ControlRunDetail")(JSON.parse(JSON.stringify(earlier)))).toBe(true);
     expect(earlier.summary).toMatchObject({
@@ -167,14 +170,18 @@ describe.each([
   const detail = { ...base, summary: { ...base.summary, failure } };
 
   it("keeps the code and refusal for a reader that opted in", () => {
-    expect(detailForReader(detail, true, true, true)).toBe(detail);
+    const expected = structuredClone(failure);
+    expect(detailForReader(detail, true, true, CONTROL_FAILURE_CODES_VERSION)).toBe(detail);
+    expect(detailForReader(detail, true, true, "1")).toEqual(detail);
+    expect(detail.summary.failure).toMatchObject({ code, requestRefusal });
     const page = { header: {}, turns: [{ id: "t", run: { mode: "ask", failure } }] };
     const history = threadHistoryForReader(page as unknown as ThreadHistoryPage, {
       routeReceipt: true,
       readsDeadline: true,
-      readsFailureCodes: true,
+      failureCodes: "1",
     });
-    expect(history.turns[0]!.run?.failure).toEqual(failure);
+    expect(history.turns[0]!.run?.failure).toEqual(expected);
+    expect(failure).toEqual(expected);
   });
 
   it("answers a released reader its category, message and next actions without them", () => {
@@ -212,11 +219,81 @@ describe.each([
       incompleteReason: null,
       routes: [route],
     } as ControlRouteHealth;
-    expect(routeHealthForReader(health, true)).toBe(health);
-    const earlier = routeHealthForReader(health, false);
+    expect(routeHealthForReader(health, "1")).toEqual(health);
+    const earlier = routeHealthForReader(health);
     expect(earlier.routes[0]!.topFailures[0]).toEqual({ ...route.topFailures[0], code: null });
     expect(released664Reader("ControlRouteHealth")(earlier)).toBe(true);
     expect(released664Reader("ControlRouteHealth")(health)).toBe(false);
+  });
+});
+
+describe("fix10 Claude journal failure on run reads", () => {
+  const failure = RunFailure.parse({
+    code: "claude_native_resume_journal_unavailable",
+    category: "internal",
+    safeMessage: "Could not record the Claude native resume in the local journal: fixture closed",
+    nextActions: ["Check local storage before continuing on the current account"],
+  });
+  const legacyFailure = RunFailure.extend({
+    code: RunFailureCode.exclude(["claude_native_resume_journal_unavailable"]).nullable(),
+  });
+  const readVersion = (version: string) => {
+    const req = new IncomingMessage(new Socket());
+    req.headers = { [CONTROL_FAILURE_CODES_HEADER]: version };
+    return readsFailureCodes(req);
+  };
+
+  it("keeps the result readable for CLI 6.8.0 and returns the exact code to version 2", () => {
+    const base = detailFor({ id: "fixture-run", state: "failed", error: failure.safeMessage }, []);
+    const summary = { ...base.summary, failure };
+    const detail = {
+      ...base,
+      failure,
+      summary,
+      children: [{ ...summary, runId: "fixture-child" }],
+    };
+    const earlier = ControlRunDetail.parse(detailForReader(detail, true, true, readVersion("1")));
+    for (const projected of [
+      earlier.failure,
+      earlier.summary.failure,
+      earlier.children[0]?.failure,
+    ])
+      expect(legacyFailure.parse(projected)).toEqual({ ...failure, code: null });
+    expect(detailForReader(detail, true, true, readVersion("2"))).toBe(detail);
+    expect(legacyFailure.safeParse(detail.failure).success).toBe(false);
+  });
+
+  it("keeps route-health counts and the diagnosis even when version 1 cannot read the code", () => {
+    const group = {
+      category: failure.category,
+      code: failure.code,
+      message: failure.safeMessage,
+      count: 1,
+    };
+    const health: ControlRouteHealth = {
+      windowDays: 7,
+      from: "2026-12-01T00:00:00.000Z",
+      generatedAt: "2026-12-08T00:00:00.000Z",
+      scannedRuns: 1,
+      complete: true,
+      incompleteReason: null,
+      routes: [
+        {
+          harnessId: "claude",
+          access: "readonly",
+          runs: 1,
+          succeeded: 0,
+          failed: 1,
+          cancelled: 0,
+          other: 0,
+          topFailures: [group],
+        },
+      ],
+    };
+    expect(routeHealthForReader(health, readVersion("1")).routes[0]?.topFailures).toEqual([
+      { ...group, code: null },
+    ]);
+    expect(routeHealthForReader(health, readVersion("2"))).toBe(health);
   });
 });
 

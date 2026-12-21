@@ -62,6 +62,7 @@ describe("operation catalog wording (QA-039 / QA-049)", () => {
     expect(remove?.mutability).toBe("mutating");
     expect(remove?.responseSchema).toBe("ControlProjectRemoveReceipt");
     expect(remove?.summary.toLowerCase()).toMatch(/409|refused/);
+    expect(remove?.summary).toMatch(/artifacts are left to normal GC/i);
   });
 
   it("advertises the fixed-window route-health read as a global fact without query parameters", () => {

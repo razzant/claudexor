@@ -119,10 +119,10 @@ describe("plan CLI attachment transport", () => {
     expect(finalizedBody).toEqual({
       expectedSha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
     });
+    expect(runBody).toHaveProperty("attachments", [{ resourceId: "res-plan-1" }]);
     expect(runBody).toMatchObject({
       mode: "plan",
       prompt: "Use the attached brief",
-      attachments: [{ resourceId: "res-plan-1" }],
       processingPreference: "standard",
       execution: {
         isolation: "envelope",

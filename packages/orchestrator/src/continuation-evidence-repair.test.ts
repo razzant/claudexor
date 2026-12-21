@@ -17,7 +17,6 @@ import {
 import { toolCallIndex } from "./continuation-evidence-io.js";
 import { codexFileChangeEvents } from "../../harness-codex/src/file-change.js";
 import { parseCodexEvent } from "../../harness-codex/src/parse.js";
-import { parseAgyEvent } from "../../harness-agy/src/parse.js";
 import { parseOpenCodeEvent } from "../../harness-opencode/src/parse.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -98,6 +97,10 @@ describe("Codex edit identity and journal size", () => {
       "s1",
       {},
     )!;
+    const display = first.slice(0, 500);
+    expect(completed.map((event) => event.tool?.target)).toEqual([display, display]);
+    expect(completed.map((event) => event.payload?.["path"])).toEqual([first, second]);
+    expect(toolCallIndex(completed)).toHaveLength(2);
     expect(rows(completed)).toHaveLength(2);
     const started = parseCodexEvent(
       {
@@ -137,66 +140,8 @@ describe("Codex edit identity and journal size", () => {
   });
 });
 
-describe("an untyped edit frame proves no completion either way", () => {
-  it("a standalone untyped edit reads completion not confirmed, not a certain missing result", () => {
-    const calls = toolCallIndex([
-      {
-        type: "file_change",
-        session_id: "s",
-        tool: { name: "apply_patch", kind: "file", use_id: "i4", target: "src/a.ts" },
-      },
-    ]);
-    expect(calls).toEqual([
-      { name: "apply_patch", target: "src/a.ts", resolved: false, unconfirmed: true },
-    ]);
-    expect(render(calls)).toContain("- apply_patch — src/a.ts (completion not confirmed)");
-  });
-});
-
-/*
- * Astra r1 review repros, verbatim assertions (`path-identity.repro.mjs`,
- * `tool-parser-review.mjs`, `tool-lifecycle-review.mjs`; sha256 in
- * .review-evidence/cx-continuity-repair/astra-repro-verbatim.sha256). `assert`
- * became `expect`; observations the scripts only printed are asserted as the
- * repaired contract (marked).
- */
+// Keep the independent parser and legacy journal regressions from #410.
 describe("review: tool and edit evidence through the actual parsers", () => {
-  const frames = (path: string) =>
-    readFileSync(join(here, path), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as unknown);
-
-  it("path identity: both completed paths survive even when their bounded display targets coincide", () => {
-    const prefix = "segment/".repeat(70);
-    const paths = [prefix + "A.ts", prefix + "B.ts"];
-    const events = codexFileChangeEvents(
-      {
-        id: "edit-1",
-        status: "completed",
-        changes: paths.map((path) => ({ path, kind: "update" })),
-      },
-      "completed",
-      "session-1",
-      "2026-10-29T00:00:00Z",
-    );
-    const calls = toolCallIndex(events);
-    expect(calls.length).toBe(2);
-  });
-
-  it("AGY recorded read ACTIVE/DONE pairing", () => {
-    const agy = frames("../../harness-agy/fixtures/basic-run.jsonl").flatMap(
-      (frame) => parseAgyEvent(frame, "s1") ?? [],
-    );
-    expect(agy.filter((event) => event.tool).map((event) => event.tool!.use_id)).toEqual([
-      "step-3",
-      "step-3",
-    ]);
-    expect(toolCallIndex(agy)).toEqual([
-      { name: "view_file", target: "/workspace/demo", resolved: true },
-    ]);
-  });
-
   it("Codex A/B started, B/C failed completion", () => {
     const start = codexFileChangeEvents(
       { id: "p1", changes: [{ path: "A.ts" }, { path: "B.ts" }] },
@@ -329,8 +274,22 @@ describe("work a resumed session never received", () => {
     expect(section).toContain("It is not part of the resumed session's history");
     expect(section).toContain("### Message 1\n\nkeep the API");
     expect(section).toContain("(the last 60 of 70)");
+    expect(section).toContain("- Read — f10 (completed)");
+    expect(section).toContain("- Read — f69 (completed)");
+    expect(section).not.toContain("- Read — f9 (completed)");
     expect(Buffer.byteLength(section)).toBeLessThanOrEqual(EVIDENCE_TOTAL_BUDGET_BYTES);
     expect(section.endsWith("Full record: /r/events.jsonl")).toBe(true);
+
+    // Each message fits by itself. The combined cut must still leave the full record address.
+    const total = uncoveredWorkSection({
+      steering: Array.from({ length: 4 }, (_, i) => `note ${i} ${"é".repeat(4000)}`),
+      retainedOutput: "",
+      toolCalls: [],
+      eventsLog: "/r/events.jsonl",
+    });
+    expect(total).toContain("### Message 4\n\nnote 3");
+    expect(Buffer.byteLength(total)).toBeLessThanOrEqual(EVIDENCE_TOTAL_BUDGET_BYTES);
+    expect(total.endsWith("…[truncated]\n\nFull record: /r/events.jsonl")).toBe(true);
   });
 });
 

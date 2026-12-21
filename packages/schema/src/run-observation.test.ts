@@ -113,11 +113,13 @@ describe("RunWaitManyInput", () => {
   });
 
   it("accepts every base64url character without padding or trimming tokens", () => {
-    const seen = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0_-";
-    expect(RunWaitManyInput.parse({ targets: [{ runId: "a", seen }], waitMs: 0 })).toEqual({
-      targets: [{ runId: "a", seen }],
-      waitMs: 0,
-    });
+    for (const seen of [
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0_-",
+      "OPQRSTUVWXYZ123456789".padEnd(43, "a"),
+    ]) {
+      const input = { targets: [{ runId: "a", seen }], waitMs: 0 };
+      expect(RunWaitManyInput.safeParse(input).data).toEqual(input);
+    }
   });
 
   it("enforces the aggregate compact JSON limit in UTF-8 bytes, including escaping", () => {
@@ -208,6 +210,7 @@ describe("RunWaitManySummary and RunWaitManyResult", () => {
     { wakeReason: "timeout", attention: [-1], summaries: [observed] },
     { wakeReason: "timeout", attention: [0.5], summaries: [observed] },
     { wakeReason: "timeout", attention: [1000], summaries: [observed] },
+    { wakeReason: "timeout", attention: [1], summaries: [observed] },
     { wakeReason: "timeout", attention: [], summaries: [observed], events: [] },
     {
       wakeReason: "timeout",
@@ -259,33 +262,22 @@ describe("RunWaitManySummary and RunWaitManyResult", () => {
     ).toBe(false);
   });
 
-  it("retains the independently reproduced 113944-byte maximum logical response", () => {
+  it.each([
+    ["compact", observed, 113_944],
+    ["pending, nonblocking", { ...observed, pending: true, blocking: false }, 129_944],
+  ] as const)("retains the %s maximum across 1000 interrupted runs", (_kind, row, bytes) => {
     const result = {
       wakeReason: "attention",
       attention: Array.from({ length: 1000 }, (_, i) => i),
-      summaries: Array.from({ length: 1000 }, () => ({ ...observed })),
+      summaries: Array.from({ length: 1000 }, () => ({ ...row })),
     };
-    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBe(113_944);
+    const wire = JSON.stringify(result);
+    expect(Buffer.byteLength(wire, "utf8")).toBe(bytes);
     const parsed = RunWaitManyResult.parse(result);
     expect(parsed).toEqual(result);
-    expect(Buffer.byteLength(JSON.stringify(parsed), "utf8")).toBe(113_944);
-    expect(Buffer.byteLength(JSON.stringify(parsed), "utf8")).toBeLessThanOrEqual(131_072);
-  });
-
-  it("fits the opt-in maximum, 1000 pending async interrupted rows, in 129944 bytes", () => {
-    // The longest lifecycle, every index in attention and the longer `false`.
-    const result = {
-      wakeReason: "attention",
-      attention: Array.from({ length: 1000 }, (_, i) => i),
-      summaries: Array.from({ length: 1000 }, () => ({
-        ...observed,
-        pending: true,
-        blocking: false,
-      })),
-    };
-    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBe(129_944);
-    const parsed = RunWaitManyResult.parse(result);
-    expect(JSON.stringify(parsed)).toBe(JSON.stringify(result));
-    expect(Buffer.byteLength(JSON.stringify(parsed), "utf8")).toBeLessThanOrEqual(131_072);
+    const encoded = JSON.stringify(parsed);
+    expect(encoded).toBe(wire);
+    expect(Buffer.byteLength(encoded, "utf8")).toBe(bytes);
+    expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(131_072);
   });
 });

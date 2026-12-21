@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fixtureTree } from "../test-support/fixture-tree.js";
 import { afterAll, describe, expect, it } from "vitest";
 import { materializeTree } from "./object-materialize.js";
 
@@ -31,8 +32,8 @@ const ENV = {
   GIT_COMMITTER_NAME: "t",
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
-const git = (repo: string, args: string[], env: Record<string, string> = {}, input?: string) =>
-  execFileSync("git", ["-C", repo, ...args], { env: { ...ENV, ...env }, input })
+const git = (repo: string, args: string[]) =>
+  execFileSync("git", ["-C", repo, ...args], { env: ENV })
     .toString("utf8")
     .trim();
 const OLD = new Date("2020-01-01T00:00:00Z");
@@ -57,15 +58,8 @@ function userRepo(n: number): string {
   return repo;
 }
 
-/** HEAD's tree with `changes` (path -> content), written through a private index. */
 function treeWith(repo: string, changes: Record<string, string>): string {
-  const env = { GIT_INDEX_FILE: join(temp("cx-seed-index-"), "index") };
-  git(repo, ["read-tree", "HEAD"], env);
-  let info = "";
-  for (const [path, content] of Object.entries(changes))
-    info += `100644 ${git(repo, ["hash-object", "-w", "--stdin"], env, content)}\t${path}\0`;
-  git(repo, ["update-index", "-z", "--index-info"], env, info);
-  return git(repo, ["write-tree"], env);
+  return fixtureTree(repo, changes, "HEAD");
 }
 
 /** One line per file Git hashes through its clean conversion, and per file a checkout writes. */
@@ -74,12 +68,12 @@ function countingFilter(repo: string) {
   const common = git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   mkdirSync(join(common, "info"), { recursive: true });
   writeFileSync(join(common, "info", "attributes"), "* filter=count\n");
-  git(repo, ["config", "filter.count.clean", `echo c >> '${join(at, "clean")}'; cat`]);
-  git(repo, ["config", "filter.count.smudge", `echo s >> '${join(at, "smudge")}'; cat`]);
+  git(repo, ["config", "filter.count.clean", `echo %f >> '${join(at, "clean")}'; cat`]);
+  git(repo, ["config", "filter.count.smudge", `echo %f >> '${join(at, "smudge")}'; cat`]);
   const lines = (name: string) =>
     existsSync(join(at, name))
-      ? readFileSync(join(at, name), "utf8").split("\n").filter(Boolean).length
-      : 0;
+      ? readFileSync(join(at, name), "utf8").split("\n").filter(Boolean)
+      : [];
   return { clean: () => lines("clean"), smudge: () => lines("smudge") };
 }
 
@@ -112,8 +106,11 @@ describe.skipIf(process.platform === "win32")("a temporary-index checkout seeds 
         expect(readFileSync(join(repo, path), "utf8")).toBe(content);
       // A checkout writes the K paths once; the stat cache keeps the other 297 un-hashed
       // (an unseeded index hashed all 300 before writing).
-      expect(counts.smudge()).toBe(K);
-      expect(counts.clean()).toBeLessThanOrEqual(3 * K);
+      const changed = Object.keys(CHANGES).sort();
+      expect(counts.smudge().sort()).toEqual(changed);
+      const cleaned = counts.clean();
+      expect([...new Set(cleaned)].sort()).toEqual(changed);
+      expect(cleaned.length).toBeLessThanOrEqual(3 * K);
       expect(readFileSync(indexPath).equals(indexBefore)).toBe(true);
     },
   );
@@ -169,6 +166,7 @@ describe.skipIf(process.platform === "win32")("a temporary-index checkout seeds 
     // Built first: under core.splitIndex=true any write of another index file
     // (this helper's too) leaves a shared index in the user's Git directory.
     const from = git(repo, ["rev-parse", "HEAD^{tree}"]);
+    expect(git(repo, ["ls-tree", "-r", "--name-only", from]).split("\n")).toHaveLength(600);
     const to = treeWith(repo, many);
     git(repo, ["config", "core.splitIndex", "true"]);
     git(repo, ["update-index", "--split-index"]);
@@ -186,7 +184,7 @@ describe.skipIf(process.platform === "win32")("a temporary-index checkout seeds 
     expect(written).toEqual({ ok: true, changed: 150, treeMutated: true });
     expect(shared()).toEqual(sharedBefore);
     expect(readFileSync(join(repo, ".git", "index")).equals(indexBefore)).toBe(true);
-    expect(counts.clean()).toBeLessThanOrEqual(3 * 150);
+    expect(counts.clean().length).toBeLessThanOrEqual(3 * 150);
   });
 
   it("seeds while another process holds index.lock, and neither takes nor removes it", async () => {
@@ -203,7 +201,7 @@ describe.skipIf(process.platform === "win32")("a temporary-index checkout seeds 
     expect(written).toEqual({ ok: true, changed: K, treeMutated: true });
     expect(readFileSync(lock, "utf8")).toBe("held by another process");
     expect(statSync(lock).ino).toBe(lockStat.ino);
-    expect(counts.clean()).toBeLessThanOrEqual(3 * K);
+    expect(counts.clean().length).toBeLessThanOrEqual(3 * K);
   });
 
   it("without any index file reads `from` whole and still writes exactly the change", async () => {

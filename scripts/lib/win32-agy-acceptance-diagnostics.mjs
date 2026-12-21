@@ -99,15 +99,10 @@ export function probeProcess(pid) {
     process.kill(pid, 0);
     return { state: "alive" };
   } catch (error) {
-    return probeFailure(error);
+    // Only ESRCH proves absence. EPERM and other probe failures are inconclusive.
+    const code = typeof error?.code === "string" ? error.code : "unknown";
+    return code === "ESRCH" ? { state: "gone" } : { state: "unknown", code };
   }
-}
-
-/** ESRCH proves a process gone; any other probe failure (EPERM, ...) is
- * unknown and proves neither. */
-export function probeFailure(error) {
-  const code = typeof error?.code === "string" ? error.code : "unknown";
-  return code === "ESRCH" ? { state: "gone" } : { state: "unknown", code };
 }
 
 /** Recorded processes the probe does not prove gone, each PID once with all

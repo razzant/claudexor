@@ -214,6 +214,36 @@ describe("bounded process frames", () => {
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
     expect(lines).toEqual(Array.from({ length: 200 }, (_, i) => String(i)));
+
+    // A bad frame behind a full queue cannot be decoded before the consumer advances.
+    let failed = false;
+    let failedAtPause: boolean | undefined;
+    const stream = spawnProcess(
+      process.execPath,
+      ["-e", "process.stdout.write(Buffer.from([49,10,50,10,51,10,255,10]))"],
+      {
+        streamLimits: limits,
+        reap: async () => {
+          failed = true;
+          return { state: "confirmed", pgids: [] };
+        },
+      },
+    );
+    const delivered: string[] = [];
+    const consume = async () => {
+      for await (const event of stream) {
+        if (event.type !== "stdout") continue;
+        delivered.push(event.line);
+        if (delivered.length === 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+          failedAtPause = failed;
+        }
+      }
+    };
+    await expect(consume()).rejects.toMatchObject({ code: "ERR_ENCODING_INVALID_ENCODED_DATA" });
+    expect(failedAtPause).toBe(false);
+    expect(delivered).toEqual(["1", "2", "3"]);
+    expect(failed).toBe(true);
   });
 });
 
@@ -329,26 +359,23 @@ describe("LF-only stdout framing", () => {
     expect(lines).toEqual(expected);
   });
 
-  it("drops an incomplete frame when capture is stopped", () => {
-    const { stdout, stderr, lines, reader } = lfReader();
-    stdout.write('{"complete":true}\n{"partial":');
-    reader.stop();
-    stdout.end("true}\n");
-    stderr.end();
-    expect(lines).toEqual(['{"complete":true}']);
-  });
-
-  it("drops a tail spread over chunks and every later frame once stopped", async () => {
-    const { stdout, stderr, lines, reader } = lfReader();
-    stdout.write('{"complete":true}\n{"par');
-    stdout.write('tial":');
-    await tick();
-    reader.stop();
-    stdout.end('true}\n{"after":true}\n');
-    stderr.end();
-    await tick();
-    expect(lines).toEqual(['{"complete":true}']);
-  });
+  it.each([true, false])(
+    "drops partial and later LF frames after stop (same tick %s)",
+    async (immediate) => {
+      const { stdout, stderr, lines, reader } = lfReader();
+      if (immediate) stdout.write('{"complete":true}\n{"partial":');
+      else {
+        stdout.write('{"complete":true}\n{"par');
+        stdout.write('tial":');
+        await tick();
+      }
+      reader.stop();
+      stdout.end(immediate ? "true}\n" : 'true}\n{"after":true}\n');
+      stderr.end();
+      await tick();
+      expect(lines).toEqual(['{"complete":true}']);
+    },
+  );
 
   it("reassembles a multi-MiB frame of mixed UTF-8 from odd-sized chunks", async () => {
     const { stdout, stderr, lines, ended } = lfReader();

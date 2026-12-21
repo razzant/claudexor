@@ -33,38 +33,24 @@ const required = [
 ];
 
 describe("remote runtime archive safety", () => {
+  function listing(names: string[], linkIndex?: number) {
+    const verbose = names.map(
+      (name, index) => `${index === linkIndex ? "l" : name === "./" ? "d" : "-"}rwxr-xr-x row`,
+    );
+    return validateArchiveListings(names.join("\n"), verbose.join("\n"));
+  }
+
   it("accepts a complete regular-file/directory listing", () => {
-    const names = ["./", ...required];
-    const verbose = names.map((_, index) => `${index === 5 ? "d" : "-"}rwxr-xr-x row`).join("\n");
-    expect(validateArchiveListings(names.join("\n"), verbose)).toHaveLength(required.length);
+    expect(listing(["./", ...required])).toEqual(required.map((name) => name.slice(2)));
   });
 
   it("rejects traversal, duplicate, and link entries", () => {
     expect(() => normalizedArchiveEntry("../escape")).toThrow(/unsafe/);
-    expect(() =>
-      validateArchiveListings(
-        [...required, required[0]].join("\n"),
-        [...required, required[0]].map(() => "-rw-r--r-- row").join("\n"),
-      ),
-    ).toThrow(/duplicate/);
-    expect(() =>
-      validateArchiveListings(
-        required.join("\n"),
-        required.map((_, index) => `${index === 0 ? "l" : "-"}rw-r--r-- row`).join("\n"),
-      ),
-    ).toThrow(/non-regular/);
-    expect(() =>
-      validateArchiveListings(
-        ["./", "./", ...required].join("\n"),
-        ["./", "./", ...required].map(() => "drwxr-xr-x row").join("\n"),
-      ),
-    ).toThrow(/duplicate root/);
-    expect(() =>
-      validateArchiveListings(
-        ["./", ...required].join("\n"),
-        ["lrwxr-xr-x row", ...required.map(() => "-rw-r--r-- row")].join("\n"),
-      ),
-    ).toThrow(/non-regular/);
+    expect(() => listing([...required, "../escape"])).toThrow(/unsafe/);
+    expect(() => listing([...required, required[0]])).toThrow(/duplicate/);
+    expect(() => listing(required, 0)).toThrow(/non-regular/);
+    expect(() => listing(["./", "./", ...required])).toThrow(/duplicate root/);
+    expect(() => listing(["./", ...required], 0)).toThrow(/non-regular/);
   });
 
   it("binds Linux Node ELF architecture to the target", () => {

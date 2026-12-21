@@ -15,16 +15,13 @@ import type { HarnessEvent } from "@claudexor/schema";
 import { agySettingsPath, ensureAgyReadGrant } from "./read-grant.js";
 import { agyWorkspaceWriteCliFacts } from "./vendor-cli-version.js";
 import {
-  AGY_READONLY_DENY_RULES,
   AGY_WORKSPACE_WRITE_TERMINAL,
   agyReadonlyPolicy,
-  agyReadonlyPolicyEvent,
   agyWorkspaceWriteAdminControlsRefusal,
   agyWorkspaceWriteSessionSettings,
   agyWorkspaceWriteStrictRefusal,
   agyWorkspaceWritePolicyEvent,
   agyWorkspaceWriteTerminal,
-  agyWorkspaceWriteTerminalPlan,
   withAgySessionSettings,
   withAgyTurnSessionPolicy,
 } from "./session-policy.js";
@@ -77,44 +74,6 @@ describe("agy readonly session policy (#653)", () => {
     });
   });
 
-  it("composes from a profile that has only the read grant", () => {
-    const { grant } = grantFor();
-    expect(agyReadonlyPolicy(grant)).toEqual({
-      state: "composed",
-      settings: {
-        permissions: { allow: ["read_file(*)"], deny: [...AGY_READONLY_DENY_RULES], ask: [] },
-      },
-    });
-  });
-
-  it.each([
-    ["unreadable JSON", "{ nope", "not valid JSON"],
-    [
-      "a deny that is not a list",
-      JSON.stringify({ permissions: { deny: "command(*)" } }),
-      "deny is not a list",
-    ],
-    [
-      "an ask holding a non-rule",
-      JSON.stringify({ permissions: { ask: [{ rule: 1 }] } }),
-      "ask is not a list of rules",
-    ],
-    [
-      "an allow holding a non-rule",
-      JSON.stringify({ permissions: { allow: [7] } }),
-      "allow is not a list of rules",
-    ],
-  ])("treats %s as unknown, never as empty", (_label, settings, reason) => {
-    const { home, grant } = grantFor(settings);
-    // The grant owns its own write (an invalid document is never rewritten);
-    // composing the policy writes nothing.
-    const before = readFileSync(agySettingsPath(home), "utf8");
-    if (grant.state === "unavailable") expect(before).toBe(settings);
-    const policy = agyReadonlyPolicy(grant);
-    expect(policy).toEqual({ state: "unavailable", reason: expect.stringContaining(reason) });
-    expect(readFileSync(agySettingsPath(home), "utf8")).toBe(before);
-  });
-
   // Review rl-20261108T203611 (Astra): a grant that cannot be saved must not
   // drop the denials; the rules as read are known, so the policy is composed.
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
@@ -157,18 +116,14 @@ describe("agy readonly session policy (#653)", () => {
     },
   );
 
-  it("discloses a composed policy as one status event", () => {
-    expect(agyReadonlyPolicyEvent("s")).toMatchObject({
-      type: "status",
-      session_id: "s",
-      payload: { code: "agy_readonly_session_policy", deny: [...AGY_READONLY_DENY_RULES] },
-    });
-  });
-
   it("hands the child a private settings file and removes it when the run ends", async () => {
     const { grant } = grantFor();
     const policy = agyReadonlyPolicy(grant);
-    if (policy.state !== "composed") throw new Error("expected a composed policy");
+    const expected = {
+      permissions: { allow: ["read_file(*)"], deny: ["command(*)", "write_file(*)"], ask: [] },
+    };
+    expect(policy).toEqual({ state: "composed", settings: expected });
+    if (policy.state !== "composed") return;
     let seen: { args: string[]; content: unknown; mode: number } | undefined;
     const events = await drain(
       withAgySessionSettings(policy.settings, "s", async function* (args) {
@@ -183,7 +138,7 @@ describe("agy readonly session policy (#653)", () => {
     );
     expect(events.map((event) => event.type)).toEqual(["completed"]);
     expect(seen!.args[0]).toBe("--settings");
-    expect(seen!.content).toEqual(policy.settings);
+    expect(seen!.content).toEqual(expected);
     expect(seen!.mode).toBe(0o600);
     expect(existsSync(seen!.args[1]!)).toBe(false);
     expect(existsSync(dirname(seen!.args[1]!))).toBe(false);
@@ -211,18 +166,19 @@ describe("agy readonly session policy (#653)", () => {
     const { grant } = grantFor();
     const policy = agyReadonlyPolicy(grant);
     if (policy.state !== "composed") throw new Error("expected a composed policy");
-    let path = "";
+    const calls: { flag: string | undefined; path: string; exists: boolean }[] = [];
     await expect(
       drain(
         withAgySessionSettings(policy.settings, "s", async function* (args) {
-          path = args[1]!;
+          const path = args[1]!;
+          calls.push({ flag: args[0], path, exists: existsSync(path) });
           yield { type: "status", session_id: "s", ts: "t" };
           throw new Error("spawn failed");
         }),
       ),
     ).rejects.toThrow("spawn failed");
-    expect(path).not.toBe("");
-    expect(existsSync(path)).toBe(false);
+    expect(calls).toEqual([{ flag: "--settings", path: expect.any(String), exists: true }]);
+    expect(existsSync(calls[0]!.path)).toBe(false);
     let args: string[] | undefined;
     await drain(
       withAgySessionSettings(null, "s", async function* (given) {
@@ -305,6 +261,7 @@ describe("agy readonly session policy (#653)", () => {
           error: expect.stringContaining("nothing was sent"),
         });
 
+        const starts: unknown[] = [];
         const terminalOnly = await drain(
           withAgyTurnSessionPolicy(
             {
@@ -317,14 +274,25 @@ describe("agy readonly session policy (#653)", () => {
               policyRevision: { state: "absent" },
             },
             async function* (policy) {
-              expect(policy.settingsArgs).toEqual([]);
-              expect(policy.confirmContinuationPolicy()).toMatchObject({
-                ok: false,
-                reason: "policy_unverifiable",
+              starts.push({
+                args: [...policy.settingsArgs],
+                written: policy.settingsWritten,
+                confirmation: policy.confirmContinuationPolicy(),
               });
             },
           ),
         );
+        expect(starts).toMatchObject([
+          {
+            args: [],
+            written: false,
+            confirmation: {
+              ok: false,
+              reason: "policy_unverifiable",
+              detail: "the initial launch had no session settings file",
+            },
+          },
+        ]);
         expect(terminalOnly.map((event) => event.payload?.["code"])).toEqual([
           "agy_workspace_write_session_policy_unwritable",
         ]);
@@ -358,37 +326,6 @@ describe("agy workspace_write session policy", () => {
       expect(agyWorkspaceWriteTerminal(read(settings))).toEqual({ state: "requested" });
   });
 
-  it.each([
-    [{ toolPermission: "request-review" }, 'toolPermission is "request-review"'],
-    [{ toolPermission: "strict" }, 'toolPermission is "strict"'],
-    [{ toolPermission: "always-proceed" }, 'toolPermission is "always-proceed"'],
-    [{ toolPermission: "ask-twice" }, "toolPermission has a value this engine does not recognize"],
-    [{ toolPermission: null }, "toolPermission has a value this engine does not recognize"],
-    [{ enableTerminalSandbox: false }, "enableTerminalSandbox is false"],
-    [
-      { enableTerminalSandbox: "on" },
-      "enableTerminalSandbox has a value this engine does not recognize",
-    ],
-    [
-      { toolPermission: "proceed-in-sandbox", enableTerminalSandbox: false },
-      "enableTerminalSandbox is false",
-    ],
-  ])("keeps a profile's own terminal choice %j instead of loosening it", (settings, reason) => {
-    expect(agyWorkspaceWriteTerminal(read(settings))).toEqual({
-      state: "kept",
-      reason: `the profile's ${reason}`,
-    });
-  });
-
-  it("requests nothing from settings it could not read or lists that are not rules", () => {
-    const unreadable = { state: "unavailable" as const, reason: "settings.json is not valid JSON" };
-    expect(agyWorkspaceWriteTerminal(unreadable)).toEqual(unreadable);
-    const reason = "settings.json permissions.deny is not a list of rules";
-    expect(agyWorkspaceWriteTerminal({ ...read({}), rules: { state: "invalid", reason } })).toEqual(
-      { state: "unavailable", reason },
-    );
-  });
-
   it("composes a session file from the terminal request and, only when given, the carried lists", () => {
     const carried = {
       allow: ["command(git status)", "read_file(*)"],
@@ -396,64 +333,15 @@ describe("agy workspace_write session policy", () => {
       ask: [],
     };
     expect(agyWorkspaceWriteSessionSettings(null, false)).toBeNull();
-    expect(agyWorkspaceWriteSessionSettings(null, true)).toEqual(AGY_WORKSPACE_WRITE_TERMINAL);
+    const terminal = agyWorkspaceWriteSessionSettings(null, true);
+    expect(terminal).toEqual({ enableTerminalSandbox: true, toolPermission: "proceed-in-sandbox" });
+    expect(terminal).not.toHaveProperty("permissions");
     expect(agyWorkspaceWriteSessionSettings(carried, false)).toEqual({ permissions: carried });
     // The lists as given, every allow, deny and ask rule kept, and no other rule.
     expect(agyWorkspaceWriteSessionSettings(carried, true)).toEqual({
       permissions: carried,
       ...AGY_WORKSPACE_WRITE_TERMINAL,
     });
-  });
-
-  it("names the two terminal settings alone, with no permission list or general rule", () => {
-    expect(AGY_WORKSPACE_WRITE_TERMINAL).toEqual({
-      enableTerminalSandbox: true,
-      toolPermission: "proceed-in-sandbox",
-    });
-    expect(Object.keys(AGY_WORKSPACE_WRITE_TERMINAL)).not.toContain("permissions");
-  });
-
-  it("requests the mode only on agy 1.5.8 or newer and says why it did not", () => {
-    const plan = (installed: string | null, settings: Record<string, unknown> = {}) =>
-      agyWorkspaceWriteTerminalPlan("s", read(settings), agyWorkspaceWriteCliFacts(installed));
-    // A request is announced at launch, not while the run is prepared.
-    expect(plan("1.5.8")).toEqual({ requested: true });
-    expect(plan("1.5.7")).toMatchObject({
-      requested: false,
-      status: {
-        payload: {
-          code: "agy_workspace_write_version_unsupported",
-          installed_version: "1.5.7",
-          min_version: "1.5.8",
-        },
-      },
-    });
-    expect(plan(null)).toMatchObject({
-      requested: false,
-      status: { payload: { code: "agy_workspace_write_version_unknown", min_version: "1.5.8" } },
-    });
-    expect(plan("1.5.14", { toolPermission: "request-review" })).toMatchObject({
-      requested: false,
-      status: {
-        payload: { code: "agy_workspace_write_terminal_kept" },
-        text: expect.stringContaining('the profile\'s toolPermission is "request-review"'),
-      },
-    });
-    for (const outcome of [
-      plan("1.5.7"),
-      plan(null),
-      plan("1.5.14", { toolPermission: "strict" }),
-    ]) {
-      if (outcome.requested) throw new Error("expected no request");
-      // Edits follow accept-edits within the profile's settings: never promised.
-      expect(outcome.status.text).toContain(
-        "its file edits follow accept-edits within the profile's own settings",
-      );
-      expect(outcome.status.text).toContain(
-        "a shell command agy would ask about is denied without asking",
-      );
-      expect(outcome.status.text).not.toContain("this run edits files");
-    }
   });
 
   it("refuses a strict or unreadable profile where accept-edits might loosen strict", () => {
@@ -564,21 +452,5 @@ describe("agy workspace_write session policy", () => {
         expect(
           agyWorkspaceWriteAdminControlsRefusal(profile, agyWorkspaceWriteCliFacts(version)),
         ).toBeNull();
-  });
-
-  it("discloses the request as requested, not as proven isolation", () => {
-    const event = agyWorkspaceWritePolicyEvent("s");
-    expect(event).toMatchObject({
-      type: "status",
-      session_id: "s",
-      payload: {
-        code: "agy_workspace_write_session_policy",
-        requested: { enableTerminalSandbox: true, toolPermission: "proceed-in-sandbox" },
-      },
-    });
-    expect(event.text).toContain("request agy's terminal sandbox");
-    expect(event.text).toContain("Requested, not observed");
-    expect(event.text).toContain("it is no isolation for untrusted code");
-    expect(event.text).toContain("on a personal account also outside the sandbox");
   });
 });

@@ -5,6 +5,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { join } from "node:path";
 import { beforeEach, expect, it } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { ControlRunStartRequest, WorkProduct } from "@claudexor/schema";
-import { oneShotRuntimeDir } from "@claudexor/util";
+import { oneShotRuntimeDir, projectRuntimeDir, sha256, writePatchObject } from "@claudexor/util";
 import { writeContinuationSources } from "@claudexor/workspace";
 import { completeDeliveryCommand } from "../../daemon/src/delivery-command.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
@@ -104,8 +105,12 @@ it.each(["queued", "running"])(
       continuationForRun(ControlRunStartRequest.parse(request), sql.graph.commands.queries);
     expect(resolve().from?.ancestors?.map((r) => r.runId)).toEqual(["ancestor"]);
     const snapshot = await sql.graph.threads.retentionReferences();
-    expect(snapshot.referencedRunIds.has("parent")).toBe(true);
-    expect(snapshot.referencedRunIds.has("ancestor")).toBe(true);
+    try {
+      expect(snapshot.referencedRunIds.has("parent")).toBe(true);
+      expect(snapshot.referencedRunIds.has("ancestor")).toBe(true);
+    } finally {
+      snapshot.close?.();
+    }
     const receipt = await runner()({ dry_run: false });
     expect(receipt.policy.keep_last_runs_per_project).toBe(20);
     expect(receipt.deleted_runs.map((r) => r.run_id)).toEqual(["neighbor"]);
@@ -181,16 +186,23 @@ it("refuses an expired predecessor while allowing intact evidence beyond an expi
 
 it("fails closed on unreadable immutable command dependencies", async () => {
   const source = oldRun("otherwise-deletable");
-  accept("queued");
+  // Damage only the queued claim, keeping its byte length and the neighboring command intact.
+  accept("queued", { prompt: "pending" });
+  const params = sql.store.prepare("SELECT params_sha FROM command WHERE id=?");
+  expect(params.get("queued")).not.toEqual(params.get("job-otherwise-deletable"));
   sql.store.transaction(() =>
     sql.store
       .prepare(
-        "UPDATE blob SET inline=? WHERE sha256=(SELECT params_sha FROM command WHERE id='queued')",
+        "UPDATE blob SET inline=zeroblob(size) WHERE sha256=(SELECT params_sha FROM command WHERE id='queued')",
       )
-      .run(Buffer.from("unreadable")),
+      .run(),
   );
-  await expect(runner()({ dry_run: false })).rejects.toThrow();
-  expect(existsSync(join(source.finalDir, "answer.md"))).toBe(true);
+  await expect(runner()({ dry_run: false })).rejects.toThrow(
+    /retention command queued in partition \d+, params [a-f0-9]+: .*does not match its digest/,
+  );
+  expect(readFileSync(join(source.finalDir, "answer.md"), "utf8")).toBe(
+    "Evidence for otherwise-deletable",
+  );
 });
 
 it("retains durable continuation ancestors after intermediate command history is pruned", async () => {
@@ -217,9 +229,15 @@ it("retains durable continuation ancestors after intermediate command history is
 it("fails closed on unreadable durable continuation sources", async () => {
   const head = oldRun("head");
   const neighbor = oldRun("neighbor");
-  writeFileSync(join(head.root, "context", "continuation.json"), "malformed");
-  await expect(runner()({ dry_run: false })).rejects.toThrow();
+  const file = join(head.root, "context", "continuation.json");
+  writeFileSync(file, "malformed");
+  const pending = runner()({ dry_run: false });
+  await expect(pending).rejects.toThrow("retention command job-head in partition");
+  await expect(pending).rejects.toThrow(`continuation references ${file}`);
   expect(existsSync(join(neighbor.finalDir, "answer.md"))).toBe(true);
+  rmSync(file);
+  const retry = await runner()({ dry_run: false });
+  expect(retry.deleted_runs.map((item) => item.run_id).sort()).toEqual(["head", "neighbor"]);
 });
 
 it("holds only the unsettled delivery scope without throwing, ignores delivery.run.message, and retires after settlement", async () => {
@@ -384,6 +402,25 @@ it("holds oneShotRuntimeDir on unsettled ephemeral run.decision.revert and scope
   expect(held.holds.map((h) => h.class)).toEqual(["cleanup_suppressed", "cleanup_suppressed"]);
   expect(readLastRetention(sql.store)?.outcome).toBe("held");
 
+  // Unreferenced, expired patch objects obey the same per-project delivery hold.
+  function anchor(root: string) {
+    const runtime = projectRuntimeDir(root);
+    const path = join(runtime, "anchors", "objects", `${sha256(root).slice(7)}.patch`);
+    writePatchObject(runtime, path, root);
+    const old = new Date("2020-01-01");
+    utimesSync(path, old, old);
+    return path;
+  }
+  const heldAnchor = anchor(projARoot);
+  const freeAnchor = anchor(projBRoot);
+
+  // No run needs pruning on this pass. B's objects are still eligible.
+  const objects = await trackedGc({ dry_run: false });
+  expect(objects.errors).toEqual([]);
+  expect(objects.deleted_runs).toEqual([]);
+  expect(existsSync(heldAnchor)).toBe(true);
+  expect(existsSync(freeAnchor)).toBe(false);
+
   // Settle both deliveries -> next pass retires both `eph-revert` and `run-proj-a` cleanly!
   sql.graph.commands.completeDelivery(revertDelivery.id, { reverted: true });
   sql.graph.commands.completeDelivery(threadApplyDelivery.id, { applied: true });
@@ -391,6 +428,7 @@ it("holds oneShotRuntimeDir on unsettled ephemeral run.decision.revert and scope
   expect(afterSettle.deleted_runs.map((r) => r.run_id).sort()).toEqual(
     ["eph-revert", "run-proj-a"].sort(),
   );
+  expect(existsSync(heldAnchor)).toBe(false);
   expect(readLastRetention(sql.store)?.outcome).toBe("completed");
 });
 

@@ -61,12 +61,12 @@ describe("codexRolloutParts (shared discovery)", () => {
       { path: newer, plain: true },
       { path: older, plain: true },
     ]);
+    expect(codexRolloutParts(join(home, "absent"), THREAD)).toEqual([]);
     if (!posix) return;
     // A selected home that is itself a link (or under one) stays usable.
     const alias = join(scratch("alias"), "home-link");
     symlinkSync(home, alias);
     expect(codexRolloutParts(alias, THREAD).map((part) => part.path)).toEqual([zst, newer, older]);
-    expect(codexRolloutParts(join(home, "absent"), THREAD)).toEqual([]);
   });
 
   it.runIf(posix)(
@@ -151,7 +151,7 @@ describe("openCodexRolloutPart (checked open)", () => {
       expect(openCodexRolloutPart(home, fifo)).toBeNull();
       writeFileSync(join(home, "auth.json"), "{}");
       expect(openCodexRolloutPart(home, join(home, "auth.json"))).toBeNull();
-      expect(openCodexRolloutPart(home, join(home, "sessions", "..", "auth.json"))).toBeNull();
+      expect(openCodexRolloutPart(home, `${home}/sessions/../auth.json`)).toBeNull();
       expect(openCodexRolloutPart(join(home, "absent"), real)).toBeNull();
     },
   );

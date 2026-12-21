@@ -1,9 +1,9 @@
+import { fromJsonSchema } from "@modelcontextprotocol/server";
 import { describe, expect, it, vi } from "vitest";
 import { RunWaitManyInput, RunWaitManyResult } from "@claudexor/schema";
 import inputSchema from "@claudexor/schema/generated/RunWaitManyInput.schema.json" with { type: "json" };
 import resultSchema from "@claudexor/schema/generated/RunWaitManyResult.schema.json" with { type: "json" };
 import { defaultClaudexorTools, type RunnerFn } from "./index.js";
-import { beltClaudexorTools } from "./delegation-belt.js";
 import { inlineJsonSchemaRefs } from "./inline-json-schema-refs.js";
 
 const TOKEN = "A".repeat(43);
@@ -35,19 +35,6 @@ describe("claudexor_runs_wait", () => {
     expect(wait.outputSchema).toEqual(inlineJsonSchemaRefs(resultSchema));
     expect(wait.runMode).toBeUndefined();
     expect(runner).not.toHaveBeenCalled();
-  });
-
-  it("does not add the collection observer to the Delegate belt", () => {
-    const runner = vi.fn();
-    expect(
-      beltClaudexorTools(runner, {
-        parentRunId: "parent",
-        repoRoot: "/fixture",
-        depth: 0,
-        maxSubRuns: 8,
-        parentBudget: { kind: "unlimited" },
-      }).some((t) => t.name === "claudexor_runs_wait"),
-    ).toBe(false);
   });
 
   it("dispatches __runs_wait with omitted wait, normalized handles and the host signal", async () => {
@@ -99,7 +86,12 @@ describe("claudexor_runs_wait", () => {
     ]);
     const input = tool(runner).inputSchema as { properties: Record<string, { type?: string }> };
     expect(input.properties["includeBlocking"]).toMatchObject({ type: "boolean" });
-    expect(JSON.stringify(tool(runner).outputSchema)).toContain('"blocking"');
+    const schema = fromJsonSchema(
+      tool(runner).outputSchema as Parameters<typeof fromJsonSchema>[0],
+    );
+    expect((await schema["~standard"].validate(marked)).issues).toBeUndefined();
+    const invalid = { ...marked, summaries: [{ ...marked.summaries[0], blocking: "false" }] };
+    expect((await schema["~standard"].validate(invalid)).issues).toBeDefined();
   });
 
   it.each([0, 50_000])(

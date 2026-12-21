@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { EventEmitter, once } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { defaultNativeCodexHome } from "@claudexor/harness-codex";
 import type { QuotaRefreshDiagnostic } from "./quota-refresh-diagnostics.js";
 import {
@@ -282,9 +282,12 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   });
 
   it("a logged-out native home yields a not_logged_in absence WITHOUT spawning the binary", async () => {
-    // No auth.json in the hermetic native home: even a "binary" that would
-    // explode on spawn must never be reached (v3.0.3 S8 precheck).
-    const result = await refreshCodexQuota({ bin: "/definitely/missing/claudexor-codex" });
+    // Existing executable, but no auth.json: the precheck must skip the spawn entirely.
+    const start = vi.fn((): never => {
+      throw new Error("unexpected app-server start");
+    });
+    const result = await refreshCodexQuota({ bin: process.execPath, spawn: start });
+    expect(start).not.toHaveBeenCalled();
     expect(result.snapshots).toEqual([]);
     const nativeAbsence = result.absences?.find((a) => a.subject.subject_id === null);
     expect(nativeAbsence?.subject.harness).toBe("codex");
@@ -425,20 +428,15 @@ describe("codex rateLimitResetCredits (W5.3 mini-gap, live-verified shape)", () 
     },
   };
 
-  it("keeps reset inventory out of canonical quota constraints (legacy display is serialized separately)", () => {
-    const [snapshot] = parseCodexRateLimitsResponse(
-      { ...base, rateLimitResetCredits: { availableCount: 3, credits: [] } },
-      new Date("2026-07-17T12:00:00Z"),
-    );
-    expect(snapshot?.constraints.some((c) => c.id === "reset_credits")).toBe(false);
-    expect(snapshot?.constraints).toHaveLength(1);
-  });
-
-  it("stays silent on the live zero-balance shape", () => {
-    const [snapshot] = parseCodexRateLimitsResponse(
-      { ...base, rateLimitResetCredits: { availableCount: 0, credits: [] } },
-      new Date("2026-07-17T12:00:00Z"),
-    );
-    expect(snapshot?.constraints.some((c) => c.id === "reset_credits")).toBe(false);
-  });
+  it.each([3, 0])(
+    "keeps reset inventory (%i credits) out of canonical quota constraints",
+    (availableCount) => {
+      const [snapshot] = parseCodexRateLimitsResponse(
+        { ...base, rateLimitResetCredits: { availableCount, credits: [] } },
+        new Date("2026-07-17T12:00:00Z"),
+      );
+      expect(snapshot?.constraints.some((c) => c.id === "reset_credits")).toBe(false);
+      expect(snapshot?.constraints).toHaveLength(1);
+    },
+  );
 });

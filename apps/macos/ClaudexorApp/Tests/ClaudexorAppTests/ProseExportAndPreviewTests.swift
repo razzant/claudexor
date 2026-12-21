@@ -99,11 +99,12 @@ struct ProseExportAndPreviewTests {
         defer { window.close() }
         await settle(host)
         let prose = try #require(views(host).compactMap { $0 as? ProseTextView }.first)
-        // Rendered paragraphs normalize blank lines, so compare the final word.
-        let finalWord = try #require(prose.string.split(whereSeparator: { $0.isWhitespace }).last)
-        let sourceWords = text.split(whereSeparator: { $0.isWhitespace })
-        let completeWord = sourceWords.contains(finalWord)
-        #expect(completeWord, "Preview ends with incomplete word: \(finalWord)")
+        // Prompt and answer use different paragraph spacing. Every displayed
+        // word must still be a complete word in the same position in the source.
+        let rendered = prose.string.split(whereSeparator: { $0.isWhitespace })
+        let source = text.split(whereSeparator: { $0.isWhitespace })
+        #expect(!rendered.isEmpty)
+        #expect(source.starts(with: rendered))
         let frame = host.fittingSize
         let layout = try #require(prose.layoutManager)
         let container = try #require(prose.textContainer)
@@ -124,6 +125,22 @@ struct ProseExportAndPreviewTests {
         let token = String(repeating: "n", count: 7_000)
         let preservedIndentation = ConversationPreviewText.prefix("  " + token + " next word") == "  " + token
         #expect(preservedIndentation)
+    }
+
+    @Test func markdownIsBoundedBeforeParsingAndLayout() async {
+        let policy = NSApplication.shared.activationPolicy()
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        defer { NSApplication.shared.setActivationPolicy(policy) }
+        // Padding keeps layout small. A delimiter beyond the bound must not
+        // change the visible last line from a paragraph to a table.
+        for (line, tail) in [("| Header |", "\n| --- |\n| Excess |\n\nTrailer"), ("Visible ✅", "Excess")] {
+            let value = String(repeating: " ", count: 200_000 - line.count) + line + tail
+            let (host, window) = window(MarkdownOutputView(markdown: value))
+            defer { window.close() }
+            await settle(host)
+            let rendered = views(host).compactMap { ($0 as? ProseTextView)?.string }
+            #expect(rendered == [line])
+        }
     }
 
     private func window<V: View>(_ root: V) -> (NSHostingView<V>, NSWindow) {

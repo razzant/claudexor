@@ -72,6 +72,8 @@ describe("recorded execution facts", () => {
       started("a01", "s0", "sid-A"),
       receipt("a01", "s0", { identityCheck: "mismatch_before_effects" }),
       started("a01", "s1", "sid-B"),
+      receipt("a01", "other-session"),
+      receipt("other-attempt", "s1"),
       receipt("a01", "s1", { tryIndex: 1, carrier: "packet", memory: "partial" }),
       // A later start of the same attempt cannot claim an earlier receipt.
       receipt("a02", "s2"),
@@ -79,6 +81,12 @@ describe("recorded execution facts", () => {
     ]);
     expect(facts.attempts).toEqual(["a01", "a02"]);
     expect(facts.accepted.map((start) => start.nativeSessionId)).toEqual(["sid-B", "sid-C"]);
+    expect(facts.receiptOf(facts.accepted[0]!)).toMatchObject({
+      index: 5,
+      attemptId: "a01",
+      sessionId: "s1",
+      receipt: { tryIndex: 1, carrier: "packet", memory: "partial" },
+    });
     expect(facts.receiptOf(facts.accepted[1]!)).toBeNull();
     expect(continuedTryStarted(facts)).toBe(true);
     expect(continuedTryStarted(facts, true)).toBe(false);
@@ -138,7 +146,11 @@ describe("execution facts folded event by event (a bounded detail fold)", () => 
     expect(folded.receipts).toEqual(batch.receipts);
     expect(folded.recordedWork).toBe(batch.recordedWork);
     // The kept prefix itself is unchanged by the continuation.
-    expect(executionFactsOf(prefix).attempts).toEqual(["a01"]);
+    const kept = executionFactsOf(prefix);
+    expect(kept.attempts).toEqual(["a01"]);
+    expect(kept.progressed.size).toBe(0);
+    expect(kept.accepted.map((e) => e.nativeSessionId)).toEqual(["sid-B"]);
+    expect(kept.receipts).toMatchObject([{ attemptId: "a01", sessionId: "s0" }]);
   });
 
   it("record own work exactly when the retained-output projection or a tool call or edit would", () => {
@@ -151,16 +163,13 @@ describe("execution facts folded event by event (a bounded detail fold)", () => 
       [row("run.failed", {}), say("after the terminal row")],
       [row("output.ready", { kind: "artifact", path: "attempts/a01/produced/report.md" })],
       [row("output.ready", { kind: "artifact", path: "final/answer.md" })],
-      [row("harness.event", { attempt_id: "a01", session_id: "s", type: "file_change" })],
       [started("a01", "s", "sid")],
     ];
-    for (const rows of cases) {
-      const actions = rows.some(
-        (event) =>
-          event.type === "harness.event" &&
-          ["tool_call", "file_change"].includes(String(event.payload["type"])),
-      );
-      expect(runExecutionFacts(rows).recordedWork).toBe(retainedOutput(rows) !== null || actions);
+    for (const rows of cases)
+      expect(runExecutionFacts(rows).recordedWork).toBe(retainedOutput(rows) !== null);
+    for (const type of ["file_change", "tool_call"]) {
+      const event = row("harness.event", { attempt_id: "a01", session_id: "s", type });
+      expect(runExecutionFacts([event]).recordedWork, type).toBe(true);
     }
   });
 });
@@ -184,11 +193,11 @@ describe("recorded output that what a run carries forward does not represent", (
   it("keeps earlier tries and other attempts once, whatever their words, never the represented try", () => {
     const facts = runExecutionFacts(events);
     const output = unrepresentedOutput(events, facts, "a01")!;
-    expect(output).toContain("EARLY-TRY-FACT-1");
-    expect(output).toContain("OTHER-ATTEMPT-FACT-3");
     expect(output).not.toContain("work_report");
-    expect(output).toMatch(/^FINAL-ANSWER-2$/m);
-    expect(output.match(/## Attempt a01/g)).toHaveLength(1);
+    expect(output.match(/^EARLY-TRY-FACT-1$/gm)).toHaveLength(1);
+    expect(output.match(/^OTHER-ATTEMPT-FACT-3$/gm)).toHaveLength(1);
+    expect(output.match(/^FINAL-ANSWER-2$/gm)).toHaveLength(1);
+    expect(output.match(/^## Attempt a0[12]\b/gm)).toEqual(["## Attempt a01", "## Attempt a02"]);
     expect(output).toContain("Session: `s0`");
     expect(output).not.toContain("Session: `s1`");
   });
@@ -196,6 +205,9 @@ describe("recorded output that what a run carries forward does not represent", (
   it("without a known represented attempt nothing is left out", () => {
     const output = unrepresentedOutput(events, runExecutionFacts(events), null)!;
     expect(output).toContain("work_report");
+    expect(output).toContain("EARLY-TRY-FACT-1");
+    expect(output).toContain("OTHER-ATTEMPT-FACT-3");
+    expect(output).toContain('"deliverable":"FINAL-ANSWER-2"');
     expect(output).toMatch(/^FINAL-ANSWER-2$/m);
     // The represented try alone leaves nothing to add.
     expect(unrepresentedOutput(events.slice(2, 4), runExecutionFacts(events), "a01")).toBe(null);
@@ -391,16 +403,22 @@ describe("the carrying session of a predecessor", () => {
     return dir;
   }
 
-  it("is the last accepted start's capsule, whatever the capsule mtimes or directory order", () => {
-    const dir = runDir([started("a01", "s0", "sid-A"), started("a01-fb", "s1", "sid-FB")], {
-      a01: ["sid-A", 9_999],
-      "a01-fb": ["sid-FB", 1],
-    });
-    const evidence = readContinuationEvidence(dir);
-    expect(evidence.held?.attemptId).toBe("a01-fb");
-    expect(evidence.attempts).toEqual(["a01", "a01-fb"]);
-    expect(evidence.sessionMemory).toBe("unknown");
-  });
+  it.each([
+    ["a01", "a01-fb"],
+    ["a01-fb", "a01"],
+  ])(
+    "selects the last accepted start when %s preceded %s regardless of name or mtime",
+    (earlier, later) => {
+      const dir = runDir([started(earlier, "s0", "sid-A"), started(later, "s1", "sid-FB")], {
+        [earlier]: ["sid-A", 9999],
+        [later]: ["sid-FB", 1],
+      });
+      const evidence = readContinuationEvidence(dir);
+      expect(evidence.held?.attemptId).toBe(later);
+      expect(evidence.attempts).toEqual([earlier, later]);
+      expect(evidence.sessionMemory).toBe("unknown");
+    },
+  );
 
   it("a later attempt that started but did nothing cannot evict the attempt that holds the work", () => {
     const dir = runDir(

@@ -246,7 +246,9 @@ describe("GET /v2/task-groups/:id/runs", () => {
     f.page.mockResolvedValueOnce(malformed);
     const response = await f.get();
     expect(response.status).toBe(500);
-    ControlProblem.parse(await response.json());
+    const body = await response.text();
+    expect(body).not.toContain("must not escape");
+    expect(ControlProblem.parse(JSON.parse(body)).code).toBe("invalid_service_response");
     expect(f.page).toHaveBeenCalledOnce();
   });
 
@@ -365,9 +367,11 @@ describe("readTaskGroupRuns page building", () => {
     const h = host(records, true);
     const original = JSON.stringify.bind(JSON);
     let serialized = 0;
+    const encodedIds: string[] = [];
     const stringify = vi.spyOn(JSON, "stringify").mockImplementation((...args) => {
       const text = original(...(args as Parameters<typeof JSON.stringify>));
-      serialized += text?.length ?? 0;
+      serialized += Buffer.byteLength(text ?? "", "utf8");
+      if (typeof args[0]?.jobId === "string") encodedIds.push(args[0].jobId);
       return text;
     });
     const result = await readTaskGroupRuns({ taskGroupId: GROUP, limit: 200 }, h);
@@ -376,12 +380,16 @@ describe("readTaskGroupRuns page building", () => {
     expect(bytes).toBeLessThanOrEqual(TASK_GROUP_RUNS_RESULT_BYTES);
     expect(result.members.length).toBeGreaterThan(0);
     expect(result.members.length).toBeLessThan(200);
+    const ids = result.members.map((member) => member.jobId);
+    expect(ids).toEqual(records.slice(0, result.members.length).map((row) => row.jobId));
+    const reserved = { ...result, nextCursor: "c".repeat(2048) };
+    expect(Buffer.byteLength(JSON.stringify(reserved), "utf8")).toBeLessThanOrEqual(128 * 1024);
     expect(result.hasMore).toBe(true);
     expect(decodeTaskGroupCursor(result.nextCursor!).last.id).toBe(result.members.at(-1)!.jobId);
     // One more member would not fit beside a cursor of the largest size.
     const following = records[result.members.length]!;
     const grown = {
-      ...result,
+      ...reserved,
       members: [
         ...result.members,
         {
@@ -391,11 +399,13 @@ describe("readTaskGroupRuns page building", () => {
           observation,
         },
       ],
-      nextCursor: "c".repeat(TASK_GROUP_CURSOR_CHARS),
     };
     expect(Buffer.byteLength(JSON.stringify(grown), "utf8")).toBeGreaterThan(
       TASK_GROUP_RUNS_RESULT_BYTES,
     );
+    // Ignore the probe for the first member that did not fit.
+    const returned = new Set(ids);
+    expect(encodedIds.filter((id) => returned.has(id))).toEqual(ids);
     // Re-serializing the page per member would be quadratic in its size.
     expect(serialized).toBeLessThan(5 * bytes);
   });

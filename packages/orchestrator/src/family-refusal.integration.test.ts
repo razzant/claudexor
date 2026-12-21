@@ -1,16 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { familyRepo } from "../test-support/family-accounts.js";
+import { expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import {
-  ModelFamilyUnresolvedError,
-  assertFamilyEffortPlaceable,
-  selectModelFamilyVariant,
-  type HarnessAdapter,
-} from "@claudexor/core";
-import { ConformanceReport, HarnessManifest, isModelFamilySelector } from "@claudexor/schema";
+import type { HarnessAdapter } from "@claudexor/core";
+import { ConformanceReport, HarnessManifest, HarnessModel, RunTelemetry } from "@claudexor/schema";
+import { cursorProcessingMethods } from "../../harness-cursor/src/processing.js";
 import type { ReviewerSpec } from "@claudexor/review";
 import { Orchestrator } from "./orchestrator.js";
 
@@ -20,25 +15,6 @@ import { Orchestrator } from "./orchestrator.js";
  * stands in for the chosen family. An ordinary runtime failure of a native id
  * keeps the configured same-harness retry (negative control).
  */
-const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-}, 0);
-
-function repo(): string {
-  const root = mkdtempSync(join(tmpdir(), "family-refusal-"));
-  roots.push(root);
-  execFileSync("git", ["init", "-b", "main"], { cwd: root, stdio: "pipe" });
-  writeFileSync(join(root, "README.md"), "fixture\n");
-  execFileSync("git", ["add", "README.md"], { cwd: root });
-  execFileSync(
-    "git",
-    ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "f"],
-    { cwd: root, stdio: "pipe" },
-  );
-  return root;
-}
-
 function ready(id: string): Pick<HarnessAdapter, "id" | "discover" | "doctor"> {
   return {
     id,
@@ -74,14 +50,17 @@ function ready(id: string): Pick<HarnessAdapter, "id" | "discover" | "doctor"> {
   };
 }
 
+const emptyCatalog = cursorProcessingMethods({ models: async () => [], contexts: async () => [] });
+
 it.each([
-  { mode: "ask", model: "family/grok-4.7", refused: true },
-  { mode: "plan", model: "family/grok-4.7", refused: true },
-  { mode: "ask", model: "grok-4.7-high", refused: false },
+  { mode: "ask", model: "family/grok-4.7", web: "off", refused: true },
+  { mode: "ask", model: "family/grok-4.7", web: "auto", refused: true },
+  { mode: "plan", model: "family/grok-4.7", web: "off", refused: true },
+  { mode: "ask", model: "grok-4.7-high", web: "off", refused: false },
 ] as const)(
-  "$mode with $model: a family refusal sends nothing else; a native failure keeps fallback_model",
-  async ({ mode, model, refused }) => {
-    const root = repo();
+  "$mode with $model and web=$web only uses fallback_model after a native failure",
+  async ({ mode, model, web, refused }) => {
+    const root = familyRepo();
     writeFileSync(
       join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
       JSON.stringify({ harnesses: { carrier: { fallback_model: "composer-2" } } }),
@@ -92,25 +71,7 @@ it.each([
       effortParameter: "--model",
       // An unreadable/empty account list at every preparation: routing defers
       // the selector, and the lane's own spawn gate refuses it before any spawn.
-      prepareProcessing: async (spec) => {
-        if (isModelFamilySelector(spec.model))
-          throw new ModelFamilyUnresolvedError(
-            `model family selector "${spec.model}" was refused before the task was sent: the account listed no models`,
-          );
-        return {
-          model: spec.model,
-          receipt: {
-            requested: null,
-            submitted: null,
-            submittedNative: spec.model,
-            observed: "unknown",
-            observedNative: [],
-            reason: null,
-            source: "fixture",
-          },
-          costBasis: { nativeMode: null, kind: "unknown", source: "fixture" },
-        };
-      },
+      prepareProcessing: emptyCatalog.prepareProcessing,
       async *run(spec) {
         sent.push({ harness: "carrier", model: spec.model_hint });
         const common = { session_id: spec.session_id, ts: new Date().toISOString() };
@@ -149,20 +110,25 @@ it.each([
       effort: "high",
       authPreference: "subscription",
       review: false,
-      web: "off",
+      web,
       onEvent: (event) => events.push(event.type),
     });
+    const store = new ArtifactStore(root);
+    if (web === "auto") {
+      const telemetry = RunTelemetry.parse(
+        store.readYaml(join(result.runDir, "final", "telemetry.yaml")),
+      );
+      expect(telemetry.routing_rationale?.order).toEqual(["carrier", "sibling"]);
+    }
     if (refused) {
       // Zero native invocations: not the fallback model, not the next harness.
       expect(sent, result.summary).toEqual([]);
       expect(events.filter((type) => /route\.fallback/.test(type))).toEqual([]);
       expect(result.lifecycle, result.summary).toBe("failed");
-      const failure = new ArtifactStore(root).readYaml(
-        join(result.runDir, "final", "failure.yaml"),
-      );
-      expect(JSON.stringify(failure)).toContain("model_selection_required");
+      const failure = store.readYaml(join(result.runDir, "final", "failure.yaml"));
+      expect(failure).toMatchObject({ code: "model_selection_required" });
     } else {
-      expect(sent.slice(0, 2), result.summary).toEqual([
+      expect(sent, result.summary).toEqual([
         { harness: "carrier", model: "grok-4.7-high" },
         { harness: "carrier", model: "composer-2" },
       ]);
@@ -174,17 +140,16 @@ it.each([
 it.each([{ attempts: 3, review: false }, { untilClean: true }] as const)(
   "convergence %o ends on the lane's typed family refusal: one attempt, no sibling, code kept",
   async (strategy) => {
-    const root = repo();
+    const root = familyRepo();
     const familyPreparations: string[] = [];
     const sent: string[] = [];
+    const attempts: unknown[] = [];
     const carrier: HarnessAdapter = {
       ...ready("carrier"),
       effortParameter: "--model",
       prepareProcessing: async (spec) => {
         familyPreparations.push(String(spec.model));
-        throw new ModelFamilyUnresolvedError(
-          `model family selector "${spec.model}" was refused before the task was sent: the account listed no models`,
-        );
+        return emptyCatalog.prepareProcessing!(spec);
       },
       async *run(spec) {
         sent.push(`carrier:${spec.model_hint}`);
@@ -237,14 +202,22 @@ it.each([{ attempts: 3, review: false }, { untilClean: true }] as const)(
       effort: "high",
       authPreference: "subscription",
       web: "off",
+      onEvent: (event) => {
+        if (event.type === "harness.started" || event.type === "harness.completed")
+          attempts.push({ type: event.type, ...event.payload });
+      },
       ...strategy,
     });
     expect(sent, result.summary).toEqual([]);
     expect(result.lifecycle, result.summary).toBe("failed");
     // Routing's estimate and the single attempt's own spawn gate; no further attempt.
-    expect(familyPreparations.length, JSON.stringify(familyPreparations)).toBeLessThanOrEqual(2);
+    expect(familyPreparations).toEqual(["family/grok-4.7", "family/grok-4.7"]);
+    expect(attempts).toMatchObject([
+      { type: "harness.started", harness_id: "carrier", attempt_id: "a01" },
+      { type: "harness.completed", harness_id: "carrier", attempt_id: "a01", status: "failed" },
+    ]);
     const failure = new ArtifactStore(root).readYaml(join(result.runDir, "final", "failure.yaml"));
-    expect(JSON.stringify(failure)).toContain("model_selection_required");
+    expect(failure).toMatchObject({ code: "model_selection_required" });
   },
 );
 
@@ -257,40 +230,24 @@ it.each([
 ] as const)(
   "preflight of $model: a selector its grammar refuses is typed before any list is read",
   async ({ model, malformed }) => {
-    const root = repo();
+    const root = familyRepo();
     let listReads = 0;
     const sent: string[] = [];
-    const listed = ["grok-4.7-low", "grok-4.7-high"];
+    const methods = cursorProcessingMethods({
+      contexts: async () => [],
+      models: async () => {
+        listReads++;
+        return ["grok-4.7-low", "grok-4.7-high"].map((id) =>
+          HarnessModel.parse({ id, origin: "live" }),
+        );
+      },
+    });
+    const prepareProcessing = vi.fn(methods.prepareProcessing!);
     const carrier: HarnessAdapter = {
       ...ready("carrier"),
       effortParameter: "--model",
-      models: async () => {
-        listReads += 1;
-        return listed.map((id) => ({ id, label: null, origin: "live" }) as never);
-      },
-      // The Cursor/Antigravity order: an account-independent refusal before the read.
-      prepareProcessing: async (spec) => {
-        if (isModelFamilySelector(spec.model)) assertFamilyEffortPlaceable(spec.model, spec.effort);
-        listReads += 1;
-        const rows = listed.map((id) => ({ id, label: null, origin: "live" }) as never);
-        const level = isModelFamilySelector(spec.model)
-          ? selectModelFamilyVariant(spec.effort, spec.model, rows)
-          : { model: spec.model, effort: undefined };
-        return {
-          model: level.model,
-          receipt: {
-            requested: null,
-            submitted: null,
-            submittedNative: level.model,
-            observed: "unknown",
-            observedNative: [],
-            reason: null,
-            source: "fixture",
-          },
-          costBasis: { nativeMode: null, kind: "unknown", source: "fixture" },
-          ...(level.effort ? { effort: level.effort } : {}),
-        };
-      },
+      ...methods,
+      prepareProcessing,
       async *run(spec) {
         sent.push(String(spec.processing?.submittedNative ?? spec.model_hint));
         const common = { session_id: spec.session_id, ts: new Date().toISOString() };
@@ -313,6 +270,7 @@ it.each([
       web: "off",
     });
     if (malformed) {
+      expect(prepareProcessing).not.toHaveBeenCalled();
       expect(listReads).toBe(0);
       expect(sent).toEqual([]);
       expect(result.lifecycle).toBe("failed");
@@ -322,7 +280,8 @@ it.each([
       expect(failure).toMatchObject({ code: "model_selection_required" });
     } else {
       // Controls: a well-formed family and a native id are read and served as before.
-      expect(listReads).toBeGreaterThan(0);
+      expect(prepareProcessing).toHaveBeenCalledTimes(2);
+      expect(listReads).toBe(4);
       expect(result.lifecycle, result.summary).toBe("succeeded");
       expect(sent).toEqual(["grok-4.7-high"]);
     }

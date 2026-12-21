@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ProcessIdentityService,
   compareProcessBirth,
@@ -60,10 +60,20 @@ function knownLinux(pid: number, pgid: number, startToken: string): KnownProcess
 }
 
 describe("locale-independent process identity", () => {
-  it("parses exact Linux PGID/start ticks identically for C, English and Russian contexts", () => {
-    const raw = linuxStat(4312, 4312, "987654321");
-    const identities = ["C", "en_US.UTF-8", "ru_RU.UTF-8"].map(() => parseLinuxProcStat(raw, 4312));
-    expect(identities).toEqual(Array(3).fill(knownLinux(4312, 4312, "linux:987654321")));
+  it.each([
+    ["C", "worker ) with spaces"],
+    ["en_US.UTF-8", "worker name"],
+    ["ru_RU.UTF-8", "процесс ) с пробелами"],
+  ])("parses exact Linux PGID and start ticks under %s", (locale, comm) => {
+    vi.stubEnv("LANG", locale);
+    vi.stubEnv("LC_ALL", locale);
+    try {
+      expect(parseLinuxProcStat(linuxStat(4312, 4200, "987654321", comm), 4312)).toEqual(
+        knownLinux(4312, 4200, "linux:987654321"),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("handles spaces/right parentheses in comm and refuses malformed or mismatched fields", () => {
@@ -231,14 +241,14 @@ describe("locale-independent process identity", () => {
 
   it("strictly parses Darwin PID/PGID/start and rejects localized prose", () => {
     expect(
-      parseDarwinHelperOutput("claudexor-process-identity-v2\t123\t123\t1777777777\t000042\n", 123),
+      parseDarwinHelperOutput("claudexor-process-identity-v2\t123\t99\t1777777777\t000042\n", 123),
     ).toEqual({
       status: "known",
       pid: 123,
       platform: "darwin",
       source: "proc_pidinfo",
       startToken: "darwin:1777777777:000042",
-      processGroupId: 123,
+      processGroupId: 99,
     });
     expect(parseDarwinHelperOutput("Mon Jul 14 10:00:00 2026\n", 123)).toMatchObject({
       status: "unknown",
@@ -336,8 +346,10 @@ describe("process group handles", () => {
     const captured = service.captureLeader(55);
     expect(captured.status).toBe("known");
     if (captured.status !== "known") throw new Error("expected known group");
-    expect(parseProcessGroupHandle(JSON.parse(JSON.stringify(captured.handle)))).toMatchObject({
+    expect(parseProcessGroupHandle(JSON.parse(JSON.stringify(captured.handle)))).toEqual({
+      schemaVersion: 1,
       pgid: 55,
+      leader: knownLinux(55, 55, "linux:1"),
     });
     expect(JSON.stringify(captured.handle)).not.toContain("linuxState");
 
@@ -423,6 +435,12 @@ describe("win32 process identity (opt-in kernel birth token)", () => {
       startToken: "win32:133700000000000000",
       processGroupId: 4242,
     });
+    const adjacent = win32Service(() => ({
+      status: 0,
+      stdout: "claudexor-process-identity-win32-v1\t4242\t133700000000000001",
+      stderr: "",
+    }));
+    expect(adjacent.read(4242)).toMatchObject({ startToken: "win32:133700000000000001" });
   });
 
   it("detects a recycled pid instead of trusting the number", () => {

@@ -21,7 +21,7 @@ import {
 import { enumerateAccountCatalogs } from "./account-catalog.js";
 import {
   bustCredentialStatusCaches,
-  bustGlobalCredentialStatusCaches,
+  setupLoginObserver,
 } from "./credential-status-invalidation.js";
 import { buildRunOrchestrator } from "./run-orchestrator.js";
 import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
@@ -328,10 +328,11 @@ function fixture(
   /** The daemon's own invalidations: a profile mutation (one slot) or a login
    * lifecycle (every generation, whichever harness logged in). Neither names
    * the billing principal now behind the slot. */
+  const login = setupLoginObserver({ quota, accounts }, { invalidate() {} }, () => {});
   const reconnect = (scope: "slot" | "login", profile: string) =>
     scope === "slot"
       ? bustCredentialStatusCaches(() => quota, accounts, { harnessId, profileId: profile })
-      : bustGlobalCredentialStatusCaches(() => quota, accounts);
+      : login("cursor", "cursor-billing-b", true);
   /** A managed registry change of one row, as the daemon's own mutation ends
    * it: removed (null) or re-created under the same id with a new stamp. */
   const reregister = (profile: string, created: string | null) => {

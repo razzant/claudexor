@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BlobFiles } from "./blob-files.js";
 import { readJournalEvents, encodeJournalCursor } from "./cursors.js";
 import {
@@ -62,7 +62,10 @@ function command(pid: number, id: string) {
       .run(id, pid),
   );
 }
-function invariant() {
+function invariant(...expected: [id: string, pid: number, live: 0 | 1][]) {
+  expect(store.prepare("SELECT id,pid,live FROM command ORDER BY id").all()).toEqual(
+    expected.map(([id, pid, live]) => ({ id, pid, live })),
+  );
   expect(
     store
       .prepare(`SELECT count(*) AS n FROM command WHERE live=1 AND pid NOT IN (${SERVED_PIDS_SQL})`)
@@ -90,17 +93,17 @@ describe("served partition generations", () => {
     expect(archive).toBe(`partition:${g.name}@${g.epoch}`);
     expect(router.getThread(thread.id)).toBeUndefined();
     expect(isServedPid(store, g.pid)).toBe(false);
-    invariant();
+    invariant(["one", g.pid, 0]);
     expect(() => readJournalEvents(store, g.name, cursor)).toThrow("resnapshot");
     store.transaction(() => restoreGenerationInTx(store, g.pid));
     expect(router.getThread(thread.id)).toEqual(thread);
     expect(isServedPid(store, g.pid)).toBe(true);
-    invariant();
+    invariant(["one", g.pid, 1]);
     store.transaction(() => setGenerationStatusInTx(store, g.pid, "recovery_required"));
-    invariant();
+    invariant(["one", g.pid, 0]);
     expect(router.getThread(thread.id)).toBeUndefined();
     store.transaction(() => setGenerationStatusInTx(store, g.pid, "ready"));
-    invariant();
+    invariant(["one", g.pid, 1]);
     expect(router.getThread(thread.id)).toEqual(thread);
   });
 
@@ -115,6 +118,7 @@ describe("served partition generations", () => {
     const old = router.createThread(input),
       cursor = encodeJournalCursor(g.name, g.epoch, 0);
     const result = quarantine(g.pid, "quarantine-1");
+    expect(result.generation?.pid).toBe(projects.partition(p.id)!.pid);
     expect(result.generation?.pid).not.toBe(g.pid);
     expect(projects.get(p.id)).toEqual(p);
     expect(router.getThread(old.id)).toBeUndefined();
@@ -122,7 +126,7 @@ describe("served partition generations", () => {
     expect(() => readJournalEvents(store, g.name, cursor)).toThrow("stale epoch");
     const fresh = router.createThread(input);
     expect(fresh.id).not.toBe(old.id);
-    invariant();
+    invariant(["old", g.pid, 0]);
     const replay = quarantine(g.pid, "quarantine-1");
     expect(replay.replay).toBe(true);
     expect(replay.binding.targetId).toBe("op-quarantine-1");
@@ -143,8 +147,12 @@ describe("served partition generations", () => {
       p2 = project("two"),
       g = projects.partition(p.id)!;
     command(g.pid, "old-project");
-    command(projects.partition(p2.id)!.pid, "old-project-2");
-    command(globalGeneration(store)!.pid, "old-global");
+    const second = projects.partition(p2.id)!.pid,
+      global = globalGeneration(store)!.pid;
+    command(second, "old-project-2");
+    command(global, "old-global");
+    const checkArchived = () =>
+      invariant(["old-global", global, 0], ["old-project", g.pid, 0], ["old-project-2", second, 0]);
     const thread = router.createThread({ repoRoot: p.root });
     store.transaction(() =>
       bindIdempotencyInTx(store, {
@@ -162,10 +170,9 @@ describe("served partition generations", () => {
     quarantine(globalGeneration(store)!.pid, "global");
     expect(projects.list()).toEqual([]);
     expect(router.getThread(thread.id)).toBeUndefined();
-    invariant();
+    checkArchived();
     expect(currentGeneration(store, g.name)).toBeNull();
     expect(() => readJournalEvents(store, g.name, cursor)).toThrow("resnapshot");
-    expect(store.prepare("SELECT count(*) AS n FROM command WHERE live=1").get()).toEqual({ n: 0 });
     expect(
       store.prepare("SELECT target_id FROM idempotency WHERE owner='upload' AND pid=0").get(),
     ).toEqual({ target_id: "up-1" });
@@ -177,7 +184,7 @@ describe("served partition generations", () => {
     expect(next.id).not.toBe(p.id);
     expect(projects.partition(next.id)!.pid).not.toBe(g.pid);
     expect(router.createThread({ repoRoot: p.root }).repo?.root).toBe(p.root);
-    invariant();
+    checkArchived();
   });
 
   it("unregister removes project bindings, not archived conversations, and never re-adopts by root", () => {
@@ -186,9 +193,9 @@ describe("served partition generations", () => {
     command(g.pid, "old");
     const thread = router.createThread({ repoRoot: p.root });
     projects.unregister(p.id);
-    invariant();
+    invariant(["old", g.pid, 0]);
     store.transaction(() => restoreGenerationInTx(store, g.pid));
-    invariant();
+    invariant(["old", g.pid, 0]);
     expect(router.getThread(thread.id)).toBeUndefined();
     expect(currentGeneration(store, g.name)).toBeNull();
     expect(
@@ -203,7 +210,7 @@ describe("served partition generations", () => {
     }).project;
     expect(next.id).not.toBe(p.id);
     expect(projects.partition(next.id)?.pid).not.toBe(g.pid);
-    invariant();
+    invariant(["old", g.pid, 0]);
     expect(store.prepare("SELECT id FROM thread WHERE id=?").get(thread.id)).toEqual({
       id: thread.id,
     });
@@ -221,7 +228,7 @@ describe("served partition generations", () => {
     expect(() => quarantine(g.pid, "fault")).toThrow("quarantine fault");
     expect(projects.partition(p.id)?.pid).toBe(g.pid);
     expect(isServedPid(store, g.pid)).toBe(true);
-    invariant();
+    invariant(["command", g.pid, 1]);
     expect(store.prepare("SELECT count(*) AS n FROM partition").get()).toEqual({ n: 2 });
     expect(
       store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='quarantine'").get(),
@@ -232,18 +239,21 @@ describe("served partition generations", () => {
     const thread = router.createThread({});
     const turn = router.createTurn(thread.id, "accepted but not started");
     const pid = projects.global().pid;
-    store.transaction(() =>
-      store
-        .prepare(
-          `INSERT INTO command(id,pid,operation,state,turn_id,created_at,summary,params_sha,kind,error)
-      VALUES('interrupted',?,'run.create','interrupted',?,'2000',x'7b7d','absent-body','product',?)`,
-        )
-        .run(
-          pid,
-          turn.id,
-          Buffer.from(JSON.stringify({ error: "restarted", errorCode: "daemon_restart" })),
-        ),
-    );
+    const interrupt = (id: string, turnId: string) =>
+      store.transaction(() =>
+        store
+          .prepare(
+            `INSERT INTO command(id,pid,operation,state,turn_id,created_at,summary,params_sha,kind,error)
+      VALUES(?,?,'run.create','interrupted',?,'2000',x'7b7d','absent-body','product',?)`,
+          )
+          .run(
+            id,
+            pid,
+            turnId,
+            Buffer.from(JSON.stringify({ error: "restarted", errorCode: "daemon_restart" })),
+          ),
+      );
+    interrupt("interrupted", turn.id);
     // The legacy command projection replays acceptance order, not wall time.
     store.transaction(() =>
       store
@@ -259,7 +269,16 @@ describe("served partition generations", () => {
       message: "restarted",
     });
     expect(router.recoverRunlessTurns()).toBe(0);
+    const pending = router.createTurn(thread.id, "also interrupted");
+    interrupt("pending", pending.id);
+    const body = () => store.prepare("SELECT body FROM turn WHERE id=?").get(pending.id);
+    const before = body();
+    expect(before).toBeDefined();
+    expect(router.getTurn(pending.id)!.enqueue_error).toBeFalsy();
     quarantine(pid, "global-runless");
+    const getTurn = vi.spyOn(router, "getTurn");
     expect(router.recoverRunlessTurns()).toBe(0);
+    expect(getTurn).not.toHaveBeenCalledWith(pending.id);
+    expect(body()).toEqual(before);
   });
 });

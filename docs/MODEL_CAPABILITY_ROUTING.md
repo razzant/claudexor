@@ -2,7 +2,10 @@
 
 An account that cannot serve a requested Codex model is demoted for that model.
 Other models, account enablement, quota and authentication retain their existing
-rules. Each model operation still sends inference at most once.
+rules. An operation still dispatches inference at most once: one provider
+generation or, for the opt-in Claude Code source, one launch of the user's
+unmodified CLI. Only that CLI may retry, continue an interrupted reply or
+correct structured output inside the launch (INV-014).
 
 Selection's raw login readiness, shared with run start, may reuse a dated
 positive on the same exact profile, adapter-reported store versions, credential

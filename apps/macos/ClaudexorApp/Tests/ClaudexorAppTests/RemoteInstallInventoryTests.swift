@@ -21,6 +21,8 @@ func remoteInstallTestPrompt(lease: RemoteActionLease, harness: String, command:
         let inventory = try JSONDecoder().decode(RemoteInstallInventory.self, from: Data(#"{"harnesses":[{"harness":"future-vendor","actions":{"install":{"available":true,"reason":null}}},{"harness":"unavailable","actions":{"install":{"available":false,"reason":"Not supported here."}}}]}"#.utf8))
         #expect(inventory.harnesses.map(\.harness) == ["future-vendor", "unavailable"])
         #expect(inventory.harnesses[0].actions.install.available)
+        #expect(inventory.harnesses[0].actions.install.reason == nil)
+        #expect(!inventory.harnesses[1].actions.install.available)
         #expect(inventory.harnesses[1].actions.install.reason == "Not supported here.")
     }
     @Test func notReadyInstallNamesTheCredentialStepWithoutNativeLogin() {

@@ -46,11 +46,23 @@ it("retains labelled ordinary anchors if the lookup or its evidence is unusable"
       throw new Error("offline");
     },
     () => new Response(null, { status: 403 }),
+    () => Response.json(r, { status: 403 }),
     () => new Response("not JSON"),
     ...[
       null,
       { ...r, assets: [] },
       { ...r, prerelease: true },
+      published("6.3.0-rc.1"),
+      {
+        ...r,
+        assets: [
+          {
+            ...asset,
+            name: "Claudexor-6.2.0.dmg",
+            browser_download_url: `${releases}/download/v6.3.0/Claudexor-6.2.0.dmg`,
+          },
+        ],
+      },
       { ...r, draft: true },
       { ...r, assets: [asset, { ...asset, name: "another.dmg" }] },
       { ...r, assets: [{ ...asset, state: "new" }] },

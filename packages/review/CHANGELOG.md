@@ -1,5 +1,35 @@
 # @claudexor/review
 
+## 6.8.0
+
+### Patch Changes
+
+- d0609aa: Let account catalog clients request Cursor context options with
+  `view=accounts&includeModelContexts=true`. Use the returned `context/` selector
+  with `strictModel: true` to request that window and effort together. Cursor
+  checks the pair at launch. Larger windows may cost more. The selector keeps
+  Max Mode changes local to the run. Short model IDs keep their behavior. The
+  exact same native argument entered manually is also treated as unpriced.
+- Updated dependencies [44f57cf]
+- Updated dependencies [c03da54]
+- Updated dependencies [3018581]
+- Updated dependencies [d0609aa]
+- Updated dependencies [598ec41]
+- Updated dependencies [598ec41]
+- Updated dependencies [04a4ad7]
+- Updated dependencies
+- Updated dependencies [c761f44]
+- Updated dependencies [4aec497]
+- Updated dependencies [598ec41]
+- Updated dependencies [2922c1d]
+  - @claudexor/schema@6.8.0
+  - @claudexor/core@6.8.0
+  - @claudexor/budget@6.8.0
+  - @claudexor/config@6.8.0
+  - @claudexor/workspace@6.8.0
+  - @claudexor/context@6.8.0
+  - @claudexor/util@6.8.0
+
 ## 6.7.0
 
 ### Patch Changes

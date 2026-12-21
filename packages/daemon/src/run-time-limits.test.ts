@@ -36,6 +36,10 @@ afterEach(() => {
 describe("RunTimeLimits scheduler registry", () => {
   it("reads and mutates only the timer owned by the running job", () => {
     const registry = new RunTimeLimits();
+    const other = timer();
+    other.control({ action: "set", seconds: 60, expectedRevision: 0 });
+    const untouched = other.snapshot();
+    registry.register("other", other, () => true);
     const owned = timer();
     const record = job();
     registry.register(record.id, owned, () => true);
@@ -59,6 +63,16 @@ describe("RunTimeLimits scheduler registry", () => {
       state: "armed",
       deadlineAt: "2026-10-15T12:00:10.000Z",
     });
+    const before = owned.snapshot();
+    expect(
+      thrownBy(() =>
+        registry.dispatch(
+          { id: "job-1", request: { action: "disable", expectedRevision: 0 } },
+          lookup,
+        ),
+      ),
+    ).toMatchObject({ code: "time_limit_revision_conflict", status: 409 });
+    expect(owned.snapshot()).toEqual(before);
     expect(
       registry.dispatch(
         { id: "job-1", request: { action: "extend", seconds: 5, expectedRevision: 1 } },
@@ -74,16 +88,24 @@ describe("RunTimeLimits scheduler registry", () => {
     expect(registry.dispatch({ id: "job-1", request: { action: "read" } }, lookup)).toEqual(
       owned.snapshot(),
     );
+    expect(other.snapshot()).toEqual(untouched);
   });
 
   it("rejects a missing job before consulting any timer", () => {
     const registry = new RunTimeLimits();
-    registry.register("job-1", timer(), () => true);
+    const owned = timer();
+    registry.register("job-1", owned, () => true);
+    owned.control({ action: "set", seconds: 1, mode: "hard", expectedRevision: 0 });
+    const before = owned.snapshot();
+    // A read would observe the expiry, even without running the timer callback.
+    vi.setSystemTime(new Date("2026-10-15T12:00:02.000Z"));
     expect(
       thrownBy(() =>
         registry.dispatch({ id: "job-1", request: { action: "read" } }, () => undefined),
       ),
     ).toMatchObject({ code: "run_not_found", status: 404 });
+    expect(owned.snapshot()).toEqual(before);
+    expect(owned.signal.aborted).toBe(false);
   });
 
   it.each(["queued", "succeeded", "failed", "cancelled", "interrupted"] as const)(
@@ -120,27 +142,6 @@ describe("RunTimeLimits scheduler registry", () => {
       thrownBy(() => registry.dispatch({ id: "job-1", request: { action: "read" } }, () => job())),
     ).toMatchObject({ code: "run_not_active", status: 409 });
     expect(owned.snapshot().state).toBe("disabled");
-  });
-
-  it("rejects stale mutations without changing the current timer", () => {
-    const registry = new RunTimeLimits();
-    const owned = timer();
-    registry.register("job-1", owned, () => true);
-    const lookup = () => job();
-    registry.dispatch(
-      { id: "job-1", request: { action: "set", seconds: 10, expectedRevision: 0 } },
-      lookup,
-    );
-    const before = owned.snapshot();
-    expect(
-      thrownBy(() =>
-        registry.dispatch(
-          { id: "job-1", request: { action: "disable", expectedRevision: 0 } },
-          lookup,
-        ),
-      ),
-    ).toMatchObject({ code: "time_limit_revision_conflict", status: 409 });
-    expect(owned.snapshot()).toEqual(before);
   });
 
   it.each([
@@ -196,27 +197,19 @@ describe("RunTimeLimits scheduler registry", () => {
     expect(owned.snapshot().revision).toBe(0);
   });
 
-  it("keeps an external orchestrator's delegated workspace run controllable", () => {
+  it.each([
+    [
+      "an external orchestrator's workspace",
+      { execution: { delegated: true, workspaceRoot: "/caller/workspace" } },
+    ],
+    ["ordinary parent lineage", { parentRunId: "parent-1" }],
+  ] as const)("keeps %s controllable", (_kind, params) => {
     const registry = new RunTimeLimits();
     registry.register("job-1", timer(), () => true);
     expect(
       registry.dispatch(
         { id: "job-1", request: { action: "set", seconds: 10, expectedRevision: 0 } },
-        () =>
-          job("running", {
-            execution: { delegated: true, workspaceRoot: "/caller/workspace" },
-          }),
-      ),
-    ).toMatchObject({ state: "armed", revision: 1 });
-  });
-
-  it("does not treat ordinary parent lineage as delegation authority", () => {
-    const registry = new RunTimeLimits();
-    registry.register("job-1", timer(), () => true);
-    expect(
-      registry.dispatch(
-        { id: "job-1", request: { action: "set", seconds: 10, expectedRevision: 0 } },
-        () => job("running", { parentRunId: "parent-1" }),
+        () => job("running", params),
       ),
     ).toMatchObject({ state: "armed", revision: 1 });
   });

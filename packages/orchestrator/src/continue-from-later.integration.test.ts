@@ -87,7 +87,7 @@ function askChain(fallback: "succeeds" | "fails" | "never starts") {
   });
 }
 
-async function runChain(fallback: "succeeds" | "fails" | "never starts") {
+async function runThroughFallback(fallback: "succeeds" | "fails" | "never starts") {
   const f = askChain(fallback);
   const a = await runLabelled(f, "A", { inPlace: true, continuation: { retain: true } });
   const b = await runLabelled(f, "B", {
@@ -96,6 +96,11 @@ async function runChain(fallback: "succeeds" | "fails" | "never starts") {
     prompt: "Explain what is left",
     continuation: continuing(a, WORK_ORDER),
   });
+  return { f, a, b };
+}
+
+async function runChain(fallback: "succeeds" | "fails" | "never starts") {
+  const { f, a, b } = await runThroughFallback(fallback);
   const c = await runLabelled(f, "C", {
     mode: "ask",
     access: "readonly",
@@ -148,6 +153,15 @@ describe("#412 a continued Ask's fallback attempt and the next link", () => {
 
   it("a fallback that never started cannot evict the earlier carrier", async () => {
     const { f, b, c } = await runChain("never starts");
+    expect(f.spawns.filter((s) => s.label === "B").map((s) => s.model)).toEqual(["m1", "m2"]);
+    expect(
+      b.events
+        .filter((e) => e.type === "harness.event" && e.payload["type"] === "started")
+        .map((e) => e.payload["attempt_id"]),
+    ).toEqual(["a01"]);
+    expect(b.receipts).toContainEqual(
+      expect.objectContaining({ attemptId: "a01-fb", carrier: "packet" }),
+    );
     expect(b.result.lifecycle).toBe("failed");
     expect(f.spawns.find((s) => s.label === "C")!.resume).toBe("sid-A");
     expect(c.receipts[0]).toMatchObject({
@@ -204,7 +218,7 @@ describe("#412 a continued Ask's fallback attempt and the next link", () => {
   });
 
   it("steering is a run fact: a message delivered by the fallback is delivered once, never also uncertain", async () => {
-    const { b, f } = await runChain("fails");
+    const { b, f } = await runThroughFallback("fails");
     const file = join(b.result.runDir, "events.jsonl");
     const rows = readFileSync(file, "utf8").trim().split("\n");
     const at = rows.findIndex((line) => line.includes('"type":"run.failed"'));
@@ -224,18 +238,17 @@ describe("#412 a continued Ask's fallback attempt and the next link", () => {
       message("message.delivered", { attempt_id: "a01-fb" }),
     );
     writeFileSync(file, rows.join("\n") + "\n");
-    f.label.current = "D";
-    const d = await runLabelled(f, "D", {
+    const c = await runLabelled(f, "C", {
       mode: "ask",
       access: "readonly",
       prompt: "Packet please",
       continuation: continuing(b, WORK_ORDER, [], { preference: "packet" }),
     });
-    const prompt = f.spawns.find((s) => s.label === "D")!.prompt;
+    const prompt = f.spawns.find((s) => s.label === "C")!.prompt;
     expect(prompt.match(/STEER-ME/g)).toHaveLength(1);
     expect(prompt).toContain("(delivered)\n\nSTEER-ME");
     expect(prompt).not.toContain("may not have been delivered");
-    expect(d.receipts[0]).toMatchObject({ carrier: "packet", inputDelivery: "confirmed" });
+    expect(c.receipts[0]).toMatchObject({ carrier: "packet", inputDelivery: "confirmed" });
   });
 });
 
@@ -282,6 +295,8 @@ describe("#412 the D-16d checkpoint continuation of a continued Ask", () => {
     expect(cont.prompt).toContain(CONTINUATION_PACKET_SENTINEL);
     expect(cont.prompt).toContain(WORK_ORDER);
     expect(cont.prompt).toContain("Evidence index");
+    expect(cont.prompt).toContain(`- Event log: ${join(a.result.runDir, "events.jsonl")}`);
+    expect(cont.prompt).toContain("- part1.txt");
     expect(cont.prompt.match(/EXHAUSTED-PARTIAL-OUTPUT/g)).toHaveLength(1);
     expect(b.receipts.find((r) => r["attemptId"] === "a01-cont")).toMatchObject({
       carrier: "packet",
@@ -339,6 +354,8 @@ describe("#412 the D-16d checkpoint continuation of a continued Agent", () => {
     expect(cont!.prompt).toContain(CONTINUATION_PACKET_SENTINEL);
     expect(cont!.prompt).toContain(WORK_ORDER);
     expect(cont!.prompt).toContain("Evidence index");
+    expect(cont!.prompt).toContain(`- Event log: ${join(a.result.runDir, "events.jsonl")}`);
+    expect(cont!.prompt).toContain("- part1.txt");
     expect(b.receipts.find((r) => r["attemptId"] === "a01c")).toMatchObject({
       tryIndex: 0,
       carrier: "packet",
@@ -412,7 +429,7 @@ describe("delivery and history quality of continued tries", () => {
   });
 
   it("names the complete work order when its section is cut, with the true size", async () => {
-    const long = `${WORK_ORDER}\n${"Spec line. ".repeat(1200)}\nLAST-LINE-OF-THE-WORK-ORDER`;
+    const long = `${WORK_ORDER}\n${"Spéc line. ".repeat(1200)}\nLAST-LINE-OF-THE-WORK-ORDER`;
     const f = chainFixture({ profiles: ["a"] }, function* (ctx) {
       if (ctx.label === "A") return yield* predecessorA(ctx);
       yield ctx.emit({ type: "started", payload: { native_session_id: "sid-B" } });
@@ -436,7 +453,7 @@ describe("delivery and history quality of continued tries", () => {
     );
     expect(prompt).toContain(`- Complete work order: ${path}`);
     expect(prompt).not.toContain("LAST-LINE-OF-THE-WORK-ORDER");
-    expect(readFileSync(path, "utf8")).toContain("LAST-LINE-OF-THE-WORK-ORDER");
+    expect(readFileSync(path, "utf8")).toContain(long);
   });
 });
 

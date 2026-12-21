@@ -77,16 +77,9 @@ const fixtures: Array<[string, (path: string) => Promise<unknown>]> = [
 
 const blocks = async (path: string) => (await lstat(path)).blocks ?? 0;
 
-describe.each([
-  ["this host's copy", false],
-  ["the stream (no clone here)", true],
-])("independent file copy: %s", (_name, noClone) => {
-  const withhold = () => {
-    if (noClone) vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
-  };
-
+describe("independent copy of mutable files", () => {
   it.each(fixtures)("%s keeps exact bytes, length, mode and independence", async (_f, make) => {
-    withhold();
+    const clone = vi.spyOn(fileCopyHost, "clone");
     const root = await temp();
     const source = join(root, "source");
     const target = join(root, "target");
@@ -98,6 +91,7 @@ describe.each([
       mode: 0o600,
     });
 
+    expect(clone).not.toHaveBeenCalled();
     expect(digest).toEqual(digestOf(bytes));
     expect((await readFile(target)).equals(bytes)).toBe(true);
     const [from, to] = [await lstat(source), await lstat(target)];
@@ -106,12 +100,7 @@ describe.each([
       expect(to.ino).not.toBe(from.ino);
       expect(to.nlink).toBe(1);
       expect(to.mode & 0o777).toBe(0o600);
-      // A clone keeps the layout; the stream leaves zero blocks unwritten. APFS
-      // allocates small gaps of a written file itself, so only the clone and
-      // other filesystems promise no growth over a sparse source.
-      const allocatesGaps = noClone && process.platform === "darwin";
-      if (!allocatesGaps || bytes.every((byte) => byte === 0))
-        expect(await blocks(target)).toBeLessThanOrEqual(await blocks(source));
+      expect(await blocks(target)).toBeLessThanOrEqual(await blocks(source));
     }
     // Editing the copy never reaches the source.
     await writeFile(target, "edited");
@@ -120,27 +109,29 @@ describe.each([
   });
 
   it("applies a read-only mode to the finished copy", async () => {
-    withhold();
+    const clone = vi.spyOn(fileCopyHost, "clone");
     const root = await temp();
     const source = await sparse(join(root, "source"), MiB, [[0, "A"]]);
     await writeIndependentCopy(source, join(root, "target"), { mode: 0o400 });
+    expect(clone).not.toHaveBeenCalled();
     if (posix) expect((await lstat(join(root, "target"))).mode & 0o777).toBe(0o400);
     expect((await readFile(join(root, "target"))).equals(await readFile(source))).toBe(true);
   });
 
   it("never touches an existing target", async () => {
-    withhold();
+    const clone = vi.spyOn(fileCopyHost, "clone");
     const root = await temp();
     const source = await sparse(join(root, "source"), MiB, [[0, "A"]]);
     const target = join(root, "target");
     await writeFile(target, "already here");
     await expect(writeIndependentCopy(source, target)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(clone).not.toHaveBeenCalled();
     expect(await readFile(target, "utf8")).toBe("already here");
     expect((await readdir(root)).sort()).toEqual(["source", "target"]);
   });
 
   it("leaves nothing behind when the bytes are not the expected ones", async () => {
-    withhold();
+    const clone = vi.spyOn(fileCopyHost, "clone");
     const root = await temp();
     const source = await sparse(join(root, "source"), MiB, [[0, "A"]]);
     await expect(
@@ -148,13 +139,12 @@ describe.each([
         expected: digestOf(Buffer.from("other")),
       }),
     ).rejects.toThrow("does not match its recorded hash and size");
+    expect(clone).not.toHaveBeenCalled();
     expect(await readdir(root)).toEqual(["source"]);
   });
 });
 
 describe("a copy that writes bytes", () => {
-  const stream = () => vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
-
   async function oneMiB() {
     const root = await temp();
     const source = await sparse(join(root, "source"), MiB, [
@@ -175,7 +165,6 @@ describe("a copy that writes bytes", () => {
   const sparseSource = () => vi.spyOn(fileCopyHost, "isSparse").mockReturnValue(true);
 
   it("writes only the blocks of a sparse source that hold data", async () => {
-    stream();
     sparseSource();
     const { source, target } = await oneMiB();
     const prototype = await handlePrototype(source);
@@ -192,11 +181,15 @@ describe("a copy that writes bytes", () => {
   });
 
   it("checks, sets the mode of and flushes the copy on the handle that wrote it", async () => {
-    stream();
     const { source, target } = await oneMiB();
     const prototype = await handlePrototype(source);
-    const seen = { write: new Set<unknown>(), chmod: new Set<unknown>(), sync: new Set<unknown>() };
-    for (const name of ["write", "chmod", "sync"] as const) {
+    const seen = {
+      stat: new Set<unknown>(),
+      write: new Set<unknown>(),
+      chmod: new Set<unknown>(),
+      sync: new Set<unknown>(),
+    };
+    for (const name of ["write", "stat", "chmod", "sync"] as const) {
       const real = prototype[name] as (...args: unknown[]) => unknown;
       vi.spyOn(prototype, name).mockImplementation(function (this: unknown, ...args: unknown[]) {
         seen[name].add(this);
@@ -205,8 +198,12 @@ describe("a copy that writes bytes", () => {
     }
     await writeIndependentCopy(source, target, { mode: 0o640 });
     expect(seen.write.size).toBe(1);
-    expect(seen.chmod).toEqual(seen.write);
-    expect(seen.sync).toEqual(seen.write);
+    const [writer] = seen.write;
+    expect(seen.stat.has(writer)).toBe(true);
+    for (const calls of [seen.chmod, seen.sync]) {
+      expect(calls.size).toBe(1);
+      expect(calls.has(writer)).toBe(true);
+    }
     expect((await readFile(target)).equals(await readFile(source))).toBe(true);
   });
 
@@ -230,28 +227,22 @@ describe("a copy that writes bytes", () => {
     expect(on("win32", () => allocatedBytes(stats(MiB, 8)))).toBe(4096);
     expect(on("win32", () => allocatedBytes(stats(0, 0)))).toBe(0);
     expect(allocatedBytes(stats(MiB))).toBeNull();
+    expect(fileCopyHost.isSparse(stats(MiB))).toBe(false);
+    expect(fileCopyHost.isSparse(stats(MiB, 8))).toBe(true);
   });
 
-  it("treats a block count the platform does not report as no evidence of holes", () => {
-    const info = { size: MiB, blocks: undefined } as unknown as Stats;
-    expect(fileCopyHost.isSparse(info)).toBe(false);
-    expect(fileCopyHost.isSparse({ size: MiB, blocks: 8 } as unknown as Stats)).toBe(true);
-  });
-
-  it.skipIf(!posix)("does not thin a file whose zeros are allocated", async () => {
-    stream();
+  it.skipIf(!posix)("does not thin a file whose zeros are allocated", async (context) => {
     const root = await temp();
     const source = join(root, "source");
     await writeFile(source, Buffer.alloc(MiB));
     const allocated = await blocks(source);
     // A compressing filesystem may report an allocated zero file as sparse.
-    if (allocated * 512 < MiB) return;
+    if (allocated * 512 < MiB) context.skip("This filesystem did not allocate all source bytes");
     await writeIndependentCopy(source, join(root, "target"));
     expect(await blocks(join(root, "target"))).toBeGreaterThanOrEqual(allocated);
   });
 
   it("refuses a copy that does not reach the source's length", async () => {
-    stream();
     sparseSource();
     const root = await temp();
     const source = await sparse(join(root, "source"), MiB, [[0, "A"]]);
@@ -264,23 +255,25 @@ describe("a copy that writes bytes", () => {
     expect(await readdir(root)).toEqual(["source"]);
   });
 
-  it("names a destination file-size limit apart from space", async () => {
-    stream();
+  it.each([
+    ["EFBIG", "file too large, write", "capture_failed"],
+    ["ENOSPC", "full", "capture_space_insufficient"],
+    ["EDQUOT", "full", "capture_space_insufficient"],
+  ])("types a mid-write %s and removes its partial copy", async (code, detail, classification) => {
     const { root, source, target } = await oneMiB();
     const prototype = await handlePrototype(source);
     vi.spyOn(prototype, "write").mockRejectedValue(
-      Object.assign(new Error("EFBIG: file too large, write"), { code: "EFBIG" }),
+      Object.assign(new Error(`${code}: ${detail}`), { code }),
     );
     const error = await writeIndependentCopy(source, target).catch((caught: unknown) => caught);
     expect(captureFailureEvidence(error as Error)).toMatchObject({
-      code: "capture_failed",
-      causeCode: "EFBIG",
+      code: classification,
+      causeCode: code,
     });
     expect(await readdir(root)).toEqual(["source"]);
   });
 
   it("continues a short write at its position", async () => {
-    stream();
     const { source, target } = await oneMiB();
     const prototype = await handlePrototype(source);
     type Write = (
@@ -303,10 +296,11 @@ describe("a copy that writes bytes", () => {
   });
 
   it("refuses before writing when destination space is too little", async () => {
-    stream();
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(4096);
     const { root, source, target } = await oneMiB();
+    const write = vi.spyOn(await handlePrototype(source), "write");
     const error = await writeIndependentCopy(source, target).catch((caught: unknown) => caught);
+    expect(write).not.toHaveBeenCalled();
     expect(error).toBeInstanceOf(FileSpaceError);
     // The bound is the whole length: allocated blocks of the source promise nothing.
     expect(captureFailureEvidence(error as Error)).toMatchObject({
@@ -318,7 +312,6 @@ describe("a copy that writes bytes", () => {
   });
 
   it("lets a copy smaller than the margin proceed when free space cannot be read", async () => {
-    stream();
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(null);
     const { source, target } = await oneMiB();
     await expect(writeIndependentCopy(source, target)).resolves.toMatchObject({ sizeBytes: MiB });
@@ -326,7 +319,6 @@ describe("a copy that writes bytes", () => {
   });
 
   it("refuses a copy larger than the margin when free space cannot be read", async () => {
-    stream();
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(null);
     const root = await temp();
     const source = await sparse(join(root, "source"), 65 * MiB, [[0, "A"]]);
@@ -340,7 +332,6 @@ describe("a copy that writes bytes", () => {
   });
 
   it("refuses a source that grows after its room was checked, writing no more than checked", async () => {
-    stream();
     const { root, source, target } = await oneMiB();
     // The check passes for the length seen at the start; the file grows right after it.
     vi.spyOn(fileCopyHost, "availableBytes").mockImplementation(() => {
@@ -404,38 +395,15 @@ describe("a copy that writes bytes", () => {
     async () => {
       const space = vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
       const { root, source, target } = await oneMiB();
+      const write = vi.spyOn(await handlePrototype(source), "write");
       const error = await writeIndependentCopy(source, target).catch((caught: unknown) => caught);
+      expect(write).not.toHaveBeenCalled();
       expect(error).toBeInstanceOf(FileSpaceError);
       expect((error as Error).message).toContain("full length");
       expect(space).toHaveBeenCalled();
       expect(await readdir(root)).toEqual(["source"]);
     },
   );
-
-  it("needs no room for a clone", async () => {
-    vi.spyOn(fileCopyHost, "clone").mockImplementation(async (from, to) => {
-      await copyFile(from, to);
-      return true;
-    });
-    const space = vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
-    const { source, target } = await oneMiB();
-    await writeIndependentCopy(source, target, { immutableSource: true });
-    expect(space).not.toHaveBeenCalled();
-  });
-
-  it.each(["ENOSPC", "EDQUOT"])("types a mid-write %s and removes its own file", async (code) => {
-    stream();
-    const { root, source, target } = await oneMiB();
-    const prototype = await handlePrototype(source);
-    vi.spyOn(prototype, "write").mockRejectedValue(
-      Object.assign(new Error(`${code}: full`), { code }),
-    );
-    const error = await writeIndependentCopy(source, target).catch((caught: unknown) => caught);
-    expect(captureFailureEvidence(error as Error)).toMatchObject({
-      code: "capture_space_insufficient",
-    });
-    expect(await readdir(root)).toEqual(["source"]);
-  });
 });
 
 describe("immutable file names", () => {
@@ -501,6 +469,7 @@ describe("immutable file names", () => {
       const { root, source, digest } = await blob();
       expect(await shareImmutableFile(source, join(root, "copy"), digest)).toBe(true);
       expect((await lstat(join(root, "copy"))).ino).not.toBe((await lstat(source)).ino);
+      expect(digestOf(await readFile(join(root, "copy")))).toEqual(digest);
       expect((await readdir(root)).sort()).toEqual(["blob", "copy"]);
     },
   );
@@ -528,18 +497,7 @@ describe("immutable file names", () => {
     // A later publication starts clean.
     expect(await shareImmutableFile(source, target, digest)).toBe(true);
     expect(digestOf(await readFile(target))).toEqual(digest);
-  });
-
-  it("copies independently where the filesystem has no hard links", async () => {
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
-    vi.spyOn(fileCopyHost, "link").mockRejectedValue(
-      Object.assign(new Error("ENOTSUP: no hard links"), { code: "ENOTSUP" }),
-    );
-    const { root, source, digest } = await blob();
-    const target = join(root, "copy");
-    expect(await shareImmutableFile(source, target, digest)).toBe(true);
     expect((await lstat(target)).ino).not.toBe((await lstat(source)).ino);
-    expect(digestOf(await readFile(target))).toEqual(digest);
 
     const staged = await sparse(join(root, "staged"), MiB, [[0, "A"]]);
     await claimImmutableFile(staged, join(root, "claimed"), digest);

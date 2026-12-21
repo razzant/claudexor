@@ -10,7 +10,7 @@ import {
   type ProcessGroupHandle,
   unregisterChildProcess,
 } from "@claudexor/core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { PidsSnapshotWriter, reapRecordedOrphans, writePidsSnapshot } from "./orphan-reaper.js";
 
 function known(pid: number, startToken: string): KnownProcessIdentity {
@@ -48,29 +48,6 @@ describe("orphan reaper", () => {
     vi.restoreAllMocks();
   }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-  it("signals only an exact persisted process-group identity", () => {
-    vi.useFakeTimers();
-    dir = mkdtempSync(join(tmpdir(), "claudexor-reaper-"));
-    const pidsPath = join(dir, "pids.json");
-    const signal = vi.fn();
-    try {
-      writeFileSync(
-        pidsPath,
-        JSON.stringify({
-          pids: [{ pid: 41, cmd: "sleep", processGroup: handle(41, "linux:100") }],
-        }),
-      );
-      const actions = reapRecordedOrphans(pidsPath, processGroups("linux:100", signal));
-      expect(actions).toContain("SIGTERM orphan process group 41 (sleep)");
-      expect(signal).toHaveBeenCalledWith(-41, "SIGTERM");
-      vi.advanceTimersByTime(3_000);
-      expect(signal).toHaveBeenLastCalledWith(-41, "SIGKILL");
-      expect(existsSync(pidsPath)).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("is not a quiescence proof: it returns before the recorded group is confirmed gone", () => {
     // Pinned so no caller treats a restart terminal as "the harness stopped".
     // A group that ignores SIGTERM is still alive when the reaper returns, its
@@ -101,6 +78,13 @@ describe("orphan reaper", () => {
       expect(existsSync(pidsPath)).toBe(false);
       expect(signal.mock.calls).toEqual([[-51, "SIGTERM"]]);
       expect(groups.probeEmpty(handle(51, "linux:9")).status).toBe("nonempty");
+      vi.advanceTimersByTime(2999);
+      expect(signal.mock.calls).toEqual([[-51, "SIGTERM"]]);
+      vi.advanceTimersByTime(1);
+      expect(signal.mock.calls).toEqual([
+        [-51, "SIGTERM"],
+        [-51, "SIGKILL"],
+      ]);
     } finally {
       vi.useRealTimers();
     }
@@ -157,8 +141,11 @@ describe("periodic pids.json writer", () => {
   function fixture() {
     const dir = mkdtempSync(join(tmpdir(), "claudexor-pids-writer-"));
     let children: unknown[] = [];
-    const writer = new PidsSnapshotWriter(join(dir, "pids.json"), () => children);
+    const snapshot = vi.fn(() => children);
+    const writer = new PidsSnapshotWriter(join(dir, "pids.json"), snapshot);
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }), 0);
     return {
+      snapshot,
       dir,
       path: join(dir, "pids.json"),
       writer,
@@ -192,16 +179,27 @@ describe("periodic pids.json writer", () => {
     f.set([]);
     await f.writer.refresh();
     expect(existsSync(f.path)).toBe(false);
-    rmSync(f.dir, { recursive: true, force: true });
   });
 
   it("keeps one write in flight and retries a failed write on the next check", async () => {
     const f = fixture();
-    f.set([{ pid: 303, cmd: "harness-c" }]);
+    const initial = [{ pid: 303, cmd: "harness-c" }];
+    const changed = [{ pid: 304, cmd: "new-child" }];
+    f.set(initial);
     const first = f.writer.refresh();
-    expect(f.writer.refresh()).toBe(first);
-    await f.writer.settled();
-    expect(existsSync(f.path)).toBe(true);
+    f.set(changed);
+    const second = f.writer.refresh();
+    const published = () => (existsSync(f.path) ? JSON.parse(readFileSync(f.path, "utf8")) : null);
+    const [, joined, settled] = await Promise.all([
+      first,
+      second.then(published),
+      f.writer.settled().then(published),
+    ]);
+    expect(f.snapshot).toHaveBeenCalledOnce();
+    expect(joined).toEqual({ pids: initial });
+    expect(settled).toEqual({ pids: initial });
+    await f.writer.refresh();
+    expect(JSON.parse(readFileSync(f.path, "utf8"))).toEqual({ pids: changed });
     // A failed write is not remembered as written: with the directory gone
     // the write fails, and the same set is written once it can be.
     rmSync(f.dir, { recursive: true, force: true });
@@ -211,6 +209,5 @@ describe("periodic pids.json writer", () => {
     mkdirSync(f.dir);
     await f.writer.refresh();
     expect(JSON.parse(readFileSync(f.path, "utf8")).pids).toEqual([{ pid: 404, cmd: "harness-d" }]);
-    rmSync(f.dir, { recursive: true, force: true });
   });
 });

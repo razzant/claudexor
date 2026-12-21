@@ -8,7 +8,7 @@
  */
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ModelCatalogUnavailableError, type RawRequestCapacity } from "@claudexor/core";
 import { CredentialProfile, HarnessRunSpec, type RawContextPacket } from "@claudexor/schema";
 import { createRawApiAdapter } from "../../harness-raw-api/src/index.js";
@@ -24,7 +24,7 @@ const PACKET = { packet_hash: "sha256:sized" } as RawContextPacket;
 /** Per key: what each successive GET /models answers (a window lists the
  * model with it, a number is that HTTP status); the last answer repeats. */
 let answers = new Map<string, Array<number | { window: number }>>();
-const seen = { gets: [] as string[], posts: [] as string[] };
+const seen = { gets: [] as string[], posts: [] as string[], unexpected: [] as string[] };
 /** Runs while a GET /models is being answered, after its key is recorded. */
 let duringGet: ((key: string) => void) | null = null;
 let server: Server;
@@ -32,11 +32,11 @@ let baseUrl = "";
 
 beforeAll(async () => {
   server = createServer((req, res) => {
-    const key = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+    const key = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
     req.resume();
     req.on("end", () => {
       res.setHeader("content-type", "application/json");
-      if (req.method === "GET" && req.url === "/api/v1/models") {
+      if (key && req.method === "GET" && req.url === "/api/v1/models") {
         seen.gets.push(key);
         duringGet?.(key);
         const script = answers.get(key) ?? [];
@@ -47,6 +47,11 @@ beforeAll(async () => {
           return;
         }
         res.end(JSON.stringify({ data: [{ id: "vendor/m", context_length: answer.window }] }));
+        return;
+      }
+      if (!key || req.method !== "POST" || req.url !== "/api/v1/chat/completions") {
+        seen.unexpected.push(`${req.method} ${req.url}`);
+        res.writeHead(400).end();
         return;
       }
       seen.posts.push(key);
@@ -69,8 +74,12 @@ beforeEach(() => {
   answers = new Map();
   seen.gets.length = 0;
   seen.posts.length = 0;
+  seen.unexpected.length = 0;
   duringGet = null;
   delete process.env[KEY_ENV];
+});
+afterEach(() => {
+  expect(seen.unexpected).toEqual([]);
 });
 
 const store = new SecretStore();
@@ -129,46 +138,26 @@ const EARLIER = "this run's earlier catalog read with the same credentials";
 const UNVERIFIED = 'model "vendor/m" could not be verified; it is sent unchanged on the same key';
 
 describe("a failed dispatch read borrows an earlier read only under the same key (#393 x #147)", () => {
-  it("a NAMED key replaced after admission: its window is unknown, never the old key's 50k", async () => {
-    store.set("openrouter:acct-a", "sk-synthetic-a1");
-    answers.set("sk-synthetic-a1", [{ window: 50_000 }]);
-    answers.set("sk-synthetic-a2", [503]);
-    const r = route(accountA);
-    await r.admit();
-    store.set("openrouter:acct-a", "sk-synthetic-a2"); // same profile id, another key
-    await r.dispatch();
-    expect(seen.gets).toEqual(["sk-synthetic-a1", "sk-synthetic-a2"]);
-    expect(seen.posts).toEqual(["sk-synthetic-a2"]);
-    expect(r.sized).toEqual([expect.objectContaining({ contextWindow: null })]);
-    expect(r.notes.join("\n")).toContain(UNVERIFIED);
-    expect(r.notes.join("\n")).not.toContain(EARLIER);
-  });
-
-  it("the DEFAULT key replaced after admission: the same, for the profile-less slot", async () => {
-    store.set("openrouter", "sk-synthetic-d1");
-    answers.set("sk-synthetic-d1", [{ window: 50_000 }]);
-    answers.set("sk-synthetic-d2", [503]);
-    const r = route(null);
-    await r.admit();
-    store.set("openrouter", "sk-synthetic-d2");
-    await r.dispatch();
-    expect(seen.gets).toEqual(["sk-synthetic-d1", "sk-synthetic-d2"]);
-    expect(seen.posts).toEqual(["sk-synthetic-d2"]);
-    expect(r.sized).toEqual([expect.objectContaining({ contextWindow: null })]);
-    expect(r.notes.join("\n")).not.toContain(EARLIER);
-  });
-
-  it("the genuinely same key keeps admission's 50k window through a 503, saying so", async () => {
-    store.set("openrouter:acct-a", "sk-synthetic-a1");
-    answers.set("sk-synthetic-a1", [{ window: 50_000 }, 503]);
-    const r = route(accountA);
-    await r.admit();
-    await r.dispatch();
-    expect(seen.gets).toEqual(["sk-synthetic-a1", "sk-synthetic-a1"]); // no extra read
-    expect(r.sized).toEqual([expect.objectContaining({ contextWindow: 50_000 })]);
-    expect(r.notes).toHaveLength(1);
-    expect(r.notes[0]).toContain(`at dispatch; ${EARLIER}`);
-  });
+  it.each([
+    ["openrouter:acct-a", accountA, "sk-synthetic-a1", "sk-synthetic-a2"],
+    ["openrouter", null, "sk-synthetic-d1", "sk-synthetic-d2"],
+  ] as const)(
+    "a key replaced after admission in %s cannot borrow the old window",
+    async (slot, profile, first, second) => {
+      store.set(slot, first);
+      answers.set(first, [{ window: 50_000 }]);
+      answers.set(second, [503]);
+      const r = route(profile);
+      await r.admit();
+      store.set(slot, second);
+      await r.dispatch();
+      expect(seen.gets).toEqual([first, second]);
+      expect(seen.posts).toEqual([second]);
+      expect(r.sized).toEqual([expect.objectContaining({ contextWindow: null })]);
+      expect(r.notes).toEqual([expect.stringContaining(UNVERIFIED)]);
+      expect(r.notes.join("\n")).not.toContain("earlier catalog read");
+    },
+  );
 
   it("a successful read under the new key answers for itself", async () => {
     store.set("openrouter:acct-a", "sk-synthetic-a1");
@@ -231,8 +220,9 @@ describe("one spawn sends the key its dispatch read checked (#393 x #147)", () =
     const r = route(accountA);
     await r.admit();
     await r.dispatch(() => store.set("openrouter:acct-a", "sk-synthetic-a2"));
+    expect(seen.gets).toEqual(["sk-synthetic-a1", "sk-synthetic-a1"]);
     expect(r.sized).toEqual([expect.objectContaining({ contextWindow: 50_000 })]);
-    expect(r.notes[0]).toContain(`at dispatch; ${EARLIER}`);
+    expect(r.notes).toEqual([expect.stringContaining(`at dispatch; ${EARLIER}`)]);
     expect(seen.posts).toEqual(["sk-synthetic-a1"]);
   });
 });

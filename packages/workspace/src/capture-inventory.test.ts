@@ -118,10 +118,15 @@ describe("an unrendered result and a refused capture name their largest changed 
     expect(readdirSync(scratch)).toEqual([]);
   });
 
-  it("a result whose estimate fits but whose render overflows is the typed absence, never a refusal", async () => {
+  it("a stored inventory names a credential-shaped file exactly: a path is working content", async () => {
     const root = repo();
-    writeFileSync(join(root, "tracked.txt"), "after\n");
+    const name = `${"ghp_"}${"a1".repeat(18)}.txt`;
+    // The fixture really is a name the diagnostic mask rewrites.
+    expect(redactSecrets(name)).not.toBe(name);
+    writeFileSync(join(root, name), "new\n");
+
     const captured = await captureWorkingTreeTransient(root, "HEAD");
+
     expect(captured.captureFailure).toBeUndefined();
     expect(captured).toMatchObject({ captureIncomplete: false, patch: "" });
     const view = captured.patchViewUnavailable!;
@@ -134,22 +139,9 @@ describe("an unrendered result and a refused capture name their largest changed 
       "--git-dir",
       objectStorePath(root),
       "show",
-      `${captured.result!.candidate_tree}:tracked.txt`,
+      `${captured.result!.candidate_tree}:${name}`,
     ]);
-    expect(show.toString()).toBe("after\n");
-    expect(captured.changedPaths).toContain("tracked.txt");
-  });
-
-  it("a stored inventory names a credential-shaped file exactly: a path is working content", async () => {
-    const root = repo();
-    const name = `${"ghp_"}${"a1".repeat(18)}.txt`;
-    // The fixture really is a name the diagnostic mask rewrites.
-    expect(redactSecrets(name)).not.toBe(name);
-    writeFileSync(join(root, name), "new\n");
-
-    const captured = await captureWorkingTreeTransient(root, "HEAD");
-
-    expect(captured.patchViewUnavailable?.reason).toBe("exceeds_view_limit");
+    expect(show.toString()).toBe("new\n");
     expect(captured.inventory?.largest.map((entry) => entry.path)).toEqual([name]);
     expect(captured.changedPaths).toEqual([name]);
   });
@@ -262,6 +254,7 @@ describe("in-place disposal and the run-owned artifact directory", () => {
     if (kept) manager.keepArtifactDirectory(env);
     await manager.dispose(env);
 
+    expect(existsSync(directory)).toBe(kept);
     expect(existsSync(join(directory, "screenshot.png"))).toBe(kept);
     expect(existsSync(join(root, "edited.txt"))).toBe(true);
   });

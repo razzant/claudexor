@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertThreadExecutionBinding,
   resolveThreadExecutionWorkspace,
-  threadExecutionRequiresWorktree,
+  threadRunStartRequiresGit,
 } from "./thread-execution-workspace.js";
 
 const roots: string[] = [];
@@ -71,6 +71,13 @@ describe("delegated thread workspace resolution", () => {
     async (mode, access) => {
       const root = tempDir();
       const ensureWorktree = vi.fn();
+      const thread = delegatedThread(root);
+      if (mode === "agent" && access === "full") {
+        const run = request({ isolation: "live", delegated: true, workspaceRoot: root });
+        expect(
+          threadRunStartRequiresGit({ ...run, access, untilClean: true }, thread, ["protected/**"]),
+        ).toBe(false);
+      }
       const setThreadWorktree = vi.fn();
       await expect(
         resolveThreadExecutionWorkspace({
@@ -81,7 +88,7 @@ describe("delegated thread workspace resolution", () => {
           requestedInPlace: mode === "agent",
           // Protected paths would promote an in_place thread; never this one.
           protectedPaths: ["protected/**"],
-          threads: { getThread: () => delegatedThread(root), setThreadWorktree },
+          threads: { getThread: () => thread, setThreadWorktree },
           ensureWorktree,
         }),
       ).resolves.toEqual({ executionRoot: root, inPlace: true, promoted: false });
@@ -127,17 +134,6 @@ describe("delegated thread workspace resolution", () => {
       status: 409,
     });
     expect(ensureWorktree).not.toHaveBeenCalled();
-  });
-
-  it("never requires a managed worktree for a delegated thread", () => {
-    expect(
-      threadExecutionRequiresWorktree({
-        thread: delegatedThread("/caller/copy"),
-        mode: "agent",
-        access: "full",
-        protectedPaths: ["protected/**"],
-      }),
-    ).toBe(false);
   });
 });
 

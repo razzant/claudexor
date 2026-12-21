@@ -35,7 +35,12 @@ struct HistoryWorkspaceRegressionTests {
         if location != .local {
             var collision = try #require(model.task("child", at: location))
             collision.title = "Wrong local child"
-            model.liveTasks = [collision]
+            var other = try #require(HistoryTestSource(count: 4).runs.last)
+            other.parentRunId = "mock-run-0"
+            other.delegatedFromRunId = "mock-run-0"
+            model.liveTasks = [collision, other]
+            #expect(model.delegatedChildren(of: "mock-run-0", at: .local).contains { $0.id == other.id })
+            #expect(!model.workspaceRunIDs.contains(other.id))
         }
         #expect(!model.workspaceHistoryVisible && model.selectedThreadDetail == nil)
         #expect(model.delegatedChildren(of: "mock-run-0").map(\.id) == ["child"])

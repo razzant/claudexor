@@ -7,10 +7,18 @@ import {
 } from "@claudexor/core";
 import type { HarnessEvent, InteractionAnswerSet, InteractionRequest } from "@claudexor/schema";
 import { HarnessRunSpec } from "@claudexor/schema";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCodexAppServer } from "./app-server-run.js";
 
 type Frame = Record<string, unknown>;
+type RetryWire = {
+  duringAuthorization?: Frame[];
+  beforeReply?: Frame[];
+  afterReply?: Frame[];
+  onFirstRetryRead?: Frame[];
+  closing?: Frame[];
+};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -40,9 +48,10 @@ function approvalPeer(
   itemDetails: Frame,
   requestDetails: Frame = {},
   peerOptions: {
-    approvalRpcError?: boolean;
+    grant?: { root: string; sandbox: Frame };
     order?: "before-dispatch" | "reply-after-approval";
     beforeThreadReply?: Frame;
+    handback?: RetryWire;
   } = {},
 ) {
   const writes: Frame[] = [];
@@ -51,6 +60,7 @@ function approvalPeer(
   let wake: (() => void) | undefined;
   let stopped = false;
   let turnCount = 0;
+  let retryRead = false;
   let close!: () => void;
   const closed = new Promise<void>((resolve) => {
     close = resolve;
@@ -123,6 +133,7 @@ function approvalPeer(
               id: frame["id"],
               result: {
                 thread: { id: "thread-approval" },
+                sandbox: peerOptions.grant?.sandbox,
                 model: "model-a",
                 reasoningEffort: "persistent",
               },
@@ -133,6 +144,12 @@ function approvalPeer(
           turnCount += 1;
           if (method === "item/autoApprovalReview/completed") {
             const turnId = `turn-approval-${turnCount}`;
+            if (turnCount === 2 && peerOptions.handback) {
+              for (const next of peerOptions.handback.beforeReply ?? []) push(next);
+              push({ id: frame["id"], result: { turn: { id: turnId } } });
+              for (const next of peerOptions.handback.afterReply ?? []) push(next);
+              return;
+            }
             push({
               method: "turn/started",
               params: { threadId: "thread-approval", turn: { id: turnId } },
@@ -196,14 +213,8 @@ function approvalPeer(
         }
         if (frame["method"] === "thread/approveGuardianDeniedAction") {
           wroteApproval.resolve(frame);
-          push(
-            peerOptions.approvalRpcError
-              ? {
-                  id: frame["id"],
-                  error: { code: -32601, message: "Native authorization unavailable" },
-                }
-              : { id: frame["id"], result: {} },
-          );
+          for (const next of peerOptions.handback?.duringAuthorization ?? []) push(next);
+          push({ id: frame["id"], result: {} });
         }
         if (frame["id"] === approvalId && frame["method"] === undefined) {
           wroteApproval.resolve(frame);
@@ -227,8 +238,16 @@ function approvalPeer(
             },
           });
         }
-        if (frame["method"] === "thread/read")
-          push({ id: frame["id"], result: { thread: { status: { type: "idle" } } } });
+        if (frame["method"] === "thread/read") {
+          const firstRetryRead =
+            turnCount === 2 && !retryRead && peerOptions.handback?.onFirstRetryRead;
+          if (firstRetryRead) {
+            retryRead = true;
+            for (const next of firstRetryRead) push(next);
+          }
+          const type = firstRetryRead ? "active" : "idle";
+          push({ id: frame["id"], result: { thread: { status: { type } } } });
+        }
         if (frame["method"] === "thread/goal/get")
           push({ id: frame["id"], result: { goal: { status: "complete" } } });
         if (frame["method"] === "thread/backgroundTerminals/list")
@@ -236,6 +255,7 @@ function approvalPeer(
         if (frame["method"] === "turn/interrupt") push({ id: frame["id"], result: {} });
       },
       end() {
+        if (!stopped) for (const next of peerOptions.handback?.closing ?? []) push(next);
         stopped = true;
         close();
         wake?.();
@@ -257,7 +277,14 @@ function approvalPeer(
     close();
     wake?.();
   };
-  return { spawn, writes, wroteApproval: wroteApproval.promise, push, disconnect };
+  return {
+    spawn,
+    writes,
+    wroteApproval: wroteApproval.promise,
+    push,
+    disconnect,
+    root: peerOptions.grant?.root,
+  };
 }
 
 function startApprovalRun(
@@ -274,9 +301,11 @@ function startApprovalRun(
   } = {},
 ) {
   const asked = deferred<InteractionRequest>();
+  const requests: InteractionRequest[] = [];
   const reply = deferred<InteractionAnswerSet | null>();
   const channel: InteractionChannel = {
     request(request) {
+      requests.push(request);
       asked.resolve(request);
       return channelFailure === undefined ? reply.promise : Promise.reject(channelFailure);
     },
@@ -288,6 +317,7 @@ function startApprovalRun(
     prompt: "Make a safe change",
     cwd: process.cwd(),
     access,
+    auxiliary_writable_roots: peer.root ? [peer.root] : [],
     ...(exact ? { model_hint: "model-a", reasoning_mode: "persistent" } : {}),
     ...(exact === "resume" ? { resume_session_id: "thread-approval" } : {}),
   });
@@ -310,7 +340,29 @@ function startApprovalRun(
       events.push(event);
     return events;
   })();
-  return { asked: asked.promise, reply: reply.resolve, done, events };
+  return { asked: asked.promise, reply: reply.resolve, done, events, requests };
+}
+
+function retryActions(writes: Frame[], policy?: Frame) {
+  const approve = "thread/approveGuardianDeniedAction";
+  const sequence = writes.filter(
+    (frame) => frame.method === "turn/start" || frame.method === approve,
+  );
+  expect(sequence.map((frame) => frame.method)).toEqual(["turn/start", approve, "turn/start"]);
+  for (const frame of [sequence[0]!, sequence[2]!]) {
+    expect(frame.params).toMatchObject({
+      threadId: "thread-approval",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+    });
+    expect((frame.params as Frame).sandboxPolicy).toEqual(policy);
+  }
+  const { input } = sequence[2]!.params as { input: Array<{ text: string }> };
+  return JSON.parse(input[0]!.text.split("\n").at(-1)!);
+}
+
+function reviewDetails(request: InteractionRequest) {
+  return JSON.parse(request.questions[0]!.question.split("\n\n").at(-1)!);
 }
 
 async function observedRequest(run: ReturnType<typeof startApprovalRun>) {
@@ -407,139 +459,516 @@ describe("Codex app-server approval relay", () => {
         },
       );
       const run = startApprovalRun(peer, undefined, access);
+      run.reply(null);
       expect(await bounded(peer.wroteApproval)).toEqual({
         id: "mcp-request",
         result: { action: "decline", content: null, _meta: null },
       });
       await bounded(run.done);
+      expect(run.requests).toEqual([]);
+      expect(run.events.some((event) => event.type === "interaction_requested")).toBe(false);
     },
   );
 
-  it("declines unsupported MCP form schemas rather than accepting incomplete input", async () => {
-    const peer = approvalPeer(
-      "mcpServer/elicitation/request",
-      "mcp-request",
-      {},
+  it.each([
+    ["foreign thread", { threadId: "foreign" }],
+    ["missing turn", { turnId: null }],
+    ["missing server", { serverName: "" }],
+    ["URL", { mode: "url", url: "https://example.test/verify" }],
+    ["oversize message", { message: "x".repeat(33_000) }],
+    [
+      "nonempty form",
       {
-        serverName: "wiki",
-        mode: "form",
         message: "Type a value",
         requestedSchema: { type: "object", properties: { value: { type: "string" } } },
       },
+    ],
+  ] as const)(
+    "declines unsupported or uncorrelated MCP requests (%s)",
+    async (_case, overrides) => {
+      const peer = approvalPeer(
+        "mcpServer/elicitation/request",
+        "mcp-request",
+        {},
+        {
+          serverName: "wiki",
+          mode: "form",
+          message: "Allow?",
+          requestedSchema: { type: "object", properties: {} },
+          ...overrides,
+        },
+      );
+      const run = startApprovalRun(peer, undefined, "workspace_write");
+      run.reply(null);
+      expect(await bounded(peer.wroteApproval)).toEqual({
+        id: "mcp-request",
+        result: { action: "decline", content: null, _meta: null },
+      });
+      const events = await bounded(run.done);
+      expect(run.requests).toEqual([]);
+      expect(
+        events.some(
+          (event) =>
+            event.type === "status" &&
+            event.payload?.["code"] === "codex_mcp_elicitation_not_offered",
+        ),
+      ).toBe(true);
+    },
+  );
+  it.each([false, true])(
+    "retries a denied MCP call with its original arguments (auxiliary root %s)",
+    async (granted) => {
+      const sandbox = { type: "workspaceWrite", writableRoots: [], networkAccess: false };
+      const peer = approvalPeer(
+        "item/autoApprovalReview/completed",
+        "unused",
+        { type: "mcpToolCall", server: "wiki", tool: "read", arguments: { slug: "support" } },
+        {
+          action: {
+            type: "mcpToolCall",
+            server: "wiki",
+            toolName: "read",
+            connectorId: null,
+            connectorName: null,
+            toolTitle: null,
+          },
+        },
+        granted ? { grant: { root: "/workspace/allowed", sandbox } } : undefined,
+      );
+      const run = startApprovalRun(peer, undefined, "workspace_write");
+      const request = await observedRequest(run);
+      expect(request.questions[0]!.question).toContain('"slug": "support"');
+      expect(request.questions[0]!.question).toMatch(/not bound to these arguments/);
+      run.reply(answer(request, ["Authorize one retry"]));
+      const events = await bounded(run.done);
+      const authorization = peer.writes.find(
+        (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
+      );
+      expect(authorization?.["params"]).toMatchObject({
+        event: { action: { type: "mcp_tool_call", server: "wiki", tool_name: "read" } },
+      });
+      const actions = retryActions(
+        peer.writes,
+        granted ? { ...sandbox, writableRoots: ["/workspace/allowed"] } : undefined,
+      );
+      expect(actions).toMatchObject([
+        {
+          action: { type: "mcp_tool_call", server: "wiki", tool_name: "read" },
+          original_call: { server: "wiki", tool: "read" },
+        },
+      ]);
+      expect(actions[0].original_call.arguments).toEqual({ slug: "support" });
+      expect(events.at(-1)).toMatchObject({
+        type: "completed",
+        payload: { native_turn_id: "turn-approval-2" },
+      });
+    },
+  );
+  it.each([false, true])(
+    "re-reviews one explicitly authorized command retry (auxiliary root %s)",
+    async (granted) => {
+      const root = join(process.env.CLAUDEXOR_CONFIG_DIR!, "approval-cache");
+      const sandbox = {
+        type: "workspaceWrite",
+        writableRoots: ["/native/default"],
+        networkAccess: false,
+        excludeTmpdirEnvVar: true,
+        excludeSlashTmp: false,
+      };
+      const command = granted ? "uv sync" : "node --test";
+      const cwd = granted ? root : process.cwd();
+      const peer = approvalPeer(
+        "item/autoApprovalReview/completed",
+        "unused",
+        {},
+        { action: { type: "command", source: "shell", command, cwd } },
+        granted ? { grant: { root, sandbox } } : undefined,
+      );
+      const run = startApprovalRun(peer, undefined, "workspace_write");
+      const request = await observedRequest(run);
+      expect(request.questions[0]!.question).toContain("Blocked by policy");
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
+      expect(
+        peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
+      ).toBe(false);
+      run.reply(answer(request, ["Authorize one retry"]));
+      const events = await bounded(run.done);
+      const actions = retryActions(
+        peer.writes,
+        granted ? { ...sandbox, writableRoots: ["/native/default", root] } : undefined,
+      );
+      expect(actions).toMatchObject([{ type: "command", command, cwd }]);
+      const native = peer.writes.find(
+        (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
+      );
+      expect(native?.["params"]).toMatchObject({
+        threadId: "thread-approval",
+        event: {
+          id: "review-1",
+          turn_id: "turn-approval-1",
+          status: "denied",
+          action: { command, cwd },
+        },
+      });
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      expect(events.at(-1)).toMatchObject({
+        type: "completed",
+        payload: { native_turn_id: "turn-approval-2" },
+      });
+      expect(events.at(-1)?.payload?.["harness_reported_error"]).not.toBe(true);
+      expect(events.filter((event) => event.final).at(-1)?.text).toBe("Verified after retry");
+    },
+  );
+
+  const prior = "turn-approval-1";
+  const retry = "turn-approval-2";
+  const failedQuotaTurn = (turnId: string): Frame => ({
+    method: "turn/completed",
+    params: {
+      threadId: "thread-approval",
+      turn: {
+        id: turnId,
+        status: "failed",
+        error: { message: "fixture rejected the turn", codexErrorInfo: "usageLimitExceeded" },
+        items: [],
+      },
+    },
+  });
+  const statusError: Frame = {
+    method: "thread/status/changed",
+    params: { threadId: "thread-approval", status: { type: "systemError" } },
+  };
+  const answerItem = (turnId: string, text: string): Frame => ({
+    method: "item/completed",
+    params: {
+      threadId: "thread-approval",
+      turnId,
+      item: { id: "handoff-answer", type: "agentMessage", text },
+    },
+  });
+  const completedRetry: Frame = {
+    method: "turn/completed",
+    params: { threadId: "thread-approval", turn: { id: retry, status: "completed", items: [] } },
+  };
+  const authorizedHandback = async (handback: RetryWire, exact?: "fresh") => {
+    const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {}, {}, { handback });
+    const run = startApprovalRun(
+      peer,
+      undefined,
+      "workspace_write",
+      undefined,
+      exact ? { exact } : {},
     );
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    expect(await bounded(peer.wroteApproval)).toEqual({
-      id: "mcp-request",
-      result: { action: "decline", content: null, _meta: null },
-    });
-    await bounded(run.done);
+    run.reply(answer(await observedRequest(run), ["Authorize one retry"]));
+    const events = await bounded(run.done);
+    expect(peer.writes.filter((frame) => frame["method"] === "turn/start").length).toBe(2);
+    return events;
+  };
+
+  it("D1b wire: retires a prior refusal as soon as the authorized retry is sent", async () => {
+    const events = await authorizedHandback({ beforeReply: [failedQuotaTurn(prior)] });
+    expect(events.filter((event) => event.rate_limit).length).toBe(0);
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+    expect(events.filter((event) => event.final).length).toBe(1);
+    expect(events.find((event) => event.type === "error")?.error).toBe(
+      "Codex app-server settled without an attributable retry completion",
+    );
   });
 
-  it.each([
-    { threadId: "foreign" },
-    { turnId: null },
-    { serverName: "" },
-    { mode: "url", url: "https://example.test/verify" },
-    { message: "x".repeat(33_000) },
-  ])("declines unsupported or uncorrelated MCP requests %j", async (overrides) => {
-    const peer = approvalPeer(
-      "mcpServer/elicitation/request",
-      "mcp-request",
-      {},
-      {
-        serverName: "wiki",
-        mode: "form",
-        message: "Allow?",
-        requestedSchema: { type: "object", properties: {} },
-        ...overrides,
-      },
+  it("D1b wire: retires failure frames queued before the authorized retry write", async () => {
+    const events = await authorizedHandback({ duringAuthorization: [failedQuotaTurn(prior)] });
+    expect(events.find((event) => event.type === "error")?.error).toBe(
+      "Codex app-server settled without an attributable retry completion",
     );
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    expect(await bounded(peer.wroteApproval)).toEqual({
-      id: "mcp-request",
-      result: { action: "decline", content: null, _meta: null },
-    });
-    const events = await bounded(run.done);
-    expect(
-      events.some(
-        (event) =>
-          event.type === "status" &&
-          event.payload?.["code"] === "codex_mcp_elicitation_not_offered",
-      ),
-    ).toBe(true);
+    expect(events.filter((event) => event.rate_limit).length).toBe(0);
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
   });
-  it("presents a denied MCP call and carries the original arguments into the next turn", async () => {
+
+  it("D1b wire: an unconfirmed retry start cannot offer an MCP approval", async () => {
+    const unbound = "uncorrelated-turn";
     const peer = approvalPeer(
       "item/autoApprovalReview/completed",
       "unused",
-      { type: "mcpToolCall", server: "wiki", tool: "read", arguments: { slug: "support" } },
+      {},
+      {},
       {
-        action: {
-          type: "mcpToolCall",
-          server: "wiki",
-          toolName: "read",
-          connectorId: null,
-          connectorName: null,
-          toolTitle: null,
+        handback: {
+          beforeReply: [
+            {
+              method: "turn/started",
+              params: { threadId: "thread-approval", turn: { id: unbound } },
+            },
+            {
+              id: "unbound-approval",
+              method: "mcpServer/elicitation/request",
+              params: {
+                threadId: "thread-approval",
+                turnId: unbound,
+                serverName: "fixture",
+                mode: "form",
+                message: "Confirm fixture",
+                requestedSchema: { type: "object", properties: {} },
+              },
+            },
+          ],
+          afterReply: [answerItem(retry, "new answer"), completedRetry],
         },
       },
     );
     const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    expect(request.questions[0]!.question).toContain('"slug": "support"');
-    expect(request.questions[0]!.question).toMatch(/not bound to these arguments/);
-    run.reply(answer(request, ["Authorize one retry"]));
+    run.reply(answer(await observedRequest(run), ["Authorize one retry"]));
     const events = await bounded(run.done);
-    const authorization = peer.writes.find(
-      (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
-    );
-    expect(authorization?.["params"]).toMatchObject({
-      event: { action: { type: "mcp_tool_call", server: "wiki", tool_name: "read" } },
-    });
-    const turns = peer.writes.filter((frame) => frame["method"] === "turn/start");
-    expect(turns).toHaveLength(2);
-    expect(JSON.stringify(turns[1])).toContain("support");
-    expect(events.at(-1)).toMatchObject({
-      type: "completed",
-      payload: { native_turn_id: "turn-approval-2" },
-    });
+    const response = peer.writes.find((frame) => frame["id"] === "unbound-approval");
+    expect((response?.["result"] as Frame | undefined)?.["action"]).toBe("decline");
+    expect(events.filter((event) => event.type === "interaction_requested").length).toBe(1);
+    expect(events.filter((event) => event.final).at(-1)?.text).toBe("new answer");
   });
-  it("returns to the controller after a native denial, then re-reviews one explicitly authorized retry", async () => {
-    const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    expect(request.questions[0]!.question).toContain("Blocked by policy");
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
-    expect(
-      peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toBe(false);
-    run.reply(answer(request, ["Authorize one retry"]));
-    const events = await bounded(run.done);
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(2);
-    const native = peer.writes.find(
-      (frame) => frame["method"] === "thread/approveGuardianDeniedAction",
-    );
-    expect(native?.["params"]).toMatchObject({
+
+  it("D1b wire: keeps a confirmed retry refusal before its start notification", async () => {
+    const events = await authorizedHandback({
+      beforeReply: [failedQuotaTurn(prior), statusError, failedQuotaTurn(retry)],
+    });
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(retry);
+    const limits = events.filter((event) => event.rate_limit);
+    expect(limits.length).toBe(1);
+    expect(limits[0]?.rate_limit?.reopening).toBe("unknown");
+  });
+
+  it("D1b wire: keeps a confirmed retry refusal written during teardown", async () => {
+    const events = await authorizedHandback({
+      afterReply: [failedQuotaTurn(prior)],
+      closing: [failedQuotaTurn(retry)],
+    });
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(retry);
+    const limits = events.filter((event) => event.rate_limit);
+    expect(limits.length).toBe(1);
+    expect(limits[0]?.rate_limit?.reopening).toBe("unknown");
+  });
+
+  it("S3 wire: keeps early file details for a request after the retry reply", async () => {
+    const item = {
+      type: "fileChange",
+      id: "retry-file",
+      changes: [{ path: "smoke.txt", kind: { type: "add" }, diff: "+safe\n" }],
+    };
+    const root = { threadId: "thread-approval", turnId: retry };
+    const events = await authorizedHandback({
+      beforeReply: [{ method: "item/started", params: { ...root, item } }],
+      afterReply: [
+        {
+          id: "file-after-reply",
+          method: "item/fileChange/requestApproval",
+          params: { ...root, itemId: item.id },
+        },
+        answerItem(retry, "done"),
+        completedRetry,
+      ],
+    });
+    const requests = events.filter((e) => e.type === "interaction_requested");
+    expect(requests.length).toBe(2);
+    expect(requests[1]?.interaction?.questions[0]?.question).toContain("smoke.txt");
+  });
+
+  const standaloneRefusal = (turnId: string): Frame => ({
+    method: "error",
+    params: {
       threadId: "thread-approval",
-      event: {
-        id: "review-1",
-        turn_id: "turn-approval-1",
-        status: "denied",
-        action: { command: "node --test" },
+      turnId,
+      willRetry: false,
+      error: { message: "fixture rejected the turn", codexErrorInfo: "usageLimitExceeded" },
+    },
+  });
+
+  it.each([
+    {
+      name: "before reply",
+      wire: { beforeReply: [failedQuotaTurn(prior), statusError, standaloneRefusal(retry)] },
+    },
+    {
+      name: "after reply",
+      wire: { afterReply: [failedQuotaTurn(prior), standaloneRefusal(retry), statusError] },
+    },
+    {
+      name: "during shutdown",
+      wire: {
+        afterReply: [failedQuotaTurn(prior)],
+        closing: [standaloneRefusal(retry), statusError],
       },
+    },
+    {
+      name: "after successful completion",
+      wire: {
+        afterReply: [answerItem(retry, "voided answer"), completedRetry],
+        closing: [statusError, standaloneRefusal(retry)],
+      },
+    },
+  ])(
+    "S3 wire: a confirmed retry's standalone refusal $name does not need a failed turn completion",
+    async ({ wire }) => {
+      for (const exact of [undefined, "fresh"] as const) {
+        const events = await authorizedHandback(wire, exact);
+        expect(events.find((event) => event.type === "error")?.error).toBe(
+          "Codex app-server thread settled in systemError",
+        );
+        const limits = events.filter((event) => event.rate_limit);
+        expect(limits.length).toBe(1);
+        expect(limits[0]?.rate_limit?.reopening).toBe("unknown");
+        const payload = events.at(-1)?.payload;
+        expect(payload?.["native_turn_id"]).toBe(retry);
+        expect((payload?.["vendor_failure"] as Frame | undefined)?.["code"]).toBe(
+          "usageLimitExceeded",
+        );
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "prior turn's typed error",
+      wire: { afterReply: [failedQuotaTurn(prior), standaloneRefusal(prior), statusError] },
+    },
+    {
+      name: "unrelated error before retry identity",
+      wire: {
+        beforeReply: [failedQuotaTurn(prior), statusError, standaloneRefusal("not-the-retry")],
+      },
+    },
+  ])("S3 wire: $name cannot authorize acting on a retry refusal", async ({ wire }) => {
+    const events = await authorizedHandback(wire);
+    expect(events.find((event) => event.type === "error")?.error).toBe(
+      "Codex app-server thread settled in systemError",
+    );
+    expect(events.filter((event) => event.rate_limit).length).toBe(0);
+    expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+  });
+
+  it.each([undefined, "fresh"] as const)(
+    "S3 wire: an idle notification after stale completion settles the confirmed retry (exact: %s)",
+    async (exact) => {
+      const events = await authorizedHandback(
+        {
+          afterReply: [failedQuotaTurn(prior)],
+          onFirstRetryRead: [
+            {
+              method: "thread/status/changed",
+              params: { threadId: "thread-approval", status: { type: "idle" } },
+            },
+          ],
+        },
+        exact,
+      );
+      expect(events.find((event) => event.type === "error")?.error).toBe(
+        "Codex app-server settled without an attributable retry completion",
+      );
+      expect(events.filter((event) => event.rate_limit).length).toBe(0);
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+    },
+  );
+
+  it.each([undefined, "fresh"] as const)(
+    "C4 wire: an unrelated warning cannot stall idle retry settlement (exact: %s)",
+    async (exact) => {
+      const message = "fixture nonterminal warning";
+      const events = await authorizedHandback(
+        {
+          afterReply: [failedQuotaTurn(prior)],
+          onFirstRetryRead: [
+            {
+              method: "thread/status/changed",
+              params: { threadId: "thread-approval", status: { type: "idle" } },
+            },
+            { method: "warning", params: { threadId: "thread-approval", message } },
+          ],
+        },
+        exact,
+      );
+      expect(events.filter((event) => event.text === message)).toHaveLength(1);
+      expect(events.find((event) => event.type === "error")?.error).toBe(
+        "Codex app-server settled without an attributable retry completion",
+      );
+      expect(events.filter((event) => event.rate_limit)).toHaveLength(0);
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+    },
+  );
+
+  it.each([undefined, "fresh"] as const)(
+    "C5 wire: a stale completion wakes settlement despite an already queued warning (exact: %s)",
+    async (exact) => {
+      const message = "fixture warning before the retry reply";
+      const events = await authorizedHandback(
+        {
+          beforeReply: [
+            failedQuotaTurn(prior),
+            { method: "warning", params: { threadId: "thread-approval", message } },
+          ],
+        },
+        exact,
+      );
+      expect(events.filter((event) => event.text === message)).toHaveLength(1);
+      expect(events.filter((event) => event.final).map((event) => event.text)).toEqual([
+        "Blocked by policy",
+      ]);
+      expect(events.find((event) => event.type === "error")?.error).toBe(
+        "Codex app-server settled without an attributable retry completion",
+      );
+      expect(events.filter((event) => event.rate_limit)).toHaveLength(0);
+      expect(events.at(-1)?.payload?.["native_turn_id"]).toBeNull();
+      expect(events.at(-1)?.payload?.["vendor_failure"]).toBeUndefined();
+    },
+  );
+
+  const delayedRetry = async (order: "beforeReply" | "afterReply", exact?: "fresh") => {
+    const successor = "turn-approval-3";
+    const start = (id: string): Frame => ({
+      method: "turn/started",
+      params: { threadId: "thread-approval", turn: { id } },
     });
-    expect(events.some((event) => event.type === "error")).toBe(false);
-    expect(events.at(-1)).toMatchObject({
-      type: "completed",
-      payload: { native_turn_id: "turn-approval-2" },
+    const events = await authorizedHandback(
+      {
+        [order]: [
+          answerItem(retry, "retry answer"),
+          completedRetry,
+          start(successor),
+          start(retry),
+          answerItem(successor, "successor answer"),
+          {
+            method: "turn/completed",
+            params: {
+              threadId: "thread-approval",
+              turn: { id: successor, status: "completed", items: [] },
+            },
+          },
+        ],
+      },
+      exact,
+    );
+    expect(events.filter((event) => event.final).at(-1)?.text).toBe("successor answer");
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(successor);
+    expect(events.filter((event) => event.type === "error" || event.rate_limit).length).toBe(0);
+  };
+  it.each([undefined, "fresh"] as const)(
+    "S3 wire: a delayed start of the reply-proven retry cannot reclaim its successor (exact: %s)",
+    (exact) => delayedRetry("afterReply", exact),
+  );
+  it.each([undefined, "fresh"] as const)(
+    "C4 wire: a buffered retry start cannot reclaim its successor (exact: %s)",
+    (exact) => delayedRetry("beforeReply", exact),
+  );
+
+  it("D1b wire: keeps the retry answer without reviving old narration or a delayed start", async () => {
+    const events = await authorizedHandback({
+      beforeReply: [answerItem(prior, "stale answer"), answerItem(retry, "new answer")],
+      afterReply: [
+        { method: "turn/started", params: { threadId: "thread-approval", turn: { id: retry } } },
+        completedRetry,
+      ],
+      closing: [failedQuotaTurn(prior)],
     });
-    expect(events.at(-1)?.payload?.["harness_reported_error"]).not.toBe(true);
-    expect(events.filter((event) => event.final).at(-1)?.text).toBe("Verified after retry");
-    for (const frame of peer.writes.filter((frame) => frame["method"] === "turn/start"))
-      expect(frame["params"]).toMatchObject({
-        approvalPolicy: "on-request",
-        approvalsReviewer: "auto_review",
-      });
+    expect(events.filter((event) => event.final).at(-1)?.text).toBe("new answer");
+    expect(events.some((event) => event.text === "stale answer")).toBe(false);
+    expect(events.at(-1)?.payload?.["native_turn_id"]).toBe(retry);
+    expect(events.filter((event) => event.type === "error" || event.rate_limit).length).toBe(0);
   });
 
   it.each([
@@ -616,18 +1045,6 @@ describe("Codex app-server approval relay", () => {
     },
   );
 
-  it("does not retry or grant permission when the controller declines a native denial", async () => {
-    const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {});
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    run.reply(answer(request, ["Decline"]));
-    await bounded(run.done);
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
-    expect(
-      peer.writes.some((frame) => frame["method"] === "thread/approveGuardianDeniedAction"),
-    ).toBe(false);
-  });
-
   it.each(["cancel", "disconnect"])(
     "revokes a native denial handback on %s before any authorization RPC",
     async (mode) => {
@@ -647,25 +1064,6 @@ describe("Codex app-server approval relay", () => {
       else expect(events.some((event) => event.type === "error")).toBe(true);
     },
   );
-
-  it("does not start a retry when the native authorization RPC fails, and records uncertainty", async () => {
-    const peer = approvalPeer(
-      "item/autoApprovalReview/completed",
-      "unused",
-      {},
-      {},
-      { approvalRpcError: true },
-    );
-    const run = startApprovalRun(peer, undefined, "workspace_write");
-    const request = await observedRequest(run);
-    run.reply(answer(request, ["Authorize one retry"]));
-    const events = await bounded(run.done);
-    expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
-    expect(events.some((event) => event.type === "error")).toBe(true);
-    expect(events.at(-1)?.payload?.["native_authorization_requests"]).toEqual([
-      { review_id: "review-1", state: "submitted" },
-    ]);
-  });
 
   it.each([
     [
@@ -873,16 +1271,16 @@ describe("Codex app-server approval relay", () => {
   );
 
   it("uses the cached command item when native request command and cwd are null", async () => {
+    const cwd = join(process.cwd(), "packages");
     const peer = approvalPeer(
       "item/commandExecution/requestApproval",
       "approval-command-fallback",
-      { command: "pwd", cwd: process.cwd() },
+      { command: "pwd", cwd },
       { command: null, cwd: null },
     );
     const run = startApprovalRun(peer);
     const request = await observedRequest(run);
-    expect(request.questions[0]!.question).toContain("pwd");
-    expect(request.questions[0]!.question).toContain(process.cwd());
+    expect(reviewDetails(request)).toMatchObject({ command: "pwd", cwd, workspace: process.cwd() });
     run.reply(answer(request, ["Approve once"]));
     expect(await bounded(peer.wroteApproval)).toEqual({
       id: "approval-command-fallback",
@@ -977,6 +1375,20 @@ describe("Codex app-server approval relay", () => {
     expect(events.some((event) => event.type === "error")).toBe(false);
     expect(events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
   });
+
+  it.each([{ turnId: "earlier-turn" }, { threadId: "other-thread" }])(
+    "does not offer an early guardian denial from an unowned root (%j)",
+    async (foreign) => {
+      const peer = approvalPeer("item/autoApprovalReview/completed", "unused", {}, foreign);
+      const run = startApprovalRun(peer, undefined, "workspace_write", undefined, {
+        exact: "fresh",
+      });
+      expect(await bounded(Promise.race([run.asked, run.done.then(() => null)]))).toBeNull();
+      const events = await bounded(run.done);
+      expect(events.filter((event) => event.final).at(-1)?.text).toBe("Blocked by policy");
+      expect(peer.writes.filter((frame) => frame["method"] === "turn/start")).toHaveLength(1);
+    },
+  );
 
   it("maps Decline to native cancel when cancel is offered without decline", async () => {
     const peer = approvalPeer(
@@ -1258,8 +1670,7 @@ describe("Codex app-server approval relay", () => {
     });
     const run = startApprovalRun(peer);
     const request = await observedRequest(run);
-    expect(JSON.stringify(request)).toContain(change.path);
-    expect(JSON.stringify(request)).toContain(change.diff.slice(1).trimEnd().slice(0, 8));
+    expect(reviewDetails(request).changes).toEqual([change]);
     run.reply(answer(request, ["Approve once"]));
     expect(await bounded(peer.wroteApproval)).toEqual({
       id: "approval-exact",

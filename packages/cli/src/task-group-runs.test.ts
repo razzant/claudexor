@@ -88,36 +88,7 @@ describe("thin CLI task-group-runs adapter", () => {
     vi.unstubAllGlobals();
   });
 
-  it("sends one authenticated GET page with encoded filters and never follows hasMore", async () => {
-    const input = {
-      taskGroupId: GROUP,
-      limit: 2,
-      state: "queued",
-      cursor: "opaque+/=&",
-      expectedStoreId: STORE,
-    };
-    expect(await taskGroupRunsQuery(input)).toEqual(body);
-    expect(daemon.connectDaemonIfRunning).toHaveBeenCalledOnce();
-    expect(fetch).toHaveBeenCalledOnce();
-    const [target, init] = fetch.mock.calls[0]!;
-    const url = new URL(String(target));
-    expect(url.origin + url.pathname).toBe(
-      `http://task-group.invalid/v2/task-groups/${GROUP}/runs`,
-    );
-    expect(Object.fromEntries(url.searchParams)).toEqual({
-      limit: "2",
-      state: "queued",
-      cursor: "opaque+/=&",
-      expectedStoreId: STORE,
-    });
-    expect(init?.method).toBe("GET");
-    expect(init?.body).toBeUndefined();
-    const headers = new Headers(init?.headers);
-    expect(headers.get("authorization")).toBe("Bearer fixture-token");
-    expect(headers.has("Idempotency-Key")).toBe(false);
-  });
-
-  it("prints a single schema-valid JSON page from positional UUID and spec flags", async () => {
+  it("fetches and prints one authenticated page with positional UUID and encoded filters", async () => {
     const code = await taskGroupRunsCommand(
       parseArgs([
         "task-group-runs",
@@ -137,12 +108,24 @@ describe("thin CLI task-group-runs adapter", () => {
     expect(code).toBe(0);
     expect(TaskGroupRunsResult.parse(JSON.parse(stdout))).toEqual(body);
     expect(stderr).toBe("");
+    expect(daemon.connectDaemonIfRunning).toHaveBeenCalledOnce();
     expect(fetch).toHaveBeenCalledOnce();
-    const query = new URL(String(fetch.mock.calls[0]![0])).searchParams;
-    expect(query.get("limit")).toBe("2");
-    expect(query.get("state")).toBe("queued");
-    expect(query.get("cursor")).toBe("opaque+/=&");
-    expect(query.get("expectedStoreId")).toBe(STORE);
+    const [target, init] = fetch.mock.calls[0]!;
+    const url = new URL(String(target));
+    expect(url.origin + url.pathname).toBe(
+      `http://task-group.invalid/v2/task-groups/${GROUP}/runs`,
+    );
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      limit: "2",
+      state: "queued",
+      cursor: "opaque+/=&",
+      expectedStoreId: STORE,
+    });
+    expect(init?.method).toBe("GET");
+    expect(init?.body).toBeUndefined();
+    const headers = new Headers(init?.headers);
+    expect(headers.get("authorization")).toBe("Bearer fixture-token");
+    expect(headers.has("Idempotency-Key")).toBe(false);
   });
 
   it.each([
@@ -192,9 +175,9 @@ describe("thin CLI task-group-runs adapter", () => {
       fetch.mockResolvedValue(
         Response.json(
           {
-            code: "task_group_runs_unavailable",
+            code: "group_read_refused",
             message: "unsupported backend",
-            retryable: false,
+            retryable: status === 503,
             requiredActions: ["use a supporting daemon"],
             fieldErrors: {},
             evidenceRefs: [],
@@ -204,8 +187,10 @@ describe("thin CLI task-group-runs adapter", () => {
         ),
       );
       await expect(taskGroupRunsQuery({ taskGroupId: GROUP })).rejects.toMatchObject({
-        code: "task_group_runs_unavailable",
-        retryable: false,
+        code: "group_read_refused",
+        message: "unsupported backend",
+        retryable: status === 503,
+        requiredActions: ["use a supporting daemon"],
       });
       expect(fetch).toHaveBeenCalledOnce();
     },
@@ -251,11 +236,11 @@ describe("thin CLI task-group-runs adapter", () => {
     fetch.mockResolvedValue(Response.json(reply));
     await expect(
       taskGroupRunsQuery({ taskGroupId: GROUP, expectedStoreId: STORE }),
-    ).rejects.toMatchObject({ code: expect.any(String) });
+    ).rejects.toMatchObject({ code: "invalid_service_response", retryable: false });
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("routes MCP through the same one-page CLI query with the host signal", async () => {
+  it("returns the same single page to the MCP caller", async () => {
     const host = new AbortController();
     expect(
       await mcpSurfaceRunner()(
@@ -267,35 +252,43 @@ describe("thin CLI task-group-runs adapter", () => {
     expect(fetch.mock.calls[0]![1]?.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it("aborts before discovery and forwards cancellation to only the pending HTTP read", async () => {
-    const stopped = new AbortController();
-    stopped.abort();
-    await expect(
-      taskGroupRunsQuery({ taskGroupId: GROUP }, false, stopped.signal),
-    ).rejects.toBeDefined();
-    expect(daemon.connectDaemonIfRunning).not.toHaveBeenCalled();
-    const host = new AbortController();
-    let enter!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      enter = resolve;
-    });
-    fetch.mockImplementation(
-      (_url, init) =>
-        new Promise((_resolve, reject) => {
-          init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), {
-            once: true,
-          });
-          enter();
-        }),
-    );
-    const pending = taskGroupRunsQuery({ taskGroupId: GROUP }, false, host.signal);
-    const rejected = expect(pending).rejects.toBeDefined();
-    await entered;
-    host.abort();
-    await rejected;
-    expect(fetch.mock.calls[0]![1]?.signal?.aborted).toBe(true);
-    expect(fetch).toHaveBeenCalledOnce();
-  });
+  it.each(["query", "MCP"])(
+    "forwards %s cancellation before discovery and during the HTTP read",
+    async (entry) => {
+      const read = (signal: AbortSignal) =>
+        entry === "query"
+          ? taskGroupRunsQuery({ taskGroupId: GROUP }, false, signal)
+          : mcpSurfaceRunner()({ mode: "__task_group_runs", taskGroupId: GROUP }, { signal });
+      const reason = new Error("host cancelled the group read");
+      await expect(read(AbortSignal.abort(reason))).rejects.toBe(reason);
+      expect(daemon.connectDaemonIfRunning).not.toHaveBeenCalled();
+
+      const host = new AbortController();
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      let finish!: () => void;
+      fetch.mockImplementation(
+        (_url, init) =>
+          new Promise((resolve, reject) => {
+            const signal = init!.signal!;
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            finish = () => resolve(Response.json(body));
+            enter();
+          }),
+      );
+      const pending = read(host.signal);
+      await entered;
+      host.abort(reason);
+      // Finish even a broken forwarding path without waiting for its timeout.
+      const aborted = fetch.mock.calls[0]![1]?.signal?.aborted;
+      finish();
+      await expect(pending).rejects.toBe(reason);
+      expect(aborted).toBe(true);
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
 
   it("keeps the collection read outside Delegate authority", async () => {
     await expect(taskGroupRunsQuery({ taskGroupId: GROUP }, true)).rejects.toMatchObject({
@@ -314,9 +307,13 @@ describe("thin CLI task-group-runs adapter", () => {
     const commands = CLI_COMMANDS.filter((entry) => entry.id === "task-group-runs");
     expect(commands).toHaveLength(1);
     expect(commands[0]).toMatchObject({ mutability: "read" });
-    expect(commands[0]!.flags).toEqual(
-      expect.arrayContaining(["limit", "state", "cursor", "expected-store-id", "json"]),
-    );
+    expect([...commands[0]!.flags].sort()).toEqual([
+      "cursor",
+      "expected-store-id",
+      "json",
+      "limit",
+      "state",
+    ]);
     expect(commandPositionalError("task-group-runs", [GROUP])).toBeNull();
     expect(commandPositionalError("task-group-runs", [])).not.toBeNull();
     expect(commandPositionalError("task-group-runs", [GROUP, OTHER])).not.toBeNull();
@@ -456,11 +453,14 @@ describe("daemon-owned group projection over real SQLite and shared observations
       ),
     );
     const page = await f.source.taskGroupRuns(f.input());
+    for (const member of page.members)
+      expect(Object.keys(member.observation).sort()).toEqual([
+        "pending",
+        "problem",
+        "status",
+        "token",
+      ]);
     expect(TaskGroupRunsResult.parse(page)).toEqual(page);
-    expect(page.members.map((member) => Object.keys(member.observation))).toEqual([
-      ["status", "pending", "token", "problem"],
-      ["status", "pending", "token", "problem"],
-    ]);
     expect(page.members.map((member) => member.observation.pending)).toEqual([true, true]);
     const ids = page.members.map((member) => member.jobId);
     const marked = await f.source.runObservations(ids, undefined, { includeBlocking: true });
@@ -539,13 +539,16 @@ describe("daemon-owned group projection over real SQLite and shared observations
     await expect(
       f.source.taskGroupRuns(f.input({ expectedStoreId: "foreign-nonempty-store" })),
     ).rejects.toMatchObject({
-      code: expect.stringMatching(/store.*mismatch|mismatch.*store/),
+      code: "store_mismatch",
       status: 409,
+      retryable: false,
     });
     expect(page).not.toHaveBeenCalled();
     f.changeStore();
     await expect(f.source.taskGroupRuns(f.input())).rejects.toMatchObject({
-      code: expect.any(String),
+      code: "task_group_runs_unavailable",
+      status: 503,
+      retryable: false,
     });
     expect(page).not.toHaveBeenCalled();
   });
@@ -613,7 +616,9 @@ describe("daemon-owned group projection over real SQLite and shared observations
           f.store.prepare("UPDATE command SET created_at='' WHERE id='job-first'").run(),
         );
       await expect(f.source.taskGroupRuns(f.input())).rejects.toMatchObject({
-        code: expect.any(String),
+        code: kind === "oversized" ? "task_group_member_too_large" : "invalid_service_response",
+        status: 500,
+        retryable: false,
       });
       expect(f.store.prepare("SELECT id FROM command WHERE id='job-first'").get()).toMatchObject({
         id: "job-first",
@@ -632,7 +637,7 @@ describe("daemon-owned group projection over real SQLite and shared observations
     expect(decodeTaskGroupCursor(first.nextCursor!).last).toEqual({ id: "job-z", createdAt: TIME });
     await expect(
       f.source.taskGroupRuns(f.input({ cursor: first.nextCursor! })),
-    ).rejects.toMatchObject({ code: expect.any(String) });
+    ).rejects.toMatchObject({ code: "task_group_member_too_large", status: 500, retryable: false });
   });
 
   it.each(["group", "state", "store", "view", "extra"] as const)(
@@ -659,7 +664,14 @@ describe("daemon-owned group projection over real SQLite and shared observations
       const encoded = Buffer.from(JSON.stringify(changed)).toString("base64url");
       const prepare = vi.spyOn(f.store, "prepare");
       await expect(f.source.taskGroupRuns(f.input({ cursor: encoded }))).rejects.toMatchObject({
-        code: expect.any(String),
+        code:
+          field === "extra"
+            ? "invalid_task_group_cursor"
+            : field === "store"
+              ? "store_mismatch"
+              : "stale_cursor",
+        status: field === "extra" ? 400 : 409,
+        retryable: false,
       });
       expect(
         prepare.mock.calls.map(([sql]) => sql).filter((sql) => /\bFROM\s+command\b/i.test(sql)),

@@ -20,12 +20,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  CONTINUITY_IDENTITY_MISMATCH_CODE,
-  type HarnessAdapter,
-  type HarnessContinuityCapability,
-} from "@claudexor/core";
+import { CONTINUITY_IDENTITY_MISMATCH_CODE, type HarnessAdapter } from "@claudexor/core";
 import { ArtifactStore } from "@claudexor/artifact-store";
+import { readRunEvents } from "@claudexor/event-log";
+import { movableStore } from "./continuation-chain.test-support.js";
 import {
   ConformanceReport,
   ControlRunStartRequest,
@@ -87,28 +85,6 @@ function gitRepo(): string {
   return root;
 }
 
-/** A movable fake store: sessions live under `<locator>/sessions/<sid>.jsonl`. */
-function fileStoreContinuity(): HarnessContinuityCapability {
-  const fileFor = (env: Record<string, string | null | undefined>, sid: string) =>
-    join(String(env["CLAUDEXOR_PROFILE_LOCATOR"] ?? "/nowhere"), "sessions", `${sid}.jsonl`);
-  return {
-    async locate(ref, env) {
-      const file = fileFor(env, ref.nativeSessionId);
-      return existsSync(file)
-        ? { found: true, file, mtimeMs: Date.now(), sidecars: [] }
-        : { found: false };
-    },
-    async move(located, _fromEnv, toEnv) {
-      const sid = located.nativeSessionId ?? "?";
-      const target = fileFor(toEnv, sid);
-      execFileSync("mkdir", ["-p", join(target, "..")]);
-      writeFileSync(target, readFileSync(located.file));
-      rmSync(located.file);
-      return { ok: true, resumeRef: { nativeSessionId: sid } };
-    },
-  };
-}
-
 function seedSession(store: string, sid: string): void {
   execFileSync("mkdir", ["-p", join(store, "sessions")]);
   writeFileSync(join(store, "sessions", `${sid}.jsonl`), `{"sid":"${sid}"}\n`);
@@ -158,7 +134,7 @@ function fixture(profiles: string[], script: Script): Fixture {
   const phase = { current: "predecessor" as Spawn["phase"] };
   const adapter: HarnessAdapter = {
     id: "fake",
-    continuity: fileStoreContinuity(),
+    continuity: movableStore(),
     async discover() {
       return HarnessManifest.parse({
         id: "fake",
@@ -483,8 +459,26 @@ describe("continueFrom successor: first try", () => {
           .get(draft.draft.draftId)!;
         expect(accepted[1]!.jobId).toBe(projection.successorJobId);
         expect(accepted[1]!.input.continueFrom).toBe(accepted[0]!.result!.runId);
-        const spawn = f.spawns.find((s) => s.phase === "successor")!;
+        const successor = accepted[1]!.result!;
+        const successors = f.spawns.filter((s) => s.phase === "successor");
+        expect(successors).toHaveLength(1);
+        const spawn = successors[0]!;
         expect(spawn.resume).toBe(carrier === "auto" ? "sid-A" : null);
+        expect(spawn.prompt).toContain("Also verify the previous work");
+        const receipts = readRunEvents(join(successor.runDir, "events.jsonl"))
+          .events.filter((e) => e.type === "run.continuity")
+          .map((e) => e.payload["receipt"]);
+        expect(receipts).toMatchObject([
+          {
+            carrier: carrier === "auto" ? "native" : "packet",
+            from: { runId: accepted[0]!.result!.runId },
+            tryIndex: 0,
+          },
+        ]);
+        if (carrier === "packet") {
+          expect(spawn.prompt).toContain(WORK_ORDER);
+          expect(spawn.prompt).toContain("# Evidence index of the previous work");
+        }
         if (mode === "agent") {
           expect(spawn.prompt).toContain("different working tree");
           expect(spawn.prompt).toContain(join(accepted[0]!.result!.runDir, "final/patch.diff"));
@@ -581,6 +575,8 @@ describe("continueFrom successor: first try", () => {
         holderProfileId: target,
         file: join(f.stores[target]!, "sessions", "sid-A.jsonl"),
       });
+      if (target === "a") expect(succ.receipts[0]).not.toHaveProperty("sourceRetirement");
+      else expect(succ.receipts[0]).toMatchObject({ sourceRetirement: "retired" });
       expect(existsSync(join(f.stores.a!, "sessions", "sid-A.jsonl"))).toBe(target === "a");
       for (const path of foreignFiles) expect(readFileSync(path, "utf8")).toBe("foreign history\n");
     },
@@ -735,18 +731,37 @@ describe("continueFrom successor: first try", () => {
       }
       yield* finishing(ctx.emit, ctx.cwd, "sid-A");
     });
+    let successorDir = "";
+    const retired: Array<{ file: string; holder: ReturnType<typeof readSessionCapsule> }> = [];
+    f.adapter.continuity = movableStore((file) => {
+      retired.push({ file, holder: readSessionCapsule(join(successorDir, "attempts", "a01")) });
+      rmSync(file);
+    });
     const { pred, succ } = await chain(f, {
       predecessor: { credentialProfileId: "a" },
-      successor: { credentialProfileId: "b" },
+      successor: {
+        credentialProfileId: "b",
+        onRunStart: ({ runDir }) => {
+          successorDir = runDir;
+        },
+      },
     });
     expect(pred.resumable).toMatchObject({ cause: "pinned_limit" });
     const first = f.spawns.find((s) => s.phase === "successor")!;
     expect([first.profile, first.resume]).toEqual(["b", "sid-A"]);
-    expect(existsSync(join(f.stores["b"]!, "sessions", "sid-A.jsonl"))).toBe(true);
+    const target = join(f.stores["b"]!, "sessions", "sid-A.jsonl");
+    expect(retired).toMatchObject([
+      {
+        file: join(f.stores["a"]!, "sessions", "sid-A.jsonl"),
+        holder: { holderProfileId: "b", nativeSessionId: "sid-A", file: target },
+      },
+    ]);
+    expect(readFileSync(target, "utf8")).toBe('{"sid":"sid-A"}\n');
     expect(existsSync(join(f.stores["a"]!, "sessions", "sid-A.jsonl"))).toBe(false);
     expect(succ.receipts[0]).toMatchObject({
       tryIndex: 0,
       carrier: "native_moved",
+      sourceRetirement: "retired",
       from: { runId: pred.result.runId, profileId: "a" },
       to: { profileId: "b" },
     });
@@ -1067,7 +1082,7 @@ describe("continueFrom through an unadopted head", () => {
         continuation: next,
       });
       if (!sameRoot) {
-        expect(summaryFingerprint(records[1]!)).not.toBe(fingerprint);
+        expect(summaryFingerprint(records[1]!, fingerprint).value).not.toBe(fingerprint.value);
         expect(continuationSummary(records[1]!).resumable?.workspace.kind).not.toBe(
           "retained_envelope",
         );

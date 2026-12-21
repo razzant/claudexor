@@ -7,19 +7,11 @@ import {
 
 describe("exact auth readiness contracts", () => {
   it("accepts only a typed exact auth request and source", () => {
-    expect(
-      ControlAuthReadinessRefreshRequest.parse({
-        authRequest: "subscription",
-        source: "native_session",
-      }),
-    ).toEqual({ authRequest: "subscription", source: "native_session" });
-    expect(() =>
-      ControlAuthReadinessRefreshRequest.parse({
-        authRequest: "subscription",
-        source: "native_session",
-        fresh: true,
-      }),
-    ).toThrow();
+    const request = { authRequest: "subscription", source: "native_session" };
+    expect(ControlAuthReadinessRefreshRequest.parse(request)).toEqual(request);
+    for (const change of [{ fresh: true }, { authRequest: "invalid" }, { source: "invalid" }]) {
+      expect(() => ControlAuthReadinessRefreshRequest.parse({ ...request, ...change })).toThrow();
+    }
   });
 
   it("requires the returned readiness evidence to match the requested source", () => {
@@ -54,7 +46,7 @@ describe("exact auth readiness contracts", () => {
 
 describe("native-login setup boundary", () => {
   it("admits only exact-subscription login for managed native harnesses", () => {
-    for (const harness of ["codex", "claude", "cursor"] as const) {
+    for (const harness of ["codex", "claude"] as const) {
       expect(
         ControlSetupJobCreateRequest.parse({
           harness,
@@ -91,12 +83,11 @@ describe("native-login setup boundary", () => {
     }
 
     for (const request of [
+      { harness: "codex", action: "login", authRequest: "auto" },
+      { harness: "codex", action: "login", authRequest: "api_key" },
       { harness: "opencode", action: "login", authRequest: "subscription" },
-      { harness: "raw-api", action: "login", authRequest: "subscription" },
       { harness: "codex", action: "doctor", authRequest: "subscription" },
-      { harness: "codex", action: "install", authRequest: "subscription" },
       { harness: "codex", action: "store_key", authRequest: "subscription" },
-      { harness: "codex", action: "login" },
     ]) {
       expect(() => ControlSetupJobCreateRequest.parse(request)).toThrow();
     }

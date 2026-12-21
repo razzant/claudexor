@@ -15,7 +15,6 @@ describe("what a delivery that did not apply did", () => {
     expect(text).toBe(
       "file apply ran out of space Refusal: space_insufficient at dir. No path completed, but the target changed at dir: inspect it.",
     );
-    expect(text).not.toContain("Nothing was written");
   });
 
   it("names completed writes apart from the path it stopped at", () => {

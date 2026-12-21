@@ -13,12 +13,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { scopeFacts, cleanupAfterChildren } from "../test-support/process-scope.js";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import type { RunEvent } from "@claudexor/schema";
 import { scopeMarkerOf } from "@claudexor/workspace";
@@ -27,8 +27,9 @@ import { openRunScopeCustody } from "./runScope.js";
 import {
   gitFilterCommand,
   shellQuote,
-  endIdentified,
-  startOf,
+  publishedPid,
+  identify,
+  stateOf,
   until,
   type Identity,
 } from "../../core/src/test-support/process-fixtures.js";
@@ -36,15 +37,7 @@ import {
 const posix = process.platform !== "win32";
 const roots: string[] = [];
 const own: Identity[] = [];
-/** End this test's own processes by measured identity (`endIdentified`). */
-const endOwn = (): Promise<void> => endIdentified(own);
-afterEach(async () => {
-  await endOwn();
-  delete process.env.GIT_CONFIG_COUNT;
-});
-afterAll(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-}, 0);
+cleanupAfterChildren(roots, own);
 
 const GIT_ENV = {
   ...process.env,
@@ -86,9 +79,13 @@ function world() {
   const survivorFile = join(root, "survivor");
   const spawnSurvivor = join(root, "survivor.cjs");
   // The PID file is published whole (rename), never read half-written.
+  const survivor =
+    "const fs=require('node:fs'); setInterval(()=>{if(!fs.existsSync(process.argv[1]))process.exit(0)},250);setTimeout(()=>process.exit(0),180000).unref();";
   writeFileSync(
     spawnSurvivor,
-    `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','ignore',2]});const f=require('node:fs');f.writeFileSync(${JSON.stringify(`${survivorFile}.tmp`)},String(c.pid));f.renameSync(${JSON.stringify(`${survivorFile}.tmp`)},${JSON.stringify(survivorFile)});c.unref();`,
+    `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(survivor)},${JSON.stringify(root)}],{detached:true,stdio:['ignore','ignore',2]});
+    const f=require('node:fs'),file=${JSON.stringify(survivorFile)};
+    f.writeFileSync(file+'.tmp',String(c.pid));f.renameSync(file+'.tmp',file);c.unref();`,
   );
   const holder = join(root, "hold.cjs");
   const holding = join(root, "holding");
@@ -99,11 +96,11 @@ function world() {
     `#!/bin/sh\nif [ -e ${shellQuote(hold)} ] && [ ! -e ${shellQuote(survivorFile)} ]; then ${shellQuote(process.execPath)} ${shellQuote(spawnSurvivor)}; exec ${shellQuote(process.execPath)} ${shellQuote(holder)} ${shellQuote(root)} ${shellQuote(holding)}; fi\nexec cat\n`,
     { mode: 0o755 },
   );
-  process.env.GIT_CONFIG_COUNT = "2";
-  process.env.GIT_CONFIG_KEY_0 = "filter.held.clean";
-  process.env.GIT_CONFIG_VALUE_0 = gitFilterCommand(program);
-  process.env.GIT_CONFIG_KEY_1 = "filter.held.smudge";
-  process.env.GIT_CONFIG_VALUE_1 = "cat";
+  vi.stubEnv("GIT_CONFIG_COUNT", "2");
+  vi.stubEnv("GIT_CONFIG_KEY_0", "filter.held.clean");
+  vi.stubEnv("GIT_CONFIG_VALUE_0", gitFilterCommand(program));
+  vi.stubEnv("GIT_CONFIG_KEY_1", "filter.held.smudge");
+  vi.stubEnv("GIT_CONFIG_VALUE_1", "cat");
   return {
     repo,
     hold: () => writeFileSync(hold, ""),
@@ -112,13 +109,10 @@ function world() {
     /** The survivor, joined to this test's custody by its measured start. */
     survivor: async () => {
       await until("the survivor to report", () => existsSync(survivorFile));
-      const pid = Number(readFileSync(survivorFile, "utf8"));
-      let start: string | "gone" | null = null;
-      await until("the survivor's start time", () => (start = startOf(pid)) !== null);
-      if (start === "gone") throw new Error(`survivor ${pid} ended before it was identified`);
-      const entry = { pid, start: start as unknown as string };
-      own.push(entry);
-      return entry;
+      const pid = publishedPid(readFileSync(survivorFile, "utf8"), survivorFile);
+      const [entry] = await identify([pid]);
+      own.push(entry!);
+      return entry!;
     },
   };
 }
@@ -154,19 +148,33 @@ async function stoppedWhileHeld(extra: Partial<RunInput>) {
   const w = world();
   w.hold();
   const stop = new AbortController();
-  const run = orchestrator().run(request(w.repo, stop.signal, extra));
+  let held: string[] = [];
+  const atTerminal: Array<Array<[string, boolean]>> = [];
+  const run = orchestrator().run(
+    request(w.repo, stop.signal, {
+      ...extra,
+      onEventPersist(event) {
+        if (event.type === "harness.completed")
+          held = (event.payload["held"] as string[] | undefined) ?? [];
+        if (event.type === "run.failed" || event.type === "run.completed")
+          atTerminal.push(held.map((path) => [path, existsSync(path)]));
+      },
+    }),
+  );
   const survivor = await w.survivor();
   await w.holding();
   stop.abort();
   const result = await run;
-  return { result, survivor };
+  expect(stateOf(survivor)).toBe("ended");
+  expect(scopeFacts(w.repo, result.runDir).ended.map((m) => m.pid)).toContain(survivor.pid);
+  return { result, atTerminal };
 }
 
 describe.runIf(posix)(
   "an unconfirmed preparation stop is disclosed on every strategy (#694 r12)",
   () => {
     it("race (isolated): the candidate's completion and the terminal disclose it; the barrier ends the survivor and releases the held base", async () => {
-      const { result, survivor } = await stoppedWhileHeld({ inPlace: false });
+      const { result, atTerminal } = await stoppedWhileHeld({ inPlace: false });
       expect(result.lifecycle).toBe("cancelled");
       const completion = events(result).find((event) => event.type === "harness.completed");
       expect(completion?.payload).toMatchObject({
@@ -176,9 +184,7 @@ describe.runIf(posix)(
         held: [expect.stringContaining("workspaces")],
       });
       const base = (completion?.payload["held"] as string[])[0]!;
-      // The run's scope settled at its barrier: its marked survivor was ended by
-      // identity, and the base held for it was then released before the terminal.
-      expect(startOf(survivor.pid)).not.toBe(survivor.start);
+      expect(atTerminal).toEqual([[[base, false]]]);
       expect(existsSync(base)).toBe(false);
       expect(terminalOf(result)?.payload).toMatchObject({
         lifecycle: "cancelled",
@@ -217,8 +223,13 @@ describe.runIf(posix)(
       );
       // (Its unknown fake cost under a finite cap decides the verdict; only the stop matters.)
       expect(result.lifecycle).not.toBe("cancelled");
-      expect(events(result).some((event) => event.type === "harness.started")).toBe(true);
-      const terminal = terminalOf(result)?.payload ?? {};
+      const all = events(result);
+      expect(all.some((event) => event.type === "harness.started")).toBe(true);
+      expect(
+        all.some((event) => event.type === "harness.event" && event.payload["type"] === "usage"),
+      ).toBe(true);
+      const terminal = terminalOf(result)?.payload;
+      expect(terminal).toBeDefined();
       expect(terminal).not.toHaveProperty("termination_unconfirmed");
       expect(terminal).not.toHaveProperty("held");
       expect(readdirSync(w.repo)).toContain("x.held");

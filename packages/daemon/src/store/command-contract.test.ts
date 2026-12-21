@@ -3,33 +3,27 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DurableJournal } from "./test-support/fixtures/legacy/journal/index.js";
 import { ControlRunStartRequest as PreGroupRunStartRequest } from "./test-support/fixtures/legacy/schema/control.js";
-import { ControlRunStartRequest, RunEvent, type CommandListQuery } from "@claudexor/schema";
+import { ControlRunStartRequest, type CommandListQuery } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
-import { BlobFiles, deleteUnownedInlineInTx } from "./blob-files.js";
+import { BlobFiles } from "./blob-files.js";
 import { SqlCommandStore } from "./commands.js";
-import { applyCommandPruneInTx, SqlCommandPruner } from "./command-prune.js";
+import { SqlCommandPruner } from "./command-prune.js";
 import { SqlCommandQueries, MODEL_RETAINS_RESOURCE_SQL } from "./command-queries.js";
 import { SqlEventLedger } from "./event-store.js";
-import { applyInteractionInTx, SqlInteractionStore } from "./interactions.js";
-import { applyDecisionInTx, SqlOperatorDecisionStore } from "./operator-decisions.js";
+import { SqlInteractionStore } from "./interactions.js";
+import { SqlOperatorDecisionStore } from "./operator-decisions.js";
 import { Obligations } from "./obligations.js";
 import { createPartition, currentGeneration } from "./partitions.js";
 import { EngineStore } from "./store.js";
 import { SqlTerminalFiles } from "./terminal-files.js";
 import { legacyOracle } from "./test-support/legacy-oracle.js";
-import {
-  applyCommandInTx,
-  commandRow,
-  maintenanceCommandSummary,
-  prepareCommandRow,
-  type CommandRow,
-} from "./command-rows.js";
+import { observeReads } from "./test-support/observed-reads.js";
+import { tickStore } from "./test-support/resource-fixture.js";
+import { ImportContext } from "./import-context.js";
+import { prepareImportRecords } from "./import-records.js";
 import { readLogicalFixture } from "./test-support/fixture-loader.js";
-import { bindIdempotencyInTx } from "./idempotency.js";
-import { insertEventInTx, restoreEventSequenceInTx } from "./retention.js";
-import { applyTerminalInTx, storedTerminal } from "./run-events.js";
-import { parseDecisionMutation } from "../operator-decisions.js";
-import type { JobRecord } from "../job-record.js";
+import { restoreEventSequenceInTx } from "./retention.js";
+import { storedTerminal } from "./run-events.js";
 import { DaemonServer } from "../server.js";
 import type { CommandBackend } from "../command-authority.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
@@ -48,17 +42,17 @@ afterEachClosed(async () => {
 });
 const wire = (value: unknown) => JSON.parse(JSON.stringify(value));
 
-async function fixture() {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-sql-command-")));
-  removals.push(() => rmSync(root, { recursive: true, force: true }));
+async function openSql(root: string, initial: boolean) {
   const store = await EngineStore.open({
     daemonDir: join(root, "daemon"),
     workerEntry: resolve(import.meta.dirname, "../../dist/store/flusher-worker.js"),
     flusherHooks: { manualTick: true },
-    now: () => new Date(TIME),
+    ...(initial ? { now: () => new Date(TIME) } : {}),
   });
   cleanup.push(() => store.close());
-  const generation = store.transaction(() => createPartition(store, "global"));
+  const generation = initial
+    ? store.transaction(() => createPartition(store, "global"))
+    : currentGeneration(store, "global")!;
   const blobs = new BlobFiles(store),
     obligations = new Obligations(store);
   const terminalFiles = new SqlTerminalFiles(store, obligations),
@@ -71,23 +65,26 @@ async function fixture() {
   });
   const queries = new SqlCommandQueries(store, blobs);
   const events = new SqlEventLedger(store, blobs, generation);
-  const journal = new DurableJournal({ rootDir: join(root, "legacy"), partition: "global" });
-  cleanup.push(() => journal.close());
-  const legacy = new legacyOracle.daemonCommandStore.CommandStore(journal, () => new Date(TIME));
   return {
-    root,
     store,
     blobs,
+    generation,
     obligations,
     terminalFiles,
     pruner,
     commands,
     queries,
     events,
-    journal,
-    legacy,
-    generation,
   };
+}
+async function fixture() {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-sql-command-")));
+  removals.push(() => rmSync(root, { recursive: true, force: true }));
+  const sql = await openSql(root, true);
+  const journal = new DurableJournal({ rootDir: join(root, "legacy"), partition: "global" });
+  cleanup.push(() => journal.close());
+  const legacy = new legacyOracle.daemonCommandStore.CommandStore(journal, () => new Date(TIME));
+  return { ...sql, root, journal, legacy };
 }
 const request = (id: string, params: unknown = { mode: "ask", prompt: "hello" }) => ({
   id,
@@ -97,7 +94,21 @@ const request = (id: string, params: unknown = { mode: "ask", prompt: "hello" })
 });
 
 describe("SQL command authority", () => {
-  it("refuses raw socket thread/Delegate group admission before SQL acceptance, keeping ordinary grouped launches usable", async () => {
+  it("persists the command kind at accept from id prefix and params", async () => {
+    const f = await fixture();
+    for (const [id, params, kind] of [
+      ["account-reset-1", {}, "account_reset"],
+      ["delivery-1", {}, "delivery"],
+      ["cmd-1", { kind: "model", request: {} }, "model"],
+      ["cmd-2", { kind: "harness_maintenance", harness: "codex" }, "maintenance"],
+      ["cmd-3", { prompt: "hi" }, "product"],
+    ] as const) {
+      f.commands.accept(request(id, params));
+      expect(f.store.prepare("SELECT kind FROM command WHERE id=?").get(id), id).toEqual({ kind });
+    }
+  });
+
+  it("refuses RPC thread/Delegate group admission before SQL acceptance, keeping ordinary grouped launches usable", async () => {
     const f = await fixture();
     const backend: CommandBackend = {
       current: () => f.commands,
@@ -123,6 +134,7 @@ describe("SQL command authority", () => {
       [{ threadId: "thread" }, "run.create"],
       [{ delegatedFromRunId: "parent" }, "delegated-run"],
       [{}, "delegated-run"],
+      [{ delegatedFromRunId: "parent" }, "run.create"],
     ] as const) {
       await expect(
         server.dispatch("claudexor.enqueue", {
@@ -155,7 +167,8 @@ describe("SQL command authority", () => {
 
   it("commits queued group membership before ACK and keeps it through reopen, keyed replay and binding", async () => {
     const f = await fixture();
-    const taskGroupId = "11111111-1111-4111-8111-111111111111";
+    const taskGroupId = "AAAAAAAA-1111-4111-8111-111111111111";
+    const canonical = "aaaaaaaa-1111-4111-8111-111111111111";
     const otherGroup = "22222222-2222-4222-8222-222222222222";
     const parsedParams = ControlRunStartRequest.parse({ prompt: "work", taskGroupId });
     const input = request("group-job", parsedParams);
@@ -165,7 +178,7 @@ describe("SQL command authority", () => {
     const membership = (store: EngineStore) =>
       store
         .prepare(
-          "SELECT id,run_id,state,json_extract(CAST(summary AS TEXT),'$.params.taskGroupId') AS group_id FROM command WHERE id='group-job'",
+          "SELECT id,run_id,state,task_group_id,json_extract(CAST(summary AS TEXT),'$.params.taskGroupId') AS group_id FROM command WHERE id='group-job'",
         )
         .get();
     expect(membership(f.store)).toEqual({
@@ -173,30 +186,19 @@ describe("SQL command authority", () => {
       run_id: null,
       state: "queued",
       group_id: taskGroupId,
+      task_group_id: canonical,
     });
     const identity = f.store.storeId;
     expect(identity).toMatch(/^[0-9a-f-]{36}$/);
     await f.store.close(); // Discard the ACK and reopen the actual private database.
-    const store = await EngineStore.open({
-      daemonDir: join(f.root, "daemon"),
-      workerEntry: resolve(import.meta.dirname, "../../dist/store/flusher-worker.js"),
-      flusherHooks: { manualTick: true },
-    });
-    cleanup.push(() => store.close());
-    const blobs = new BlobFiles(store),
-      obligations = new Obligations(store);
-    const commands = new SqlCommandStore(store, blobs, currentGeneration(store, "global")!, {
-      isLive: () => true,
-      obligations,
-      terminalFiles: new SqlTerminalFiles(store, obligations),
-      pruner: new SqlCommandPruner(store, blobs),
-    });
+    const { store, commands } = await openSql(f.root, false);
     expect(store.storeId).toBe(identity);
     expect(membership(store)).toEqual({
       id: "group-job",
       run_id: null,
       state: "queued",
       group_id: taskGroupId,
+      task_group_id: canonical,
     });
     const replay = () => commands.accept({ ...input, id: "must-never-start" });
     expect(replay()).toEqual({ record: accepted.record, reused: true });
@@ -208,6 +210,7 @@ describe("SQL command authority", () => {
     commands.update("group-job", {
       state: "running",
       runId: "actual-run",
+      runDir: "/runs/upper",
       params: { taskGroupId: otherGroup },
     });
     expect(membership(store)).toEqual({
@@ -215,6 +218,7 @@ describe("SQL command authority", () => {
       run_id: "actual-run",
       state: "running",
       group_id: taskGroupId,
+      task_group_id: canonical,
     });
     expect(replay()).toMatchObject({
       reused: true,
@@ -290,20 +294,6 @@ describe("SQL command authority", () => {
     },
   );
 
-  it("accept stores canonical membership beside the caller's spelling, and updates keep it", async () => {
-    const f = await fixture();
-    const spelled = "AAAAAAAA-1111-4111-8111-111111111111";
-    f.commands.accept(request("upper", { mode: "ask", prompt: "hello", taskGroupId: spelled }));
-    const membership = () =>
-      f.store
-        .prepare(
-          "SELECT json_extract(CAST(summary AS TEXT),'$.params.taskGroupId') AS spelled, task_group_id FROM command",
-        )
-        .get();
-    expect(membership()).toEqual({ spelled, task_group_id: spelled.toLowerCase() });
-    f.commands.update("upper", { state: "running", runId: "run-upper", runDir: "/runs/upper" });
-    expect(membership()).toEqual({ spelled, task_group_id: spelled.toLowerCase() });
-  });
   it("pure import reducers reproduce the frozen logical fixture without runtime mutations", async () => {
     const f = await fixture();
     const source = readLogicalFixture(
@@ -319,76 +309,10 @@ describe("SQL command authority", () => {
     const oldInteractions = new legacyOracle.daemonInteractions.InteractionStore(f.journal);
     const oldDecisions = new legacyOracle.daemonOperatorDecisions.OperatorDecisionStore(f.journal);
     const pid = f.generation.pid;
-    for (const entry of f.journal.records()) {
-      const payload = entry.payload as {
-        record?: JobRecord;
-        keyDigest?: string;
-        requestDigest?: string;
-        ids?: string[];
-        roots?: string[];
-      };
-      const prior = payload.record ? commandRow(f.store, payload.record.id, pid) : undefined;
-      const record =
-        payload.record && (entry.type === "command.accepted" || entry.type === "command.updated")
-          ? {
-              ...payload.record,
-              params: Object.hasOwn(payload.record, "params")
-                ? payload.record.params
-                : f.commands.get(payload.record.id)!.params,
-            }
-          : undefined;
-      const prepared = record
-        ? prepareCommandRow(
-            record,
-            { pid, live: true, operation: "legacy", clientId: null, previous: prior },
-            (bytes) => f.blobs.prepareBody(bytes),
-          )
-        : undefined;
-      f.store.transaction(() => {
-        const released: string[] = [];
-        if (prepared)
-          applyCommandInTx(
-            f.store,
-            prepared,
-            entry.type === "command.accepted" ? "accept" : "update",
-          );
-        if (prior?.result_sha && prior.result_sha !== prepared?.row.result_sha)
-          released.push(prior.result_sha);
-        if (entry.type === "command.accepted")
-          bindIdempotencyInTx(f.store, {
-            owner: "command",
-            pid,
-            keyDigest: payload.keyDigest!,
-            requestDigest: payload.requestDigest!,
-            targetId: payload.record!.id,
-            operation: "legacy",
-            createdAt: payload.record!.createdAt,
-          });
-        if (entry.type === "command.pruned") {
-          released.push(
-            ...applyCommandPruneInTx(
-              f.store,
-              payload
-                .ids!.map((id) => commandRow(f.store, id, pid))
-                .filter((row): row is CommandRow => row !== undefined),
-            ),
-          );
-          for (const root of payload.roots ?? [])
-            f.store.prepare("INSERT OR IGNORE INTO pruned_root(root) VALUES(?)").run(root);
-        }
-        if (entry.type === "interaction.requested" || entry.type === "interaction.resolved")
-          applyInteractionInTx(f.store, pid, entry.type, entry.payload);
-        if (entry.type === "operator.decision_recorded")
-          applyDecisionInTx(f.store, pid, parseDecisionMutation(entry.payload));
-        if (entry.type === "run.event") {
-          const event = RunEvent.parse(entry.payload);
-          if (["run.completed", "run.failed", "run.blocked"].includes(event.type))
-            applyTerminalInTx(f.store, pid, event);
-        }
-        released.push(...insertEventInTx(f.store, pid, entry).releasedDigests);
-        for (const digest of new Set(released)) deleteUnownedInlineInTx(f.store, digest);
-      });
-    }
+    // Use every record here. Folding first would lose the matched question pair.
+    const sql = new ImportContext(f.store.db, f.store.paths.blobs);
+    const apply = prepareImportRecords(sql, f.journal.records());
+    sql.transaction(() => apply(pid));
     f.store.transaction(() =>
       restoreEventSequenceInTx(f.store, pid, f.journal.currentSequence() + 1),
     );
@@ -466,38 +390,44 @@ describe("SQL command authority", () => {
         }),
       );
       expect(f.commands.get(id!)?.result).toBeUndefined();
-      f.commands.update(id!, { state: "succeeded", finishedAt: TIME, result: evidence });
+      f.commands.update(id!, {
+        state: "succeeded",
+        startedAt: id === "latest" ? "2026-10-10T02:03:05.000Z" : undefined,
+        finishedAt: "2026-10-10T02:03:06.000Z",
+        result: evidence,
+      });
     }
-    const expected = ["latest", "first"].map((id) =>
-      maintenanceCommandSummary(f.commands.get(id)!),
-    );
+    const expected = ["latest", "first"].map((id) => ({
+      id,
+      harness: "codex",
+      state: "succeeded",
+      createdAt: TIME,
+      startedAt: id === "latest" ? "2026-10-10T02:03:05.000Z" : undefined,
+      finishedAt: "2026-10-10T02:03:06.000Z",
+      evidence: {
+        phase: "settled",
+        target: { kind: "version", version: "2.0.0" },
+        mutation: "applied",
+      },
+    }));
     f.store.transaction(() =>
       f.store.prepare("UPDATE command SET live=0 WHERE id='archived'").run(),
     );
-    const read = vi.spyOn(f.blobs, "read"),
-      prepare = vi.spyOn(f.store, "prepare");
-    expect(f.queries.maintenanceForHarness("codex")).toEqual(expected);
-    expect(expected[0]?.evidence).toMatchObject({
-      phase: "settled",
-      target: { kind: "version", version: "2.0.0" },
-      mutation: "applied",
-    });
+    const read = vi.spyOn(f.blobs, "read");
+    const { result, reads } = observeReads(f.store, () => f.queries.maintenanceForHarness("codex"));
+    expect(result).toStrictEqual(expected);
     expect(f.queries.maintenanceForHarness("unknown")).toEqual([]);
     expect(read).not.toHaveBeenCalled();
-    const query = prepare.mock.calls.find(([sql]) =>
-      sql.includes("INDEXED BY command_maintenance_harness"),
-    )![0];
-    const plan = (
-      f.store.prepare(`EXPLAIN QUERY PLAN ${query}`).all("codex") as Array<{ detail: string }>
-    )
-      .map((row) => row.detail)
-      .join("\n");
+    expect(reads).toHaveLength(1);
+    const plan = reads[0]!.plan();
     expect(plan).toContain("command_maintenance_harness");
     expect(plan).not.toMatch(/SCAN command|TEMP B-TREE/);
-    expect(Buffer.byteLength(JSON.stringify(expected[0]))).toBeLessThan(600);
+    for (const row of result) expect(Buffer.byteLength(JSON.stringify(row))).toBeLessThan(600);
     expect(f.commands.get("latest")!.result).toEqual(evidence);
     f.commands.update("latest", { result: { phase: "invalid" } });
     expect(f.queries.maintenanceForHarness("codex")[0]?.evidence).toBeNull();
+    await tickStore(f.store);
+    expect(f.commands.get("first")?.result).toEqual(evidence);
   });
   it("preserves frozen digest/replay/immutable params and separates digest from body identity", async () => {
     const f = await fixture();
@@ -524,32 +454,23 @@ describe("SQL command authority", () => {
       )
       .get() as { params_sha: string; request_digest: string };
     expect(raw.params_sha).toMatch(/^[a-f0-9]{64}$/);
-    expect(raw.request_digest).not.toBe(raw.params_sha);
+    const accepted = f.journal.records()[0]!.payload as { requestDigest: string };
+    expect(raw.request_digest).toBe(accepted.requestDigest);
+    expect(raw.request_digest).not.toBe(`sha256:${raw.params_sha}`);
     expect(() => f.commands.find({ ...input, idempotencyParams: { prompt: "changed" } })).toThrow(
       expect.objectContaining({ code: "idempotency_conflict", status: 409 }),
     );
     expect(() => f.commands.accept({ ...input, idempotencyKey: "" })).toThrow(/1-256/);
     await f.store.close();
-    const store = await EngineStore.open({
-      daemonDir: join(f.root, "daemon"),
-      workerEntry: resolve(import.meta.dirname, "../../dist/store/flusher-worker.js"),
-      flusherHooks: { manualTick: true },
-    });
-    cleanup.push(() => store.close());
-    const blobs = new BlobFiles(store),
-      obligations = new Obligations(store);
-    const reopened = new SqlCommandStore(store, blobs, currentGeneration(store, "global")!, {
-      isLive: () => true,
-      obligations,
-      terminalFiles: new SqlTerminalFiles(store, obligations),
-      pruner: new SqlCommandPruner(store, blobs),
-    });
+    const { store, commands: reopened } = await openSql(f.root, false);
     expect(reopened.find(input)).toEqual(f.legacy.find(input));
     reopened.prune(["job"]);
     expect(
       reopened.accept({ ...input, id: "fresh-target", idempotencyParams: { prompt: "new" } }).record
         .id,
     ).toBe("fresh-target");
+    await tickStore(store);
+    expect(reopened.get("fresh-target")?.params).toEqual(input.params);
   });
 
   it("accept/update failures leave rows, body references, bindings, sequence and generations unchanged", async () => {
@@ -559,20 +480,27 @@ describe("SQL command authority", () => {
         "CREATE TRIGGER fail_event BEFORE INSERT ON event BEGIN SELECT RAISE(ABORT,'injected event failure'); END",
       ),
     );
-    const before = f.store.prepare("SELECT next_seq FROM partition").get();
+    const snapshot = () => ({
+      head: f.store.prepare("SELECT next_seq FROM partition").get(),
+      rows: ["command", "idempotency", "blob", "event"].map((table) =>
+        f.store.prepare(`SELECT * FROM ${table}`).all(),
+      ),
+    });
+    const published = vi.spyOn(f.store.owners, "noteChange");
+    const before = snapshot();
     const tagged = request("failed", {
       mode: "ask",
       prompt: "work",
       taskGroupId: "11111111-1111-4111-8111-111111111111",
     });
     expect(() => f.commands.accept(tagged)).toThrow(/injected event failure/);
-    for (const table of ["command", "idempotency", "blob", "event"])
-      expect(f.store.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
-    expect(f.store.prepare("SELECT next_seq FROM partition").get()).toEqual(before);
+    expect(snapshot()).toEqual(before);
+    expect(published).not.toHaveBeenCalled();
     f.store.transaction(() => f.store.exec("DROP TRIGGER fail_event"));
     f.commands.accept(tagged);
     const accepted = f.commands.get("failed");
-    const state = f.store.prepare("SELECT params_sha,result_sha FROM command").get();
+    const state = snapshot();
+    published.mockClear();
     f.store.transaction(() =>
       f.store.exec(
         "CREATE TRIGGER fail_update BEFORE UPDATE ON command BEGIN SELECT RAISE(ABORT,'update failure'); END",
@@ -582,7 +510,8 @@ describe("SQL command authority", () => {
       f.commands.update("failed", { state: "succeeded", result: { data: "x".repeat(100_000) } }),
     ).toThrow(/update failure/);
     expect(f.commands.get("failed")).toEqual(accepted);
-    expect(f.store.prepare("SELECT params_sha,result_sha FROM command").get()).toEqual(state);
+    expect(snapshot()).toEqual(state);
+    expect(published).not.toHaveBeenCalled();
   });
 
   it("matches every frozen addressed selector and public projection without collection body reads", async () => {
@@ -645,6 +574,12 @@ describe("SQL command authority", () => {
     expect(() => f.queries.select({} as CommandListQuery)).toThrow(
       expect.objectContaining({ code: "invalid_command_list_query" }),
     );
+    const page = () =>
+      f.queries
+        .publicList({ page: { limit: 2, state: null, cursor: null } })
+        .map((record) => record.id);
+    const ids = ["thread-b", "thread-a", "retry"];
+    expect(page()).toEqual(ids);
     // Newer archived generations must neither expand work nor appear in pages.
     f.store.transaction(() => {
       const insert = f.store.prepare(
@@ -653,15 +588,14 @@ describe("SQL command authority", () => {
       for (let i = 0; i < 10000; i++) insert.run(`old-${i}`);
     });
     reads.mockClear();
-    expect(f.queries.publicList({ page: { limit: 2, state: null, cursor: null } })).toHaveLength(3);
+    const observed = observeReads(f.store, page);
+    expect(observed.result).toEqual(ids);
     expect(reads).not.toHaveBeenCalled();
     expect(f.queries.count()).toBe(10006);
-    const pagePlan = f.store
-      .prepare(
-        "EXPLAIN QUERY PLAN SELECT summary FROM command WHERE live=1 AND kind='product' ORDER BY created_at DESC,id DESC LIMIT 3",
-      )
-      .all() as Array<{ detail: string }>;
-    expect(pagePlan.map((row) => row.detail).join("\n")).toContain("command_list");
+    expect(observed.reads).toHaveLength(1);
+    const plan = observed.reads[0]!.plan();
+    expect(plan).toMatch(/\bcommand_list\b/);
+    expect(plan).not.toContain("TEMP B-TREE");
     expect(f.queries.active()).toHaveLength(5);
   });
 
@@ -752,11 +686,15 @@ describe("SQL interaction and decision authority", () => {
     expect(interactions.resolve("run-one", "question", "answered")).toBe("resolved");
     expect(interactions.resolve("run-one", "question", "answered")).toBe("already_resolved");
     expect(interactions.status("run-two", "question")).toBe("pending");
-    const reopened = new SqlInteractionStore(f.store, f.events);
+    await f.store.close();
+    const { store, events } = await openSql(f.root, false);
+    const reopened = new SqlInteractionStore(store, events);
     expect(reopened.status("run-one", "question")).toBe("resolved");
+    expect(reopened.status("run-two", "question")).toBe("pending");
     reopened.recoverAfterStartup();
+    expect(reopened.status("run-one", "question")).toBe("resolved");
     expect(reopened.status("run-two", "question")).toBe("resolved");
-    expect(f.events.records(0, ["interaction.requested", "interaction.resolved"])).toEqual([]);
+    expect(events.records(0, ["interaction.requested", "interaction.resolved"])).toEqual([]);
   });
 
   it("atomically keeps latest operator decision and original bindings, matching frozen replay", async () => {

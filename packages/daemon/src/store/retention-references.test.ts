@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { sqlFixture } from "./test-support/sql-fixture.js";
 import { currentGeneration } from "./partitions.js";
 
@@ -23,27 +23,57 @@ it("pages command history even with no threads, admits writes between reads, and
       for (let n = 0; n < 305; n++)
         insert.run(`command-${n}`, pid, n < 100 ? null : `run-${n}`, body, digest);
     });
-    const pending = sql.graph.threads.retentionReferences();
-    let admitted = false;
-    const admission = new Promise<void>((resolve) =>
-      setImmediate(() => {
-        sql.graph.threads.createThread({
-          title: "Admitted during inventory",
-          workspace: "in_place",
-        });
-        admitted = true;
-        resolve();
-      }),
-    );
-    const snapshot = await pending;
-    expect(admitted).toBe(true);
-    await admission;
-    expect(snapshot.isCurrent()).toBe(false);
+    const worker = sql.graph.maintenance;
+    const step = worker.retentionInventoryStep.bind(worker);
+    let inserted = false,
+      continued = false;
+    const observe = vi
+      .spyOn(worker, "retentionInventoryStep")
+      .mockImplementation(async (input, signal) => {
+        const page = await step(input, signal);
+        if (input.cursor.phase === "commands_live_product") {
+          if (inserted) continued = true;
+          else if (page.nextCursor?.phase === "commands_live_product") {
+            sql.graph.threads.createThread({
+              title: "Admitted between command pages",
+              workspace: "in_place",
+            });
+            inserted = true;
+          }
+        }
+        return page;
+      });
+    try {
+      const pending = sql.graph.threads.retentionReferences();
+      let yielded = false;
+      const admission = new Promise<void>((resolve) =>
+        setImmediate(() => {
+          yielded = true;
+          resolve();
+        }),
+      );
+      const snapshot = await pending;
+      const admitted = yielded;
+      await admission;
+      try {
+        expect(admitted).toBe(true);
+        expect(continued).toBe(true);
+        expect(snapshot.isCurrent()).toBe(false);
+      } finally {
+        snapshot.close!();
+      }
+    } finally {
+      observe.mockRestore();
+    }
     const current = await sql.graph.threads.retentionReferences();
-    expect(current.isCurrent()).toBe(true);
-    expect(current.records.map((record) => record.runId)).toEqual(
-      Array.from({ length: 205 }, (_, n) => `run-${n + 100}`),
-    );
+    try {
+      expect(current.isCurrent()).toBe(true);
+      expect(current.records.map((record) => record.runId)).toEqual(
+        Array.from({ length: 205 }, (_, n) => `run-${n + 100}`),
+      );
+    } finally {
+      current.close!();
+    }
   } finally {
     await sql.close();
     rmSync(root, { recursive: true, force: true });
@@ -72,8 +102,10 @@ it("catches up large reference changes cooperatively, rechecks the last arrival 
       }),
     );
     await pending;
+    const arrivedDuringRefresh = admitted;
     await admission;
-    expect(admitted).toBe(true);
+    expect(arrivedDuringRefresh).toBe(true);
+    expect(proof.referencedRunIds.has("held")).toBe(false);
     expect(proof.recheck!()).toBe(true);
     expect(proof.referencedRunIds.has("held")).toBe(true);
     proof.close!();

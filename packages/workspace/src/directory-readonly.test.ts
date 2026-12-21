@@ -38,6 +38,7 @@ describe("readonly live directory preparation", () => {
       scope_paths: ["."],
       base_sha: null,
     });
+    expect(env.home_dir).toBe(join(f.runtime, "workspaces", "task", "a01", "home"));
     expect((await stat(env.home_dir)).isDirectory()).toBe(true);
     const entries = await readdir(join(f.runtime, "workspaces/task/a01"));
     expect(entries).not.toContain("directory-baseline.json");

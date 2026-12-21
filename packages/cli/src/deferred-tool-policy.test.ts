@@ -197,12 +197,6 @@ function toolFlags(args: string[], flag: string) {
   return index === -1 ? [] : args[index + 1]!.split(",");
 }
 
-it("never captures native permission lists as execution preferences", async () => {
-  const { captured } = await fixture(["Read(/before/**)"], ["Bash"]);
-  expect(captured.deferredDefaults!.harnesses.claude).not.toHaveProperty("tools_allow");
-  expect(captured.deferredDefaults!.harnesses.claude).not.toHaveProperty("tools_deny");
-});
-
 it("a later Bash deny reaches real preparation, spec mapping and Claude argv without losing frozen preferences", async () => {
   const f = await fixture();
   const current = config([], ["Bash"]);
@@ -276,6 +270,7 @@ it("retained old lists cannot override current policy even without a prior decod
 it("unchanged current policy still admits the supported workspace-write continuation", async () => {
   const f = await fixture(["Read(/current/**)"], ["WebFetch"]);
   const { spec, args } = await f.specFor();
+  expect(spec.tool_permission_policy.deny).toContain("WebFetch");
   expect(spec).toMatchObject({
     access: "workspace_write",
     model_hint: "fake-model",
@@ -290,6 +285,8 @@ it("unchanged current policy still admits the supported workspace-write continua
 
 it("a harness section removed after capture dispatches with current defaults under frozen preferences", async () => {
   const f = await fixture(["Read(/before/**)"], ["Bash"]);
+  expect(f.captured.deferredDefaults!.harnesses.claude).not.toHaveProperty("tools_allow");
+  expect(f.captured.deferredDefaults!.harnesses.claude).not.toHaveProperty("tools_deny");
   vi.mocked(loadConfig).mockReturnValue(
     ResolvedConfig.parse({
       global: { harnesses: {} },

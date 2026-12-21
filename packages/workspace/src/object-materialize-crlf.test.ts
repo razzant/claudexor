@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gitWithin } from "../test-support/git.js";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { GIT_STALL_MS } from "./git-observed.js";
 import { materializeTree, proofStallMs } from "./object-materialize.js";
@@ -29,45 +29,7 @@ const dirs: string[] = [];
 afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-const ENV = {
-  ...process.env,
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_AUTHOR_NAME: "t",
-  GIT_AUTHOR_EMAIL: "t@example.invalid",
-  GIT_COMMITTER_NAME: "t",
-  GIT_COMMITTER_EMAIL: "t@example.invalid",
-};
-// #650: a synchronous child blocks this worker, so Vitest's testTimeout cannot fire
-// while it runs. Each Git child gets that same limit: one that lasts this long has
-// already failed its test, so the bound only decides when that failure surfaces.
-// SIGKILL cannot be ignored. The bound ends this child only.
-const GIT_BOUND_MS = 30_000;
-type GitFailure = NodeJS.ErrnoException & { status: number | null; signal: string | null };
-const gitWithin =
-  (timeoutMs: number) =>
-  (repo: string, args: string[], env: Record<string, string> = {}, input?: string) => {
-    const argv = ["-C", repo, ...args];
-    try {
-      return execFileSync("git", argv, {
-        env: { ...ENV, ...env },
-        input,
-        stdio: "pipe", // diagnostics reach the error, not the run log
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-      })
-        .toString("utf8")
-        .trim();
-    } catch (error) {
-      // The same error, its fields kept: the command and its ending lead the message.
-      const failure = error as GitFailure;
-      const { code, status, signal } = failure;
-      const ending = code === "ETIMEDOUT" ? `timed out after ${timeoutMs} ms` : "failed";
-      failure.message = `git ${argv.join(" ")} ${ending} (status ${status}, signal ${signal}): ${failure.message}`;
-      throw failure;
-    }
-  };
-const git = gitWithin(GIT_BOUND_MS);
+const git = gitWithin(30_000, 1 << 20);
 
 /** A repository whose committed blob holds CRLF, with `config` set afterwards. */
 function crlfRepo(attributes: string | null, config: Record<string, string> = {}): string {
@@ -124,6 +86,9 @@ describe("the content proof of a CRLF blob", () => {
     const written = await materializeTree({ worktree: repo, from, to, index: "real" });
 
     expect(written).toEqual({ ok: true, changed: 1, treeMutated: true });
+    // Nothing the proof re-added without stat data reached the live index.
+    const staged = git(repo, ["ls-files", "--debug", "win.txt"]);
+    expect(staged).toMatch(/size: [1-9]/);
     expect(git(repo, ["write-tree"])).toBe(to);
     expect(git(repo, ["status", "--porcelain"])).toBe("M  win.txt");
   });
@@ -160,16 +125,6 @@ describe("the content proof of a CRLF blob", () => {
 
     expect(written).toEqual({ ok: true, changed: 1, treeMutated: true });
     expect(readFileSync(join(repo, "other.txt"), "utf8")).toBe("edited by the user, not written\n");
-  });
-
-  it("a real index proof leaves the user's index file itself as the checkout left it", async () => {
-    const repo = crlfRepo("* text=auto\n");
-    const from = head(repo);
-    const to = editedTree(repo, "win.txt", "one\r\nTWO\r\n");
-    await materializeTree({ worktree: repo, from, to, index: "real" });
-    // Nothing the proof re-added without stat data reached the live index.
-    const staged = git(repo, ["ls-files", "--debug", "win.txt"]);
-    expect(staged).toMatch(/size: [1-9]/);
   });
 });
 
@@ -208,7 +163,7 @@ describe("this file's Git children are bounded and fail honestly (#650)", () => 
     const env = { PATH: `${bin}:${process.env["PATH"] ?? ""}` };
     const started = Date.now();
     expect(() =>
-      gitWithin(500)(bin, ["hash-object", "--stdin"], env, "x".repeat(1024 * 1024)),
+      gitWithin(500, 1 << 20)(bin, ["hash-object", "--stdin"], env, "x".repeat(1024 * 1024)),
     ).toThrow(
       expect.objectContaining({
         code: "ETIMEDOUT",

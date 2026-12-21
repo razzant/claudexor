@@ -50,14 +50,7 @@ function fixture(runId: string) {
   return { store, paths, log };
 }
 
-function terminals(eventsPath: string): Array<{ type: string; lifecycle: string | undefined }> {
-  return readFileSync(eventsPath, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as { type: string; payload?: { lifecycle?: string } })
-    .filter((event) => /^run\.(completed|failed|cancelled)$/.test(event.type))
-    .map((event) => ({ type: event.type, lifecycle: event.payload?.lifecycle }));
-}
+const isTerminal = (type: string) => ["run.completed", "run.failed", "run.blocked"].includes(type);
 
 describe("held terminal, late throw (fix round 4 item 3 / Astra R1)", () => {
   it.each([
@@ -109,16 +102,19 @@ describe("held terminal, late throw (fix round 4 item 3 / Astra R1)", () => {
         },
       );
       expect(result.lifecycle).toBe(lifecycle);
-      const published = terminals(paths.eventsPath);
-      expect(published).toHaveLength(1);
-      expect(published[0]?.lifecycle).toBe(lifecycle);
-      const terminal = readRunEvents(paths.eventsPath).events.at(-1)!;
+      const { events, malformed } = readRunEvents(paths.eventsPath);
+      expect(malformed).toBe(0);
+      const published = events.filter((event) => isTerminal(event.type));
+      expect(published).toMatchObject([
+        { type: delegate ? "run.failed" : "run.completed", payload: { lifecycle } },
+      ]);
+      const terminal = events.at(-1)!;
+      expect(terminal.type).toBe(published[0]!.type);
       if (delegate) {
         expect(terminal.payload.detail).toContain(
           "Daemon Stop requested (client-reported: pid=101)",
         );
       } else {
-        expect(published[0]?.type).toBe("run.completed");
         expect(terminal.payload.detail).toBeUndefined();
         expect(readFileSync(join(paths.finalDir, "summary.md"), "utf8")).toBe("done\n");
       }
@@ -135,12 +131,16 @@ function queuedFixture(runId: string, refuse: (event: RunEvent) => boolean = () 
   const paths = store.createRun(runId);
   // What the durable sink accepted, in order.
   const sink: string[] = [];
+  const refused: string[] = [];
   const log = new EventLog(
     paths.eventsPath,
     runId,
     "task-net",
     (event) => {
-      if (refuse(event)) throw new Error(`journal refused ${event.type}`);
+      if (refuse(event)) {
+        refused.push(event.type);
+        throw new Error(`journal refused ${event.type}`);
+      }
       sink.push(event.type);
     },
     undefined,
@@ -160,8 +160,6 @@ function queuedFixture(runId: string, refuse: (event: RunEvent) => boolean = () 
     valuation: () => root.valuation(),
     spendEstimated: () => root.estimated(),
   };
-  const terminalTypes = (types: readonly string[]) =>
-    types.filter((type) => /^run\.(completed|failed|blocked)$/.test(type));
   const events = () => readRunEvents(paths.eventsPath).events;
   return {
     store,
@@ -170,8 +168,9 @@ function queuedFixture(runId: string, refuse: (event: RunEvent) => boolean = () 
     context,
     sink,
     events,
-    terminals: () => events().filter((event) => terminalTypes([event.type]).length > 0),
-    sinkTerminals: () => terminalTypes(sink),
+    refused,
+    terminals: () => events().filter((event) => isTerminal(event.type)),
+    sinkTerminals: () => sink.filter(isTerminal),
     summary: () => readFileSync(join(paths.finalDir, "summary.md"), "utf8"),
     /** The run starts as `beginAnnouncedRun` starts it, deferring its terminal
      * as every orchestrated run's scope custody does. */
@@ -304,14 +303,14 @@ describe("a landing failure meets the failure net (#704)", () => {
   it("consumes a failure held on a side journal under the run directory, and states it", async () => {
     const f = queuedFixture("run-net-side");
     const journal = join(f.paths.attemptsDir, "a01", "events.jsonl");
+    const failed = failNextOpen(journal);
     const result = await guardAnnouncedRun(undefined, async (announce) => {
       await f.start(announce);
-      const failed = failNextOpen(journal);
       orderedAppender.append(journal, "{}\n");
       await orderedAppender.drained(journal);
-      expect(failed()).toBe(1);
       throw new Error("strategy failed for its own reason");
     });
+    expect(failed()).toBe(1);
     expect(result.lifecycle).toBe("failed");
     expect(f.terminals()).toHaveLength(1);
     expect(f.sinkTerminals()).toEqual(["run.failed"]);
@@ -359,7 +358,7 @@ describe("a landing failure meets the failure net (#704)", () => {
     },
   );
 
-  it("commits the net's terminal when a landing failure interrupts its first commit", async () => {
+  it("commits the failure after its own output announcement is refused", async () => {
     let refusals = 1;
     const f = queuedFixture(
       "run-net-flush",
@@ -450,18 +449,26 @@ describe("a landing failure meets the failure net (#704)", () => {
           candidates: [],
         } as unknown as OrchestratorResult;
       });
-      expect(f.terminals()).toHaveLength(1);
-      expect(result.lifecycle).toBe(aborted ? "cancelled" : lost ? "failed" : "succeeded");
+      const lifecycle = aborted ? "cancelled" : lost ? "failed" : "succeeded";
+      const type = lifecycle === "succeeded" ? "run.completed" : "run.failed";
+      expect(result.lifecycle).toBe(lifecycle);
+      const terminals = f.terminals();
+      expect(terminals).toMatchObject([{ type, payload: { lifecycle } }]);
+      expect(f.sinkTerminals()).toEqual([type]);
+      expect(f.refused).toEqual(lost ? ["harness.event", "output.ready"] : []);
       const named = "Run events did not reach the journal:";
       if (lost) {
-        // Direction 1: both lost lines are named, whatever the verdict became.
-        for (const text of [f.summary(), result.summary])
-          for (const type of ["harness.event", "output.ready"])
-            expect(text).toContain(`journal refused ${type}`);
-        expect(f.summary()).toContain(named);
+        const texts = [f.summary(), result.summary];
+        if (!aborted) texts.push(String(terminals[0]!.payload["error"]));
+        for (const text of texts) {
+          expect(text).toContain(named);
+          expect(text).toContain("journal refused harness.event");
+          expect(text).toContain("journal refused output.ready");
+        }
+      } else {
+        expect(f.summary()).not.toContain(named);
+        expect(result.summary).not.toContain(named);
       }
-      // Direction 2: with nothing lost, nothing is named.
-      else expect(f.summary()).not.toContain(named);
       expect(liveRunEventSeq(f.paths.eventsPath)).toBeNull();
     },
   );
@@ -507,10 +514,15 @@ describe("a landing failure meets the failure net (#704)", () => {
 
   it("settles envelope custody through the net's flush after a line was lost", async () => {
     const repo = gitRepo();
-    const f = queuedFixture("run-net-custody", (event) => event.payload["text"] === "lost");
+    let base = "";
+    let beforeFlush = false;
+    const present: boolean[] = [];
+    const f = queuedFixture("run-net-custody", (event) => {
+      if (event.type === "run.failed") present.push(existsSync(base));
+      return event.payload["text"] === "lost";
+    });
     const kept = forRun({ continuation: { retain: true } }, true, f.context.runId, f.paths, f.log);
     const wsm = new WorkspaceManager(repo);
-    let base = "";
     const result = await guardAnnouncedRun(undefined, async (announce) => {
       await f.start(announce);
       const env = await kept.envelope(wsm, {
@@ -520,6 +532,7 @@ describe("a landing failure meets the failure net (#704)", () => {
       });
       base = envelopeBaseOf(env);
       await kept.settle(wsm, env, [undefined]);
+      beforeFlush = existsSync(base);
       f.log.emit("harness.event", { text: "lost" });
       await orderedAppender.drained(f.paths.eventsPath);
       throw new Error("strategy failed for its own reason");
@@ -529,6 +542,9 @@ describe("a landing failure meets the failure net (#704)", () => {
     // Direction 1: the custody the run held settled before its terminal (the
     // unchanged envelope was disposed).
     expect(base).not.toBe("");
+    expect(beforeFlush).toBe(true);
+    expect(f.refused).toEqual(["harness.event"]);
+    expect(present).toEqual([false]);
     expect(existsSync(base)).toBe(false);
     // Direction 2: the terminal states the lost line.
     expect(f.summary()).toContain("journal refused harness.event");
@@ -549,7 +565,9 @@ describe("a landing failure meets the failure net (#704)", () => {
     ).rejects.toThrow(/terminal store unavailable/);
     expect(f.log.terminalCommitted()).toBe(false);
     expect(liveRunEventSeq(f.paths.eventsPath)).toBeNull();
-    expect(() => new EventLog(f.paths.eventsPath, "run-net-uncommitted", "task-net")).not.toThrow();
+    expect(() =>
+      new EventLog(f.paths.eventsPath, "run-net-uncommitted", "task-net").dispose(),
+    ).not.toThrow();
     // Direction 2: a terminal that needs recovery keeps its writer as the fence.
     const g = queuedFixture("run-net-poisoned");
     g.log.setTerminalPersistence(() => ({
@@ -733,11 +751,12 @@ describe("a landing failure while custody keeps an edited envelope (#704 r2)", (
         `run-kept-net-${faults}-${via}`,
         (event) => via === "sink" && netLines.includes(event.type),
       );
+      let failed = () => 0;
       const result = await guardAnnouncedRun(undefined, async (announce) => {
         await r.start(announce);
         await r.settle(stoppedCandidate(await r.edit()));
         // The net's own lines are the next ones to open the journal.
-        if (via === "open" && faults > 0) failNextOpen(r.paths.eventsPath, faults);
+        if (via === "open" && faults > 0) failed = failNextOpen(r.paths.eventsPath, faults);
         throw new Error("strategy failed after partial edits");
       });
       // Every direction: the guard resolves with the net's committed terminal,
@@ -746,16 +765,23 @@ describe("a landing failure while custody keeps an edited envelope (#704 r2)", (
       expect(r.sinkTerminals()).toEqual(["run.failed"]);
       expect(r.summary()).toContain("strategy failed after partial edits");
       expect(r.custody()).toMatchObject({ state: "retained", cause: null });
-      expect(r.pointer()).not.toBeNull();
+      const pointer = r.pointer();
+      expect(pointer).toMatchObject({
+        state: "retained",
+        holder_run_id: r.context.runId,
+        cause: null,
+      });
+      expect(readFileSync(join(pointer!.envelope.worktree_path, "a.txt"), "utf8")).toBe("edited\n");
       expect(liveRunEventSeq(r.paths.eventsPath)).toBeNull();
       // A line the net appends after its own barrier is not named in its terminal
       // (docs/ARCHITECTURE.md, the failure net).
       expect(r.summary()).not.toContain("did not reach the journal");
       const journal = ["run.created", "output.ready", "workspace.retained", "run.failed"];
-      // A refused line is on disk, though the sink refused it; a failed open wrote none.
-      expect(r.types()).toEqual(
-        via === "sink" ? journal : journal.filter((type) => !netLines.includes(type)),
-      );
+      const accepted = journal.filter((type) => !netLines.includes(type));
+      expect(failed()).toBe(via === "open" ? faults : 0);
+      expect(r.refused).toEqual(via === "sink" ? netLines : []);
+      expect(r.sink).toEqual(accepted);
+      expect(r.types()).toEqual(via === "sink" ? journal : accepted);
     },
   );
 });

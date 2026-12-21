@@ -1,7 +1,6 @@
-import { PassThrough } from "node:stream";
-import { createInterface } from "node:readline";
 import { describe, expect, it } from "vitest";
-import { defaultClaudexorTools, serveClaudexorMcp, type McpTool } from "./index.js";
+import { defaultClaudexorTools } from "./index.js";
+import { wire } from "../test-support/wire.js";
 
 /**
  * Modern-era (protocol revision 2026-07-28) wire regression pins.
@@ -27,37 +26,6 @@ const CLIENT_CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities
 const CLIENT_INFO_META_KEY = "io.modelcontextprotocol/clientInfo";
 const SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo";
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-/**
- * Drive the REAL stdio wire (newline JSON-RPC over streams), exactly like the
- * legacy-era helper in mcp.test.ts — but WITHOUT the initialize handshake:
- * the modern era has none, the first enveloped message classifies the
- * connection.
- */
-function modernWire(tools: McpTool[]) {
-  const c2s = new PassThrough();
-  const s2c = new PassThrough();
-  const handle = serveClaudexorMcp({
-    version: "0.0.0-test",
-    tools,
-    transport: { read: c2s, write: s2c },
-  });
-  const responses: any[] = [];
-  const rl = createInterface({ input: s2c });
-  rl.on("line", (l) => {
-    if (!l.trim()) return;
-    const msg = JSON.parse(l);
-    if (!msg.method) responses.push(msg);
-  });
-  const send = (obj: unknown): void => {
-    c2s.write(JSON.stringify(obj) + "\n");
-  };
-  return { send, responses, close: () => handle.close() };
-}
-
 /** The 2026-07-28 per-request `_meta` envelope (required keys only by default). */
 function modernEnvelope(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -73,17 +41,13 @@ describe("Claudexor MCP server (2026-07-28 wire era)", () => {
     // protocolVersion + clientCapabilities ONLY; clientInfo is a SHOULD.
     // beta.1 kept clientInfo in REQUIRED_ENVELOPE_KEYS and answered this
     // exact request with a -32602 invalid-envelope error — GA must accept it.
-    const w = modernWire(defaultClaudexorTools(async () => "ok"));
-    w.send({
-      jsonrpc: "2.0",
+    const w = wire(defaultClaudexorTools(async () => "ok"));
+    const res = await w.request({
       id: "disc",
       method: "server/discover",
       params: { _meta: modernEnvelope() },
     });
-    await sleep(120);
     await w.close();
-
-    const res = w.responses.find((r) => r.id === "disc");
     expect(res, "server/discover must be answered").toBeTruthy();
     expect(res.error, "a clientInfo-less envelope must not be refused").toBeUndefined();
     // Modern negotiation happens via discover, never initialize: the served
@@ -98,9 +62,8 @@ describe("Claudexor MCP server (2026-07-28 wire era)", () => {
     // serverInfo field does NOT exist on a DiscoverResult.
     // A clientInfo key that IS present must also keep working (SHOULD, not
     // MUST NOT) — this connection sends it to pin the accept-both contract.
-    const w = modernWire(defaultClaudexorTools(async () => "ok"));
-    w.send({
-      jsonrpc: "2.0",
+    const w = wire(defaultClaudexorTools(async () => "ok"));
+    const res = await w.request({
       id: "disc2",
       method: "server/discover",
       params: {
@@ -109,10 +72,7 @@ describe("Claudexor MCP server (2026-07-28 wire era)", () => {
         }),
       },
     });
-    await sleep(120);
     await w.close();
-
-    const res = w.responses.find((r) => r.id === "disc2");
     expect(res?.error).toBeUndefined();
     expect(res?.result?._meta?.[SERVER_INFO_META_KEY]).toEqual({
       name: "claudexor",
@@ -132,17 +92,13 @@ describe("Claudexor MCP server (2026-07-28 wire era)", () => {
     // #3002 — a server that stopped checking envelopes entirely would pass
     // the accept-without-clientInfo test for the wrong reason; this one
     // catches it (-32602 invalid-envelope naming the missing key).
-    const w = modernWire(defaultClaudexorTools(async () => "ok"));
-    w.send({
-      jsonrpc: "2.0",
+    const w = wire(defaultClaudexorTools(async () => "ok"));
+    const res = await w.request({
       id: "disc3",
       method: "server/discover",
       params: { _meta: { [PROTOCOL_VERSION_META_KEY]: MODERN_PROTOCOL_VERSION } },
     });
-    await sleep(120);
     await w.close();
-
-    const res = w.responses.find((r) => r.id === "disc3");
     expect(res?.result).toBeUndefined();
     expect(res?.error?.code).toBe(-32602);
     expect(String(res?.error?.message ?? "")).toContain(CLIENT_CAPABILITIES_META_KEY);
@@ -153,9 +109,8 @@ describe("Claudexor MCP server (2026-07-28 wire era)", () => {
     // resultType stamping) applies ONLY to 2026-era connections. A legacy
     // initialize must keep the 2025 shape exactly: serverInfo top-level,
     // no _meta, no resultType — the SAME wire mcp.test.ts pins positively.
-    const w = modernWire(defaultClaudexorTools(async () => "ok"));
-    w.send({
-      jsonrpc: "2.0",
+    const w = wire(defaultClaudexorTools(async () => "ok"));
+    const res = await w.request({
       id: "init",
       method: "initialize",
       params: {
@@ -164,10 +119,7 @@ describe("Claudexor MCP server (2026-07-28 wire era)", () => {
         clientInfo: { name: "legacy-host", version: "1.0" },
       },
     });
-    await sleep(120);
     await w.close();
-
-    const res = w.responses.find((r) => r.id === "init");
     expect(res?.error).toBeUndefined();
     expect(res?.result?.protocolVersion).toBe("2025-06-18");
     expect(res?.result?.serverInfo).toEqual({ name: "claudexor", version: "0.0.0-test" });

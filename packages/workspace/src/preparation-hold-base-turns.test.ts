@@ -146,6 +146,9 @@ describe("a held base's exit stamp and its release take turns (#694)", () => {
     const base = preparingBase();
     const stop = runningStop();
     await holdEnvelopePreparation(base, stop.termination);
+    const before = ownerWrites.length;
+    const { direct_writer_pid, ...facts } = readEnvelopePreparation(base)!.held!;
+    expect(direct_writer_pid).toBe(stop.termination.rootPid);
     const stamp = armGate();
     stop.exit();
     await stamp.atGate;
@@ -153,25 +156,17 @@ describe("a held base's exit stamp and its release take turns (#694)", () => {
     await stamp.write;
     await settle();
     const owner = JSON.parse(readFileSync(join(base, "owner.json"), "utf8"));
+    expect(ownerWrites.length).toBe(before + 1);
+    const sent = JSON.parse(ownerWrites.at(-1)!);
+    expect(sent.preparation.held.direct_exit_observed_at).toBeTypeOf("number");
+    expect(owner).toEqual(sent);
     expect(owner.pid).toBe(process.pid);
     expect(owner.preparation).toMatchObject({ scope_marker: null, preparing: true });
-    expect(owner.preparation.held.direct_writer_pid).toBeUndefined();
-    expect(typeof owner.preparation.held.direct_exit_observed_at).toBe("number");
+    expect(owner.preparation.held).toEqual({
+      ...facts,
+      direct_exit_observed_at: expect.any(Number),
+    });
     expect(existsSync(join(base, "tree", "a.txt"))).toBe(true);
-  });
-
-  it("control: the stamp is written off the main thread through the awaited write", async () => {
-    const base = preparingBase();
-    const stop = runningStop();
-    await holdEnvelopePreparation(base, stop.termination);
-    const before = ownerWrites.length;
-    stop.exit();
-    await eventually(() => ownerWrites.length > before);
-    await settle();
-    expect(ownerWrites.length).toBe(before + 1);
-    expect(JSON.parse(ownerWrites.at(-1)!).preparation.held.direct_exit_observed_at).toBeTypeOf(
-      "number",
-    );
   });
 
   it("control: a release while the current child still runs refuses promptly even when the census says quiet; after exit it removes without resurrection", async () => {
@@ -220,39 +215,52 @@ describe("a held base's exit stamp and its release take turns (#694)", () => {
       generation: of,
       observation: { reasons: [] },
     });
-    // Bound to another generation (another hold of this base): still kept.
-    writeFileSync(
-      join(base, "owner.json"),
-      `${JSON.stringify({ ...owner, preparation: { ...owner.preparation, operator_release: confirmation(`${generation}x`) } })}\n`,
-    );
-    expect(await releaseEnvelopeBase(base, unprovable)).toBe(false);
+    const observe = vi.fn(unprovable);
+    const releaseWith = async (
+      of: string | null,
+      quiet: () => Promise<PreparationQuietVerdict> = observe,
+    ) => {
+      const current = JSON.parse(readFileSync(join(base, "owner.json"), "utf8"));
+      if (of === null) delete current.preparation.operator_release;
+      else current.preparation.operator_release = confirmation(of);
+      writeFileSync(join(base, "owner.json"), JSON.stringify(current) + "\n");
+      return releaseEnvelopeBase(base, quiet);
+    };
+    const held = vi.fn(async (): Promise<PreparationQuietVerdict> => ({
+      status: "held",
+      reasons: ["alive"],
+    }));
+    expect(await releaseEnvelopeBase(base, held)).toBe(false);
+    expect(await releaseWith(generation + "x")).toBe(false);
     expect(existsSync(join(base, "tree", "a.txt"))).toBe(true);
-    writeFileSync(
-      join(base, "owner.json"),
-      `${JSON.stringify({ ...owner, preparation: { ...owner.preparation, operator_release: confirmation(generation) } })}\n`,
-    );
-    // A measured process still holds it, confirmation or not.
-    expect(
-      await releaseEnvelopeBase(base, async () => ({ status: "held", reasons: ["alive"] })),
-    ).toBe(false);
+    expect(await releaseWith(generation, held)).toBe(false);
+    expect(held).not.toHaveBeenCalled();
     expect(await releaseEnvelopeBase(base, unprovable)).toBe(false);
     stop.exit();
-    await settle();
-    expect(await releaseEnvelopeBase(base, unprovable)).toBe(true);
+    await eventually(
+      () => readEnvelopePreparation(base)?.held?.direct_exit_observed_at !== undefined,
+    );
+    const stamped = readEnvelopePreparation(base)?.held;
+    expect(stamped?.direct_writer_pid).toBeUndefined();
+    expect(stamped?.direct_exit_observed_at).toBeTypeOf("number");
+
+    // Now the current child no longer masks the generation and liveness checks.
+    const facts = { groups: [], directExitObservedAt: stamped!.direct_exit_observed_at };
+    expect(await releaseWith(null, held)).toBe(false);
+    expect(held).toHaveBeenCalledTimes(1);
+    expect(held).toHaveBeenLastCalledWith(facts);
+    expect(await releaseWith(null)).toBe(false);
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(await releaseWith(generation + "x")).toBe(false);
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(await releaseWith(generation, held)).toBe(false);
+    expect(held).toHaveBeenCalledTimes(2);
+    expect(held).toHaveBeenLastCalledWith(facts);
+    expect(readFileSync(join(base, "tree", "a.txt"), "utf8")).toBe("a\n");
+    expect(await releaseEnvelopeBase(base, observe)).toBe(true);
+    expect(observe).toHaveBeenCalledTimes(3);
+    expect(observe).toHaveBeenLastCalledWith(facts);
     await settle();
     expect(existsSync(base)).toBe(false);
-  });
-
-  it("control: a held read keeps the base", async () => {
-    const base = preparingBase();
-    const stop = runningStop();
-    await holdEnvelopePreparation(base, stop.termination);
-    expect(
-      await releaseEnvelopeBase(base, async () => ({ status: "held", reasons: ["alive"] })),
-    ).toBe(false);
-    expect(existsSync(join(base, "tree", "a.txt"))).toBe(true);
-    stop.exit();
-    await eventually(() => readEnvelopePreparation(base)?.held?.direct_writer_pid === undefined);
-    expect(readEnvelopePreparation(base)?.held?.direct_exit_observed_at).toBeTypeOf("number");
   });
 });

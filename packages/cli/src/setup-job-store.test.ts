@@ -15,48 +15,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DurableJournal } from "../../daemon/src/store/test-support/fixtures/legacy/journal/index.js";
-import type { ControlSetupJob } from "@claudexor/schema";
+import { queuedSetupJob as job } from "./test-support/queued-setup-job.js";
 import { SetupJobStore } from "../../daemon/src/store/test-support/fixtures/legacy/cli/setup-job-store.js";
 
 let root: string;
-const job = (
-  jobId: string,
-  phase: ControlSetupJob["phase"] = "preparing",
-): ControlSetupJob & { harness: "codex" } => ({
-  jobId,
-  harness: "codex",
-  action: "login",
-  transport: "daemon",
-  state: "queued",
-  phase,
-  command: null,
-  guideUrl: null,
-  message: "waiting",
-  createdAt: "2026-01-01T00:00:00.000Z",
-  startedAt: null,
-  finishedAt: null,
-  profileId: null,
-  authCapability: {
-    attemptId: `attempt-${jobId}`,
-    challengeDigest: "a".repeat(64),
-    requestDigest: "b".repeat(64),
-    disclosure: {
-      schemaVersion: 1,
-      protocolVersion: 1,
-      harness: "codex",
-      requested: "subscription",
-      requiredRoute: "vendor_native",
-      requiredSource: "native_session",
-      networkScope: "selected_harness_only",
-      billingKnowledge: "unknown",
-      incrementalCostKnowledge: "unknown",
-      mayConsumeQuota: true,
-      generatedAt: "2026-01-01T00:00:00.000Z",
-    },
-    state: "disclosed",
-  },
-});
-
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "setup-store-")));
 });

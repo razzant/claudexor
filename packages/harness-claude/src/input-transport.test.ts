@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import { runCliHarness, type CliRunLoopOptions } from "@claudexor/core";
-import { createClaudeAdapter } from "./index.js";
+import { runCliHarness } from "@claudexor/core";
+import { claudeArgsForSpec, createClaudeAdapter } from "./index.js";
 
 function spec(over: Partial<HarnessRunSpec> = {}): HarnessRunSpec {
   return HarnessRunSpec.parse({
@@ -37,14 +37,36 @@ async function collect(stream: AsyncIterable<HarnessEvent>): Promise<HarnessEven
   for await (const event of stream) events.push(event);
   return events;
 }
-function instructionsPath(options: CliRunLoopOptions): string {
-  const index = options.args.indexOf("--append-system-prompt-file");
-  expect(index).toBeGreaterThan(-1);
-  return options.args[index + 1]!;
+function instructionsPath(args: string[], instructions: string): string {
+  expect(args).not.toContain("--append-system-prompt");
+  expect(args).not.toContain(instructions);
+  expect(args.filter((arg) => arg === "--append-system-prompt-file")).toHaveLength(1);
+  return args[args.indexOf("--append-system-prompt-file") + 1]!;
 }
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
 describe("Claude exact input transport and file lifecycle", () => {
+  it("omits the flag when there are no instructions", () => {
+    for (const instructions of [undefined, "  "])
+      expect(
+        claudeArgsForSpec(
+          spec({ instructions, access: "workspace_write", auth_preference: "auto" }),
+        ),
+      ).not.toContain("--append-system-prompt-file");
+  });
+  it("cannot silently omit instructions when its owned file is missing", () => {
+    const request = spec({
+      instructions: "be terse",
+      access: "workspace_write",
+      auth_preference: "auto",
+    });
+    expect(() => claudeArgsForSpec(request)).toThrow("require an owned file");
+    for (const interactive of [false, true]) {
+      const path = "/private-input/instructions.txt";
+      const args = claudeArgsForSpec(request, interactive, false, undefined, path);
+      expect(instructionsPath(args, "be terse")).toBe(path);
+    }
+  });
   it.each(["short", "large"])(
     "delivers %s prompt and instructions byte-exact through the child",
     async (size) => {
@@ -64,9 +86,8 @@ describe("Claude exact input transport and file lifecycle", () => {
     `;
       const events = await collect(
         adapter((options) => {
-          ownedPath = instructionsPath(options);
+          ownedPath = instructionsPath(options.args, instructions);
           expect(options.args).not.toContain(prompt);
-          expect(options.args).not.toContain(instructions);
           expect(options.args[options.args.indexOf("--input-format") + 1]).toBe("text");
           expect(options.session).toBeUndefined();
           expect(options.input).toBe(prompt);
@@ -101,7 +122,7 @@ describe("Claude exact input transport and file lifecycle", () => {
     const instructions = " system text \n🙂 ";
     await collect(
       adapter(async function* (options) {
-        ownedPath = instructionsPath(options);
+        ownedPath = instructionsPath(options.args, instructions);
         expect(readFileSync(ownedPath, "utf8")).toBe(instructions);
         expect(options.input).toBeUndefined();
         const frames = options
@@ -133,73 +154,97 @@ describe("Claude exact input transport and file lifecycle", () => {
     let ownedPath = "";
     const events = await collect(
       adapter((options) => {
-        ownedPath = instructionsPath(options);
+        ownedPath = instructionsPath(options.args, "system");
+        expect(readFileSync(ownedPath, "utf8")).toBe("system");
         return runCliHarness({ ...options, bin: "/missing-claude-input-fixture/claude" });
       }).run(spec({ instructions: "system" })),
     );
-    expect(events.some((event) => event.type === "error")).toBe(true);
+    expect(events.find((event) => event.type === "error")?.error).toContain("failed to start");
+    expect(events.at(-1)).toMatchObject({ type: "completed", payload: { spawn_failed: true } });
     expect(existsSync(dirname(ownedPath))).toBe(false);
   });
 
-  it("keeps image attachments on stream-json stdin without an interaction channel", async () => {
-    const root = mkdtempSync(join(tmpdir(), "claude-input-image-"));
-    const path = join(root, "image.png");
-    const bytes = Buffer.from("iVBORw0KGgo=", "base64");
-    writeFileSync(path, bytes);
-    let ownedPath = "";
-    try {
-      await collect(
-        adapter(async function* (options) {
-          ownedPath = instructionsPath(options);
-          expect(options.input).toBeUndefined();
-          expect(options.args[options.args.indexOf("--input-format") + 1]).toBe("stream-json");
-          const frames = options
-            .session!.initialStdin!.trimEnd()
-            .split("\n")
-            .map((line) => JSON.parse(line));
-          expect(frames[1].message.content).toEqual([
-            { type: "text", text: "describe" },
-            {
-              type: "image",
-              source: { type: "base64", media_type: "image/png", data: bytes.toString("base64") },
-            },
-          ]);
-          expect(readFileSync(ownedPath, "utf8")).toBe("system");
-          yield {
-            type: "completed",
-            session_id: options.spec.session_id,
-            ts: new Date().toISOString(),
-          };
-        }).run(
-          spec({
-            prompt: "describe",
-            instructions: "system",
-            attachments: [
-              {
-                resource_id: "image-fixture",
-                kind: "image",
-                mime: "image/png",
-                name: "image.png",
-                path,
-                sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
-                size_bytes: bytes.length,
-              },
-            ],
-          }),
-        ),
-      );
-      expect(existsSync(dirname(ownedPath))).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  it.each([
+    ["image", "image.png", "image/png", "describe", Buffer.from("iVBORw0KGgo=", "base64")],
+    ["file", "note.txt", "text/plain", "read it", Buffer.from("generic sentinel")],
+  ] as const)(
+    "sends a verified %s over stream-json without an interaction channel",
+    async (kind, name, mime, prompt, bytes) => {
+      const root = mkdtempSync(join(tmpdir(), "claude-input-"));
+      const path = join(root, name);
+      const sha256 = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+      writeFileSync(path, bytes);
+      const request = spec({
+        prompt,
+        instructions: "system",
+        attachments: [
+          {
+            resource_id: `${kind}-fixture`,
+            kind,
+            mime,
+            name,
+            path,
+            sha256,
+            size_bytes: bytes.length,
+          },
+        ],
+      });
+      let ownedPath = "";
+      try {
+        await collect(
+          adapter(async function* (options) {
+            ownedPath = instructionsPath(options.args, "system");
+            expect(options.input).toBeUndefined();
+            expect(options.args[options.args.indexOf("--input-format") + 1]).toBe("stream-json");
+            const frames = options
+              .session!.initialStdin!.trimEnd()
+              .split("\n")
+              .map((line) => JSON.parse(line));
+            expect(frames[1].message.content).toEqual([
+              { type: "text", text: prompt },
+              kind === "image"
+                ? {
+                    type: "image",
+                    source: {
+                      type: "base64",
+                      media_type: "image/png",
+                      data: bytes.toString("base64"),
+                    },
+                  }
+                : {
+                    type: "text",
+                    text: `Attached file note.txt (text/plain, ${sha256}):\ngeneric sentinel`,
+                  },
+            ]);
+            expect(readFileSync(ownedPath, "utf8")).toBe("system");
+            yield {
+              type: "completed",
+              session_id: options.spec.session_id,
+              ts: new Date().toISOString(),
+            };
+          }).run(request),
+        );
+        expect(existsSync(dirname(ownedPath))).toBe(false);
+        writeFileSync(path, Buffer.alloc(bytes.length));
+        const untouched = adapter(async function* () {
+          throw new Error("changed bytes reached the transport");
+        });
+        await expect(collect(untouched.run(request))).rejects.toMatchObject({
+          code: "attachment_digest_mismatch",
+        });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("keeps the file until a cancelled child is reaped, then removes it", async () => {
     const controller = new AbortController();
     let ownedPath = "";
-    const stream = adapter((options) => {
-      ownedPath = instructionsPath(options);
-      return runCliHarness({
+    let atCompletion: string | undefined;
+    const stream = adapter(async function* (options) {
+      ownedPath = instructionsPath(options.args, "system");
+      for await (const event of runCliHarness({
         ...options,
         bin: process.execPath,
         args: [
@@ -209,7 +254,11 @@ describe("Claude exact input transport and file lifecycle", () => {
         setInterval(() => {}, 1000);
       `,
         ],
-      });
+      })) {
+        if (event.type === "completed" && event.aborted && existsSync(ownedPath))
+          atCompletion = readFileSync(ownedPath, "utf8");
+        yield event;
+      }
     }).run(spec({ instructions: "system", extra: { abortSignal: controller.signal } }));
     let sawReady = false;
     for await (const event of stream) {
@@ -220,6 +269,7 @@ describe("Claude exact input transport and file lifecycle", () => {
       }
     }
     expect(sawReady).toBe(true);
+    expect(atCompletion).toBe("system");
     expect(existsSync(dirname(ownedPath))).toBe(false);
   });
 
@@ -228,7 +278,7 @@ describe("Claude exact input transport and file lifecycle", () => {
     await expect(
       collect(
         adapter(async function* (options) {
-          ownedPath = instructionsPath(options);
+          ownedPath = instructionsPath(options.args, "system");
           throw new Error("fixture failure before spawn");
         }).run(spec({ instructions: "system" })),
       ),

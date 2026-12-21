@@ -1,5 +1,11 @@
 # @claudexor/secrets
 
+## 6.8.0
+
+### Patch Changes
+
+- @claudexor/util@6.8.0
+
 ## 6.7.0
 
 ### Patch Changes

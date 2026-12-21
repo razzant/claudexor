@@ -71,7 +71,7 @@ describe("setup recovery over existing control routes", () => {
     "projects the daemon's %s response without claiming completion",
     async (action) => {
       capture();
-      const fetch = vi.fn(async (_url: string) => Response.json(job()));
+      const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(job()));
       vi.stubGlobal("fetch", fetch);
       expect(
         await setupCommand(
@@ -80,8 +80,15 @@ describe("setup recovery over existing control routes", () => {
           async () => ({ addr }) as never,
         ),
       ).toBe(0);
-      expect(fetch.mock.calls[0]?.[0]).toBe(`${addr.baseUrl}/v2/setup/jobs/setup-test-1/${action}`);
-      expect(JSON.parse(stdout)).toMatchObject({ ok: true, job: { state: "waiting_for_input" } });
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(fetch).toHaveBeenCalledWith(
+        `${addr.baseUrl}/v2/setup/jobs/setup-test-1/${action}`,
+        expect.objectContaining({ method: "POST" }),
+      );
+      expect(JSON.parse(stdout)).toMatchObject({
+        ok: true,
+        job: { jobId: "setup-test-1", state: "waiting_for_input" },
+      });
       expect(stderr).toBe("");
     },
   );
@@ -117,6 +124,9 @@ describe("setup recovery over existing control routes", () => {
       expect(commandPositionalError("setup", args._.slice(1))).toBeNull();
       expect(subcommandFlagScopeError("setup", verb, ["json"])).toBeNull();
       expect(await setupAttachCommand(args._, true)).toBe(2);
+      stderr = "";
+      expect(await setupAttachCommand(args._, false)).toBe(2);
+      expect(stderr).toContain("usage: claudexor setup attach <jobId>");
     }
     expect(await setupAttachCommand(["setup", "attach", "setup-test-1"], true)).toBe(2);
   });
@@ -196,7 +206,7 @@ describe("profile login terminal recovery", () => {
     capture();
     let interrupt: () => void = () => {};
     let requested = false;
-    const fetch = vi.fn(async (url: string) => {
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.endsWith("/cancel")) {
         requested = true;
         throw new Error("connection refused");
@@ -220,7 +230,10 @@ describe("profile login terminal recovery", () => {
     ).toBe(130);
     expect(stderr.match(/could not deliver cancellation/g)).toHaveLength(1);
     expect(stderr).toContain("setup cancel setup-test-1");
-    expect(fetch.mock.calls.filter(([url]) => url.endsWith("/cancel"))).toHaveLength(1);
-    expect(fetch.mock.calls.filter(([url]) => url.endsWith("/setup/jobs"))).toHaveLength(1);
+    expect(fetch.mock.calls.map(([url, init]) => [init?.method ?? "GET", url])).toEqual([
+      ["POST", `${addr.baseUrl}/v2/setup/jobs`],
+      ["POST", `${addr.baseUrl}/v2/setup/jobs/setup-test-1/cancel`],
+      ["GET", `${addr.baseUrl}/v2/setup/jobs/setup-test-1`],
+    ]);
   });
 });

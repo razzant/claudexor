@@ -190,7 +190,7 @@
               "content"
             ],
             "additionalProperties": false,
-            "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten."
+            "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten. Claude refuses historical nativeContinuation as invalid_continuation. Codex requires matching source, account, profile and valid native state. For a different or undisclosed producing model it sends the turn's canonical content and tool calls instead, refusing if neither is available."
           },
           "minItems": 1
         },
@@ -312,7 +312,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference, while unsupported other explicit options refuse before inference.",
+          "description": "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference. Another explicit option the selected source cannot honor refuses before inference, except cacheKey: Codex submits it as its session and prompt-cache key, while Claude Code accepts it and does not apply it.",
           "default": {}
         },
         "nativeContinuation": {
@@ -334,7 +334,7 @@
         "messages"
       ],
       "additionalProperties": false,
-      "description": "One model generation request, stored only in a model-purpose payload outside the command journal."
+      "description": "Request for one model generation, or for one Claude Code launch when the opt-in claude source serves it, stored only in a model-purpose payload outside the command journal."
     }
   },
   "$schema": "http://json-schema.org/draft-07/schema#"

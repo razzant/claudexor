@@ -2,6 +2,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parse as yamlParse } from "yaml";
 import { ConfigParseError, loadConfig, updateGlobalConfig } from "./index.js";
 import {
   CONCURRENCY_KEYS,
@@ -33,11 +34,41 @@ describe("concurrency configuration contract", () => {
   it("round-trips explicit defaults while unrelated saves omit implicit defaults", () => {
     updateGlobalConfig((cfg) => cfg);
     const path = join(root, "config.yaml");
-    expect(readFileSync(path, "utf8")).not.toContain("max_concurrent:");
-    writeFileSync(path, "runtime:\n  max_concurrent: 24\n");
+    const implicit = readFileSync(path, "utf8");
+    expect(implicit).not.toContain("max_concurrent:");
+    expect(implicit).not.toContain("max_parallel_candidates:");
+    expect(implicit).not.toContain("max_deep_scan_width:");
+    expect(implicit).not.toContain("max_council_members:");
+    writeFileSync(path, "runtime:\n  max_concurrent: 24\n  max_parallel_candidates: 4\n");
     updateGlobalConfig((cfg) => cfg);
-    expect(readFileSync(path, "utf8")).toContain("max_concurrent: 24");
-    expect(readFileSync(path, "utf8")).not.toContain("max_deep_scan_width:");
+    const saved = readFileSync(path, "utf8");
+    expect(saved).toContain("max_concurrent: 24");
+    expect(saved).toContain("max_parallel_candidates: 4");
+    expect(saved).not.toContain("max_deep_scan_width:");
+    const loaded = loadConfig(root);
+    expect(loaded.global.runtime).toMatchObject({ max_concurrent: 24, max_parallel_candidates: 4 });
+    expect(loaded.runtimeConcurrencySources).toMatchObject({
+      max_concurrent: "config",
+      max_parallel_candidates: "config",
+      max_deep_scan_width: "default",
+    });
+  });
+
+  it("persists explicit non-default caps and reloads them", () => {
+    const caps = {
+      max_concurrent: 30,
+      max_parallel_candidates: 6,
+      max_deep_scan_width: 10,
+      max_council_members: 5,
+    };
+    const { path } = updateGlobalConfig((cfg) => ({
+      ...cfg,
+      runtime: { ...cfg.runtime, ...caps },
+    }));
+    const written = readFileSync(path, "utf8");
+    expect(written).toContain("max_concurrent: 30");
+    expect(yamlParse(written)).toMatchObject({ runtime: caps });
+    expect(loadConfig(root).global.runtime).toMatchObject(caps);
   });
 
   it.each(vars)("validates %s independently with typed config failures", (name) => {

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
@@ -67,84 +67,62 @@ describe("structured output schema dialects", () => {
     log.dispose();
   });
 
-  it("restores an adapter-created optional null before validating the original schema", () => {
-    const schema = {
-      type: "object",
-      properties: { note: { type: "string" } },
+  it.each([
+    {
+      name: "optional transport null",
+      strict: true,
       required: [],
-      additionalProperties: false,
-    };
+      extra: { additionalProperties: false },
+      restored: true,
+    },
+    {
+      name: "caller null without strict transport",
+      strict: false,
+      required: [],
+      extra: {},
+      restored: false,
+    },
+    {
+      name: "required transport null",
+      strict: true,
+      required: ["note"],
+      extra: { additionalProperties: false },
+      restored: false,
+    },
+  ])("validates a $name against the original schema", ({ strict, required, extra, restored }) => {
+    const schema = { type: "object", properties: { note: { type: "string" } }, required, ...extra };
     const root = reapMk(join(tmpdir(), "claudexor-structured-output-"));
     const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
     const paths = store.createRun("run-optional-null");
     const log = new EventLog(paths.eventsPath, "run-optional-null", "task-test");
-    const verdict = finalizeStructuredOutput({
-      store,
-      finalDir: paths.finalDir,
-      log,
-      schema,
-      answerText: JSON.stringify({ note: null }),
-      transportStrictified: true,
-    });
-    expect(verdict).toEqual({ status: "passed", reason: null, normalizedOptionalNulls: 1 });
-    expect(JSON.parse(readFileSync(join(paths.finalDir, "output.json"), "utf8"))).toEqual({});
-    expect(store.readYaml(join(paths.finalDir, "structured_output.yaml"))).toMatchObject({
-      status: "passed",
-      normalized_optional_nulls: 1,
-    });
-    log.dispose();
-  });
-
-  it("does not restore caller nulls when strict transport provenance is absent", () => {
-    const schema = { type: "object", properties: { note: { type: "string" } }, required: [] };
-    const root = reapMk(join(tmpdir(), "claudexor-structured-output-"));
-    const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
-    const paths = store.createRun("run-nonstrict-null");
-    const log = new EventLog(paths.eventsPath, "run-nonstrict-null", "task-test");
-    const verdict = finalizeStructuredOutput({
-      store,
-      finalDir: paths.finalDir,
-      log,
-      schema,
-      answerText: JSON.stringify({ note: null }),
-      transportStrictified: false,
-    });
-    expect(verdict).toEqual({
-      status: "failed",
-      reason: "/note: must be string",
-      normalizedOptionalNulls: 0,
-    });
-    expect(JSON.parse(readFileSync(join(paths.finalDir, "output.invalid.json"), "utf8"))).toEqual({
-      note: null,
-    });
-    log.dispose();
-  });
-
-  it("keeps required null invalid after optional-null restoration", () => {
-    const schema = {
-      type: "object",
-      properties: { note: { type: "string" } },
-      required: ["note"],
-      additionalProperties: false,
-    };
-    const root = reapMk(join(tmpdir(), "claudexor-structured-output-"));
-    const store = new ArtifactStore(root, { claudexorDir: join(root, "runtime") });
-    const paths = store.createRun("run-required-null");
-    const log = new EventLog(paths.eventsPath, "run-required-null", "task-test");
-    const verdict = finalizeStructuredOutput({
-      store,
-      finalDir: paths.finalDir,
-      log,
-      schema,
-      answerText: JSON.stringify({ note: null }),
-      transportStrictified: true,
-    });
-    expect(verdict.status).toBe("failed");
-    expect(verdict.normalizedOptionalNulls).toBe(0);
-    expect(JSON.parse(readFileSync(join(paths.finalDir, "output.invalid.json"), "utf8"))).toEqual({
-      note: null,
-    });
-    log.dispose();
+    try {
+      const verdict = finalizeStructuredOutput({
+        store,
+        finalDir: paths.finalDir,
+        log,
+        schema,
+        answerText: JSON.stringify({ note: null }),
+        transportStrictified: strict,
+      });
+      const expected = restored
+        ? { status: "passed", reason: null, normalizedOptionalNulls: 1 }
+        : { status: "failed", reason: "/note: must be string", normalizedOptionalNulls: 0 };
+      expect(verdict).toEqual(expected);
+      const file = restored ? "output.json" : "output.invalid.json";
+      expect(JSON.parse(readFileSync(join(paths.finalDir, file), "utf8"))).toEqual(
+        restored ? {} : { note: null },
+      );
+      expect(
+        existsSync(join(paths.finalDir, restored ? "output.invalid.json" : "output.json")),
+      ).toBe(false);
+      expect(store.readYaml(join(paths.finalDir, "structured_output.yaml"))).toMatchObject({
+        status: expected.status,
+        normalized_optional_nulls: expected.normalizedOptionalNulls,
+        output_path: `final/${file}`,
+      });
+    } finally {
+      log.dispose();
+    }
   });
 
   it("preserves substantive PASS/FAIL findings while restoring absent obligations", () => {
@@ -246,7 +224,11 @@ describe("structured output schema dialects", () => {
     expect(() => {
       const schema: Record<string, unknown> = {
         type: "object",
-        properties: { ok: { type: "boolean" } },
+        // Draft-07 accepts tuple items as an array. Draft 2020-12 does not.
+        properties: {
+          ok: { type: "boolean" },
+          tuple: { type: "array", items: [{ type: "string" }] },
+        },
       };
       if (dialect) schema["$schema"] = dialect;
       assertOutputSchemaCompiles(schema);

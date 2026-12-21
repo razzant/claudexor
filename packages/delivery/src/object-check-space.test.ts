@@ -10,7 +10,12 @@ import { checkResultOnTarget } from "./index.js";
 // store or filesystem fault into its typed refusal. A disk too full for that first
 // directory threw a raw ENOSPC or EDQUOT (the route's generic 400), while the same
 // fault one step later answered `space_insufficient`.
-let faults: { scratch?: Error; objects?: Error; cleanup?: Error } = {};
+let faults: {
+  scratch?: Error;
+  objects?: Error;
+  cleanup?: (dir: string) => never;
+  created?: string;
+} = {};
 const SCRATCH = "claudexor-result-check-";
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
@@ -18,7 +23,12 @@ vi.mock("node:fs", async (original) => {
     ...fs,
     mkdtempSync: (...args: Parameters<typeof fs.mkdtempSync>) => {
       if (faults.scratch && String(args[0]).includes(SCRATCH)) throw faults.scratch;
-      return fs.mkdtempSync(...args);
+      const created = fs.mkdtempSync(...args);
+      if (faults.cleanup && args[0] === join(tmpdir(), SCRATCH)) {
+        faults.created = String(created);
+        dirs.push(faults.created);
+      }
+      return created;
     },
     mkdirSync: (...args: Parameters<typeof fs.mkdirSync>) => {
       const path = String(args[0]);
@@ -27,7 +37,7 @@ vi.mock("node:fs", async (original) => {
       return fs.mkdirSync(...args);
     },
     rmSync: (...args: Parameters<typeof fs.rmSync>) => {
-      if (faults.cleanup && String(args[0]).includes(SCRATCH)) throw faults.cleanup;
+      if (faults.cleanup && String(args[0]) === faults.created) faults.cleanup(String(args[0]));
       return fs.rmSync(...args);
     },
   };
@@ -99,11 +109,17 @@ describe("apply/check whose own scratch allocation fails", () => {
 
   it("a scratch that cannot be removed afterwards does not replace that answer", async () => {
     const { repo, result } = await fixture();
-    faults = { objects: errno("ENOSPC"), cleanup: errno("EBUSY") };
+    const cleanup = vi.fn((_dir: string): never => {
+      throw errno("EBUSY");
+    });
+    faults = { objects: errno("ENOSPC"), cleanup };
 
     const checked = await checkResultOnTarget(repo, result, repo);
 
+    expect(faults.created).toBeDefined();
+    expect(cleanup).toHaveBeenCalledWith(faults.created);
     expect(checked.refusal?.code).toBe("space_insufficient");
+    expect(checked.stderr).toContain("ENOSPC");
   });
 
   it("an unsearchable or unwritable scratch answers the typed Git-fault class, as one inside does", async () => {

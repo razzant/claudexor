@@ -1,11 +1,12 @@
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { createServer, type Server, type ServerResponse } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
+import { Server as NetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonControlApiServer } from "@claudexor/control-api";
 import { DaemonLocalClient, DaemonServer } from "@claudexor/daemon";
 import { CONTROL_PROTOCOL_MAJOR } from "@claudexor/schema";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DaemonStartupAdmission,
   bindRecoveryTransport,
@@ -99,50 +100,44 @@ describe("recovery transport proof (issue #165 D5 stage 3)", () => {
 
   it("proves exact identity through the REAL control handshake and refuses a mismatch", async () => {
     const identity = { version: "3.4.0", sha: "b".repeat(40) };
-    const serve = (engine: { version: string; sha: string }): Promise<Server> =>
-      new Promise((resolve) => {
-        const server = createServer((req, res) => {
-          if (req.method === "POST" && req.url === "/v2/handshake") {
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(
-              JSON.stringify({
-                protocolMajor: CONTROL_PROTOCOL_MAJOR,
-                compatible: true,
-                operationsPath: "/v2/operations",
-                engine: { ...engine, entry: "/opt/claudexor/daemon.js" },
-                servingMode: "recovery_only",
-              }),
-            );
-            return;
-          }
-          res.writeHead(404).end();
-        });
-        server.listen(0, "127.0.0.1", () => resolve(server));
-        cleanup.push(() => server.close());
-      });
-
+    let engine = identity;
+    let servingMode = "recovery_only";
+    const server = createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v2/handshake") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            protocolMajor: CONTROL_PROTOCOL_MAJOR,
+            compatible: true,
+            operationsPath: "/v2/operations",
+            engine: { ...engine, entry: "/opt/claudexor/daemon.js" },
+            servingMode,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+    cleanup.push(() => server.close());
     const socketPath = await servingSocket("recovery_only");
-    const matching = await serve(identity);
-    const matchingPort = (matching.address() as { port: number }).port;
-    await expect(
-      proveRecoveryTransport({
-        socketPath,
-        identity,
-        token: "token",
-        control: { host: "127.0.0.1", port: matchingPort },
-      }),
-    ).resolves.toBe("proved");
+    const control = { host: "127.0.0.1", port: (server.address() as { port: number }).port };
+    const proof = () => proveRecoveryTransport({ socketPath, identity, token: "token", control });
+    await expect(proof()).resolves.toBe("proved");
 
-    const foreign = await serve({ version: "3.3.7", sha: "c".repeat(40) });
-    const foreignPort = (foreign.address() as { port: number }).port;
-    await expect(
-      proveRecoveryTransport({
-        socketPath,
-        identity,
-        token: "token",
-        control: { host: "127.0.0.1", port: foreignPort },
-      }),
-    ).rejects.toThrow(/exact recovery-only runtime/);
+    const version = "3.3.7";
+    const sha = "c".repeat(40);
+    for (const mismatch of [
+      { version, sha },
+      { ...identity, version },
+      { ...identity, sha },
+    ]) {
+      engine = mismatch;
+      await expect(proof()).rejects.toThrow(/exact recovery-only runtime/);
+    }
+    engine = identity;
+    servingMode = "normal";
+    await expect(proof()).rejects.toThrow(/exact recovery-only runtime/);
   });
 });
 
@@ -235,27 +230,46 @@ describe("a Stop during the startup transport bind or proof (issue #278)", () =>
     await expect(
       proof({ socketPath: join(tempRoot("absent"), "d.sock"), control: null }),
     ).rejects.toMatchObject({ code: "daemon_unavailable" });
-    // A Stop after the proof decided does not turn that decision into a cancel.
-    startup.abort();
-    await expect(mismatch).rejects.toThrow(/exact recovery-only runtime/);
   });
 
-  it("reports shutdown, not failure, when a Stop arrives during the socket listen", async () => {
-    let stopping = false;
-    const socket = recoverySocket(async () => {
-      // The listen is under way when shutdown fences and stops this server.
-      stopping = true;
-      void socket.server.stop();
-    });
-    await expect(
-      bindRecoveryTransport({
-        ...socket,
-        control: null,
-        requested: () => stopping,
-        daemonDir: socket.root,
-      }),
-    ).resolves.toBeNull();
-  });
+  it.each(["before", "during"])(
+    "reports shutdown for a Stop %s the socket listen",
+    async (stage) => {
+      let stopping = false;
+      const stop = () => {
+        stopping = true;
+        void socket.server.stop();
+      };
+      const socket = recoverySocket(stage === "before" ? async () => stop() : undefined);
+
+      // The startup barrier precedes listen. For the other race, let the kernel bind
+      // and request shutdown before the socket's listening callback announces readiness.
+      const listen = NetServer.prototype.listen;
+      const observer = vi.spyOn(NetServer.prototype, "listen").mockImplementation(function (
+        this: NetServer,
+        ...args
+      ) {
+        if (args[0] === socket.socketPath && stage === "during")
+          this.prependOnceListener("listening", stop);
+        return Reflect.apply(listen, this, args);
+      });
+      try {
+        await expect(
+          bindRecoveryTransport({
+            ...socket,
+            control: null,
+            requested: () => stopping,
+            daemonDir: socket.root,
+          }),
+        ).resolves.toBeNull();
+        expect(stopping).toBe(true);
+        await socket.server.stop();
+        expect(existsSync(socket.socketPath)).toBe(false);
+      } finally {
+        observer.mockRestore();
+      }
+    },
+  );
 
   it("reports shutdown, not failure, when a Stop arrives during the Control listen", async () => {
     const socket = recoverySocket();
@@ -279,6 +293,7 @@ describe("a Stop during the startup transport bind or proof (issue #278)", () =>
         daemonDir: socket.root,
       }),
     ).resolves.toBeNull();
+    expect(stopping).toBe(true);
     expect(existsSync(join(socket.root, "control-api.json"))).toBe(false);
   });
 

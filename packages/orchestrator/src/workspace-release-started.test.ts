@@ -19,8 +19,21 @@ import {
   readEnvelopeCustody,
   releaseEnvelopeCustody,
 } from "@claudexor/workspace";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { forRun } from "./continuation-custody.js";
+
+// Pause only this fixture's tree removal so a slow release can be observed on disk.
+let beforeRemoval: ((path: string) => Promise<void>) | undefined;
+vi.mock("@claudexor/util", async (original) => {
+  const util = await original<typeof import("@claudexor/util")>();
+  return {
+    ...util,
+    removeTree: async (...args: Parameters<typeof util.removeTree>) => {
+      await beforeRemoval?.(args[0]);
+      return util.removeTree(...args);
+    },
+  };
+});
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -48,6 +61,7 @@ function realRun(name: string) {
   const log = new EventLog(paths.eventsPath, name, "task-1", undefined, undefined, undefined, {
     queued: true,
   });
+  onTestFinished(() => log.dispose());
   const wsm = new WorkspaceManager(repo);
   return { repo, paths, log, wsm };
 }
@@ -80,32 +94,30 @@ describe("workspace.release_started", () => {
       baseRef: "HEAD",
       inPlace: true,
     });
-    // Interception, not a replacement: the line still goes through the real log,
-    // and the state is captured as facts inside the spy — asserts run after settle,
-    // never inside the writer (its catch would swallow them).
-    const realEmitAside = log.emitAside.bind(log);
-    const atTheLine: Record<string, unknown> = {};
-    vi.spyOn(log, "emitAside").mockImplementation((type, payload, landing) => {
-      if (
-        type === "harness.event" &&
-        (payload as Record<string, unknown>)["phase"] === "workspace.release_started"
-      )
-        Object.assign(atTheLine, {
-          baseExists: existsSync(envelopeBaseOf(env)), // cleanup started, not finished
-          terminalCommitted: log.terminalCommitted(),
-          landedTerminals: landed(paths).filter(
-            (e) => e.type === "run.completed" || e.type === "run.failed",
-          ).length,
-        });
-      return realEmitAside(type, payload, landing);
-    });
-    await kept.settle(wsm, env, []);
+    const during: unknown[] = [];
+    beforeRemoval = async (path) => {
+      if (path !== envelopeBaseOf(env)) return;
+      // Wait for the real queued journal, without requiring a synchronous write.
+      await orderedAppender.settledUnder(paths.root);
+      during.push({
+        baseExists: existsSync(path),
+        terminalCommitted: log.terminalCommitted(),
+        terminals: landed(paths).filter((e) =>
+          ["run.completed", "run.failed", "run.blocked"].includes(e.type),
+        ),
+        releases: releaseLines(paths),
+      });
+    };
+    try {
+      await kept.settle(wsm, env, []);
+    } finally {
+      beforeRemoval = undefined;
+    }
     await orderedAppender.settledUnder(paths.root);
-    expect(Object.keys(atTheLine)).toHaveLength(3); // the release announced, through the real path
-    expect(atTheLine["baseExists"]).toBe(true);
-    expect(atTheLine["terminalCommitted"]).toBe(false);
-    expect(atTheLine["landedTerminals"]).toBe(0);
     const seen = releaseLines(paths);
+    expect(during).toEqual([
+      { baseExists: true, terminalCommitted: false, terminals: [], releases: seen },
+    ]);
     expect(seen).toHaveLength(1);
     expect(seen[0]!.payload).toMatchObject({
       type: "status",
@@ -119,21 +131,29 @@ describe("workspace.release_started", () => {
     expect(seen[0]!.payload["attempt_id"]).toBeUndefined();
     expect(existsSync(envelopeBaseOf(env))).toBe(false);
     expect(existsSync(join(repo, "a.txt"))).toBe(true); // the live tree is never the release's target
-    vi.restoreAllMocks();
   });
 
   it("is a diagnostic only: a journal that refuses it neither delays nor fails the release", async () => {
     const { paths, log, wsm } = realRun("run-release-refused");
     const kept = forRun({}, false, "run-release-refused", paths, log);
     const env = await kept.envelope(wsm, { taskId: "task-1", attemptId: "a01", baseRef: "HEAD" });
-    const refusing = {
-      ...log,
-      emitAside() {
-        throw new Error("journal refused the diagnostic");
+    const refused = vi.spyOn(log, "emitAside").mockImplementation(() => {
+      throw new Error("journal refused the diagnostic");
+    });
+    onTestFinished(() => {
+      refused.mockRestore();
+    });
+    await expect(kept.settle(wsm, env, [])).resolves.toBeUndefined();
+    expect(refused.mock.calls.map(([type, payload]) => ({ type, payload }))).toMatchObject([
+      {
+        type: "harness.event",
+        payload: {
+          phase: "workspace.release_started",
+          released_attempt_id: "a01",
+          envelope_id: env.id,
+        },
       },
-    } as unknown as EventLog;
-    const refusingKept = forRun({}, false, "run-release-refused", paths, refusing);
-    await expect(refusingKept.settle(wsm, env, [])).resolves.toBeUndefined();
+    ]);
     expect(existsSync(envelopeBaseOf(env))).toBe(false);
     expect(releaseLines(paths)).toHaveLength(0);
   });
@@ -142,14 +162,18 @@ describe("workspace.release_started", () => {
     const { paths, log, wsm } = realRun("run-release-fails");
     const kept = forRun({}, false, "run-release-fails", paths, log);
     const env = await kept.envelope(wsm, { taskId: "task-1", attemptId: "a01", baseRef: "HEAD" });
+    let beforeFailure: ReturnType<typeof releaseLines> = [];
     wsm.dispose = async (env: WorkspaceEnvelope, onReleaseStarted?: () => void) => {
       // The release announces its start from inside dispose, then fails.
       onReleaseStarted?.();
+      await orderedAppender.settledUnder(paths.root);
+      beforeFailure = releaseLines(paths);
       throw new Error("injected release failure");
     };
     await expect(kept.settle(wsm, env, [])).rejects.toThrow("injected release failure");
     await orderedAppender.settledUnder(paths.root);
-    expect(releaseLines(paths)).toHaveLength(1);
+    expect(beforeFailure).toHaveLength(1);
+    expect(releaseLines(paths)).toEqual(beforeFailure);
   });
 
   it("is not announced when the envelope is kept: a no-op disposal claims no release", async () => {

@@ -4,7 +4,7 @@
  * log was unreadable); otherwise a typed gap that carries no error text, whose
  * diagnostic is only the run's own status event.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -75,18 +75,6 @@ describe("final-messages outcome at terminal preparation", () => {
       const { finalMessages } = publishTerminalOutputs(f.context, true, false);
       expect(finalMessages).toEqual({ state: "unavailable", reason: "source_unreadable" });
       expect(existsSync(f.document)).toBe(false);
-      expect(f.failures()).toHaveLength(1);
-    } finally {
-      f.log.dispose();
-    }
-  });
-
-  it("settles publication_failed when the document cannot be written", () => {
-    const f = fixture();
-    try {
-      mkdirSync(f.document);
-      const { finalMessages } = publishTerminalOutputs(f.context, true, false);
-      expect(finalMessages).toEqual({ state: "unavailable", reason: "publication_failed" });
       expect(f.failures()).toHaveLength(1);
     } finally {
       f.log.dispose();

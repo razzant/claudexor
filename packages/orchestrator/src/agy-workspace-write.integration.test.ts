@@ -356,7 +356,13 @@ describe("AGY workspace_write: a step agy refuses (#818)", () => {
       "--conversation",
       "fixture",
     ]);
-    expect(fixture.spawns[1]!.input).toBe(agyPermissionContinuationNote(1, ["command"]));
+    const note = fixture.spawns[1]!.input;
+    expect(note).toBe(agyPermissionContinuationNote(1, ["command"]));
+    expect(note).toContain("refused: command");
+    expect(note).toContain("do not repeat it");
+    expect(note).toContain("do not work around it");
+    expect(note).toContain("work_report");
+    expect(note).not.toContain("Add notes.md, fetch the page, then add after.md.");
     expect(out.result.lifecycle).toBe("succeeded");
     expect(out.seen).toMatchObject({
       mode: "accept-edits",
@@ -543,6 +549,8 @@ describe("AGY workspace_write: ordinary work inside the workspace", () => {
       '"permission_denial":{"permission":"command","source":"agy_native_stderr"}',
     );
     expect(existsSync(join(repo, "build"))).toBe(false);
+    expect(changed(repo)).toEqual(["?? notes.md"]);
+    expect(readFileSync(join(repo, "notes.md"), "utf8")).toBe("edited by the fixture\n");
     expect(savedProfile(settingsPath)).toEqual({ ...saved, permissions: { allow: [GRANT] } });
   });
 
@@ -598,6 +606,7 @@ describe("AGY workspace_write: ordinary work inside the workspace", () => {
     const spec = fixture.spawns[0]!.spec;
     expect(out.result.lifecycle).toBe("succeeded");
     expect(out.seen!["session"]).toEqual(TERMINAL);
+    expect(spec.prompt.includes(prompt)).toBe(true);
     expect(out.seen!["task"]).toBe(createHash("sha256").update(spec.prompt).digest("hex"));
     expect(out.journal).toContain('"code":"agy_input_file_delivery"');
     expect(savedProfile(settingsPath)).toEqual({
@@ -621,9 +630,9 @@ describe("AGY workspace_write: ordinary work inside the workspace", () => {
           permissions: { ...lists, allow: [...lists.allow, GRANT] },
           ...TERMINAL,
         });
-        expect(out.seen!["task"]).toBe(
-          createHash("sha256").update(fixture.spawns[0]!.spec.prompt).digest("hex"),
-        );
+        const spec = fixture.spawns[0]!.spec;
+        expect(spec.prompt.includes(prompt)).toBe(true);
+        expect(out.seen!["task"]).toBe(createHash("sha256").update(spec.prompt).digest("hex"));
         expect(out.seen!["ran"]).toBe("sandbox");
         expect(readFileSync(join(repo, "notes.md"), "utf8")).toBe("edited by the fixture\n");
         expect(out.journal).toContain('"code":"agy_read_grant_unavailable"');

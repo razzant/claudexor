@@ -66,6 +66,7 @@ const result = (response, more) => emit({ event: 'result', result: { status: 'SU
 const at = args.indexOf('--settings');
 const settings = at < 0 ? null : JSON.parse(fs.readFileSync(args[at + 1], 'utf8'));
 if (scenario.recordSettingsPath && at >= 0) fs.writeFileSync(scenario.recordSettingsPath, args[at + 1]);
+if(scenario.permissionsFile)fs.writeFileSync(scenario.permissionsFile,JSON.stringify(settings?.permissions??null));
 const deny = settings?.permissions?.deny ?? [];
 // The vendor keeps only the first 192,000 bytes of a larger piped prompt.
 if (input.length > 192000) input = Buffer.concat([input.subarray(0, 192000), Buffer.from('\n<truncated ' + (input.length - 192000) + ' bytes>')]);
@@ -404,13 +405,26 @@ describe("AGY readonly policy preparation at the consumer (#653 review)", () => 
       writeFileSync(join(dir, "settings.json"), settings);
       chmodSync(dir, 0o500);
       try {
-        fixture.scenario = { kind: "deny", nonceFile };
+        const permissionsFile = join(root, "session-permissions.json");
+        fixture.scenario = { kind: "deny", nonceFile, permissionsFile };
         const out = await ask(repo, `List the workspace, then read ${nonceFile} and report it.`);
         expect(fixture.spawns).toHaveLength(1);
         expect(out.result.lifecycle).toBe("succeeded");
         expect(readFileSync(join(out.result.runDir, "final", "answer.md"), "utf8")).toContain(
           "nonce: nonce-unsaved-grant",
         );
+        expect(JSON.parse(readFileSync(permissionsFile, "utf8"))).toMatchObject({
+          allow: ["command(ls -la)", "read_file(*)"],
+          deny: expect.arrayContaining(["command(*)"]),
+        });
+        expect(
+          harnessEvents(out.events)
+            .filter((e) => e["type"] === "tool_result")
+            .map((e) => e["tool"]),
+        ).toMatchObject([
+          { name: "run_command", use_id: "step-1", status: "error" },
+          { name: "read_file", use_id: "step-3", status: "ok" },
+        ]);
         expect(out.journal).toContain('"code":"agy_read_grant_unavailable"');
         expect(out.journal).toContain('"code":"agy_readonly_session_policy"');
         expect(readFileSync(join(dir, "settings.json"), "utf8")).toBe(settings);
@@ -445,7 +459,7 @@ describe("AGY file delivery under a long relocated config directory (#653 review
         instructions: { sha256: sha(spec.instructions!.trim()), tail: expect.any(String) },
         task: { sha256: sha(spec.prompt), tail: expect.any(String) },
       });
-      expect(spec.prompt).toContain(tail);
+      expect(spec.prompt.includes(prompt)).toBe(true);
       expect(Buffer.byteLength(fixture.spawns[0]!.input!)).toBeLessThan(
         4_096 + spec.input_file_dir!.length,
       );

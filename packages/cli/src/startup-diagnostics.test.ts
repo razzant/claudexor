@@ -175,7 +175,7 @@ describe("post-authority daemon startup diagnostics", () => {
     expect(readFileSync(path, "utf8")).toBe("legacy\n");
   });
 
-  it("refuses symlink, non-regular, hard-linked, and foreign-owner ambiguity without repair", () => {
+  it("refuses symlink, non-regular, hard-linked, and foreign-owner ambiguity without repair", async () => {
     const dataRoot = root();
     const real = join(dataRoot, "real.log");
     writeFileSync(real, "sentinel\n", { mode: 0o600 });
@@ -198,32 +198,47 @@ describe("post-authority daemon startup diagnostics", () => {
       writeFileSync(foreign, "foreign\n", { mode: 0o600 });
       expect(() =>
         open(dataRoot, { path: foreign, platform: process.platform, uid: process.getuid!() + 1 }),
-      ).toThrow(/owner|uid|private/i);
+      ).toThrow("parent has a foreign uid");
+      expect(readFileSync(foreign, "utf8")).toBe("foreign\n");
+
+      // This time only the file descriptor has a foreign owner.
+      const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+      vi.mocked(fstatSync).mockImplementationOnce((fd) => {
+        const stat = fs.fstatSync(fd);
+        stat.uid += 1;
+        return stat;
+      });
+      expect(() => open(dataRoot, { path: foreign })).toThrow("target has a foreign uid");
       expect(readFileSync(foreign, "utf8")).toBe("foreign\n");
     }
   });
 
-  it("redacts the full failure before bounding the record and keeps a terminal failure class/stack", () => {
-    const dataRoot = root();
-    const path = join(dataRoot, "claudexord.log");
-    const writer = open(dataRoot, { path, maxCurrentBytes: 4 * 1024, maxRecordBytes: 1024 });
-    const token = `ghp_${"s".repeat(36)}`;
-    const error = new TypeError(`${"x".repeat(700)} ${token} ${"y".repeat(700)}`);
+  it.each([700, 1000])(
+    "redacts the full failure before bounding the stack with a %i-character prefix",
+    (prefix) => {
+      const dataRoot = root();
+      const path = join(dataRoot, "claudexord.log");
+      const writer = open(dataRoot, { path, maxCurrentBytes: 4 * 1024, maxRecordBytes: 1024 });
+      const token = `ghp_${"s".repeat(36)}`;
+      const error = new TypeError(`${"x".repeat(prefix)} ${token} ${"y".repeat(700)}`);
 
-    expect(
-      writer.record({
-        stage: "projection_prepare",
-        message: `${"m".repeat(700)} ${token} ${"n".repeat(700)}`,
-        error,
-      }),
-    ).toBe(true);
+      expect(
+        writer.record({
+          stage: "projection_prepare",
+          message: `${"m".repeat(700)} ${token} ${"n".repeat(700)}`,
+          error,
+        }),
+      ).toBe(true);
 
-    const raw = readFileSync(path, "utf8");
-    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(1024);
-    expect(raw).not.toContain(token);
-    expect(raw).toContain("[redacted]");
-    expect(records(path)[0]).toMatchObject({ failureClass: "TypeError" });
-  });
+      const raw = readFileSync(path, "utf8");
+      expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(1024);
+      expect(raw).not.toContain(token.slice(0, 12));
+      expect(records(path)[0]).toMatchObject({
+        failureClass: "TypeError",
+        stack: expect.stringMatching(/^TypeError: x+.*\[redacted\]/),
+      });
+    },
+  );
 
   it.each([1023, 1024])("does not rotate a safe existing current file at %i bytes", (size) => {
     const dataRoot = root();
@@ -487,32 +502,16 @@ describe("post-authority daemon startup diagnostics", () => {
       ),
     );
 
-    const parsed = records(path);
-    expect(parsed).toHaveLength(64);
-    expect(new Set(parsed.map((record) => record.message)).size).toBe(64);
-  });
+    const messages = Array.from({ length: 64 }, (_, index) => `record-${index}`);
+    expect(records(path).map((record) => record.message)).toEqual(messages);
 
-  it("reads a safe bounded tail through the same no-follow owner", () => {
-    const dataRoot = root();
-    const path = join(dataRoot, "claudexord.log");
-    const writer = open(dataRoot, {
-      path,
-      maxCurrentBytes: 128 * 1024,
-      maxRecordBytes: 1024,
-    });
-    for (let index = 0; index < 45; index += 1) {
-      writer.record({ stage: "tail", message: `line-${index}` });
-    }
-
-    const result = readDaemonDiagnosticTail({ path, lines: 40 });
-    expect(result.kind).toBe("retained");
-    const parsed = result.text
+    const tail = readDaemonDiagnosticTail({ path, lines: 40 });
+    expect(tail.kind).toBe("retained");
+    const recent = tail.text
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line));
-    expect(parsed).toHaveLength(40);
-    expect(parsed[0].message).toBe("line-5");
-    expect(parsed.at(-1).message).toBe("line-44");
+      .map((line) => JSON.parse(line).message);
+    expect(recent).toEqual(messages.slice(24));
   });
 
   it.each([

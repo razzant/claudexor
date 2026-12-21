@@ -33,7 +33,7 @@ work of its own. Cursor's internal dashboard supplies dated monetary resources,
 not an execution-quota verdict.
 Everything runs on your machine, files are the source of truth, and there is no telemetry.
 
-Current status: **v6.7.0**. This is the source version. See the
+Current status: **v6.8.0**. This is the source version. See the
 [changelog](CHANGELOG.md) for its changes and
 [GitHub Releases](https://github.com/razzant/claudexor/releases) for
 published builds. "Stability at 2.0" below distinguishes stable contracts from
@@ -180,7 +180,9 @@ version probe. Windows has vendor routes for Claude, Codex, Antigravity, Grok an
 Copilot. Cursor CLI installed with Cursor's own Windows installer runs from its
 newest installed build, and its installation and updates stay with Cursor (#667).
 OpenCode's unattended Windows installation and second line (#668) remain
-unsupported. OpenCode stays on 1.x. A package-manager
+unsupported. OpenCode stays on 1.x: on macOS and Linux its installation, npm
+copy replacement and updates of `~/.opencode/bin/opencode` run the vendor's 1.x
+installer pinned to one commit. A package-manager
 copy's updater may only advise; that sentence is the result. Vendor programs
 live in [vendor directories](docs/ARCHITECTURE.md) and are pruned by the vendor.
 

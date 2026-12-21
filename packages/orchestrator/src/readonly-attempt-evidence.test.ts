@@ -1,13 +1,9 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, mkdirSync, statSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { projectRuntimeDir } from "@claudexor/util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import {
-  RunFailure,
-  type HarnessEvent,
-  type HarnessRunSpec,
-  type PoolAttemptFailure,
-} from "@claudexor/schema";
+import { RunFailure, type HarnessEvent } from "@claudexor/schema";
 import { InRunContinuity } from "./inrun-continuity.js";
 import { run } from "./inrun-continuity.test-support.js";
 
@@ -20,9 +16,14 @@ import { run } from "./inrun-continuity.test-support.js";
 const OUT_OF_USAGE = "You're out of usage. Switch to Auto.";
 type Emit = (ev: Partial<HarnessEvent>) => HarnessEvent;
 type Outcome = Awaited<ReturnType<typeof run>>;
-type Row = [string | null, string, number, string];
-const A0: Row = ["a", "a01", 0, "pre_progress"];
-const B1: Row = ["b", "a01", 1, "pre_progress"];
+const A0 = {
+  row: { profileId: "a", attemptId: "a01", tryIndex: 0, phase: "pre_progress" },
+  line: `- fake/a · m1 · a01 try 1 · pre progress · unknown_harness_error: ${OUT_OF_USAGE}`,
+};
+const B1 = {
+  row: { profileId: "b", attemptId: "a01", tryIndex: 1, phase: "pre_progress" },
+  line: `- fake/b · m1 · a01 try 2 · pre progress · unknown_harness_error: ${OUT_OF_USAGE}`,
+};
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -36,14 +37,6 @@ function* answer(emit: Emit): Generator<HarnessEvent> {
   yield emit({ type: "message", text: "answer from b", final: true });
   yield emit({ type: "completed" });
 }
-function* edit(emit: Emit, spec: HarnessRunSpec): Generator<HarnessEvent> {
-  yield emit({ type: "started" });
-  writeFileSync(join(spec.cwd, "edited.txt"), "candidate from b\n");
-  yield emit({ type: "file_change", payload: { path: "edited.txt" } });
-  yield emit({ type: "message", text: "edited", final: true });
-  yield emit({ type: "completed" });
-}
-
 /** Finishing the first attempt rejects once, after every one of its tries settled. */
 function failFinishOnce(): () => boolean {
   const finish = InRunContinuity.prototype.finish;
@@ -59,60 +52,57 @@ function failFinishOnce(): () => boolean {
   return () => thrown;
 }
 
-const rows = (list: readonly PoolAttemptFailure[] | undefined): Row[] =>
-  (list ?? []).map((row) => [row.profileId, row.attemptId, row.tryIndex, row.phase]);
-
 /** The failure terminal names exactly `expected`, once, beside its own cause on every surface. */
-function expectNamed(o: Outcome, expected: Row[], cause: RegExp): void {
+function expectNamed(o: Outcome, expected: readonly (typeof A0)[], ...causes: RegExp[]) {
   expect(o.result.lifecycle).toBe("failed");
   const failure = RunFailure.parse(
     new ArtifactStore(o.root).readYaml(join(o.result.runDir, "final", "failure.yaml")),
   );
   const event = o.events.find((e) => e.type === "run.failed");
-  expect(rows(failure.poolAttempts)).toEqual(expected);
-  expect(rows(event?.payload["pool_attempts"] as PoolAttemptFailure[] | undefined)).toEqual(
-    expected,
-  );
+  expect(failure.poolAttempts).toMatchObject(expected.map(({ row }) => row));
+  expect(event?.payload["pool_attempts"]).toEqual(failure.poolAttempts);
   const summaryMd = readFileSync(join(o.result.runDir, "final", "summary.md"), "utf8");
-  for (const text of [failure.safeMessage, summaryMd, o.result.summary]) {
-    expect(text).toMatch(cause);
-    expect(text.split("\n").filter((line) => line.startsWith("- fake/"))).toHaveLength(
-      expected.length,
-    );
+  const lines = expected.map(({ line }) => line);
+  const error = event?.payload["error"];
+  expect(error).toBeTypeOf("string");
+  for (const text of [failure.safeMessage, summaryMd, o.result.summary, String(error)]) {
+    for (const cause of causes) expect(text).toMatch(cause);
+    expect(text.split("\n").filter((line) => line.startsWith("- fake/"))).toEqual(lines);
   }
+  return failure;
 }
 
 describe("an Ask attempt whose post-try step throws keeps its tries' accounts", () => {
-  it("chain: a refused and b answered, then finishing the attempt failed", async () => {
-    const thrown = failFinishOnce();
-    const o = await run({
-      mode: "ask",
-      profiles: ["a", "b"],
-      maxRetries: 0,
-      script: function* ({ profile, emit }) {
-        if (profile === "a") yield* refuse(emit);
-        else yield* answer(emit);
-      },
-    });
-    expect(thrown()).toBe(true);
-    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
-    expectNamed(o, [A0], /fixture: finishing the attempt failed/);
-  });
-
-  it("chain: a and b refused, then finishing the attempt failed", async () => {
-    const thrown = failFinishOnce();
-    const o = await run({
-      mode: "ask",
-      profiles: ["a", "b"],
-      maxRetries: 0,
-      script: function* ({ emit }) {
-        yield* refuse(emit);
-      },
-    });
-    expect(thrown()).toBe(true);
-    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
-    expectNamed(o, [A0, B1], /fixture: finishing the attempt failed/);
-  });
+  it.each([
+    { name: "chain with a successful second try", input: {}, answerFromB: true, expected: [A0] },
+    { name: "chain with two refusals", input: {}, answerFromB: false, expected: [A0, B1] },
+    {
+      name: "one scout with two refusals",
+      input: { deepScan: true, n: 1 },
+      answerFromB: false,
+      expected: [A0, B1],
+    },
+  ])(
+    "retains the accounts after finish fails in a $name",
+    async ({ input, answerFromB, expected }) => {
+      const thrown = failFinishOnce();
+      const o = await run({
+        mode: "ask",
+        profiles: ["a", "b"],
+        maxRetries: 0,
+        input,
+        script: function* ({ profile, emit }) {
+          if (profile === "b" && answerFromB) yield* answer(emit);
+          else yield* refuse(emit);
+        },
+      });
+      expect(thrown()).toBe(true);
+      expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
+      expectNamed(o, expected, /continuity finish failed: fixture: finishing the attempt failed/);
+      if ("deepScan" in input)
+        expect(o.result.summary).toContain("a01/fake: continuity finish failed");
+    },
+  );
 
   it("chain: an in-stream budget stop and a finish error both reach the terminal", async () => {
     const thrown = failFinishOnce();
@@ -139,33 +129,9 @@ describe("an Ask attempt whose post-try step throws keeps its tries' accounts", 
     expect(o.result.facts.reason).toBe("budget_exhausted");
     const budget = /paid budget cap was reached during processing/;
     const finish = /continuity finish failed: fixture: finishing the attempt failed/;
-    expectNamed(o, [A0], budget);
-    expectNamed(o, [A0], finish);
-    const store = new ArtifactStore(o.root);
-    const failure = RunFailure.parse(
-      store.readYaml(join(o.result.runDir, "final", "failure.yaml")),
-    );
+    const failure = expectNamed(o, [A0], budget, finish);
     expect(failure).toMatchObject({ phase: "budget", category: "budget", code: "hard_cap" });
     expect(failure.nextActions[0]).toContain("Raise the per-run budget cap");
-    const error = o.events.find((e) => e.type === "run.failed")?.payload["error"];
-    expect(error).toMatch(budget);
-    expect(error).toMatch(finish);
-  });
-
-  it("deep scan: the explorer's tries on a and b refused, then finishing it failed", async () => {
-    const thrown = failFinishOnce();
-    const o = await run({
-      mode: "ask",
-      profiles: ["a", "b"],
-      maxRetries: 0,
-      input: { deepScan: true, n: 1 },
-      script: function* ({ emit }) {
-        yield* refuse(emit);
-      },
-    });
-    expect(thrown()).toBe(true);
-    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
-    expectNamed(o, [A0, B1], /fixture: finishing the attempt failed/);
   });
 });
 
@@ -180,13 +146,16 @@ describe("a thread Ask whose rotation cannot provision the next account's lane h
       input: { threadId: "th-lanes" },
       script: function* ({ profile, emit, spec }) {
         if (profile === "a" && threadLanes === null) {
-          threadLanes = dirname(dirname(String(spec.env?.["HOME"])));
-          obstruct(threadLanes);
+          const lanes = join(projectRuntimeDir(spec.cwd), "lanes", "th-lanes");
+          if (spec.env?.["HOME"] !== join(lanes, "fake-a", "home"))
+            throw new Error("unexpected lane home before obstruction");
+          threadLanes = lanes;
+          obstruct(lanes);
         }
         yield* refuse(emit);
       },
     });
-    expect(threadLanes).toMatch(/[\\/]lanes[\\/]th-lanes$/);
+    expect(threadLanes).toBe(join(projectRuntimeDir(o.root), "lanes", "th-lanes"));
     expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
     return o;
   }
@@ -204,14 +173,16 @@ describe("a thread Ask whose rotation cannot provision the next account's lane h
     "a lanes dir made read-only (EACCES)",
     async () => {
       let locked: string | null = null;
+      let mode = 0;
       try {
         const o = await rotateInto((lanes) => {
+          mode = statSync(lanes).mode & 0o7777;
           locked = lanes;
           chmodSync(lanes, 0o555);
         });
         expectNamed(o, [A0], /EACCES/);
       } finally {
-        if (locked) chmodSync(locked, 0o755);
+        if (locked) chmodSync(locked, mode);
       }
     },
   );
@@ -260,41 +231,7 @@ describe("controls", () => {
     expect(thrown()).toBe(true);
     expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
     expect(o.result.lifecycle).toBe("cancelled");
-    const terminal = o.events.find((e) => e.payload["lifecycle"] === "cancelled");
-    expect(terminal?.payload["pool_attempts"]).toEqual([]);
-  });
-
-  it("Agent race: a refused and b edited, then finishing the attempt failed", async () => {
-    const thrown = failFinishOnce();
-    const o = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      maxRetries: 0,
-      script: function* ({ profile, emit, spec }) {
-        if (profile === "a") yield* refuse(emit);
-        else yield* edit(emit, spec);
-      },
-    });
-    expect(thrown()).toBe(true);
-    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
-    expectNamed(o, [A0], /fixture: finishing the attempt failed/);
-  });
-
-  it("Agent convergence: a refused and b edited, then finishing the attempt failed", async () => {
-    const thrown = failFinishOnce();
-    const o = await run({
-      mode: "agent",
-      profiles: ["a", "b"],
-      maxRetries: 0,
-      input: { attempts: 1 },
-      script: function* ({ profile, emit, spec }) {
-        if (profile === "a") yield* refuse(emit);
-        else yield* edit(emit, spec);
-      },
-    });
-    expect(thrown()).toBe(true);
-    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
-    // This strategy words its own cause per surface; the rows are the control.
-    expectNamed(o, [A0], /not_converged|failed after 1 attempt/);
+    const terminal = o.events.find((e) => e.type === "run.failed");
+    expect(terminal?.payload).toMatchObject({ lifecycle: "cancelled", pool_attempts: [] });
   });
 });

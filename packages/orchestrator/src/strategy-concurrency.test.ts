@@ -40,7 +40,13 @@ function firstWave(expected: number) {
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const state = { active: 0, peak: 0, started: 0, byIntent: {} as Record<string, number> };
+  const state = {
+    planners: [] as string[],
+    active: 0,
+    peak: 0,
+    started: 0,
+    byIntent: {} as Record<string, number>,
+  };
   return {
     state,
     ready,
@@ -72,6 +78,7 @@ function instrumentedFake(id: string, wave: Wave): HarnessAdapter {
       return ConformanceReport.parse({ ...(await base.doctor(spec)), harness_id: id });
     },
     async *run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent> {
+      if (spec.intent === "plan") wave.state.planners.push(id);
       await wave.enter(spec.intent);
       try {
         yield* base.run(spec);
@@ -142,6 +149,36 @@ describe("configured ordinary strategy concurrency caps", () => {
       expect(wave.state.peak).toBe(limit);
     },
   );
+
+  it("waits for every admitted worker before rethrowing a sibling failure", async () => {
+    const wave = firstWave(1);
+    const failure = new Error("setup rejected");
+    const run = runParallelCandidates(
+      ["fail", "slow"],
+      caps({ max_parallel_candidates: 2 }),
+      async (item) => {
+        if (item === "fail") throw failure;
+        await wave.enter("candidate");
+        wave.leave();
+      },
+    );
+    const outcome = run.catch((reason: unknown) => reason);
+    try {
+      // Let the rejection propagate through the worker pool while its sibling is still held.
+      const pending = Symbol("pending");
+      const first = await Promise.race([
+        outcome,
+        new Promise((resolve) => setImmediate(() => resolve(pending))),
+      ]);
+      expect(wave.state.active).toBe(1);
+      expect(first).toBe(pending);
+    } finally {
+      wave.release();
+      await outcome;
+    }
+    await expect(run).rejects.toBe(failure);
+    expect(wave.state.active).toBe(0);
+  });
 
   it.each([2, 6])(
     "runs a best-of first wave of exactly %i candidates and drains the queue",
@@ -248,7 +285,7 @@ describe("configured ordinary strategy concurrency caps", () => {
       });
       const result = await inspectFirstWave(run, wave, () => expect(wave.state.active).toBe(width));
       expect(result.lifecycle).toBe("succeeded");
-      expect(wave.state.byIntent.plan).toBe(width);
+      expect([...wave.state.planners].sort()).toEqual([...ids].sort());
       expect(wave.state.byIntent.synthesize).toBe(1);
       expect(wave.state.peak).toBe(width);
       expect(events(result).find((e) => e.type === "council.started")?.payload).toEqual({
@@ -274,6 +311,7 @@ describe("configured ordinary strategy concurrency caps", () => {
       council: true,
       n: 5,
     };
+    wave.release(); // A broken cap should fail on the result without waiting for a wave.
     await expect(orch.run(request)).rejects.toMatchObject({
       code: "council_width_exceeded",
       status: 400,
@@ -300,7 +338,7 @@ describe("configured ordinary strategy concurrency caps", () => {
     });
     const result = await inspectFirstWave(run, wave, () => expect(wave.state.active).toBe(3));
     expect(result.lifecycle).toBe("succeeded");
-    expect(wave.state.byIntent.plan).toBe(3);
+    expect([...wave.state.planners].sort()).toEqual([...ids].sort());
     expect(wave.state.peak).toBe(3);
     expect(events(result).find((e) => e.type === "council.started")?.payload).toEqual({
       requested: 5,

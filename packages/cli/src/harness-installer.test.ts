@@ -1,14 +1,15 @@
 import { spawnSync, type SpawnSyncOptions } from "node:child_process";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { spawnProcess, type ChildStdin } from "@claudexor/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "./args.js";
+import { harnessCommand } from "./harness-command.js";
+import * as installer from "./harness-installer.js";
 import {
   MAINTENANCE_EVIDENCE_PREFIX,
   harnessInstallCommand,
   harnessMutationCommand,
-  retiredInstallFlags,
 } from "./harness-installer.js";
 import { executable, result, vendorFixture } from "./test-support/vendor-program-fixture.js";
 
@@ -27,14 +28,25 @@ function capture() {
   return () => output;
 }
 describe("harness install/update CLI", () => {
-  it.each(["--target=local", "--target=remote", "--release-tested"])(
-    "hard-errors the retired flag %s with the new spelling",
-    async (flag) => {
+  it.each(["--release-tested", "--target=local", "--target=remote"])(
+    "dispatch refuses the retired installer flag %s before starting the installer",
+    (flag) => {
+      const install = vi.spyOn(installer, "harnessInstallCommand").mockResolvedValue(0);
       const output = capture();
-      const args = parseArgs(["harness", "install", "codex", flag, "--json", "--yes"]);
-      expect(retiredInstallFlags(args)).toContain("retired");
-      expect(await harnessInstallCommand(args, true)).toBe(2);
-      expect(output()).toContain("harness install <id> --yes");
+      for (const mode of [["--dry-run"], ["--json", "--yes"]]) {
+        const before = output().length;
+        const args = parseArgs(["harness", "install", "codex", flag, ...mode]);
+        expect(harnessCommand(args, true)).toBe(2);
+        const error = JSON.parse(output().slice(before));
+        expect(error).toMatchObject({
+          ok: false,
+          exitCode: 2,
+          code: "invalid_argument",
+          message: expect.stringContaining("retired"),
+        });
+        expect(error.message).toContain("harness install <id> --yes");
+      }
+      expect(install).not.toHaveBeenCalled();
     },
   );
   it.each(["previous", "baseline", "latest", "^1.0.0"])(
@@ -56,6 +68,18 @@ describe("harness install/update CLI", () => {
       await harnessMutationCommand(parseArgs(["harness", "update", "codex", "--json"]), true),
     ).toBe(2);
     expect(output()).toContain("--yes");
+    const child = spawnSync(
+      process.execPath,
+      [resolve("packages/cli/dist/cli.js"), "harness", "update", "missing-fixture"],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    expect(child.status, child.stderr).toBe(2);
+    expect(child.stdout).toBe("");
+    expect(child.stderr).toContain("--yes");
   });
   it("installs missing through the vendor command and prints one full receipt", async () => {
     const w = vendorFixture();
@@ -87,10 +111,10 @@ describe("harness install/update CLI", () => {
     roots.push(w.home);
     capture();
     executable(w.installed);
-    let mutations = 0;
+    const mutations: string[][] = [];
     w.options.spawn = ((bin: string, args: readonly string[] = [], opts: SpawnSyncOptions = {}) => {
       if (args[0] === "--version") return spawnSync(bin, args, opts);
-      mutations++;
+      mutations.push([bin, ...args]);
       return result("Already current");
     }) as typeof spawnSync;
     expect(
@@ -100,7 +124,7 @@ describe("harness install/update CLI", () => {
         w.options,
       ),
     ).toBe(0);
-    expect(mutations).toBe(0);
+    expect(mutations).toEqual([]);
     expect(
       await harnessMutationCommand(
         parseArgs(["harness", "update", "fixture", "--yes"]),
@@ -108,7 +132,7 @@ describe("harness install/update CLI", () => {
         w.options,
       ),
     ).toBe(0);
-    expect(mutations).toBe(1);
+    expect(mutations).toEqual([[w.installed, "update"]]);
   });
   it.each([false, true])(
     "shows why npm conversion failed beside a failed installer (json: %s)",
@@ -165,27 +189,32 @@ describe("harness install/update CLI", () => {
   );
 });
 
-it("the real CLI child acknowledges both conversion commands and closes its protocol input", async () => {
-  const w = vendorFixture();
-  roots.push(w.home);
-  const entry = join(
-    w.home,
-    ".claudexor/node/lib/node_modules/@fixture/harness/bin/fixture-harness",
-  );
-  executable(entry);
-  writeFileSync(
-    join(dirname(dirname(entry)), "package.json"),
-    JSON.stringify({ name: "@fixture/harness", bin: { "fixture-harness": "bin/fixture-harness" } }),
-  );
-  const launcher = join(w.home, ".claudexor/node/bin/fixture-harness");
-  mkdirSync(dirname(launcher), { recursive: true });
-  symlinkSync(entry, launcher);
-  const script = join(w.home, "cli-fixture.mjs");
-  const module = new URL("../dist/harness-installer.js", import.meta.url).href;
-  const core = new URL("../../core/dist/index.js", import.meta.url).href;
-  writeFileSync(
-    script,
-    String.raw`
+it.each(["ack", "refuse"])(
+  "the CLI child waits for the second conversion acknowledgement (%s) and closes stdin",
+  async (reply) => {
+    const w = vendorFixture();
+    roots.push(w.home);
+    const entry = join(
+      w.home,
+      ".claudexor/node/lib/node_modules/@fixture/harness/bin/fixture-harness",
+    );
+    executable(entry);
+    writeFileSync(
+      join(dirname(dirname(entry)), "package.json"),
+      JSON.stringify({
+        name: "@fixture/harness",
+        bin: { "fixture-harness": "bin/fixture-harness" },
+      }),
+    );
+    const launcher = join(w.home, ".claudexor/node/bin/fixture-harness");
+    mkdirSync(dirname(launcher), { recursive: true });
+    symlinkSync(entry, launcher);
+    const script = join(w.home, "cli-fixture.mjs");
+    const module = new URL("../dist/harness-installer.js", import.meta.url).href;
+    const core = new URL("../../core/dist/index.js", import.meta.url).href;
+    writeFileSync(
+      script,
+      String.raw`
 import { harnessMutationCommand } from ${JSON.stringify(module)};
 import { defineHarnessProgram } from ${JSON.stringify(core)};
 import { spawnSync } from "node:child_process";
@@ -204,29 +233,41 @@ options.spawn = (bin, args, opts) => {
 };
 process.exitCode = await harnessMutationCommand({ _: ["harness", "update", "fixture"], flags: { yes: true, "vendor-version": "3.4.5" } }, true, options);
 `,
-  );
-  const frames: Array<{ commands: unknown[] }> = [];
-  let stdout = "";
-  let input: ChildStdin | undefined;
-  for await (const event of spawnProcess(process.execPath, [script], {
-    env: { CLAUDEXOR_MAINTENANCE_PROTOCOL: "1" },
-    keepStdinOpen: true,
-    onSpawn: (io) => {
-      input = io;
-    },
-    timeoutMs: 10_000,
-    cancelKillDelayMs: 0,
-  })) {
-    if (event.type === "stderr" && event.line.startsWith(MAINTENANCE_EVIDENCE_PREFIX)) {
-      frames.push(JSON.parse(event.line.slice(MAINTENANCE_EVIDENCE_PREFIX.length)));
-      input!.write("ack\n");
-    } else if (event.type === "stdout") stdout += event.line;
-    else if (event.type === "exit") expect(event.code).toBe(0);
-  }
-  expect(frames.map((frame) => frame.commands.length)).toEqual([1, 2]);
-  expect(JSON.parse(stdout)).toMatchObject({
-    ok: true,
-    commands: [{ binary: "/bin/sh" }, { binary: w.installed }],
-    after: { path: w.installed, version: "3.4.5" },
-  });
-});
+    );
+    const frames: Array<{ commands: unknown[] }> = [];
+    let stdout = "";
+    let input: ChildStdin | undefined;
+    let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    for await (const event of spawnProcess(process.execPath, [script], {
+      env: { CLAUDEXOR_MAINTENANCE_PROTOCOL: "1" },
+      keepStdinOpen: true,
+      onSpawn: (io) => {
+        input = io;
+      },
+      timeoutMs: 10_000,
+      cancelKillDelayMs: 0,
+    })) {
+      if (event.type === "stderr" && event.line.startsWith(MAINTENANCE_EVIDENCE_PREFIX)) {
+        frames.push(JSON.parse(event.line.slice(MAINTENANCE_EVIDENCE_PREFIX.length)));
+        input!.write(frames.length === 1 ? "ack\n" : reply + "\n");
+      } else if (event.type === "stdout") stdout += event.line;
+      else if (event.type === "exit") exit = event;
+    }
+    expect(frames.map((frame) => frame.commands.length)).toEqual([1, 2]);
+    expect(exit).toMatchObject({ code: reply === "ack" ? 0 : 1, signal: null });
+    const receipt = JSON.parse(stdout);
+    expect(receipt.commands).toMatchObject([{ binary: "/bin/sh" }, { binary: w.installed }]);
+    if (reply === "ack") {
+      expect(receipt).toMatchObject({ ok: true, after: { path: w.installed, version: "3.4.5" } });
+    } else {
+      expect(receipt).toMatchObject({
+        ok: false,
+        problem: { message: expect.stringContaining("did not acknowledge") },
+      });
+      const version = spawnSync(w.installed, ["--version"], { encoding: "utf8", timeout: 10_000 });
+      expect(version.status, version.stderr).toBe(0);
+      expect(version.stdout.trim()).toBe("2.0.0");
+      expect(existsSync(launcher)).toBe(true);
+    }
+  },
+);

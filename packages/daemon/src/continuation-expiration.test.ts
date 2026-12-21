@@ -30,16 +30,15 @@ function records() {
     };
   });
 }
-it("does not reread large evidence bodies during ordinary unexpired admission", () => {
+it("can use an intact older source beyond a retired intermediate link", () => {
   const chain = records();
   expect(() => admitContinuationRequest({ continueFrom: "head" }, chain)).not.toThrow();
   expect(readContinuationEvidence).not.toHaveBeenCalled();
-});
-it("can use an intact older source beyond a retired intermediate link", () => {
-  const chain = records();
   writeFileSync(join(chain[0]!.runDir!, "final", "answer.md"), "Intact earlier evidence");
   writeFileSync(join(chain[1]!.runDir!, "tombstone.yaml"), "expired");
   expect(() => admitContinuationRequest({ continueFrom: "head" }, chain)).not.toThrow();
+  expect(readContinuationEvidence).toHaveBeenCalledWith(chain[0]!.runDir);
+  expect(readContinuationEvidence).not.toHaveBeenCalledWith(chain[1]!.runDir);
   rmSync(join(chain[0]!.runDir!, "final", "answer.md"));
   expect(() => admitContinuationRequest({ continueFrom: "head" }, chain)).toThrow(
     expect.objectContaining({ code: "run_expired_by_retention" }),

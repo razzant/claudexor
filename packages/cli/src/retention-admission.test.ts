@@ -65,27 +65,19 @@ function run(
   });
 }
 function admit(request: Record<string, unknown>) {
-  try {
-    admitCommandRequest(sql.graph.commands, request, "run.create");
-    return "accepted";
-  } catch (error) {
-    const e = error as { code?: string; status?: number; message?: string };
-    return `refused ${e.status ?? ""} ${e.code ?? e.message}`;
-  }
+  return admitCommandRequest(sql.graph.commands, request, "run.create");
 }
 
 it("names Run Again when Exact Retry source evidence has expired", () => {
   run("old-failed", "failed", {}, true);
-  expect(() =>
-    admitCommandRequest(sql.graph.commands, { ...base(), retryOf: "old-failed" }, "run.create"),
-  ).toThrow(
+  expect(() => admit({ ...base(), retryOf: "old-failed" })).toThrow(
     expect.objectContaining({
       code: "run_expired_by_retention",
       requiredActions: expect.arrayContaining([expect.stringContaining("Run Again")]),
     }),
   );
   run("intact", "failed");
-  expect(admit({ ...base(), retryOf: "intact" })).toBe("accepted");
+  expect(() => admit({ ...base(), retryOf: "intact" })).not.toThrow();
 });
 
 it.each(["answer", "capsule", "resumable"])(
@@ -129,7 +121,7 @@ it.each(["answer", "capsule", "resumable"])(
         ),
       );
     const request = { ...base(), prompt: "continue", continueFrom: "head" };
-    expect(admit(request)).toBe("accepted");
+    expect(() => admit(request)).not.toThrow();
     expect(
       continuationForRun(ControlRunStartRequest.parse(request), sql.graph.commands.queries).from,
     ).toMatchObject({
@@ -143,6 +135,12 @@ it("refuses when the expired ancestor is the only source of continuation evidenc
   run("ancestor", "interrupted", {}, true);
   run("head", "failed", { continueFrom: "ancestor" });
   const dir = join(new ArtifactStore(repo).runsDir(), "head");
-  rmSync(join(dir, "final", "answer.md"));
-  expect(admit({ ...base(), continueFrom: "head" })).toContain("run_expired_by_retention");
+  const answer = join(dir, "final", "answer.md");
+  rmSync(answer);
+  const request = { ...base(), continueFrom: "head" };
+  expect(() => admit(request)).toThrow(
+    expect.objectContaining({ code: "run_expired_by_retention", status: 410 }),
+  );
+  writeFileSync(answer, "Restored answer");
+  expect(() => admit(request)).not.toThrow();
 });

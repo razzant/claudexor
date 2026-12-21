@@ -22,19 +22,21 @@ interface Observed {
  */
 function slowPublication(time: Clock) {
   let armed = false;
+  let fired = false;
   return {
     install(store: Observed) {
       const publish = store.observations.publish.bind(store.observations);
       store.observations.publish = (changed) => {
         if (armed) {
           armed = false;
+          fired = true;
           time.advance(1_500);
         }
         publish(changed);
       };
     },
     arm: () => void (armed = true),
-    fired: () => !armed,
+    fired: () => fired,
   };
 }
 
@@ -46,13 +48,14 @@ describe("run-deadline/1: a terminal's facts are taken at its SQL commit", () =>
     const slow = slowPublication(time);
     const deadlineAt = time.iso(2_000);
     const runDir = temp();
+    let persisted: unknown;
     const d = await sqlDaemon(time, (sql) => async (_params, ctx) => {
       slow.install(sql.store as unknown as Observed);
       const runId = `run-${ctx.jobId}`;
       ctx.onRunStart({ runId, taskId: `task-${ctx.jobId}`, runDir });
       time.advance(1_000);
       slow.arm(); // the terminal's own mutation publishes slowly
-      sql.graph.commands
+      persisted = sql.graph.commands
         .findById(ctx.jobId)!
         .persistTerminal(ctx.jobId, terminalEvent(runId, ctx.jobId), null, () =>
           ctx.deadlineScope?.terminalCommitted(),
@@ -64,10 +67,12 @@ describe("run-deadline/1: a terminal's facts are taken at its SQL commit", () =>
         { label: "terminal", deadline: { at: deadlineAt } },
         { idempotencyKey: "t", clientId: "t" },
       );
-      await until(
+      const result = await until(
         () => d.client.status(job.id),
         (r) => finished(r.state),
       );
+      expect(result.state).toBe("succeeded");
+      expect(persisted).toMatchObject({ state: "materialized" });
       expect(slow.fired(), "the terminal's publication was slow").toBe(true);
       expect(await d.client.runDeadline(job.id, { action: "read" })).toMatchObject({
         state: "closed",

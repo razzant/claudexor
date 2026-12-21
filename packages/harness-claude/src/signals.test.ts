@@ -159,8 +159,14 @@ describe("claude D-16 signal fixtures", () => {
       "sig",
     );
     expect(out).toHaveLength(2);
-    const rejection = out?.find((event) => event.rate_limit);
-    expect(out?.find((event) => event.quota)?.quota?.constraints[0]?.used_ratio).toBeNull();
+    const rejections = out?.filter((event) => event.rate_limit);
+    expect(rejections).toHaveLength(1);
+    const rejection = rejections?.[0];
+    expect(out?.find((event) => event.quota)?.quota?.constraints[0]).toMatchObject({
+      used_ratio: null,
+      applies_to_models: ["opus"],
+      applies_to_model_prefixes: ["claude-opus-"],
+    });
     expect(rejection?.type).toBe("status");
     expect(rejection?.rate_limit?.resets_at).toBe(new Date(1784774400 * 1000).toISOString());
     expect(rejection?.rate_limit).toEqual(
@@ -185,6 +191,7 @@ describe("claude D-16 signal fixtures", () => {
     expect(out?.[0]?.rate_limit).toMatchObject({ resets_at: null, retry_delay_ms: null });
     expect(out?.[0]?.rate_limit).not.toHaveProperty("constraint_id");
     expect(out?.[0]?.rate_limit).not.toHaveProperty("applies_to_models");
+    expect(out?.[0]?.rate_limit).not.toHaveProperty("applies_to_model_prefixes");
   });
 
   it("org-disabled-subscription: typed oauth_org_not_allowed status; result prose is never answer material", () => {
@@ -224,19 +231,21 @@ describe("claude D-16 signal fixtures", () => {
   });
 
   it("a successful result never emits the entitlement status even if prose echoes the phrase", () => {
+    const result =
+      "Report: the org message 'organization has disabled Claude subscription access' was seen in logs.";
     const out = createClaudeParser()(
       {
         type: "result",
         subtype: "success",
-        result:
-          "Report: the org message 'organization has disabled Claude subscription access' was seen in logs.",
+        result,
         usage: { input_tokens: 1, output_tokens: 1 },
       },
       "sig",
     );
-    expect((out ?? []).some((e) => e.status?.error_category === "oauth_org_not_allowed")).toBe(
-      false,
-    );
+    expect(out?.find((event) => event.type === "message" && event.final)).toMatchObject({
+      text: result,
+    });
+    expect(out?.some((e) => e.status?.error_category === "oauth_org_not_allowed")).toBe(false);
   });
 
   it("maps rapid_refill_breaker terminal_reason to the continuation-eligible repeated_refill cause", () => {

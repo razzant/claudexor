@@ -1,4 +1,5 @@
 import AppKit
+import Vision
 import SwiftUI
 import Testing
 @testable import ClaudexorApp
@@ -18,6 +19,7 @@ struct SafeFilePreviewRenderingTests {
         let priorPolicy = application.activationPolicy()
         application.setActivationPolicy(.prohibited)
         defer { application.setActivationPolicy(priorPolicy) }
+
 
         let markdown = """
         # Consumer heading
@@ -51,7 +53,7 @@ struct SafeFilePreviewRenderingTests {
         #expect(formatted.contains("let passive = true"))
         #expect(formatted.contains("![unloaded image](https://example.invalid/never-fetch.png)"))
         #expect(!formatted.contains("# Consumer heading"))
-        try capture(host, named: "markdown-formatted")
+        try capture(host, named: "markdown-formatted", showing: ["Passive"])
         host.appearance = NSAppearance(named: .darkAqua)
         try await settle(host)
         try capture(host, named: "markdown-formatted-dark")
@@ -99,9 +101,6 @@ struct SafeFilePreviewRenderingTests {
         let (errorWindow, errorHost) = makeHost(text: nil, name: "unreadable.md", kind: .markdown)
         defer { errorWindow.close() }
         try await settle(errorHost)
-        // Unshown SwiftUI windows expose selected native text but omit these
-        // nonselectable labels from AX. Their PNGs require visual inspection;
-        // pixel capture alone is not an automated assertion of the label text.
         try capture(errorHost, named: "markdown-unavailable")
 
         let (boundedWindow, boundedHost) = makeHost(
@@ -114,13 +113,16 @@ struct SafeFilePreviewRenderingTests {
         // The existing per-cell bound keeps this render-cap fixture small on
         // screen: only 500 cell characters reach layout, never 200,000 glyphs.
         let capped = "| Bounded cell |\n| --- |\n| " +
-            String(repeating: "a", count: MarkdownOutputView.renderCharCap + 1) + " |"
+            String(repeating: "a", count: 200_001) + " |"
         let (capWindow, capHost) = makeHost(text: capped, name: "render-cap.md", kind: .markdown)
         defer { capWindow.close() }
         try await settle(capHost)
-        #expect(accessibilityText(capHost).contains("Bounded cell"))
-        #expect(!accessibilityText(capHost).contains(String(repeating: "a", count: 501)))
-        try capture(capHost, named: "markdown-render-cap")
+        let content = accessibilityText(capHost)
+        #expect(content.contains("Bounded cell"))
+        #expect(content.components(separatedBy: "\n").contains(String(repeating: "a", count: 500) + "…"))
+        #expect(!content.contains(String(repeating: "a", count: 501)))
+        #expect(content.contains("30 more characters not formatted here"))
+        try capture(capHost, named: "markdown-render-cap", showing: ["Bounded cell", "30 more characters not formatted here"])
     }
 
     private func makeHost(
@@ -151,21 +153,8 @@ struct SafeFilePreviewRenderingTests {
         host.displayIfNeeded()
     }
 
-    private func accessibilityNodes(_ root: NSView) -> [any NSAccessibilityProtocol] {
-        var pending: [Any] = [root]
-        if let window = root.window { pending.append(window) }
-        var seen: Set<ObjectIdentifier> = []
-        var result: [any NSAccessibilityProtocol] = []
-        while let next = pending.popLast() {
-            let object = next as AnyObject
-            guard seen.insert(ObjectIdentifier(object)).inserted else { continue }
-            if let view = next as? NSView { pending.append(contentsOf: view.subviews) }
-            guard let node = next as? any NSAccessibilityProtocol else { continue }
-            result.append(node)
-            pending.append(contentsOf: node.accessibilityChildren() ?? [])
-            pending.append(contentsOf: NSAccessibility.unignoredChildren(from: node.accessibilityChildren() ?? []))
-        }
-        return result
+    private func accessibilityText(_ root: NSView) -> String {
+        hostedAccessibilityText(root).joined(separator: "\n")
     }
 
     private func nativeViews(_ root: NSView) -> [NSView] {
@@ -181,18 +170,19 @@ struct SafeFilePreviewRenderingTests {
         nativeViews(root).first { ($0 as? NSScrollView)?.documentView is NSTextView }
     }
 
-    private func accessibilityText(_ root: NSView) -> String {
-        accessibilityNodes(root).flatMap { node in
-            [node.accessibilityLabel(), node.accessibilityTitle(), node.accessibilityValue() as? String].compactMap { $0 }
-        }.joined(separator: "\n")
-    }
-
-    private func capture(_ host: NSView, named name: String) throws {
+    private func capture(_ host: NSView, named name: String, showing expected: [String] = []) throws {
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         #expect(bitmap.pixelsWide >= 900)
         #expect(bitmap.pixelsHigh >= 760)
         let data = try #require(bitmap.representation(using: .png, properties: [:]))
+        if !expected.isEmpty {
+            let recognition = VNRecognizeTextRequest()
+            recognition.recognitionLanguages = ["en-US"]
+            try VNImageRequestHandler(data: data).perform([recognition])
+            let lines = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+            for text in expected { #expect(lines.contains(text), "\(name) does not show \(text)") }
+        }
         if let output = ProcessInfo.processInfo.environment["C347_RENDER_OUTPUT"] {
             let directory = URL(fileURLWithPath: output, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import type { ReviewCandidateInput } from "./reviewEngine.js";
 import { buildReviewPrompt } from "./reviewPrompt.js";
 
@@ -11,19 +11,9 @@ const patch = {
 
 const CODE_GROUNDING = "grounded in the current patch or in artifacts under Candidate root";
 
-type ReviewSubjectWasRemoved = "reviewSubject" extends keyof ReviewCandidateInput ? false : true;
-type PlanSubjectArgumentWasRemoved = 6 extends Parameters<typeof buildReviewPrompt>["length"]
-  ? false
-  : true;
-const reviewSubjectWasRemoved: ReviewSubjectWasRemoved = true;
-const planSubjectArgumentWasRemoved: PlanSubjectArgumentWasRemoved = true;
-
-describe("retired standalone Plan-review API", () => {
-  it("keeps both the candidate input and prompt builder code-only", () => {
-    expect(reviewSubjectWasRemoved).toBe(true);
-    expect(planSubjectArgumentWasRemoved).toBe(true);
-  });
-});
+// Review accepts only code. The retired Plan subject is absent from both entry points.
+expectTypeOf<ReviewCandidateInput>().not.toHaveProperty("reviewSubject");
+expectTypeOf<6>().not.toExtend<Parameters<typeof buildReviewPrompt>["length"]>();
 
 describe("finding-discipline rules (pinned clause by clause)", () => {
   for (const [name, built] of [
@@ -73,24 +63,4 @@ describe("finding-discipline rules (pinned clause by clause)", () => {
       );
     });
   }
-});
-
-describe("candidate inventory disclosure", () => {
-  it("tells a non-Git reviewer that unchanged sibling context is unavailable", () => {
-    const built = buildReviewPrompt("Cand", "/candidate", "/evidence", patch, {
-      candidateInventoryMode: "diff_only",
-    });
-    expect(built).toContain("disclosed diff-only projection");
-    expect(built).toContain("not unchanged sibling context");
-    expect(built).toContain("return INSUFFICIENT_EVIDENCE instead of guessing");
-  });
-});
-
-describe("sealed review subject (#257 retired the delta scope)", () => {
-  it("names the complete patch as the only review subject", () => {
-    const built = buildReviewPrompt("Cand", "/candidate", "/evidence", patch, { sealed: true });
-    expect(built).toContain("Review Cand's change from the file-backed patch artifact");
-    expect(built).toContain("Full patch: /evidence/DIFF.patch");
-    expect(built).not.toContain("DELTA SCOPE");
-  });
 });

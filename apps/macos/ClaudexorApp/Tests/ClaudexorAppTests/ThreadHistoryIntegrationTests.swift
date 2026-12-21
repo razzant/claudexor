@@ -92,11 +92,22 @@ struct ThreadHistoryIntegrationTests {
         #expect(workspaceGets == 1 && runGets == 0)
     }
 
-    @Test func fullPromptChunksAreOnlyRequestedByAnExplicitAction() async throws {
+    @Test(arguments: [false, true])
+    func fullPromptChunksAreOnlyRequestedByAnExplicitAction(truncated: Bool) async throws {
         defer { HistoryURLProtocol.handler = nil }
         let source = try HistoryTestSource(count: 1)
         let (model, _) = makeModel(.local)
         let prompt = String(repeating: "é", count: 20_000)
+        if truncated {
+            source.transform = { json in
+                var turns = json["turns"] as! [[String: Any]]
+                let preview = String(prompt.prefix(500))
+                turns[0]["prompt"] = preview
+                turns[0]["promptInfo"] = ["textBytes": preview.utf8.count,
+                    "totalTextBytes": prompt.utf8.count, "truncated": true]
+                json["turns"] = turns
+            }
+        }
         var offsets: [Int] = []
         HistoryURLProtocol.handler = { request in
             if request.url!.path.hasSuffix("/history") { return (200, try JSONEncoder().encode(source.page(nil))) }
@@ -114,6 +125,9 @@ struct ThreadHistoryIntegrationTests {
         }
         await model.openThread(source.detail.thread.id)
         await model.selectedHistory?.refresh()
+        let first = try #require(model.selectedHistory?.rows.first)
+        #expect(first.promptInfo.truncated == truncated)
+        if truncated { #expect(first.promptInfo.totalTextBytes == 40_000 && first.prompt.utf8.count == 1_000) }
         #expect(offsets.isEmpty)
         let full = try await model.fullHistoryPrompt(turnID: "mock-turn-0", locationID: .local, threadID: source.detail.thread.id)
         #expect(full == prompt && offsets == [0, 32_768])

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
+import { HarnessRunSpec } from "@claudexor/schema";
 import { claudeArgsForSpec, createClaudeAdapter } from "./index.js";
 
 /**
@@ -37,29 +37,14 @@ describe("claude native access disclosure", () => {
   });
 
   it("web off keeps the web tools out of the allowlist and in the deny list", () => {
-    const disclosed = createClaudeAdapter().nativeAccess?.(spec("readonly", "off")) ?? "";
+    const request = spec("readonly", "off");
+    const disclosed = createClaudeAdapter().nativeAccess?.(request) ?? "";
     expect(disclosed).toContain("--tools Read,Glob,Grep,AskUserQuestion ");
-    expect(disclosed).toContain("WebSearch,WebFetch");
+    expect(disclosed).toContain("--allowedTools Read,Glob,Grep ");
     expect(disclosed.split("--disallowedTools ")[1]).toContain("WebSearch,WebFetch");
-  });
-
-  it("a refused readonly profile launches nothing and emits no native start", async () => {
-    let launched = false;
-    const claude = createClaudeAdapter({
-      probeReadonlyProfile: async () => ({
-        supported: false,
-        detail: "fixture: missing flags",
-        missingFlags: ["--tools"],
-      }),
-      runCliHarness: async function* () {
-        launched = true;
-      },
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of claude.run(spec("readonly"))) events.push(event);
-    expect(launched).toBe(false);
-    expect(events.map((event) => event.type)).toEqual(["error", "completed"]);
-    expect(events[0]?.payload?.["code"]).toBe("readonly_enforcement_unavailable");
+    const args = claudeArgsForSpec(request);
+    expect(args.filter((arg) => arg === "--allowedTools")).toHaveLength(1);
+    expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read,Glob,Grep");
   });
 
   it("workspace_write names acceptEdits and the pre-approved shell", () => {

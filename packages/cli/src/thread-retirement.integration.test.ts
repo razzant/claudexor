@@ -13,6 +13,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -23,7 +24,7 @@ import type { Worker } from "node:worker_threads";
 import { dirname, join } from "node:path";
 import { resolve } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DaemonControlApiServer, collectNativeRunSessions } from "@claudexor/control-api";
 import {
   EngineStore,
@@ -53,6 +54,7 @@ import { registerConfigDirProfile } from "./profile-registration.js";
 import { createRetentionRunner } from "./retention-service.js";
 import { sqlActivityRecords } from "./sql-daemon-queries.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
+import { receiveThreadItem } from "./test-support/thread-export.js";
 import { exportThreadBundle, retireThreadBundle } from "./thread-export-command.js";
 import { laneCredentialStores, threadExportService } from "./thread-export-services.js";
 import { startupPurgeEffect, threadPurgeEffect, threadPurgeOwner } from "./thread-purge.js";
@@ -115,7 +117,9 @@ function snapshotBarrier() {
   };
 }
 
-async function fixture(options: { project?: boolean; closureBarrier?: boolean } = {}) {
+async function fixture(
+  options: { project?: boolean; isolated?: boolean; closureBarrier?: boolean } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "cx-retire-"));
   removals.push(() => rmSync(root, { recursive: true, force: true }));
   const projectRoot = options.project ? join(root, "project") : null;
@@ -159,7 +163,12 @@ async function fixture(options: { project?: boolean; closureBarrier?: boolean } 
   const service = () => exporter;
   const thread = graph.threads.createThread({
     title: "seat",
-    ...(projectRoot ? { repoRoot: projectRoot } : {}),
+    ...(projectRoot
+      ? {
+          repoRoot: projectRoot,
+          workspace: options.isolated ? ("isolated" as const) : ("in_place" as const),
+        }
+      : {}),
   });
   const pid = graph.threads.generationForThread(thread.id)!.pid;
   const lanes = join(projectRuntimeDir(projectRoot ?? noProject), "lanes", thread.id);
@@ -213,22 +222,13 @@ async function fixture(options: { project?: boolean; closureBarrier?: boolean } 
           plane: item.plane,
         });
       if (item.kind !== "file") continue;
-      const chunks: Buffer[] = [];
-      const headers: Record<string, unknown> = {};
-      const res = fakeResponse(chunks, headers);
-      await service().transferThreadExportItem(
+      const { bytes, sha256 } = await receiveThreadItem(
+        service(),
         thread.id,
         manifest.exportId,
         item.itemId,
-        res as never,
       );
-      const bytes = Buffer.concat(chunks);
-      entries.push({
-        itemId: item.itemId,
-        sha256: String(headers["ETag"]).replaceAll('"', ""),
-        sizeBytes: bytes.length,
-        plane: item.plane,
-      });
+      entries.push({ itemId: item.itemId, sha256, sizeBytes: bytes.length, plane: item.plane });
     }
     return entries;
   };
@@ -268,15 +268,6 @@ async function fixture(options: { project?: boolean; closureBarrier?: boolean } 
     },
     current: () => ({ store, graph }),
   };
-}
-
-import { PassThrough } from "node:stream";
-function fakeResponse(chunks: Buffer[], headers: Record<string, unknown>) {
-  const stream = new PassThrough();
-  stream.on("data", (chunk: Buffer) => chunks.push(chunk));
-  return Object.assign(stream, {
-    writeHead: (_status: number, values: Record<string, unknown>) => Object.assign(headers, values),
-  });
 }
 
 const started = (id: string, profile?: string) =>
@@ -384,6 +375,19 @@ describe("thread export: every try, every store, exact bytes", () => {
     expect(new Set(manifest.gaps.map((gap) => gap.code))).toEqual(
       new Set(["native_format_unqualified"]),
     );
+    for (const [path, expected] of [
+      [native("default", `projects/-a/${SID_C}.jsonl`), "copy one\n"],
+      [native("profile-p2", `projects/-b/${SID_C}.jsonl`), "copy two\n"],
+    ] as const) {
+      const item = manifest.items.find((entry) => entry.path === path)!;
+      const { bytes } = await receiveThreadItem(
+        f.service(),
+        f.thread.id,
+        manifest.exportId,
+        item.itemId,
+      );
+      expect(bytes.toString()).toBe(expected);
+    }
     const digests = await f.consumer(manifest);
     await expect(
       f.service().retireThread(f.thread.id, {
@@ -431,10 +435,8 @@ describe("thread export: every try, every store, exact bytes", () => {
     const home = defaultNativeCodexHome();
     const day = join(home, "sessions", "2026", "11", "01");
     const decoded = `${JSON.stringify({ text: "non-ascii é中" })}\n`;
-    write(
-      join(day, `rollout-2026-11-01T10-00-00-${SID_A}.jsonl.zst`),
-      zstdCompressSync(Buffer.from(decoded)),
-    );
+    const compressed = zstdCompressSync(Buffer.from(decoded));
+    write(join(day, `rollout-2026-11-01T10-00-00-${SID_A}.jsonl.zst`), compressed);
     write(join(day, `rollout-2026-11-01T11-00-00-${SID_A}.jsonl`), "plain part\n");
     let manifest = await f.service().threadExportManifest(f.thread.id);
     const part = manifest.items.find((item) => item.path.endsWith(".jsonl.zst"))!;
@@ -443,17 +445,12 @@ describe("thread export: every try, every store, exact bytes", () => {
       plane: "projection",
       sizeBytes: Buffer.byteLength(decoded),
     });
-    const chunks: Buffer[] = [];
-    const headers = {};
-    await f
-      .service()
-      .transferThreadExportItem(
-        f.thread.id,
-        manifest.exportId,
-        projection.itemId,
-        fakeResponse(chunks, headers) as never,
-      );
-    expect(Buffer.concat(chunks).toString()).toBe(decoded);
+    const plain = manifest.items.find((item) => item.path.endsWith(`T11-00-00-${SID_A}.jsonl`))!;
+    const read = async (id: string) =>
+      (await receiveThreadItem(f.service(), f.thread.id, manifest.exportId, id)).bytes;
+    expect(await read(part.itemId)).toEqual(compressed);
+    expect((await read(plain.itemId)).toString()).toBe("plain part\n");
+    expect((await read(projection.itemId)).toString()).toBe(decoded);
     expect(manifest.gaps.map((gap) => gap.code)).toEqual(["native_format_unqualified"]);
 
     write(join(day, `rollout-2026-11-01T12-00-00-${SID_A}.jsonl.zst`), "not a zstd frame");
@@ -510,11 +507,20 @@ describe("thread export: every try, every store, exact bytes", () => {
     const run = f.command({ id: "job-1", params: { threadId: f.thread.id, turnId: turn.id } });
     f.graph.threads.bindTurnRun(turn.id, run.runId);
     const manifest = await f.service().threadExportManifest(f.thread.id);
-    expect(manifest.items.find((item) => item.plane === "resource")).toMatchObject({
+    const resource = manifest.items.find((item) => item.plane === "resource")!;
+    expect(resource).toMatchObject({
       path: "resources/res-1/note.txt",
       sha256: attachment.sha256,
     });
     expect(manifest.gaps).toEqual([]);
+    const received = await receiveThreadItem(
+      f.service(),
+      f.thread.id,
+      manifest.exportId,
+      resource.itemId,
+    );
+    expect(received.bytes).toEqual(bytes);
+    expect(received.sha256).toBe(attachment.sha256);
     rmSync(path);
     expect((await f.service().threadExportManifest(f.thread.id)).gaps).toEqual([
       expect.objectContaining({ code: "attachment_unavailable", subject: "res-1" }),
@@ -545,9 +551,13 @@ describe("thread export: every try, every store, exact bytes", () => {
   it("writes nothing when a manifest is read", async () => {
     const f = await fixture();
     f.turnWithRun("job-1");
+    await f.store.flushed();
+    const changes = () => f.store.prepare("SELECT total_changes() AS n").get();
     const before = f.store.prepare("SELECT count(*) AS n FROM event").get() as { n: number };
     const revision = (await f.graph.threads.threadClosure(f.thread.id))!.headRevision;
+    const writes = changes();
     await f.service().threadExportManifest(f.thread.id);
+    expect(changes()).toEqual(writes);
     expect(existsSync(f.lanes)).toBe(false);
     expect((await f.graph.threads.threadClosure(f.thread.id))!.headRevision).toBe(revision);
     expect((f.store.prepare("SELECT count(*) AS n FROM event").get() as { n: number }).n).toBe(
@@ -660,7 +670,7 @@ describe("closure: what keeps a thread from retiring", () => {
     ]);
   });
 
-  it("changes identity with every closure row, not merely the thread head", async () => {
+  it("changes the closure digest on delegation and operator decisions without moving the head", async () => {
     const f = await fixture();
     const { runId } = f.turnWithRun("job-1");
     /** The store's observation, equal to the reader acceptance runs in its transaction. */
@@ -693,6 +703,16 @@ describe("closure: what keeps a thread from retiring", () => {
       expect.objectContaining({ code: "thread_not_trashed" }) as never,
     );
     const { digest } = (await f.graph.threads.threadClosure(f.thread.id))!;
+    f.store.exec(`CREATE TEMP TRIGGER fail_purge BEFORE INSERT ON effect_obligation
+      WHEN NEW.kind = 'purge_fs' BEGIN SELECT RAISE(ABORT, 'fixture purge failed'); END`);
+    expect(() => f.graph.threads.retireThread(f.thread.id, request(digest, "op-ok"), [])).toThrow(
+      /fixture purge failed/,
+    );
+    expect(f.graph.threads.getThread(f.thread.id)!.state).toBe("active");
+    expect(f.graph.threads.retirementOperation(f.thread.id, "op-ok")).toBeNull();
+    expect(f.graph.obligations.get("purge_fs", f.thread.id)).toBeFalsy();
+    f.store.exec("DROP TRIGGER fail_purge");
+
     const next = f.graph.threads.retireThread(f.thread.id, request(digest, "op-ok"), []);
     expect(next.state).toBe("purged");
     expect(next.retirement).toMatchObject({ operationId: "op-ok", closureDigest: digest });
@@ -705,27 +725,6 @@ describe("closure: what keeps a thread from retiring", () => {
     expect(() => f.graph.threads.createTurn(f.thread.id, "too late")).toThrowError(
       expect.objectContaining({ code: "thread_purged" }) as never,
     );
-  });
-
-  it("refuses a stale digest and binds that refusal as the operation's only outcome", async () => {
-    const f = await fixture();
-    f.turnWithRun("job-1");
-    expect(() =>
-      f.graph.threads.retireThread(
-        f.thread.id,
-        request(`sha256:${"0".repeat(64)}`, "op-stale"),
-        [],
-      ),
-    ).toThrowError(expect.objectContaining({ code: "thread_export_stale" }) as never);
-    expect(f.graph.threads.getThread(f.thread.id)!.state).toBe("active");
-    const { digest } = (await f.graph.threads.threadClosure(f.thread.id))!;
-    expect(f.graph.threads.retirementOperation(f.thread.id, "op-stale")).toMatchObject({
-      outcome: "refused",
-    });
-    // The first binding stands; another request cannot rewrite the outcome.
-    const settled = f.graph.threads.settleRetirement(f.thread.id, "op-stale", null);
-    expect(settled.outcome).toBe("refused");
-    expect(digest).toMatch(/^sha256:/);
   });
 });
 
@@ -959,6 +958,7 @@ describe("closure observations read the store's snapshot, off the writer's threa
       });
     // A turn record the reader cannot decode fails the read inside the worker's snapshot.
     setBody(Buffer.from("{"));
+    const writer = vi.spyOn(f.store, "prepare");
     await expect(f.graph.threads.threadClosure(f.thread.id)).rejects.toMatchObject({
       code: "store_maintenance_failed",
       status: 503,
@@ -968,6 +968,10 @@ describe("closure observations read the store's snapshot, off the writer's threa
     const answer = await api.call("GET", `/threads/${f.thread.id}/export`);
     expect(answer.status, JSON.stringify(answer.body)).toBe(503);
     expect(answer.body).toMatchObject({ code: "store_maintenance_failed", retryable: true });
+    expect(
+      writer.mock.calls.map(([sql]) => sql).filter((sql) => /\b(?:FROM|JOIN)\s+turn\b/i.test(sql)),
+    ).toEqual([]);
+    writer.mockRestore();
     setBody(kept.body);
     // A snapshot that proves another store identity is refused the same way.
     const own = f.store.storeId!;
@@ -1083,6 +1087,8 @@ describe("physical removal rechecks what was accepted", () => {
     expect(receipt.acceptance).toMatchObject({ operationId: "op-accept" });
     expect(receipt.operation).toMatchObject({ outcome: "accepted" });
     expect(existsSync(f.lanes)).toBe(false);
+    expect(f.graph.obligations.get("purge_fs", f.thread.id)?.state).toBe("materialized");
+    expect(receipt.status).toBe("accepted_pending_removal");
     await f.store.flushed();
     await expect
       .poll(() => f.service().threadRetirement(f.thread.id, "op-accept").status, {
@@ -1179,7 +1185,10 @@ describe("physical removal rechecks what was accepted", () => {
     const { graph } = await f.reopen();
     const replay = await graph.obligations.completeOpen();
     expect(replay.failed.map((row) => row.key)).toEqual([f.thread.id]);
-    expect(existsSync(file)).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe("a late writer\n");
+    expect(f.service().threadRetirement(f.thread.id, null).cleanup?.reason).toBe(
+      pending.cleanup?.reason,
+    );
 
     writeFileSync(file, "lane bytes\n");
     const reopened = f.current();
@@ -1221,21 +1230,26 @@ describe("physical removal rechecks what was accepted", () => {
       expect(receipt.status).toBe("accepted_pending_removal");
       expect(existsSync(kept)).toBe(true);
       chmodSync(locked, 0o755);
-      // While the cleanup is pending, an accepted byte changes and a new file arrives.
-      writeFileSync(kept, "changed after acceptance\n");
-      const arrived = write(join(home, "arrived.txt"), "never exported\n");
       const purged = f.graph.threads.getThread(f.thread.id)!;
-      await expect(f.owner().finishPurge(purged)).rejects.toMatchObject({
-        code: "thread_lane_changed",
-      });
+      const held = async (reason: string) => {
+        await expect(f.owner().finishPurge(purged)).rejects.toMatchObject({
+          code: "thread_lane_changed",
+        });
+        expect(f.service().threadRetirement(f.thread.id, null)).toMatchObject({
+          status: "accepted_pending_removal",
+          cleanup: { reason: expect.stringContaining(reason) },
+        });
+      };
+      writeFileSync(kept, "changed after acceptance\n");
+      await held("kept.txt changed after acceptance");
+      const arrived = write(join(home, "arrived.txt"), "never exported\n");
+      await held("lane");
       expect(readFileSync(kept, "utf8")).toBe("changed after acceptance\n");
-      expect(existsSync(arrived)).toBe(true);
-      expect(f.service().threadRetirement(f.thread.id, null)).toMatchObject({
-        status: "accepted_pending_removal",
-        cleanup: { reason: expect.stringContaining("lane") },
-      });
-      // Once only accepted bytes remain, the same pending cleanup finishes.
+      expect(readFileSync(arrived, "utf8")).toBe("never exported\n");
       writeFileSync(kept, "accepted bytes\n");
+      await held("arrived.txt arrived after acceptance");
+      expect(readFileSync(arrived, "utf8")).toBe("never exported\n");
+      // Once only accepted bytes remain, the same pending cleanup finishes.
       rmSync(arrived);
       await f.owner().finishPurge(purged);
       expect(existsSync(f.lanes)).toBe(false);
@@ -1245,16 +1259,19 @@ describe("physical removal rechecks what was accepted", () => {
   // A deletion that stopped part way leaves only an open obligation and fewer
   // accepted entries; there is no other state, so this is that retry exactly.
   it.each([
-    ["only accepted bytes remain", () => undefined, null],
+    ["only accepted bytes remain", () => undefined, null, null],
     [
       "an accepted byte changed",
       (home: string) => writeFileSync(join(home, "state.txt"), "LANE BYTES\n"),
       "codex-default/home/state.txt changed after acceptance",
+      (home: string) => expect(readFileSync(join(home, "state.txt"), "utf8")).toBe("LANE BYTES\n"),
     ],
     [
       "a file arrived",
       (home: string) => write(join(home, "arrived.txt"), "never exported\n"),
       "codex-default/home/arrived.txt arrived after acceptance",
+      (home: string) =>
+        expect(readFileSync(join(home, "arrived.txt"), "utf8")).toBe("never exported\n"),
     ],
     [
       "an accepted file became a link",
@@ -1263,10 +1280,11 @@ describe("physical removal rechecks what was accepted", () => {
         symlinkSync("/elsewhere", join(home, "state.txt"));
       },
       "codex-default/home/state.txt changed after acceptance",
+      (home: string) => expect(readlinkSync(join(home, "state.txt"))).toBe("/elsewhere"),
     ],
   ] as const)(
     "a retry after a partial deletion, where %s, deletes only accepted bytes",
-    async (_name, change, refusal) => {
+    async (_name, change, refusal, check) => {
       const { f, request, lane } = await accepted();
       f.graph.threads.retireThread(f.thread.id, request, lane);
       rmSync(join(f.lanes, "summaries"), { recursive: true });
@@ -1281,7 +1299,7 @@ describe("physical removal rechecks what was accepted", () => {
       await expect(f.owner().finishPurge(purged)).rejects.toMatchObject({
         code: "thread_lane_changed",
       });
-      expect(existsSync(home)).toBe(true);
+      check!(home);
       expect(f.service().threadRetirement(f.thread.id, null)).toMatchObject({
         status: "accepted_pending_removal",
         cleanup: { reason: expect.stringContaining(refusal) },
@@ -1301,7 +1319,10 @@ describe("physical removal rechecks what was accepted", () => {
       laneCredentialStores,
     );
     await expect(bare.finishPurge(purged)).rejects.toMatchObject({ code: "thread_lane_changed" });
-    expect(existsSync(f.lanes)).toBe(true);
+    const home = join(f.lanes, "codex-default", "home");
+    expect(readFileSync(join(home, "state.txt"), "utf8")).toBe("lane bytes\n");
+    expect(readFileSync(join(home, ".codex", "auth.json"), "utf8")).toBe("AUTH-SENTINEL");
+    expect(readFileSync(join(f.lanes, "summaries", "t.md"), "utf8")).toBe("summary\n");
   });
 
   it("answers a busy closure as a settled refusal of that operation", async () => {
@@ -1334,18 +1355,13 @@ describe("physical removal rechecks what was accepted", () => {
     expect(f.service().threadRetirement(f.thread.id, "op-unknown").operation).toBeNull();
   });
 
-  it("abandoning an already accepted operation reports the acceptance", async () => {
+  it("replays one acceptance, and refuses another operation or other digests", async () => {
     const { f, request } = await accepted();
-    await f.service().retireThread(f.thread.id, request);
+    const first = await f.service().retireThread(f.thread.id, request);
     expect(f.service().abandonThreadRetirement(f.thread.id, request.operationId)).toMatchObject({
       operation: { outcome: "accepted" },
       acceptance: { operationId: request.operationId },
     });
-  });
-
-  it("replays one acceptance, and refuses another operation or other digests", async () => {
-    const { f, request } = await accepted();
-    const first = await f.service().retireThread(f.thread.id, request);
     const again = await f.service().retireThread(f.thread.id, request);
     expect(again.acceptance).toEqual(first.acceptance);
     await expect(
@@ -1356,19 +1372,38 @@ describe("physical removal rechecks what was accepted", () => {
     ).rejects.toMatchObject({ code: "thread_retirement_conflict" });
   });
 
-  it("isolated worktrees stay outside and block retirement", async () => {
-    const { f } = await accepted();
-    const thread = f.graph.threads.getThread(f.thread.id)!;
-    const dir = ownedProjectRuntimeDir(noProjectRepoRoot(), "threads", thread.id);
-    mkdirSync(dir, { recursive: true });
-    const stored = { ...thread, workspace: { ...thread.workspace, mode: "isolated" as const } };
-    f.store.transaction(() => {
-      f.store
-        .prepare("UPDATE thread SET body=? WHERE id=?")
-        .run(Buffer.from(JSON.stringify(stored)), thread.id);
-    });
+  it.each([false, true])("isolated worktrees block retirement (project: %s)", async (project) => {
+    const f = await fixture({ project, isolated: true });
+    f.turnWithRun("job-1");
+    if (!project) {
+      // A stored isolated record without a project cannot be created through today's API.
+      const thread = f.graph.threads.getThread(f.thread.id)!;
+      const stored = { ...thread, workspace: { ...thread.workspace, mode: "isolated" as const } };
+      f.store.transaction(() => {
+        f.store
+          .prepare("UPDATE thread SET body=? WHERE id=?")
+          .run(Buffer.from(JSON.stringify(stored)), thread.id);
+      });
+    }
+    const dir = ownedProjectRuntimeDir(
+      f.projectRoot ?? noProjectRepoRoot(),
+      "threads",
+      f.thread.id,
+    );
+    const kept = write(join(dir, "tree", "keep"), "workspace");
     const manifest = await f.service().threadExportManifest(f.thread.id);
-    expect(manifest.gaps.map((gap) => gap.code)).toContain("isolated_worktree_present");
+    expect(manifest.gaps.map((gap) => gap.code)).toEqual(["isolated_worktree_present"]);
+    await expect(
+      f.service().retireThread(f.thread.id, {
+        operationId: "op-isolated",
+        exportId: manifest.exportId,
+        closureDigest: manifest.closureDigest,
+        ...(await f.consumer(manifest)),
+      }),
+    ).rejects.toMatchObject({ code: "thread_export_incomplete", status: 409 });
+    expect(f.graph.threads.getThread(f.thread.id)!.state).toBe("active");
+    expect(f.graph.obligations.get("purge_fs", f.thread.id)).toBeUndefined();
+    expect(readFileSync(kept, "utf8")).toBe("workspace");
   });
 });
 
@@ -2113,6 +2148,14 @@ describe("one outcome per operation, also at the store", () => {
         [],
       ),
     ).toThrowError(expect.objectContaining({ code: "thread_export_stale" }) as never);
+    expect(f.graph.threads.getThread(f.thread.id)!.state).toBe("active");
+    expect(f.graph.threads.retirementOperation(f.thread.id, "op-stale")).toMatchObject({
+      outcome: "refused",
+    });
+    // The first binding stands; another request cannot rewrite the outcome.
+    const settled = f.graph.threads.settleRetirement(f.thread.id, "op-stale", null);
+    expect(settled.outcome).toBe("refused");
+    expect(digest).toMatch(/^sha256:/);
     expect(() =>
       f.graph.threads.retireThread(f.thread.id, request(digest, "op-stale"), []),
     ).toThrowError(
@@ -2174,19 +2217,32 @@ describe("what reappears after a retirement's cleanup cleared", () => {
     expect(existsSync(f.lanes)).toBe(false);
   });
 
-  it("an ordinary purge still deletes leftovers that reappear after it cleared", async () => {
-    const f = await fixture();
-    f.turnWithRun("job-1");
-    f.graph.threads.trashThread(f.thread.id);
-    await f.owner().purgeThread(f.thread.id);
-    await f.store.flushed();
-    await expect
-      .poll(() => f.graph.obligations.get("purge_fs", f.thread.id) ?? null, { timeout: 20_000 })
-      .toBeNull();
-    write(join(f.lanes, "codex-default", "home", "late.txt"), "left over\n");
-    await f.owner().purgeThread(f.thread.id);
-    expect(existsSync(f.lanes)).toBe(false);
-  });
+  it.each([false, true])(
+    "an ordinary purge still deletes leftovers that reappear after it cleared (project: %s)",
+    async (project) => {
+      const f = await fixture({ project });
+      f.turnWithRun("job-1");
+      f.graph.threads.trashThread(f.thread.id);
+      await f.owner().purgeThread(f.thread.id);
+      await f.store.flushed();
+      await expect
+        .poll(() => f.graph.obligations.get("purge_fs", f.thread.id) ?? null, { timeout: 20_000 })
+        .toBeNull();
+      const owner = f.owner();
+      const purged = f.graph.threads.getThread(f.thread.id)!;
+      expect(purged).toMatchObject({ state: "purged", workspace: { mode: "in_place" } });
+      write(
+        join(f.lanes, project ? "claude-default" : "codex-default", "home", "late.txt"),
+        "left over\n",
+      );
+      expect(owner.hasPurgeLeftovers(purged)).toBe(true);
+      const repeated = vi.spyOn(f.graph.threads, "purgeThread");
+      await owner.purgeThread(f.thread.id);
+      expect(repeated).toHaveBeenCalledExactlyOnceWith(f.thread.id);
+      expect(existsSync(f.lanes)).toBe(false);
+      expect(owner.hasPurgeLeftovers(purged)).toBe(false);
+    },
+  );
 });
 
 describe("a retirement read is addressed", () => {
@@ -2194,22 +2250,27 @@ describe("a retirement read is addressed", () => {
   function executions(f: Fixture, read: () => unknown): { count: number; value: unknown } {
     const store = f.current().store;
     const prepare = store.prepare.bind(store);
-    let count = 0;
-    const counted = (statement: ReturnType<typeof prepare>) =>
+    const executed: string[] = [];
+    const counted = (statement: ReturnType<typeof prepare>, sql: string) =>
       new Proxy(statement, {
         get(target, prop) {
           const value = Reflect.get(target, prop, target) as unknown;
           if (typeof value !== "function") return value;
           return (...args: unknown[]) => {
             if (prop === "get" || prop === "all" || prop === "run" || prop === "iterate")
-              count += 1;
+              executed.push(sql);
             return (value as (...a: unknown[]) => unknown).apply(target, args);
           };
         },
       });
-    store.prepare = ((sql: string) => counted(prepare(sql))) as typeof store.prepare;
+    store.prepare = ((sql: string) => counted(prepare(sql), sql)) as typeof store.prepare;
     try {
-      return { value: read(), count };
+      const value = read();
+      expect(executed.length).toBeGreaterThan(0);
+      expect(executed.filter((sql) => /\b(?:FROM|JOIN)\s+(?:turn|command)\b/i.test(sql))).toEqual(
+        [],
+      );
+      return { value, count: executed.length };
     } finally {
       store.prepare = prepare as typeof store.prepare;
     }
@@ -2271,15 +2332,15 @@ describe("names a bundle's volume cannot hold, through the real routes and consu
       `${"b".repeat(226)}.pdf`,
       `${"a".repeat(300)}.pdf`,
     ];
-    const { runDir, attachments } = attachedTurn(f, names);
-    write(join(runDir, "final", `${"r".repeat(251)}.txt`), "a run file at the limit\n");
-    write(join(f.lanes, "summaries", `${"l".repeat(251)}.md`), "a lane file at the limit\n");
-    // Decoded text gains a suffix this volume's limit has no room for.
+    const { runId, runDir, attachments } = attachedTurn(f, names);
     const decoded = "decoded lane text\n";
-    write(
-      join(f.lanes, "summaries", `${"z".repeat(245)}.jsonl.zst`),
-      zstdCompressSync(Buffer.from(decoded)),
-    );
+    const runName = `${"r".repeat(251)}.txt`;
+    const laneName = `${"l".repeat(251)}.md`;
+    const frameName = `${"z".repeat(245)}.jsonl.zst`;
+    const frame = zstdCompressSync(Buffer.from(decoded));
+    write(join(runDir, "final", runName), "a run file at the limit\n");
+    write(join(f.lanes, "summaries", laneName), "a lane file at the limit\n");
+    write(join(f.lanes, "summaries", frameName), frame);
     const api = await served(f);
     const out = join(f.root, "bundle");
     const { manifest, receipt } = await exportThreadBundle(api.address, f.thread.id, out);
@@ -2303,16 +2364,26 @@ describe("names a bundle's volume cannot hold, through the real routes and consu
       ),
     );
     expect(turnRecord.attachments.map((a: { name: string }) => a.name)).toEqual(names);
-    // Only what the volume could not name moved, and it moved inside the bundle.
-    const placed = receipt.transferred.filter((entry) => entry.placedAt);
-    expect(placed.map((entry) => entry.placedAt!.split("/")[0])).toEqual(
-      placed.map(() => "relocated"),
-    );
-    const placedOf = (name: string) =>
-      receipt.transferred.find((entry) => entry.path.endsWith(encodeURIComponent(name)))?.placedAt;
-    expect(placedOf(names[0]!)).toBeUndefined();
-    expect(placedOf(names[3]!)).toBeUndefined();
-    for (const long of [names[1]!, names[2]!, names[4]!]) expect(placedOf(long)).toBeTruthy();
+    // Only the three oversized attachments and decoded name need relocation.
+    const expected = new Map([
+      [`runs/${runId}/final/${runName}`, Buffer.from("a run file at the limit\n")],
+      [`lanes/${f.thread.id}/summaries/${laneName}`, Buffer.from("a lane file at the limit\n")],
+      [`lanes/${f.thread.id}/summaries/${frameName}`, frame],
+    ]);
+    for (const [path, bytes] of expected) {
+      const entry = receipt.transferred.find((item) => item.path === path)!;
+      expect(entry.placedAt).toBeUndefined();
+      expect(readFileSync(join(out, path))).toEqual(bytes);
+    }
+    for (const [i, attachment] of attachments.entries()) {
+      const path = `resources/${attachment.resource_id}/${encodeURIComponent(attachment.name)}`;
+      const entry = receipt.transferred.find((item) => item.path === path)!;
+      expect(entry.placedAt).toBe(
+        [1, 2, 4].includes(i) ? `relocated/${entry.itemId}.pdf` : undefined,
+      );
+      expect(readFileSync(heldAt(out, entry), "utf8")).toBe(`attachment ${i} bytes`);
+    }
+    expect(receipt.transferred.filter((item) => item.placedAt)).toHaveLength(4);
     const projection = manifest.items.find((item) => item.plane === "projection")!;
     const projected = receipt.transferred.find((entry) => entry.itemId === projection.itemId)!;
     expect(projected.placedAt).toBe(`relocated/${projection.itemId}.jsonl`);
@@ -2431,11 +2502,8 @@ describe("a retirement's outcome after its project was removed", () => {
     expect(existsSync(kept)).toBe(false);
     expect(written(f)).toEqual(before);
     expect(f.graph.threads.getThread(f.thread.id)).toBeUndefined();
-  });
 
-  it("reads absence as absence, and binds no new operation there", async () => {
-    const { f, api, request } = await acceptedThenRemoved();
-    const before = written(f);
+    // The archived partition can answer a read but cannot take another decision.
     const absent = await api.call("GET", `/threads/${f.thread.id}/retirement?operationId=op-never`);
     expect(absent.status).toBe(200);
     expect(absent.body).toMatchObject({ threadState: "purged", operation: null });

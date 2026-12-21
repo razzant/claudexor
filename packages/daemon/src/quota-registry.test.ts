@@ -1,8 +1,13 @@
 import { fsyncSync, mkdtempSync, realpathSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
+import {
+  replayFrames,
+  type JournalRecord,
+} from "./store/test-support/fixtures/legacy/journal/frame-codec.js";
 import { withQuotaAvailability, type QuotaSubject } from "@claudexor/schema";
 import { hashJson, sha256 } from "@claudexor/util";
 import { sqlFixture as openSqlFixture } from "./store/test-support/sql-fixture.js";
@@ -22,8 +27,25 @@ async function sqlFixture(root: string, now?: () => Date) {
   sqlStores.push(sql);
   return sql;
 }
-afterEach(async () => {
+const roots: string[] = [];
+const journals: DurableJournal[] = [];
+function testRoot(prefix: string) {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  roots.push(root);
+  return root;
+}
+function openJournal(rootDir: string) {
+  const writer = new DurableJournal({ rootDir, partition: "global" });
+  journals.push(writer);
+  return writer;
+}
+afterEachClosed(async () => {
+  const owned = roots.splice(0);
+  for (const writer of journals.splice(0).reverse()) writer.close();
   for (const sql of sqlStores.splice(0).reverse()) await sql.close();
+  return () => {
+    for (const root of owned) rmSync(root, { recursive: true, force: true });
+  };
 });
 
 function quotaSnapshot(harness: string, subjectId: string | null, usedRatio: number) {
@@ -52,8 +74,7 @@ function quotaSnapshot(harness: string, subjectId: string | null, usedRatio: num
 
 describe("QuotaRegistry", () => {
   it("coalesces foreground and background refreshes behind one fenced cycle", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-single-flight-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-single-flight-"));
     let calls = 0;
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => {
@@ -87,14 +108,10 @@ describe("QuotaRegistry", () => {
         .filter((record) => (record.payload as { reason?: unknown }).reason === "refresh"),
     ).toHaveLength(1);
     expect(journal.cursorFor(journal.records().at(-1)!)).toBe(fenced.quotaEventCursor);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("retires a held old-credential cycle before delete and recreate can resurrect it", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-generation-delete-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-generation-delete-"));
     let credential: "old" | "new" = "old";
     let calls = 0;
     let active = 0;
@@ -169,14 +186,10 @@ describe("QuotaRegistry", () => {
     const finalCursor = journal.cursorFor(records.at(-1)!);
     expect(beforeDeleteResult.quotaEventCursor).toBe(finalCursor);
     expect(afterRecreateResult.quotaEventCursor).toBe(finalCursor);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("makes post-login foreground refresh wait for the obsolete poll, then join one new cycle", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-generation-login-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-generation-login-"));
     const subject = quotaSnapshot("claude", null, 0).subject;
     let credential: "logged_out" | "logged_in" = "logged_out";
     let calls = 0;
@@ -253,14 +266,10 @@ describe("QuotaRegistry", () => {
       ),
     ).toHaveLength(1);
     expect(fenced.quotaEventCursor).toBe(journal.cursorFor(records.at(-1)!));
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("reports a current-generation failure instead of an obsolete success", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-generation-failure-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-generation-failure-"));
     let calls = 0;
     let releaseOld!: () => void;
     const oldHeld = new Promise<void>((resolve) => {
@@ -297,14 +306,10 @@ describe("QuotaRegistry", () => {
     ]);
     expect(journal.records()).toEqual([]);
     expect(registry.read().snapshots).toEqual([]);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("starts top-level refreshers together but folds validated results in declaration order", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-parallel-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-parallel-"));
     const started: string[] = [];
     let releaseFirst!: () => void;
     let releaseSecond!: () => void;
@@ -377,42 +382,48 @@ describe("QuotaRegistry", () => {
       "quota.snapshot.upserted",
       "quota.projection.updated",
     ]);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
-  it("validates snapshots and absences from every source before its first write", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-validate-batch-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
-    const registry = new QuotaRegistry(journal, [
-      async () => ({
-        snapshots: [quotaSnapshot("claude", null, 0.2)],
-        absences: [
-          {
-            subject: quotaSnapshot("claude", "missing", 0).subject,
-            reason: "not_logged_in" as const,
-            detail: 42 as never,
-            observed_at: "2026-07-28T00:00:01.000Z",
-          },
+  it.each(["absence", "snapshot"])(
+    "rejects a malformed %s before writing a valid sibling snapshot",
+    async (invalid) => {
+      const root = testRoot("claudexor-quota-validate-batch-");
+      const journal = openJournal(root);
+      const valid = quotaSnapshot("claude", null, 0.2);
+      const registry = new QuotaRegistry(
+        journal,
+        [
+          async () => ({
+            snapshots:
+              invalid === "snapshot" ? [valid, { ...valid, constraints: null as never }] : [valid],
+            absences:
+              invalid === "absence"
+                ? [
+                    {
+                      subject: quotaSnapshot("claude", "missing", 0).subject,
+                      reason: "not_logged_in" as const,
+                      detail: 42 as never,
+                      observed_at: "2026-07-28T00:00:01.000Z",
+                    },
+                  ]
+                : [],
+          }),
+          async () => Promise.reject(new Error("second source unavailable")),
         ],
-      }),
-      async () => Promise.reject(new Error("second source unavailable")),
-    ]);
+        () => new Date(valid.observed_at),
+      );
 
-    await expect(registry.refresh()).rejects.toMatchObject({
-      code: "quota_refresh_unavailable",
-      status: 503,
-    });
-    expect(journal.records()).toEqual([]);
-    expect(registry.read().snapshots).toEqual([]);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
-  });
+      await expect(registry.refresh()).rejects.toMatchObject({
+        code: "quota_refresh_unavailable",
+        status: 503,
+      });
+      expect(journal.records()).toEqual([]);
+      expect(registry.read().snapshots).toEqual([]);
+    },
+  );
 
   it("fences one refresh marker after the whole batch and replays only later direct mutations", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-fence-")));
+    const root = testRoot("claudexor-quota-fence-");
     const now = () => new Date("2026-07-28T00:00:01.000Z");
     const manager = await sqlFixture(root, now);
     const slot = new QuotaRegistry(
@@ -453,13 +464,10 @@ describe("QuotaRegistry", () => {
       "quota.subject.removed",
       "quota.projection.updated",
     ]);
-
-    await manager.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("emits a fenced projection marker for an absence-only successful refresh", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-absence-fence-")));
+    const root = testRoot("claudexor-quota-absence-fence-");
     const subject = {
       harness: "claude",
       credential_route: "vendor_native" as const,
@@ -494,45 +502,72 @@ describe("QuotaRegistry", () => {
     expect(events.map((event) => event.type)).toEqual(["quota.projection.updated"]);
     expect(events[0]?.payload).toMatchObject({ reason: "refresh" });
     expect(journal(manager.graph, "global", fenced.quotaEventCursor)).toEqual([]);
-
-    await manager.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
-  it("closes a recovered raw-mutation gap with one projection marker", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-recovery-marker-")));
-    const first = new DurableJournal({ rootDir: root, partition: "global" });
-    first.append("quota.snapshot.upserted", quotaSnapshot("claude", "work", 0.4));
-    await first.close();
+  it.each([null, "2026-08-13T05:00:00.000Z"])(
+    "closes a recovered raw-mutation gap with one projection marker (reset %s)",
+    async (reset) => {
+      const root = testRoot("claudexor-quota-recovery-marker-");
+      const first = openJournal(root);
+      const snapshot = quotaSnapshot("claude", "work", 0.4);
+      if (reset) snapshot.observed_at = "2026-08-13T00:00:00.000Z";
+      first.append(
+        "quota.snapshot.upserted",
+        reset
+          ? {
+              ...snapshot,
+              constraints: snapshot.constraints.map((c) => ({
+                ...c,
+                id: "five-hour",
+                resets_at: reset,
+              })),
+            }
+          : snapshot,
+      );
+      await first.close();
 
-    const afterUpsert = new DurableJournal({ rootDir: root, partition: "global" });
-    const now = () => new Date("2026-07-28T00:00:01.000Z");
-    const recovered = new QuotaRegistry(afterUpsert, [], now);
-    expect(recovered.read().snapshots).toHaveLength(1);
-    expect(afterUpsert.records().map((record) => record.type)).toEqual(["quota.snapshot.upserted"]);
-    recovered.recoverAfterStartup();
-    expect(afterUpsert.records().map((record) => record.type)).toEqual([
-      "quota.snapshot.upserted",
-      "quota.projection.updated",
-    ]);
-    expect(afterUpsert.records().at(-1)?.payload).toMatchObject({ reason: "recovery" });
+      const afterUpsert = openJournal(root);
+      const now = () => new Date(Date.parse(snapshot.observed_at) + 1000);
+      const recovered = new QuotaRegistry(afterUpsert, [], now);
+      expect(recovered.read().snapshots).toHaveLength(1);
+      expect(afterUpsert.records().map((record) => record.type)).toEqual([
+        "quota.snapshot.upserted",
+      ]);
+      recovered.recoverAfterStartup();
+      expect(afterUpsert.records().map((record) => record.type)).toEqual([
+        "quota.snapshot.upserted",
+        "quota.projection.updated",
+      ]);
+      expect(afterUpsert.records().at(-1)?.payload).toMatchObject({ reason: "recovery" });
+      recovered.recoverAfterStartup();
+      expect(afterUpsert.records()).toHaveLength(2);
 
-    // A separately durable removal has the same crash boundary. Restart must
-    // publish its recovered empty projection instead of leaving subscribers at
-    // the preceding marker forever.
-    afterUpsert.append("quota.subject.removed", { harness: "claude", subject_id: "work" });
-    afterUpsert.close();
-    const afterRemove = new DurableJournal({ rootDir: root, partition: "global" });
-    const recoveredRemoval = new QuotaRegistry(afterRemove, [], now);
-    expect(recoveredRemoval.read().snapshots).toEqual([]);
-    recoveredRemoval.recoverAfterStartup();
-    expect(afterRemove.records().at(-1)?.payload).toMatchObject({ reason: "recovery" });
-    afterRemove.close();
-    rmSync(root, { recursive: true, force: true });
-  });
+      // A separately durable removal has the same crash boundary. Restart must
+      // publish its recovered empty projection instead of leaving subscribers at
+      // the preceding marker forever.
+      afterUpsert.append("quota.subject.removed", { harness: "claude", subject_id: "work" });
+      afterUpsert.close();
+      const afterRemove = openJournal(root);
+      const recoveredRemoval = new QuotaRegistry(afterRemove, [], now);
+      const history = [
+        "quota.snapshot.upserted",
+        "quota.projection.updated",
+        "quota.subject.removed",
+      ];
+      const types = () => afterRemove.records().map((event) => event.type);
+      expect(recoveredRemoval.read().snapshots).toEqual([]);
+      expect(types()).toEqual(history);
+      recoveredRemoval.recoverAfterStartup();
+      expect(types()).toEqual([...history, "quota.projection.updated"]);
+      expect(afterRemove.records().at(-1)?.payload).toMatchObject({ reason: "recovery" });
+      recoveredRemoval.recoverAfterStartup();
+      expect(types()).toEqual([...history, "quota.projection.updated"]);
+      expect(recoveredRemoval.read().snapshots).toEqual([]);
+    },
+  );
 
   it("ingests a typed harness quota event with its exact credential route", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-ingest-")));
+    const root = testRoot("claudexor-quota-ingest-");
     const manager = await sqlFixture(root);
     const slot = new QuotaRegistry(manager.graph.globalEvents, [], undefined, undefined);
     slot.recoverAfterStartup();
@@ -573,12 +608,10 @@ describe("QuotaRegistry", () => {
       "primary",
       "cooldown",
     ]);
-    await manager.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("a profiled quota event registers under ITS profile subject, never the engine default (round-17 #2)", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-subject-")));
+    const root = testRoot("claudexor-quota-subject-");
     const manager = await sqlFixture(root);
     const slot = new QuotaRegistry(manager.graph.globalEvents, [], undefined, undefined);
     slot.recoverAfterStartup();
@@ -618,12 +651,10 @@ describe("QuotaRegistry", () => {
     const restartedSlot = new QuotaRegistry(restarted.graph.globalEvents, [], undefined, undefined);
     restartedSlot.recoverAfterStartup();
     expect(restartedSlot.read().snapshots).toEqual([]);
-    await restarted.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("records Claude api_retry cooldowns as retry evidence, never as statusline quota", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-claude-retry-")));
+    const root = testRoot("claudexor-claude-retry-");
     const manager = await sqlFixture(root);
     const slot = new QuotaRegistry(manager.graph.globalEvents, [], undefined, undefined);
     slot.recoverAfterStartup();
@@ -649,12 +680,10 @@ describe("QuotaRegistry", () => {
         constraints: [expect.objectContaining({ id: "cooldown" })],
       }),
     ]);
-    await manager.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("persists independent model-scoped Claude cooldown windows", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-claude-model-cooldown-")));
+    const root = testRoot("claudexor-claude-model-cooldown-");
     const manager = await sqlFixture(root);
     const slot = new QuotaRegistry(manager.graph.globalEvents, [], undefined, undefined);
     slot.recoverAfterStartup();
@@ -691,14 +720,12 @@ describe("QuotaRegistry", () => {
     const restartedSlot = new QuotaRegistry(restarted.graph.globalEvents, [], undefined, undefined);
     restartedSlot.recoverAfterStartup();
     expect(restartedSlot.read().snapshots[0]?.constraints).toEqual(familyCooldowns);
-    await restarted.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("keeps the durable base upsert readable by v3.2.0 while replaying model scopes", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-rollback-compat-")));
+    const root = testRoot("claudexor-quota-rollback-compat-");
     const now = () => new Date("2026-07-28T00:00:01.000Z");
-    const first = new DurableJournal({ rootDir: root, partition: "global" });
+    const first = openJournal(root);
     const registry = new QuotaRegistry(first, [], now);
     registry.upsert({
       ...quotaSnapshot("claude", null, 1),
@@ -759,7 +786,7 @@ describe("QuotaRegistry", () => {
     ]);
     await first.close();
 
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
+    const replay = openJournal(root);
     const recovered = new QuotaRegistry(replay, [], now);
     // The retired alias list is restored as the current family scope (#394).
     expect(recovered.read().snapshots[0]?.constraints[0]).toMatchObject({
@@ -767,12 +794,10 @@ describe("QuotaRegistry", () => {
       applies_to_models: ["fable"],
       applies_to_model_prefixes: ["claude-fable-"],
     });
-    replay.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("registers a cursor vendor-limit cooldown under its own source and profile subject (A4)", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-cursor-cooldown-")));
+    const root = testRoot("claudexor-cursor-cooldown-");
     const manager = await sqlFixture(root);
     const slot = new QuotaRegistry(manager.graph.globalEvents, [], undefined, undefined);
     slot.recoverAfterStartup();
@@ -800,14 +825,12 @@ describe("QuotaRegistry", () => {
     expect(
       slot.read().snapshots.filter((snapshot) => snapshot.subject.subject_id === null),
     ).toEqual([]);
-    await manager.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("bounds a day-granular vendor reset at end-of-that-day UTC instead of the 5-minute default", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-cursor-reset-day-")));
+    const root = testRoot("claudexor-cursor-reset-day-");
     const now = () => new Date("2026-08-17T10:00:00.000Z");
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(root);
     const registry = new QuotaRegistry(journal, [], now);
     registry.ingest("cursor", {
       type: "error",
@@ -824,14 +847,12 @@ describe("QuotaRegistry", () => {
       // same-day midnight would reopen the window before the vendor does.
       cooldown_until: "2026-09-13T00:00:00.000Z",
     });
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("#558: keeps a typed usage refusal under its own cooldown identity, with no invented usage or reset, only for the bounded default cooldown, and replays it", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-codex-refusal-")));
+    const root = testRoot("claudexor-codex-refusal-");
     const now = () => new Date("2026-10-29T20:58:25.000Z");
-    const first = new DurableJournal({ rootDir: root, partition: "global" });
+    const first = openJournal(root);
     const registry = new QuotaRegistry(first, [], now);
     const refusal = {
       applies_to_request_kinds: ["text"],
@@ -866,20 +887,18 @@ describe("QuotaRegistry", () => {
       cooldown_until: "2026-10-29T21:03:25.000Z",
     });
     await first.close();
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
+    const replay = openJournal(root);
     expect(cooldown(new QuotaRegistry(replay, [], now).read().snapshots, "pinned")).toMatchObject({
       id: "cooldown:reopening_unknown",
       used_ratio: null,
       resets_at: null,
     });
-    replay.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("writes a v3.2.0-parseable base source for cursor cooldowns while replaying the true source", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-cursor-rollback-")));
+    const root = testRoot("claudexor-cursor-rollback-");
     const now = () => new Date("2026-08-17T10:00:00.000Z");
-    const first = new DurableJournal({ rootDir: root, partition: "global" });
+    const first = openJournal(root);
     const registry = new QuotaRegistry(first, [], now);
     registry.ingest("cursor", {
       type: "error",
@@ -899,19 +918,16 @@ describe("QuotaRegistry", () => {
     ).toHaveLength(1);
     await first.close();
 
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
+    const replay = openJournal(root);
     const recovered = new QuotaRegistry(replay, [], now);
     expect(recovered.read().snapshots[0]).toMatchObject({
       source: "cursor_rate_limit",
       subject: expect.objectContaining({ harness: "cursor" }),
     });
-    replay.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("keeps server availability out of raw journal payloads and projection signatures", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-raw-availability-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-raw-availability-"));
     const registry = new QuotaRegistry(journal, [], () => new Date("2026-07-28T00:00:01.000Z"));
     registry.upsert({
       ...quotaSnapshot("claude", "work", 1),
@@ -938,15 +954,12 @@ describe("QuotaRegistry", () => {
         }),
       ),
     });
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("journals an upsert only when the evidence changes; observed_at alone stays in memory", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-upsert-on-change-")));
+    const root = testRoot("claudexor-quota-upsert-on-change-");
     const now = () => new Date("2026-07-28T00:10:00.000Z");
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(root);
     const registry = new QuotaRegistry(journal, [], now);
     const upserts = () => journal.records(0, ["quota.snapshot.upserted"]).length;
     registry.upsert(quotaSnapshot("claude", "work", 0.4));
@@ -962,12 +975,13 @@ describe("QuotaRegistry", () => {
     expect(registry.read().snapshots[0]?.observed_at).toBe(reobserved.observed_at);
     expect(journal.records(0, ["quota.projection.updated"]).length).toBe(2);
     // Changed usage or a freshness flip is evidence and lands a frame.
-    registry.upsert({
+    const changed = {
       ...reobserved,
       constraints: quotaSnapshot("claude", "work", 0.5).constraints,
-    });
+    };
+    registry.upsert(changed);
     expect(upserts()).toBe(2);
-    registry.upsert({ ...reobserved, freshness: "stale" });
+    registry.upsert({ ...changed, freshness: "stale" });
     expect(upserts()).toBe(3);
     // A second subject is independent evidence.
     registry.upsert(quotaSnapshot("codex", "other", 0.1));
@@ -975,20 +989,22 @@ describe("QuotaRegistry", () => {
     journal.close();
 
     // Replay carries the observation time of the last journaled change.
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
+    const replay = openJournal(root);
     const recovered = new QuotaRegistry(replay, [], now);
     const claude = recovered
       .read()
       .snapshots.find((snapshot) => snapshot.subject.subject_id === "work");
-    expect(claude).toMatchObject({ observed_at: reobserved.observed_at, freshness: "stale" });
-    replay.close();
-    rmSync(root, { recursive: true, force: true });
+    expect(claude).toMatchObject({
+      observed_at: reobserved.observed_at,
+      freshness: "stale",
+      constraints: [{ used_ratio: 0.5 }],
+    });
   });
 
   it("keeps the scoped prepare+upsert pair adjacent and change-gated", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-scoped-gate-")));
+    const root = testRoot("claudexor-quota-scoped-gate-");
     const now = () => new Date("2026-07-28T00:00:01.000Z");
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(root);
     const registry = new QuotaRegistry(journal, [], now);
     const scoped = (usedRatio: number, observedAt: string) => ({
       ...quotaSnapshot("claude", null, usedRatio),
@@ -1000,83 +1016,106 @@ describe("QuotaRegistry", () => {
         },
       ],
     });
-    registry.upsert(scoped(0.3, "2026-07-28T00:00:00.000Z"));
-    registry.upsert(scoped(0.3, "2026-07-28T00:00:01.000Z"));
-    registry.upsert(scoped(0.7, "2026-07-28T00:00:02.000Z"));
-    const types = journal.records().map((record) => [record.seq, record.type] as const);
-    const pairs = types.filter(([, type]) => type === "quota.snapshot.scoped_prepared");
-    expect(pairs).toHaveLength(2);
-    for (const [seq] of pairs) {
-      expect(types.find(([candidate]) => candidate === seq + 1)?.[1]).toBe(
+    function expectPairs(count: number) {
+      const records = journal.records(0, [
+        "quota.snapshot.scoped_prepared",
         "quota.snapshot.upserted",
-      );
+      ]);
+      expect(records).toHaveLength(count * 2);
+      for (let i = 0; i < records.length; i += 2) {
+        const first = records[i]!;
+        expect(first.type).toBe("quota.snapshot.scoped_prepared");
+        expect(records[i + 1]).toMatchObject({
+          seq: first.seq + 1,
+          type: "quota.snapshot.upserted",
+        });
+      }
     }
+    registry.upsert(scoped(0.3, "2026-07-28T00:00:00.000Z"));
+    expectPairs(1);
+    registry.upsert(scoped(0.3, "2026-07-28T00:00:01.000Z"));
+    expectPairs(1);
+    registry.upsert(scoped(0.7, "2026-07-28T00:00:02.000Z"));
+    expectPairs(2);
     journal.close();
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
+    const replay = openJournal(root);
     const recovered = new QuotaRegistry(replay, [], now);
     expect(recovered.read().snapshots[0]?.constraints[0]).toMatchObject({
       used_ratio: 0.7,
       applies_to_models: ["fable"],
     });
-    replay.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("discards a scoped prepare when its atomic batch stops before the base commit", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-batch-stop-")));
+    const root = testRoot("claudexor-quota-batch-stop-");
+    const weekly = {
+      id: "weekly_scoped:Fable 5",
+      label: "7 day (Fable 5)",
+      used_ratio: 1,
+      window_seconds: 604800,
+      resets_at: null,
+      cooldown_until: null,
+    };
+    const base = { ...quotaSnapshot("claude", null, 1), constraints: [weekly] };
+    const scoped = { ...base, constraints: [{ ...weekly, applies_to_models: ["fable"] }] };
+    const stop = new Error("simulated stop between scoped prepare and base commit");
+    let frames: JournalRecord[] = [];
+    let written = 0;
     const interrupted = new DurableJournal({
       rootDir: root,
       partition: "global",
       appendAndSync: (fd, batch) => {
-        const secondFrameOffset = batch.indexOf(batch.subarray(0, 8), 8);
-        expect(secondFrameOffset).toBeGreaterThan(0);
-        writeSync(fd, batch, 0, secondFrameOffset);
+        frames = replayFrames(batch, "global").records;
+        const end = frames[1]?.byteOffset;
+        if (!end) throw new Error("missing base frame");
+        written = writeSync(fd, batch, 0, end);
         fsyncSync(fd);
-        throw new Error("simulated stop between scoped prepare and base commit");
+        throw stop;
       },
     });
+    journals.push(interrupted);
     const registry = new QuotaRegistry(interrupted, [], () => new Date("2026-07-28T00:00:01.000Z"));
-    expect(() =>
-      registry.upsert({
-        ...quotaSnapshot("claude", null, 1),
-        constraints: [
-          {
-            id: "weekly_scoped:Fable 5",
-            label: "7 day (Fable 5)",
-            applies_to_models: ["fable"],
-            used_ratio: 1,
-            window_seconds: 604_800,
-            resets_at: null,
-            cooldown_until: null,
-          },
-        ],
+    expect(() => registry.upsert(scoped)).toThrow(
+      expect.objectContaining({
+        cause: stop,
+        message: expect.stringMatching(/append\/fsync completion is uncertain/),
       }),
-    ).toThrow(/append\/fsync completion is uncertain/);
+    );
     interrupted.close();
+    expect(frames).toMatchObject([
+      {
+        type: "quota.snapshot.scoped_prepared",
+        payload: { version: 1, base_hash: hashJson(base), snapshot: scoped },
+      },
+      { type: "quota.snapshot.upserted", payload: base },
+    ]);
+    expect(written).toBeGreaterThan(0);
+    expect(written).toBe(frames[1]!.byteOffset);
 
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
+    const replay = openJournal(root);
     const recovered = new QuotaRegistry(replay, [], () => new Date("2026-07-28T00:00:01.000Z"));
     expect(recovered.read().snapshots).toEqual([]);
-    expect(replay.records().map((record) => record.type)).toEqual([
-      "journal.recovery_tail_discarded",
+    expect(replay.records()).toMatchObject([
+      {
+        type: "journal.recovery_tail_discarded",
+        payload: { discardedBytes: written, originalBytes: written },
+      },
     ]);
     // A rolled-back 3.2.0 writer may later append the identical conservative
     // base. Because the interrupted batch was fully truncated, current replay
     // must not resurrect its stale scope by pairing that later old-engine row.
-    replay.append("quota.snapshot.upserted", quotaSnapshot("claude", null, 1));
+    replay.append("quota.snapshot.upserted", base);
     replay.close();
 
-    const afterOldWrite = new DurableJournal({ rootDir: root, partition: "global" });
+    const afterOldWrite = openJournal(root);
     const afterOldWriteRegistry = new QuotaRegistry(
       afterOldWrite,
       [],
       () => new Date("2026-07-28T00:00:01.000Z"),
     );
-    expect(afterOldWriteRegistry.read().snapshots[0]?.constraints[0]).not.toHaveProperty(
-      "applies_to_models",
-    );
-    afterOldWrite.close();
-    rmSync(root, { recursive: true, force: true });
+    const after = afterOldWriteRegistry.read().snapshots;
+    expect(after[0]?.constraints[0]).not.toHaveProperty("applies_to_models");
+    expect(after).toEqual([base]);
   });
 
   it("falls back to the compatible base for malformed or future scoped prepares", async () => {
@@ -1094,25 +1133,21 @@ describe("QuotaRegistry", () => {
       { version: 2, base_hash: hashJson(base), snapshot: scoped },
     ];
     for (const [index, prepare] of prepares.entries()) {
-      const root = realpathSync(
-        mkdtempSync(join(tmpdir(), `claudexor-quota-future-prepare-${index}-`)),
-      );
-      const first = new DurableJournal({ rootDir: root, partition: "global" });
+      const root = testRoot(`claudexor-quota-future-prepare-${index}-`);
+      const first = openJournal(root);
       first.appendBatch([
         { type: "quota.snapshot.scoped_prepared", payload: prepare },
         { type: "quota.snapshot.upserted", payload: base },
       ]);
       await first.close();
 
-      const replay = new DurableJournal({ rootDir: root, partition: "global" });
+      const replay = openJournal(root);
       const recovered = new QuotaRegistry(replay, [], () => new Date("2026-07-28T00:00:01.000Z"));
       expect(recovered.read().snapshots[0]?.constraints[0]).toMatchObject({
         id: "five_hour",
         used_ratio: 0.2,
       });
       expect(recovered.read().snapshots[0]?.constraints[0]).not.toHaveProperty("applies_to_models");
-      replay.close();
-      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1120,7 +1155,7 @@ describe("QuotaRegistry", () => {
     "keeps original sequence adjacency after type filtering (compacted=%s)",
     async (compacted) => {
       for (const gap of [false, true]) {
-        const root = realpathSync.native(mkdtempSync(join(tmpdir(), "quota-filter-gap-")));
+        const root = testRoot("quota-filter-gap-");
         const base = quotaSnapshot("claude", null, 0.2);
         const scoped = {
           ...base,
@@ -1129,7 +1164,7 @@ describe("QuotaRegistry", () => {
             applies_to_models: ["fable"],
           })),
         };
-        const journal = new DurableJournal({ rootDir: root, partition: "global" });
+        const journal = openJournal(root);
         journal.append("unrelated.history", { text: "padding ".repeat(2048) });
         journal.appendBatch([
           {
@@ -1141,7 +1176,7 @@ describe("QuotaRegistry", () => {
         ]);
         if (compacted) expect(journal.compact()).not.toBeNull();
         journal.close();
-        const replay = new DurableJournal({ rootDir: root, partition: "global" });
+        const replay = openJournal(root);
         const recovered = new QuotaRegistry(replay, [], () => new Date("2026-07-28T00:00:01.000Z"));
         const constraint = recovered.read().snapshots[0]!.constraints[0]!;
         if (gap) expect(constraint).not.toHaveProperty("applies_to_models");
@@ -1152,16 +1187,14 @@ describe("QuotaRegistry", () => {
         expect(replay.records().map((record) => record.seq)).toEqual(
           gap ? [1, 2, 3, 4] : [1, 2, 3],
         );
-        replay.close();
-        rmSync(root, { recursive: true, force: true });
       }
     },
   );
 
   it("lets a later unscoped commit replace a previously scoped snapshot on replay", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-unscoped-replace-")));
+    const root = testRoot("claudexor-quota-unscoped-replace-");
     const now = () => new Date("2026-07-28T00:00:01.000Z");
-    const first = new DurableJournal({ rootDir: root, partition: "global" });
+    const first = openJournal(root);
     const registry = new QuotaRegistry(first, [], now);
     registry.upsert({
       ...quotaSnapshot("claude", null, 1),
@@ -1180,19 +1213,17 @@ describe("QuotaRegistry", () => {
     registry.upsert(quotaSnapshot("claude", null, 0.2));
     await first.close();
 
-    const replay = new DurableJournal({ rootDir: root, partition: "global" });
+    const replay = openJournal(root);
     const recovered = new QuotaRegistry(replay, [], now);
     expect(recovered.read().snapshots[0]?.constraints[0]).toMatchObject({
       id: "five_hour",
       used_ratio: 0.2,
     });
     expect(recovered.read().snapshots[0]?.constraints[0]).not.toHaveProperty("applies_to_models");
-    replay.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("keeps a new scoped cooldown fresh after an older sibling reset expires", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-claude-cooldown-expiry-")));
+    const root = testRoot("claudexor-claude-cooldown-expiry-");
     let now = new Date("2026-08-03T00:00:00.000Z");
     const manager = await sqlFixture(root);
     const slot = new QuotaRegistry(
@@ -1238,12 +1269,10 @@ describe("QuotaRegistry", () => {
         ],
       }),
     ]);
-    await manager.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("persists all windows and marks expired data stale without fabricating zero usage", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-")));
+    const root = testRoot("claudexor-quota-");
     const first = await sqlFixture(root);
     const slot = new QuotaRegistry(first.graph.globalEvents, [], undefined, undefined);
     slot.recoverAfterStartup();
@@ -1288,109 +1317,63 @@ describe("QuotaRegistry", () => {
     expect(value.snapshots[0]?.constraints).toHaveLength(2);
     expect(value.snapshots[0]?.constraints[0]?.used_ratio).toBe(0.42);
     expect(value.snapshots[0]?.constraints[1]?.used_ratio).toBeNull();
-    await reopened.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
-  it("refreshes healthy primary evidence on the last existing tick before TTL expiry", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-horizon-tick-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
-    const observedAt = Date.parse("2026-07-28T00:00:00.000Z");
-    let nowMs = observedAt + 4 * 60_000;
-    let calls = 0;
-    const subject = quotaSnapshot("codex", null, 0.2).subject;
-    const registry = new QuotaRegistry(
-      journal,
-      [
-        {
-          vendor: "codex",
-          refresh: async () => {
-            calls += 1;
-            return {
-              snapshots: [
-                {
-                  ...quotaSnapshot("codex", null, 0.3),
-                  source: "codex_app_server" as const,
-                  observed_at: new Date(nowMs).toISOString(),
-                },
-              ],
-            };
+  it.each([null, "healthy"])(
+    "distinguishes background renewal from a foreground refresh for Codex profile %s",
+    async (profileId) => {
+      const root = testRoot("claudexor-quota-horizon-tick-");
+      const journal = openJournal(root);
+      const seen: Array<boolean | undefined> = [];
+      let nowMs = Date.parse("2026-07-28T00:00:00.000Z");
+      const primary = (ratio: number) => ({
+        ...quotaSnapshot("codex", profileId, ratio),
+        source: "codex_app_server" as const,
+        observed_at: new Date(nowMs).toISOString(),
+      });
+      const subject = primary(0.2).subject;
+      const registry = new QuotaRegistry(
+        journal,
+        [
+          {
+            vendor: "codex",
+            refresh: async (cycle) => {
+              seen.push(cycle?.foreground);
+              return { snapshots: [primary(0.3)] };
+            },
           },
-        },
-      ],
-      () => new Date(nowMs),
-      () => [subject],
-    );
-    registry.upsert({
-      ...quotaSnapshot("codex", null, 0.2),
-      source: "codex_app_server",
-      observed_at: new Date(observedAt).toISOString(),
-    });
-
-    await expect(registry.pollStale()).resolves.toBe(true);
-    expect(calls).toBe(1);
-    expect(registry.read().snapshots[0]).toMatchObject({
-      freshness: "fresh",
-      observed_at: new Date(nowMs).toISOString(),
-    });
-    await expect(registry.pollStale()).resolves.toBe(false);
-    expect(calls).toBe(1);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("keeps explicit foreground refresh unconditional when background demand is absent", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-fg-demand-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
-    const observedAt = Date.parse("2026-07-28T00:00:00.000Z");
-    const nowMs = observedAt + 60_000;
-    let calls = 0;
-    const subject = quotaSnapshot("codex", null, 0.2).subject;
-    const registry = new QuotaRegistry(
-      journal,
-      [
-        {
-          vendor: "codex",
-          refresh: async () => {
-            calls += 1;
-            return {
-              snapshots: [
-                {
-                  ...quotaSnapshot("codex", null, 0.3),
-                  source: "codex_app_server" as const,
-                  observed_at: new Date(nowMs).toISOString(),
-                },
-              ],
-            };
-          },
-        },
-      ],
-      () => new Date(nowMs),
-      () => [subject],
-    );
-    registry.upsert({
-      ...quotaSnapshot("codex", null, 0.2),
-      source: "codex_app_server",
-      observed_at: new Date(observedAt).toISOString(),
-    });
-
-    await expect(registry.pollStale()).resolves.toBe(false);
-    expect(calls).toBe(0);
-    await expect(registry.refresh()).resolves.toMatchObject({
-      snapshots: [expect.objectContaining({ observed_at: new Date(nowMs).toISOString() })],
-    });
-    expect(calls).toBe(1);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
-  });
+        ],
+        () => new Date(nowMs),
+        () => [subject],
+      );
+      if (profileId === null) {
+        registry.upsert(primary(0.2));
+        nowMs += 4 * 60_000; // final background tick before the five-minute TTL
+      }
+      await expect(registry.pollStale()).resolves.toBe(true);
+      expect(seen).toEqual([false]);
+      expect(registry.read().snapshots[0]).toMatchObject({
+        freshness: "fresh",
+        observed_at: new Date(nowMs).toISOString(),
+      });
+      if (profileId === null) {
+        await expect(registry.pollStale()).resolves.toBe(false);
+        expect(seen).toEqual([false]);
+        nowMs += 60_000;
+        await expect(registry.pollStale()).resolves.toBe(false);
+        expect(seen).toEqual([false]);
+      }
+      await expect(registry.refresh()).resolves.toMatchObject({
+        snapshots: [expect.objectContaining({ observed_at: new Date(nowMs).toISOString() })],
+      });
+      expect(seen).toEqual([false, true]);
+    },
+  );
 
   it("feeds a pre-aged fresh result into the existing pacer instead of tight re-polling", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-preaged-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-preaged-"));
     const observedAt = Date.parse("2026-07-28T00:00:00.000Z");
-    let nowMs = observedAt + 4 * 60_000;
+    let nowMs = observedAt + 4 * 60_000 + 45_000;
     let calls = 0;
     const subject = quotaSnapshot("codex", null, 0.2).subject;
     const registry = new QuotaRegistry(
@@ -1423,7 +1406,11 @@ describe("QuotaRegistry", () => {
 
     await expect(registry.pollStale()).resolves.toBe(true);
     expect(calls).toBe(1);
-    expect(registry.read().snapshots[0]?.freshness).toBe("fresh");
+    expect(registry.read().snapshots[0]).toMatchObject({
+      freshness: "fresh",
+      observed_at: new Date(nowMs - 270000).toISOString(),
+      constraints: [{ used_ratio: 0.3 }],
+    });
     await expect(registry.pollStale()).resolves.toBe(false);
     nowMs += 59_999;
     await expect(registry.pollStale()).resolves.toBe(false);
@@ -1431,14 +1418,10 @@ describe("QuotaRegistry", () => {
     nowMs += 1;
     await expect(registry.pollStale()).resolves.toBe(true);
     expect(calls).toBe(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("does not leak lookahead demand into current-time absence projection", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-horizon-absence-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-horizon-absence-"));
     const observedAt = Date.parse("2026-07-28T00:00:00.000Z");
     const nowMs = observedAt + 4 * 60_000;
     const subject = quotaSnapshot("codex", null, 0.2).subject;
@@ -1459,14 +1442,11 @@ describe("QuotaRegistry", () => {
       snapshots: [expect.objectContaining({ freshness: "fresh" })],
       absences: [],
     });
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("polls empty or stale official sources with bounded failure backoff", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-poll-")));
-    const journal = new DurableJournal({ rootDir: join(root, "journal"), partition: "global" });
+    const root = testRoot("claudexor-quota-poll-");
+    const journal = openJournal(join(root, "journal"));
     let nowMs = Date.parse("2026-07-15T12:00:00.000Z");
     let calls = 0;
     const registry = new QuotaRegistry(
@@ -1507,14 +1487,10 @@ describe("QuotaRegistry", () => {
     ]);
     await expect(registry.pollStale()).resolves.toBe(false);
     expect(calls).toBe(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("coalesces the whole poll and anchors absence backoff to a held cycle's completion", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-poll-held-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-poll-held-"));
     let nowMs = Date.parse("2026-07-28T00:00:00.000Z");
     let calls = 0;
     let release!: () => void;
@@ -1583,14 +1559,10 @@ describe("QuotaRegistry", () => {
             (record.payload as { reason?: unknown }).reason === "refresh",
         ),
     ).toHaveLength(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("demands fresh matching primary evidence per subject and ignores reactive/spool freshness", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-primary-demand-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-primary-demand-"));
     const now = () => new Date("2026-07-28T00:00:01.000Z");
     const native = quotaSnapshot("codex", null, 0.2).subject;
     const work = quotaSnapshot("codex", "work", 0.3).subject;
@@ -1644,9 +1616,6 @@ describe("QuotaRegistry", () => {
     });
     await expect(registry.pollStale()).resolves.toBe(false);
     expect(calls).toBe(1);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("retry pacing for an unsatisfied subject never postpones a satisfied sibling's renewal (#263)", async () => {
@@ -1656,8 +1625,7 @@ describe("QuotaRegistry", () => {
     // The ladder still advances after each partial cycle (the never-observed
     // subject is retried exponentially), but a renewal that comes due before
     // the ladder elapses runs anyway.
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-partial-backoff-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-partial-backoff-"));
     let nowMs = Date.parse("2026-07-28T00:00:00.000Z");
     let calls = 0;
     const native = quotaSnapshot("codex", null, 0).subject;
@@ -1705,25 +1673,21 @@ describe("QuotaRegistry", () => {
     nowMs += 60_000;
     await expect(registry.pollStale()).resolves.toBe(true);
     expect(calls).toBe(5);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("publishes a clock-derived freshness transition even when refresh fails", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-clock-marker-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-clock-marker-"));
     let nowMs = Date.parse("2026-07-28T00:00:00.000Z");
-    const registry = new QuotaRegistry(
-      journal,
-      [async () => Promise.reject(new Error("vendor offline"))],
-      () => new Date(nowMs),
-    );
+    const offline = vi.fn(async () => {
+      throw new Error("vendor offline");
+    });
+    const registry = new QuotaRegistry(journal, [offline], () => new Date(nowMs));
     registry.upsert(quotaSnapshot("claude", "work", 0.8));
     const before = journal.records().length;
 
     nowMs += 6 * 60_000;
     await expect(registry.pollStale()).resolves.toBe(false);
+    expect(offline).toHaveBeenCalledOnce();
     expect(registry.read().snapshots[0]?.freshness).toBe("stale");
     expect(journal.records()).toHaveLength(before + 1);
     expect(journal.records().at(-1)?.payload).toMatchObject({ reason: "clock_transition" });
@@ -1731,15 +1695,13 @@ describe("QuotaRegistry", () => {
     // The logical projection did not change again; the failed-refresh backoff
     // and signature fence prevent marker chatter.
     await expect(registry.pollStale()).resolves.toBe(false);
+    expect(offline).toHaveBeenCalledOnce();
     expect(journal.records()).toHaveLength(before + 1);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("an absence-only refresh cycle backs off exponentially without throwing", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-absence-backoff-")));
-    const journal = new DurableJournal({ rootDir: join(root, "journal"), partition: "global" });
+    const root = testRoot("claudexor-quota-absence-backoff-");
+    const journal = openJournal(join(root, "journal"));
     let nowMs = Date.parse("2026-07-15T12:00:00.000Z");
     let calls = 0;
     let mode: "absence" | "fresh" | "stale" = "absence";
@@ -1841,64 +1803,10 @@ describe("QuotaRegistry", () => {
     nowMs += 30_000;
     await expect(registry.pollStale()).resolves.toBe(true);
     expect(calls).toBe(afterStale + 1);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("noteCredentialChange drops the absence backoff", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-note-cred-")));
-    const journal = new DurableJournal({ rootDir: join(root, "journal"), partition: "global" });
-    let nowMs = Date.parse("2026-07-15T12:00:00.000Z");
-    let calls = 0;
-    const subject = {
-      harness: "claude",
-      credential_route: "vendor_native" as const,
-      plan_label: null,
-      subject_id: null,
-    };
-    const registry = new QuotaRegistry(
-      journal,
-      [
-        async () => {
-          calls += 1;
-          return {
-            snapshots: [],
-            absences: [
-              {
-                subject,
-                reason: "not_logged_in" as const,
-                detail: "logged out",
-                observed_at: new Date(nowMs).toISOString(),
-              },
-            ],
-          };
-        },
-      ],
-      () => new Date(nowMs),
-      () => [subject],
-    );
-
-    // Arm the backoff: one absence-only cycle, then confirm the next immediate
-    // poll is inside the 60s window and is skipped.
-    await expect(registry.pollStale()).resolves.toBe(true);
-    expect(calls).toBe(1);
-    await expect(registry.pollStale()).resolves.toBe(false);
-    expect(calls).toBe(1);
-
-    // A credential change (login/logout) drops the backoff — the very next poll
-    // runs the refresher at once, without waiting out the window.
-    registry.noteCredentialChange();
-    await expect(registry.pollStale()).resolves.toBe(true);
-    expect(calls).toBe(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("does not let an in-flight old-credential poll restore backoff after reset", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-note-inflight-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-note-inflight-"));
     const subject = quotaSnapshot("claude", null, 0).subject;
     let calls = 0;
     let release!: () => void;
@@ -1937,13 +1845,17 @@ describe("QuotaRegistry", () => {
     await expect(registry.pollStale()).resolves.toBe(true);
     expect(calls).toBe(2);
 
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
+    // This successful absence arms its own backoff, which a later credential change drops.
+    await expect(registry.pollStale()).resolves.toBe(false);
+    expect(calls).toBe(2);
+    registry.noteCredentialChange();
+    await expect(registry.pollStale()).resolves.toBe(true);
+    expect(calls).toBe(3);
   });
 
   it("keeps official quota sources independent when one refresher is unavailable", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-sources-")));
-    const journal = new DurableJournal({ rootDir: join(root, "journal"), partition: "global" });
+    const root = testRoot("claudexor-quota-sources-");
+    const journal = openJournal(join(root, "journal"));
     const registry = new QuotaRegistry(journal, [
       () => {
         throw new Error("Codex unavailable");
@@ -1979,14 +1891,10 @@ describe("QuotaRegistry", () => {
       snapshots: [expect.objectContaining({ source: "claude_statusline" })],
     });
     expect(registry.read().snapshots[0]?.subject.harness).toBe("claude");
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("prunes snapshots older than 24h from every projection read (W17)", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-prune-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-prune-"));
     let nowIso = "2026-07-16T12:00:00.000Z";
     const registry = new QuotaRegistry(journal, [], () => new Date(nowIso));
     const snapshot = (observedAt: string, harness: string) => ({
@@ -2018,14 +1926,11 @@ describe("QuotaRegistry", () => {
     // Time passing prunes the survivor too — nothing dead lingers in the footer.
     nowIso = "2026-07-17T12:00:00.000Z";
     expect(registry.read().snapshots).toEqual([]);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("aggregates typed absences: snapshot suppresses, claim wins over no_source, universe gap → no_source", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-absence-")));
-    const journal = new DurableJournal({ rootDir: join(root, "journal"), partition: "global" });
+    const root = testRoot("claudexor-quota-absence-");
+    const journal = openJournal(join(root, "journal"));
     const now = () => new Date("2026-07-16T12:00:00.000Z");
     const subject = (harness: string, subjectId: string | null) => ({
       harness,
@@ -2091,14 +1996,11 @@ describe("QuotaRegistry", () => {
     // codex/work: in the universe with neither snapshot nor claim → no_source.
     expect(byKey.get("codex/work")?.reason).toBe("no_source");
     expect(value.absences).toHaveLength(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("retires the snapshot an auth_revoked claim contradicts, for a profile and the default subject", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-revoked-")));
-    const journal = new DurableJournal({ rootDir: join(root, "journal"), partition: "global" });
+    const root = testRoot("claudexor-quota-revoked-");
+    const journal = openJournal(join(root, "journal"));
     let nowIso = "2026-07-16T12:00:00.000Z";
     const now = () => new Date(nowIso);
     const subject = (subjectId: string | null) => ({
@@ -2153,17 +2055,15 @@ describe("QuotaRegistry", () => {
     // Durable: a restart replaying this journal must not resurrect the window.
     const replayed = new QuotaRegistry(journal, [], now, () => []);
     expect(replayed.read().snapshots).toEqual([]);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("durably retires stale snapshots before projecting credential_profile_ambiguous and recomputes the reason after replay", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-ambiguous-")));
+    const root = testRoot("claudexor-quota-ambiguous-");
     const journalRoot = join(root, "journal");
-    const journal = new DurableJournal({ rootDir: journalRoot, partition: "global" });
+    const journal = openJournal(journalRoot);
     let ambiguous = false;
-    const now = () => new Date("2026-08-19T00:00:01.000Z");
+    let nowMs = Date.parse("2026-08-19T00:00:01.000Z");
+    const now = () => new Date(nowMs);
     const subjects = ["agy-a", "agy-b"].map((subjectId) => ({
       harness: "agy",
       credential_route: "vendor_native" as const,
@@ -2190,7 +2090,15 @@ describe("QuotaRegistry", () => {
                   ...quotaSnapshot("agy", subject.subject_id, 0.2),
                   subject,
                   source: "agy_command_usage" as const,
-                  observed_at: now().toISOString(),
+                  observed_at: new Date(
+                    nowMs - (subject.subject_id === "agy-a" ? 1 : 0),
+                  ).toISOString(),
+                  constraints: [
+                    {
+                      ...quotaSnapshot("agy", subject.subject_id, 0.2).constraints[0]!,
+                      applies_to_models: ["gemini-pro"],
+                    },
+                  ],
                 })),
                 absences: [],
               },
@@ -2199,7 +2107,17 @@ describe("QuotaRegistry", () => {
       () => subjects,
     );
 
-    expect((await registry.refresh()).snapshots).toHaveLength(2);
+    expect((await registry.refresh()).snapshots.map((row) => row.freshness)).toEqual([
+      "fresh",
+      "fresh",
+    ]);
+    nowMs += 5 * 60_000;
+    for (const view of [registry, new QuotaRegistry(journal, [], now)]) {
+      expect(view.read().snapshots.map((row) => [row.subject.subject_id, row.freshness])).toEqual([
+        ["agy-a", "stale"],
+        ["agy-b", "fresh"],
+      ]);
+    }
     ambiguous = true;
     const conflicted = await registry.refresh();
     expect(conflicted.snapshots).toEqual([]);
@@ -2212,7 +2130,7 @@ describe("QuotaRegistry", () => {
     ).toHaveLength(2);
     journal.close();
 
-    const replayJournal = new DurableJournal({ rootDir: journalRoot, partition: "global" });
+    const replayJournal = openJournal(journalRoot);
     const replayed = new QuotaRegistry(
       replayJournal,
       [async () => ambiguityBatch()],
@@ -2226,14 +2144,11 @@ describe("QuotaRegistry", () => {
       "credential_profile_ambiguous",
       "credential_profile_ambiguous",
     ]);
-
-    replayJournal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("a REMOVED append failure leaves state and journal agreeing (no silent live-only retirement)", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-revoke-crash-")));
-    const journal = new DurableJournal({ rootDir: join(root, "journal"), partition: "global" });
+    const root = testRoot("claudexor-quota-revoke-crash-");
+    const journal = openJournal(join(root, "journal"));
     let nowIso = "2026-07-16T12:00:00.000Z";
     const now = () => new Date(nowIso);
     const subject = (subjectId: string | null) => ({
@@ -2288,14 +2203,10 @@ describe("QuotaRegistry", () => {
     expect(after.snapshots).toEqual([]);
     const replayed = new QuotaRegistry(journal, [], now, () => []);
     expect(replayed.read().snapshots).toEqual([]);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("keeps an old observation whose constraint still extends into the future (live weekly cooldown)", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-live-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-live-"));
     let nowIso = "2026-07-16T12:00:00.000Z";
     const registry = new QuotaRegistry(journal, [], () => new Date(nowIso));
     registry.upsert({
@@ -2326,9 +2237,6 @@ describe("QuotaRegistry", () => {
     // Once the window itself expires, the old observation finally prunes.
     nowIso = "2026-07-21T00:00:00.000Z";
     expect(registry.read().snapshots).toEqual([]);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 });
 
@@ -2341,8 +2249,7 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
   });
 
   it("one vendor's unsatisfiable subject backs off alone; siblings keep their cadence", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-lane-iso-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-lane-iso-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     let codexCalls = 0;
     let claudeCalls = 0;
@@ -2392,23 +2299,17 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
       nowMs += 15 * 60_000;
       await expect(registry.pollStale()).resolves.toBe(true);
     }
-    const claudeAtCeiling = claudeCalls;
-    const codexBefore = codexCalls;
+    expect([claudeCalls, codexCalls]).toEqual([7, 7]);
     // 6 minutes later codex's snapshot is stale again (fresh window is 5 min):
     // codex MUST refresh even though claude sits mid-way through its 15-minute
     // window — the old global pacer pinned exactly this at the ceiling.
     nowMs += 6 * 60_000;
     await expect(registry.pollStale()).resolves.toBe(true);
-    expect(codexCalls).toBe(codexBefore + 1);
-    expect(claudeCalls).toBe(claudeAtCeiling);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
+    expect([claudeCalls, codexCalls]).toEqual([7, 8]);
   });
 
   it("honors the vendor Retry-After floor over the exponential ladder and feeds it from foreground too", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-lane-floor-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-lane-floor-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     let calls = 0;
     const registry = new QuotaRegistry(
@@ -2453,14 +2354,10 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     nowMs += 1;
     await expect(registry.pollStale()).resolves.toBe(true);
     expect(calls).toBe(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("honors a multi-day vendor floor in full and caps a hostile one at 7 days", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-lane-ceiling-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-lane-ceiling-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     let calls = 0;
     let retryAfterMs = 3 * 24 * 60 * 60_000; // valid 3-day vendor floor
@@ -2507,14 +2404,10 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     nowMs += 1;
     await expect(registry.pollStale()).resolves.toBe(true);
     expect(calls).toBe(3);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("persists the rate-limit floor across restart and credential change, journal-free", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-lane-persist-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-lane-persist-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     const saved = new Map<string, number>();
     const store = {
@@ -2589,9 +2482,6 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     nowMs += 35 * 60_000;
     await expect(restarted.pollStale()).resolves.toBe(true);
     expect(calls).toBe(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("a foreground refresh joining a lane-scoped poll cycle re-runs a FULL cycle (no silent partial join)", async () => {
@@ -2599,8 +2489,7 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     // always got a genuine full refresh. With per-lane poll cycles, an
     // explicit refresh that joined a scoped cycle must re-run full instead of
     // returning with sibling vendors unre-fetched and no disclosure.
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-joinrace-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-joinrace-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     let codexCalls = 0;
     let claudeCalls = 0;
@@ -2662,10 +2551,12 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     expect(claudeCalls).toBe(1);
     expect(codexCalls).toBe(0);
     const foreground = registry.refresh();
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const beforeRelease = [claudeCalls, codexCalls];
     nowMs += 1000;
     release();
     const [swept, fg] = await Promise.all([sweep, foreground]);
+    expect(beforeRelease).toEqual([1, 0]);
     expect(swept).toBe(true);
     // The joiner re-ran a FULL cycle: codex was actually fetched, fresh.
     expect(codexCalls).toBe(1);
@@ -2673,15 +2564,12 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     expect(fg.snapshots.map((snapshot) => [snapshot.subject.harness, snapshot.freshness])).toEqual([
       ["codex", "fresh"],
     ]);
+    expect(fg.snapshots[0]?.observed_at).toBe(new Date(nowMs).toISOString());
     expect(fg.refresh_skipped).toBeUndefined();
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("foreground refresh honors an armed vendor cooldown: serves last-known data and disclosed skips", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-fg-cooldown-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-fg-cooldown-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     let claudeCalls = 0;
     let codexCalls = 0;
@@ -2771,14 +2659,10 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     const fourth = await registry.refresh();
     expect(claudeCalls).toBe(2);
     expect(fourth.refresh_skipped).toBeUndefined();
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("an all-cooled foreground refresh serves last-known data instead of failing", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-fg-allcooled-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-fg-allcooled-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     let calls = 0;
     const subject = {
@@ -2814,6 +2698,7 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     );
 
     await registry.refresh();
+    const previous = journal.currentSequence();
     nowMs += 60_000;
     const cooled = await registry.refreshWithCursor();
     expect(calls).toBe(1);
@@ -2822,37 +2707,44 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     // cycle still fences a valid cursor for snapshot-then-SSE clients.
     expect(cooled.response.absences.map((absence) => absence.reason)).toEqual(["rate_limited"]);
     expect(cooled.quotaEventCursor).toBeTruthy();
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
+    const events = journal.records(previous);
+    expect(events).toMatchObject([
+      { type: "quota.projection.updated", payload: { reason: "refresh" } },
+    ]);
+    expect(cooled.quotaEventCursor).toBe(journal.cursorFor(events[0]!));
   });
 
   it("a vendor-scoped poll cycle preserves sibling vendors' typed absences and refresherless no_source rows", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-lane-absence-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-lane-absence-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     let claudeCalls = 0;
+    let codexCalls = 0;
     const registry = new QuotaRegistry(
       journal,
       [
         {
           vendor: "codex",
-          refresh: async () => ({
-            snapshots: [],
-            absences: [
-              {
-                subject: subjectOf("codex", null),
-                reason: "not_logged_in" as const,
-                detail: null,
-                observed_at: new Date(nowMs).toISOString(),
-              },
-            ],
-          }),
+          refresh: async () => {
+            codexCalls++;
+            return {
+              snapshots: [],
+              absences: [
+                {
+                  subject: subjectOf("codex", null),
+                  reason: "not_logged_in" as const,
+                  detail: null,
+                  observed_at: new Date(nowMs).toISOString(),
+                },
+              ],
+            };
+          },
         },
         {
           vendor: "claude",
           refresh: async () => {
             claudeCalls += 1;
+            // The first Claude call finishes one second after the Codex call.
+            if (claudeCalls === 1) nowMs += 1000;
             return {
               snapshots: [],
               absences: [
@@ -2876,23 +2768,21 @@ describe("QuotaRegistry per-vendor pacing lanes", () => {
     await expect(registry.pollStale()).resolves.toBe(true);
     const byHarness = () =>
       new Map(registry.read().absences.map((absence) => [absence.subject.harness, absence.reason]));
-    expect(byHarness().get("codex")).toBe("not_logged_in");
-    expect(byHarness().get("claude")).toBe("refresh_failed");
-    expect(byHarness().get("cursor")).toBe("no_source");
-
-    // Claude's ladder recovers first (both armed 60s at the same completion);
-    // advance exactly one claude-only cycle ahead of codex by draining codex's
-    // eligibility with an equal cycle, then verify a claude-scoped cycle does
-    // not degrade codex's typed reason to no_source and keeps cursor stated.
-    nowMs += 60_000;
+    const reasons = () => {
+      expect(byHarness().get("codex")).toBe("not_logged_in");
+      expect(byHarness().get("claude")).toBe("refresh_failed");
+      expect(byHarness().get("cursor")).toBe("no_source");
+    };
+    reasons();
+    expect([codexCalls, claudeCalls]).toEqual([1, 1]);
+    nowMs += 59_000;
     await expect(registry.pollStale()).resolves.toBe(true);
-    expect(byHarness().get("codex")).toBe("not_logged_in");
-    expect(byHarness().get("claude")).toBe("refresh_failed");
-    expect(byHarness().get("cursor")).toBe("no_source");
-    expect(claudeCalls).toBeGreaterThanOrEqual(2);
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
+    expect([codexCalls, claudeCalls]).toEqual([2, 1]);
+    reasons();
+    nowMs += 1_000;
+    await expect(registry.pollStale()).resolves.toBe(true);
+    expect([codexCalls, claudeCalls]).toEqual([2, 2]);
+    reasons();
   });
 });
 
@@ -2915,8 +2805,8 @@ describe("QuotaRegistry gap-absence honesty (suppressed polls stay stated)", () 
       // The stale spent window is exactly the state the gap row explains: an
       // exhaustion reader that skips stale snapshots must still see an absence
       // (fail-open), or "spent + silence" would read as window exhausted.
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-gap-stale-")));
-      const journal = new DurableJournal({ rootDir: root, partition: "global" });
+      const root = testRoot("claudexor-quota-gap-stale-");
+      const journal = openJournal(root);
       let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
       const a = subjectOf(harness, "acc-a");
       const b = subjectOf(harness, "acc-b");
@@ -2987,17 +2877,18 @@ describe("QuotaRegistry gap-absence honesty (suppressed polls stay stated)", () 
       });
       nowMs += 1_000;
       await registry.refresh();
-      expect(registry.read().snapshots.every((entry) => entry.freshness === "fresh")).toBe(true);
+      expect(
+        registry.read().snapshots.map((row) => [row.subject.subject_id, row.freshness]),
+      ).toEqual([
+        ["acc-a", "fresh"],
+        ["acc-b", "fresh"],
+      ]);
       expect(registry.read().absences).toEqual([]);
-
-      journal.close();
-      rmSync(root, { recursive: true, force: true });
     },
   );
 
   it("derives stable poll_paced rows for a floor-suppressed token aliases, restart included", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-quota-gap-paced-")));
-    const journal = new DurableJournal({ rootDir: root, partition: "global" });
+    const journal = openJournal(testRoot("claudexor-quota-gap-paced-"));
     let nowMs = Date.parse("2026-08-28T00:00:00.000Z");
     const saved = new Map<string, number>();
     const store = {
@@ -3094,44 +2985,46 @@ describe("QuotaRegistry gap-absence honesty (suppressed polls stay stated)", () 
     expect(restarted.read().absences.every((absence) => absence.reason !== "poll_paced")).toBe(
       true,
     );
-
-    journal.close();
-    rmSync(root, { recursive: true, force: true });
   });
 });
 
 describe("quotaPacerFileStore", () => {
   it("round-trips subject floors, retains old vendor deadlines, survives junk and writes atomically", async () => {
     const { quotaPacerFileStore } = await import("./quota-poll-pacer.js");
-    const { writeFileSync, readFileSync, readdirSync } = await import("node:fs");
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-pacer-store-")));
+    const { openSync, closeSync, writeFileSync, readFileSync, readdirSync } =
+      await import("node:fs");
+    const dir = testRoot("claudexor-pacer-store-");
     const store = quotaPacerFileStore(dir);
     expect(store.load("claude")).toBe(0);
     const at = Date.parse("2026-08-28T00:45:00.000Z");
-    writeFileSync(
-      join(dir, "quota-pacer-state.json"),
-      JSON.stringify({
-        version: 1,
-        vendors: {
-          claude: { not_before: new Date(at).toISOString() },
-          codex: { not_before: new Date(at + 1000).toISOString() },
-        },
-      }),
-    );
+    const path = join(dir, "quota-pacer-state.json");
+    const previous = JSON.stringify({
+      version: 1,
+      vendors: {
+        claude: { not_before: new Date(at).toISOString() },
+        codex: { not_before: new Date(at + 1000).toISOString() },
+      },
+    });
+    writeFileSync(path, previous);
     const subject = quotaSnapshot("claude", "one-account", 0).subject;
-    store.saveSubject?.(subject, at + 2000);
+    const reader = openSync(path, "r");
+    try {
+      store.saveSubject?.(subject, at + 2000);
+      expect(readFileSync(reader, "utf8")).toBe(previous);
+    } finally {
+      closeSync(reader);
+    }
     expect(store.loadSubject?.(subject)).toBe(at + 2000);
     expect(store.load("claude")).toBe(at);
     expect(store.load("codex")).toBe(at + 1000);
     // The file is daemon-private state, not a journal record.
-    const raw = JSON.parse(readFileSync(join(dir, "quota-pacer-state.json"), "utf8"));
+    const raw = JSON.parse(readFileSync(path, "utf8"));
     expect(raw).toMatchObject({ version: 2 });
     expect(readdirSync(dir).filter((name) => name.includes(".tmp."))).toEqual([]);
     // Corrupt file: fail-open to no floor, and the next save repairs it.
-    writeFileSync(join(dir, "quota-pacer-state.json"), "{not json");
+    writeFileSync(path, "{not json");
     expect(store.load("claude")).toBe(0);
     store.saveSubject?.(subject, at);
     expect(store.loadSubject?.(subject)).toBe(at);
-    rmSync(dir, { recursive: true, force: true });
   });
 });

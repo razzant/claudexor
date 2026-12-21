@@ -65,22 +65,21 @@ describe("dispatch-bound credential intake", () => {
     expect(ledger.honored()).toEqual([]);
   });
   it("old catalog proof never clears or restamps newer refusal", () => {
-    const ledger = new CredentialUnusableLedger();
-    const negative = observation();
+    const at = (second: number) => new Date(Date.UTC(2026, 5, 15, 12, 0, second));
+    const ledger = new CredentialUnusableLedger(() => at(5));
+    const negative = observation({
+      observed_at: at(2).toISOString(),
+      expires_at: at(60).toISOString(),
+    });
     ledger.record(negative);
     const binding = ledger.bind(subject);
-    ledger.honorBound(
-      binding,
-      null,
-      new Date(Date.parse(negative.observed_at) - 1000).toISOString(),
-    );
-    expect(ledger.live()).toHaveLength(1);
-    expect(ledger.honored()).toEqual([]);
-    ledger.honorBound(
-      binding,
-      null,
-      new Date(Date.parse(negative.observed_at) + 1000).toISOString(),
-    );
+    // Neither a contact before the refusal nor a newer cached contact predating this dispatch can heal it.
+    for (const second of [1, 3]) {
+      ledger.honorBound(binding, null, at(second).toISOString());
+      expect(ledger.live()).toHaveLength(1);
+      expect(ledger.honored()).toEqual([]);
+    }
+    ledger.honorBound(binding, null, at(6).toISOString());
     expect(ledger.live()).toEqual([]);
   });
   it("retains received typed refusal on stream failure, without classifying the exception", async () => {
@@ -94,23 +93,33 @@ describe("dispatch-bound credential intake", () => {
     });
     const factory = observerFactory(ledger);
     const failure = new Error("transport fixture");
-    async function* source(withAuth: boolean): AsyncGenerator<HarnessEvent> {
+    async function* source(withAuth: boolean, changed: boolean): AsyncGenerator<HarnessEvent> {
       if (withAuth) yield { ...auth(), credential_profile_id: undefined };
+      if (changed) ledger.clearDefaultSubjects();
       throw failure;
     }
-    async function consume(withAuth: boolean) {
+    async function consume(withAuth: boolean, changed = false) {
       for await (const _event of observeCredentialExecution(
         "claude",
         spec,
-        source(withAuth),
+        source(withAuth, changed),
         factory,
       )) {
       }
     }
     await expect(consume(false)).rejects.toBe(failure);
     expect(ledger.live()).toEqual([]);
+    await expect(consume(true, true)).rejects.toBe(failure);
+    expect(ledger.live()).toEqual([]);
     await expect(consume(true)).rejects.toBe(failure);
-    expect(ledger.live()).toMatchObject([{ profile_id: null, code: "auth_revoked" }]);
+    expect(ledger.live()).toMatchObject([
+      {
+        profile_id: null,
+        code: "auth_revoked",
+        source: "attempt_stream",
+        credential_route: "vendor_native",
+      },
+    ]);
   });
   it("retains a typed failure before the consumer returns, with no rotation dependency", async () => {
     const ledger = new CredentialUnusableLedger();

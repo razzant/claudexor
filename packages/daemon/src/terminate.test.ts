@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { KnownProcessIdentity, ProcessIdentity } from "@claudexor/core";
 import {
   awaitDaemonTermination,
@@ -144,9 +144,7 @@ function sequenceAuthority(
 
 /** Deterministic clock: every sleep advances the injected time by pollMs. */
 function deterministicDeps(
-  kill: (pid: number, signal: NodeJS.Signals) => void = () => {
-    throw new Error("kill must not be called");
-  },
+  kill: (pid: number, signal: NodeJS.Signals) => void,
 ): DaemonTerminationDeps {
   let clock = 0;
   return {
@@ -329,46 +327,50 @@ describe("awaitDaemonTermination", () => {
     });
   });
 
-  it("reclassifies the pinned owner after time advances and before SIGKILL", async () => {
-    let recycled = false;
-    let nowCalls = 0;
-    const classified: DaemonLeaseOwner[] = [];
-    const kills: Array<[number, NodeJS.Signals]> = [];
-    const authority: DaemonTerminationLeaseAuthority = {
-      inspect: () => owned(OWNER, identityMatch()),
-      classify: (owner) => {
-        classified.push(owner);
-        return recycled ? stale("identity_mismatch", owner) : identityMatch(owner);
-      },
-    };
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      {
-        expectedOwner: OWNER,
-        deadlineMs: 500,
-        killAfterMs: 0,
-        pollMs: 100,
-        allowSigkill: true,
-      },
-      {
-        kill: (pid, signal) => kills.push([pid, signal]),
-        sleep: async () => undefined,
-        now: () => {
-          nowCalls += 1;
-          if (nowCalls === 2) recycled = true;
-          return nowCalls === 1 ? 0 : 100;
+  it.each([
+    ["default", {}],
+    ["permitted", { requireNoSuccessor: false }],
+  ] as const)(
+    "rechecks a recycled owner before signalling without another inspection (%s)",
+    async (_label, policy) => {
+      let transitioned = false;
+      let nowCalls = 0;
+      const kills: Array<[number, NodeJS.Signals]> = [];
+      const fixture = sequenceAuthority(
+        [owned(OWNER, identityMatch()), owned(SUCCESSOR, identityMatch(SUCCESSOR))],
+        (owner) => (transitioned ? stale("identity_mismatch", owner) : identityMatch(owner)),
+      );
+      const result = await awaitDaemonTermination(
+        SOCKET_PATH,
+        {
+          expectedOwner: OWNER,
+          deadlineMs: 500,
+          killAfterMs: 0,
+          pollMs: 100,
+          allowSigkill: true,
+          ...policy,
         },
-      },
-      authority,
-    );
-    expect(result).toMatchObject({ outcome: "exited" });
-    expect(result.detail).toContain("recycled");
-    expect({ nowCalls, classified, kills }).toEqual({
-      nowCalls: 2,
-      classified: [OWNER, OWNER],
-      kills: [],
-    });
-  });
+        {
+          kill: (pid, signal) => kills.push([pid, signal]),
+          sleep: async () => undefined,
+          now: () => {
+            nowCalls += 1;
+            if (nowCalls === 2) transitioned = true;
+            return nowCalls === 1 ? 0 : 100;
+          },
+        },
+        fixture.authority,
+      );
+      expect(result).toMatchObject({ outcome: "exited" });
+      expect(result.detail).toContain("recycled");
+      expect({ nowCalls, inspectCalls: fixture.inspectCalls(), kills }).toEqual({
+        nowCalls: 2,
+        inspectCalls: 1,
+        kills: [],
+      });
+      expect(fixture.classified).toEqual([OWNER, OWNER]);
+    },
+  );
 
   it.each([
     {
@@ -452,46 +454,6 @@ describe("awaitDaemonTermination", () => {
       expect(fixture.classified).toEqual([OWNER, OWNER]);
     },
   );
-
-  it("does not add a successor inspection when the caller permits takeover", async () => {
-    let transitioned = false;
-    let nowCalls = 0;
-    const kills: Array<[number, NodeJS.Signals]> = [];
-    const fixture = sequenceAuthority(
-      [owned(OWNER, identityMatch()), owned(SUCCESSOR, identityMatch(SUCCESSOR))],
-      (owner) => (transitioned ? stale("identity_mismatch", owner) : identityMatch(owner)),
-    );
-
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      {
-        expectedOwner: OWNER,
-        deadlineMs: 500,
-        killAfterMs: 0,
-        pollMs: 100,
-        allowSigkill: true,
-        requireNoSuccessor: false,
-      },
-      {
-        kill: (pid, signal) => kills.push([pid, signal]),
-        sleep: async () => undefined,
-        now: () => {
-          nowCalls += 1;
-          if (nowCalls === 2) transitioned = true;
-          return nowCalls === 1 ? 0 : 100;
-        },
-      },
-      fixture.authority,
-    );
-
-    expect(result).toMatchObject({ outcome: "exited" });
-    expect({ nowCalls, inspectCalls: fixture.inspectCalls(), kills }).toEqual({
-      nowCalls: 2,
-      inspectCalls: 1,
-      kills: [],
-    });
-    expect(fixture.classified).toEqual([OWNER, OWNER]);
-  });
 
   it("preserves legacy match-to-mismatch pre-signal call counts", async () => {
     const socketPath = physicalLeaseFor(OWNER);
@@ -607,17 +569,19 @@ describe("awaitDaemonTermination", () => {
   });
 
   it("fails closed when the initial lease authority is unknown", async () => {
+    const kill = vi.fn();
     const fixture = sequenceAuthority([unknownLease("owner_unreadable")]);
     const result = await awaitDaemonTermination(
       SOCKET_PATH,
       {},
-      deterministicDeps(),
+      deterministicDeps(kill),
       fixture.authority,
     );
     expect(result).toMatchObject({ outcome: "still_alive" });
     expect(result.detail).toContain("activity is unknown");
     expect(fixture.inspectCalls()).toBe(1);
     expect(fixture.classified).toEqual([]);
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it("treats a matching Linux zombie as exited without signalling it", async () => {
@@ -635,31 +599,35 @@ describe("awaitDaemonTermination", () => {
   });
 
   it("waits through a transient unknown lease and accepts later physical absence", async () => {
+    const kill = vi.fn();
     const fixture = sequenceAuthority([unknownLease(), absent()], () => unknownCapability());
     const result = await awaitDaemonTermination(
       SOCKET_PATH,
       { expectedOwner: OWNER, deadlineMs: 500, killAfterMs: 0, pollMs: 100, allowSigkill: true },
-      deterministicDeps(),
+      deterministicDeps(kill),
       fixture.authority,
     );
     expect(result).toMatchObject({ outcome: "exited" });
     expect(result.detail).toContain("released its lease");
     expect(fixture.inspectCalls()).toBe(2);
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it.each([
     ["process_missing", "is gone"],
     ["identity_mismatch", "recycled"],
   ] as const)("treats a %s pinned owner as exited", async (reason, detail) => {
+    const kill = vi.fn();
     const fixture = sequenceAuthority([owned(OWNER, stale(reason))], () => stale(reason));
     const result = await awaitDaemonTermination(
       SOCKET_PATH,
       { expectedOwner: OWNER, allowSigkill: true },
-      deterministicDeps(),
+      deterministicDeps(kill),
       fixture.authority,
     );
     expect(result).toMatchObject({ outcome: "exited" });
     expect(result.detail).toContain(detail);
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it("escalates only an explicit same-generation identity match", async () => {
@@ -693,83 +661,70 @@ describe("awaitDaemonTermination", () => {
     expect(result).toMatchObject({ outcome: "killed" });
   });
 
-  it("withholds SIGKILL without an explicit expected owner even when allowSigkill is true", async () => {
-    const fixture = sequenceAuthority([owned(OWNER, identityMatch())]);
-    const kills: Array<[number, NodeJS.Signals]> = [];
+  it.each([
+    {
+      name: "implicit owner",
+      options: { allowSigkill: true },
+      lease: owned(OWNER, identityMatch()),
+      classify: identityMatch,
+      killAfterMs: 100,
+      reason: "no explicit expected owner",
+    },
+    {
+      name: "permission withheld",
+      options: { expectedOwner: OWNER, allowSigkill: false },
+      lease: owned(OWNER, identityMatch()),
+      classify: identityMatch,
+      killAfterMs: 100,
+      reason: "caller has no signal authority",
+    },
+    {
+      name: "legacy owner",
+      options: { expectedOwner: LEGACY_OWNER, allowSigkill: true },
+      lease: owned(LEGACY_OWNER, legacyCapable()),
+      classify: legacyCapable,
+      killAfterMs: 100,
+      reason: "no recorded birth identity",
+    },
+    {
+      name: "identity added after pinning",
+      options: { expectedOwner: LEGACY_OWNER, allowSigkill: true },
+      lease: owned(
+        { ...LEGACY_OWNER, identity: IDENTITY },
+        identityMatch({ ...LEGACY_OWNER, identity: IDENTITY }),
+      ),
+      classify: legacyCapable,
+      killAfterMs: 100,
+      reason: "no recorded birth identity",
+    },
+    {
+      name: "unverifiable identity",
+      options: { expectedOwner: OWNER, allowSigkill: true },
+      lease: owned(OWNER, unknownCapability()),
+      classify: unknownCapability,
+      killAfterMs: 100,
+      reason: "identity unverifiable",
+    },
+    {
+      name: "unknown physical lease",
+      options: { expectedOwner: OWNER, allowSigkill: true },
+      lease: unknownLease(),
+      classify: identityMatch,
+      killAfterMs: 0,
+      reason: "writer-lease authority unknown",
+    },
+  ])("withholds a signal for $name", async ({ options, lease, classify, killAfterMs, reason }) => {
+    const fixture = sequenceAuthority([lease], classify);
+    const kill = vi.fn();
     const result = await awaitDaemonTermination(
       SOCKET_PATH,
-      { deadlineMs: 300, killAfterMs: 100, pollMs: 100, allowSigkill: true },
-      deterministicDeps((pid, signal) => kills.push([pid, signal])),
+      { deadlineMs: 300, pollMs: 100, killAfterMs, ...options },
+      deterministicDeps(kill),
       fixture.authority,
     );
-    expect(result).toMatchObject({ outcome: "still_alive" });
-    expect(result.detail).toContain("no explicit expected owner");
-    expect(kills).toEqual([]);
-  });
-
-  it("withholds SIGKILL when the explicit caller has no signal authority", async () => {
-    const fixture = sequenceAuthority([owned(OWNER, identityMatch())]);
-    const kills: Array<[number, NodeJS.Signals]> = [];
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      {
-        expectedOwner: OWNER,
-        deadlineMs: 300,
-        killAfterMs: 100,
-        pollMs: 100,
-        allowSigkill: false,
-      },
-      deterministicDeps((pid, signal) => kills.push([pid, signal])),
-      fixture.authority,
-    );
-    expect(result).toMatchObject({ outcome: "still_alive" });
-    expect(result.detail).toContain("caller has no signal authority");
-    expect(kills).toEqual([]);
-  });
-
-  it("never signals a capable legacy owner without birth identity", async () => {
-    const fixture = sequenceAuthority([owned(LEGACY_OWNER, legacyCapable())], () =>
-      legacyCapable(),
-    );
-    const kills: Array<[number, NodeJS.Signals]> = [];
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      {
-        expectedOwner: LEGACY_OWNER,
-        deadlineMs: 300,
-        killAfterMs: 100,
-        pollMs: 100,
-        allowSigkill: true,
-      },
-      deterministicDeps((pid, signal) => kills.push([pid, signal])),
-      fixture.authority,
-    );
-    expect(result).toMatchObject({ outcome: "still_alive" });
-    expect(result.detail).toContain("no recorded birth identity");
-    expect(kills).toEqual([]);
-  });
-
-  it("does not borrow signal authority from a same-generation record changed after pinning", async () => {
-    const rewrittenOwner: DaemonLeaseOwner = { ...LEGACY_OWNER, identity: IDENTITY };
-    const fixture = sequenceAuthority([owned(rewrittenOwner, identityMatch(rewrittenOwner))], () =>
-      legacyCapable(),
-    );
-    const kills: Array<[number, NodeJS.Signals]> = [];
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      {
-        expectedOwner: LEGACY_OWNER,
-        deadlineMs: 300,
-        killAfterMs: 100,
-        pollMs: 100,
-        allowSigkill: true,
-      },
-      deterministicDeps((pid, signal) => kills.push([pid, signal])),
-      fixture.authority,
-    );
-    expect(result).toMatchObject({ outcome: "still_alive" });
-    expect(result.detail).toContain("no recorded birth identity");
-    expect(kills).toEqual([]);
+    expect(result.outcome).toBe("still_alive");
+    expect(result.detail).toContain(reason);
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it("classifies the pinned birth identity instead of a same pid/token record's identity", async () => {
@@ -800,89 +755,32 @@ describe("awaitDaemonTermination", () => {
     expect(kills).toEqual([]);
   });
 
-  it("never signals an owner whose current identity is unknown", async () => {
-    const fixture = sequenceAuthority([owned(OWNER, unknownCapability())], () =>
-      unknownCapability(),
-    );
-    const kills: Array<[number, NodeJS.Signals]> = [];
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      {
-        expectedOwner: OWNER,
-        deadlineMs: 300,
-        killAfterMs: 100,
-        pollMs: 100,
-        allowSigkill: true,
-      },
-      deterministicDeps((pid, signal) => kills.push([pid, signal])),
-      fixture.authority,
-    );
-    expect(result).toMatchObject({ outcome: "still_alive" });
-    expect(result.detail).toContain("identity unverifiable");
-    expect(kills).toEqual([]);
-  });
-
-  it("withholds signal authority while the physical lease is unknown", async () => {
-    const fixture = sequenceAuthority([unknownLease()], () => identityMatch());
-    const kills: Array<[number, NodeJS.Signals]> = [];
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      {
-        expectedOwner: OWNER,
-        deadlineMs: 300,
-        killAfterMs: 0,
-        pollMs: 100,
-        allowSigkill: true,
-      },
-      deterministicDeps((pid, signal) => kills.push([pid, signal])),
-      fixture.authority,
-    );
-    expect(result).toMatchObject({ outcome: "still_alive" });
-    expect(result.detail).toContain("writer-lease authority unknown");
-    expect(kills).toEqual([]);
-  });
-
-  it("refuses a capable or unknown successor after the pinned owner exits", async () => {
-    for (const capability of [identityMatch(SUCCESSOR), unknownCapability(SUCCESSOR)]) {
-      const fixture = sequenceAuthority([owned(SUCCESSOR, capability)], () =>
-        stale("process_missing", OWNER),
-      );
+  it.each([
+    ["capable", owned(SUCCESSOR, identityMatch(SUCCESSOR)), "still_alive", "successor pid 5151"],
+    [
+      "unknown identity",
+      owned(SUCCESSOR, unknownCapability(SUCCESSOR)),
+      "still_alive",
+      "successor pid 5151",
+    ],
+    ["stale", owned(SUCCESSOR, stale("linux_zombie", SUCCESSOR)), "exited", "stale pid 5151"],
+    ["unknown lease", unknownLease(), "still_alive", "writer-lease activity is unknown"],
+  ] as const)(
+    "checks the successor after the pinned owner exits (%s)",
+    async (_name, lease, outcome, detail) => {
+      const fixture = sequenceAuthority([lease], () => stale("process_missing", OWNER));
+      const kill = vi.fn();
       const result = await awaitDaemonTermination(
         SOCKET_PATH,
         { expectedOwner: OWNER, requireNoSuccessor: true, allowSigkill: true },
-        deterministicDeps(),
+        deterministicDeps(kill),
         fixture.authority,
       );
-      expect(result).toMatchObject({ outcome: "still_alive" });
-      expect(result.detail).toContain("successor pid 5151");
-    }
-  });
-
-  it("does not promote a stale successor record into a live successor", async () => {
-    const fixture = sequenceAuthority([owned(SUCCESSOR, stale("linux_zombie", SUCCESSOR))], () =>
-      stale("process_missing", OWNER),
-    );
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      { expectedOwner: OWNER, requireNoSuccessor: true, allowSigkill: true },
-      deterministicDeps(),
-      fixture.authority,
-    );
-    expect(result).toMatchObject({ outcome: "exited" });
-    expect(result.detail).toContain("stale pid 5151");
-  });
-
-  it("fails closed on an unknown successor authority even after the old target exits", async () => {
-    const fixture = sequenceAuthority([unknownLease()], () => stale("process_missing", OWNER));
-    const result = await awaitDaemonTermination(
-      SOCKET_PATH,
-      { expectedOwner: OWNER, requireNoSuccessor: true, allowSigkill: true },
-      deterministicDeps(),
-      fixture.authority,
-    );
-    expect(result).toMatchObject({ outcome: "still_alive" });
-    expect(result.detail).toContain("writer-lease activity is unknown");
-  });
+      expect(result.outcome).toBe(outcome);
+      expect(result.detail).toContain(detail);
+      expect(kill).not.toHaveBeenCalled();
+    },
+  );
 
   it("signals only the pinned old target when a successor already owns the lease", async () => {
     let oldKilled = false;
@@ -911,7 +809,7 @@ describe("awaitDaemonTermination", () => {
       authority,
     );
     expect(kills).toEqual([[OWNER.pid, "SIGKILL"]]);
-    expect(kills.some(([pid]) => pid === SUCCESSOR.pid)).toBe(false);
+    expect(classified.length).toBeGreaterThan(0);
     expect(classified.every((owner) => owner === OWNER)).toBe(true);
     expect(result).toMatchObject({ outcome: "killed" });
   });

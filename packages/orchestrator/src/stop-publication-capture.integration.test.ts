@@ -22,7 +22,7 @@ import {
   type QuotaSnapshot,
   type RunEvent,
 } from "@claudexor/schema";
-import { redactSecrets } from "@claudexor/util";
+import { orderedAppender, redactSecrets } from "@claudexor/util";
 import { AcpServer } from "../../acp-server/src/index.js";
 import { detailFor } from "../../control-api/src/run-projection.js";
 import { readRunEventsWithIntegrity } from "../../control-api/src/run-timeline.js";
@@ -40,6 +40,7 @@ import { Orchestrator } from "./orchestrator.js";
  */
 type Frame = Record<string, any>;
 
+const EARLY = "VISIBLE_BEFORE_STOP";
 const TRIGGER = "STOP_TRIGGER_ANSWER";
 const LATER = "AFTER_STOP_ANSWER";
 const WRITES_DONE = "WRITES_FINISHED";
@@ -56,6 +57,7 @@ async function run(opts: {
   stream: (spec: HarnessRunSpec, abort: AbortSignal) => AsyncIterable<Frame>;
 }) {
   const stop = new AbortController();
+  let rootOfRun = "";
   const callbacks: Frame[] = [];
   const acp: Frame[] = [];
   const projector = new AcpServer({} as never);
@@ -82,12 +84,16 @@ async function run(opts: {
   const adapter: HarnessAdapter = {
     id: "codex",
     async *run(spec) {
-      for await (const event of opts.stream(spec, stop.signal))
+      for await (const event of opts.stream(spec, stop.signal)) {
+        // The journal is queued. Observe a real pre-Stop message before sending the trigger.
+        if (event.text === TRIGGER) await orderedAppender.settledUnder(rootOfRun);
+
         yield {
           ...event,
           credential_route: "vendor_native",
           credential_profile_id: spec.credential_profile?.profile_id,
         } as never;
+      }
     },
     discover: async () =>
       HarnessManifest.parse({
@@ -150,6 +156,9 @@ async function run(opts: {
     inPlace: opts.inPlace,
     scopePaths: opts.scopePaths,
     signal: stop.signal,
+    onRunStart: ({ runDir }) => {
+      rootOfRun = runDir;
+    },
     onEvent: (event) => {
       projections.push(
         (projector as any).forwardRunEvent(
@@ -182,10 +191,13 @@ async function run(opts: {
   // The bytes the saved result actually holds, read back from every manifest.
   const captured = readdirSync(result.runDir, { recursive: true })
     .map(String)
-    .filter((name) => name.endsWith("files/manifest.json"))
+    .filter((name) => name.endsWith(join("files", "manifest.json")))
     .map((name) => {
       const manifest = JSON.parse(readFileSync(join(result.runDir, name), "utf8"));
-      const base = join(result.runDir, name.slice(0, -"final/files/manifest.json".length));
+      const base = join(
+        result.runDir,
+        name.slice(0, -join("final", "files", "manifest.json").length),
+      );
       return {
         name,
         files: Object.fromEntries(
@@ -198,7 +210,8 @@ async function run(opts: {
         ) as Record<string, string>,
       };
     });
-  return { result, root, callbacks, acp, stored, captured };
+  const messages = acp.filter((n) => typeof n.update?.content?.text === "string");
+  return { result, root, callbacks, acp, stored, captured, messages };
 }
 
 describe("Stop pressed by the callback of the answer being published (#337)", () => {
@@ -211,6 +224,7 @@ describe("Stop pressed by the callback of the answer being published (#337)", ()
         async *stream(spec) {
           const common = { session_id: spec.session_id, ts: new Date().toISOString() };
           yield { ...common, type: "started" };
+          yield { ...common, type: "message", text: EARLY, final: false };
           yield { ...common, type: "message", text: TRIGGER, final: true };
           yield { ...common, type: "message", text: LATER, final: true };
           yield { ...common, type: "completed" };
@@ -226,10 +240,8 @@ describe("Stop pressed by the callback of the answer being published (#337)", ()
       );
       // Neither reaches an ACP client as an answer chunk once the run is stopped.
       expect(
-        out.acp.filter(
-          (n) => n.aborted && [TRIGGER, LATER].includes(n["update"]?.["content"]?.["text"]),
-        ),
-      ).toEqual([]);
+        out.messages.map((n) => [n.aborted, n.update.sessionUpdate, n.update.content.text]),
+      ).toEqual([[false, "agent_message_chunk", EARLY]]);
     },
   );
 });
@@ -262,6 +274,7 @@ describe("Events read after Stop are exact evidence with masked diagnostics (INV
         async *stream(spec) {
           const common = { session_id: spec.session_id, ts: new Date().toISOString() };
           yield { ...common, type: "started" };
+          yield { ...common, type: "message", text: EARLY, final: false };
           yield { ...common, type: "message", text: TRIGGER, final: true };
           yield { ...common, type: "message", text: DRAINED_WORKING, final: true };
           // The real Codex producer for a native runtime warning.
@@ -288,6 +301,17 @@ describe("Events read after Stop are exact evidence with masked diagnostics (INV
         after_stop: true,
       });
       expect(JSON.stringify(out.acp)).not.toContain(inJson(DRAINED_WORKING));
+      expect(out.messages).toContainEqual(
+        expect.objectContaining({
+          aborted: false,
+          update: expect.objectContaining({
+            sessionUpdate: "agent_message_chunk",
+            content: expect.objectContaining({ text: EARLY }),
+          }),
+        }),
+      );
+      for (const n of out.messages)
+        expect([EARLY, ...(mode === "agent" ? [TRIGGER] : [])]).toContain(n.update.content.text);
       const { runDir, runId, taskId } = out.result;
       const files = readdirSync(runDir, { recursive: true, withFileTypes: true })
         .filter((entry) => entry.isFile())
@@ -405,7 +429,10 @@ describe("Files written before Stop stay in the captured result (#337)", () => {
       { kind: "event", file: "second.txt", aborted: true },
     ]);
     expect(out.stored.filter((row) => row["type"] === "file_change")).toHaveLength(2);
-    expect(out.captured.length).toBeGreaterThan(0);
+    expect(out.captured.map((item) => item.name).sort()).toEqual([
+      join("attempts", "a01", "final", "files", "manifest.json"),
+      join("final", "files", "manifest.json"),
+    ]);
     for (const manifest of out.captured)
       expect(manifest.files, manifest.name).toMatchObject({
         "first.txt": "already produced first.txt\n",

@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createAttemptTelemetry, observeAttemptTelemetry } from "./attemptTelemetry.js";
-import { emitTransientExhausted, emitTransientRetryPlan } from "./laneStreamEvents.js";
+import {
+  emitTransientExhausted,
+  emitTransientRetryPlan,
+  recordTryThrow,
+} from "./laneStreamEvents.js";
 import type { HarnessEvent } from "@claudexor/schema";
+import { RawPatchRefusalError } from "@claudexor/workspace";
 
 // `route.transient.exhausted` used to report the CONFIGURED ceiling as the
 // number of retries, so a run the vendor refused once read "exhausted 2
@@ -21,6 +26,18 @@ function recorder() {
     emit: (type: string, payload: Record<string, unknown>) => void events.push({ type, payload }),
   };
 }
+
+it("fix7 A2: a thrown raw patch refusal reaches ordinary refusal settlement", () => {
+  const telemetry = createAttemptTelemetry("auto", false);
+  const error = new RawPatchRefusalError("raw_patch_missing_evidence", "fixture raw patch refusal");
+  expect(
+    recordTryThrow(telemetry, error, false, (value) => value instanceof RawPatchRefusalError),
+  ).toEqual({
+    refusal: null,
+    settle: true,
+  });
+  expect(telemetry.transientFailures).toEqual([]);
+});
 
 describe("transient retry disclosure", () => {
   it("reports ZERO observed retries (and the ceiling) when the failure was never retried", () => {

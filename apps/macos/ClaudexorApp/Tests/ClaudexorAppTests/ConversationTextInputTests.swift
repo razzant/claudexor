@@ -52,10 +52,12 @@ struct ConversationTextInputTests {
         defer { window.close() }
         await settle(host)
         let message = try #require(views(host).compactMap { $0 as? ProseTextView }.first)
+        let composer = try #require(views(host).compactMap { $0 as? NSTextField }.first { $0.isEditable })
         let text = message.string
         #expect(window.makeFirstResponder(message))
         message.keyDown(with: try key("x", code: 7))
         #expect(window.firstResponder === message && message.string == text)
+        #expect(composer.stringValue.isEmpty)
         #expect(views(host).compactMap { $0 as? NSTextView }.allSatisfy { !$0.isEditable || $0.string.isEmpty })
         let isolated = ProseTextView.make()
         window.contentView = isolated

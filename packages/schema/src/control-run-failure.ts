@@ -4,6 +4,8 @@ import { HarnessRequestRefusal } from "./harness-input.js";
 import { RawContextShortfall } from "./raw.js";
 import { HarnessFailureCategory } from "./telemetry.js";
 
+export const CLAUDE_RESUME_JOURNAL_UNAVAILABLE = "claude_native_resume_journal_unavailable";
+
 /**
  * The typed run-failure contract, split out of `control.ts` for the reason the
  * complexity ratchet exists (INV-124): `control.ts` is the file every new
@@ -44,6 +46,8 @@ export const RunFailureCode = z
     /* A route whose request must name a model (#395) has no run, saved or
      * instance choice: nothing was sent, and no other model or route stands in. */
     "model_selection_required",
+    /* The local journal could not land the launch record. No native resume was sent. */
+    CLAUDE_RESUME_JOURNAL_UNAVAILABLE,
     /* A raw patch, or the evidence it needs, the engine refused (#551). The code
      * names what is wrong, never whether a request was sent or paid: a patch
      * intent without its packet is refused before any request, the others after
@@ -71,15 +75,15 @@ export const RunFailureCode = z
      * have reached the provider ended without a usable answer (timeout, engine
      * cancellation, dropped connection, unreadable answer, server error status or
      * a provider error inside HTTP 200): it may have been processed and billed,
-     * so it is not re-sent automatically or on another account. Only a reader
-     * that sends `CONTROL_FAILURE_CODES_HEADER: 1` is answered this code and its
-     * refusal; any other reads code null (released clients reject both). */
+     * so it is not re-sent automatically or on another account. Failure-code
+     * vocabularies 1 and 2 expose the code and refusal; older readers get
+     * code null and no refusal. */
     "delivery_unknown",
     /* A raw API answer that is the provider's explicit refusal (its `refusal`
      * field or part, or a content filter) where a patch was requested: an
      * answer, not a transport failure, so no later round, retry or account
      * repeats the request. Its words stay the attempt's final message and its
-     * usage is kept. Answered only with `CONTROL_FAILURE_CODES_HEADER: 1`, like
+     * usage is kept. Exposed in failure-code vocabularies 1 and 2, like
      * `delivery_unknown`. */
     "provider_refused",
     /* Active scoped-HOME/evidence refusals plus the historical confinement
@@ -102,18 +106,24 @@ export const RunFailureCode = z
   );
 export type RunFailureCode = z.infer<typeof RunFailureCode>;
 
-/** Request header opting run reads into POST_6_6_4_FAILURE_CODES.
- * Without it the failure keeps its category, message and next actions, with
- * code null and no refusal, which 6.6.4 strict readers accept. Value `1`. */
+/** Request header declaring the failure vocabulary the reader decodes. */
 export const CONTROL_FAILURE_CODES_HEADER = "x-claudexor-failure-codes";
+export const CONTROL_FAILURE_CODES_VERSION = "2";
+export type FailureCodesVersion = "1" | "2";
 
 /** The failure codes, each also a `requestRefusal` kind, a reader without
- * `CONTROL_FAILURE_CODES_HEADER: 1` is answered as code null and no refusal. */
+ * `CONTROL_FAILURE_CODES_HEADER: 1` or later is answered as code null and no refusal. */
 export const POST_6_6_4_FAILURE_CODES: ReadonlySet<string> = new Set([
   "delivery_unknown",
   "provider_refused",
   "process_argument_too_large",
 ]);
+
+/** Run detail, history and route health use the same closed-vocabulary projection. */
+export function knowsFailureCode(code: string, version?: FailureCodesVersion): boolean {
+  if (code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE) return version === "2";
+  return version !== undefined || !POST_6_6_4_FAILURE_CODES.has(code);
+}
 
 /** A vendor's OWN typed failure, forwarded as evidence. `code` is opaque: no
  * consumer of this evidence may branch on its value; retry, rotation, cooldown

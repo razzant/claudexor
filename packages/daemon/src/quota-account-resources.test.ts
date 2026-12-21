@@ -15,7 +15,8 @@ import {
   type AccountTarget,
 } from "@claudexor/schema";
 import { QuotaRegistry } from "./quota-registry.js";
-import { mergeResources, ageResources, quotaProjectionSignature } from "./quota-resources.js";
+import { mergeResources, ageResources } from "./quota-resources.js";
+import { sha256 } from "@claudexor/util";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -249,7 +250,10 @@ describe("account resources inside quota owner", () => {
           refresh: async (cycle) => {
             const id = cycle!.target!.profile_id!;
             seen.push(id);
-            if (id === target.profile_id) await held;
+            if (id === target.profile_id) {
+              await held;
+              seen.push("target finished");
+            }
             return {
               snapshots: id === target.profile_id ? [snapshot(target)] : [],
               absences:
@@ -272,9 +276,12 @@ describe("account resources inside quota owner", () => {
     );
     const a = registry.refresh(target);
     const b = registry.refresh(sibling);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const whileHeld = seen.slice();
     release();
     await Promise.all([a, b]);
-    expect(seen).toEqual([target.profile_id, sibling.profile_id]);
+    expect(whileHeld).toEqual([target.profile_id]);
+    expect(seen).toEqual([target.profile_id, "target finished", sibling.profile_id]);
     expect(registry.read().snapshots.map((s) => s.subject.subject_id)).toEqual([target.profile_id]);
     expect(registry.read().absences).toContainEqual(
       expect.objectContaining({
@@ -335,28 +342,6 @@ describe("account resources inside quota owner", () => {
     }
   });
 
-  it("uses a versioned resource journal event and returns an atomic resource fence", async () => {
-    const j = journal();
-    const resource: AccountResourceObservation = {
-      target,
-      balances: observedResourceFacet([balance], "codex_app_server", at),
-    };
-    const registry = new QuotaRegistry(
-      j,
-      [async () => ({ snapshots: [snapshot(target)], resources: [resource] })],
-      () => at,
-    );
-    const result = await registry.refreshWithCursor();
-    expect(result.resources[0]?.balances.value?.[0]?.amount).toBe("0");
-    expect(j.records().find((r) => r.type === "quota.resources.observed")?.payload).toMatchObject({
-      version: 1,
-    });
-    expect(
-      j.records().find((r) => r.type === "quota.snapshot.upserted")?.payload,
-    ).not.toHaveProperty("resources");
-    registry.removeSubject(target.harness, target.profile_id);
-    expect(new QuotaRegistry(j).readResources()).toEqual([]);
-  });
   it("preserves fresh admission evidence after a confirmed no-effect reset and a failed source read", async () => {
     const j = journal();
     const registry = new QuotaRegistry(
@@ -392,11 +377,15 @@ describe("account resources inside quota owner", () => {
       idempotencyKey: "one",
       clientId: "fixture",
     });
+    expect(receipt.outcome).toBe("no_credit");
     expect(receipt.readback.state).toBe("failed");
-    expect(registry.read().snapshots[0]).toMatchObject({
-      freshness: "fresh",
-      constraints: [{ used_ratio: 1 }],
-    });
+    for (const response of [registry.read(), registry.readAdmission()]) {
+      expect(response.snapshots[0]).toMatchObject({
+        subject: snapshot(target).subject,
+        freshness: "fresh",
+        constraints: [{ used_ratio: 1 }],
+      });
+    }
   });
 
   it("accepts a successful post-reset read at the same millisecond, including journal replay", async () => {
@@ -425,28 +414,39 @@ describe("account resources inside quota owner", () => {
 
   it("drains a failed old poll before making the reset readback attempt", async () => {
     const j = journal();
-    let calls = 0;
+    const events: string[] = [];
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     const registry = new QuotaRegistry(
       j,
       [
         async () => {
-          if (++calls === 1) {
+          if (events.length === 0) {
+            events.push("poll");
             await held;
+            events.push("poll failed");
             throw new Error("old poll failed");
           }
+          events.push("readback");
           return { snapshots: [snapshot(target)] };
         },
       ],
       () => at,
     );
-    const before = registry.refresh().catch(() => null);
+    const before = registry.refresh().catch((error: unknown) => error);
     const after = registry.refreshResources(target, true, true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const whileHeld = events.slice();
     release();
-    await before;
-    expect((await after).snapshots[0]?.freshness).toBe("fresh");
-    expect(calls).toBe(2);
+    const [failure, result] = await Promise.all([before, after]);
+    expect(whileHeld).toEqual(["poll"]);
+    expect(events).toEqual(["poll", "poll failed", "readback"]);
+    expect(failure).toMatchObject({
+      code: "quota_refresh_unavailable",
+      status: 503,
+      message: expect.stringContaining("old poll failed"),
+    });
+    expect(result.snapshots[0]?.freshness).toBe("fresh");
   });
   it("folded journal retains independent facets and the reset cutoff", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "resource-fold-test-")));
@@ -508,13 +508,26 @@ describe("account resources inside quota owner", () => {
     const result = await registry.refreshWithCursor();
     expect(result.response.snapshots[0]?.freshness).toBe("fresh");
     expect(result.resources[0]?.balances.freshness).toBe("fresh");
+    expect(result.resources[0]?.balances.value?.[0]?.amount).toBe("0");
+    expect(j.records().find((r) => r.type === "quota.resources.observed")?.payload).toMatchObject({
+      version: 1,
+    });
+    expect(
+      j.records().find((r) => r.type === "quota.snapshot.upserted")?.payload,
+    ).not.toHaveProperty("resources");
     const marker = j
       .records<{ projection_signature: string }>()
       .findLast((record) => record.type === "quota.projection.updated")!;
+    const { snapshots, absences } = result.response;
     expect(marker.payload.projection_signature).toBe(
-      quotaProjectionSignature(result.response, result.resources),
+      sha256(JSON.stringify({ snapshots, absences, resources: result.resources })),
     );
     expect(j.cursorFor(marker)).toBe(result.quotaEventCursor);
     expect(registry.readResources()[0]?.balances.freshness).toBe("stale");
+    expect(new QuotaRegistry(j, [], () => at).readResources()[0]?.balances.value).toEqual([
+      balance,
+    ]);
+    registry.removeSubject(target.harness, target.profile_id);
+    expect(new QuotaRegistry(j, [], () => at).readResources()).toEqual([]);
   });
 });

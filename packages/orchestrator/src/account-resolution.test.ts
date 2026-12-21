@@ -8,7 +8,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   REOPENING_UNKNOWN_COOLDOWN_ID,
-  type CredentialProfile,
+  CredentialProfile,
   type QuotaConstraint,
   type QuotaSnapshot,
 } from "@claudexor/schema";
@@ -223,6 +223,50 @@ describe("resolveAccountForRun pool terminal evidence (#558)", () => {
       quota: { snapshots, absences: [] },
     });
 
+  it.each(["text", "image"] as const)(
+    "limits only the bound AGY model and operation (%s)",
+    async (requestKind) => {
+      const account = profileRow({ harness_id: "agy", profile_id: "fixture" });
+      const cooldown = quotaRead("agy_rate_limit", {
+        id: "cooldown:prefix:claude-",
+        applies_to_model_prefixes: ["claude-"],
+        applies_to_request_kinds: [requestKind],
+        cooldown_until: FUTURE,
+      });
+      const snapshots = [
+        { ...cooldown, subject: { ...cooldown.subject, harness: "agy", subject_id: "fixture" } },
+      ];
+      const resolve = (model: string, kind: "text" | "image") =>
+        resolveAccountForRun(
+          ctx({
+            harnessId: "agy",
+            registry: [account],
+            boundProfileId: "fixture",
+            model,
+            requestKind: kind,
+            snapshots,
+            quota: { snapshots, absences: [] },
+          }),
+        );
+      await expect(resolve("claude-opus-future", requestKind)).rejects.toMatchObject({
+        code: "credential_pool_exhausted",
+        problem: {
+          context: {
+            model: "claude-opus-future",
+            requestKind,
+            subject: { harness: "agy", profile_id: "fixture" },
+          },
+        },
+      });
+      await expect(resolve("gemini-4-carbon-high", requestKind)).resolves.toMatchObject({
+        profile_id: "fixture",
+      });
+      await expect(
+        resolve("claude-opus-future", requestKind === "text" ? "image" : "text"),
+      ).resolves.toMatchObject({ profile_id: "fixture" });
+    },
+  );
+
   it("a reserve breach never hides a row's own usage refusal: the pool stays undated and claims no quota", async () => {
     const context = pool([reserve(LATER), refusal]);
     await expect(resolveAccountForRun(context)).rejects.toMatchObject({
@@ -345,73 +389,69 @@ describe("resolveAccountForRun ladder predicate (Enabled-toggle bypass fix)", ()
     expect(probes).toBe(0);
   });
 
-  it("all-rows-disabled refuses typed under subscription — never the legacy ladder", async () => {
-    const context = ctx({ registry: [profileRow({ enabled: false })] });
-    await expect(resolveAccountForRun(context)).rejects.toMatchObject({
-      code: "credential_pool_exhausted",
-      category: "harness_unavailable",
-    });
-    expect(context.events.map((event) => event.type)).toContain("route.account.pool_exhausted");
-    expect(context.apiKeyRouteNoted()).toBe(false);
-  });
+  it.each(["auto", "subscription"] as const)(
+    "refuses a disabled subscription pool under %s without paid fallback",
+    async (authPreference) => {
+      const context = ctx({ registry: [profileRow({ enabled: false })], authPreference });
+      await expect(resolveAccountForRun(context)).rejects.toMatchObject({
+        code: "credential_pool_exhausted",
+        category: "harness_unavailable",
+      });
+      expect(context.apiKeyRouteNoted()).toBe(false);
+      const exhausted = context.events.find(
+        (event) => event.type === "route.account.pool_exhausted",
+      );
+      expect(exhausted?.payload["fallback"]).toBeNull();
+    },
+  );
 
-  it("all-rows-disabled refuses typed under AUTO too — the paid route is never a silent fallback (Q3=A)", async () => {
-    const context = ctx({
-      registry: [profileRow({ enabled: false })],
-      authPreference: "auto",
-    });
-    await expect(resolveAccountForRun(context)).rejects.toMatchObject({
-      code: "credential_pool_exhausted",
-      category: "harness_unavailable",
-    });
-    expect(context.apiKeyRouteNoted()).toBe(false);
-    const exhausted = context.events.find((event) => event.type === "route.account.pool_exhausted");
-    expect(exhausted?.payload["fallback"]).toBeNull();
-  });
-
-  it("the EXPLICIT api_key preference opts the exhausted pool onto the DISCLOSED paid route", async () => {
-    const context = ctx({
-      registry: [profileRow({ enabled: false })],
-      authPreference: "api_key",
-    });
-    await expect(resolveAccountForRun(context)).resolves.toBeNull();
-    expect(context.apiKeyRouteNoted()).toBe(true);
-    const exhausted = context.events.find((event) => event.type === "route.account.pool_exhausted");
-    expect(exhausted?.payload["fallback"]).toBe("api_key_route");
-  });
-
-  it("a harness with NO registered rows keeps the legacy default-subject ladder", async () => {
-    const context = ctx({ registry: [] });
+  it.each([
+    { name: "no registered rows", registry: [] },
+    {
+      name: "only an API key",
+      registry: [
+        CredentialProfile.parse(
+          profileRow({
+            profile_id: "paid",
+            credential_kind: "api_key",
+            secret_ref: "anthropic:paid",
+            isolation_locator: null,
+          }),
+        ),
+      ],
+    },
+  ])("keeps the legacy default subject with $name", async ({ registry }) => {
+    const context = ctx({ registry });
     await expect(resolveAccountForRun(context)).resolves.toBeNull();
     // The ladder path: no pool event, no paid-route note — the default
     // subject serves (unmigrated store).
     expect(context.apiKeyRouteNoted()).toBe(false);
     expect(context.events.map((event) => event.type)).not.toContain("route.account.pool_exhausted");
   });
-
-  it("an api_key row alone does not evict the ladder (the pool holds subscription rows only)", async () => {
-    const context = ctx({
-      registry: [
-        profileRow({ profile_id: "paid", credential_kind: "api_key", secret_ref: "openai:paid" }),
-      ],
-    });
-    await expect(resolveAccountForRun(context)).resolves.toBeNull();
-    expect(context.events.map((event) => event.type)).not.toContain("route.account.pool_exhausted");
-  });
 });
 
 describe("explicit api_key preference (Q3=A paid election)", () => {
-  it("takes the PAID route over a HEALTHY pool of ready rows — never spends subscription quota", async () => {
-    const context = ctx({
+  it.each([
+    {
+      state: "healthy",
       registry: [profileRow({ profile_id: "a" }), profileRow({ profile_id: "b" })],
-      authPreference: "api_key",
-    });
-    await expect(resolveAccountForRun(context)).resolves.toBeNull();
-    expect(context.apiKeyRouteNoted()).toBe(true);
-    expect(context.events.map((event) => event.type)).not.toContain("route.account.pool_selected");
-    const disclosed = context.events.find((event) => event.type === "route.account.pool_exhausted");
-    expect(disclosed?.payload["fallback"]).toBe("api_key_route");
-  });
+    },
+    { state: "disabled", registry: [profileRow({ enabled: false })] },
+  ])(
+    "discloses explicit api_key instead of selecting a $state subscription pool",
+    async ({ registry }) => {
+      const context = ctx({ registry, authPreference: "api_key" });
+      await expect(resolveAccountForRun(context)).resolves.toBeNull();
+      expect(context.apiKeyRouteNoted()).toBe(true);
+      expect(context.events.map((event) => event.type)).not.toContain(
+        "route.account.pool_selected",
+      );
+      const disclosed = context.events.find(
+        (event) => event.type === "route.account.pool_exhausted",
+      );
+      expect(disclosed?.payload["fallback"]).toBe("api_key_route");
+    },
+  );
 
   it("an explicit PIN outranks the api_key preference — the pin routes (strict pin doctrine)", async () => {
     const pinned = profileRow({ profile_id: "a" });
@@ -446,7 +486,7 @@ describe("explicit api_key preference (Q3=A paid election)", () => {
     expect(context.events).toHaveLength(0);
   });
 
-  it("refuses a stale explicit pin when its credential is live-condemned", async () => {
+  it("refuses a revoked pin before probing its local status", async () => {
     const pinned = profileRow({ profile_id: "pinned" });
     let probes = 0;
     const context = ctx({

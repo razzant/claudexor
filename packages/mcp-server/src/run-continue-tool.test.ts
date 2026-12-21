@@ -2,10 +2,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { PassThrough } from "node:stream";
-import { createInterface } from "node:readline";
+import { wire } from "../test-support/wire.js";
 import controlRunStartRequestRaw from "@claudexor/schema/generated/ControlRunStartRequest.schema.json" with { type: "json" };
-import { defaultClaudexorTools, serveClaudexorMcp } from "./index.js";
+import { defaultClaudexorTools } from "./index.js";
 import { beltClaudexorTools } from "./delegation-belt.js";
 import { inlineJsonSchemaRefs } from "./inline-json-schema-refs.js";
 import { runContinueTool } from "./run-continue-tool.js";
@@ -143,6 +142,7 @@ describe("MCP run continuation", () => {
       "claudexor_plan",
       "claudexor_run",
       "claudexor_best_of",
+      "claudexor_create",
       "claudexor_run_continue",
     ]) {
       const tool = tools.find((candidate) => candidate.name === name)!;
@@ -252,39 +252,20 @@ describe("MCP run continuation", () => {
       status: "queued",
       summary: "job-s queued",
     }));
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const server = serveClaudexorMcp({
-      version: "0.0.0-test",
-      tools: defaultClaudexorTools(runner),
-      transport: { read: input, write: output },
-    });
-    const lines = createInterface({ input: output });
-    const replies = new Map<number, any>();
-    lines.on("line", (line) => {
-      const message = JSON.parse(line);
-      replies.set(message.id, message);
-    });
+    const server = wire(defaultClaudexorTools(runner));
     let id = 0;
-    const call = async (method: string, params: Record<string, unknown>) => {
-      const requestId = ++id;
-      input.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: requestId,
-          method,
-          params: {
-            ...params,
-            _meta: {
-              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-              "io.modelcontextprotocol/clientCapabilities": {},
-            },
+    const call = (method: string, params: Record<string, unknown>) =>
+      server.request({
+        id: ++id,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
           },
-        }) + "\n",
-      );
-      await vi.waitFor(() => expect(replies.has(requestId)).toBe(true));
-      return replies.get(requestId);
-    };
+        },
+      });
     try {
       await call("server/discover", {});
       for (const args of [{ runId: "run-p" }, { runId: "run-p", prompt: "" }]) {
@@ -364,6 +345,13 @@ describe("MCP run continuation", () => {
         });
       }
       expect(runner).toHaveBeenCalledTimes(10);
+      const matching = { runId: "run-p", web: "live", externalContextPolicy: "live" };
+      const acceptedAliases = await call("tools/call", {
+        name: "claudexor_run_continue",
+        arguments: matching,
+      });
+      expect(acceptedAliases.result?.structuredContent?.jobId).toBe("job-s");
+      expect(runner).toHaveBeenLastCalledWith({ ...matching, mode: "__run_continue" });
       for (const extra of [
         { taskGroupId: "not-a-uuid" },
         { taskGroupId: null },
@@ -386,6 +374,7 @@ describe("MCP run continuation", () => {
         { reasoningEffort: "max" },
         { maxSeconds: 0 },
         { web: "on", externalContextPolicy: "off" },
+        { web: "live", externalContextPolicy: "off" },
         { prompt: null },
         { idempotencyKey: "" },
         { attachments: null },
@@ -415,12 +404,9 @@ describe("MCP run continuation", () => {
           true,
         );
       }
-      expect(runner).toHaveBeenCalledTimes(10);
+      expect(runner).toHaveBeenCalledTimes(11);
     } finally {
       await server.close();
-      lines.close();
-      input.destroy();
-      output.destroy();
     }
   });
 });

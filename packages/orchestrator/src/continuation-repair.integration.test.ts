@@ -9,7 +9,7 @@
 import { describe, expect, it, vi } from "vitest";
 vi.mock("@claudexor/schema", () => import("../../schema/src/index.js"));
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { HarnessRunSpec } from "@claudexor/schema";
 import {
@@ -34,6 +34,7 @@ function deliverSteering(run: ChainRun, attemptId: string, text: string): void {
   const file = join(run.result.runDir, "events.jsonl");
   const rows = readFileSync(file, "utf8").trim().split("\n");
   const at = rows.findIndex((line) => /"type":"run\.(failed|completed|blocked)"/.test(line));
+  expect(at).toBeGreaterThan(-1);
   const row = (type: string, extra: Record<string, unknown>) =>
     JSON.stringify({
       seq: 0,
@@ -136,6 +137,12 @@ describe("a native carrier never hides the evidence it does not hold", () => {
       continuation: continuing(b, WORK_ORDER),
     });
     const c = f.spawns.find((s) => s.label === "C")!;
+    expect(f.spawns.filter((s) => s.label === "B").map((s) => s.model)).toEqual(["m1", "m2"]);
+    expect(
+      b.events
+        .filter((e) => e.type === "harness.event" && e.payload["type"] === "started")
+        .map((e) => e.payload["attempt_id"]),
+    ).toEqual(["a01"]);
     expect(c.resume).toBe("sid-A1");
     expect(c.prompt).not.toContain("not part of the resumed session");
   });
@@ -269,23 +276,14 @@ describe("a packet keeps every attempt's output once and labels the final answer
   });
 });
 
-/*
- * The parent's r2 counterexample (`.review-evidence/cx-continuity-repair2/parent-r2-preserved/
- * concurrent-delayed-events.test.ts`, sha256 6c681cd5…): a real n=2 Agent race whose
- * second candidate emits nothing until the first ends. Its declared-carrier assertions
- * are kept verbatim. Its last assertion (`evidence.attempts` equal to ["a01"]) asserted
- * the repair's own exclusion of concurrent alternatives by event timing, which that
- * scenario disproves; the exclusion is withdrawn. The replacement falsifies the chosen
- * contract instead: the declared session carries, and the other candidate's recorded
- * work reaches the successor once, attributed to its attempt and labelled as not part
- * of the resumed session's history, whatever the event interleaving.
- */
+// Also exercise the case where the second candidate emits no events until
+// the first ends. That delay never establishes serial lineage.
 async function raceA(
   delayed: boolean,
 ): Promise<{ f: ReturnType<typeof chainFixture>; a: ChainRun }> {
   const f = chainFixture({ profiles: ["a"] }, function* (ctx) {
     if (ctx.label === "C") return yield* finish(ctx);
-    const second = ctx.cwd.includes("/a02/");
+    const second = ctx.cwd.includes(`${sep}a02${sep}`);
     const sid = second ? "sid-independent-two" : "sid-independent-one";
     ctx.seed(sid);
     yield ctx.emit({ type: "started", payload: { native_session_id: sid } });
@@ -306,7 +304,7 @@ async function raceA(
     });
     const original = f.adapter.run.bind(f.adapter);
     f.adapter.run = async function* (spec) {
-      const second = spec.cwd.includes("/a02/");
+      const second = spec.cwd.includes(`${sep}a02${sep}`);
       if (second && f.label.current === "A") await firstEnded;
       try {
         yield* original(spec);
@@ -320,26 +318,18 @@ async function raceA(
 }
 
 describe("a concurrent predecessor's other candidate is separate evidence, never inferred lineage", () => {
-  it("concurrent candidates remain concurrent when a vendor emits no events until its peer ends", async () => {
-    const { a } = await raceA(true);
-    expect(a.result.lifecycle).toBe("failed");
-    expect((a.resumable?.["session"] as { nativeSessionId: string }).nativeSessionId).toBe(
-      "sid-independent-one",
-    );
-    const evidence = readContinuationEvidence(a.result.runDir);
-    expect(evidence.held?.capsule.nativeSessionId).toBe("sid-independent-one");
-    // Replaces the withdrawn `toEqual(["a01"])`: every candidate is evidence, and only
-    // the held attempt's own session counts as its history. Their order is event
-    // timing (under load the delayed peer's first engine row can still come first),
-    // so no assertion depends on it.
-    expect([...evidence.attempts].sort()).toEqual(["a01", "a02"]);
-    expect(evidence.uncovered).toEqual(["a02"]);
-  });
-
   it.each([true, false])(
     "the successor resumes the declared session and receives the other candidate as attributed evidence (delayed peer: %s)",
     async (delayed) => {
       const { f, a } = await raceA(delayed);
+      // A terminal's declared session decides what is carried. Candidate timing
+      // cannot hide the peer's separate evidence.
+      expect(a.result.lifecycle).toBe("failed");
+      expect(a.resumable).toMatchObject({ session: { nativeSessionId: "sid-independent-one" } });
+      const evidence = readContinuationEvidence(a.result.runDir);
+      expect(evidence.held?.capsule.nativeSessionId).toBe("sid-independent-one");
+      expect([...evidence.attempts].sort()).toEqual(["a01", "a02"]);
+      expect(evidence.uncovered).toEqual(["a02"]);
       await runLabelled(f, "C", { continuation: continuing(a, WORK_ORDER), inPlace: true });
       const c = f.spawns.find((s) => s.label === "C")!;
       expect(c.resume).toBe("sid-independent-one");
@@ -364,8 +354,13 @@ describe("a concurrent predecessor's other candidate is separate evidence, never
     });
     const c = f.spawns.find((s) => s.label === "C")!;
     expect(c.resume).toBeNull();
-    expect(c.prompt).toContain("## Attempt a01");
-    expect(c.prompt).toContain("## Attempt a02");
+    const sections = c.prompt.split("## Attempt ");
+    expect(sections.find((block) => block.startsWith("a01 · fake\n"))).toContain(
+      "DECLARED-CANDIDATE-ONE",
+    );
+    expect(sections.find((block) => block.startsWith("a02 · fake\n"))).toContain(
+      "INDEPENDENT-ALTERNATIVE-TWO",
+    );
     expect(c.prompt).toContain("- Read — one.ts (unresolved: no result recorded) · attempt a01");
     expect(c.prompt).toContain("- Read — two.ts (unresolved: no result recorded) · attempt a02");
   });
@@ -375,7 +370,7 @@ describe("a concurrent predecessor keeps its declared terminal source", () => {
   it("an n=1 successor of a failed n=2 Agent race resumes the session its terminal block names", async () => {
     const f = chainFixture({ profiles: ["a"] }, function* (ctx) {
       if (ctx.label === "A") {
-        const second = ctx.cwd.includes("/a02/");
+        const second = ctx.cwd.includes(`${sep}a02${sep}`);
         const sid = second ? "sid-R2" : "sid-R1";
         ctx.seed(sid);
         yield ctx.emit({ type: "started", payload: { native_session_id: sid } });
@@ -446,20 +441,28 @@ describe("a route that cannot read files receives the complete work order", () =
       return opened.spec.prompt;
     };
     // A file-capable route keeps the bounded index plus the readable path.
-    expect(await plan("workspace")).not.toContain("REQUIRED-TAIL-OF-THE-WORK-ORDER");
+    const workspace = await plan("workspace");
+    expect(workspace).not.toContain("REQUIRED-TAIL-OF-THE-WORK-ORDER");
+    const path = join(f.root, ".successor-workspace", "context", "work-order.md");
+    expect(workspace).toContain(`- Complete work order: ${path}`);
+    expect(readFileSync(path, "utf8")).toContain(long);
     const readless = await plan("git_patch_envelope");
-    expect(readless).toContain("REQUIRED-TAIL-OF-THE-WORK-ORDER");
+    expect(readless).toContain(long);
     expect(readless.match(/REQUIRED-TAIL-OF-THE-WORK-ORDER/g)).toHaveLength(1);
   });
 });
 
-/*
- * Astra r1 review repros, verbatim assertions (`chain-review/later-evidence.repro.test.ts`,
- * sha256 in .review-evidence/cx-continuity-repair/astra-repro-verbatim.sha256); only the
- * import paths are adapted to this package.
- */
-describe("review: current evidence must reach successor even with an older native carrier", () => {
-  it("preserves a fallback-only partial report on the following native continuation", async () => {
+// On this path a Read started but never returned a result. That still counts
+// as work, independent of the later fallback's own text and steering.
+it.each(["report", "steering", "answer"] as const)(
+  "preserves %s across a fallback after an unfinished Read",
+  async (kind) => {
+    const answer = kind === "answer";
+    const partial = "FALLBACK-ONLY-FACT: the auth failure comes from the expired token.";
+    const instruction =
+      "STEER-ONLY-TO-FALLBACK: preserve the old authentication key until migration completes";
+    const first = "B-FIRST-DISTINCT-FACT: settings use the persisted migration version.";
+    const second = "B-SECOND-DISTINCT-FACT: tests are ready.";
     const f = chainFixture({ profiles: ["a"], fallbackModel: "m2" }, function* (ctx) {
       if (ctx.label === "A") {
         ctx.seed("sid-A");
@@ -476,15 +479,17 @@ describe("review: current evidence must reach successor even with an older nativ
           type: "tool_call",
           tool: { name: "Read", kind: "file", use_id: "r2", target: "README.md" },
         });
+        if (answer) yield ctx.emit({ type: "message", text: first });
         return yield* crash(ctx.emit);
       }
       if (ctx.label === "B") {
         ctx.seed("sid-FB");
         yield ctx.emit({ type: "started", payload: { native_session_id: "sid-FB" } });
-        yield ctx.emit({
-          type: "message",
-          text: "FALLBACK-ONLY-FACT: the auth failure comes from the expired token.",
-        });
+        if (answer) {
+          yield ctx.emit({ type: "message", text: second, final: true });
+          return yield ctx.emit({ type: "completed" });
+        }
+        if (kind === "report") yield ctx.emit({ type: "message", text: partial });
         return yield* crash(ctx.emit);
       }
       yield ctx.emit({ type: "started", payload: { native_session_id: ctx.resume ?? "sid-C" } });
@@ -498,137 +503,31 @@ describe("review: current evidence must reach successor even with an older nativ
       prompt: "Explain what remains",
       continuation: continuing(a, WORK_ORDER),
     });
+    expect(f.spawns.filter((s) => s.label === "B").map((s) => s.model)).toEqual(["m1", "m2"]);
+    expect(
+      b.events
+        .filter((e) => e.type === "harness.event" && e.payload["type"] === "started")
+        .map((e) => e.payload["attempt_id"]),
+    ).toEqual(["a01", "a01-fb"]);
+    expect(b.result.lifecycle).toBe(answer ? "succeeded" : "failed");
+    if (kind === "steering") deliverSteering(b, "a01-fb", instruction);
     await runLabelled(f, "C", {
       mode: "ask",
       access: "readonly",
       prompt: "Continue",
-      continuation: continuing(b, WORK_ORDER, [a]),
+      continuation: continuing(b, WORK_ORDER, [a], answer ? { preference: "packet" } : {}),
     });
     const c = f.spawns.find((s) => s.label === "C")!;
-    expect(c.resume === "sid-FB" || c.prompt.includes("FALLBACK-ONLY-FACT")).toBe(true);
-  });
-
-  it("preserves steering delivered only to a later unworked fallback when resuming the earlier carrier", async () => {
-    const f = chainFixture({ profiles: ["a"], fallbackModel: "m2" }, function* (ctx) {
-      if (ctx.label === "A") {
-        ctx.seed("sid-A");
-        yield ctx.emit({ type: "started", payload: { native_session_id: "sid-A" } });
-        yield ctx.emit({
-          type: "tool_call",
-          tool: { name: "Read", kind: "file", use_id: "r1", target: "README.md" },
-        });
-        return yield* limitStop(ctx.emit);
-      }
-      if (ctx.label === "B" && ctx.nth === 1) {
-        yield ctx.emit({ type: "started", payload: { native_session_id: "sid-A" } });
-        yield ctx.emit({
-          type: "tool_call",
-          tool: { name: "Read", kind: "file", use_id: "r2", target: "README.md" },
-        });
-        return yield* crash(ctx.emit);
-      }
-      if (ctx.label === "B") {
-        ctx.seed("sid-FB");
-        yield ctx.emit({ type: "started", payload: { native_session_id: "sid-FB" } });
-        return yield* crash(ctx.emit);
-      }
-      yield ctx.emit({ type: "started", payload: { native_session_id: ctx.resume ?? "sid-C" } });
-      yield ctx.emit({ type: "message", final: true, text: "done" });
-      yield ctx.emit({ type: "completed" });
-    });
-    const a = await runLabelled(f, "A", { inPlace: true, continuation: { retain: true } });
-    const b = await runLabelled(f, "B", {
-      mode: "ask",
-      access: "readonly",
-      prompt: "Explain what remains",
-      continuation: continuing(a, WORK_ORDER),
-    });
-    const file = join(b.result.runDir, "events.jsonl");
-    const rows = readFileSync(file, "utf8").trim().split("\n");
-    const terminal = rows.findIndex((line) => line.includes('"type":"run.failed"'));
-    const message = (type: string, extra: Record<string, unknown>) =>
-      JSON.stringify({
-        seq: 0,
-        ts: new Date().toISOString(),
-        run_id: b.result.runId,
-        task_id: "t",
-        type,
-        payload: {
-          message_id: "m-review",
-          text: "STEER-ONLY-TO-FALLBACK: preserve the old authentication key until migration completes",
-          ...extra,
-        },
-      });
-    rows.splice(
-      terminal,
-      0,
-      message("message.accepted", {}),
-      message("message.delivered", { attempt_id: "a01-fb" }),
-    );
-    writeFileSync(file, rows.join("\n") + "\n");
-    await runLabelled(f, "C", {
-      mode: "ask",
-      access: "readonly",
-      prompt: "Continue",
-      continuation: continuing(b, WORK_ORDER, [a]),
-    });
-    const c = f.spawns.find((s) => s.label === "C")!;
-    expect(c.resume === "sid-FB" || c.prompt.includes("STEER-ONLY-TO-FALLBACK")).toBe(true);
-  });
-
-  it("preserves both distinct B reports in a packet continuation after fallback success", async () => {
-    const f = chainFixture({ profiles: ["a"], fallbackModel: "m2" }, function* (ctx) {
-      if (ctx.label === "A") {
-        ctx.seed("sid-A");
-        yield ctx.emit({ type: "started", payload: { native_session_id: "sid-A" } });
-        yield ctx.emit({
-          type: "tool_call",
-          tool: { name: "Read", kind: "file", use_id: "r1", target: "README.md" },
-        });
-        return yield* limitStop(ctx.emit);
-      }
-      if (ctx.label === "B" && ctx.nth === 1) {
-        yield ctx.emit({ type: "started", payload: { native_session_id: "sid-A" } });
-        yield ctx.emit({
-          type: "tool_call",
-          tool: { name: "Read", kind: "file", use_id: "r2", target: "README.md" },
-        });
-        yield ctx.emit({
-          type: "message",
-          text: "B-FIRST-DISTINCT-FACT: settings use the persisted migration version.",
-        });
-        return yield* crash(ctx.emit);
-      }
-      if (ctx.label === "B") {
-        ctx.seed("sid-FB");
-        yield ctx.emit({ type: "started", payload: { native_session_id: "sid-FB" } });
-        yield ctx.emit({
-          type: "message",
-          text: "B-SECOND-DISTINCT-FACT: tests are ready.",
-          final: true,
-        });
-        return yield ctx.emit({ type: "completed" });
-      }
-      yield ctx.emit({ type: "started", payload: { native_session_id: "sid-C" } });
-      yield ctx.emit({ type: "message", final: true, text: "done" });
-      yield ctx.emit({ type: "completed" });
-    });
-    const a = await runLabelled(f, "A", { inPlace: true, continuation: { retain: true } });
-    const b = await runLabelled(f, "B", {
-      mode: "ask",
-      access: "readonly",
-      prompt: "Explain what remains",
-      continuation: continuing(a, WORK_ORDER),
-    });
-    expect(b.result.lifecycle).toBe("succeeded");
-    await runLabelled(f, "C", {
-      mode: "ask",
-      access: "readonly",
-      prompt: "Continue",
-      continuation: continuing(b, WORK_ORDER, [a], { preference: "packet" }),
-    });
-    const c = f.spawns.find((s) => s.label === "C")!;
-    expect(c.prompt).toContain("B-FIRST-DISTINCT-FACT");
-    expect(c.prompt).toContain("B-SECOND-DISTINCT-FACT");
-  });
-});
+    if (answer) {
+      expect(c.resume).toBeNull();
+      expect(c.prompt).toContain("Final answer (final/answer.md, attempt a01-fb):");
+      expect(c.prompt.split(first)).toHaveLength(2);
+      expect(c.prompt.split(second)).toHaveLength(2);
+    } else {
+      expect(c.resume).toBe("sid-A");
+      const fact = kind === "report" ? partial : instruction;
+      expect(c.prompt.split(fact)).toHaveLength(2);
+      expect(c.prompt).toContain("not part of the resumed session");
+    }
+  },
+);

@@ -50,7 +50,11 @@ const spending = (data: Record<string, unknown>) => {
 
 describe("OpenRouter key allowance codec", () => {
   it("reads a capped key: provider remaining, budget spend and the provider reset instant", () => {
-    const facet = spending({});
+    // Make the competing counter and budget remainder distinguishable.
+    const facet = spending({
+      usage_monthly: 20,
+      budgets: body({}).data.budgets.map((budget) => ({ ...budget, remaining_usd: 30 })),
+    });
     expect(facet).toMatchObject({ source: "openrouter_key", freshness: "fresh", last_error: null });
     expect(facet.value).toEqual([
       expect.objectContaining({
@@ -180,14 +184,21 @@ describe("key identity", () => {
         { harness: "openrouter", profile_id: null },
         { harness: "openrouter", profile_id: "work" },
       ]);
+      expect(credentials.map((c) => c.key)).toEqual([
+        "fixture-openrouter-default",
+        "fixture-openrouter-work",
+      ]);
       expect(credentials[1]!.fingerprint).toBe(
         apiKeyFingerprint(instance.baseUrl, "fixture-openrouter-work"),
       );
       // The key variable outranks the stored default, as in run().
-      expect(
-        instanceKeyCredentials(instance, [], { OPENROUTER_API_KEY: "fixture-openrouter-env" })[0]!
-          .fingerprint,
-      ).toBe(apiKeyFingerprint(instance.baseUrl, "fixture-openrouter-env"));
+      const [overridden] = instanceKeyCredentials(instance, [], {
+        OPENROUTER_API_KEY: "fixture-openrouter-env",
+      });
+      expect(overridden?.key).toBe("fixture-openrouter-env");
+      expect(overridden?.fingerprint).toBe(
+        apiKeyFingerprint(instance.baseUrl, "fixture-openrouter-env"),
+      );
     } finally {
       for (const name of ["openrouter", "openrouter:work", "openrouter:off"]) store.delete(name);
     }
@@ -244,7 +255,12 @@ describe("GET /key transport", () => {
     });
     status = 500;
     const failed = await readKeyAllowance(base, "sk-or-v1-synthetic");
-    expect(failed).toMatchObject({ ok: false, reason: "http_status", httpStatus: 500 });
+    expect(failed).toEqual({
+      ok: false,
+      reason: "http_status",
+      httpStatus: 500,
+      retryAfterMs: null,
+    });
     expect(JSON.stringify(failed)).not.toContain("sk-or-v1");
   });
 

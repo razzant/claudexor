@@ -6,7 +6,7 @@ import {
   HarnessManifest,
   type AttachmentInputClass,
 } from "@claudexor/schema";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRunRequirementsPreflight } from "./request-preflight.js";
 
 const attachment = Attachment.parse({
@@ -32,11 +32,13 @@ function adapter(
   options: {
     attachments?: AttachmentInputClass[];
     browser?: boolean;
+    needsFullAccess?: boolean;
     auxiliaryWritableRoots?: boolean;
   } = {},
 ): HarnessAdapter {
   const capabilityProfile = HarnessCapabilityProfile.parse({
     attachment_inputs: options.attachments ?? [],
+    mcp_injection_requires_full_access: options.needsFullAccess ?? false,
     access_control: { auxiliary_writable_roots: options.auxiliaryWritableRoots ?? false },
   });
   return {
@@ -66,6 +68,15 @@ function registry(...adapters: HarnessAdapter[]): AdapterRegistry {
   return new Map(adapters.map((candidate) => [candidate.id, candidate]));
 }
 
+async function ready(lane: HarnessAdapter) {
+  return {
+    id: lane.id,
+    status: "ok" as const,
+    enabledIntents: ["implement" as const],
+    manifest: await lane.discover(),
+  };
+}
+
 const resources = {
   resolve: (refs?: { resourceId: string }[]) => ((refs?.length ?? 0) > 0 ? [attachment] : []),
 };
@@ -78,48 +89,12 @@ describe("run request requirements preflight", () => {
     remediation: null,
   });
 
-  it("requires every explicit attachment lane but filters an incompatible auto lane", async () => {
-    const compatible = adapter("compatible", { attachments: [textInput] });
-    const incompatible = adapter("incompatible");
-    const adapters = registry(compatible, incompatible);
-    const statusAll = async () => [
-      { id: compatible.id, status: "ok" as const, enabledIntents: ["implement" as const] },
-      { id: incompatible.id, status: "ok" as const, enabledIntents: ["implement" as const] },
-    ];
-    const preflight = createRunRequirementsPreflight(resources, "/no-project", {
-      registry: adapters,
-      statusAll,
-      gitCapability: gitAvailable,
-    });
-    const baseRequest = {
-      prompt: "read attachment",
-      mode: "agent",
-      scope: { kind: "project", root: "/project", context: "auto" },
-      attachments: [{ resourceId: attachment.resource_id }],
-    } as const;
-
-    await expect(
-      preflight(
-        ControlRunStartRequest.parse({
-          ...baseRequest,
-          harnesses: [compatible.id, incompatible.id],
-        }),
-      ),
-    ).rejects.toMatchObject({ code: "attachment_pool_unsupported" });
-    await expect(preflight(ControlRunStartRequest.parse(baseRequest))).resolves.toBeUndefined();
-  });
-
   it("projects the canonical aggregate refusal when an auto pool has no attachment survivor", async () => {
     const first = adapter("incompatible-a");
     const second = adapter("incompatible-b");
     const preflight = createRunRequirementsPreflight(resources, "/no-project", {
       registry: registry(first, second),
-      statusAll: async () =>
-        [first, second].map((candidate) => ({
-          id: candidate.id,
-          status: "ok" as const,
-          enabledIntents: ["implement" as const],
-        })),
+      statusAll: async () => Promise.all([ready(first), ready(second)]),
       gitCapability: gitAvailable,
     });
 
@@ -139,7 +114,7 @@ describe("run request requirements preflight", () => {
   });
 
   it("uses the project trust default when Browser access is omitted", async () => {
-    const browser = adapter("browser", { browser: true });
+    const browser = adapter("browser", { browser: true, needsFullAccess: true });
     const resolvedRoots: string[] = [];
     const preflight = createRunRequirementsPreflight(resources, "/no-project", {
       registry: registry(browser),
@@ -150,18 +125,18 @@ describe("run request requirements preflight", () => {
       gitCapability: gitAvailable,
     });
 
-    await expect(
-      preflight(
-        ControlRunStartRequest.parse({
-          prompt: "browse",
-          mode: "agent",
-          scope: { kind: "project", root: "/trusted-project" },
-          harnesses: [browser.id],
-          browser: true,
-        }),
-      ),
-    ).resolves.toBeUndefined();
+    const request = {
+      prompt: "browse",
+      mode: "agent",
+      scope: { kind: "project", root: "/trusted-project" },
+      harnesses: [browser.id],
+      browser: true,
+    };
+    await expect(preflight(ControlRunStartRequest.parse(request))).resolves.toBeUndefined();
     expect(resolvedRoots).toEqual(["/trusted-project"]);
+    await expect(
+      preflight(ControlRunStartRequest.parse({ ...request, access: "workspace_write" })),
+    ).rejects.toMatchObject({ code: "browser_unavailable" });
 
     await expect(
       preflight(
@@ -174,7 +149,7 @@ describe("run request requirements preflight", () => {
         }),
       ),
     ).rejects.toMatchObject({ code: "browser_unavailable" });
-    expect(resolvedRoots).toEqual(["/trusted-project", "/trusted-project"]);
+    expect(resolvedRoots).toEqual(["/trusted-project", "/trusted-project", "/trusted-project"]);
   });
 
   it("refuses readonly write-backed controls and skips Git", async () => {
@@ -293,7 +268,11 @@ describe("run request requirements preflight", () => {
 
   it("refuses only Git-dependent run shapes before harness work", async () => {
     let calls = 0;
+    const lane = adapter("reader", { attachments: [textInput] });
+    const statusAll = vi.fn(async () => [await ready(lane)]);
     const preflight = createRunRequirementsPreflight(resources, "/no-project", {
+      registry: registry(lane),
+      statusAll,
       gitCapability: async () => {
         calls += 1;
         return {
@@ -342,11 +321,13 @@ describe("run request requirements preflight", () => {
         ControlRunStartRequest.parse({
           prompt: "single live",
           mode: "agent",
+          attachments: [{ resourceId: attachment.resource_id }],
           execution: { isolation: "live" },
         }),
       ),
     ).rejects.toMatchObject({ code: "git_developer_tools_stub", status: 503 });
     expect(calls).toBe(2);
+    expect(statusAll).not.toHaveBeenCalled();
   });
 
   it("honors the daemon's effective thread-workspace Git decision", async () => {
@@ -395,9 +376,7 @@ describe("run request requirements preflight", () => {
           };
         },
         registry: registry(lane),
-        statusAll: async () => [
-          { id: lane.id, status: "ok" as const, enabledIntents: ["implement" as const] },
-        ],
+        statusAll: async () => [await ready(lane)],
       },
       { git: "durable_job" },
     );
@@ -427,8 +406,7 @@ describe("run request requirements preflight", () => {
       seen.push(generation);
       return [
         {
-          id: lane.id,
-          status: "ok" as const,
+          ...(await ready(lane)),
           enabledIntents: ["explain" as const, "plan" as const, "implement" as const],
         },
       ];

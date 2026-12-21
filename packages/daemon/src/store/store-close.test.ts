@@ -98,6 +98,10 @@ describeStore("EngineStore physical close", () => {
     expect(db.isOpen).toBe(false);
     expect(store.isClosed).toBe(true);
     await expect(store.close()).resolves.toBeUndefined();
+    expect(() => store.prepare("SELECT 1")).toThrow(/closed/);
+    expect(() => store.facts()).toThrow(
+      expect.objectContaining({ code: "store_closed", status: 503 }),
+    );
   });
 
   it("retains the first failure and permits another close if the native connection stayed open", async () => {

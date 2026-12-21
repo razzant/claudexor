@@ -746,11 +746,15 @@ describe("everything else keeps its existing stop", () => {
   it("a Stop during b's try ends the attempt: nothing probes, rotates or continues", async () => {
     const stores = tempStoreRoot();
     const stop = new AbortController();
+    const probesAfterStop: string[] = [];
     const o = await run({
       mode: "agent",
       profiles: ["a", "b", "c"],
       storeRoot: stores,
       input: { signal: stop.signal },
+      onProbe: (profile) => {
+        if (stop.signal.aborted) probesAfterStop.push(profile);
+      },
       script: chain(stores, function* ({ emit }) {
         yield resumed(emit);
         stop.abort("user_cancelled");
@@ -761,6 +765,7 @@ describe("everything else keeps its existing stop", () => {
     expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
     expect(o.rotated).toHaveLength(1);
     expect(unusableEvents(o)).toEqual([]);
+    expect(probesAfterStop).toEqual([]);
   });
 
   it("a Stop during b's post-try capture ends the attempt: nothing probes, rotates or continues", async () => {

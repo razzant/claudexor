@@ -13,24 +13,15 @@ import * as diagnostics from "./startup-diagnostics.js";
 import { daemonCommand } from "./ops-commands.js";
 import { projectCommand } from "./project-command.js";
 
-/** Capture the single JSON object printed on stdout across an async command. */
-async function captureJson(fn: () => Promise<number>): Promise<{
-  code: number;
-  env: Record<string, unknown>;
-}> {
-  const chunks: string[] = [];
-  const spy = vi.spyOn(process.stdout, "write").mockImplementation((s: unknown) => {
-    chunks.push(String(s));
-    return true;
-  });
-  let code = -1;
-  try {
-    code = await fn();
-  } finally {
-    spy.mockRestore();
-  }
-  expect(chunks).toHaveLength(1);
-  return { code, env: JSON.parse(chunks[0] as string) as Record<string, unknown> };
+import { captureText } from "./test-support/command-output.js";
+
+async function captureJson(fn: () => Promise<number>) {
+  const { code, text } = await captureText(fn);
+  const env = JSON.parse(text) as Record<string, unknown>;
+  expect(env).toBeTypeOf("object");
+  expect(env).not.toBeNull();
+  expect(Array.isArray(env)).toBe(false);
+  return { code, env };
 }
 
 describe("ops-commands: ad-hoc failure envelopes route through the ONE projector (Ф2)", () => {
@@ -125,11 +116,9 @@ describe("ops-commands: ad-hoc failure envelopes route through the ONE projector
       log_tail: expect.stringContaining("no daemon log at"),
       rare_tail: "older stall\n",
     });
-    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
-    expect(await daemonCommand(args, false)).toBe(0);
-    expect(stdout).toHaveBeenCalledWith(
-      expect.stringMatching(/no daemon log at[\s\S]*older stall/),
-    );
+    const out = await captureText(() => daemonCommand(args, false));
+    expect(out.code).toBe(0);
+    expect(out.text).toMatch(/no daemon log at[\s\S]*older stall/);
   });
 
   it.each(["", ".1"])("names the refused generation '%s' beside both tails", async (suffix) => {
@@ -151,10 +140,9 @@ describe("ops-commands: ad-hoc failure envelopes route through the ONE projector
     const problem = `(claudexord.rare.log${suffix}): fixture read refused`;
     expect(env.rare_tail).toContain(good);
     expect(env.rare_tail).toContain(problem);
-    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
-    expect(await daemonCommand(args, false)).toBe(0);
-    for (const part of ["main event", good, problem])
-      expect(stdout).toHaveBeenCalledWith(expect.stringContaining(part));
+    const out = await captureText(() => daemonCommand(args, false));
+    expect(out.code).toBe(0);
+    for (const part of ["main event", good, problem]) expect(out.text).toContain(part);
   });
 
   it.each(["absent", "empty", "oversized"])(
@@ -185,8 +173,17 @@ describe("ops-commands: ad-hoc failure envelopes route through the ONE projector
       await deps.shutdown();
       return { outcome: "exited", detail: "test daemon exited" };
     });
-    const { code } = await captureJson(() => daemonCommand(parseArgs(["daemon", "stop"]), true));
+    const { code, env } = await captureJson(() =>
+      daemonCommand(parseArgs(["daemon", "stop"]), true),
+    );
     expect(code).toBe(0);
+    expect(env).toEqual({
+      ok: true,
+      stopping: true,
+      stopped: true,
+      outcome: "exited",
+      detail: "test daemon exited",
+    });
     expect(rpc).toHaveBeenCalledExactlyOnceWith("claudexor.shutdown", {
       sender: {
         name: "claudexor-cli",
@@ -197,67 +194,45 @@ describe("ops-commands: ad-hoc failure envelopes route through the ONE projector
     });
   });
 
-  it("`daemon start` uses the shared detached adapter with explicit-start provenance", async () => {
-    const markReady = vi.fn();
-    const launchSpy = vi.spyOn(daemonLaunch, "launchDetachedDaemon").mockReturnValue({
-      pid: 12345,
-      failure: () => null,
-      markReady,
-      waitForFailure: async () => ({
-        kind: "preclaim_exit",
-        exitCode: 0,
-        signal: null,
-        stderr: { kind: "empty" },
-      }),
-      callerError: () => new CliError("operational", "unused"),
-    });
-    vi.spyOn(daemonRun, "waitForDaemonReady").mockResolvedValue({
-      client: {} as never,
-      addr: { baseUrl: "http://127.0.0.1:1", token: "token" },
-      engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
-    });
+  it.each([
+    ["normal", 12345],
+    ["recovery_only", 12346],
+  ] as const)(
+    "`daemon start` reports %s with explicit-start provenance",
+    async (servingMode, pid) => {
+      const markReady = vi.fn();
+      const launchSpy = vi.spyOn(daemonLaunch, "launchDetachedDaemon").mockReturnValue({
+        pid,
+        failure: () => null,
+        markReady,
+        waitForFailure: async () => ({
+          kind: "preclaim_exit",
+          exitCode: 0,
+          signal: null,
+          stderr: { kind: "empty" },
+        }),
+        callerError: () => new CliError("operational", "unused"),
+      });
+      vi.spyOn(daemonRun, "waitForDaemonReady").mockResolvedValue({
+        client: {} as never,
+        addr: { baseUrl: "http://127.0.0.1:1", token: "token" },
+        engine: { engineVersion: null, engineBuildSha: null, servingMode },
+      });
 
-    const { code, env } = await captureJson(() =>
-      daemonCommand(parseArgs(["daemon", "start"]), true),
-    );
+      const { code, env } = await captureJson(() =>
+        daemonCommand(parseArgs(["daemon", "start"]), true),
+      );
 
-    expect(code).toBe(0);
-    expect(env).toMatchObject({ pid: 12345, ready: true });
-    expect(launchSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        launchSource: daemonLaunch.CLI_DAEMON_LAUNCH_SOURCES.explicitStart,
-      }),
-    );
-    expect(markReady).toHaveBeenCalledTimes(1);
-  });
-
-  it("`daemon start` reports a recovery-only daemon honestly (exit 0, servingMode field) (C7c)", async () => {
-    const markReady = vi.fn();
-    vi.spyOn(daemonLaunch, "launchDetachedDaemon").mockReturnValue({
-      pid: 12346,
-      failure: () => null,
-      markReady,
-      waitForFailure: async () => ({
-        kind: "preclaim_exit",
-        exitCode: 0,
-        signal: null,
-        stderr: { kind: "empty" },
-      }),
-      callerError: () => new CliError("operational", "unused"),
-    });
-    vi.spyOn(daemonRun, "waitForDaemonReady").mockResolvedValue({
-      client: {} as never,
-      addr: { baseUrl: "http://127.0.0.1:1", token: "token" },
-      engine: { engineVersion: null, engineBuildSha: null, servingMode: "recovery_only" },
-    });
-
-    const { code, env } = await captureJson(() =>
-      daemonCommand(parseArgs(["daemon", "start"]), true),
-    );
-
-    expect(code).toBe(0);
-    expect(env).toMatchObject({ pid: 12346, ready: true, servingMode: "recovery_only" });
-  });
+      expect(code).toBe(0);
+      expect(env).toMatchObject({ pid, ready: true, servingMode });
+      expect(launchSpy).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          launchSource: daemonLaunch.CLI_DAEMON_LAUNCH_SOURCES.explicitStart,
+        }),
+      );
+      expect(markReady).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([
     {

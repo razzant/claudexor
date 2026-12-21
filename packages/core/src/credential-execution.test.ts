@@ -69,6 +69,7 @@ describe("credential evidence stream boundary", () => {
       prompt: "fixture",
       cwd: "/tmp",
     });
+    const callbacks: string[] = [];
     let closed = false;
     async function* source(): AsyncGenerator<HarnessEvent> {
       try {
@@ -85,15 +86,18 @@ describe("credential evidence stream boundary", () => {
     const events = [];
     for await (const event of observeCredentialExecution("fake", spec, source(), () => ({
       observe: () => {
+        callbacks.push("observe");
         throw new Error("observation failed");
       },
       finish: () => {
+        callbacks.push("finish");
         throw new Error("maintenance failed");
       },
     })))
       events.push(event);
     expect(events).toMatchObject([{ text: "native result" }]);
     expect(closed).toBe(true);
+    expect(callbacks).toEqual(["observe", "finish"]);
   });
 
   it("admits an in-call send only while the observed execution's binding is current", async () => {
@@ -111,6 +115,7 @@ describe("credential evidence stream boundary", () => {
         },
       },
     });
+    const original = { ...spec.extra };
     // Initial dispatch: admitted before its observation, so no fence applies.
     current = false;
     await expect(admitPreparedProcessing(spec)).resolves.toBeUndefined();
@@ -139,7 +144,7 @@ describe("credential evidence stream boundary", () => {
     // Exactly one budget/quota admission per admitted send; none for the refused one.
     expect(admitted).toEqual([null, "fixture-model"]);
     // The fence ends with the observation: a later, separately observed dispatch is unaffected.
-    expect(Object.keys(spec.extra)).not.toContain("credentialBindingCurrent");
+    expect(spec.extra).toStrictEqual(original);
     await expect(admitPreparedProcessing(spec)).resolves.toBeUndefined();
     expect(admitted).toEqual([null, "fixture-model", null]);
   });
@@ -151,8 +156,9 @@ describe("credential evidence stream boundary", () => {
       prompt: "fixture",
       cwd: "/tmp",
     });
+    const original = { ...spec.extra };
     async function* adapter(): AsyncGenerator<HarnessEvent> {
-      expect(Object.keys(spec.extra)).not.toContain("credentialBindingCurrent");
+      expect(spec.extra).toStrictEqual(original);
       await admitPreparedProcessing(spec);
       yield { type: "status", session_id: spec.session_id, ts: new Date().toISOString() };
     }

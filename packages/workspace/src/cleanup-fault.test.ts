@@ -57,10 +57,15 @@ describe("a cleanup fault rides beside its outcome, never in its place", () => {
   );
 
   it("control: an allocated scratch is removed", async () => {
-    let dir: string | null = null;
-    await withDisposableScratch(async (held) => {
-      held.dir = dir = mkdtempSync(join(tmpdir(), "cx-cleanup-fault-"));
+    const root = mkdtempSync(join(tmpdir(), "cx-cleanup-fault-"));
+    roots.push(root);
+    const dir = join(root, "scratch");
+    const allocated = await withDisposableScratch(async (held) => {
+      held.dir = dir;
+      mkdirSync(dir);
+      return existsSync(dir);
     });
-    expect(existsSync(dir!)).toBe(false);
+    expect(allocated).toBe(true);
+    expect(existsSync(dir)).toBe(false);
   });
 });

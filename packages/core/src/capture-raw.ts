@@ -57,8 +57,18 @@ export interface CaptureProjection {
 }
 interface RawCaptureOptions extends SpawnOptions {
   stdoutProjection?: CaptureProjection;
-  /** Called for every chunk of output, buffered or projected: the child is working. */
-  onOutput?: () => void;
+  /**
+   * Keep stdout as its exact bytes (`stdoutBytes`, with `stdout` left empty)
+   * and report whether its reader observed EOF (`stdoutEnded`), under the same
+   * combined buffer budget. Not combined with `stdoutProjection`. A failed
+   * capture (a reader error on either stream, or the budget) throws its cause
+   * carrying the same two fields as they stood at the failure: the in-budget
+   * prefix read so far and its EOF, as evidence only, never a result.
+   */
+  stdoutBytes?: boolean;
+  /** Called with every chunk of output before it is buffered or projected: the
+   * child is working. It must not throw. */
+  onOutput?: (stream: "stdout" | "stderr", chunk: Buffer) => void;
   /** The spawned child's pid and the measured identity its capture read (undefined
    * when that read was unknown), reported once, before any output is read. */
   onCaptured?: (pid: number, identity: KnownProcessIdentity | undefined) => void;
@@ -226,10 +236,16 @@ export async function runCaptureRaw(
   const buffers = new CaptureBuffers();
   let captureError: unknown;
   let captureFailed = false;
+  // EOF read from the pipe; a forced or failed close (drain, bound) destroys
+  // the stream without it.
+  let stdoutEnded = false;
+  // Byte mode's stdout as it stood when the capture failed (in budget).
+  let failedStdout: Pick<CaptureResult, "stdoutBytes" | "stdoutEnded"> | undefined;
   const failCapture = (error: unknown): void => {
     if (captureFailed) return;
     captureFailed = true;
     captureError = error;
+    if (opts.stdoutBytes) failedStdout = { stdoutBytes: buffers.bytes("stdout"), stdoutEnded };
     buffers.clear();
     child.stdout.destroy();
     child.stderr.destroy();
@@ -238,7 +254,7 @@ export async function runCaptureRaw(
   };
   const collect = (stream: "stdout" | "stderr", chunk: Buffer): void => {
     if (captureFailed) return;
-    opts.onOutput?.();
+    opts.onOutput?.(stream, chunk);
     try {
       if (stream === "stdout" && opts.stdoutProjection) opts.stdoutProjection.write(chunk);
       else buffers.append(stream, chunk);
@@ -248,6 +264,9 @@ export async function runCaptureRaw(
   };
   child.stdout.on("error", failCapture);
   child.stderr.on("error", failCapture);
+  child.stdout.once("end", () => {
+    stdoutEnded = true;
+  });
   child.stdout.on("data", (chunk: Buffer) => collect("stdout", chunk));
   child.stderr.on("data", (chunk: Buffer) => collect("stderr", chunk));
 
@@ -303,8 +322,9 @@ export async function runCaptureRaw(
     );
     const termination = stopRequested ? await classifyStop() : undefined;
     if (captureFailed) {
-      if (termination && captureError && typeof captureError === "object") {
-        Object.assign(captureError, { captureTermination: termination });
+      if (captureError && typeof captureError === "object") {
+        if (termination) Object.assign(captureError, { captureTermination: termination });
+        if (failedStdout) Object.assign(captureError, failedStdout);
       }
       throw captureError;
     }
@@ -314,10 +334,11 @@ export async function runCaptureRaw(
       // checked or not, reads cut bytes as a complete result.
       code: drain.truncated || boundHit ? null : code,
       signal,
-      stdout: opts.stdoutProjection?.end() ?? buffers.text("stdout"),
+      stdout: opts.stdoutBytes ? "" : (opts.stdoutProjection?.end() ?? buffers.text("stdout")),
       stderr: buffers.text("stderr"),
       ...(drain.truncated ? { drain: "truncated" as const } : {}),
       ...(termination ? { termination } : {}),
+      ...(opts.stdoutBytes ? { stdoutBytes: buffers.bytes("stdout"), stdoutEnded } : {}),
     };
   } finally {
     buffers.clear();

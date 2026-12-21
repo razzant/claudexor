@@ -378,6 +378,13 @@ describe("Accounts display acquisition", () => {
     const later = await displayAccountObservation(f.profile, f.adapter);
     const { detail: _firstDetail, ...firstFact } = first.status;
     const { detail: _laterDetail, ...laterFact } = later.status;
+    expect(firstFact).toMatchObject({
+      availability: "unknown",
+      verification: "not_run",
+      stale: true,
+      stale_basis: "last_positive_after_timeout",
+      stale_age_ms: 1000,
+    });
     expect(laterFact).toEqual(firstFact);
     expect(later.status.detail).toContain("Last checked");
     expect(f.probe).toHaveBeenCalledTimes(1);

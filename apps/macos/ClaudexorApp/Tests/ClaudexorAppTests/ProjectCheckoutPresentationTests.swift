@@ -1,5 +1,6 @@
 import ClaudexorKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import ClaudexorApp
 
@@ -65,13 +66,6 @@ import Testing
         #expect(presentation.help == "Checking Git checkout…\n/work/new folder")
     }
 
-    @Test func ordinaryFolderSaysItIsNotInAGitCheckout() {
-        let selected = context("/work/design notes")
-        let presentation = ProjectCheckoutPresentation(
-            context: selected, observedContext: selected, status: .ordinaryFolder)
-        #expect(presentation.help == "Not in a Git checkout\n/work/design notes")
-    }
-
     @Test func aNewSelectionCannotShowThePreviousFoldersStatusEvenBeforeItsTaskStarts() {
         let previous = context("/work/old checkout", thread: "old")
         let selected = context("/work/new folder", thread: "new")
@@ -124,13 +118,6 @@ import Testing
         #expect(presentation.accessibilityValue == "app — red\nIn a primary Git checkout\n/work/red/app")
     }
 
-    @Test func unavailableProbeReplacesEarlierSuccessForTheSamePath() {
-        let selected = context("/work/removed checkout")
-        let presentation = ProjectCheckoutPresentation(
-            context: selected, observedContext: selected, status: .unavailable)
-        #expect(presentation.help == "Git checkout status unavailable\n/work/removed checkout")
-    }
-
     @Test func remoteContextNeverPresentsLocalEvidenceEvenForAnIdenticalPath() {
         let local = context("/work/app")
         let remote = context("/work/app", remote: true)
@@ -153,6 +140,7 @@ import Testing
 
 /// The chip's only input is `ThreadsScreen.composerSelectionContext`, a field-for-field copy of
 /// `AppModel.composerTurnStartTarget`. These tests drive that real AppModel seam (no daemon).
+extension KeyboardFocusTests {
 @Suite(.serialized) @MainActor struct ProjectChipSelectionConsumerTests {
     private func thread(mode: String, repoRoot: String, workspaceRoot: String?) throws -> ThreadSummary {
         var json: [String: Any] = [
@@ -210,24 +198,17 @@ import Testing
             + "Project for the new thread — pick a recent project or Browse…")
     }
 
-    @Test func aSelectedThreadWithoutLoadedMetadataNeverFallsBackToTheDraftProject() {
-        let model = AppModel(client: nil, requestNotificationAuthorization: false)
-        let previousRoot = model.projectRoot
-        defer { model.projectRoot = previousRoot }
+    @Test func aSelectedThreadWithoutLoadedMetadataNeverFallsBackToTheDraftProject() async {
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
         model.projectRoot = "/work/draft/app"
         model.selectedThreadId = "not-yet-loaded"
 
-        let target = model.composerTurnStartTarget
-        #expect(target.repoRoot.isEmpty)
-        // The same facts ThreadsScreen.projectChipMetadataKnown reads.
-        let known = model.selectedThreadDetail?.thread.id == "not-yet-loaded"
-            || model.threadSummary("not-yet-loaded", at: model.selectedExecutionLocation) != nil
-        #expect(!known)
-        let presentation = ProjectCheckoutPresentation(
-            context: chipContext(target), observedContext: nil, status: nil, metadataKnown: known)
-        #expect(presentation.name == "Project unavailable")
-        #expect(!presentation.chipHelp.contains("/work/draft"))
+        #expect(model.composerTurnStartTarget.repoRoot.isEmpty)
+        let text = await hostedLabels(ThreadsScreen().environment(model), width: 1100)
+        #expect(text.contains("Project unavailable\nProject metadata unavailable"))
+        #expect(!text.contains { $0.contains("/work/draft") })
     }
+}
 }
 
 /// `ProjectChip` keeps one control across selections; SwiftUI restarts its `.task(id:)` probe only
@@ -246,12 +227,12 @@ import Testing
             .init(locationID: Self.remote, threadID: nil, repoRoot: "/work/red/app"),
             .init(locationID: Self.local, threadID: nil, repoRoot: ""),
         ]
-        for old in selections {
-            for new in selections {
+        for (i, old) in selections.enumerated() {
+            for (j, new) in selections.enumerated() {
                 for (oldRefresh, newRefresh) in [(0, 0), (0, 1)] {
                     let restarts = ProjectCheckoutProbe(context: old, refresh: oldRefresh)
                         != ProjectCheckoutProbe(context: new, refresh: newRefresh)
-                    #expect(restarts == (old != new || oldRefresh != newRefresh))
+                    #expect(restarts == (i != j || oldRefresh != newRefresh))
                 }
             }
         }

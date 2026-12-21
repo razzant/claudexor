@@ -1,13 +1,11 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { cooled, familyRepo, familyProfiles } from "../test-support/family-accounts.js";
 import { selectModelFamilyVariant, type HarnessAdapter } from "@claudexor/core";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import {
   ConformanceReport,
-  CredentialProfile,
   HarnessManifest,
   isModelFamilySelector,
   type HarnessModel,
@@ -26,77 +24,18 @@ import { readFailure } from "../../control-api/src/run-card-facts.js";
  * actual dispatch. Accounts a, b, c list different levels of `grok-4.7`, so
  * "high" is `grok-4.7-high` on a, `grok-4.7-medium` on b and `grok-4.7-low` on c.
  */
-const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-}, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
-
 const CATALOGS: Record<string, string[]> = {
   a: ["grok-4.7-low", "grok-4.7-high", "grok-4.7-low-fast", "grok-4.7-high-fast"],
   b: ["grok-4.7-low", "grok-4.7-medium", "grok-4.7-low-fast", "grok-4.7-medium-fast"],
   c: ["grok-4.7-low", "grok-4.7-xhigh"],
 };
 
-/** `models` null = the whole account cools; `until` is the cooldown's end. */
-function cooled(
-  profileId: string,
-  models: string[] | null,
-  until = "2099-01-01T00:00:00.000Z",
-): QuotaSnapshot {
-  return {
-    subject: {
-      harness: "carrier",
-      credential_route: "vendor_native",
-      subject_id: profileId,
-      plan_label: null,
-    },
-    constraints: [
-      {
-        id: `cooldown-${profileId}`,
-        label: "model cooldown",
-        used_ratio: null,
-        window_seconds: null,
-        resets_at: null,
-        cooldown_until: until,
-        applies_to_models: models,
-      },
-    ],
-    source: "cursor_rate_limit",
-    observed_at: new Date().toISOString(),
-    freshness: "fresh",
-  } as QuotaSnapshot;
-}
-
 function repo(
   paidFallback: "never" | "when_unavailable",
   harnesses?: Record<string, unknown>,
 ): string {
-  const root = mkdtempSync(join(tmpdir(), "family-account-reviewers-"));
-  roots.push(root);
-  execFileSync("git", ["init", "-q", "-b", "main", root]);
-  writeFileSync(join(root, "README.md"), "fixture\n");
-  execFileSync("git", ["-C", root, "add", "README.md"]);
-  execFileSync("git", [
-    "-C",
-    root,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.test",
-    "commit",
-    "-qm",
-    "base",
-  ]);
-  const profiles = ["a", "b", "c"].map((id) => {
-    mkdirSync(join(root, "homes", id), { recursive: true });
-    return CredentialProfile.parse({
-      profile_id: id,
-      harness_id: "carrier",
-      display_name: id,
-      credential_kind: "config_dir_login",
-      isolation_locator: join(root, "homes", id),
-    });
-  });
+  const root = familyRepo();
+  const profiles = familyProfiles(root, ["a", "b", "c"]);
   writeFileSync(
     join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
     JSON.stringify({
@@ -169,6 +108,8 @@ function reviewer(
   const id = opts.id ?? "carrier";
   const prepared: Prepared[] = [];
   const sent: Array<{ profile: string | null; native: string | null }> = [];
+  const probes: string[] = [];
+  const catalogs: Array<string | null> = [];
   let unread = opts.unreadOnce === true;
   const adapter: HarnessAdapter = {
     id,
@@ -191,10 +132,13 @@ function reviewer(
     // The Auto panel spawns only on an account's own live read (never a guess).
     ...(opts.live
       ? {
-          models: async (spec) =>
-            (CATALOGS[spec?.credentialProfile?.profile_id ?? ""] ?? []).map(
+          models: async (spec) => {
+            const profile = spec?.credentialProfile?.profile_id ?? null;
+            catalogs.push(profile);
+            return (CATALOGS[profile ?? ""] ?? []).map(
               (model) => ({ id: model, label: null, origin: "live" }) as never,
-            ),
+            );
+          },
         }
       : {}),
     async doctor() {
@@ -205,6 +149,7 @@ function reviewer(
       });
     },
     async probeCredentialProfile(profile) {
+      probes.push(profile.profile_id);
       const out = opts.signedOut?.includes(profile.profile_id);
       return {
         profile_id: profile.profile_id,
@@ -266,7 +211,7 @@ function reviewer(
       yield { type: "completed", session_id: spec.session_id, ts };
     },
   };
-  return { adapter, prepared, sent };
+  return { adapter, prepared, sent, probes, catalogs };
 }
 
 async function review(args: {
@@ -455,6 +400,7 @@ describe("a family reviewer seat is judged by the member its account resolves", 
       pin: "a",
       snapshots: () => [cooled("a", ["grok-4.7-high"])],
     });
+    expect(run.probes).toEqual(["a"]);
     expect(run.prepared.map((p) => p.profile)).toEqual(["a"]);
     expect(run.authorSends()).toBe(0);
     expect(run.sent).toEqual([]);
@@ -476,9 +422,9 @@ describe("a family reviewer seat is judged by the member its account resolves", 
       model: "family/grok-4.7",
       effort: "high",
       snapshots: () => [
-        cooled("a", ["grok-4.7-high"]),
-        cooled("b", ["grok-4.7-medium"]),
-        cooled("c", ["grok-4.7-low", "grok-4.7-xhigh"]),
+        cooled("a", ["grok-4.7-high"], "2099-06-01T00:00:00.000Z"),
+        cooled("b", ["grok-4.7-medium"], "2099-01-01T00:00:00.000Z"),
+        cooled("c", ["grok-4.7-low", "grok-4.7-xhigh"], "2099-03-01T00:00:00.000Z"),
       ],
     });
     // Each account was prepared once, on its own list; none was sent anything.
@@ -549,6 +495,7 @@ describe("a family reviewer seat is judged by the member its account resolves", 
       snapshots: () => [],
     });
     // Refused before any account read, candidate send or reviewer send.
+    expect(run.probes).toEqual([]);
     expect(run.prepared).toEqual([]);
     expect(run.sent).toEqual([]);
     expect(run.authorSends()).toBe(0);
@@ -599,31 +546,26 @@ describe("an Auto reviewer panel omits a family no account serves (W2 items 3 an
     expect(run.otherSent).toHaveLength(1);
   });
 
-  it("an explicit unpinned seat no account's list serves still refuses before the candidate", async () => {
-    const run = await review({ model: "family/grok-9", effort: "high", snapshots: () => [] });
-    expect(run.sent).toEqual([]);
-    expect(run.authorSends()).toBe(0);
-    expect(run.result.lifecycle).toBe("failed");
-    expect(
-      readFailure({ id: "job-review", state: "failed", runDir: run.result.runDir }),
-    ).toMatchObject({ code: "model_selection_required" });
-  });
-
-  it("an explicit unpinned seat whose every account's own catalog lacks the family: typed, not a pool", async () => {
-    const run = await review({
-      model: "family/grok-9",
-      effort: "high",
-      live: true,
-      snapshots: () => [],
-    });
-    expect(run.sent).toEqual([]);
-    expect(run.authorSends()).toBe(0);
-    expect(run.result.lifecycle).toBe("failed");
-    expect(run.result.summary).not.toContain("credential pool exhausted");
-    expect(
-      readFailure({ id: "job-review", state: "failed", runDir: run.result.runDir }),
-    ).toMatchObject({ code: "model_selection_required" });
-  });
+  it.each([false, true])(
+    "refuses an unavailable reviewer family before the candidate (live catalog=%s)",
+    async (live) => {
+      const run = await review({
+        model: "family/grok-9",
+        effort: "high",
+        live,
+        snapshots: () => [],
+      });
+      expect(run.catalogs).toEqual(live ? ["a", "b", "c"] : []);
+      expect(run.prepared.map((p) => p.profile)).toEqual(live ? [] : ["a", "b", "c"]);
+      expect(run.sent).toEqual([]);
+      expect(run.authorSends()).toBe(0);
+      expect(run.result.lifecycle).toBe("failed");
+      expect(run.result.summary).not.toContain("credential pool exhausted");
+      expect(
+        readFailure({ id: "job-review", state: "failed", runDir: run.result.runDir }),
+      ).toMatchObject({ code: "model_selection_required" });
+    },
+  );
 });
 
 describe("explicit diff review: a known exhausted family pool (H3)", () => {
@@ -665,22 +607,25 @@ describe("explicit diff review: a known exhausted family pool (H3)", () => {
     expect(other.sent).toEqual([]);
   });
 
-  it("a's member spent, b and c signed out: the pool verdict with a's reset, never a's alone", async () => {
-    const { run, seat } = await diffReview([cooled("a", ["grok-4.7-high"])], {
-      signedOut: ["b", "c"],
-    });
-    await expect(run).rejects.toMatchObject({
-      code: "credential_pool_exhausted",
-      resetsAt: "2099-01-01T00:00:00.000Z",
-    });
-    expect(seat.sent).toEqual([]);
-  });
-
-  it("a lacks the family, b and c signed out: the pool verdict, not a's catalog refusal", async () => {
-    const { run, seat } = await diffReview([], { model: "family/grok-9", signedOut: ["b", "c"] });
-    await expect(run).rejects.toMatchObject({ code: "credential_pool_exhausted", resetsAt: null });
-    expect(seat.sent).toEqual([]);
-  });
+  it.each([
+    {
+      model: "family/grok-4.7",
+      snapshots: [cooled("a", ["grok-4.7-high"])],
+      reset: "2099-01-01T00:00:00.000Z",
+    },
+    { model: "family/grok-9", snapshots: [], reset: null },
+  ])(
+    "returns the pool refusal for $model with b and c signed out",
+    async ({ model, snapshots, reset }) => {
+      const { run, seat, other } = await diffReview(snapshots, { model, signedOut: ["b", "c"] });
+      await expect(run).rejects.toMatchObject({
+        code: "credential_pool_exhausted",
+        resetsAt: reset,
+      });
+      expect(seat.sent).toEqual([]);
+      expect(other.sent).toEqual([]);
+    },
+  );
 
   it("control: one account serves its member, both seats are sent", async () => {
     const { run, seat, other } = await diffReview([cooled("a", ["grok-4.7-high"])]);

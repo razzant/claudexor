@@ -71,6 +71,7 @@ struct HistoryPresentationLifecycleTests {
         gate.release()
         await refresh.value
         #expect(history.mountedIDs == accepted)
+        #expect(history.header?.latestTurnId == "mock-turn-46")
         #expect(history.tailMounted && !history.hasNewer)
     }
 

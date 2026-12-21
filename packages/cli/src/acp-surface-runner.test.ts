@@ -9,71 +9,88 @@ import {
   validateRunFactsInvariants,
 } from "@claudexor/schema";
 import {
-  ACP_MAX_REPLAY_TURNS,
   acpTerminalRecordMode,
   acpTerminalSummary,
   acpSessionQuery,
-  projectAcpRunControls,
   projectTerminalTurnDetail,
-  selectReplayTurns,
   typedFetchReason,
 } from "./acp-surface-runner.js";
 
 describe("ACP run-control projection", () => {
-  it("preserves explicit soft timer settings without creating an implicit limit", () => {
-    expect(projectAcpRunControls({ maxSeconds: 60, timeLimitMode: "soft" })).toEqual({
-      maxSeconds: 60,
-      timeLimitMode: "soft",
-    });
-    expect(projectAcpRunControls({})).toEqual({});
-  });
-  it("keeps explicit Standard and directory footprint on the thread request", () => {
-    const execution = {
-      workspaceKind: "directory",
-      scopePaths: ["input", "image.bin"],
-      auxiliaryWritableRoots: ["/srv/cache"],
-    };
-    const reviewerPanel = [{ harness: "claude", processingPreference: "economy" }];
-    expect(
-      projectAcpRunControls({
-        mode: "__acp_session_prompt",
+  it.each([
+    ["no defaults", {}, {}],
+    [
+      "soft limit",
+      { maxSeconds: 60, timeLimitMode: "soft" },
+      { maxSeconds: 60, timeLimitMode: "soft" },
+    ],
+    [
+      "directory",
+      {
         runMode: "agent",
         processingPreference: "standard",
-        execution,
-        reviewerPanel,
-      }),
-    ).toEqual({ mode: "agent", processingPreference: "standard", execution, reviewerPanel });
-  });
-  it.each([true, false])("preserves review=%s through the thread projection", (review) => {
-    expect(
-      projectAcpRunControls({ mode: "__acp_session_prompt", runMode: "agent", review }),
-    ).toEqual({ mode: "agent", review });
-  });
-
-  it("forwards a strict credentialProfileId to the thread turn", () => {
-    expect(
-      projectAcpRunControls({
-        mode: "__acp_session_prompt",
-        runMode: "ask",
-        credentialProfileId: "work-secondary",
-      }),
-    ).toEqual({ mode: "ask", credentialProfileId: "work-secondary" });
-  });
-
-  it("maps the Agent race alias to the strict n vocabulary", () => {
-    expect(
-      projectAcpRunControls({
-        mode: "__acp_session_prompt",
-        runMode: "agent",
-        race: true,
-        harness: "codex",
-      }),
-    ).toEqual({ mode: "agent", n: 2, harnesses: ["codex"] });
-    expect(projectAcpRunControls({ runMode: "agent", race: true, n: 3 })).toEqual({
-      mode: "agent",
-      n: 3,
-    });
-    expect(projectAcpRunControls({ runMode: "agent", race: false })).toEqual({ mode: "agent" });
+        execution: {
+          workspaceKind: "directory",
+          scopePaths: ["input", "image.bin"],
+          auxiliaryWritableRoots: ["/srv/cache"],
+        },
+        reviewerPanel: [{ harness: "claude", processingPreference: "economy" }],
+      },
+      {
+        mode: "agent",
+        processingPreference: "standard",
+        execution: {
+          workspaceKind: "directory",
+          scopePaths: ["input", "image.bin"],
+          auxiliaryWritableRoots: ["/srv/cache"],
+        },
+        reviewerPanel: [{ harness: "claude", processingPreference: "economy" }],
+      },
+    ],
+    ["review on", { runMode: "agent", review: true }, { mode: "agent", review: true }],
+    ["review off", { runMode: "agent", review: false }, { mode: "agent", review: false }],
+    [
+      "pinned Ask",
+      { runMode: "ask", credentialProfileId: "work-secondary" },
+      { mode: "ask", credentialProfileId: "work-secondary" },
+    ],
+    [
+      "race",
+      { runMode: "agent", race: true, harness: "codex" },
+      { mode: "agent", n: 2, harnesses: ["codex"] },
+    ],
+    ["explicit n", { runMode: "agent", race: true, n: 3 }, { mode: "agent", n: 3 }],
+    ["no race", { runMode: "agent", race: false }, { mode: "agent" }],
+  ] as const)("sends the exact thread controls for %s", async (_label, input, expected) => {
+    const daemon = await import("./daemon-run.js");
+    const live = await import("./live.js");
+    const status = vi.fn().mockResolvedValue({ state: "cancelled" });
+    const ensure = vi
+      .spyOn(daemon, "ensureDaemon")
+      .mockResolvedValue({ client: { status }, addr } as never);
+    const http = vi
+      .spyOn(live, "controlApiFetch")
+      .mockResolvedValueOnce(Response.json({ thread: { id: "thread-1", repoRoot: "/repo" } }))
+      .mockResolvedValueOnce(Response.json({ jobId: "job" }))
+      .mockResolvedValue(new Response(null, { status: 404 }));
+    try {
+      await acpSessionQuery(
+        { mode: "__acp_session_prompt", sessionId: "thread-1", prompt: "work", ...input },
+        undefined,
+        {} as never,
+      );
+      expect(http.mock.calls.map(([, path, init]) => [init?.method ?? "GET", path])).toEqual([
+        ["GET", "/threads/thread-1"],
+        ["POST", "/threads/thread-1/turns"],
+      ]);
+      expect(JSON.parse(String(http.mock.calls[1]![2]!.body))).toEqual({
+        prompt: "work",
+        ...expected,
+      });
+    } finally {
+      ensure.mockRestore();
+      http.mockRestore();
+    }
   });
 });
 
@@ -164,10 +181,12 @@ describe("projectTerminalTurnDetail (post-terminal degrade)", () => {
       retryable: true,
     },
   ])("carries a typed detailProblem for a $name", async ({ code, message, retryable }) => {
-    const daemonRun = await import("./daemon-run.js");
-    const detailSpy = vi
-      .spyOn(daemonRun, "fetchRunDetail")
-      .mockRejectedValue(Object.assign(new Error(message), { code, retryable }));
+    const live = await import("./live.js");
+    const response =
+      code === "run_facts_invalid"
+        ? Response.json({ code, message, retryable }, { status: 500 })
+        : Response.json({});
+    const http = vi.spyOn(live, "controlApiFetch").mockResolvedValue(response);
     try {
       await expect(projectTerminalTurnDetail(addr, "run-1", "succeeded")).resolves.toEqual({
         applyEligibility: null,
@@ -184,9 +203,9 @@ describe("projectTerminalTurnDetail (post-terminal degrade)", () => {
           retryable,
         },
       });
-      expect(detailSpy).toHaveBeenCalledTimes(1);
+      expect(http).toHaveBeenCalledExactlyOnceWith(addr, "/runs/run-1");
     } finally {
-      detailSpy.mockRestore();
+      http.mockRestore();
     }
   });
 
@@ -199,22 +218,6 @@ describe("projectTerminalTurnDetail (post-terminal degrade)", () => {
     try {
       const projected = await projectTerminalTurnDetail(addr, "run-1", "succeeded");
       expect(projected.runFacts).toEqual(terminalRunFacts);
-      expect(detailSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      detailSpy.mockRestore();
-    }
-  });
-
-  it("keeps an explicit legacy receipt null without fabricating a problem", async () => {
-    const daemonRun = await import("./daemon-run.js");
-    const detailSpy = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue({
-      summary: { runId: "run-1" },
-      runFacts: null,
-    });
-    try {
-      const projected = await projectTerminalTurnDetail(addr, "run-1", "succeeded");
-      expect(projected).toMatchObject({ runFacts: null });
-      expect(projected).not.toHaveProperty("detailProblem");
       expect(detailSpy).toHaveBeenCalledTimes(1);
     } finally {
       detailSpy.mockRestore();
@@ -351,35 +354,39 @@ describe("projectTerminalTurnDetail (post-terminal degrade)", () => {
     }
   });
 
-  it("projects null fields for a missing/legacy detail and skips the read without a runId", async () => {
-    const daemonRun = await import("./daemon-run.js");
-    const detailSpy = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue(null);
-    try {
-      await expect(projectTerminalTurnDetail(addr, "run-1", "succeeded")).resolves.toEqual({
-        applyEligibility: null,
-        planReadiness: null,
-        planQuestions: [],
-        failure: null,
-        primaryOutput: null,
-        outcomeFacts: null,
-        outcomeBanner: null,
-        runFacts: null,
-      });
-      await expect(projectTerminalTurnDetail(addr, "", "succeeded")).resolves.toEqual({
-        applyEligibility: null,
-        planReadiness: null,
-        planQuestions: [],
-        failure: null,
-        primaryOutput: null,
-        outcomeFacts: null,
-        outcomeBanner: null,
-        runFacts: null,
-      });
-      expect(detailSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      detailSpy.mockRestore();
-    }
-  });
+  it.each([
+    { label: "missing", detail: null, runId: "run-1", reads: 1 },
+    {
+      label: "explicit legacy null",
+      detail: { summary: { runId: "run-1" }, runFacts: null },
+      runId: "run-1",
+      reads: 1,
+    },
+    { label: "no run id", detail: null, runId: "", reads: 0 },
+  ])(
+    "returns an empty terminal projection without a problem for $label",
+    async ({ detail, runId, reads }) => {
+      const daemonRun = await import("./daemon-run.js");
+      const fetch = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue(detail);
+      try {
+        const result = await projectTerminalTurnDetail(addr, runId, "succeeded");
+        expect(result).toEqual({
+          applyEligibility: null,
+          planReadiness: null,
+          planQuestions: [],
+          failure: null,
+          primaryOutput: null,
+          outcomeFacts: null,
+          outcomeBanner: null,
+          runFacts: null,
+        });
+        expect(result).not.toHaveProperty("detailProblem");
+        expect(fetch).toHaveBeenCalledTimes(reads);
+      } finally {
+        fetch.mockRestore();
+      }
+    },
+  );
 });
 
 describe("acpSessionQuery terminal RunFacts binding", () => {
@@ -440,65 +447,78 @@ describe("acpSessionQuery terminal RunFacts binding", () => {
     },
   );
 
-  it("uses the exact terminal status runId and failed lifecycle at the detail boundary", async () => {
-    const daemonRun = await import("./daemon-run.js");
-    const live = await import("./live.js");
-    const terminalStatus = vi.fn().mockResolvedValue({
-      state: "failed",
-      runId: "run-failed",
-      runDir: "/runs/run-failed",
-      error: "harness failed",
-      params: { mode: "plan" },
-    });
-    const ensureSpy = vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
-      client: { status: terminalStatus },
-      addr,
-    } as never);
-    const detailSpy = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue({
-      summary: {
+  it.each(["failed", "succeeded"] as const)(
+    "binds the failed terminal to its exact run id and a %s receipt",
+    async (lifecycle) => {
+      const daemonRun = await import("./daemon-run.js");
+      const live = await import("./live.js");
+      const terminalStatus = vi.fn().mockResolvedValue({
+        state: "failed",
         runId: "run-failed",
-        taskId: "task-1",
-        outcomeFacts: failedOutcomeFacts,
-      },
-      runFacts: failedRunFacts,
-      outcomeBanner: "Run failed",
-    });
-    const controlSpy = vi
-      .spyOn(live, "controlApiFetch")
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ thread: { id: "thread-1", repoRoot: "/repo" } }),
-      } as Response)
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ jobId: "job-failed" }) } as Response);
-    try {
-      const result = (await acpSessionQuery(
-        {
-          mode: "__acp_session_prompt",
-          sessionId: "thread-1",
-          prompt: "run it",
-          runMode: "plan",
-        },
-        undefined,
-        {} as never,
-      )) as Record<string, unknown>;
-
-      expect(terminalStatus).toHaveBeenCalledWith("job-failed");
-      expect(detailSpy).toHaveBeenCalledTimes(1);
-      // A failed turn has no earlier speech to offer, so it keeps the plain read.
-      expect(detailSpy).toHaveBeenCalledWith(addr, "run-failed", false, undefined, false);
-      expect(result).toMatchObject({
-        runId: "run-failed",
-        status: "failed",
-        outcomeFacts: failedOutcomeFacts,
+        runDir: "/runs/run-failed",
+        error: "harness failed",
+        params: { mode: "plan" },
       });
-      expect(result["runFacts"]).toEqual(failedRunFacts);
-      expect(result).not.toHaveProperty("detailProblem");
-    } finally {
-      ensureSpy.mockRestore();
-      detailSpy.mockRestore();
-      controlSpy.mockRestore();
-    }
-  });
+      const ensureSpy = vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
+        client: { status: terminalStatus },
+        addr,
+      } as never);
+      const detailSpy = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue({
+        summary: {
+          runId: "run-failed",
+          taskId: "task-1",
+          outcomeFacts: failedOutcomeFacts,
+        },
+        runFacts:
+          lifecycle === "failed" ? failedRunFacts : { ...terminalRunFacts, run_id: "run-failed" },
+        outcomeBanner: "Run failed",
+      });
+      const controlSpy = vi
+        .spyOn(live, "controlApiFetch")
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ thread: { id: "thread-1", repoRoot: "/repo" } }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ jobId: "job-failed" }),
+        } as Response);
+      try {
+        const result = (await acpSessionQuery(
+          {
+            mode: "__acp_session_prompt",
+            sessionId: "thread-1",
+            prompt: "run it",
+            runMode: "plan",
+          },
+          undefined,
+          {} as never,
+        )) as Record<string, unknown>;
+
+        expect(terminalStatus).toHaveBeenCalledWith("job-failed");
+        expect(detailSpy).toHaveBeenCalledTimes(1);
+        // A failed turn has no earlier speech to offer, so it keeps the plain read.
+        expect(detailSpy).toHaveBeenCalledWith(addr, "run-failed", false, undefined, false);
+        expect(result).toMatchObject({ runId: "run-failed", status: "failed" });
+        if (lifecycle === "failed") {
+          expect(result).toMatchObject({
+            outcomeFacts: failedOutcomeFacts,
+            runFacts: failedRunFacts,
+          });
+          expect(result).not.toHaveProperty("detailProblem");
+        } else {
+          expect(result).toMatchObject({
+            runFacts: null,
+            detailProblem: { code: "run_facts_invalid" },
+          });
+        }
+      } finally {
+        ensureSpy.mockRestore();
+        detailSpy.mockRestore();
+        controlSpy.mockRestore();
+      }
+    },
+  );
 });
 
 describe("ACP prompt with an async question (#628)", () => {
@@ -566,48 +586,6 @@ describe("ACP prompt with an async question (#628)", () => {
   });
 });
 
-describe("ACP session/list", () => {
-  it("lists active and closed threads but never a trashed one", async () => {
-    const daemonRun = await import("./daemon-run.js");
-    const live = await import("./live.js");
-    const ensureSpy = vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
-      client: {},
-      addr,
-    } as never);
-    const row = (id: string, state: string) => ({
-      id,
-      repoRoot: "/repo",
-      title: id,
-      updatedAt: "2026-10-01T00:00:00.000Z",
-      state,
-    });
-    const controlSpy = vi.spyOn(live, "controlApiFetch").mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        threads: [
-          row("th-active", "active"),
-          row("th-closed", "closed"),
-          row("th-trash", "trashed"),
-        ],
-      }),
-    } as Response);
-    try {
-      const result = (await acpSessionQuery(
-        { mode: "__acp_session_list" },
-        undefined,
-        {} as never,
-      )) as { sessions: Array<{ sessionId: string }> };
-      expect(result.sessions.map((session) => session.sessionId)).toEqual([
-        "th-active",
-        "th-closed",
-      ]);
-    } finally {
-      ensureSpy.mockRestore();
-      controlSpy.mockRestore();
-    }
-  });
-});
-
 describe("ACP terminal primary-output projection", () => {
   const unavailableDetail = {
     applyEligibility: null,
@@ -662,37 +640,23 @@ describe("ACP terminal primary-output projection", () => {
   });
 
   it.each([
-    { mode: "plan" as const, file: "plan.md", text: "Fallback plan" },
-    { mode: "ask" as const, file: "report.md", text: "Fallback research report" },
-  ])("uses the durable $mode mode only when detail is unavailable", ({ mode, file, text }) => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-acp-output-"));
-    tempDirs.push(root);
-    mkdirSync(join(root, "final"), { recursive: true });
-    writeFileSync(join(root, "final", file), `${text}\n`);
-    expect(
-      acpTerminalSummary({
-        runId: `run-${mode}`,
-        runDir: root,
-        record: { state: "succeeded", params: { mode } },
-        detail: unavailableDetail,
-      }),
-    ).toBe(text);
-  });
-
-  it("recovers a cancelled Ask diagnostic without guessing Agent", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-acp-cancelled-"));
-    tempDirs.push(root);
-    mkdirSync(join(root, "final"), { recursive: true });
-    writeFileSync(join(root, "final", "summary.md"), "Stopped after deadline\n");
-    expect(
-      acpTerminalSummary({
-        runId: "run-ask-cancelled",
-        runDir: root,
-        record: { state: "cancelled", params: { mode: "ask" } },
-        detail: unavailableDetail,
-      }),
-    ).toBe("Stopped after deadline");
-  });
+    { mode: "plan", state: "succeeded", file: "plan.md", text: "Fallback plan" },
+    { mode: "ask", state: "succeeded", file: "report.md", text: "Fallback research report" },
+    { mode: "ask", state: "cancelled", file: "summary.md", text: "Stopped after deadline" },
+  ] as const)(
+    "uses the durable $mode output for $state only when detail is unavailable",
+    ({ mode, file, state, text }) => {
+      const root = mkdtempSync(join(tmpdir(), "claudexor-acp-output-"));
+      tempDirs.push(root);
+      mkdirSync(join(root, "final"));
+      writeFileSync(join(root, "final", file), `${text}\n`);
+      const turn = { runId: `run-${mode}`, runDir: root, record: { state, params: { mode } } };
+      expect(acpTerminalSummary({ ...turn, detail: unavailableDetail })).toBe(text);
+      expect(
+        acpTerminalSummary({ ...turn, detail: { ...unavailableDetail, detailProblem: undefined } }),
+      ).toBe(`run ${state}`);
+    },
+  );
 
   it("accepts only the canonical mode vocabulary from daemon params", () => {
     expect(acpTerminalRecordMode({ params: { mode: "ask" } })).toBe("ask");
@@ -705,23 +669,68 @@ describe("ACP terminal primary-output projection", () => {
 // W5: the ACP session/load replay is bounded, and a failed per-turn detail
 // fetch discloses a typed reason instead of vanishing.
 describe("ACP load-replay bounding (W5)", () => {
-  it("keeps every turn when the thread is within the cap", () => {
-    const turns = Array.from({ length: 10 }, (_, i) => i);
-    const { replayTurns, omittedTurnCount } = selectReplayTurns(turns);
-    expect(replayTurns).toEqual(turns);
-    expect(omittedTurnCount).toBe(0);
-  });
-
-  it("keeps only the most recent N turns and reports the omitted count", () => {
-    const total = ACP_MAX_REPLAY_TURNS + 12;
-    const turns = Array.from({ length: total }, (_, i) => i);
-    const { replayTurns, omittedTurnCount } = selectReplayTurns(turns);
-    expect(replayTurns.length).toBe(ACP_MAX_REPLAY_TURNS);
-    // The tail (most recent) is kept, in chronological order.
-    expect(replayTurns[0]).toBe(12);
-    expect(replayTurns.at(-1)).toBe(total - 1);
-    expect(omittedTurnCount).toBe(12);
-  });
+  it.each([
+    { count: 10, omitted: 0 },
+    { count: 62, omitted: 12 },
+  ])(
+    "loads the recent turns and their exact addresses from a $count-turn session",
+    async ({ count, omitted }) => {
+      const daemon = await import("./daemon-run.js");
+      const live = await import("./live.js");
+      const turns = Array.from({ length: count }, (_, index) => ({
+        prompt: `prompt ${index}`,
+        runId: `run-${index}`,
+      }));
+      const ensure = vi
+        .spyOn(daemon, "ensureDaemon")
+        .mockResolvedValue({ client: {}, addr } as never);
+      const paths: string[] = [];
+      const http = vi
+        .spyOn(live, "controlApiFetch")
+        .mockImplementation(async (_addr, path, init) => {
+          if (path === "/operations") return new Response(null, { status: 404 });
+          paths.push(`${init?.method ?? "GET"} ${path}`);
+          if (path === "/threads/thread-1")
+            return Response.json({ thread: { id: "thread-1", repoRoot: "/repo" }, turns });
+          return Response.json({
+            primaryOutput: { kind: "answer", path: "final/answer.md", text: path },
+          });
+        });
+      try {
+        const result = (await acpSessionQuery(
+          { mode: "__acp_session_load", sessionId: "thread-1" },
+          undefined,
+          {} as never,
+        )) as { turns: unknown[] };
+        const recent = turns.slice(omitted);
+        expect(paths).toEqual([
+          "GET /threads/thread-1",
+          ...recent.map((turn) => `GET /runs/${turn.runId}`),
+        ]);
+        expect(result.turns).toEqual([
+          ...(omitted
+            ? [
+                {
+                  prompt: "",
+                  output: {
+                    kind: "diagnostic",
+                    text: "[replaying the most recent 50 turns; 12 earlier turn(s) omitted]",
+                    truncated: true,
+                  },
+                },
+              ]
+            : []),
+          ...recent.map(({ runId, prompt }) => ({
+            prompt,
+            output: { kind: "answer", text: `/runs/${runId}`, truncated: false },
+          })),
+        ]);
+      } finally {
+        http.mockRestore();
+        ensure.mockRestore();
+      }
+    },
+  );
 });
 
 describe("typedFetchReason (W5)", () => {

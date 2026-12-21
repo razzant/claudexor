@@ -4,31 +4,44 @@ import ClaudexorKit
 @testable import ClaudexorApp
 
 struct SettingsAutosaveTests {
-    private func jsonKeys(_ edit: GlobalSettingsEdit) throws -> Set<String> {
-        guard case .valid(let patch) = edit.validation else {
+    private func patchJSON(_ validation: SettingsEditValidation) throws -> String {
+        guard case .valid(let request) = validation else {
             Issue.record("Expected a valid settings edit")
-            return []
+            return ""
         }
-        let value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(patch))
-        guard let object = value as? [String: Any] else { return [] }
-        return Set(object.keys)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return String(decoding: try encoder.encode(request), as: UTF8.self)
     }
 
     @Test func everyGlobalEditBuildsItsExactPartialPatch() throws {
-        let edits: [(GlobalSettingsEdit, String)] = [
-            (.routingGoal("economy", qualityTierCount: 0), "routingGoal"),
-            (.paidFallback("never"), "paidFallback"),
-            (.primaryHarness(nil), "primaryHarness"),
-            (.eligibleHarnesses(["claude", "codex"]), "eligibleHarnesses"),
-            (.envInheritance("clean"), "envInheritance"),
-            (.authPreference("subscription"), "authPreference"),
-            (.paidBudget(.finite(maxUsd: 12.5)), "paidBudgetPerRun"),
-            (.interactionTimeout(.finiteMinutes("15")), "interactionTimeoutMs"),
-            (.interactionTimeout(.disabled), "interactionTimeoutMs"),
+        var draft = GlobalSettingsDraft.defaults
+        draft.routingGoal = "economy"
+        draft.paidFallback = "never"
+        draft.eligibleHarnesses = [.codex, .claude]
+        draft.envInheritance = "clean"
+        draft.authPreference = "subscription"
+        draft.budgetUnlimited = false
+        draft.maxUsdPerRun = "12.5"
+        draft.interactionTimeoutMinutes = "15"
+        let edits: [(SettingsLane, String)] = [
+            (.routingGoal, #"{"routingGoal":"economy"}"#),
+            (.paidFallback, #"{"paidFallback":"never"}"#),
+            (.primaryHarness, #"{"primaryHarness":null}"#),
+            (.eligibleHarnesses, #"{"eligibleHarnesses":["claude","codex"]}"#),
+            (.envInheritance, #"{"envInheritance":"clean"}"#),
+            (.authPreference, #"{"authPreference":"subscription"}"#),
+            (.paidBudget, #"{"paidBudgetPerRun":{"kind":"finite","maxUsd":12.5}}"#),
+            (.interactionTimeout, #"{"interactionTimeoutMs":900000}"#),
         ]
-        for (edit, key) in edits {
-            #expect(try jsonKeys(edit) == [key])
+        let captured = edits.map { (draft.edit(for: $0.0, qualityTierCount: 0), $0.1) }
+        draft.routingGoal = "quality"
+        for (edit, expected) in captured {
+            #expect(try patchJSON(edit.validation) == expected)
         }
+        draft.interactionTimeoutMode = .disabled
+        let disabled = draft.edit(for: .interactionTimeout, qualityTierCount: 0)
+        #expect(try patchJSON(disabled.validation) == #"{"interactionTimeoutMs":null}"#)
     }
 
     @Test func interactionTimeoutHasOneTypedFiniteOrDisabledParser() throws {
@@ -114,7 +127,8 @@ struct SettingsAutosaveTests {
         #expect(reducer.phase == .saved)
     }
 
-    @Test func staleFailureAfterDebounceConsumesExactlyOneQueuedTrailingSave() {
+    @Test(arguments: [SettingsSaveOutcome.failed("old"), .saved])
+    func staleCompletionAfterDebounceConsumesExactlyOneQueuedTrailingSave(outcome: SettingsSaveOutcome) {
         var reducer = SettingsLaneReducer()
         let old = reducer.admit(validationError: nil)
         let beganOld = reducer.beginSave(generation: old)
@@ -123,7 +137,7 @@ struct SettingsAutosaveTests {
         let queuedNewest = reducer.queue(generation: newest)
         #expect(queuedNewest)
 
-        #expect(reducer.complete(generation: old, outcome: .failed("old")) == .saveTrailing)
+        #expect(reducer.complete(generation: old, outcome: outcome) == .saveTrailing)
         #expect(reducer.phase == .queued)
         let beganNewest = reducer.beginSave(generation: newest)
         #expect(beganNewest)
@@ -131,50 +145,6 @@ struct SettingsAutosaveTests {
         #expect(!duplicateBegan)
         #expect(reducer.complete(generation: newest, outcome: .saved) == .settled)
         #expect(reducer.phase == .saved)
-    }
-
-    @Test func staleSuccessAfterDebounceConsumesExactlyOneQueuedTrailingSave() {
-        var reducer = SettingsLaneReducer()
-        let old = reducer.admit(validationError: nil)
-        let beganOld = reducer.beginSave(generation: old)
-        #expect(beganOld)
-        let newest = reducer.admit(validationError: nil, debounced: true)
-        let queuedNewest = reducer.queue(generation: newest)
-        #expect(queuedNewest)
-
-        #expect(reducer.complete(generation: old, outcome: .saved) == .saveTrailing)
-        let beganNewest = reducer.beginSave(generation: newest)
-        #expect(beganNewest)
-        let duplicateBegan = reducer.beginSave(generation: newest)
-        #expect(!duplicateBegan)
-        #expect(reducer.complete(generation: newest, outcome: .saved) == .settled)
-        #expect(reducer.phase == .saved)
-    }
-
-    @Test func everyHarnessLaneBuildsOnlyItsOwnedNestedKeys() throws {
-        let edits: [(HarnessSettingsEdit, Set<String>)] = [
-            (.enabled(false), ["enabled"]),
-            (
-                .modelAndEffort(modelDraft: "gpt-5.6", effort: "high", modelEditable: true),
-                ["defaultModel", "effort"]
-            ),
-            (.web("off"), ["web"]),
-            (.toolsAllow("read, write"), ["toolsAllow"]),
-            (.toolsDeny("shell"), ["toolsDeny"]),
-            (.fallbackModel("backup"), ["fallbackModel"]),
-        ]
-        for (edit, expected) in edits {
-            #expect(try harnessJSONKeys(edit) == expected)
-        }
-        #expect(
-            try harnessJSONKeys(
-                .modelAndEffort(
-                    modelDraft: "legacy-model",
-                    effort: "high",
-                    modelEditable: false
-                )
-            ) == ["effort"]
-        )
     }
 
     @Test func everyHarnessLaneEncodesItsExactNestedJSON() throws {
@@ -188,6 +158,11 @@ struct SettingsAutosaveTests {
             == #"{"harnesses":{"claude":{"toolsDeny":["shell"]}}}"#)
         #expect(try harnessJSONString(.fallbackModel(""))
             == #"{"harnesses":{"claude":{"fallbackModel":null}}}"#)
+        #expect(try harnessJSONString(.fallbackModel("backup"))
+            == #"{"harnesses":{"claude":{"fallbackModel":"backup"}}}"#)
+        #expect(try harnessJSONString(.modelAndEffort(
+            modelDraft: "legacy-model", effort: "high", modelEditable: false
+        )) == #"{"harnesses":{"claude":{"effort":"high"}}}"#)
         #expect(try harnessJSONString(.modelAndEffort(
             modelDraft: "gpt-5.6", effort: "high", modelEditable: true
         )) == #"{"harnesses":{"claude":{"defaultModel":"gpt-5.6","effort":"high"}}}"#)
@@ -212,7 +187,8 @@ struct SettingsAutosaveTests {
         #expect(draft.enabled == false)
         #expect(draft.fallbackDraft == "external")
         #expect(draft.toolsAllowDraft == "read, write")
-        #expect(try harnessJSONKeys(draft.edit(for: .web, modelEditable: true)) == ["web"])
+        #expect(try harnessJSONString(draft.edit(for: .web, modelEditable: true))
+            == #"{"harnesses":{"claude":{"web":"off"}}}"#)
     }
 
     @Test func locationAndLaneAreBothPartOfAutosaveOwnership() {
@@ -345,52 +321,8 @@ struct SettingsAutosaveTests {
         #expect(draft.paidFallback == "allowed_within_cap")
     }
 
-    @Test func admittedPatchAndLocationAreValuesFrozenBeforeDebounce() throws {
-        var draft = GlobalSettingsDraft.defaults
-        draft.routingGoal = "economy"
-        let remote = ExecutionLocationID.remote(UUID())
-        let admitted = AdmittedSettingsEdit(
-            edit: draft.edit(for: .routingGoal, qualityTierCount: 0),
-            target: SettingsSaveTarget(locationID: remote, generation: 7),
-            generation: 3
-        )
-        draft.routingGoal = "quality"
-
-        #expect(try jsonKeys(admitted.edit) == ["routingGoal"])
-        guard case .valid(let patch) = admitted.edit.validation else {
-            Issue.record("Expected captured edit to remain valid")
-            return
-        }
-        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(patch))
-            as? [String: Any]
-        #expect(object?["routingGoal"] as? String == "economy")
-        #expect(admitted.target.locationID == remote)
-        #expect(admitted.target.generation == 7)
-    }
-
-    private func harnessJSONKeys(_ edit: HarnessSettingsEdit) throws -> Set<String> {
-        guard case .valid(let request) = edit.validation(harnessID: "claude") else {
-            Issue.record("Expected valid harness edit")
-            return []
-        }
-        let root = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request))
-            as? [String: Any]
-        let harnesses = root?["harnesses"] as? [String: Any]
-        guard let patch = harnesses?["claude"] as? [String: Any] else {
-            Issue.record("Expected a nested harness patch")
-            return []
-        }
-        return Set(patch.keys)
-    }
-
     private func harnessJSONString(_ edit: HarnessSettingsEdit) throws -> String {
-        guard case .valid(let request) = edit.validation(harnessID: "claude") else {
-            Issue.record("Expected valid harness edit")
-            return ""
-        }
-        let value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request))
-        let normalized = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-        return String(data: normalized, encoding: .utf8) ?? ""
+        try patchJSON(edit.validation(harnessID: "claude"))
     }
 
     private func harnessSettings(

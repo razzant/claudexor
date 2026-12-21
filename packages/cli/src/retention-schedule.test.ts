@@ -34,9 +34,12 @@ it("promptly drains capped passes, revisits age eligibility periodically, and ca
     calls++;
     return receipt;
   };
-  run.hasMore = () => calls < 3;
+  const more = vi.fn((completed?: ControlGcReceipt) => completed === receipt && calls < 3);
+  run.hasMore = more;
   const stop = scheduleStartupRetention(run, options());
-  await vi.advanceTimersByTimeAsync(12);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(more).toHaveBeenCalledExactlyOnceWith(receipt);
+  await vi.advanceTimersByTimeAsync(2);
   expect(calls).toBe(3);
   await vi.advanceTimersByTimeAsync(999);
   expect(calls).toBe(3);
@@ -62,7 +65,7 @@ it("does not overlap passes and drains an in-flight pass before closing", async 
   const stopping = stop().then(() => {
     drained = true;
   });
-  await Promise.resolve();
+  await vi.advanceTimersByTimeAsync(0);
   expect(drained).toBe(false);
   resolve(receipt);
   await stopping;
@@ -84,16 +87,5 @@ it("retries failures on the interval and starts no work after shutdown", async (
   closing = true;
   await vi.advanceTimersByTimeAsync(10000);
   expect(run).toHaveBeenCalledTimes(2);
-  await stop();
-});
-
-it("asks about the completed receipt when deciding continuation", async () => {
-  vi.useFakeTimers();
-  const run: RetentionRunner = async () => receipt;
-  const more = vi.fn((completed) => completed === receipt);
-  run.hasMore = more;
-  const stop = scheduleStartupRetention(run, options());
-  await vi.advanceTimersByTimeAsync(10);
-  expect(more).toHaveBeenCalledWith(receipt);
   await stop();
 });

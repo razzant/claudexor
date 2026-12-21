@@ -78,9 +78,10 @@ struct AccountCreditControlsTests {
         #expect(new.payerId == (replaced ? "payer-123456" : nil) && !new.enabled)
         #expect(model.accountCreditControls.snapshot(at: connection).changeNotice == nil)
         let requests = await recorder.requests
-        #expect(requests.map(\.method) == ["GET", "GET", "PATCH", "PATCH"])
+        try #require(requests.map(\.method) == ["GET", "GET", "PATCH", "PATCH"])
         for (index, expected) in [(2, "off-alpha"), (3, "on-alpha")] {
             let body = try object(requests[index].body)
+            #expect(body["harnessId"] as? String == "codex" && body["profileId"] as? String == "work")
             #expect(body["revision"] as? String == expected)
             #expect(body["payerId"] as? String == "payer-abcdef")
             #expect(body["client"] as? String == "claudexor")
@@ -88,34 +89,16 @@ struct AccountCreditControlsTests {
         }
     }
 
-    @Test(arguments: [409, -1])
-    func refusedOrUnconfirmedChangeReadsOnceWithoutRepeatingPatch(status: Int) async throws {
-        let fixture = ResourceAppFixture()
-        let recorder = ResourceAppRecorder()
-        fixture.handler = { request in
-            await recorder.record(request)
-            if request.url.path == "/v2/operations" { return (200, AccountCreditFixture.catalog) }
-            if request.method == "PATCH" {
-                if status == -1 { throw URLError(.timedOut) }
-                return (status, Data())
-            }
-            return (200, AccountCreditFixture.response(await recorder.requests.count <= 2
-                ? AccountCreditFixture.native() : AccountCreditFixture.native(revision: "after-readback")))
-        }
-        let connection = AccountCreditConnection(location: .local, client: fixture.gateway(), generation: 0)
-        let controls = AccountCreditControls()
-        await controls.refresh(connection) { true }
-        let old = try #require(controls.snapshot(at: connection).accounts.first)
-        await controls.change(old, at: connection) { true }
-        let state = controls.snapshot(at: connection)
-        #expect(state.accounts.first?.revision == "after-readback")
-        #expect(state.changeNotice != nil && !state.busy)
-        #expect(await recorder.requests.map(\.method) == ["GET", "GET", "PATCH", "GET"])
-    }
-
-    @Test(arguments: ["other-payer", "unchanged-revision", "wrong-state", "wrong-account", "duplicate", "absent"])
-    func ambiguous200NeedsOneReadbackWithoutTreatingPatchAsSuccess(ambiguity: String) async throws {
-        let granted = AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: nil, eligible: true)
+    @Test(arguments: [
+        "conflict", "timeout", "other-payer", "unchanged-revision",
+        "wrong-state", "wrong-account", "duplicate", "absent",
+    ])
+    func unconfirmedChangeReadsOnceWithoutRepeatingPatch(ambiguity: String) async throws {
+        let refused = ambiguity == "conflict" || ambiguity == "timeout"
+        let readback = refused
+            ? AccountCreditFixture.native(revision: "after-readback")
+            : AccountCreditFixture.native(revision: "on-alpha", enabled: true, reason: nil, eligible: true)
+        let duplicate = AccountCreditFixture.native(revision: "duplicate", enabled: true, reason: nil, eligible: true)
         let unconfirmed: Data = switch ambiguity {
         case "other-payer": AccountCreditFixture.response(AccountCreditFixture.native(
             payer: "payer-123456", revision: "on-beta", enabled: true, reason: nil, eligible: true))
@@ -124,7 +107,7 @@ struct AccountCreditControlsTests {
         case "wrong-state": AccountCreditFixture.response(AccountCreditFixture.native(revision: "already-off"))
         case "wrong-account": AccountCreditFixture.response(AccountCreditFixture.native(
             revision: "on-other", enabled: true, reason: nil, profile: "other", eligible: true))
-        case "duplicate": AccountCreditFixture.response(granted, granted)
+        case "duplicate": AccountCreditFixture.response(duplicate, duplicate)
         default: AccountCreditFixture.response()
         }
         let fixture = ResourceAppFixture()
@@ -133,11 +116,14 @@ struct AccountCreditControlsTests {
             await recorder.record(request)
             switch (request.method, request.url.path) {
             case ("GET", "/v2/operations"): return (200, AccountCreditFixture.catalog)
-            case ("PATCH", "/v2/account-credits"): return (200, unconfirmed)
+            case ("PATCH", "/v2/account-credits"):
+                if ambiguity == "timeout" { throw URLError(.timedOut) }
+                if ambiguity == "conflict" { return (409, Data()) }
+                return (200, unconfirmed)
             case ("GET", "/v2/account-credits"):
                 return (200, await recorder.requests.count == 2
                     ? AccountCreditFixture.response(AccountCreditFixture.native())
-                    : AccountCreditFixture.response(granted))
+                    : AccountCreditFixture.response(readback))
             default: throw URLError(.unsupportedURL)
             }
         }
@@ -147,8 +133,10 @@ struct AccountCreditControlsTests {
         let off = try #require(controls.snapshot(at: connection).accounts.first)
         await controls.change(off, at: connection) { true }
         let state = controls.snapshot(at: connection)
-        #expect(state.changeNotice?.contains("not confirmed") == true)
-        #expect(state.accounts.first?.revision == "on-alpha") // From GET, not the ambiguous write reply.
+        let message = ambiguity == "conflict" ? "payer or permission changed" : "not confirmed"
+        #expect(state.changeNotice?.contains(message) == true)
+        let expected = try AccountCreditFixture.row(readback)
+        #expect(state.accounts == [expected])
         #expect(!state.busy && !state.submitting)
         #expect(await recorder.requests.map { "\($0.method) \($0.url.path)" } == [
             "GET /v2/operations", "GET /v2/account-credits", "PATCH /v2/account-credits", "GET /v2/account-credits",
@@ -159,8 +147,14 @@ struct AccountCreditControlsTests {
         let before = ResourceAppFixture()
         let after = ResourceAppFixture()
         let gate = ResourceResponseGate()
+        let sameRow = AccountCreditFixture.response(AccountCreditFixture.native(
+            payer: "payer-beta", revision: "off-beta"))
+        let oldRequests = ResourceAppRecorder()
         before.handler = { request in
+            await oldRequests.record(request)
             if request.url.path == "/v2/operations" { return (200, AccountCreditFixture.catalog) }
+            guard request.method == "GET" else { throw URLError(.unsupportedURL) }
+            if await oldRequests.requests.count == 2 { return (200, sameRow) }
             await gate.pause()
             return (200, AccountCreditFixture.response(AccountCreditFixture.native()))
         }
@@ -168,10 +162,13 @@ struct AccountCreditControlsTests {
         after.handler = { request in
             await recorder.record(request)
             if request.url.path == "/v2/operations" { return (200, AccountCreditFixture.catalog) }
-            return (200, AccountCreditFixture.response(AccountCreditFixture.native(payer: "payer-beta", revision: "off-beta")))
+            return (200, sameRow)
         }
         let model = AppModel(client: before.gateway(), requestNotificationAuthorization: false, loadPersistedState: false)
         let oldConnection = try #require(model.activeAccountCreditConnection)
+        await model.refreshAccountCredits(oldConnection)
+        let shown = try #require(model.accountCreditControls.snapshot(at: oldConnection).accounts.first)
+        try #require(shown.hasCreditAction && shown.payerId == "payer-beta")
         let pending = Task { await model.refreshAccountCredits(oldConnection) }
         await gate.waitForStart()
         model.adoptClientForReconnect(after.gateway())
@@ -180,9 +177,13 @@ struct AccountCreditControlsTests {
         await gate.finish()
         await pending.value
         #expect(model.accountCreditControls.snapshot(at: oldConnection).accounts.isEmpty)
-        #expect(model.accountCreditControls.snapshot(at: newConnection).accounts.first?.payerId == "payer-beta")
-        await model.changeAccountCredits(try AccountCreditFixture.row(AccountCreditFixture.native()), at: oldConnection)
+        // A confirmation for the previous connection must not follow even an identical payer and revision.
+        #expect(model.accountCreditControls.snapshot(at: newConnection).accounts == [shown])
+        await model.changeAccountCredits(shown, at: oldConnection)
+        #expect(await oldRequests.requests.map(\.method) == ["GET", "GET", "GET"])
         #expect(await recorder.requests.map(\.method) == ["GET", "GET"])
+        #expect(model.accountCreditControls.snapshot(at: newConnection).accounts == [shown])
+        #expect(model.accountCreditControls.snapshot(at: oldConnection).accounts.isEmpty)
     }
 
     @Test func oldEngineKeepsSubscriptionStartAndNeverCallsCreditOperations() async throws {
@@ -237,12 +238,19 @@ struct AccountCreditControlsTests {
         #expect(shown().accounts.first?.revision == "cli-on" && shown().readProblem == nil)
         _ = try await model.sendNewTurn(answer, threadId: "t", using: client, at: .local)
         #expect(shown().accounts.first?.revision == "cli-on" && shown().readProblem != nil)
+        let stale = try #require(shown().accounts.first)
+        try #require(stale.hasCreditAction && !shown().busy)
+        let before = await recorder.requests.count
+        await model.changeAccountCredits(stale, at: connection)
+        #expect(await recorder.requests.count == before)
         _ = try await model.sendNewTurn(answer, threadId: "t", using: client, at: .local)
         #expect(shown().accounts.first?.revision == "cli-off" && shown().readProblem == nil)
         let posts = await recorder.requests.filter { $0.method == "POST" }
         try #require(posts.count == 3)
         let bodies = try posts.map { try object($0.body) }
-        #expect((bodies[0]["creditApproval"] as? [String: Any])?["revisions"] as? [String] == ["cli-on"])
+        let approval = try #require(bodies[0]["creditApproval"] as? [String: Any])
+        #expect(approval["client"] as? String == "claudexor")
+        #expect(approval["revisions"] as? [String] == ["cli-on"])
         #expect(bodies[1]["creditApproval"] == nil && bodies[2]["creditApproval"] == nil)
         for body in bodies {
             #expect(body["answersPlanRunId"] as? String == "plan-a")
@@ -259,10 +267,11 @@ struct AccountCreditControlsTests {
             switch (request.method, request.url.path) {
             case ("GET", "/v2/operations"): return (200, AccountCreditFixture.catalog)
             case ("GET", "/v2/account-credits"):
-                if await recorder.requests.filter({ $0.method == "GET" && $0.url.path == request.url.path }).count == 2 {
+                if await recorder.requests.filter({ $0.method == "GET" && $0.url.path == request.url.path }).count == 3 {
                     await gate.pause()
                 }
-                return (200, AccountCreditFixture.response(AccountCreditFixture.native(revision: "old-on", enabled: true)))
+                return (200, AccountCreditFixture.response(AccountCreditFixture.native(
+                    revision: "old-on", enabled: true, reason: nil, eligible: true)))
             case ("PATCH", "/v2/account-credits"):
                 return (200, AccountCreditFixture.response(AccountCreditFixture.native(revision: "patched-off")))
             case ("POST", "/v2/runs"): return (202, AccountCreditFixture.queued)
@@ -275,6 +284,7 @@ struct AccountCreditControlsTests {
         let connection = try #require(model.activeAccountCreditConnection)
         await model.refreshAccountCredits(connection)
         let on = try #require(model.accountCreditControls.snapshot(at: connection).accounts.first)
+        _ = try await model.startNewRun(StartRunRequest(prompt: "Before revocation"), using: client)
         let send = Task { try await model.startNewRun(StartRunRequest(prompt: "Use the ordinary quota"), using: client) }
         await gate.waitForStart()
         await model.changeAccountCredits(on, at: connection)
@@ -282,9 +292,12 @@ struct AccountCreditControlsTests {
         _ = try await send.value
         #expect(model.accountCreditControls.snapshot(at: connection).accounts.first?.revision == "patched-off")
         let requests = await recorder.requests
-        #expect(requests.map(\.method) == ["GET", "GET", "GET", "PATCH", "POST"])
-        let post = try #require(requests.last)
-        #expect(try object(post.body)["creditApproval"] == nil)
+        try #require(requests.map(\.method) == ["GET", "GET", "GET", "POST", "GET", "PATCH", "POST"])
+        let before = try object(requests[3].body)
+        #expect((before["creditApproval"] as? [String: Any])?["revisions"] as? [String] == ["old-on"])
+        let revoke = try object(requests[5].body)
+        #expect(revoke["enabled"] as? Bool == false && revoke["revision"] as? String == "old-on")
+        #expect(try object(requests[6].body)["creditApproval"] == nil)
     }
 
     @Test func newTurnAndSubmittedRunAgainReadExactRevisionsButExplicitZeroOmitsThem() async throws {
@@ -312,16 +325,20 @@ struct AccountCreditControlsTests {
         _ = try await model.startNewRun(StartRunRequest(prompt: "No paid use", paidBudget: .finite(maxUsd: 0)), using: client)
         let draft = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"prompt":"Old","creditApproval":{"client":"old-scope","revisions":["old-revision"]}}"#.utf8))
         _ = try await model.sendNewRunAgain(draft, prompt: "Fresh", access: nil, using: client, at: .local)
+        let zero = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"prompt":"Old","paidBudget":{"kind":"finite","maxUsd":0},"creditApproval":{"client":"old-scope","revisions":["old-revision"]}}"#.utf8))
+        _ = try await model.sendNewRunAgain(zero, prompt: "No paid retry", access: nil, using: client, at: .local)
         let requests = await recorder.requests
         #expect(requests.filter { $0.url.path == "/v2/account-credits" }.map(\.url.query) == ["client=claudexor", "client=claudexor"])
         let posts = requests.filter { $0.method == "POST" }
-        #expect(posts.count == 3)
+        try #require(posts.count == 4)
         let bodies = try posts.map { try object($0.body) }
         #expect(bodies[0]["planRunId"] as? String == "plan-original")
         #expect((bodies[0]["creditApproval"] as? [String: Any])?["revisions"] as? [String] == ["current-1"])
         #expect(bodies[1]["creditApproval"] == nil)
         let new = try #require(bodies[2]["creditApproval"] as? [String: Any])
         #expect(new["client"] as? String == "claudexor" && new["revisions"] as? [String] == ["current-2"])
+        #expect(bodies[3]["creditApproval"] == nil)
+        #expect((bodies[3]["paidBudget"] as? [String: Any])?["maxUsd"] as? Double == 0)
     }
 
     @Test func providerManagedAndUnknownRowsOfferNoChangeWhileDisabledExistingPermissionIsRevocable() throws {
@@ -346,9 +363,32 @@ struct AccountCreditControlsTests {
         #expect(previous.hasCreditAction && !previous.reportsCurrentPayer)
     }
 
-    @Test func runEvidenceNamesOnlyAdmittedAttemptsAndDoesNotInventPayment() throws {
-        let detail = try JSONDecoder().decode(RunDetail.self, from: Data(#"{"summary":{"runId":"r","state":"failed"},"attemptExecution":[{"attemptId":"try-credit","harnessId":"codex","creditAdmissions":[{"client":"claudexor","harnessId":"codex","profileId":"work","payerId":"opaque-payer-alpha"}]},{"attemptId":"try-no-credit","harnessId":"codex"}]}"#.utf8))
-        let summary = RunDiagnosticsPresentation.summary(detail: detail, error: nil)
+    @Test(arguments: [false, true])
+    func runEvidenceNamesOnlyAdmittedAttemptsAndDoesNotInventPayment(remote: Bool) async throws {
+        let fixture = ResourceAppFixture()
+        let body = Data(#"{"summary":{"runId":"r","state":"failed"},"attemptExecution":[{"attemptId":"try-credit","harnessId":"codex","creditAdmissions":[{"client":"claudexor","harnessId":"codex","profileId":"work","payerId":"opaque-payer-alpha"}]},{"attemptId":"try-no-credit","harnessId":"codex"}]}"#.utf8)
+        fixture.handler = { request in
+            guard request.method == "GET", request.url.path == "/v2/runs/r" else {
+                throw URLError(.unsupportedURL)
+            }
+            return request.creditAdmissions == "1"
+                ? (200, body)
+                : (200, Data(#"{"summary":{"runId":"r","state":"failed"}}"#.utf8))
+        }
+        let task = AppModel.liveTask(from: try JSONDecoder().decode(RunDetail.self, from: body).summary)
+        let client = fixture.gateway()
+        let location: ExecutionLocationID = remote ? .remote(UUID()) : .local
+        let model = AppModel(client: remote ? nil : client, requestNotificationAuthorization: false,
+                             loadPersistedState: false)
+        model.selectedExecutionLocation = location
+        if remote {
+            model.remoteClients[location] = client
+            model.remoteTasks[location] = [task]
+        } else {
+            model.liveTasks = [task]
+        }
+        try #require(await model.loadRunDetail("r", locationID: location))
+        let summary = try #require(model.task("r", at: location)?.diagnosticText)
         #expect(summary.contains("try-credit") && summary.contains("Codex / work"))
         #expect(!summary.contains("try-no-credit") && !summary.contains("opaque-payer-alpha"))
         #expect(summary.contains("does not confirm that a request was sent or credits were charged"))

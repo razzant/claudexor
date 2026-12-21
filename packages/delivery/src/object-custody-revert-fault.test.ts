@@ -105,7 +105,11 @@ describe("a revert that throws claims only what it knows", () => {
     const reverted = await revertInPlaceFromAnchor(f.repo, f.anchor, f.repo);
 
     expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("candidate\n");
-    expect(reverted).toMatchObject({ reverted: false, reasonCode: "reverse_apply_failed" });
+    expect(reverted).toMatchObject({
+      reverted: false,
+      reasonCode: "reverse_apply_failed",
+      refusal: { code: "git_failed" },
+    });
     expect(reverted.reason).toContain("the revert could not run, so nothing was restored");
   });
 });

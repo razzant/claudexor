@@ -4,7 +4,15 @@
  * immediately before the deletion.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -60,33 +68,7 @@ describe("verifying a lane before its cleanup deletes it", () => {
     ).toBeNull();
   });
 
-  it.each([
-    [
-      "an accepted byte changed",
-      (f: ReturnType<typeof lane>) => f.put("codex-default/home/a.txt", "changed!!!\n"),
-    ],
-    [
-      "a file arrived",
-      (f: ReturnType<typeof lane>) => f.put("codex-default/home/new.txt", "new\n"),
-    ],
-    [
-      "a link was retargeted",
-      (f: ReturnType<typeof lane>) => {
-        rmSync(join(f.root, "codex-default", "home", "link"));
-        symlinkSync("/elsewhere", join(f.root, "codex-default", "home", "link"));
-      },
-    ],
-    [
-      "a lane of an undeclared harness appeared",
-      (f: ReturnType<typeof lane>) => f.put("cursor-default/home/x", "x\n"),
-    ],
-  ])("refuses before deleting anything when %s", async (_name, change) => {
-    const f = lane();
-    change(f);
-    await expect(verifyLaneRemoval(THREAD, f.root, stores, f.accepted)).rejects.toThrow();
-  });
-
-  it.each([
+  const edits = [
     [
       "an accepted byte changed",
       (f: ReturnType<typeof lane>) => f.put("codex-default/home/a.txt", "changed!!!\n"),
@@ -97,12 +79,47 @@ describe("verifying a lane before its cleanup deletes it", () => {
       (f: ReturnType<typeof lane>) => f.put("codex-default/home/new.txt", "new\n"),
       "codex-default/home/new.txt",
     ],
-  ])(
+  ] as const;
+  it.each([
+    ...edits,
+    [
+      "a link was retargeted",
+      (f: ReturnType<typeof lane>) => {
+        rmSync(join(f.root, "codex-default", "home", "link"));
+        symlinkSync("/elsewhere", join(f.root, "codex-default", "home", "link"));
+      },
+      "codex-default/home/link",
+    ],
+    [
+      "a lane of an undeclared harness appeared",
+      (f: ReturnType<typeof lane>) => f.put("cursor-default/home/x", "x\n"),
+      null,
+    ],
+  ] as const)("refuses before deleting anything when %s", async (_name, change, rel) => {
+    const f = lane();
+    change(f);
+    const check = verifyLaneRemoval(THREAD, f.root, stores, f.accepted);
+    if (rel === null)
+      await expect(check).rejects.toThrow("lane cursor-default declares no credential stores");
+    else
+      await expect(check).rejects.toMatchObject({
+        code: "thread_lane_changed",
+        message: expect.stringContaining(rel),
+      });
+    expect(readFileSync(join(f.root, "summaries/s.md"), "utf8")).toBe("summary\n");
+  });
+
+  it.each(edits)(
     "its synchronous recheck names what changed since it was verified: %s",
     async (_name, change, rel) => {
       const f = lane();
       const unchanged = await verifyLaneRemoval(THREAD, f.root, stores, f.accepted);
       change(f);
+      if (rel.endsWith("/a.txt")) {
+        // The replacement is the same size and keeps its inode.
+        const earlier = new Date("2020-01-01");
+        utimesSync(join(f.root, rel), earlier, earlier);
+      }
       expect(unchanged()).toBe(rel);
     },
   );

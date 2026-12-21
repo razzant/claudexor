@@ -14,7 +14,7 @@ import { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import { ConformanceReport, HarnessManifest, RunFacts, RunFailure } from "@claudexor/schema";
-import { WorkspaceManager, type CapturedWorkspaceFiles } from "@claudexor/workspace";
+import type { WorkspaceManager, CapturedWorkspaceFiles } from "@claudexor/workspace";
 import { redactSecrets } from "@claudexor/util";
 import { captureDirectoryCandidate } from "./directoryCandidate.js";
 import { Orchestrator } from "./orchestrator.js";
@@ -45,7 +45,6 @@ const asRoot = process.getuid?.() === 0;
 describe("captureDirectoryCandidate", () => {
   it("keeps a bounded, redacted cause when the capture throws, and its disposition and phase", async () => {
     const artifactRoot = temp("cx-dir-refusal-run-");
-    mkdirSync(join(artifactRoot, "final/files/content"), { recursive: true });
     const secret = `${"ghp_"}${"a1".repeat(18)}`;
     expect(redactSecrets(secret)).not.toBe(secret);
     const error = Object.assign(
@@ -58,6 +57,7 @@ describe("captureDirectoryCandidate", () => {
       },
     } as unknown as WorkspaceManager;
     for (const inPlace of [true, false]) {
+      mkdirSync(join(artifactRoot, "final/files/content"), { recursive: true });
       const envelope = {
         policy_profile: "workspace_write",
         worktree_path: "/work",
@@ -85,39 +85,6 @@ describe("captureDirectoryCandidate", () => {
       expect(existsSync(join(artifactRoot, "final/files"))).toBe(false);
     }
   });
-
-  it.skipIf(asRoot || process.platform === "win32")(
-    "a real unreadable output file is the cause",
-    async () => {
-      const source = temp("cx-dir-refusal-src-");
-      writeFileSync(join(source, "input.txt"), "selected source\n");
-      const manager = new WorkspaceManager(source, { runtimeRoot: temp("cx-dir-refusal-rt-") });
-      const envelope = await manager.create({
-        taskId: "t1",
-        attemptId: "a01",
-        workspaceKind: "directory",
-        inPlace: true,
-        scopePaths: ["."],
-      });
-      unreadable(join(source, "out.bin"));
-      const artifactRoot = temp("cx-dir-refusal-run-");
-
-      const { refusal } = await captureDirectoryCandidate({
-        manager,
-        envelope,
-        artifactRoot,
-        observedPaths: ["out.bin"],
-      });
-
-      expect(refusal).toMatchObject({
-        disposition: "manual_cleanup",
-        phase: "artifact_security",
-        failure: { code: "capture_failed", causeCode: "EACCES" },
-      });
-      expect(refusal!.failure!.message).toContain("out.bin");
-      expect(existsSync(join(artifactRoot, "final/files"))).toBe(false);
-    },
-  );
 });
 
 function author(id: string, outcome: "unreadable" | "error-no-output") {
@@ -209,6 +176,27 @@ describe.skipIf(asRoot || process.platform === "win32")(
         });
 
         const { facts, failure, summary } = terminal(result.runDir);
+        if (authors.length > 1) {
+          const store = new ArtifactStore(result.runDir);
+          for (const [i, harness] of authors.entries()) {
+            const id = `a0${i + 1}`;
+            expect(
+              store.readYaml(join(result.runDir, "attempts", id, "attempt.yaml")),
+            ).toMatchObject({
+              harness_id: harness,
+              attempt_id: id,
+              errored: true,
+              capture_refusal: {
+                phase: "artifact_security",
+                failure: {
+                  code: "capture_failed",
+                  causeCode: "EACCES",
+                  message: expect.stringContaining("output.bin"),
+                },
+              },
+            });
+          }
+        }
         expect(facts.outcome).toMatchObject({ lifecycle: "failed", reason: "capture_refused" });
         expect(failure.phase).toBe("artifact_security");
         expect(failure.captureFailure).toMatchObject({

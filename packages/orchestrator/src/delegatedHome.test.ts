@@ -50,15 +50,7 @@ describe("scopedHarnessHome", () => {
   const wsm = new WorkspaceManager(repoRoot, { runtimeRoot: join(base, "runtime") });
   afterAll(() => rmSync(base, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-  it("leaves an ordinary in-place attempt on the operator's native environment", () => {
-    expect(scopedHarnessHome(wsm, envelopeAt(base, repoRoot, true), true, false)).toEqual({
-      isolated: false,
-      homeDir: null,
-      outerBoundaryUnavailableReason: null,
-    });
-  });
-
-  it("scopes isolated and delegated in-place attempts", () => {
+  it("scopes the HOME and config directories of a delegated in-place attempt", () => {
     const envelope = envelopeAt(base, repoRoot, true);
     const home = scopedHarnessHome(wsm, envelope, true, true);
     expect(home.isolated).toBe(true);
@@ -192,25 +184,6 @@ describe("delegated boundary disclosure", () => {
   const wsm = new WorkspaceManager(repoRoot, { runtimeRoot: join(base, "runtime") });
   afterAll(() => rmSync(base, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-  it("keeps native workspace_write and records deliberate no-outer-boundary evidence", () => {
-    const home = scopedHarnessHome(
-      wsm,
-      envelopeAt(base, repoRoot, true),
-      true,
-      true,
-      "workspace_write",
-    );
-    expect(home.outerBoundaryUnavailableReason).toBe(DELIBERATE_NO_OUTER_BOUNDARY_REASON);
-    expect(appliedAttemptFacts(home, "workspace_write", "profile-a")).toMatchObject({
-      access_applied: "workspace_write",
-      credential_profile_applied: "profile-a",
-      confinement_mechanism: null,
-      confinement_profile_digest: null,
-      confinement_verified_denied_path: null,
-      confinement_unavailable_reason: DELIBERATE_NO_OUTER_BOUNDARY_REASON,
-    });
-  });
-
   it("does not add the disclosure to readonly or ordinary attempts", () => {
     const envelope = envelopeAt(base, repoRoot, true);
     expect(
@@ -222,15 +195,29 @@ describe("delegated boundary disclosure", () => {
     ).toBeNull();
   });
 
-  it("tells the child that scoped HOME is not containment", () => {
+  it("records workspace_write and tells only the delegated child that scoped HOME is not containment", () => {
     const envelope = envelopeAt(base, repoRoot, true);
-    const disclosure = outerBoundaryNotice(
-      scopedHarnessHome(wsm, envelope, true, true, "workspace_write"),
-    );
+    const home = scopedHarnessHome(wsm, envelope, true, true, "workspace_write");
+    expect(home.outerBoundaryUnavailableReason).toBe(DELIBERATE_NO_OUTER_BOUNDARY_REASON);
+    expect(appliedAttemptFacts(home, "workspace_write", "profile-a")).toMatchObject({
+      access_applied: "workspace_write",
+      credential_profile_applied: "profile-a",
+      confinement_mechanism: null,
+      confinement_profile_digest: null,
+      confinement_verified_denied_path: null,
+      confinement_unavailable_reason: DELIBERATE_NO_OUTER_BOUNDARY_REASON,
+    });
+    const disclosure = outerBoundaryNotice(home);
     expect(disclosure).toContain(DELIBERATE_NO_OUTER_BOUNDARY_REASON);
     expect(disclosure).toContain("not containment");
     expect(disclosure).toContain("Stay within\nthe execution workspace and do not access");
-    expect(outerBoundaryNotice(scopedHarnessHome(wsm, envelope, true, false))).toBeNull();
+    const ordinary = scopedHarnessHome(wsm, envelope, true, false);
+    expect(ordinary).toEqual({
+      isolated: false,
+      homeDir: null,
+      outerBoundaryUnavailableReason: null,
+    });
+    expect(outerBoundaryNotice(ordinary)).toBeNull();
   });
 
   it("names explicit auxiliary grants instead of claiming the workspace is the only target", () => {
@@ -275,20 +262,6 @@ describe("applied attempt evidence", () => {
     confinement_unavailable_reason: DELIBERATE_NO_OUTER_BOUNDARY_REASON,
   };
 
-  it("writes an incomplete all-null block before home selection", () => {
-    const facts = appliedAttemptFacts(undefined, "workspace_write", null);
-    expect(facts).toEqual({
-      harness_home_dir: null,
-      access_applied: "workspace_write",
-      credential_profile_applied: null,
-      confinement_mechanism: null,
-      confinement_profile_digest: null,
-      confinement_verified_denied_path: null,
-      confinement_unavailable_reason: null,
-    });
-    expect(appliedEvidenceComplete(facts)).toBe(false);
-  });
-
   it("accepts historical proven Seatbelt and current deliberate absence", () => {
     expect(appliedEvidenceComplete(historicalProven)).toBe(true);
     expect(appliedEvidenceComplete(deliberate)).toBe(true);
@@ -311,6 +284,15 @@ describe("applied attempt evidence", () => {
 
   it("leaves an attempt this run marked as failed before its HOME to its own failure (#648)", () => {
     const beforeHome = appliedAttemptFacts(undefined, "workspace_write", null);
+    expect(beforeHome).toEqual({
+      harness_home_dir: null,
+      access_applied: "workspace_write",
+      credential_profile_applied: null,
+      confinement_mechanism: null,
+      confinement_profile_digest: null,
+      confinement_verified_denied_path: null,
+      confinement_unavailable_reason: null,
+    });
     const marked = { errored: true, homeUndecided: true, applied: beforeHome } as const;
     // No child ran: the gate does not replace that attempt's own failure.
     expect(() =>

@@ -28,7 +28,15 @@ describe("explicit run time policy", () => {
     expect(
       RunTimeLimitRequest.parse({ action: "set", seconds: 60, mode: "hard", expectedRevision: 0 }),
     ).toMatchObject({ mode: "hard" });
-    expect(() => RunTimeLimitRequest.parse({ action: "extend", seconds: 60 })).toThrow();
+    for (const request of [
+      { action: "set", seconds: 60 },
+      { action: "extend", seconds: 60 },
+      { action: "disable" },
+    ]) {
+      const valid = { ...request, expectedRevision: 0 };
+      expect(RunTimeLimitRequest.safeParse(valid).data).toEqual(valid);
+      expect(() => RunTimeLimitRequest.parse(request)).toThrow();
+    }
     expect(() =>
       RunTimeLimitRequest.parse({ action: "disable", expectedRevision: 0, extraAuthority: true }),
     ).toThrow();

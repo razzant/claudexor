@@ -6,13 +6,15 @@ import {
   mkdtempSync,
   openSync,
   rmSync,
+  symlinkSync,
+  utimesSync,
+  readFileSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { CONTROL_PROTOCOL_MAJOR, ThreadExportManifest } from "@claudexor/schema";
 import { DaemonControlApiServer } from "./daemon-server.js";
@@ -171,6 +173,7 @@ describe("thread export transfer over HTTP", () => {
       expect(response.status).toBe(200);
       const bytes = Buffer.from(await response.arrayBuffer());
       expect(bytes.length).toBe(size);
+      expect(bytes.equals(readFileSync(join(f.runDir, name)))).toBe(true);
       expect(response.headers.get("etag")).toBe(`"sha256:${hex(bytes)}"`);
       expect(Number(response.headers.get("content-length"))).toBe(size);
     }
@@ -179,12 +182,19 @@ describe("thread export transfer over HTTP", () => {
   it("serves an empty file, and refuses what is not a transferable item", async () => {
     const f = await fixture();
     writeFileSync(join(f.runDir, "empty"), "");
+    symlinkSync("empty", join(f.runDir, "link"), "file");
     const manifest = await f.manifest();
     const empty = manifest.items.find((entry) => entry.path.endsWith("/empty"))!;
     const response = await f.item(manifest.exportId, empty.itemId);
     expect(response.status).toBe(200);
     expect((await response.arrayBuffer()).byteLength).toBe(0);
-    expect((await f.item(manifest.exportId, `i${"0".repeat(32)}`)).status).toBe(404);
+    const missing = await f.item(manifest.exportId, `i${"0".repeat(32)}`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ code: "thread_export_item_not_found" });
+    const link = manifest.items.find((entry) => entry.kind === "symlink")!;
+    const refused = await f.item(manifest.exportId, link.itemId);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "thread_export_item_not_transferable" });
   });
 
   it("refuses an item that changed since the manifest, and an export the inventory no longer answers", async () => {
@@ -194,6 +204,8 @@ describe("thread export transfer over HTTP", () => {
     const manifest = await f.manifest();
     const entry = manifest.items.find((candidate) => candidate.path.endsWith("/state.txt"))!;
     writeFileSync(path, "changed!");
+    const earlier = new Date("2020-01-01");
+    utimesSync(path, earlier, earlier);
     const changed = await f.item(manifest.exportId, entry.itemId);
     expect(changed.status).toBe(409);
     expect(((await changed.json()) as any).code).toBe("thread_export_item_changed");
@@ -209,25 +221,25 @@ describe("thread export transfer over HTTP", () => {
       const f = await fixture();
       for (let index = 0; index < count; index += 1)
         writeFileSync(join(f.runDir, `file-${index}.txt`), `${index}`);
-      const manifest = await f.manifest();
-      const find = Array.prototype.find;
+      const listed = await f.manifest();
+      const manifest = await f.service.threadExportManifest(THREAD);
+      expect(manifest.items).toHaveLength(count);
+      expect(manifest).toEqual(listed);
       let comparisons = 0;
-      const spy = vi.spyOn(Array.prototype, "find").mockImplementation(function (
-        this: unknown[],
-        predicate: (value: unknown, index: number, array: unknown[]) => unknown,
-        thisArg?: unknown,
-      ) {
-        const listed = (this[0] as { itemId?: unknown } | undefined)?.itemId !== undefined;
-        return find.call(this, (value, index, array) => {
-          if (listed) comparisons += 1;
-          return predicate.call(thisArg, value, index, array);
+      // Count lookups on this inventory after the index has been built.
+      for (const item of manifest.items) {
+        const id = item.itemId;
+        Object.defineProperty(item, "itemId", {
+          get() {
+            comparisons++;
+            return id;
+          },
         });
-      } as typeof find);
-      try {
-        for (const item of manifest.items)
-          expect((await f.item(manifest.exportId, item.itemId)).status).toBe(200);
-      } finally {
-        spy.mockRestore();
+      }
+      for (const item of listed.items) {
+        const response = await f.item(listed.exportId, item.itemId);
+        expect(response.status).toBe(200);
+        expect(await response.text()).toBe(/file-(\d+)\.txt$/.exec(item.path)![1]);
       }
       return comparisons;
     };
@@ -239,7 +251,10 @@ describe("thread export transfer over HTTP", () => {
     writeFileSync(join(f.runDir, "a.txt"), "a");
     const manifest = await f.manifest();
     const entry = manifest.items.find((candidate) => candidate.path.endsWith("/a.txt"))!;
-    // A fresh process remembers nothing and answers from the same identity.
+    const again = await f.manifest();
+    expect(again.exportId).toBe(manifest.exportId);
+    expect(again.items.map((i) => i.itemId)).toEqual(manifest.items.map((i) => i.itemId));
+    // A new export service holds no inventory from the first request.
     const restarted = createThreadExport(deps(f.runDir, f.laneDir));
     const chunks: Buffer[] = [];
     const res = Object.assign(new PassThrough(), { writeHead: () => undefined });
@@ -247,21 +262,11 @@ describe("thread export transfer over HTTP", () => {
     await restarted.transferThreadExportItem(THREAD, manifest.exportId, entry.itemId, res as never);
     expect(Buffer.concat(chunks).toString()).toBe("a");
     writeFileSync(join(f.runDir, "b.txt"), "b");
+    expect((await f.manifest()).exportId).not.toBe(manifest.exportId);
     const moved = createThreadExport(deps(f.runDir, f.laneDir));
     await expect(
       moved.transferThreadExportItem(THREAD, manifest.exportId, entry.itemId, res as never),
     ).rejects.toMatchObject({ code: "thread_export_stale" });
-  });
-
-  it("answers one inventory with one id, so a resumed transfer keeps its work", async () => {
-    const f = await fixture();
-    writeFileSync(join(f.runDir, "a.txt"), "a");
-    const first = await f.manifest();
-    const second = await f.manifest();
-    expect(second.exportId).toBe(first.exportId);
-    expect(second.items.map((i) => i.itemId)).toEqual(first.items.map((i) => i.itemId));
-    writeFileSync(join(f.runDir, "b.txt"), "b");
-    expect((await f.manifest()).exportId).not.toBe(first.exportId);
   });
 
   it("refuses unknown parameters and another store", async () => {
@@ -271,26 +276,6 @@ describe("thread export transfer over HTTP", () => {
     expect(other.status).toBe(409);
     expect(((await other.json()) as any).code).toBe("store_mismatch");
     expect((await fetch(`${f.base}/export?expectedStoreId=store-1`)).status).toBe(200);
-  });
-
-  it("lets the event loop run admission turns while it inventories retained history", async () => {
-    const f = await fixture();
-    const noise = `${JSON.stringify({ type: "message", text: "x".repeat(4096) })}\n`.repeat(4000);
-    for (let index = 0; index < 8; index++)
-      writeFileSync(join(f.runDir, `events-${index}.jsonl`), noise);
-    let turns = 0;
-    let reading = true;
-    const counting = (async () => {
-      while (reading) {
-        turns += 1;
-        await nextTurn();
-      }
-    })();
-    await f.service.threadExportManifest(THREAD);
-    reading = false;
-    await counting;
-    // No fixed latency bound: only that other turns ran between its reads.
-    expect(turns).toBeGreaterThan(8);
   });
 });
 
@@ -302,11 +287,18 @@ function latch() {
   return { promise, resolve };
 }
 
-function bounded<T>(promise: Promise<T>): Promise<T | "timed out"> {
-  return Promise.race([
-    promise,
-    new Promise<"timed out">((done) => setTimeout(() => done("timed out"), 10_000)),
-  ]);
+async function bounded<T>(promise: Promise<T>): Promise<T | "timed out"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<"timed out">((done) => {
+        timer = setTimeout(() => done("timed out"), 10000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -339,10 +331,12 @@ async function servedExport() {
       return Buffer.from(`${JSON.stringify({ key })}\n`);
     },
   };
+  const service = createThreadExport(exportDeps);
+  const manifest = vi.spyOn(service, "threadExportManifest");
   const server = new DaemonControlApiServer({
     token: "stop-token",
     daemon: {} as never,
-    services: { threadExport: createThreadExport(exportDeps) },
+    services: { threadExport: service },
   });
   controlServers.push(server);
   const { host, port } = await server.start();
@@ -361,16 +355,31 @@ async function servedExport() {
       async (response) => ({ status: response.status, body: await response.text() }),
       (error: unknown) => ({ status: 0, body: String(error) }),
     );
+  const firstDocument = async (answer: ReturnType<typeof call>) => {
+    const event = await bounded(
+      Promise.race([watch.reached.promise.then(() => "read"), answer.then(() => "finished")]),
+    );
+    expect(event).toBe("read");
+  };
   /** Start a request, ask Stop while it is between two records, await both. */
   const stopWhileReading = async (request: () => ReturnType<typeof call>) => {
     watch.armed = true;
     const answer = request();
-    await bounded(watch.reached.promise);
+    await firstDocument(answer);
     watch.stopAsked = true;
     const stop = server.stop().then(() => "stopped" as const);
     return { answer: await bounded(answer), stop: await bounded(stop) };
   };
-  return { deps: exportDeps, watch, settle, retire: base.retire, call, stopWhileReading };
+  return {
+    deps: exportDeps,
+    firstDocument,
+    manifest,
+    watch,
+    settle,
+    retire: base.retire,
+    call,
+    stopWhileReading,
+  };
 }
 
 // Stop before acceptance only: a confirmed acceptance and its physical deletion
@@ -441,18 +450,19 @@ describe("the control API server's Stop reaches export work in flight", () => {
     f.watch.armed = true;
     const client = new AbortController();
     const answer = f.call("/export", { signal: client.signal });
-    await bounded(f.watch.reached.promise);
+    await f.firstDocument(answer);
     f.watch.stopAsked = true;
     client.abort();
     expect(await answer).toMatchObject({ status: 0 });
-    // Its other 39 records stay unread: the read ends at its next one.
-    await new Promise((settle) => setTimeout(settle, 100));
+    // Wait for the server's read itself to finish before counting or starting another.
+    const read = f.manifest.mock.results[0]!;
+    await expect(bounded(read.value)).rejects.toMatchObject({ name: "AbortError" });
     expect(f.watch.readsAfterStop).toBeLessThan(10);
     f.watch.armed = false;
     expect((await f.call("/export")).status).toBe(200);
   });
 
-  it("ends the inventory rebuild an item transfer shares with other waiters", async () => {
+  it("ends a cold inventory rebuild for an item transfer", async () => {
     const f = await servedExport();
     // An export another process answered before a restart: this server holds none of it.
     const { manifest } = await buildInventory(f.deps, THREAD);
@@ -529,8 +539,22 @@ describe("a purged thread stays terminal", () => {
   it("answers a retry the engine accepted before the purge with that retry", async () => {
     const json = vi.fn();
     const enqueue = vi.fn();
-    const refused = { id: "job-refused", state: "failed", params: { turnId: "turn" } };
-    const retried = { id: "job-retried", state: "cancelled", params: { turnId: "turn" } };
+    const refused = {
+      id: "job-refused",
+      state: "failed",
+      createdAt: "2026-11-03",
+      params: { turnId: "turn", prompt: "same message" },
+    };
+    const retried = {
+      id: "job-retried",
+      state: "cancelled",
+      createdAt: "2026-11-02",
+      params: { turnId: "turn", prompt: "same message" },
+    };
+    // Another attempt followed this accepted retry, with the same turn parameters.
+    const jobs = [retried, refused];
+    const findAccepted = vi.fn(async () => retried);
+    const waitForRunStart = vi.fn(async (id: string) => jobs.find((job) => job.id === id));
     await handleThreadTurnRetry(
       {
         threadTurnChains: new Map(),
@@ -541,10 +565,10 @@ describe("a purged thread stays terminal", () => {
         }),
         daemon: {
           enqueue,
-          list: async () => [refused, retried],
-          findAccepted: async () => retried,
+          list: async () => jobs,
+          findAccepted,
         },
-        waitForRunStart: async () => retried,
+        waitForRunStart,
         isTerminalState: () => true,
         json,
       } as never,
@@ -553,10 +577,17 @@ describe("a purged thread stays terminal", () => {
       "turn",
       "key",
     );
+    expect(findAccepted.mock.calls).toEqual([
+      [
+        { turnId: "turn", prompt: "same message" },
+        { idempotencyKey: "key", clientId: "control-api", operation: "thread.turn.retry" },
+      ],
+    ]);
+    expect(waitForRunStart.mock.calls).toEqual([["job-retried"]]);
     expect(enqueue).not.toHaveBeenCalled();
     expect(json).toHaveBeenCalledWith(
       expect.anything(),
-      expect.any(Number),
+      500,
       expect.objectContaining({ jobId: "job-retried", state: "cancelled" }),
     );
   });

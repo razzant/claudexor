@@ -139,9 +139,11 @@ describe("a pair revert anchor", () => {
 
     const reuse = createPairRevertAnchorOrNull(repo, pair);
     // Retention's last synchronous check while the reuse awaits Git I/O.
-    if (lstatSync(anchor).mtimeMs < Date.now() - 30 * 86400000) unlinkSync(anchor);
-
-    expect(await reuse).toBe(id);
+    const expired = lstatSync(anchor).mtimeMs < Date.now() - 30 * 86400000;
+    if (expired) unlinkSync(anchor);
+    const reused = await reuse;
+    expect(expired).toBe(false);
+    expect(reused).toBe(id);
     expect(readRevertPair(repo, id)).toEqual(pair);
   });
 

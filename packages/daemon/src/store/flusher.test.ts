@@ -54,11 +54,13 @@ async function openStore(hooks: {
   manualTick?: boolean;
   allowExit?: boolean;
   intervalMs?: number;
-  passDelayMs?: number;
+  probe?: { wal?: Int32Array; directory?: { path: string; calls: Int32Array }; gate?: Int32Array };
 }): Promise<EngineStore> {
   const store = await EngineStore.open({
     daemonDir: join(root, "daemon"),
-    workerEntry: builtWorkerEntry("flusher-worker.js"),
+    workerEntry: hooks.probe
+      ? resolve(import.meta.dirname, "test-support/flusher-worker-probe.mjs")
+      : builtWorkerEntry("flusher-worker.js"),
     flusherHooks: hooks,
   });
   stores.push(store);
@@ -71,13 +73,14 @@ function reports(store: EngineStore): FlusherPassReport[] {
   return seen;
 }
 
+const counter = () => new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+let nextSeq = 1;
 function commitRows(store: EngineStore, n: number): void {
   const insert = store.prepare(
     "INSERT INTO event(pid, seq, time, type, payload) VALUES(1, ?, 't', 'x', ?)",
   );
   store.transaction(() => {
-    for (let i = 0; i < n; i += 1)
-      insert.run(Date.now() * 1000 + i + Math.floor(Math.random() * 1e6), Buffer.alloc(3000, 1));
+    for (let i = 0; i < n; i += 1) insert.run(nextSeq++, Buffer.alloc(3000, 1));
   });
 }
 
@@ -85,9 +88,9 @@ function commitRows(store: EngineStore, n: number): void {
 async function pass(store: EngineStore, seen: FlusherPassReport[]): Promise<FlusherPassReport> {
   const before = seen.length;
   store.flusherControl.tick();
-  await new Promise<void>((resolve) => {
-    const poll = () => (seen.length > before ? resolve() : setTimeout(poll, 5));
-    poll();
+  await vi.waitFor(() => expect(seen.length, "flusher pass").toBeGreaterThan(before), {
+    interval: 5,
+    timeout: 10000,
   });
   return seen[seen.length - 1]!;
 }
@@ -106,11 +109,13 @@ function materialize(dir: string, name: string): void {
 
 describeStore("flusher protocol", () => {
   it("T-BAR-1: the barrier follows data_version, never the checkpoint result", async () => {
-    const store = await openStore({ manualTick: true });
+    const wal = counter();
+    const store = await openStore({ manualTick: true, probe: { wal } });
     const seen = reports(store);
     // A fresh worker life proves one barrier even before any commit.
     const first = await pass(store, seen);
     expect(first.barrier).toBe(true);
+    expect(Atomics.load(wal, 0)).toBe(1);
     // commit → the MAIN connection checkpoints the whole WAL → idle.
     commitRows(store, 20);
     const mainCheckpoint = store.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as {
@@ -126,6 +131,7 @@ describeStore("flusher protocol", () => {
     expect(second.dirty).toBe(true);
     expect(second.barrier).toBe(true);
     expect(second.counters.barriers).toBe(first.counters.barriers + 1);
+    expect(Atomics.load(wal, 0)).toBe(2);
     // `checkpointed` is the CUMULATIVE nBackfill (Fable F1): the worker's
     // PASSIVE found no new frame and backfilled nothing, so a barrier derived
     // from checkpoint progress would have skipped the sync here.
@@ -139,11 +145,13 @@ describeStore("flusher protocol", () => {
     expect(third.dirty).toBe(false);
     expect(third.barrier).toBe(false);
     expect(third.counters.barriers).toBe(second.counters.barriers);
+    expect(Atomics.load(wal, 0)).toBe(2);
     // Commit again → one more barrier.
     commitRows(store, 1);
     const fourth = await pass(store, seen);
     expect(fourth.barrier).toBe(true);
     expect(fourth.counters.barriers).toBe(second.counters.barriers + 1);
+    expect(Atomics.load(wal, 0)).toBe(3);
   });
 
   it("T-BAR-2: synced(g_target) covers only generations received before the pass started", async () => {
@@ -183,9 +191,10 @@ describeStore("flusher protocol", () => {
   });
 
   it("T-BAR-3: a registered directory is fsynced once per pass by the covering pass", async () => {
-    const store = await openStore({ manualTick: true });
-    const seen = reports(store);
     const dir = join(root, "final");
+    const calls = counter();
+    const store = await openStore({ manualTick: true, probe: { directory: { path: dir, calls } } });
+    const seen = reports(store);
     materialize(dir, "run_facts.yaml");
     materialize(dir, "telemetry.yaml");
     store.registerExternal(dir);
@@ -195,9 +204,11 @@ describeStore("flusher protocol", () => {
     await flushed;
     expect(report.dirsSynced).toEqual([dir]);
     expect(report.counters.dirSyncs).toBe(1);
+    expect(Atomics.load(calls, 0)).toBe(1);
     const idle = await pass(store, seen);
     expect(idle.dirsSynced).toEqual([]);
     expect(idle.counters.dirSyncs).toBe(1);
+    expect(Atomics.load(calls, 0)).toBe(1);
   });
 
   it("T-BAR-4: a dead worker rejects older waiters typed, restarts dirty, and replays registrations", async () => {
@@ -206,18 +217,17 @@ describeStore("flusher protocol", () => {
     const dir = join(root, "replayed");
     materialize(dir, "blob");
     const gReg = store.registerExternal(dir);
-    const waiter = store.flushed();
-    store.flusherControl.requestExit(3);
-    // Committed BEFORE the new worker exists, with a pinned reader so no new
-    // backfill can happen: the restarted worker's first pass must still prove
-    // an explicit barrier (R5_AMENDMENTS A5 — a new life starts dirty).
-    commitRows(store, 5);
     const { DatabaseSync } = await import("node:sqlite");
     const pinned = new DatabaseSync(store.paths.database, { readOnly: true });
     pinned.exec("BEGIN");
     pinned.prepare("SELECT count(*) FROM event").get();
     try {
-      const failure = await waiter.catch((error: unknown) => error);
+      const waiter = store.flushed();
+      store.flusherControl.requestExit(3);
+      // This reader predates the commit. A restart has to prove a barrier even
+      // though the checkpoint cannot reach the new frames.
+      commitRows(store, 5);
+      const failure = (await waiter.catch((error: unknown) => error)) as StoreFlushUnavailableError;
       expect(failure).toBeInstanceOf(StoreFlushUnavailableError);
       expect(failure).toMatchObject({
         code: "store_flush_unavailable",
@@ -225,9 +235,9 @@ describeStore("flusher protocol", () => {
         retryable: true,
         generation: gReg + 1,
       });
-      await new Promise<void>((resolve) => {
-        const poll = () => (store.facts().flusher.state === "up" ? resolve() : setTimeout(poll, 5));
-        poll();
+      await vi.waitFor(() => expect(store.facts().flusher.state, "flusher restart").toBe("up"), {
+        interval: 5,
+        timeout: 10000,
       });
       const facts = store.facts().flusher;
       expect(facts.counters.deaths).toBe(1);
@@ -237,46 +247,39 @@ describeStore("flusher protocol", () => {
       const report = await pass(store, seen);
       await later;
       expect(report.dirty).toBe(true);
+      expect(report.checkpoint?.checkpointed).toBeLessThan(report.checkpoint!.log);
       expect(report.barrier).toBe(true);
       expect(report.counters.barriers).toBe(1);
       expect(report.dirsSynced).toEqual([dir]);
       expect(report.g).toBeGreaterThan(gReg + 1);
       expect(store.facts().flusher.pending_registrations).toBe(0);
+
+      // T-BAR-5: both public schemas can express this failure.
+      const startedAt = new Date().toISOString();
+      expect(ModelDispatch.safeParse({ state: "not_started", startedAt, route: null })).toEqual({
+        success: true,
+        data: { state: "not_started", startedAt, route: null },
+      });
+      const readback = { state: "failed", attempted_at: null, detail: failure.code };
+      const receipt = ControlAccountResetResponse.safeParse({
+        id: "account-reset-1",
+        request: { target: { harness: "codex", profile_id: "p" }, offer_id: "offer" },
+        state: "completed",
+        created_at: startedAt,
+        completed_at: startedAt,
+        outcome: "unavailable",
+        detail: failure.code,
+        readback,
+        resources: null,
+      });
+      expect(receipt).toMatchObject({
+        success: true,
+        data: { outcome: "unavailable", detail: "store_flush_unavailable", readback },
+      });
     } finally {
       pinned.exec("COMMIT");
       pinned.close();
     }
-  });
-
-  it("T-BAR-5: the typed refusal maps onto existing DTO values without new enum members", async () => {
-    const store = await openStore({ allowExit: true, manualTick: true });
-    const waiter = store.flushed();
-    store.flusherControl.requestExit(1);
-    const failure = (await waiter.catch((error: unknown) => error)) as StoreFlushUnavailableError;
-    expect(failure.code).toBe("store_flush_unavailable");
-    // Dispatch site: the record stays `not_started` with its attempt stamp and the typed problem.
-    const dispatch = ModelDispatch.parse({
-      state: "not_started",
-      startedAt: new Date().toISOString(),
-      route: null,
-    });
-    expect(dispatch.state).toBe("not_started");
-    const problem = { code: failure.code, status: failure.status, retryable: failure.retryable };
-    expect(problem).toEqual({ code: "store_flush_unavailable", status: 503, retryable: true });
-    // Account-reset site: `completed/unavailable` with the code as detail.
-    const receipt = ControlAccountResetResponse.parse({
-      id: "account-reset-1",
-      request: { target: { harness: "codex", profile_id: "p" }, offer_id: "offer" },
-      state: "completed",
-      created_at: new Date().toISOString(),
-      completed_at: new Date().toISOString(),
-      outcome: "unavailable",
-      detail: failure.code,
-      readback: { state: "failed", attempted_at: null, detail: failure.code },
-      resources: null,
-    });
-    expect(receipt.outcome).toBe("unavailable");
-    expect(receipt.detail).toBe("store_flush_unavailable");
   });
 });
 
@@ -358,17 +361,41 @@ describeStore("a waiting flushed() wakes the flusher", () => {
   });
 
   it("waiters that arrive while a pass runs share the next pass and its barrier", async () => {
-    // Each pass covers every waiter whose command arrived before it started:
-    // hold the worker inside a woken pass, then post three more waiters.
-    const store = await openStore({ intervalMs: 750, passDelayMs: 500 });
+    const gate = counter();
+    Atomics.store(gate, 0, 1);
+    const store = await openStore({ intervalMs: 750, probe: { gate } });
     const seen = reports(store);
-    const held = store.flushed();
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    commitRows(store, 1);
-    await Promise.all([held, store.flushed(), store.flushed(), store.flushed()]);
-    // Four waiters, at most two passes; the last one proved the new commit.
-    expect(seen.length).toBeLessThanOrEqual(2);
-    expect(seen.at(-1)).toMatchObject({ dirty: true, barrier: true });
+    const wait = () => store.flushed().then(() => store.acknowledgedGeneration);
+    const waits = [wait()];
+    const g = store.facts().flusher.generation;
+    try {
+      await vi.waitUntil(() => Atomics.load(gate, 0) === 2 || seen.length > 0, {
+        interval: 5,
+        timeout: 10000,
+      });
+      expect(Atomics.load(gate, 0), "inside the first WAL sync").toBe(2);
+      expect(seen).toEqual([]);
+      commitRows(store, 1);
+      waits.push(wait(), wait(), wait());
+    } finally {
+      Atomics.store(gate, 0, 0);
+      Atomics.notify(gate, 0);
+      await Promise.allSettled(waits);
+    }
+    expect(await Promise.all(waits)).toEqual([g, g + 3, g + 3, g + 3]);
+    expect(seen).toMatchObject([
+      { g, dirty: true, barrier: true, checkpoint: null },
+      {
+        g: g + 3,
+        dirty: true,
+        barrier: true,
+        checkpoint: {
+          busy: expect.any(Number),
+          log: expect.any(Number),
+          checkpointed: expect.any(Number),
+        },
+      },
+    ]);
   });
 
   it("groups followers at the periodic barrier and allows another early pass after an idle period", async () => {

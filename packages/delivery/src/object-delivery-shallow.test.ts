@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GateSpec } from "@claudexor/review";
 import { createPairRevertAnchor, objectStorePath, WorkspaceManager } from "@claudexor/workspace";
 import { revertInPlaceFromAnchor, verifyAndDeliver } from "./index.js";
@@ -27,6 +27,7 @@ const dirs: string[] = [];
 // Each test removes its own repositories: one sweep at the end of the file can
 // outlast the hook timeout on a loaded machine (#376).
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 beforeEach(() => {
@@ -55,7 +56,6 @@ const holds = (args: string[], oid: string) =>
   spawnSync("git", [...args, "cat-file", "-e", oid], { env: ENV }).status === 0;
 const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const read = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : null);
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const CANDIDATE_FILE = "cändidate file.txt";
 const USER_EDIT = "three\nuser ü edit, unsaved\n";
@@ -200,6 +200,8 @@ interface Case {
 async function deliver(c: Case) {
   const w = world(c.shape);
   if (c.dirty === "start") w.userDirty();
+  // Give Git distinct snapshot timestamps without sleeping for the next second.
+  if (c.dirty === "start") vi.stubEnv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z");
   const produced = await produce(w);
   if (c.dirty === "after") w.userDirty();
   if (c.moveHead) {
@@ -207,9 +209,7 @@ async function deliver(c: Case) {
     git(w.target, ["add", "moved.txt"]);
     git(w.target, ["commit", "-qm", "moved"]);
   }
-  // Commit times have one-second resolution: the delivery's own snapshot of an
-  // unchanged dirty tree is then a different commit from the envelope's base.
-  if (c.dirty === "start") await sleep(1100);
+  if (c.dirty === "start") vi.stubEnv("GIT_COMMITTER_DATE", "2001-01-01T00:00:01Z");
   const userFiles = c.dirty
     ? { "value.txt": USER_EDIT, "new ü.txt": "user untracked\n" }
     : { "value.txt": "three\n", "new ü.txt": null };
@@ -271,6 +271,7 @@ describe("verifyAndDeliver onto a shallow clone (#501)", { timeout: 120_000 }, (
   it("dirty before the run began: a later snapshot of the same tree delivers too", async () => {
     const { w, produced, before, delivered } = await deliver({ shape: "shallow", dirty: "start" });
     expect(delivered.targetPreimageSha).not.toBe(produced.baseSha);
+    expect(delivered.deliveryPair?.pre_tree).toBe(produced.delivery.result.base_tree);
     expect(delivered.finalVerify).toMatchObject({ applied_cleanly: true, gates_passed: true });
     expect(delivered.applied).toBe(true);
     expect(read(join(w.target, CANDIDATE_FILE))).toBe("candidate file\n");
@@ -321,7 +322,15 @@ describe("verifyAndDeliver onto a shallow clone (#501)", { timeout: 120_000 }, (
       dirty: "after",
       failingGate: true,
     });
-    expect(delivered.finalVerify).toMatchObject({ applied_cleanly: true, gates_passed: false });
+    expect(delivered.finalVerify).toMatchObject({
+      attempted: true,
+      applied_cleanly: true,
+      gates_passed: false,
+      gates: [
+        { id: "verify-tree", status: "passed" },
+        { id: "fails", status: "failed" },
+      ],
+    });
     expect(delivered).toMatchObject({ applied: false, refused: true, treeMutated: false });
     expect(read(join(w.target, "stable.txt"))).toBe("stable\n");
     expect(existsSync(join(w.target, CANDIDATE_FILE))).toBe(false);

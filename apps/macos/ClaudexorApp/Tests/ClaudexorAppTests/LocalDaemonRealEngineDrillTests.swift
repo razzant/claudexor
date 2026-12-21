@@ -261,8 +261,8 @@ private final class RealEngineDrill: @unchecked Sendable {
         return json["floor"] as? String
     }
 
-    /// Store files with their sizes and digests, for a before and after.
-    func storeFiles() -> [String: String] {
+    /// Store files and digests before and after the operator stop.
+    func storeFiles() throws -> [String: String] {
         guard let walker = FileManager.default.enumerator(at: daemonDir, includingPropertiesForKeys: nil) else { return [:] }
         var found: [String: String] = [:]
         for case let url as URL in walker {
@@ -270,7 +270,11 @@ private final class RealEngineDrill: @unchecked Sendable {
             guard name.hasPrefix("engine.sqlite") || name.hasPrefix("journal/"),
                   (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
             else { continue }
-            found[name] = run("/usr/bin/shasum", ["-a", "256", url.path]).out.split(separator: " ").first.map(String.init)
+            let sum = run("/usr/bin/shasum", ["-a", "256", url.path])
+            try #require(sum.status == 0)
+            let digest = try #require(sum.out.split(separator: " ").first)
+            try #require(digest.count == 64 && digest.allSatisfy(\.isHexDigit))
+            found[name] = String(digest)
         }
         return found
     }
@@ -683,7 +687,7 @@ private struct RecordingDaemonControl: RuntimeDaemonControl {
         #expect(kill(owner, 0) == 0)
         #expect(drill.leaseOwnerPid() == owner)
 
-        let before = drill.storeFiles()
+        let before = try drill.storeFiles()
         drill.say("store files before the named stop: \(before.sorted { $0.key < $1.key })")
         // Only what the notice carries: a shell with none of this drill's engine variables.
         let stop = drill.run(
@@ -694,10 +698,12 @@ private struct RecordingDaemonControl: RuntimeDaemonControl {
         #expect(drill.awaitEngineGone())
         #expect(kill(owner, 0) != 0)
 
-        let after = drill.storeFiles()
+        let after = try drill.storeFiles()
         drill.say("store files after the named stop: \(after.sorted { $0.key < $1.key })")
         #expect(Set(before.keys).isSubset(of: Set(after.keys)))
-        #expect(after["engine.sqlite"] == before["engine.sqlite"])
+        let original = try #require(before["engine.sqlite"])
+        let retained = try #require(after["engine.sqlite"])
+        #expect(retained == original)
         #expect(drill.sqlite("PRAGMA user_version") != schema)
 
         // The fixture's schema number restored, the same engine reads the same data.

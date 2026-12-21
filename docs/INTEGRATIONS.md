@@ -28,11 +28,14 @@ Browser navigation or rendered app behavior.
 ## Caller-Owned Model Operations
 
 Callers that own their conversation and tools use the authenticated model
-operation API. Codex supplies raw-model inference. Other harnesses expose Agent
-capabilities. The catalog and generated schemas define upload purpose, account
-metadata, request and result shapes, status, cancellation and ACK. Discover
-`typedRefusals` on the create operation before requesting
-[typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals).
+operation API. Codex supplies raw-model inference. Claude Code is an optional
+second source that an operator turns on explicitly (see
+[Claude Code model source](#claude-code-model-source)); other harnesses expose
+Agent capabilities. The catalog and generated schemas define upload purpose,
+account metadata, request and result shapes, status, cancellation and ACK.
+Discover `typedRefusals` on the create operation before requesting
+[typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals). Only the
+caller executes proposed functions.
 
 Keep the operation id to recover an unacknowledged reply within 30 days of
 readiness, or a settled receipt within 24 hours of acknowledgement or expiry.
@@ -76,9 +79,9 @@ generate and edit on one managed account, made before the SQL store; the
 
 Selected-account discovery can negotiate `includeAdmission=true` with an exact
 `requestedModel`. Its `admission` reports the source's inventory-absence policy
-after account admission: Codex permits an explicit model absent from a successful
-catalog. Keep unknown model metadata unknown, and keep acquisition failures
-distinct. The response adds declared client-version facts; without the opt-in,
+after account admission: Codex and Claude Code permit an explicit model absent
+from a successful catalog. Keep unknown model metadata unknown, and keep
+acquisition failures distinct. The response adds declared client-version facts; without the opt-in,
 the legacy envelope remains unchanged. This is permission to attempt, not evidence
 that a generation completed or that an older uncertain request can be replayed.
 For credit-aware catalog selection, negotiate the optional `creditClient`
@@ -184,6 +187,98 @@ adapter-sourced submission evidence and unconfirmed model support. Ultra cannot
 be mapped without a known generation ladder and returns an unsupported-option
 refusal; an account's unrelated model ladder is not a substitute.
 
+### Claude Code model source
+
+For your own local use, set `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on` in your daemon's
+environment and restart it. This enables `claude` for **all authenticated clients
+of that daemon**, including any connected through a tunnel. Keep the daemon and
+its token private. Without this opt-in `GET /v2/model-sources` omits `claude`
+and requests for it return `model_source_unavailable`.
+
+Check that your account and deployment are authorized before enabling this.
+Anthropic's
+[credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+distinguish individual use from routing requests for other users, and its
+[Agent SDK terms](https://code.claude.com/docs/en/agent-sdk/overview#get-started)
+require prior approval to offer claude.ai login or rate limits in another
+product. Claudexor provides no such approval. Do not offer access to others.
+
+The source admits only a managed claude.ai sign-in held by a Claudexor profile.
+Create it in a terminal with `claudexor auth login claude` for the default
+profile, or with `claudexor profiles add claude <profile-id>` followed by
+`claudexor profiles login claude <profile-id>` for another account. The CLI's
+ordinary home login and API-key or OAuth-token profiles are not eligible.
+Each step launches the user's unmodified `claude` once for inference, without
+its tools, settings sources or session persistence. Only that CLI may
+retry, continue an interrupted reply or correct structured output inside the
+launch ([INV-014](../CLAUDEXOR_BIBLE.md)); the
+[mechanism](ARCHITECTURE.md#caller-owned-model-operations) is in the
+architecture reference. For a caller this means:
+
+- Allow for startup latency. A healthy step can first run three `auth status`
+  checks (account admission, catalog and dispatch) and a prompt-free picker
+  read. Cold preparation may also query `--help` and `--version` with provider
+  keys and selectors removed. Only the inference launch receives the conversation.
+- Repeated requests can consume extra quota. `usage` gives the CLI's top-level
+  counters. They can omit auxiliary calls that contribute to `total_cost_usd`.
+  A helper in `modelUsage` does not identify the answering model. On a visible
+  repeat, `cost.provenance` describes the
+  reported responses, retries and continuations and, when known, the last
+  response's input. Billing stays `unknown`; `valuationUsd` is an estimate only
+  when every reported model gives a list-price basis, otherwise null.
+- A text reply that the CLI cut and then resumed returns `incomplete` with no
+  message, because the stream does not show whether the next response continued
+  or restarted it, and the quota may already be spent. Any other doubtful stream
+  is withheld the same way. Creating another operation to try again is your
+  decision.
+- Functions travel as text. A structured reply is accepted only from the CLI's
+  native structured-output carrier, which enforces one fixed top-level shape.
+  The engine also checks declared function names, object arguments and required
+  properties, so validate arguments against your own schema before executing a
+  call. A function with `strict: true` is refused as `unsupported_parameter`
+  while functions are offered (`toolChoice: "none"` omits them).
+- Send images inline as base64 data URLs (PNG, JPEG, GIF or WebP, at most 5 MiB
+  each and 20 per conversation, `detail` omitted or `auto`). PDFs, other files
+  and remote URLs are refused as `unsupported_input` before dispatch and never
+  stripped. `maxOutputTokens`, `temperature`, `serviceTier` and
+  `processingPreference` are refused as `unsupported_parameter`; `cacheKey` is
+  accepted and not applied (Codex submits it). `reasoningEffort` resolves against
+  the installed CLI's `--effort` list.
+- A historical `messages[].nativeContinuation`, such as a Codex turn's, is refused
+  as `invalid_continuation` before dispatch: this source cannot replay it, and
+  sending only the turn's text would change the input. Resend the turn without the
+  field for stateless replay. The request's own `nativeContinuation` is accepted
+  and ignored; the result carries null when the request carried the field.
+- The CLI places the prompt-cache breakpoints. On stock CLI 2.1.353 against a
+  loopback provider the two system-prompt breakpoints stayed stable across
+  launches and the history breakpoint moved as the conversation grew, so budget
+  for resending the whole history at every step. Real cache hits and
+  subscription usage have not been measured.
+- Three views list Claude models and answer different questions. A selected-account
+  read of the `claude` source catalog captures the CLI picker afresh (identical
+  reads in flight share one capture) and shows its live rows only, with
+  `provenance: "claude_cli_initialize"` and `observedAt` set to the capture's
+  start. The source's `view=accounts` instead shows each account's retained display
+  observation, failures included: the first read acquires it and later reads reuse
+  it with its original `observedAt` until an observed credential change, an
+  explicit Accounts refresh or a restart discards it. Check `observedAt`; only the
+  selected-account read is current, and it is the one a model operation selects
+  on. A row shows that the picker lists the model for that login, not
+  entitlement; context window, output limit and input modalities stay unknown, and
+  an explicit model the picker omits is still attempted. The Agent catalog
+  (`GET /v2/harnesses/:id/models`, id `claude`) adds frozen hint rows and caches
+  for an hour, and its account view keeps retained observations. Use the Agent
+  views to choose Agent models and the source views to decide what a model
+  operation can run.
+- A rejected window can return `subscription_window_exhausted`, with `resetsAt`
+  when reported and `quotaScope` for a model-specific window. An Opus window
+  also applies to `default` when the picker resolves it to Opus. A refusal of
+  the whole subscription, including an organization disabling access, applies
+  to every model on that login.
+- With `captureFailureEvidence`, a failed or incomplete step returns the
+  launch's stdout (stream-json frames, including a reply the engine withheld)
+  as private `failureEvidence`. Treat it as conversation data.
+
 ## Embedded Engine Runtime
 
 An embedding host reuses `claudexor-runtime-<version>.tar.gz`, the same closure
@@ -273,6 +368,22 @@ reason, and the installed build is selected and started (#667). OpenCode's
 second line and unattended Windows installation (#668) remain unsupported.
 OpenCode commands and conversion replacements stay on 1.x; an Update that leaves
 another major selected returns `program_unsupported_major` with its change kept.
+On macOS and Linux, Install, conversion, and Update or an exact version of
+`~/.opencode/bin/opencode` run the vendor's 1.x installer pinned to one commit,
+and a repeat Install that finds another major selected returns
+`program_unsupported_major` too. There a selected 2.x or a copy at that path that
+does not answer is offered only an exact 1.x, a 2.x elsewhere gets no plain
+Update, another `.opencode/bin` or `.local/bin` copy gets no Update or exact
+version, and a link or other file at that path blocks Install. An install or
+update through this script that leaves the wrong file or exact version selected, or a
+plain Update that installs a known older version at that path, returns
+`program_verification_failed` with the observed effect. Before hiding the npm
+package, a missing version or target mismatch with its launchers masked returns
+`conversion_verification_failed`. A selection change immediately after hiding
+the package triggers a restore attempt and `maintenance_failed`. If the installer
+also fails, its exit remains the problem and the conversion reason is recorded
+as a limitation. If Update is unavailable after an interruption, run
+`claudexor harness install opencode --yes` to attempt recovery.
 Copilot's Windows MSI
 folder is declared for runs, probes and inventory, so it is found without
 restarting the engine. Copilot Update can return GitHub's unauthenticated
@@ -368,13 +479,18 @@ never proves that no process ran. The run summary projects them as `routeControl
 [route controls receipt](ARCHITECTURE.md#route-controls-receipt).
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
-The default wire shape remains readable by 6.2.0 clients. Send
-`X-Claudexor-Failure-Codes: 1` to read post-6.6.4 `failure.code` and
-`failure.requestRefusal` values (such as `delivery_unknown`, `provider_refused`
-and `process_argument_too_large`), and the corresponding `topFailures[].code`
-in route health. Without it such a failure keeps its category, message and next
-actions, with `code: null` and no `requestRefusal`, which 6.6.4 readers decode. External MCP clients
-can request the enriched structured result with `includeRouteReceipt: true` on
+The default wire shape remains readable by 6.2.0 clients.
+`X-Claudexor-Failure-Codes: 1` retains the earlier opt-in vocabulary
+(`delivery_unknown`, `provider_refused`, and `process_argument_too_large`).
+`X-Claudexor-Failure-Codes: 2` adds `claude_native_resume_journal_unavailable`.
+With version `1` or no header, this new failure keeps its category, message,
+and next actions, with `failure.code: null`. Likewise, `topFailures[].code`
+in route health is `null` for codes outside the reader's vocabulary. With no
+header, the three earlier opt-in codes also become `null` and their
+`failure.requestRefusal` values are omitted. Update the daemon alongside the CLI:
+an older daemon treats the CLI's version `2` header as absent and returns
+`code: null` for the three earlier opt-in codes. External MCP clients can request
+the enriched structured result with `includeRouteReceipt: true` on
 `claudexor_run_result`; the ordinary tools can display it as text. MCP keeps
 this legacy failure projection independently of the route opt-in.
 
@@ -626,8 +742,9 @@ If `runControlKeys` from `GET /v2/agent-capabilities` includes `strictModel`,
 use `strictModel: true` on a run or thread turn with one explicit harness and
 model to prohibit engine substitutions. Do not retry without it when required.
 If it also lists `reasoningMode` and the harness's `reasoningModes` lists
-`persistent`, such a strict Codex run may send `reasoningMode: "persistent"`
-(without `effort`/`efforts`); it runs exactly or fails before any task is sent.
+`persistent`, a strict Codex run may request `reasoningMode: "persistent"`
+on `POST /v2/runs` only, without `effort` or `efforts`. A thread turn rejects
+this field. If the mode cannot be confirmed, no task is sent.
 
 ## Daemon And Control API
 
@@ -3319,7 +3436,35 @@ the Q00 MIT notice is retained in `packages/harness-acp/NOTICE`.
 **Claude Code** — wire: `claude -p … --output-format stream-json --verbose`
 (one-shot prompt uses `--input-format text` and stdin; interactive runs keep
 `stream-json` stdin with their `initialize` handshake). System additions use
-`--append-system-prompt-file`, preserving their role without argv payloads.
+`--append-system-prompt-file`, preserving their role without argv payloads. If
+the CLI advertises `--allow-account-switch`, Claudexor can pass it for its own
+move between enabled Claude subscriptions of one pool. Later native resumes on
+the holder need a sole transcript with the verified accepted prefix and
+confirmed termination of recorded earlier holder writers. When consent would
+otherwise be passed, multiple transcripts or unconfirmed writers keep ordinary
+native resume and omit consent with `claude_session_transcript_ambiguous` or
+`claude_move_holder_writer_unconfirmed`, respectively. API keys,
+environment-only accounts and sessions moved before this feature have no such
+grant. A caller-pinned cross-account move and Plan thread resumes omit the flag.
+Those resumes may stop when the CLI requires account-switch consent. Claude
+Code 2.1.283 or newer supplies the prompt UUID list used to verify an engine
+move when the resumed turn finishes with text only; an older CLI without that
+list and without observed tool or thinking activity leaves the source holder
+in place.
+On macOS and Windows, native recovery after an unproved moved-session launch can
+remain unavailable indefinitely; use the retained evidence packet while custody is open.
+Continue to another profile uses an evidence packet if a predecessor's writer
+evidence or the accepted transcript prefix cannot be verified, as described in
+[continuation custody](ARCHITECTURE.md#claude-moved-session-custody).
+To omit the flag for all runs, set
+`harnesses.claude.allow_account_switch: false` in `config.yaml` (absent = on).
+This does not disable moves or change the user's `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`.
+Keep accounts that must not share history out of the same rotation set. Remove
+the key before downgrading to an older version.
+Read raw `events.jsonl` or `--json-stream`: the `harness.event` status has
+`payload.account_switch_consent: passed` after launch, and Agent and Ask repeat the
+fact on the outer `run.continuity` payload. The strict continuity receipt and
+the structured Control API and MCP continuity summaries omit this field.
 Events: `system/init` → `started` (carries `native_session_id` for
 `--resume`); `system/api_retry` → typed `status` (kind `api_retry`, typed
 `rate_limit`/`transient` enrichment); `assistant` content blocks → `message` /
@@ -3337,6 +3482,9 @@ run failure. Deltas: only MAIN-conversation `content_block_delta`/`text_delta`
 frames surface (flagged `delta`); subagent frames (`parent_tool_use_id`) and
 block/lifecycle frames never do. A complete message follows only a block the
 CLI completes: a stream cut short leaves its fragments without one.
+On the ordinary unpinned `fail` / `ask` path, a typed rate-limit observation
+can itself populate transient telemetry. A transient-exhaustion report on that
+path can therefore describe a quota refusal without a preceding transport failure.
 Speech identity: the parser keys only observed main-conversation lifecycles.
 Each `message_start` … `message_stop` is one response incarnation, and each
 text block in it (`content_block_start` … `content_block_stop`) gets one opaque
@@ -3498,13 +3646,14 @@ under `evidence_policy: stream_only`. Pin: `fixtures/rollout/recorded-*.jsonl`
 (session-rollout records, not stream captures). The one native code the
 adapter translates is the typed usage refusal (`usage_limit_exceeded` here,
 `usageLimitExceeded` on a failed app-server turn or a non-retrying `error`
-frame): it adds a typed `rate_limit` with `reopening: "unknown"` and no reset to
-the same event, once per try, never from the message words. Only root-thread
-frames of the current root turn count, whether they arrive before or after a
-`systemError` settles the run; a sub-agent's refusal never limits the root.
-When the rollout yields no record, the root turn's own wire record
-(`codexErrorInfo` and its words) stays as `vendor_failure` with
-`source: "codex_app_server"`; a readable rollout record replaces it.
+frame): at completion, it adds a typed `rate_limit` with `reopening: "unknown"`
+and no reset once per try, never from the message words. Only the identified
+failed root turn counts, including its errors drained after `systemError`.
+A matching rollout record replaces the wire's `vendor_failure` (`codexErrorInfo`
+and its words, `source: "codex_app_server"`), except that typed records outrank
+words and a typed non-quota failure takes precedence over a conflicting limit.
+If the records disagree on quota, no limit is reported. A legacy `exec` rollout
+without a proven turn ID supplies diagnostics only.
 
 The Codex adapter uses `rollout-file.ts` for observed model, rollout quota, vendor
 failure, continuity locate and move, and retention's `readCodexRolloutHead`. `X.jsonl` and
@@ -4260,9 +4409,11 @@ subscription sessions are always preferred.
 | `CLAUDEXOR_CODEX_API_KEY` / `CLAUDEXOR_ANTHROPIC_API_KEY` / `CLAUDEXOR_CURSOR_API_KEY` | adapters | Claudexor-scoped API-key overrides (take precedence over provider env names). |
 | `CLAUDEXOR_CODEX_MODEL` | codex adapter | Default model override for the codex route. |
 | `CLAUDEXOR_CODEX_REQUEST_COMPRESSION` | codex model adapter | `off` (also `0`, `false`, `no`; any case) sends the caller-owned model request body as plain JSON; unset or any other value keeps it zstd-compressed (`Content-Encoding: zstd`). An operator's switch for a provider or an intermediary that stops accepting compressed requests. The daemon reads its own environment at each model call, so set it where the daemon is launched: it takes effect when the daemon is restarted with it. |
+| `CLAUDEXOR_CLAUDE_MODEL_SOURCE` | CLI model services | `on` (also `1`, `true`, `yes`; any case) adds Claude Code to the caller-owned model sources; unset or any other value keeps Codex as the only one. Read when the daemon composes its services, so set it where the daemon is launched and restart it. Behavior, limits and sign-in commands: [Claude Code model source](#claude-code-model-source). |
 | `CLAUDEXOR_CODEX_NATIVE_HOME` / `CLAUDEXOR_CLAUDE_NATIVE_DIR` | adapters | Explicit Claudexor-owned Codex profile or Claude native config directory overrides. |
 | `CLAUDEXOR_FAKE_NATIVE_STORE` | fake harness | Test fixture store where `fake-session` writes its own session files; absent means none are written. |
 | `CLAUDEXOR_PROFILE_LOCATOR` | engine → adapter `continuity` (internal, never a child env) | The registry `isolation_locator` of the credential profile whose store holds (or will hold) a native session, named by the engine on the EnvMap it hands to the adapter's `continuity.locate` / `continuity.move`; the adapter maps it onto its own vendor store variable. Users never set it. |
+| `CLAUDEXOR_CONTINUITY_PROFILE_KIND` / `CLAUDEXOR_CONTINUITY_HELD_FILE` | engine → adapter `continuity` (internal, never a child env) | The holder's registered credential kind and, when known, its exact saved transcript path. Claude uses these to locate the preceding OAuth session instead of guessing its store from the next lane's environment. |
 | `CLAUDEXOR_RUN_SCOPE_<id>` | orchestrator / daemon (internal child env) | The run's process-scope marker (`CLAUDEXOR_RUN_SCOPE_<32 hex>=1`), minted before the first launch and carried into every harness child and preparation Git child of the run (it survives `clean` inheritance, which also forwards an enclosing host's markers of the same grammar). A daemon outlives any run, so the CLI launcher sheds an inherited run marker, and a host that starts `claudexord` itself must too: otherwise the daemon's recorded groups and descendants attach to the inherited marker and only the environment census reaches its runs' processes. At the run's terminal and at the next daemon start after a crash, every live process still carrying it — plus the groups and descendants the daemon recorded — is ended by measured identity before the run's terminal is published, and the outcome is disclosed in `final/process_scope.yaml` (best-effort evidence: when that write fails the verdict is still published and the run has no record) (on macOS the census reads the environments only of processes no older than the scope, selected by `ps` elapsed time so that both sides come from the same clock at the same moment; a process older than the run cannot carry its marker; a backward wall-clock step of more than a minute during the run can hide a marker-only member) (INV-144; `completeness` is `complete` only on Linux when the census read every same-uid environment, `not_provable` on macOS and Windows or after an unreadable or deadline-bound census). `GET /v2/runs/:id` always carries `summary.processScope`: the compact record once the run is terminal and the record is readable and valid, otherwise an explicit `null` that means unknown, never clean (the run is still live, the record is absent — a run that predates it or whose write failed — or it is unreadable or invalid); engines that predate the field omit the key, which is equally unknown, and the generated JSON Schema lists the property as optional (it declares a default of `null`) although this engine always sends it. The list projection (`GET /v2/runs`) always leaves `processScope` null — read the detail. `summary.processScopeLater` is the latest later, separately bounded settlement attempt the live owning daemon made after the terminal (`final/process_scope_later.yaml`, beside the unchanged terminal record; null when none ran or it is unreadable: unknown, never clean). The index is written compactly; a row the engine cannot parse stays in `entries` verbatim and unknown. A host that must act while the daemon is dead may read `daemon/run-scopes.json` (`{ "schema_version": 1, "entries": [ ... ] }`; per entry `run_id` (`thread-preparation:<job id>` for a thread turn's worktree preparation, which has no run), `marker`, `state` (`open` \| `unresolved`), `opened_at` (ISO time: the floor the daemon uses while no lstart birth exists), `scope_start` (lstart text or null), `root_groups[{pgid, leader_pid, leader_birth \| null, leader_identity?}]` — `leader_identity` is the daemon's opaque kernel birth token, comparable only by the daemon's own identity helper; the rows are the bases in force, not a history: a group proven empty when its leader closed by itself leaves them — and `captured[{pid, pgid, birth}]`, where a group id is a basis only above 1 and `pgid: -1` marks a row whose group was proven empty (it still counts by pid and birth; among one pid's rows it never follows a row with a basis, so the last row of a pid is its live generation's); births in the C-locale `ps -o lstart=` spelling. A host without the identity helper, when `leader_birth` is null: a live process with `pid == pgid` cannot be verified as the recorded leader, so skip that group; when no process with `pid == pgid` is alive, the group's remaining members born at or after the floor belong to the scope, because the kernel never hands out a pid that is still a live process-group id) and end recorded members by measured identity. Users never set it. |
 | `CLAUDEXOR_MAINTENANCE_PROTOCOL` | CLI (internal child env) | Enables durable before-mutation acknowledgments between the maintenance service and its custodied CLI child. Users never set it. |
 | `CLAUDEXOR_MAINTENANCE_EVIDENCE` | CLI (internal protocol marker, not an environment variable) | Prefix on stderr evidence frames acknowledged by the parent before the child may mutate the installation. |

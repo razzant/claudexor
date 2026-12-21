@@ -17,7 +17,7 @@ import {
   DurableJournal,
   journalPartitionDirectory,
 } from "./test-support/fixtures/legacy/journal/index.js";
-import { runLegacyImport } from "./importer.js";
+import { runLegacyImport, type LegacyImportReceipt } from "./importer.js";
 import { ImportContext } from "./import-context.js";
 
 const calls = vi.hoisted(() => ({
@@ -26,6 +26,7 @@ const calls = vi.hoisted(() => ({
   opened: 0,
   forceWal: false,
   pragmas: [] as string[],
+  receiptModes: [] as number[],
 }));
 vi.mock("node:sqlite", async (original) => {
   const actual = await original<typeof import("node:sqlite")>();
@@ -41,6 +42,8 @@ vi.mock("node:sqlite", async (original) => {
       }
       override exec(sql: string) {
         calls.pragmas.push(sql);
+        if (sql === "COMMIT" && this.prepare("SELECT 1 FROM meta WHERE key='migration'").get())
+          calls.receiptModes.push(Number(this.prepare("PRAGMA synchronous").get()!["synchronous"]));
         return super.exec(sql);
       }
       override close() {
@@ -69,6 +72,7 @@ beforeEach(() => {
   calls.peak = 0;
   calls.opened = 0;
   calls.pragmas = [];
+  calls.receiptModes = [];
 });
 afterEach(() => {
   calls.forceWal = false;
@@ -110,6 +114,17 @@ function fixture() {
   };
 }
 
+function expectPartitions(receipt: LegacyImportReceipt, reused: boolean) {
+  expect(
+    receipt.partitions
+      .map(({ name, reused }) => ({ name, reused }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  ).toEqual([
+    { name: "global", reused },
+    { name: "project:p", reused },
+  ]);
+}
+
 describe("import connection and publication boundary", () => {
   it("a marker-write failure rolls back the entire partition and a later retry succeeds", async () => {
     const f = fixture();
@@ -144,7 +159,7 @@ describe("import connection and publication boundary", () => {
     } finally {
       db.close();
     }
-    expect((await runLegacyImport(f.options)).partitions.every((row) => !row.reused)).toBe(true);
+    expectPartitions(await runLegacyImport(f.options), false);
   });
   it("uses one writer for integrity, resume, verification, NORMAL receipt and close", async () => {
     const f = fixture();
@@ -152,9 +167,10 @@ describe("import connection and publication boundary", () => {
       second = await runLegacyImport(f.options);
     expect(calls.peak).toBe(1);
     expect(calls.opened).toBe(2);
-    expect(second.partitions.every((partition) => partition.reused)).toBe(true);
+    expectPartitions(first, false);
+    expectPartitions(second, true);
     expect(second.externalDirectories).toContain(join(f.options.resourceStoreDir, "blobs"));
-    expect(calls.pragmas).toContain("PRAGMA synchronous=NORMAL");
+    expect(calls.receiptModes).toEqual([1, 1]); // NORMAL at both receipt commits
     expect(calls.pragmas.some((sql) => sql.includes("wal_checkpoint(TRUNCATE)"))).toBe(true);
     expect(existsSync(f.options.databasePath + "-wal")).toBe(false);
     expect(first.partitions.map((row) => row.pid)).toEqual(second.partitions.map((row) => row.pid));
@@ -176,7 +192,7 @@ describe("import connection and publication boundary", () => {
     expect(calls.opened).toBe(2);
     expect(complete).toBe(false);
     calls.forceWal = false;
-    expect((await runLegacyImport(f.options)).partitions.every((row) => row.reused)).toBe(true);
+    expectPartitions(await runLegacyImport(f.options), true);
   });
 
   it("rebuilds a corrupt temp file while retaining the source and rejects a serving filename", async () => {
@@ -210,7 +226,7 @@ describe("import connection and publication boundary", () => {
     if (process.platform === "win32") expect(child.status, child.stderr).toBe(1);
     else expect(child.signal, child.stderr).toBe("SIGKILL");
     const receipt = await runLegacyImport(f.options);
-    expect(receipt.partitions.every((row) => row.reused)).toBe(true);
+    expectPartitions(receipt, true);
     expect(receipt.externalDirectories).toContain(join(f.options.resourceStoreDir, "blobs"));
     const db = new DatabaseSync(f.options.databasePath, { readOnly: true });
     try {

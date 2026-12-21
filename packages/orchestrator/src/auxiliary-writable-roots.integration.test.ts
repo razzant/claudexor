@@ -46,8 +46,10 @@ async function fixture(): Promise<{ repoRoot: string; cache: string; cacheLink: 
   return { repoRoot, cache, cacheLink };
 }
 
+type Dispatch = HarnessRunSpec & { adapterId: string };
+
 /** A routable (non-fake-kind) lane over the deterministic fake implementer. */
-function lane(id: string, capable: boolean, specs: HarnessRunSpec[]): HarnessAdapter {
+function lane(id: string, capable: boolean, specs: Dispatch[]): HarnessAdapter {
   const base = createFakeHarness("fake-implement");
   return {
     ...base,
@@ -71,13 +73,13 @@ function lane(id: string, capable: boolean, specs: HarnessRunSpec[]): HarnessAda
       return { ...(await base.doctor(spec)), harness_id: id };
     },
     async *run(spec) {
-      specs.push(spec);
+      specs.push({ ...spec, adapterId: id });
       yield* base.run(spec);
     },
   };
 }
 
-function orchestrator(specs: HarnessRunSpec[]): Orchestrator {
+function orchestrator(specs: Dispatch[]): Orchestrator {
   const registry = new Map(
     [lane("aux-capable", true, specs), lane("aux-plain", false, specs)].map((a) => [a.id, a]),
   );
@@ -97,7 +99,7 @@ const agent = (repoRoot: string, extra: Partial<RunInput> = {}): RunInput => ({
 describe("auxiliary writable roots through a run", () => {
   it("routes Auto only to capable lanes and records the canonical grant", async () => {
     const { repoRoot, cache, cacheLink } = await fixture();
-    const specs: HarnessRunSpec[] = [];
+    const specs: Dispatch[] = [];
     const events: RunEvent[] = [];
     const result = await orchestrator(specs).run(
       agent(repoRoot, {
@@ -106,9 +108,9 @@ describe("auxiliary writable roots through a run", () => {
       }),
     );
     expect(result.lifecycle).toBe("succeeded");
-    expect(specs.map((spec) => [spec.access, spec.auxiliary_writable_roots])).toEqual([
-      ["workspace_write", [cache]],
-    ]);
+    expect(
+      specs.map((spec) => [spec.adapterId, spec.access, spec.auxiliary_writable_roots]),
+    ).toEqual([["aux-capable", "workspace_write", [cache]]]);
     expect(specs[0]!.prompt).toContain(
       `writable service directories outside the execution workspace`,
     );
@@ -130,7 +132,7 @@ describe("auxiliary writable roots through a run", () => {
 
   it("refuses an explicit lane that cannot apply the grant before it spawns", async () => {
     const { repoRoot, cache } = await fixture();
-    const specs: HarnessRunSpec[] = [];
+    const specs: Dispatch[] = [];
     const result = await orchestrator(specs).run(
       agent(repoRoot, { harnesses: ["aux-plain"], auxiliaryWritableRoots: [cache] }),
     );
@@ -143,16 +145,17 @@ describe("auxiliary writable roots through a run", () => {
     ).toMatchObject({ code: "auxiliary_writable_roots_unsupported" });
   });
 
-  it.each([
-    ["omitted", {}],
-    ["explicit []", { auxiliaryWritableRoots: [] }],
-  ])("keeps %s byte-for-byte legacy on every lane, capable or not", async (_name, extra) => {
+  it.each<[string, string, Partial<RunInput>]>([
+    ["aux-plain", "omitted", {}],
+    ["aux-plain", "explicit []", { auxiliaryWritableRoots: [] }],
+    ["aux-capable", "omitted", {}],
+    ["aux-capable", "explicit []", { auxiliaryWritableRoots: [] }],
+  ])("%s receives no grant or extra notice for %s", async (id, _name, extra) => {
     const { repoRoot } = await fixture();
-    const specs: HarnessRunSpec[] = [];
-    const result = await orchestrator(specs).run(
-      agent(repoRoot, { harnesses: ["aux-plain"], ...extra }),
-    );
+    const specs: Dispatch[] = [];
+    const result = await orchestrator(specs).run(agent(repoRoot, { harnesses: [id], ...extra }));
     expect(result.lifecycle).toBe("succeeded");
+    expect(specs.map((spec) => spec.adapterId)).toEqual([id]);
     expect(specs[0]!.auxiliary_writable_roots).toEqual([]);
     expect(specs[0]!.prompt).not.toContain("writable service directories");
     const contract = TaskContract.parse(
@@ -169,7 +172,7 @@ describe("auxiliary writable roots through a run", () => {
     [{ mode: "ask" as const, n: undefined }, "auxiliary_writable_roots_access_conflict"],
   ])("refuses %o before any lane spawns", async (extra, code) => {
     const { repoRoot, cache } = await fixture();
-    const specs: HarnessRunSpec[] = [];
+    const specs: Dispatch[] = [];
     await expect(
       orchestrator(specs).run(agent(repoRoot, { ...extra, auxiliaryWritableRoots: [cache] })),
     ).rejects.toMatchObject({ code, status: 400 });
@@ -183,7 +186,7 @@ describe("auxiliary writable roots through a run", () => {
       const executionRoot = kind === "live-project" ? repoRoot : join(repoRoot, "..", "work");
       const scratch = join(executionRoot, "scratch");
       mkdirSync(scratch, { recursive: true });
-      const specs: HarnessRunSpec[] = [];
+      const specs: Dispatch[] = [];
       await expect(
         orchestrator(specs).run(
           agent(repoRoot, {
@@ -210,7 +213,7 @@ describe("auxiliary writable roots through a run", () => {
 
   it("refuses a missing or project-reaching directory at the engine boundary", async () => {
     const { repoRoot } = await fixture();
-    const specs: HarnessRunSpec[] = [];
+    const specs: Dispatch[] = [];
     await expect(
       orchestrator(specs).run(
         agent(repoRoot, { auxiliaryWritableRoots: [join(repoRoot, "..", "absent")] }),

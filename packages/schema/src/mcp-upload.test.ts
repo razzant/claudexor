@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { ControlUploadImport, ControlUploadImportRequest } from "./attachment.js";
+import {
+  ControlUploadCreateRequest,
+  ControlUploadImport,
+  ControlUploadImportRequest,
+} from "./attachment.js";
 import {
   McpStoreIdentityInput,
   McpUploadCreateInput,
@@ -10,6 +14,10 @@ import {
 
 describe("attachment ingress inputs", () => {
   const request = { kind: "file", mime: "text/plain", name: "note.txt", sizeBytes: 4 };
+  it("the HTTP upload schema accepts the attachment request and rejects unknown fields", () => {
+    expect(ControlUploadCreateRequest.parse(request)).toMatchObject(request);
+    expect(() => ControlUploadCreateRequest.parse({ ...request, extra: true })).toThrow();
+  });
   it("requires caller-owned stage keys and rejects model purpose", () => {
     expect(McpUploadCreateInput.parse({ request, idempotencyKey: "create-key" }).request).toEqual(
       request,
@@ -38,6 +46,7 @@ describe("attachment ingress inputs", () => {
       path: "/host/note.txt",
     });
     expect(McpUploadImportLocalInput.safeParse({ path: "/host/note.txt" }).success).toBe(false);
+    expect(McpUploadImportLocalInput.safeParse({ uploadId: "u" }).success).toBe(false);
     expect(
       McpUploadImportLocalInput.safeParse({ uploadId: "u", path: "/host/note.txt", base64: "abc" })
         .success,

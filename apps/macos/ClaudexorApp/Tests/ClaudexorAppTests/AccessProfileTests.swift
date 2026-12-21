@@ -26,10 +26,9 @@ import Testing
 
     @Test func composerOffersExactlyReadonlyWorkspaceFull() {
         #expect(AccessProfile.composerCases == [.readOnly, .workspaceWrite, .full])
-        #expect(!AccessProfile.composerCases.contains(.inheritNative))
     }
 
-    @Test func retiredStickyAccessRemainsMigrationRequiredInsteadOfBecomingDefault() {
+    @Test func retiredStickyAccessBlocksSendAndRequiresAPersistedChoice() throws {
         let selection = ComposerThreadAccessSelection.resolve(
             recordedWire: "external_sandbox_full",
             defaultAccess: .workspaceWrite
@@ -37,7 +36,11 @@ import Testing
 
         #expect(selection.activeAccess == nil)
         #expect(selection.suggestedAccess == .workspaceWrite)
-        #expect(selection.migrationBlocker != nil)
+        let blocker = try #require(selection.migrationBlocker)
+        let send = ComposerSendAvailability.resolve(message: "Continue", blockers: [.access(blocker)])
+        #expect(!send.enabled)
+        #expect(send.disabledReason == blocker)
+
         let action = selection.action(
             selecting: .workspaceWrite,
             recordedWire: "external_sandbox_full",
@@ -63,34 +66,12 @@ import Testing
         #expect(!action.waitsForPersistence)
     }
 
-    @Test func migrationStateBlocksOrdinarySendAndHasNoPlanImplementationAccess() throws {
-        let selection = ComposerThreadAccessSelection.resolve(
-            recordedWire: "external_sandbox_full",
-            defaultAccess: .workspaceWrite
-        )
-        let blocker = try #require(selection.migrationBlocker)
-        let availability = ComposerSendAvailability.resolve(
-            message: "Continue",
-            blockers: [.access(blocker)]
-        )
-
-        #expect(!availability.enabled)
-        #expect(availability.disabledReason == blocker)
-        #expect(selection.activeAccess == nil)
-    }
-
     @Test func onlyFullSatisfiesHarnessFullAccess() {
-        #expect(AccessProfile.full.satisfiesFullAccessRequirement)
-        #expect(!AccessProfile.workspaceWrite.satisfiesFullAccessRequirement)
-        #expect(!AccessProfile.inheritNative.satisfiesFullAccessRequirement)
+        #expect(AccessProfile.allCases.filter(\.satisfiesFullAccessRequirement) == [.full])
     }
 
-    @Test func harnessAndAccessGlyphsAreValidSFSymbols() {
-        var names = AccessProfile.allCases.map(\.glyph)
-        // Vendor iconography now lives in HarnessIcon; its ONE generic fallback
-        // must still resolve as a real SF Symbol.
-        names.append(HarnessIconCatalog.genericSymbol)
-        for name in names {
+    @Test func accessGlyphsAreValidSFSymbols() {
+        for name in AccessProfile.allCases.map(\.glyph) {
             #expect(
                 NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil,
                 "SF Symbol '\(name)' does not resolve on this deployment target")

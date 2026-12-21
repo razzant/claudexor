@@ -37,21 +37,28 @@ function fixture(options: { failCommits?: number } = {}) {
 }
 
 describe("a terminal's durable bytes are staged before its synchronous commit", () => {
-  it("prepares the held terminal once, stages that verdict, then commits it", async () => {
-    const f = fixture();
-    f.log.setTerminalStaging(async (event) => {
-      f.order.push(`stage:${event.seq}:${String(event.payload["verdict"])}`);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    });
-    const committed = await f.log.commitDeferredTerminal();
-    expect(f.order).toEqual(["prepare", "stage:2:frozen", "commit:2"]);
-    expect(committed?.payload["verdict"]).toBe("frozen");
-    expect(f.log.terminalCommitted()).toBe(true);
-    expect(f.events()).toEqual([
-      [1, "run.created"],
-      [2, "run.completed"],
-    ]);
-  });
+  it.each([false, true])(
+    "stages the held verdict once before committing (staging fails: %s)",
+    async (fails) => {
+      const f = fixture();
+      f.log.setTerminalStaging(async (event) => {
+        f.order.push(`stage:${event.seq}:${String(event.payload["verdict"])}`);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        f.order.push("stage ended");
+        if (fails) throw new Error("drive unavailable");
+      });
+      await expect(f.log.commitDeferredTerminal()).resolves.toMatchObject({
+        seq: 2,
+        payload: { verdict: "frozen" },
+      });
+      expect(f.order).toEqual(["prepare", "stage:2:frozen", "stage ended", "commit:2"]);
+      expect(f.log.terminalCommitted()).toBe(true);
+      expect(f.events()).toEqual([
+        [1, "run.created"],
+        [2, "run.completed"],
+      ]);
+    },
+  );
 
   it("appends an audit that arrives while staging before the terminal, which takes the next seq", async () => {
     const f = fixture();
@@ -92,15 +99,6 @@ describe("a terminal's durable bytes are staged before its synchronous commit", 
       [1, "run.created"],
       [2, "run.completed"],
     ]);
-  });
-
-  it("leaves to the commit whatever staging could not write", async () => {
-    const f = fixture();
-    f.log.setTerminalStaging(async () => {
-      throw new Error("drive unavailable");
-    });
-    await expect(f.log.commitDeferredTerminal()).resolves.toMatchObject({ seq: 2 });
-    expect(f.log.terminalCommitted()).toBe(true);
   });
 
   it("commits before its first yield when there is no staging hook", async () => {

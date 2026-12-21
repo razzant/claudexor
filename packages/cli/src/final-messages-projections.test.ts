@@ -19,7 +19,7 @@ import {
   projectImmediateRunDetail,
   projectRecoveryRunDetail,
 } from "./mcp-run-projections.js";
-import { projectTerminalDetailFields } from "./run-facts-projection.js";
+import { projectTerminalRunOutput } from "./terminal-run-output.js";
 import { runDetailPath } from "./run-detail-path.js";
 import { presentRunPrimaryOutput, projectRunPrimaryOutput } from "./run-detail-projections.js";
 
@@ -125,8 +125,17 @@ describe("final-messages outcome on CLI-hosted result surfaces", () => {
   });
 
   it("keeps the CLI terminal envelope independent of result-read options", () => {
-    for (const input of [detail(pointer), detail(gap), detail(null), ...malformed])
-      expect(projectTerminalDetailFields(input)).toEqual({ runFacts: null });
+    const outcome = { runId: "run-1", jobId: "job-1", runDir: "/runs/run-1", status: "succeeded" };
+    for (const input of [detail(pointer), detail(gap), detail(null), ...malformed]) {
+      for (const options of [{}, { frame: "run.terminal" as const }]) {
+        expect(projectTerminalRunOutput(outcome, "ask", input, options)).toStrictEqual({
+          ...outcome,
+          ...options,
+          mode: "ask",
+          runFacts: null,
+        });
+      }
+    }
   });
 
   it("the ACP turn projection reads the outcome from the same single detail read", async () => {

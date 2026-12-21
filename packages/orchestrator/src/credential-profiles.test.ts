@@ -19,8 +19,11 @@ import {
   vendorCredentialObservation,
   withVendorCredentialObservation,
 } from "./credential-profiles.js";
-import { HarnessRunSpec as HarnessRunSpecSchema } from "@claudexor/schema";
-import type { QuotaSnapshot } from "@claudexor/schema";
+import {
+  GlobalConfig,
+  HarnessRunSpec as HarnessRunSpecSchema,
+  type QuotaSnapshot,
+} from "@claudexor/schema";
 
 const work: CredentialProfile = {
   profile_id: "work",
@@ -38,12 +41,11 @@ describe("resolveCredentialProfile (INV-135, the one resolve owner)", () => {
     expect(resolveCredentialProfile([work], "work", "claude")).toBe(work);
   });
 
-  it("refuses an unknown id — an explicit profile never defaults", () => {
-    expect(() => resolveCredentialProfile([work], "ghost", "claude")).toThrow(/not registered/);
-  });
-
-  it("refuses a harness-mismatched id (same name registered for another harness)", () => {
-    expect(() => resolveCredentialProfile([work], "work", "codex")).toThrow(/not registered/);
+  it.each([
+    ["ghost", "claude"],
+    ["work", "codex"],
+  ])("refuses an unregistered %s profile for %s", (id, harness) => {
+    expect(() => resolveCredentialProfile([work], id, harness)).toThrow(/not registered/);
   });
 
   it("refuses a disabled profile", () => {
@@ -371,12 +373,18 @@ function snap(profileId: string | null, usedRatio: number | null): QuotaSnapshot
 }
 
 const policy = { limit_action: "rotate" as const, rotation_eligible: [], headroom_threshold: 0.9 };
-/** The A6 stored default: what an ABSENT profile_policy parses to. */
-const autoPolicy = {
-  limit_action: "auto" as const,
-  rotation_eligible: [],
-  headroom_threshold: 0.9,
-};
+const autoPolicy = { ...policy, limit_action: "auto" as const };
+
+function useSnapshotTime() {
+  // Headroom judges each window at the decision instant (#457): decide one
+  // minute after the fixtures' observation.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-07-17T12:01:00Z"));
+  });
+  afterEach(() => vi.useRealTimers());
+}
+
 const ready = (...ids: string[]): ReadonlySet<string> => new Set(ids);
 
 describe("effectiveLimitAction (A6 kind-aware auto — ONE resolver)", () => {
@@ -404,18 +412,15 @@ describe("effectiveLimitAction (A6 kind-aware auto — ONE resolver)", () => {
 });
 
 describe("profileHeadroomBreach (W5.4 preflight)", () => {
-  // Headroom judges each window at the decision instant (#457): decide one
-  // minute after the fixtures' observation.
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(Date.parse("2026-07-17T12:01:00Z"));
-  });
-  afterEach(() => vi.useRealTimers());
+  useSnapshotTime();
 
-  it("flags a window at/over the threshold with typed evidence", () => {
-    const breach = profileHeadroomBreach([snap("work", 0.95)], "claude", "work", 0.9);
-    expect(breach).toMatchObject({ constraint_id: "five_hour", used_ratio: 0.95, threshold: 0.9 });
-  });
+  it.each([0.9, 0.95])(
+    "flags usage %s at or above the threshold with typed evidence",
+    (used_ratio) => {
+      const breach = profileHeadroomBreach([snap("work", used_ratio)], "claude", "work", 0.9);
+      expect(breach).toMatchObject({ constraint_id: "five_hour", used_ratio, threshold: 0.9 });
+    },
+  );
 
   it("unknown usage and other subjects are NEVER a breach", () => {
     expect(profileHeadroomBreach([snap("work", null)], "claude", "work", 0.9)).toBeNull();
@@ -443,13 +448,7 @@ describe("profileHeadroomBreach (W5.4 preflight)", () => {
 });
 
 describe("nextEligibleProfile (W5.4 rotation order)", () => {
-  // Headroom judges each window at the decision instant (#457): decide one
-  // minute after the fixtures' observation.
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(Date.parse("2026-07-17T12:01:00Z"));
-  });
-  afterEach(() => vi.useRealTimers());
+  useSnapshotTime();
 
   const a = { ...work, profile_id: "a" };
   const b = { ...work, profile_id: "b" };
@@ -465,7 +464,11 @@ describe("nextEligibleProfile (W5.4 rotation order)", () => {
     expect(
       nextEligibleProfile([a, b], "claude", policy, a, [snap("b", 0.95)], ready("a", "b")),
     ).toBeNull();
-    expect(nextEligibleProfile([c, a], "claude", policy, a, [], ready("a"))).toBeNull();
+    expect(nextEligibleProfile([c, a], "claude", policy, a, [], ready("c", "a"))).toBeNull();
+    const d = { ...work, profile_id: "d" };
+    expect(
+      nextEligibleProfile([a, d, b], "claude", policy, a, [], ready("a", "b", "d"))?.profile_id,
+    ).toBe("d");
   });
 
   it("policy order wins over registry order", () => {
@@ -494,7 +497,7 @@ describe("nextEligibleProfile (W5.4 rotation order)", () => {
     // Kind symmetry: an api_key profile rotates only to api_key profiles.
     const keyed2 = { ...keyed, profile_id: "k2", secret_ref: "anthropic:k2" };
     expect(
-      nextEligibleProfile([keyed, keyed2, b], "claude", policy, keyed, [], ready("k", "k2", "b"))
+      nextEligibleProfile([keyed, b, keyed2], "claude", policy, keyed, [], ready("k", "k2", "b"))
         ?.profile_id,
     ).toBe("k2");
   });
@@ -611,13 +614,7 @@ describe("rotationRetryEligible (sol #30 predicate)", () => {
 });
 
 describe("default-subject auto-balance (INV-135 owner scope)", () => {
-  // Headroom judges each window at the decision instant (#457): decide one
-  // minute after the fixtures' observation.
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(Date.parse("2026-07-17T12:01:00Z"));
-  });
-  afterEach(() => vi.useRealTimers());
+  useSnapshotTime();
 
   const a = { ...work, profile_id: "a" };
   const b = { ...work, profile_id: "b" };
@@ -656,73 +653,89 @@ describe("default-subject auto-balance (INV-135 owner scope)", () => {
     expect(events[1]?.[1]).toMatchObject({ from_profile_id: null, to_profile_id: "a" });
   });
 
-  it("emits typed rotation_exhausted evidence when every profile is also spent", () => {
-    const events: Array<[string, Record<string, unknown>]> = [];
-    const next = preflightDefaultSubject({
-      harnessId: "claude",
-      policy,
+  it.each([
+    {
+      reason: "headroom_exceeded",
       registry: [a, b],
-      snapshots: [snap(null, 0.97), snap("a", 0.97), snap("b", 1)],
       readyProfileIds: ready("a", "b"),
-      defaultRoute: "local_session",
-      emit: (type, payload) => events.push([type, payload]),
-    });
-    expect(next).toBeNull();
-    expect(events.map(([type]) => type)).toEqual([
-      "route.profile.headroom_exceeded",
-      "route.profile.rotation_exhausted",
-    ]);
-    expect(events[1]?.[1]).toMatchObject({
-      from_profile_id: null,
-      reason: "profile_headroom_preflight",
+      snapshots: [snap("a", 0.97), snap("b", 1)],
       candidates: [
         { profile_id: "a", rejected: "headroom_exceeded" },
         { profile_id: "b", rejected: "headroom_exceeded" },
       ],
-    });
-  });
-
-  it("names not-ready targets in rotation exhaustion evidence", () => {
-    const events: Array<[string, Record<string, unknown>]> = [];
-    const next = preflightDefaultSubject({
-      harnessId: "claude",
-      policy,
+    },
+    {
+      reason: "not_ready",
       registry: [a],
-      snapshots: [snap(null, 0.97)],
       readyProfileIds: ready(),
-      defaultRoute: "local_session",
-      emit: (type, payload) => events.push([type, payload]),
-    });
-    expect(next).toBeNull();
-    expect(events.at(-1)?.[1]).toMatchObject({
+      snapshots: [],
       candidates: [{ profile_id: "a", rejected: "not_ready" }],
-    });
-  });
+    },
+  ])(
+    "reports rotation exhaustion for $reason targets",
+    ({ registry, readyProfileIds, snapshots, candidates }) => {
+      const events: Array<[string, Record<string, unknown>]> = [];
+      const next = preflightDefaultSubject({
+        harnessId: "claude",
+        policy,
+        registry,
+        snapshots: [snap(null, 0.97), ...snapshots],
+        readyProfileIds,
+        defaultRoute: "local_session",
+        emit: (type, payload) => events.push([type, payload]),
+      });
+      expect(next).toBeNull();
+      expect(events.map(([type]) => type)).toEqual([
+        "route.profile.headroom_exceeded",
+        "route.profile.rotation_exhausted",
+      ]);
+      expect(events[1]?.[1]).toMatchObject({
+        from_profile_id: null,
+        reason: "profile_headroom_preflight",
+        candidates,
+      });
+    },
+  );
 
-  it("the A6 auto default rotates the SUBSCRIPTION default subject exactly like explicit rotate — no configuration needed", () => {
-    const events: Array<[string, Record<string, unknown>]> = [];
-    const next = preflightDefaultSubject({
-      harnessId: "claude",
-      policy: autoPolicy,
-      registry: [a, b],
-      snapshots: [snap(null, 0.95)],
-      readyProfileIds: ready("a", "b"),
-      defaultRoute: "local_session",
-      emit: (type, payload) => events.push([type, payload]),
-    });
-    expect(next?.profile_id).toBe("a");
-    expect(events.map(([t]) => t)).toEqual([
-      "route.profile.headroom_exceeded",
-      "route.profile.rotated",
-    ]);
-  });
-
-  it("the A6 auto default keeps a METERED (api_key / unknown-route) default subject untouched — a metered limit is a budget fact", () => {
-    for (const defaultRoute of ["api_key", null] as const) {
+  it("uses the stored default threshold for auto unless a reserve was configured", () => {
+    const defaults = GlobalConfig.parse({ harnesses: { claude: {} } }).harnesses.claude!
+      .profile_policy;
+    expect(defaults).toMatchObject({ limit_action: "auto", headroom_threshold: 1 });
+    const check = (policy: typeof defaults, ratio: number) => {
       const events: string[] = [];
       const next = preflightDefaultSubject({
         harnessId: "claude",
-        policy: autoPolicy,
+        policy,
+        registry: [a, b],
+        snapshots: [snap(null, ratio)],
+        readyProfileIds: ready("a", "b"),
+        defaultRoute: "local_session",
+        emit: (type) => events.push(type),
+      });
+      return { next, events };
+    };
+    const rotated = {
+      next: expect.objectContaining({ profile_id: "a" }),
+      events: ["route.profile.headroom_exceeded", "route.profile.rotated"],
+    };
+    expect(check(defaults, 0.95)).toEqual({ next: null, events: [] });
+    expect(check(defaults, 1)).toEqual(rotated);
+    expect(check(autoPolicy, 0.95)).toEqual(rotated);
+  });
+
+  it.each([
+    ["auto", "api_key"],
+    ["auto", null],
+    ["fail", "local_session"],
+    ["ask", "local_session"],
+    ["rotate", "api_key"],
+  ] as const)(
+    "leaves a default subject untouched for action %s on route %s",
+    (limit_action, defaultRoute) => {
+      const events: string[] = [];
+      const next = preflightDefaultSubject({
+        harnessId: "claude",
+        policy: { ...policy, limit_action },
         registry: [a],
         snapshots: [snap(null, 0.99)],
         readyProfileIds: ready("a"),
@@ -731,25 +744,8 @@ describe("default-subject auto-balance (INV-135 owner scope)", () => {
       });
       expect(next).toBeNull();
       expect(events).toEqual([]);
-    }
-  });
-
-  it("EXPLICIT fail/ask keep the default user untouched (no events, no selection) — persisted opt-outs survive A6 (3=A)", () => {
-    for (const limit_action of ["fail", "ask"] as const) {
-      const events: string[] = [];
-      const next = preflightDefaultSubject({
-        harnessId: "claude",
-        policy: { ...policy, limit_action },
-        registry: [a],
-        snapshots: [snap(null, 0.99)],
-        readyProfileIds: ready("a"),
-        defaultRoute: "local_session",
-        emit: (type) => events.push(type),
-      });
-      expect(next).toBeNull();
-      expect(events).toEqual([]);
-    }
-  });
+    },
+  );
 
   it("preflightDefaultSubject never rotates on missing, healthy, or profile-scoped usage", () => {
     const emit = () => {
@@ -767,22 +763,6 @@ describe("default-subject auto-balance (INV-135 owner scope)", () => {
     expect(preflightDefaultSubject({ ...base, snapshots: [snap(null, 0.5)] })).toBeNull();
     // Profile "a" being spent says nothing about the DEFAULT subject.
     expect(preflightDefaultSubject({ ...base, snapshots: [snap("a", 0.99)] })).toBeNull();
-  });
-
-  it("never rotates an API-key default into a subscription profile", () => {
-    const events: string[] = [];
-    expect(
-      preflightDefaultSubject({
-        harnessId: "claude",
-        policy,
-        registry: [a],
-        snapshots: [snap(null, 0.99)],
-        readyProfileIds: ready("a"),
-        defaultRoute: "api_key",
-        emit: (type) => events.push(type),
-      }),
-    ).toBeNull();
-    expect(events).toEqual([]);
   });
 
   it("planReactiveRotation from the default subject REQUIRES the vendor_native route proof", () => {
@@ -919,8 +899,8 @@ describe("default-subject auto-balance (INV-135 owner scope)", () => {
   });
 });
 
-describe("vendor credential observation (honest profile verification)", () => {
-  const local = {
+const localStatus = () =>
+  ({
     profile_id: "work",
     harness_id: "claude",
     availability: "available",
@@ -928,36 +908,27 @@ describe("vendor credential observation (honest profile verification)", () => {
     verification_source: "local_store",
     detail: "claude.ai login verified in the profile config dir",
     last_verified_at: "2026-07-17T11:00:00Z",
-  } as const;
+  }) as const;
 
-  const revoked = {
-    subject: {
-      harness: "claude",
-      credential_route: "vendor_native",
-      plan_label: null,
-      subject_id: "work",
-    },
-    reason: "auth_revoked",
-    detail: "oauth/usage responded 401",
-    observed_at: "2026-07-17T12:00:00Z",
-  } as const;
+const revoked = {
+  subject: {
+    harness: "claude",
+    credential_route: "vendor_native",
+    plan_label: null,
+    subject_id: "work",
+  },
+  reason: "auth_revoked",
+  detail: "oauth/usage responded 401",
+  observed_at: "2026-07-17T12:00:00Z",
+} as const;
 
-  const awaitingVendorRefresh = {
-    ...revoked,
-    reason: "refresh_failed",
-    detail: "OAuth access token expired; Claude Code must refresh it on a real run",
-  } as const;
+const awaitingVendorRefresh = {
+  ...revoked,
+  reason: "refresh_failed",
+  detail: "OAuth access token expired; Claude Code must refresh it on a real run",
+} as const;
 
-  it("reads a successful authenticated poll as the vendor honoring the credential", () => {
-    expect(
-      vendorCredentialObservation(
-        { snapshots: [snap("work", 0.1)], absences: [] },
-        "claude",
-        "work",
-      ),
-    ).toEqual({ outcome: "honored", observed_at: "2026-07-17T12:00:00Z" });
-  });
-
+describe("vendor credential observation (honest profile verification)", () => {
   it("ignores every reactive/spool source — usage is not credential liveness", () => {
     for (const source of ["claude_statusline", "claude_api_retry", "codex_rollout"] as const) {
       const evidence = { ...snap("work", 0.1), source };
@@ -978,7 +949,7 @@ describe("vendor credential observation (honest profile verification)", () => {
 
   it("downgrades a locally-passing profile the vendor has rejected", () => {
     const status = withVendorCredentialObservation(
-      local,
+      localStatus(),
       vendorCredentialObservation({ snapshots: [], absences: [revoked] }, "claude", "work"),
     );
     expect(status).toMatchObject({
@@ -991,14 +962,13 @@ describe("vendor credential observation (honest profile verification)", () => {
   });
 
   it("re-stamps provenance on a passing profile the vendor answered for", () => {
-    const status = withVendorCredentialObservation(
-      local,
-      vendorCredentialObservation(
-        { snapshots: [snap("work", 0.1)], absences: [] },
-        "claude",
-        "work",
-      ),
+    const observation = vendorCredentialObservation(
+      { snapshots: [snap("work", 0.1)], absences: [] },
+      "claude",
+      "work",
     );
+    expect(observation).toEqual({ outcome: "honored", observed_at: "2026-07-17T12:00:00Z" });
+    const status = withVendorCredentialObservation(localStatus(), observation);
     expect(status).toMatchObject({
       verification: "passed",
       verification_source: "vendor",
@@ -1007,10 +977,10 @@ describe("vendor credential observation (honest profile verification)", () => {
   });
 
   it("never upgrades a locally-failed verdict — the local probe knows more", () => {
-    const wrongMethod = { ...local, verification: "failed" } as const;
+    const wrongMethod = { ...localStatus(), verification: "failed" } as const;
     expect(
       withVendorCredentialObservation(
-        wrongMethod,
+        { ...wrongMethod },
         vendorCredentialObservation(
           { snapshots: [snap("work", 0.1)], absences: [] },
           "claude",
@@ -1020,13 +990,9 @@ describe("vendor credential observation (honest profile verification)", () => {
     ).toEqual(wrongMethod);
   });
 
-  it("leaves the status untouched when the poller has no verdict", () => {
-    expect(withVendorCredentialObservation(local, null)).toEqual(local);
-  });
-
   it("lets a revocation replace a typed location refusal, reason included (#793)", () => {
     const refused = {
-      ...local,
+      ...localStatus(),
       verification: "failed",
       verification_source: "vendor",
       verification_reason: "unsupported_location",
@@ -1049,7 +1015,7 @@ describe("vendor credential observation (honest profile verification)", () => {
     );
     const refusedAt = (last_verified_at: string | null) =>
       ({
-        ...local,
+        ...localStatus(),
         verification: "failed",
         verification_source: "vendor",
         verification_reason: "unsupported_location",
@@ -1082,8 +1048,8 @@ describe("vendor credential observation (honest profile verification)", () => {
       "work",
     );
     expect(observation).toBeNull();
-    const status = withVendorCredentialObservation(local, observation);
-    expect(status).toEqual(local);
+    const status = withVendorCredentialObservation(localStatus(), observation);
+    expect(status).toEqual(localStatus());
     expect(profileStatusAdmits({ credential_kind: "config_dir_login" }, status)).toBe(true);
   });
 
@@ -1099,7 +1065,7 @@ describe("vendor credential observation (honest profile verification)", () => {
       detail: "oauth/usage responded 401",
     });
     const status = withVendorCredentialObservation(
-      local,
+      localStatus(),
       vendorCredentialObservation(evidence, "claude", "work"),
     );
     expect(status).toMatchObject({ verification: "failed", verification_source: "vendor" });
@@ -1108,41 +1074,24 @@ describe("vendor credential observation (honest profile verification)", () => {
 });
 
 describe("run admission reads the vendor's verdict, not just the local store", () => {
-  const revoked = {
-    subject: {
-      harness: "claude",
-      credential_route: "vendor_native",
-      plan_label: null,
-      subject_id: "work",
-    },
-    reason: "auth_revoked",
-    detail: "oauth/usage responded 401",
-    observed_at: "2026-07-17T12:00:00Z",
-  } as const;
+  const locallyPassing = async () => localStatus();
 
-  const locallyPassing = async () =>
-    ({
-      profile_id: "work",
-      harness_id: "claude",
-      availability: "available",
-      verification: "passed",
-      verification_source: "local_store",
-      detail: "claude.ai login verified in the profile config dir",
-      last_verified_at: "2026-07-17T11:00:00Z",
-    }) as const;
-
-  it("refuses a locally-passing profile the vendor already rejected", async () => {
-    // Exactly the state that made this a bug: the Accounts card renders
-    // `verification: failed` from this same quota response while the router
-    // dispatched the run into the dead token.
+  // The router must respect the same 401 that marks a profile as failed in Accounts.
+  const personal = { ...revoked, subject: { ...revoked.subject, subject_id: "personal" } };
+  it.each([
+    ["rejected credential", [revoked], "oauth/usage responded 401"],
+    ["other subject", [personal], "available"],
+    ["no verdict", [], "available"],
+    ["refresh pending", [awaitingVendorRefresh], "available"],
+  ] as const)("judges a local pass with %s", async (_name, absences, expected) => {
     const verdict = await selectedProfileAvailability({
       registry: [work],
       profileId: "work",
       harnessId: "claude",
       probe: locallyPassing,
-      quota: { snapshots: [], absences: [revoked] },
+      quota: { snapshots: [], absences: structuredClone(absences) },
     });
-    expect(verdict).toBe("oauth/usage responded 401");
+    expect(verdict).toBe(expected);
   });
 
   it("refuses with a newer location refusal's own sentence, not the older rejection (#793)", async () => {
@@ -1163,45 +1112,6 @@ describe("run admission reads the vendor's verdict, not just the local store", (
       quota: { snapshots: [], absences: [revoked] },
     });
     expect(verdict).toBe("fixture vendor sentence");
-  });
-
-  it("still admits when the poller has no verdict for that subject", async () => {
-    const otherSubject = { ...revoked, subject: { ...revoked.subject, subject_id: "personal" } };
-    expect(
-      await selectedProfileAvailability({
-        registry: [work],
-        profileId: "work",
-        harnessId: "claude",
-        probe: locallyPassing,
-        quota: { snapshots: [], absences: [otherSubject] },
-      }),
-    ).toBe("available");
-    expect(
-      await selectedProfileAvailability({
-        registry: [work],
-        profileId: "work",
-        harnessId: "claude",
-        probe: locallyPassing,
-        quota: { snapshots: [], absences: [] },
-      }),
-    ).toBe("available");
-  });
-
-  it("still admits a locally-passing profile whose idle token awaits vendor refresh", async () => {
-    const awaitingVendorRefresh = {
-      ...revoked,
-      reason: "refresh_failed" as const,
-      detail: "OAuth access token expired; Claude Code must refresh it on a real run",
-    };
-    expect(
-      await selectedProfileAvailability({
-        registry: [work],
-        profileId: "work",
-        harnessId: "claude",
-        probe: locallyPassing,
-        quota: { snapshots: [], absences: [awaitingVendorRefresh] },
-      }),
-    ).toBe("available");
   });
 });
 

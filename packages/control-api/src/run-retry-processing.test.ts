@@ -10,7 +10,10 @@ const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-function fixture(explicit?: "standard" | "fast") {
+function fixture(
+  recorded: Record<string, unknown> = {},
+  frozen: readonly string[] = ["processing_preference: standard"],
+) {
   const root = mkdtempSync(join(tmpdir(), "retry-processing-"));
   roots.push(root);
   mkdirSync(join(root, "context"));
@@ -27,7 +30,7 @@ function fixture(explicit?: "standard" | "fast") {
       "  kind: agent",
       "user_intent:",
       "  raw: work",
-      "processing_preference: standard",
+      ...frozen,
       "tests:",
       "  commands: []",
       "",
@@ -43,7 +46,7 @@ function fixture(explicit?: "standard" | "fast") {
       mode: "agent",
       scope: { kind: "project", root },
       execution: { isolation: "envelope", workspaceKind: "directory", scopePaths: ["chosen"] },
-      ...(explicit ? { processingPreference: explicit } : {}),
+      ...recorded,
     },
   } as DaemonRunRecord;
   const enqueue = vi.fn(async (_params: unknown) => ({ id: "retry-job" }));
@@ -93,30 +96,120 @@ describe("exact retry processing custody", () => {
       });
     },
   );
-  it.each([undefined, "fast"] as const)(
-    "preserves original processing and scope (explicit=%s)",
-    async (explicit) => {
-      const f = fixture(explicit);
+  const route = {
+    harnesses: ["worker"],
+    primaryHarness: "worker",
+    model: "model-a",
+    strictModel: true,
+  };
+  const envelope = { isolation: "envelope" };
+  const directory = { execution: { workspaceKind: "directory", scopePaths: ["chosen"] } };
+  const standard = ["processing_preference: standard"];
+  const hour = ["prompt_cache_ttl: 1h"];
+  it.each([
+    ["frozen processing", {}, standard, { processingPreference: "standard", ...directory }],
+    [
+      "explicit processing",
+      { processingPreference: "fast" },
+      standard,
+      { processingPreference: "fast", ...directory },
+    ],
+    ["strict route", { ...route, execution: envelope }, [], route],
+    [
+      "recorded lifetime",
+      { execution: envelope, promptCacheTtl: "1h" },
+      hour,
+      { promptCacheTtl: "1h" },
+    ],
+    ["frozen lifetime", { execution: envelope }, hour, { promptCacheTtl: "1h" }],
+    [
+      "explicit lifetime",
+      { execution: envelope, promptCacheTtl: "5m" },
+      hour,
+      { promptCacheTtl: "5m" },
+    ],
+    ["default lifetime", { execution: envelope }, [], {}],
+  ] as const)(
+    "replays the %s on the original scope",
+    async (_label, recorded, contract, expected) => {
+      const f = fixture(structuredClone(recorded), contract);
+      const root = f.source.runDir;
       await handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse);
-      expect(f.enqueue.mock.calls[0]?.[0]).toMatchObject({
-        processingPreference: explicit ?? "standard",
-        execution: { workspaceKind: "directory", scopePaths: ["chosen"] },
+      expect(f.enqueue).toHaveBeenCalledOnce();
+      const sent = f.enqueue.mock.calls[0]![0];
+      expect(sent).toMatchObject({
         retryOf: "source",
+        scope: { kind: "project", root },
+        ...expected,
       });
+      if (!("promptCacheTtl" in expected)) expect(sent).not.toHaveProperty("promptCacheTtl");
     },
   );
-  it("rejoins an accepted retry before rerunning preparation or dispatch", async () => {
+  // The handler sees the original cause as well as the safe evidence sent over HTTP.
+  it("keeps custody unknown when the race-closing durable lookup cannot be read", async () => {
+    const preflightError = Object.assign(new Error("retired access"), {
+      status: 409,
+      code: "retired_access_profile",
+      retryable: false,
+      requiredActions: ["Choose an active access profile."],
+    });
+    const lookupError = new Error("durable command index unavailable");
     const f = fixture();
-    f.findAccepted.mockResolvedValue({
-      id: "retry-job",
-      runId: "retry",
-      state: "running",
-      params: { processingPreference: "standard" },
-    } as DaemonRunRecord);
-    await handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse);
+    f.findAccepted.mockResolvedValueOnce(null).mockRejectedValueOnce(lookupError);
+    f.preflight.mockRejectedValue(preflightError);
+    await expect(
+      handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "idempotency_status_unavailable",
+      retryable: true,
+      cause: lookupError,
+      context: {
+        stage: "lookup_after_preflight",
+        cause: {
+          message: "durable command index unavailable",
+          requiredActions: [],
+          context: {},
+        },
+        preflight: {
+          message: "retired access",
+          code: "retired_access_profile",
+          status: 409,
+          retryable: false,
+          requiredActions: ["Choose an active access profile."],
+          context: {},
+        },
+      },
+    });
+    expect(f.findAccepted).toHaveBeenCalledTimes(2);
+    expect(f.preflight).toHaveBeenCalledOnce();
     expect(f.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["idempotency_conflict", 409],
+    ["invalid_idempotency_key", 400],
+  ])("preserves the canonical %s refusal and its original facts", async (code, status) => {
+    const error = Object.assign(new Error("canonical lookup refusal"), {
+      code,
+      status,
+      context: { detail: "original evidence" },
+      requiredActions: ["Original remedy."],
+    });
+    const f = fixture();
+    f.findAccepted.mockRejectedValue(error);
+    await expect(
+      handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse),
+    ).rejects.toMatchObject({
+      message: "canonical lookup refusal",
+      code,
+      status,
+      retryable: false,
+      context: { detail: "original evidence" },
+      requiredActions: ["Original remedy."],
+    });
     expect(f.preflight).not.toHaveBeenCalled();
-    expect(f.json.mock.calls[0]?.[2]).toMatchObject({ runId: "retry", retryOf: "source" });
+    expect(f.enqueue).not.toHaveBeenCalled();
   });
 });
 
@@ -187,6 +280,7 @@ describe("Exact Retry whose recovery turn was recorded before its first enqueue 
       handleRunRetryRoute(f.ctx, "POST", "/runs/source/retry", f.req, {} as ServerResponse),
     ).rejects.toMatchObject({ code: "idempotency_conflict" });
     expect(f.validateResources).not.toHaveBeenCalled();
+    expect(f.preflight).not.toHaveBeenCalled();
     expect(f.enqueue).not.toHaveBeenCalled();
   });
 });

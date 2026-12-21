@@ -7,7 +7,6 @@ import {
   outputReadyState,
   primaryOutput,
   readRunEarlierAssistantOutputView,
-  truncateUtf8,
 } from "./primary-output.js";
 import { readRunEventFacts } from "./run-event-facts.js";
 import { eventsParseCountForTests } from "./run-timeline.js";
@@ -64,6 +63,14 @@ describe("canonical terminal presentation", () => {
             includeEarlierAssistantOutput: true,
           }),
         ).toEqual(canonical);
+        // Even with the report present, only an available successful answer carries it.
+        const optedIn = { includeEarlierAssistantOutput: true };
+        expect(
+          primaryOutput({ ...rec, state: "failed" }, "ask", null, facts(path), optedIn),
+        ).toEqual(canonical);
+        const missing = primaryOutput(rec, "ask", null, facts("final/missing.md"), optedIn);
+        expect(missing).toMatchObject({ kind: "diagnostic", path: "final/missing.md" });
+        expect(missing).not.toHaveProperty("earlierAssistantOutput");
         rmSync(join(runDir, earlierPath));
         for (const [fact, reason] of [
           ["saved", "artifact_unavailable"],
@@ -77,12 +84,6 @@ describe("canonical terminal presentation", () => {
             }),
           ).toEqual({ ...canonical, earlierAssistantOutputUnavailable: reason });
         }
-        expect(primaryOutput({ ...rec, state: "failed" }, "ask", null, facts(path))).toEqual(
-          canonical,
-        );
-        expect(
-          primaryOutput(rec, "ask", null, facts(path.replace("answer", "missing"))),
-        ).not.toHaveProperty("earlierAssistantOutput");
       } finally {
         rmSync(runDir, { recursive: true, force: true });
       }
@@ -168,7 +169,7 @@ describe("canonical terminal presentation", () => {
           const bounded = () =>
             expect(primaryOutput(rec, "agent", null, null, { maxBytes: 13 })).toMatchObject({
               kind: "patch",
-              text: truncateUtf8(text, 13),
+              text: "\ufeff+hello🙂",
               truncated: true,
             });
           if (fullFirst) full();
@@ -214,12 +215,23 @@ describe("canonical terminal presentation", () => {
     }
   });
 
-  it("preserves a legitimate ready no-change receipt with no primary", () => {
+  it("honors an explicit null primary over artifacts and keeps legacy selection separate", () => {
     const runDir = mkdtempSync(join(tmpdir(), "claudexor-primary-output-"));
     const noPrimary = { presentation: { state: "ready", primary: null } } as unknown as RunFacts;
     try {
-      expect(primaryOutput(record(runDir), "agent", null, noPrimary)).toBeNull();
-      expect(outputReadyState(record(runDir), "agent", null, noPrimary)).toBe("ready");
+      const rec = record(runDir);
+      const legacy = () => primaryOutput(rec, "agent", null);
+      expect(primaryOutput(rec, "agent", null, noPrimary)).toBeNull();
+      expect(outputReadyState(rec, "agent", null, noPrimary)).toBe("ready");
+      mkdirSync(join(runDir, "final"));
+      writeFileSync(join(runDir, "final/summary.md"), "Summary");
+      expect(legacy()).toBeNull();
+      writeFileSync(join(runDir, "final/patch.diff"), "patch");
+      expect(legacy()).toMatchObject({ kind: "patch", path: "final/patch.diff", text: "patch" });
+      writeFileSync(join(runDir, "final/answer.md"), "answer");
+      expect(legacy()).toMatchObject({ kind: "answer", path: "final/answer.md", text: "answer" });
+      expect(primaryOutput(rec, "agent", null, noPrimary)).toBeNull();
+      expect(outputReadyState(rec, "agent", null, noPrimary)).toBe("ready");
     } finally {
       rmSync(runDir, { recursive: true, force: true });
     }

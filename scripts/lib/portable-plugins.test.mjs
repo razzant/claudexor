@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,10 +28,10 @@ const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const skillPath = "skills/claudexor/SKILL.md";
 const lf = (text) => text.replace(/\r\n/g, "\n");
 // Independent of the generator: its output is checked against this reading of the format.
-const frontmatterOf = (text) => {
+const frontmatterOf = (text, options) => {
   const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   expect(match, "missing Skill frontmatter").not.toBeNull();
-  return parseYaml(match[1]);
+  return parseYaml(match[1], options);
 };
 const bodyOf = (text) =>
   lf(text)
@@ -107,7 +115,6 @@ test("only Hermes and Pi change the shared Skill: a routing line, then a default
       expect(shipped).toBe(skill);
       continue;
     }
-    expect(shipped).toBe(composeHostSkill(skill, hostSource));
     // Every other canonical field survives; the description is the routing line alone.
     expect(frontmatterOf(shipped)).toEqual({ ...frontmatterOf(skill), description: routing });
     expect(lf(shipped)).toContain(`\ndescription: ${routing}\n`);
@@ -127,11 +134,18 @@ test("the default section calls only Ask, wait and result", () => {
   const section = readFileSync(join(repo, HOST_DEFAULT_SKILL), "utf8");
   expect(section.match(/`claudexor_[a-z_]+`/g)?.length).toBeGreaterThan(0);
   // The default adds no probe of its own: Ask, then wait, then result.
-  expect(section.match(/calls only([^.]*)\./)?.[1].match(/claudexor_[a-z_]+/g)).toEqual([
+  const policy = section
+    .split(/\r?\n\r?\n/)
+    .find((p) => p.includes("calls only"))
+    ?.replace(/\s+/g, " ");
+  expect(policy?.match(/calls only([^.]*)\./)?.[1].match(/claudexor_[a-z_]+/g)).toEqual([
     "claudexor_ask",
     "claudexor_run_wait",
     "claudexor_run_result",
   ]);
+  expect(policy).toContain(
+    "do not call `claudexor_status`, `claudexor_accounts` or `claudexor_capabilities`, do not run `claudexor doctor`",
+  );
 });
 
 test("both host Skills use the terminal result at a blocked cursor", () => {
@@ -197,6 +211,7 @@ test("composition keeps every canonical field and quotes the description safely"
     const quoted = host.replace(/description: .*/, `description: ${JSON.stringify(description)}`);
     const roundTrip = composeHostSkill(canonical, quoted);
     expect(frontmatterOf(roundTrip).description).toBe(description);
+    expect(frontmatterOf(roundTrip, { version: "1.1" }).description).toBe(description);
   }
 });
 
@@ -230,11 +245,12 @@ test("both self-hosted indexes resolve the corresponding contained plugin", () =
 
 test("generation projects a new version to every manifest and restores asset drift", () => {
   const root = fixture();
-  const copy = (target) => join(root, target.root, skillPath);
-  const skill = copy({ root: "plugins/cursor" });
-  const hostCopies = SKILL_TARGETS.filter((target) => target.hostSkill).map(copy);
+  const skill = join(root, "plugins/cursor", skillPath);
+  const hostCopies = ["plugins/hermes", "packages/claudexor/pi"].map((host) =>
+    join(host, skillPath),
+  );
   writeFileSync(skill, "stale copy\n");
-  for (const path of hostCopies) writeFileSync(path, "stale copy\n");
+  for (const path of hostCopies) writeFileSync(join(root, path), "stale copy\n");
   expect(() => syncPortableAssets(root, true)).toThrow("SKILL.md drifted");
   const pi = join(root, "packages/claudexor/pi/mcp.json");
   writeFileSync(pi, '{"mcpServers":{}}\n');
@@ -243,33 +259,41 @@ test("generation projects a new version to every manifest and restores asset dri
   expect(() => syncPortableAssets(root, true)).not.toThrow();
   expect(readFileSync(skill)).toEqual(readFileSync(join(root, "plugins/copilot", skillPath)));
   const hostSource = join(root, HOST_DEFAULT_SKILL);
-  for (const path of hostCopies) {
-    expect(readFileSync(path, "utf8")).toBe(
-      composeHostSkill(
-        readFileSync(join(root, "plugins/copilot", skillPath), "utf8"),
-        readFileSync(hostSource, "utf8"),
-      ),
-    );
-  }
+  for (const path of hostCopies)
+    expect(readFileSync(join(root, path)), path).toEqual(readFileSync(join(repo, path)));
   // An edited default section reaches both host Skills, and no other host.
   writeFileSync(hostSource, `${readFileSync(hostSource, "utf8")}\nExtra rule.\n`);
   expect(() => syncPortableAssets(root, true)).toThrow("SKILL.md drifted");
   syncPortableAssets(root);
-  for (const path of hostCopies) expect(readFileSync(path, "utf8")).toContain("Extra rule.");
-  expect(readFileSync(skill, "utf8")).not.toContain("Extra rule.");
+  for (const path of hostCopies)
+    expect(readFileSync(join(root, path), "utf8"), path).toContain("Extra rule.");
+  for (const host of ["plugins/cursor", "plugins/claude", "plugins/copilot"]) {
+    expect(readFileSync(join(root, host, skillPath), "utf8"), host).not.toContain("Extra rule.");
+  }
   expect(readFileSync(pi)).toEqual(readFileSync(join(root, "plugins/copilot/.mcp.json")));
   for (const bundle of ["plugins/hermes", "plugins/claude"]) {
     expect(readFileSync(join(root, bundle, "LICENSE"), "utf8")).toBe("updated fixture license\n");
   }
-  for (const path of PORTABLE_MANIFESTS) expect(read(join(root, path)).version).toBe("9.8.7");
-  expect(read(join(root, "server.json")).packages[0].version).toBe("9.8.7");
+  // Enumerate the files on disk independently of the generator's target list.
+  const manifests = readdirSync(join(root, "plugins"), {
+    recursive: true,
+    withFileTypes: true,
+  }).filter((entry) => entry.name === "plugin.json");
+  expect(manifests).toHaveLength(4);
+  for (const entry of manifests) {
+    const path = join(entry.parentPath, entry.name);
+    expect(read(path).version, path).toBe("9.8.7");
+  }
+  const server = read(join(root, "server.json"));
+  expect(server.version).toBe("9.8.7");
+  expect(server.packages[0].version).toBe("9.8.7");
   expect(readFileSync(join(root, "packages/util/src/version.ts"), "utf8")).toContain('"9.8.7"');
 });
 
 test.each([
   ["LF", "\n"],
   ["CRLF", "\r\n"],
-])("a %s checkout keeps its line endings and rewrites no unchanged host", (_name, eol) => {
+])("a %s checkout keeps the original Skill bytes and line endings for every host", (_name, eol) => {
   const root = fixture();
   const skills = [
     join(root, "plugins/copilot", skillPath),
@@ -294,8 +318,9 @@ test.each(["plugins/claude/.mcp.json", "packages/claudexor/pi/mcp.json"])(
   (path) => {
     const root = fixture();
     const target = join(root, path);
-    writeFileSync(target, '{"mcpServers":{}}\n');
+    const original = '{"mcpServers":{}}\n';
+    writeFileSync(target, original);
     expect(() => syncPortableAssets(root, true)).toThrow("mcp.json drifted");
-    expect(read(target)).toEqual({ mcpServers: {} });
+    expect(readFileSync(target, "utf8")).toBe(original);
   },
 );

@@ -1,11 +1,10 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { userConfigDir } from "@claudexor/util";
 import {
   CONFIG_DIR_LOGIN_HARNESSES,
   canonicalProfileLoginDir,
-  configDirLoginHarnessList,
   isConfigDirLoginHarness,
 } from "./config-dir-login-harnesses.js";
 
@@ -40,11 +39,6 @@ describe("config-dir login harness membership", () => {
     }
   });
 
-  it("renders the human list the registration and login errors quote", () => {
-    expect(configDirLoginHarnessList()).toBe("claude, codex, cursor, agy, grok");
-    expect(configDirLoginHarnessList()).toBe(CONFIG_DIR_LOGIN_HARNESSES.join(", "));
-  });
-
   it("resolves every member's canonical login dir through its own harness resolver", () => {
     const profiles = join(userConfigDir(), "profiles");
     mkdirSync(profiles, { recursive: true });
@@ -58,6 +52,9 @@ describe("config-dir login harness membership", () => {
         // member falls through to another harness's (more permissive) branch.
         expect(() => canonicalProfileLoginDir(harness, "relative/path")).toThrow(
           /must be absolute/,
+        );
+        expect(() => canonicalProfileLoginDir(harness, dirname(userConfigDir()))).toThrow(
+          /must live under/,
         );
       }
     } finally {

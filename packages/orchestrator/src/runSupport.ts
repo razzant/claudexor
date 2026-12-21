@@ -1,11 +1,8 @@
-/**
- * Run-support helpers: transient retry pacing, gate-derived protected paths,
- * prompt constraints, harness-event payload projection, and the
- * run summary/findings renderers. Pure functions — no orchestrator state.
- */
+/** Stateless run support: retry pacing, gates, prompts, events and summaries. */
 import { maskHarnessEventDiagnostics, type InteractionChannel } from "@claudexor/core";
 import type {
   HarnessEvent,
+  HarnessRunSpec,
   ModeKind,
   ProtectedPathApproval,
   ReviewFinding,
@@ -29,6 +26,7 @@ import { observationsFromEvent, recordHarnessMetric } from "@claudexor/budget";
 import { attemptRoutingCostSample, type AttemptUsageCost } from "./attemptUsageCost.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { blockedDecisionOverride } from "@claudexor/delivery";
+import { claudeWriterEventFields } from "./claude-resume-opening.js";
 
 /** D9: the reviewer NEEDS_HUMAN gate is WINNER-ONLY and FAIL-CLOSED. Only an
  * escalation belonging to the selected deliverable blocks — a losing
@@ -263,6 +261,7 @@ export function harnessEventPayload(
   attemptId: string,
   ev: HarnessEvent,
   afterStop?: boolean,
+  spec?: Pick<HarnessRunSpec, "resume_session_id" | "credential_profile">,
 ): Record<string, unknown> {
   // Working content (text, tool and interaction payloads) is journaled exactly;
   // engine diagnostics are masked through the one shared journal seam (INV-146).
@@ -291,6 +290,7 @@ export function harnessEventPayload(
     usage: ev.usage,
     observed_model: ev.observed_model,
     credential_route: ev.credential_route,
+    ...(harnessId === "claude" ? claudeWriterEventFields(ev, spec) : {}),
     quota: ev.quota,
     rate_limit: ev.rate_limit,
     request_refusal: ev.request_refusal,

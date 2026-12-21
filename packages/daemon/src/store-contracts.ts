@@ -283,6 +283,8 @@ export interface ProjectThreadPort {
     nativeSessionId: string,
     observedModel?: string | null,
     profileId?: string | null,
+    movedFrom?: string | null,
+    checkpointTurnId?: string | null,
   ): void;
   recordLaneCheckpoint(
     id: string,

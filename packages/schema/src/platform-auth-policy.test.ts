@@ -104,6 +104,13 @@ describe("platform-scoped credential policy", () => {
       max_enabled_profiles: 1,
       cleanup_owner: "vendor",
     });
+    const fallback = {
+      identity_scope: "profile",
+      max_enabled_profiles: null,
+      cleanup_owner: "claudexor",
+    };
+    expect(credentialProfilePolicyForPlatform(auth, "native_session", "linux")).toEqual(fallback);
+    expect(credentialProfilePolicyForPlatform(auth, "api_key_env", "win32")).toEqual(fallback);
     expect(auth.managed_login).toEqual({ stdin: "terminal" });
   });
 });
@@ -127,13 +134,14 @@ describe("setup-login wire compatibility", () => {
       setupLogin: { mode: "in_app" },
     });
     expect(supported.setupLogin).toEqual({ mode: "in_app" });
-    expect(
-      HarnessStatusDto.safeParse({
-        id: "agy",
-        status: "ok",
-        setupLogin: { mode: "daemon", requestTransport: "daemon" },
-      }).success,
-    ).toBe(false);
+    for (const setupLogin of [
+      { mode: "daemon" },
+      { mode: "in_app", requestTransport: "daemon" },
+      { mode: "daemon", requestTransport: "daemon" },
+    ])
+      expect(HarnessStatusDto.safeParse({ id: "agy", status: "ok", setupLogin }).success).toBe(
+        false,
+      );
   });
 
   it("carries the same optional projection on catalog rows", () => {
@@ -162,7 +170,10 @@ describe("setup-login wire compatibility", () => {
       },
       setupLogin: { mode: "external_terminal" },
     });
-    expect(row.setupLogin).toEqual({ mode: "external_terminal" });
+    const { setupLogin, ...legacy } = row;
+    expect(setupLogin).toEqual({ mode: "external_terminal" });
+    expect(Object.hasOwn(CatalogHarness.parse(legacy), "setupLogin")).toBe(false);
+    expect(CatalogHarness.parse({ ...legacy, setupLogin: null }).setupLogin).toBeNull();
 
     const catalog = AgentCapabilityCatalog.safeParse({
       ok: true,
@@ -198,7 +209,7 @@ describe("setup-login wire compatibility", () => {
       mcpTools: [],
       runApplyStates: [],
     });
-    expect(catalog.success).toBe(true);
+    expect(catalog.data?.harnesses[0]?.setupLogin).toEqual({ mode: "external_terminal" });
   });
 });
 
@@ -215,30 +226,21 @@ describe("frozen typed profile/setup/quota receipts", () => {
   };
 
   it("accepts every terminal transport code and enforces its command-start boundary", () => {
+    const started = { ...receipt, permitIssuedAt: "2026-08-19T00:00:00Z", commandStarted: true };
     for (const errorCode of [
       "terminal_transport_unavailable",
       "terminal_transport_unsupported",
       "terminal_transport_probe_failed",
-      "terminal_transport_failed",
-    ] as const) {
+    ]) {
       expect(SetupNativeCommandReceipt.safeParse({ ...receipt, errorCode }).success).toBe(true);
+      expect(SetupNativeCommandReceipt.safeParse({ ...started, errorCode }).success).toBe(false);
     }
-    expect(
-      SetupNativeCommandReceipt.safeParse({
-        ...receipt,
-        permitIssuedAt: "2026-08-19T00:00:00Z",
-        commandStarted: true,
-        errorCode: "terminal_transport_probe_failed",
-      }).success,
-    ).toBe(false);
-    expect(
-      SetupNativeCommandReceipt.safeParse({
-        ...receipt,
-        permitIssuedAt: "2026-08-19T00:00:00Z",
-        commandStarted: true,
-        errorCode: "terminal_transport_failed",
-      }).success,
-    ).toBe(true);
+    for (const facts of [receipt, started]) {
+      expect(
+        SetupNativeCommandReceipt.safeParse({ ...facts, errorCode: "terminal_transport_failed" })
+          .success,
+      ).toBe(true);
+    }
   });
 
   it("admits the exact ambiguity quota reason", () => {

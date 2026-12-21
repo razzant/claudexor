@@ -244,13 +244,16 @@ import Testing
         reducer.apply(call(1, "bg", "sleep 45"))
         reducer.apply(result(2, "bg", handoff))
         let before = reducer.blocks
-        let claim = refined(3, "bg", outcome: #"{"state":"exited"}"#, extraTool: #","exit_code":0,"status":"ok""#)
-        let applied = reducer.apply(claim)
-        #expect(!applied)
-        #expect(reducer.blocks == before)
-        #expect(tool(reducer, 0)?.status == .unconfirmed)
-        #expect(tool(reducer, 0)?.exitCode == nil)
-        #expect(tool(reducer, 0)?.commandOutcome?.state == .backgrounded)
+        for outcome in [#"{"state":"exited"}"#, #"{"state":"exited","completion_status":"success"}"#] {
+            let claim = refined(3, "bg", outcome: outcome, extraTool: #","exit_code":0,"status":"ok""#)
+            var copy = reducer
+            let applied = copy.apply(claim)
+            #expect(!applied)
+            #expect(copy.blocks == before)
+            #expect(tool(copy, 0)?.status == .unconfirmed)
+            #expect(tool(copy, 0)?.exitCode == nil)
+            #expect(tool(copy, 0)?.commandOutcome?.state == .backgrounded)
+        }
     }
 
     /// Unknown stays unknown: a word no protocol source defines, or none at all,
@@ -290,7 +293,9 @@ import Testing
         var reducer = TranscriptReducer()
         reducer.apply(call(1, "bg", "sleep 45"))
         reducer.apply(result(2, "bg", handoff))
-        reducer.apply(refined(3, "bg"))
+        let accepted = reducer.apply(refined(3, "bg"))
+        #expect(accepted)
+        #expect(tool(reducer, 0)?.commandOutcome?.completionStatus == .success)
         let reported = reducer.blocks
         let later = #"{"state":"completion_reported","shell_id":"148478","completion_status":"error"}"#
         let applied = reducer.apply(refined(4, "bg", outcome: later))

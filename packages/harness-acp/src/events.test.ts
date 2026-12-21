@@ -17,7 +17,9 @@ describe("ACP event translation", () => {
     expect(new AcpEvents("s").update(message("Info: Disabled tools: bash\n"))[0]?.type).toBe(
       "message",
     );
-    events.update(message("Checking..."));
+    expect(events.update(message("Checking..."))).toMatchObject([
+      { type: "message", text: "Checking...", payload: { delta: true } },
+    ]);
     const call = {
       sessionUpdate: "tool_call",
       toolCallId: "t",
@@ -26,7 +28,9 @@ describe("ACP event translation", () => {
       status: "in_progress",
     };
     events.update(call);
-    events.update(message("child answer", true));
+    expect(events.update(message("child answer", true))).toMatchObject([
+      { type: "status", payload: { child_message: "child answer" } },
+    ]);
     events.update({ sessionUpdate: "tool_call_update", toolCallId: "t", status: "completed" });
     events.update(message("Done. "));
     events.update(message("Next."));
@@ -77,6 +81,10 @@ describe("ACP event translation", () => {
       { sessionUpdate: "usage_update", used: 2500, size: 8000 },
     ];
     const events = updates.flatMap((update) => parser.update(update));
+    expect(events.slice(0, 2)).toMatchObject([
+      { type: "thinking", text: "Thinking" },
+      { type: "status", plan_progress: { items: [{ title: "Check", status: "in_progress" }] } },
+    ]);
     expect(validateTypedStream(events)).toMatchObject({
       toolCalls: 1,
       toolResults: 1,
@@ -113,7 +121,7 @@ describe("ACP event translation", () => {
 
   // ACP v1 tool_call_update frames carry only changed fields; an absent field
   // keeps its previous value, so the result reads the accumulated call.
-  const split = (output: Record<string, unknown>) => {
+  const split = (output: Record<string, unknown>, terminal: Record<string, unknown>) => {
     const events = new AcpEvents("s");
     events.update({
       sessionUpdate: "tool_call",
@@ -129,54 +137,34 @@ describe("ACP event translation", () => {
       sessionUpdate: "tool_call_update",
       toolCallId: "t",
       status: "completed",
+      ...terminal,
     });
   };
   it.each([
-    [{ exitCode: 7 }, "error", 7],
-    [{ isError: true }, "error", undefined],
-    [{ success: false }, "error", undefined],
-    [{ exitCode: 0 }, "ok", 0],
-    [{ output: "done" }, "ok", undefined],
-  ])("keeps rawOutput %j across a split terminal update", (output, status, exitCode) => {
-    expect(split(output)).toEqual([
-      expect.objectContaining({
-        type: "tool_result",
-        tool: {
-          name: "Run tests",
-          kind: "command",
-          use_id: "t",
-          status,
-          ...(exitCode === undefined ? {} : { exit_code: exitCode }),
-        },
-      }),
-    ]);
-  });
-
-  // The ACP SDK treats a null field like an omitted one: it keeps the earlier value.
-  it("keeps the earlier facts when a later frame sends null fields", () => {
-    const events = new AcpEvents("s");
-    events.update({
-      sessionUpdate: "tool_call",
-      toolCallId: "t",
-      title: "Run tests",
-      kind: "execute",
-      status: "in_progress",
-    });
-    events.update({
-      sessionUpdate: "tool_call_update",
-      toolCallId: "t",
-      rawOutput: { exitCode: 7 },
-    });
-    expect(
-      events.update({
-        sessionUpdate: "tool_call_update",
-        toolCallId: "t",
-        status: "completed",
-        rawOutput: null,
-        title: null,
-      })[0]?.tool,
-    ).toEqual({ name: "Run tests", kind: "command", use_id: "t", status: "error", exit_code: 7 });
-  });
+    [{ exitCode: 7 }, {}, "error", 7],
+    // The ACP SDK treats a null field like an omitted one.
+    [{ exitCode: 7 }, { rawOutput: null, title: null }, "error", 7],
+    [{ isError: true }, {}, "error", undefined],
+    [{ success: false }, {}, "error", undefined],
+    [{ exitCode: 0 }, {}, "ok", 0],
+    [{ output: "done" }, {}, "ok", undefined],
+  ] as const)(
+    "keeps rawOutput %j across a split terminal update %j",
+    (output, terminal, status, exitCode) => {
+      expect(split(output, terminal)).toEqual([
+        expect.objectContaining({
+          type: "tool_result",
+          tool: {
+            name: "Run tests",
+            kind: "command",
+            use_id: "t",
+            status,
+            ...(exitCode === undefined ? {} : { exit_code: exitCode }),
+          },
+        }),
+      ]);
+    },
+  );
 
   it("names the result from fields that arrived after the tool call", () => {
     const events = new AcpEvents("s");
@@ -207,16 +195,17 @@ describe("ACP event translation", () => {
   it("retains a diff that arrives before the tool finishes", () => {
     const events = new AcpEvents("s");
     expect(
-      events
-        .update({
-          sessionUpdate: "tool_call",
-          toolCallId: "t",
-          kind: "edit",
-          status: "in_progress",
-          content: [{ type: "diff", path: "a", oldText: "old", newText: "new" }],
-        })
-        .map((e) => e.type),
-    ).toEqual(["tool_call", "file_change"]);
+      events.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "t",
+        kind: "edit",
+        status: "in_progress",
+        content: [{ type: "diff", path: "a", oldText: "old", newText: "new" }],
+      }),
+    ).toMatchObject([
+      { type: "tool_call" },
+      { type: "file_change", payload: { path: "a", old_text: "old", new_text: "new" } },
+    ]);
     expect(
       events
         .update({ sessionUpdate: "tool_call_update", toolCallId: "t", status: "completed" })

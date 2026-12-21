@@ -389,11 +389,31 @@ describe("Q2 account reset", () => {
         clientId: "fixture",
       };
       const executing = operations.create(input);
-      await vi.waitFor(() => expect(f.store.facts().flusher.pending_waiters).toBe(1));
+      await vi.waitFor(
+        () => expect(f.store.facts().flusher.pending_waiters, "reset intent barrier").toBe(1),
+        { timeout: 10000 },
+      );
+      const intents = f.store
+        .prepare("SELECT id FROM command WHERE kind='account_reset'")
+        .all()
+        .map(({ id }) => f.commands.get(String(id)));
       expect(consume).not.toHaveBeenCalled();
       if (mode === "success") await pass(f.store);
       else f.store.flusherControl.requestExit(17);
       const receipt = await executing;
+      expect(intents).toMatchObject([
+        {
+          id: receipt.id,
+          state: "running",
+          result: {
+            id: receipt.id,
+            request: input.request,
+            state: "running",
+            outcome: "pending",
+            completed_at: null,
+          },
+        },
+      ]);
       expect(receipt.state).toBe("completed");
       if (mode === "success") {
         expect(consume).toHaveBeenCalledOnce();
@@ -404,6 +424,7 @@ describe("Q2 account reset", () => {
         expect(receipt).toMatchObject({
           outcome: "unavailable",
           detail: "store_flush_unavailable",
+          readback: { state: "failed", attempted_at: null, detail: "store_flush_unavailable" },
         });
       }
       const generation = f.store.facts().flusher.generation;

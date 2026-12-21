@@ -22,6 +22,14 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  identify,
+  allAlive,
+  publishedPid,
+  until,
+} from "../../core/src/test-support/process-fixtures.js";
+import { observeScopeWrites } from "./test-support/scope-writes.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -203,7 +211,7 @@ async function joined(scenario: Scenario): Promise<void> {
       hold: holdFrames,
       held,
       written,
-      ...(scenario.afterDrain ? { afterDrain } : {}),
+      ...(scenario.afterDrain || scenario.stallMs ? { afterDrain } : {}),
       mode: scenario.mode ?? "quiet",
       split: scenario.buffered,
       partial: scenario.buffered,
@@ -218,6 +226,8 @@ async function joined(scenario: Scenario): Promise<void> {
   let drainedAt = 0;
   let aliveAfterDrain = false;
   let atTerminal: unknown;
+  const writes = scenario.writeFailure ? observeScopeWrites() : undefined;
+  let stall: { state: string; elapsed: number; written: boolean } | undefined;
   let releaseDrain!: () => void;
   const drained = new Promise<void>((resolve) => {
     releaseDrain = resolve;
@@ -228,7 +238,7 @@ async function joined(scenario: Scenario): Promise<void> {
   let writtenAtRelease: boolean | null = null;
   const holderPid = (): number | undefined =>
     existsSync(identity)
-      ? (JSON.parse(readFileSync(identity, "utf8")) as { pid: number }).pid
+      ? publishedPid(String(JSON.parse(readFileSync(identity, "utf8")).pid), "drain holder")
       : undefined;
   const alive = (): boolean => {
     const pid = holderPid();
@@ -289,12 +299,6 @@ async function joined(scenario: Scenario): Promise<void> {
             onExit: () => {
               directExitAt = Date.now();
               trace.push("direct-exit");
-              const pid = holderPid();
-              if (scenario.stallMs && pid) {
-                // A scheduler stall of the descendant longer than the quiet bound.
-                process.kill(pid, "SIGSTOP");
-                setTimeout(() => process.kill(pid, "SIGCONT"), scenario.stallMs);
-              }
             },
             reap: async (opts) => {
               // Synchronization only: let real EOF and post-exit bytes arrive
@@ -339,6 +343,32 @@ async function joined(scenario: Scenario): Promise<void> {
               holding = true;
               trace.push("held");
               writeFileSync(held, "first hold frame taken\n"); // the descendant may now let its root exit
+              if (scenario.stallMs) {
+                // The holder waits at its write gate after the root exits. Open it while
+                // the holder is stopped: only SIGCONT can let the late frames through.
+                await until(
+                  "holder to observe root exit",
+                  () => directExitAt > 0 && existsSync(afterExit),
+                  EXIT_DRAIN_MAX_MS,
+                );
+                const pid = holderPid()!;
+                const own = await identify([pid]);
+                const started = performance.now();
+                process.kill(pid, "SIGSTOP");
+                try {
+                  writeFileSync(afterDrain, "write gate open\n");
+                  await sleep(scenario.stallMs);
+                  stall = {
+                    elapsed: performance.now() - started,
+                    state: execFileSync("ps", ["-o", "state=", "-p", String(pid)], {
+                      encoding: "utf8",
+                    }).trim(),
+                    written: existsSync(written),
+                  };
+                } finally {
+                  if (await allAlive(own)) process.kill(pid, "SIGCONT");
+                }
+              }
               if (!scenario.productionReader) {
                 // Consume nothing more until the root exited and every late frame is in
                 // the pipe (finite: until the descendant closed it too).
@@ -420,9 +450,7 @@ async function joined(scenario: Scenario): Promise<void> {
           "final",
           "process_scope.yaml",
         );
-        atTerminal = scenario.writeFailure
-          ? "write-failed"
-          : new ArtifactStore(repo).readYaml(path);
+        atTerminal = writes ? writes(path) : new ArtifactStore(repo).readYaml(path);
       },
     });
     const runEvents = readRunEvents(join(result.runDir, "events.jsonl")).events;
@@ -486,6 +514,11 @@ async function joined(scenario: Scenario): Promise<void> {
       expect(drainedAt - directExitAt).toBeGreaterThanOrEqual(EXIT_DRAIN_MAX_MS);
     else expect(drainedAt - directExitAt).toBeLessThan(EXIT_DRAIN_MAX_MS);
     if (scenario.buffered) expect(paused).toBe(true);
+    if (scenario.stallMs) {
+      expect(stall?.state).toMatch(/^T/);
+      expect(stall?.elapsed).toBeGreaterThan(EXIT_DRAIN_MS);
+      expect(stall?.written).toBe(false);
+    }
     if (!scenario.cancel) {
       const terminal = runEvents.find(
         (event) => event.type === "harness.event" && event.payload["type"] === "completed",
@@ -497,8 +530,11 @@ async function joined(scenario: Scenario): Promise<void> {
       );
     }
     expect(Object.hasOwn(body.summary, "processScope")).toBe(true);
-    if (scenario.writeFailure) expect(body.summary.processScope).toBeNull();
-    else {
+    if (writes) {
+      expect(atTerminal).toEqual(["rejected"]);
+      expect(writes(join(result.runDir, "final", "process_scope.yaml"))).toEqual(["rejected"]);
+      expect(body.summary.processScope).toBeNull();
+    } else {
       expect(RunProcessScopeOutcome.parse(atTerminal)).toMatchObject({
         settled: false,
         census: "unsupported",
@@ -520,7 +556,40 @@ async function joined(scenario: Scenario): Promise<void> {
       expect(body.summary.outputConformance).not.toBe("passed");
       expect(body.primaryOutput?.kind).not.toBe("structured_output");
       if (scenario.cancel) expect(result.lifecycle).toBe("cancelled");
-      else expect(adapterEvents.some((event) => event.type === "error")).toBe(true);
+      else {
+        const failure = adapterEvents.find((event) => event.type === "error");
+        const confirmed = scenario.cleanup === "confirmed" && process.platform !== "win32";
+        // Unproven process death outranks the late frame; a late systemError keeps its own words.
+        expect(failure?.error).toContain(
+          !confirmed
+            ? "termination could not be confirmed"
+            : scenario.frames?.includes(rootFrames[0]!)
+              ? "settled in systemError"
+              : "invalidated during process teardown",
+        );
+        if (confirmed) {
+          expect(failure?.payload?.code).toBe("codex_app_server_failure");
+          expect(failure?.payload).not.toHaveProperty("termination_unconfirmed");
+        }
+        if (scenario.cleanup !== "confirmed") {
+          const { pid, parent: pgid } = JSON.parse(readFileSync(identity, "utf8"));
+          const unresolved =
+            scenario.cleanup === "survivor" || scenario.cleanup === "empty"
+              ? []
+              : [{ pgid, reason: WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE }];
+          if (scenario.cleanup === "mixed")
+            unresolved.push({ pgid, reason: "identity_unavailable" });
+          const expected = {
+            code: "codex_control_loss",
+            termination_unconfirmed: {
+              survivors: scenario.cleanup === "survivor" ? [pid] : [],
+              unresolved,
+            },
+          };
+          expect(failure?.payload).toMatchObject(expected);
+          expect(adapterEvents.at(-1)?.payload).toMatchObject(expected);
+        }
+      }
     } else {
       expect(result.lifecycle).toBe("succeeded");
       expect(body.summary.outputConformance).toBe("passed");

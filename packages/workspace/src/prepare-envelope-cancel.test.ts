@@ -11,14 +11,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  type CaptureResult,
   mintRunScopeMarker,
   preparationQuiet,
   reapScopeMembers,
   WorkspaceError,
 } from "@claudexor/core";
-import { ensureGitRepository, GitInitializationError } from "./git.js";
+import { git as workspaceGit, ensureGitRepository, GitInitializationError } from "./git.js";
 import {
   PreparationCancelled,
   PreparationStopped,
@@ -42,6 +43,7 @@ import {
   until,
   type Identity,
 } from "../../core/src/test-support/process-fixtures.js";
+import { recordGitCalls } from "../test-support/git-launcher.js";
 import { ensureObjectStore, objectStorePath } from "./object-store.js";
 import { acquirePruneLock, controlDir } from "./object-store-leases.js";
 
@@ -50,9 +52,26 @@ import { acquirePruneLock, controlDir } from "./object-store-leases.js";
 // can hang) is ended through the existing process owner and awaited to its close;
 // the never-started envelope its creator made is removed; nothing is left running.
 
+// Observe the real capture on its way back, before workspace cleanup.
+let atAddClose: ((result: CaptureResult) => void) | undefined;
+vi.mock("@claudexor/core", async (original) => {
+  const core = await original<typeof import("@claudexor/core")>();
+  const runCaptureRaw: typeof core.runCaptureRaw = (cmd, args, opts) => {
+    const result = core.runCaptureRaw(cmd, args, opts);
+    if (!atAddClose || cmd !== "git" || !args.includes("add") || !opts?.env?.GIT_INDEX_FILE)
+      return result;
+    return result.then((capture) => {
+      atAddClose?.(capture);
+      return capture;
+    });
+  };
+  return { ...core, runCaptureRaw };
+});
+
 const dirs: string[] = [];
 const releases: string[] = [];
 afterEach(() => {
+  atAddClose = undefined;
   // Never leave a held child behind, whatever a failed assertion skipped.
   for (const release of releases.splice(0)) writeFileSync(release, "");
   for (const dir of dirs.splice(0)) {
@@ -254,6 +273,11 @@ posixDescribe("Stop reaches envelope preparation (#694)", () => {
     writeFileSync(join(repo, "x.held"), "dirty\n");
     const stop = new AbortController();
     stop.abort();
+    const { home, started, reset } = recordGitCalls(root);
+    setEnv({ HOME: home });
+    expect((await workspaceGit(repo, ["rev-parse", "HEAD"])).code).toBe(0);
+    expect(started()).toHaveLength(1);
+    reset();
     const wsm = new WorkspaceManager(repo, { runtimeRoot: runtime });
     for (const options of [
       { inPlace: true },
@@ -269,6 +293,7 @@ posixDescribe("Stop reaches envelope preparation (#694)", () => {
           ...options,
         }),
       ).rejects.toBeInstanceOf(PreparationCancelled);
+    expect(started()).toEqual([]);
     expect(existsSync(join(runtime, "workspaces", "t1", "a01"))).toBe(false);
     expect(existsSync(hold.pids)).toBe(false);
   });
@@ -284,14 +309,25 @@ posixDescribe("Stop reaches envelope preparation (#694)", () => {
       useFilter(gitFilterCommand(hold.program), "clean");
       writeFileSync(join(repo, "x.held"), "dirty\n");
       const statusBefore = git(repo, ["status", "--porcelain"]);
+      const base = join(runtime, "workspaces", "t2", "a01");
+      const stopped: unknown[] = [];
+      let answered = false;
+      atAddClose = (capture) => {
+        if (capture.termination)
+          stopped.push({ termination: capture.termination, held: existsSync(base), answered });
+      };
       const stop = new AbortController();
-      const created = new WorkspaceManager(repo, { runtimeRoot: runtime }).create({
-        taskId: "t2",
-        attemptId: "a01",
-        dirtyPolicy: "snapshot",
-        inPlace,
-        signal: stop.signal,
-      });
+      const created = new WorkspaceManager(repo, { runtimeRoot: runtime })
+        .create({
+          taskId: "t2",
+          attemptId: "a01",
+          dirtyPolicy: "snapshot",
+          inPlace,
+          signal: stop.signal,
+        })
+        .finally(() => {
+          answered = true;
+        });
       await until("the clean filter to hold", () => publishedPids(hold.pids).length >= 2);
       const held = await identify(publishedPids(hold.pids));
       expect(await allAlive(held)).toBe(true);
@@ -299,9 +335,15 @@ posixDescribe("Stop reaches envelope preparation (#694)", () => {
       const outcome = await settled(created);
       expect(outcome.settled).toBe(true);
       expect(outcome.error).toBeInstanceOf(PreparationCancelled);
-      // The children were awaited to their close before the stop was reported.
+      expect(stopped).toEqual([
+        {
+          termination: { status: "confirmed", proof: "group_empty" },
+          held: true,
+          answered: false,
+        },
+      ]);
       await until("the stopped children to exit", () => allEnded(held), 10_000);
-      expect(existsSync(join(runtime, "workspaces", "t2", "a01"))).toBe(false);
+      expect(existsSync(base)).toBe(false);
       // The user's tree, index and lock state are as they were.
       expect(readFileSync(join(repo, "x.held"), "utf8")).toBe("dirty\n");
       expect(existsSync(join(repo, ".git", "index.lock"))).toBe(false);
@@ -441,7 +483,12 @@ posixDescribe("Stop reaches envelope preparation (#694)", () => {
     expect(await allAlive([initChild])).toBe(true); // the shared child keeps running for its owner
     writeFileSync(release, "");
     const made = await settled(owner);
+    expect(made.settled).toBe(true);
     expect(made.error).toBeUndefined();
+    expect(made.value).toEqual({
+      store: objectStorePath(repo),
+      objectFormat: git(repo, ["rev-parse", "--show-object-format"]),
+    });
     await until("the shared child to exit", () => allEnded([initChild]), 10_000);
     const store = objectStorePath(repo);
     expect(existsSync(join(store, "HEAD"))).toBe(true);
@@ -451,24 +498,8 @@ posixDescribe("Stop reaches envelope preparation (#694)", () => {
   it("an existing store's format read takes the stop: a stopped caller starts no Git, an ordinary one reads it", async () => {
     const { root, repo } = world();
     const { objectFormat } = await ensureObjectStore(repo);
-    // The spawn layer searches the HOME-relative launcher directories first.
-    const home = join(root, "home");
-    const bin = join(home, ".local", "bin");
-    mkdirSync(bin, { recursive: true });
-    const calls = join(root, "calls");
-    writeFileSync(
-      join(bin, "git"),
-      [
-        "#!/bin/sh",
-        `echo "$*" >> ${shellQuote(calls)}`,
-        `exec ${shellQuote(REAL_GIT)} "$@"`,
-        "",
-      ].join("\n"),
-      { mode: 0o755 },
-    );
+    const { home, started } = recordGitCalls(root);
     setEnv({ HOME: home });
-    const started = () =>
-      existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean) : [];
     const stop = new AbortController();
     stop.abort();
     await expect(ensureObjectStore(repo, objectFormat, stop.signal)).rejects.toBeInstanceOf(
@@ -528,7 +559,7 @@ function useRequiredFilter(command: string, side: "clean" | "smudge"): void {
 /** The left children these tests identified: ended by that identity, whatever a test skipped. */
 const own: Identity[] = [];
 const endOwn = (): Promise<void> => endIdentified(own);
-afterEach(endOwn);
+afterEach(() => endIdentified(own.splice(0)));
 
 /** A committed `.held` file, so the private clone's checkout runs the smudge filter. */
 function heldWorld(): { root: string; repo: string; runtime: string } {

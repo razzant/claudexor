@@ -7,9 +7,10 @@ import {
   validateTypedStream,
   type FixtureStreamExpectations,
 } from "@claudexor/core";
-import { HarnessEvent } from "@claudexor/schema";
+import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { parse as parseYaml } from "yaml";
-import { createCursorParser } from "./parse.js";
+import { createCursorParser, type CursorEventParser } from "./parse.js";
+import { createCursorAdapter } from "./index.js";
 
 const PLAN_FIXTURES = fileURLToPath(new URL("../fixtures/plan", import.meta.url));
 const fixtureManifest = parseYaml(
@@ -22,7 +23,13 @@ function replayFixture(
   planMode: boolean,
   nativePlanMode = planMode,
 ): HarnessEvent[] {
-  const parse = createCursorParser("vendor_native", "native_session", planMode, nativePlanMode);
+  return replay(
+    fixture,
+    createCursorParser("vendor_native", "native_session", planMode, nativePlanMode),
+  );
+}
+
+function replay(fixture: string, parse: CursorEventParser): HarnessEvent[] {
   return readFileSync(join(PLAN_FIXTURES, fixture), "utf8")
     .split("\n")
     .filter(Boolean)
@@ -76,10 +83,14 @@ describe("cursor plan-mode createPlan recovery (Defect 1)", () => {
     expect(events.some((e) => e.payload?.["plan_uri_fallback"] === true)).toBe(false);
   });
 
-  it("no planUri and no plan text anywhere → honest failure (no recovered plan)", () => {
+  it("does not recover a plan when both the URI and the text are missing", () => {
     const events = replayPlan("plan-no-plan.jsonl");
     for (const e of events) expect(() => HarnessEvent.parse(e)).not.toThrow();
 
+    expect(events.map((e) => e.type)).toEqual(["started", "tool_call", "tool_result", "usage"]);
+    expect(events[1]?.tool).toMatchObject({ name: "createPlan", use_id: "p1" });
+    expect(events[2]?.tool).toMatchObject({ name: "createPlan", use_id: "p1", status: "ok" });
+    expect(events[3]?.usage?.cost_usd).toBe(0.01);
     // Nothing to recover: no final plan message, no fabricated fallback.
     expect(events.some((e) => e.payload?.["plan_recovered"] === true)).toBe(false);
     expect(events.some((e) => e.payload?.["plan_uri_fallback"] === true)).toBe(false);
@@ -88,40 +99,43 @@ describe("cursor plan-mode createPlan recovery (Defect 1)", () => {
   });
 
   it("read-only probe misses stay real errors in NON-plan (agent) mode", () => {
-    const parse = createCursorParser("vendor_native", "native_session", false);
-    const events = [
-      parse({ type: "system", subtype: "init", model: "gpt-5" }, "s1"),
-      parse(
-        {
-          type: "tool_call",
-          subtype: "started",
-          call_id: "r1",
-          tool_call: { readToolCall: { args: { path: "missing.ts" } } },
-        },
-        "s1",
-      ),
-      parse(
-        {
-          type: "tool_call",
-          subtype: "completed",
-          call_id: "r1",
-          tool_call: {
-            readToolCall: {
-              args: { path: "missing.ts" },
-              result: { error: { errorMessage: "x" } },
-            },
-          },
-        },
-        "s1",
-      ),
-    ].flatMap((e) => e ?? []);
-    expect(events.some(isErrorResult)).toBe(true);
+    const events = replayFixture("plan-empty-uri-inline.jsonl", false);
+    const miss = events.find(
+      (event) => event.type === "tool_result" && event.tool?.use_id === "r1",
+    );
+    expect(miss?.tool).toMatchObject({
+      name: "read",
+      target: "context/context_pack.yaml",
+      status: "error",
+      error_summary: expect.stringContaining("File not found"),
+    });
   });
 
-  it("read-only Ask transport never lets createPlan fallback replace the final WorkReport", () => {
+  it("read-only Ask transport never lets createPlan fallback replace the final WorkReport", async () => {
     const envelope =
       '```json\n{"work_report":{"state":"completed","required_inputs":[]},"output":"PLAN_OK"}\n```';
-    const events = replayPlan("plan-ask-createplan-precedence.jsonl", false);
+    const adapter = createCursorAdapter({
+      cursorApiKey: () => null,
+      nativeAuthOk: async () => ({ kind: "authenticated" }),
+      runCliHarness: async function* ({ parseEvent }) {
+        yield* replay("plan-ask-createplan-precedence.jsonl", parseEvent);
+      },
+    });
+    const spec = HarnessRunSpec.parse({
+      session_id: "ses-plan",
+      intent: "plan",
+      prompt: "make a plan",
+      cwd: "/repo",
+      access: "readonly",
+      env: { AGENT_CLI_CREDENTIAL_STORE: "file" },
+    });
+    const events: HarnessEvent[] = [];
+    for await (const event of adapter.run(spec)) events.push(event);
+    expect(events.filter((e) => e.type === "message" && e.final)).toHaveLength(1);
+    expect(events.find((e) => e.type === "tool_result")?.tool).toMatchObject({
+      name: "createPlan",
+      use_id: "p1",
+    });
     const final = finalMessage(events);
     expect(final?.text).toBe(envelope);
     expect(final?.text).not.toContain("STALE_NATIVE_PLAN");
@@ -133,7 +147,6 @@ describe("cursor plan-mode createPlan recovery (Defect 1)", () => {
   it("replays the recorded native Ask WorkReport stream with conformance parity", () => {
     const fixture = "plan-ask-workreport-recorded.jsonl";
     const events = replayPlan(fixture, false);
-    for (const event of events) expect(() => HarnessEvent.parse(event)).not.toThrow();
 
     const expectations = fixtureManifest.fixtures[`plan/${fixture}`]?.expectations;
     expect(expectations).toBeTruthy();
@@ -158,7 +171,6 @@ describe("cursor plan-mode createPlan recovery (Defect 1)", () => {
 
     for (const planMode of [true, false]) {
       const events = replayFixture(fixture, planMode, false);
-      for (const event of events) expect(() => HarnessEvent.parse(event)).not.toThrow();
       expect(streamExpectationViolations(events, expectations!)).toEqual([]);
 
       const stats = validateTypedStream(events);
@@ -175,6 +187,8 @@ describe("cursor plan-mode createPlan recovery (Defect 1)", () => {
         (event) => event.type === "tool_result" && event.tool?.status === "denied",
       );
       expect(denied?.tool?.kind).toBe("command");
+      expect(denied?.tool?.command_outcome).toBeUndefined();
+      expect(denied?.payload).toBeUndefined();
       expect(denied?.tool?.error_summary).toBeUndefined();
       expect(denied?.tool?.content_summary).toContain("permissionDenied");
       expect(denied?.tool?.content_summary).toContain("Ask mode");

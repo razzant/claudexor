@@ -97,19 +97,15 @@ describe("subscription window exhaustion", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("refuses with a typed code, category and structural reset time", () => {
-    expect(refusal()).toMatchObject({
+  it("lands in failure.yaml as machine-readable fields, not prose", () => {
+    const error = refusal();
+    const expected = {
       code: "subscription_window_exhausted",
       category: "harness_unavailable",
       resetsAt: RESETS_AT,
-    });
-  });
-
-  it("lands in failure.yaml as machine-readable fields, not prose", () => {
-    const failure = terminalFailure(refusal());
-    expect(failure.code).toBe("subscription_window_exhausted");
-    expect(failure.category).toBe("harness_unavailable");
-    expect(failure.resetsAt).toBe(RESETS_AT);
+    };
+    expect(error).toMatchObject(expected);
+    expect(terminalFailure(error)).toMatchObject(expected);
   });
 
   it("records the owner-reserve basis of a strict-pin refusal through the routing terminal", async () => {
@@ -167,18 +163,14 @@ describe("subscription window exhaustion", () => {
     expect(failure.nextActions.join(" ")).toContain("reserve");
   });
 
-  it("still defaults an untyped throw to internal with no reset time", () => {
-    const failure = terminalFailure(new Error("something broke"));
+  it.each([
+    new Error("something broke"),
+    Object.assign(new Error("adapter said timeout"), { category: "timeout" }),
+  ])("keeps unrelated errors internal without a code or reset (%s)", (error) => {
+    const failure = terminalFailure(error);
     expect(failure.category).toBe("internal");
     expect(failure.code).toBeNull();
     expect(failure.resetsAt).toBeNull();
-  });
-
-  it("ignores a foreign category an unrelated error happens to carry", () => {
-    const failure = terminalFailure(
-      Object.assign(new Error("adapter said timeout"), { category: "timeout" }),
-    );
-    expect(failure.category).toBe("internal");
   });
 });
 
@@ -367,6 +359,41 @@ describe("credential pool exhaustion (A5)", () => {
       sawRetryable: false,
     });
     expect(result).toBeNull();
+
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const stale: QuotaSnapshot = {
+      ...meteredCooldown,
+      freshness: "stale",
+      observed_at: "2020-01-01T00:00:00.000Z",
+    };
+    const limited = await rotateSpecOnTypedLimit({
+      ...rotateArgs([stale], LATE),
+      registry: [metered],
+      probeReadyProfiles: async () => new Set(["metered"]),
+      emit: (type, payload) => events.push({ type, payload }),
+    });
+    expect(events).toMatchObject([
+      {
+        type: "route.profile.rotation_exhausted",
+        payload: {
+          candidates: [
+            {
+              profile_id: "metered",
+              rejected: "credential_kind_mismatch",
+              cooldown: { resets_at: MID },
+            },
+          ],
+        },
+      },
+    ]);
+    // The metered window is diagnostic only. It cannot reopen the subscription earlier.
+    expect(limited).toMatchObject({
+      poolExhausted: {
+        code: "credential_pool_exhausted",
+        resetsAt: LATE,
+        problem: { context: { poolCauses: [] } },
+      },
+    });
   });
 
   it("lands in failure.yaml with its code and folded reset intact", async () => {
@@ -418,23 +445,45 @@ describe("credential pool exhaustion (A5)", () => {
     expect(events).toEqual(["route.profile.headroom_exceeded"]);
   });
 
-  it("legacy default subject under rotate: a bare headroom breach with no alternative PROCEEDS (not proven spent)", () => {
-    const kept = preflightDefaultSubject({
-      harnessId: "claude",
-      policy: rotatePolicy,
-      registry: [],
-      snapshots: [
-        // 0.91 of the DEFAULT subject's window — proximity, not exhaustion.
-        snapshotFor(null, { used_ratio: 0.91, resets_at: RESETS_AT, window_seconds: 604800 }),
-      ],
-      readyProfileIds: new Set(),
-      defaultRoute: "local_session",
-      emit: () => {},
-    });
-    // null = keep the default subject: the run proceeds and the vendor is
-    // the truth (a bare breach never becomes a pool terminal).
-    expect(kept).toBeNull();
-  });
+  it.each([false, true])(
+    "keeps the default subject without a provider block (active reserve=%s)",
+    (active) => {
+      const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      const reset = new Date(Date.now() + (active ? 1 : -1) * 3600_000).toISOString();
+      const kept = preflightDefaultSubject({
+        harnessId: "claude",
+        policy: rotatePolicy,
+        registry: [],
+        snapshots: [
+          snapshotFor(null, { used_ratio: 0.91, resets_at: reset, window_seconds: 604800 }),
+        ],
+        readyProfileIds: new Set(),
+        defaultRoute: "local_session",
+        emit: (type, payload) => events.push({ type, payload }),
+      });
+      expect(kept).toBeNull();
+      expect(events).toMatchObject(
+        active
+          ? [
+              {
+                type: "route.profile.headroom_exceeded",
+                payload: {
+                  basis: "owner_reserve",
+                  constraint_id: "window",
+                  used_ratio: 0.91,
+                  threshold: 0.9,
+                  resets_at: reset,
+                },
+              },
+              {
+                type: "route.profile.rotation_exhausted",
+                payload: { reason: "profile_headroom_preflight", candidates: [] },
+              },
+            ]
+          : [],
+      );
+    },
+  );
 
   it("preflight default subject: its own live block with a fully-blocked pool refuses TYPED with the earliest reset", () => {
     expect(() =>
@@ -455,6 +504,8 @@ describe("credential pool exhaustion (A5)", () => {
 
   it("reads the quota authority once, after both probes; the exhausted event and terminal agree (#457)", async () => {
     const order: string[] = [];
+    const done: string[] = [];
+    let finishedAtRead: string[] = [];
     // A second read would see different evidence; one read keeps the event
     // and the terminal on the same value.
     const reads = [
@@ -466,19 +517,25 @@ describe("credential pool exhaustion (A5)", () => {
       ...rotateArgs([], LATE),
       quotaSnapshots: () => {
         order.push("quota");
+        finishedAtRead = [...done];
         return reads[order.filter((step) => step === "quota").length - 1] ?? [];
       },
       probeReadyProfiles: async () => {
         order.push("ready");
+        await Promise.resolve();
+        done.push("ready");
         return new Set(["b", "c"]);
       },
       probeCurrentSubject: async () => {
         order.push("subject");
+        await Promise.resolve();
+        done.push("subject");
         return null;
       },
       emit: (type, payload) => events.push({ type, payload }),
     });
     expect(order).toEqual(["ready", "subject", "quota"]);
+    expect(finishedAtRead.sort()).toEqual(["ready", "subject"]);
     const exhausted = events.find((e) => e.type === "route.profile.rotation_exhausted");
     expect(exhausted?.payload["candidates"]).toEqual(
       expect.arrayContaining([
@@ -495,6 +552,20 @@ describe("credential pool exhaustion (A5)", () => {
       reads += 1;
       return [];
     };
+    const pin = rotateArgs([], EARLY);
+    const refused = await rotateSpecOnTypedLimit({
+      ...pin,
+      spec: { ...pin.spec, credential_profile: mkProfile("b") },
+      quotaSnapshots,
+      pinned: true,
+    });
+    expect(refused).toMatchObject({
+      poolExhausted: {
+        code: "subscription_window_exhausted",
+        resetsAt: EARLY,
+      },
+    });
+    expect(reads).toBe(0);
     await rotateSpecOnTypedLimit({ ...rotateArgs([], EARLY), quotaSnapshots, pinned: true });
     await rotateSpecOnTypedLimit({
       ...rotateArgs([], EARLY),

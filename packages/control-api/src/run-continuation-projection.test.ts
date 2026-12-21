@@ -209,9 +209,17 @@ describe("continuationSummary (run-status projection of the continueFrom chain)"
       retainedEnvelope: { root: env.worktree_path, cause: "pool_exhausted" },
     });
     expect(continuationSummary(rec).retainedEnvelope?.bytes).toBeGreaterThan(0);
+    // The terminal record names the kept tree even after custody moves on.
+    writeFileSync(
+      join(dir, "final", "resumable.yaml"),
+      stringifyYaml({
+        ...written,
+        workspace: { kind: "retained_envelope", root: env.worktree_path },
+      }),
+    );
     adoptRetainedEnvelope(custody, { runId: "run-next", runDir: runDir() });
     expect(continuationSummary(rec)).toMatchObject({
-      resumable: { workspace: { kind: "none", root: null } },
+      resumable: { cause: "pool_exhausted", workspace: { kind: "none", root: null } },
       retainedEnvelope: null,
     });
   });

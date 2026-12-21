@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -10,12 +10,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { CaptureOutputExceeded, type HarnessAdapter } from "@claudexor/core";
-// The same module instance @claudexor/core's dist uses (its buffer owner is not re-exported).
-import { CaptureBuffers } from "../../core/dist/capture-buffer.js";
+import { overflowEveryRender, savedBlob } from "../test-support/patch-view.js";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import type { ReviewerSpec } from "@claudexor/review";
 import {
@@ -26,7 +25,7 @@ import {
   type HarnessEvent,
 } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
-import { objectStorePath, storeEnv, WorkspaceManager } from "@claudexor/workspace";
+import { objectStorePath, WorkspaceManager } from "@claudexor/workspace";
 import { Orchestrator, type RunInput } from "./orchestrator.js";
 
 /**
@@ -61,20 +60,6 @@ function repo(): string {
   return root;
 }
 
-/** Force every rendered patch VIEW past a 4 KiB buffer; all other Git reads stay real. */
-function forceUnrenderedViews(): void {
-  const append = CaptureBuffers.prototype.append;
-  vi.spyOn(CaptureBuffers.prototype, "append").mockImplementation(function (
-    this: CaptureBuffers,
-    stream,
-    chunk,
-  ) {
-    if (stream === "stdout" && chunk.includes("diff --git"))
-      (this as unknown as { budget: number }).budget = 4096;
-    return append.call(this, stream, chunk);
-  });
-}
-
 async function runStopped(
   adapter: HarnessAdapter,
   input: Partial<RunInput> & { repoRoot: string },
@@ -105,8 +90,14 @@ const yaml = (store: ArtifactStore, path: string) => store.readYaml<Record<strin
 /** The store's custody records (root records with their optional pair, and pending leases). */
 function storeCustody(projectRoot: string): { roots: Record<string, any>[]; pending: string[] } {
   const control = join(objectStorePath(projectRoot), "claudexor");
-  const list = (name: string) =>
-    existsSync(join(control, name)) ? readdirSync(join(control, name)) : [];
+  const list = (name: string) => {
+    try {
+      return readdirSync(join(control, name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+  };
   return {
     roots: list("roots").map((name) =>
       JSON.parse(readFileSync(join(control, "roots", name), "utf8")),
@@ -115,18 +106,11 @@ function storeCustody(projectRoot: string): { roots: Record<string, any>[]; pend
   };
 }
 
-/** `tree:path` is present in the project object store, read through the store alone. */
-function inStore(projectRoot: string, spec: string): boolean {
-  const store = objectStorePath(projectRoot);
-  return (
-    spawnSync("git", ["-C", store, "cat-file", "-e", spec], {
-      env: { ...process.env, ...storeEnv(store) },
-    }).status === 0
-  );
-}
-
 /** A remote raw-API implementer that emits its patch envelope before or only after Stop. */
-function rawPatchAfterStatus(patchAfterStop: boolean, newLine: string): HarnessAdapter {
+function rawPatch(
+  newLine: string,
+  late?: { signal: AbortSignal; steps: string[] },
+): HarnessAdapter {
   return {
     id: "raw-patch",
     async discover() {
@@ -174,9 +158,13 @@ function rawPatchAfterStatus(patchAfterStop: boolean, newLine: string): HarnessA
       };
       const common = { session_id: spec.session_id, ts: new Date().toISOString() };
       yield { ...common, type: "started" };
-      if (!patchAfterStop) yield envelope;
+      if (!late) yield envelope;
       yield { ...common, type: "status", text: STOP };
-      if (patchAfterStop) yield envelope;
+      if (late) {
+        late.steps.push(late.signal.aborted ? "after stop" : "early");
+        yield envelope;
+        late.steps.push("drained");
+      }
       yield { ...common, type: "completed" };
     },
   };
@@ -283,9 +271,9 @@ describe("Stop over #535 object results (#337 x #535)", () => {
 
   it("(b) a raw patch accepted before Stop is the exact object result, unrendered when too large", async () => {
     const root = repo();
-    forceUnrenderedViews();
+    overflowEveryRender();
     const line = `raw ${"x".repeat(8 * 1024)}`;
-    const { result, store } = await runStopped(rawPatchAfterStatus(false, line), {
+    const { result, store } = await runStopped(rawPatch(line), {
       repoRoot: root,
     });
     expect(result.lifecycle).toBe("cancelled");
@@ -298,17 +286,11 @@ describe("Stop over #535 object results (#337 x #535)", () => {
     expect(existsSync(join(result.runDir, "final/patch.diff"))).toBe(false);
     // The materialized bytes are in the project store under this run's custody.
     const tree = workProduct.meta.git_result.candidate_tree as string;
-    expect(inStore(root, `${tree}:README.md`)).toBe(true);
-    const blob = execFileSync(
-      "git",
-      ["-C", objectStorePath(root), "cat-file", "-p", `${tree}:README.md`],
-      {
-        env: { ...process.env, ...storeEnv(objectStorePath(root)) },
-      },
-    ).toString("utf8");
-    expect(blob).toBe(`${line}\n`);
+    expect(savedBlob(root, tree, "README.md")).toBe(`${line}\n`);
     const custody = storeCustody(root);
-    expect(custody.roots.some((record) => record.roots.includes(tree))).toBe(true);
+    const records = custody.roots.filter((record) => record.roots.includes(tree));
+    expect(records.length).toBeGreaterThan(0);
+    for (const record of records) expect(record.owner).toBe(result.runDir);
     expect(custody.pending).toEqual([]);
     // The live project was never touched by an isolated result.
     expect(readFileSync(join(root, "README.md"), "utf8")).toBe("# repo\n");
@@ -317,7 +299,14 @@ describe("Stop over #535 object results (#337 x #535)", () => {
   it("(b) a raw patch first seen after Stop is never applied or kept: no store custody, pair or lease", async () => {
     const root = repo();
     const line = "LATE_RAW_PATCH_LINE";
-    const { result } = await runStopped(rawPatchAfterStatus(true, line), { repoRoot: root });
+    const stop = new AbortController();
+    const steps: string[] = [];
+    const { result } = await runStopped(
+      rawPatch(line, { signal: stop.signal, steps }),
+      { repoRoot: root },
+      { stop },
+    );
+    expect(steps).toEqual(["after stop", "drained"]);
     expect(result.lifecycle).toBe("cancelled");
     // Nothing of the late patch became a result, a root, a delivery pair or a lease.
     const custody = storeCustody(root);
@@ -336,6 +325,10 @@ describe("Stop over #535 object results (#337 x #535)", () => {
     const root = repo();
     const candidateRoots: string[] = [];
     let synthesisRoot = "";
+    let runDir = "";
+    const during: Array<{ id: string; source: string; copy: string; input: boolean }> = [];
+    const terminal: string[][] = [];
+    const saved = () => join(runDir, "synthesis-saved-files");
     const base = createFakeHarness("fake-success");
     const adapter: HarnessAdapter = {
       ...base,
@@ -344,6 +337,17 @@ describe("Stop over #535 object results (#337 x #535)", () => {
         yield { ...common, type: "started", observed_model: "fixture" };
         if (spec.intent === "synthesize") {
           synthesisRoot = spec.cwd;
+          const input = readFileSync(join(spec.cwd, ".claudexor-synthesis-input.md"), "utf8");
+          for (const path of candidateRoots) {
+            const id = basename(dirname(path));
+            const copy = join(saved(), id);
+            during.push({
+              id,
+              source: readFileSync(join(path, "unique.txt"), "utf8"),
+              copy: readFileSync(join(copy, "unique.txt"), "utf8"),
+              input: input.includes(copy),
+            });
+          }
           writeFileSync(join(spec.cwd, "merged.txt"), "merged\n");
           yield { ...common, type: "status", text: STOP };
           yield { ...common, type: "message", text: "Merged after Stop.", final: true };
@@ -356,17 +360,40 @@ describe("Stop over #535 object results (#337 x #535)", () => {
         yield { ...common, type: "completed", exit_code: 0 };
       },
     };
-    forceUnrenderedViews();
+    overflowEveryRender();
     // Best-of keeps its default review; with no reviewers configured it is skipped.
     const { result } = await runStopped(adapter, {
       repoRoot: root,
       n: 2,
       synthesis: "always",
+      onRunStart: (info) => {
+        runDir = info.runDir;
+      },
+      onEventPersist(event) {
+        if (event.type === "run.failed")
+          terminal.push(
+            [...candidateRoots, synthesisRoot, saved()].filter((path) => existsSync(path)),
+          );
+      },
       review: undefined,
     });
     expect(result.lifecycle).toBe("cancelled");
     expect(candidateRoots).toHaveLength(2);
     expect(synthesisRoot).not.toBe("");
+    expect(during.map((item) => item.id).sort()).toEqual(["a01", "a02"]);
+    for (const [i, item] of during.entries()) {
+      expect(item).toMatchObject({
+        source: `unique-${i + 1}\n`,
+        copy: `unique-${i + 1}\n`,
+        input: true,
+      });
+      expect(
+        yaml(new ArtifactStore(runDir), join(runDir, "attempts", item.id, "attempt.yaml"))
+          ?.patch_view,
+      ).toMatchObject({ available: false, reason: "exceeds_view_limit" });
+    }
+    expect(terminal).toEqual([[]]);
+    expect(existsSync(saved())).toBe(false);
     // Kept only until synthesis ended, then disposed on the Stop path too.
     for (const candidate of [...candidateRoots, synthesisRoot])
       expect(existsSync(candidate), candidate).toBe(false);
@@ -377,7 +404,8 @@ describe("Stop over #535 object results (#337 x #535)", () => {
     const root = repo();
     const stop = new AbortController();
     let candidateRoot = "";
-    let reviewed = false;
+    let atReview: { source: boolean; copy: boolean; separate: boolean } | undefined;
+    const atTerminal: boolean[] = [];
     const base = createFakeHarness("fake-success");
     const adapter: HarnessAdapter = {
       ...base,
@@ -415,7 +443,11 @@ describe("Stop over #535 object results (#337 x #535)", () => {
           });
         },
         async *run(spec) {
-          reviewed = true;
+          atReview = {
+            source: existsSync(join(candidateRoot, "big.txt")),
+            copy: existsSync(join(spec.cwd, "big.txt")),
+            separate: spec.cwd !== candidateRoot,
+          };
           stop.abort();
           const common = { session_id: spec.session_id, ts: new Date().toISOString() };
           yield {
@@ -429,13 +461,24 @@ describe("Stop over #535 object results (#337 x #535)", () => {
         },
       },
     };
-    forceUnrenderedViews();
+    overflowEveryRender();
     const { result } = await runStopped(
       adapter,
-      { repoRoot: root, review: true },
+      {
+        repoRoot: root,
+        review: true,
+        onEventPersist(event) {
+          if (event.type === "run.failed") atTerminal.push(existsSync(candidateRoot));
+        },
+      },
       { stop, reviewers: [stopper] },
     );
-    expect(reviewed).toBe(true);
+    expect(atReview).toEqual({ source: true, copy: true, separate: true });
+    expect(atTerminal).toEqual([false]);
+    expect(
+      yaml(new ArtifactStore(result.runDir), join(result.runDir, "attempts/a01/attempt.yaml"))
+        ?.patch_view,
+    ).toMatchObject({ available: false, reason: "exceeds_view_limit" });
     expect(result.lifecycle).toBe("cancelled");
     expect(candidateRoot).not.toBe("");
     expect(existsSync(candidateRoot), candidateRoot).toBe(false);
@@ -444,7 +487,7 @@ describe("Stop over #535 object results (#337 x #535)", () => {
 
   it("(d) files written before Stop are the exact object result of a Git workspace, unrendered too", async () => {
     const root = repo();
-    forceUnrenderedViews();
+    overflowEveryRender();
     const base = createFakeHarness("fake-success");
     const adapter: HarnessAdapter = {
       ...base,
@@ -471,8 +514,8 @@ describe("Stop over #535 object results (#337 x #535)", () => {
     });
     expect(existsSync(join(result.runDir, "final/patch.diff"))).toBe(false);
     const tree = workProduct.meta.git_result.candidate_tree as string;
-    for (const path of ["big.txt", "small.txt"])
-      expect(inStore(root, `${tree}:${path}`)).toBe(true);
+    expect(savedBlob(root, tree, "big.txt")).toBe("y".repeat(64 * 1024));
+    expect(savedBlob(root, tree, "small.txt")).toBe("small\n");
     expect(storeCustody(root).pending).toEqual([]);
   });
 });

@@ -114,6 +114,8 @@ export interface ContinuityRequest {
    * mechanical one-liner collapse renders. Absent = mechanical fallback.
    */
   cachedSummary?: ResolvedSummary | null;
+  /** Uncertain input from a reversed try, even if the original turn has a checkpoint. */
+  correctionEvidence?: { source: string; text: string }[];
 }
 
 /** A summary of the collapsed older prefix, keyed by its boundary turn id. */
@@ -455,6 +457,12 @@ export function planContinuation(req: ContinuityRequest): ContinuityPlan {
 
 /** Compute the continuity disclosure + packet body for a resolved lane. */
 export function buildContinuation(req: ContinuityRequest, includeInline = true): ContinuityResult {
+  const corrections = (inline: boolean) => {
+    const items = req.correctionEvidence ?? [];
+    if (!items.length) return "";
+    const body = items.map(({ text, source }) => `Source: ${source}\n\n${text}`).join("\n\n");
+    return `\n\n## User messages possibly missing from the retained history\n\nThese messages have uncertain delivery after a Claude session transfer. Reconcile them against the retained history and workspace before acting. Do not replay them automatically.\n\n${inline ? boundBytes(body, PER_TURN_BUDGET_BYTES, "\n[more in the complete thread packet]") : body}\n`;
+  };
   const laneSwitchedFrom =
     req.priorHeadLane &&
     (req.priorHeadLane.harness !== req.lane.harness ||
@@ -481,8 +489,8 @@ export function buildContinuation(req: ContinuityRequest, includeInline = true):
         summarized: false,
         laneSwitchedFrom: null,
       },
-      packetMarkdown: null,
-      inlineMarkdown: null,
+      packetMarkdown: corrections(false).trimStart() || null,
+      inlineMarkdown: includeInline ? corrections(true).trimStart() || null : null,
     };
   }
 
@@ -504,7 +512,7 @@ export function buildContinuation(req: ContinuityRequest, includeInline = true):
       summarized: collapsedCount > 0,
       laneSwitchedFrom,
     },
-    packetMarkdown: render(false).markdown,
-    inlineMarkdown: inline?.markdown ?? null,
+    packetMarkdown: render(false).markdown + corrections(false),
+    inlineMarkdown: inline ? inline.markdown + corrections(true) : null,
   };
 }

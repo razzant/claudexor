@@ -69,7 +69,6 @@ export function preferCapturedSidecars(
   [Name in keyof InAppSidecarFacts]: InAppSidecarFacts[Name] & { source: "worker" | "test" };
 };
 export function probeProcess(pid: number): ProcessProbe;
-export function probeFailure(error: unknown): ProcessProbe;
 export function remainingProcesses(
   processes: readonly RecordedProcess[],
   probe: (pid: number) => ProcessProbe,

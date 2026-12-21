@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -10,9 +11,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { CredentialProfile, SessionCapsule, RunResumable } from "@claudexor/schema";
 import { createCodexAdapter, defaultNativeCodexHome } from "@claudexor/harness-codex";
+import { writeContinuationSources } from "@claudexor/workspace";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { createNativeHomeRetention } from "./native-home-retention.js";
@@ -24,9 +26,11 @@ let root: string;
 let before: string | undefined;
 let sql: Awaited<ReturnType<typeof sqlFixture>>;
 const id = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
-/** An independent rollout's header: the Codex adapter reads each rollout's first line. */
-const header = (n: number) =>
-  `${JSON.stringify({ type: "session_meta", payload: { id: id(n) } })}\n`;
+const header = (n: number, base?: number) => {
+  const payload =
+    base === undefined ? { id: id(n) } : { id: id(n), history_base: { thread_id: id(base) } };
+  return `${JSON.stringify({ type: "session_meta", payload })}\n`;
+};
 const ROLLOUT_BYTES = Buffer.byteLength(header(0));
 const old = new Date("2020-01-01");
 let busy = false;
@@ -39,6 +43,7 @@ beforeEach(async () => {
   busy = false;
 });
 afterEachClosed(async () => {
+  vi.restoreAllMocks();
   await sql?.close();
   return () => {
     if (before === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
@@ -56,9 +61,9 @@ function profile() {
     enabled: false,
   });
 }
-function seed(n: number) {
+function seed(n: number, base?: number, home = profile().isolation_locator!) {
   const file = join(
-    profile().isolation_locator!,
+    home,
     "sessions",
     "2020",
     "01",
@@ -66,18 +71,12 @@ function seed(n: number) {
     `rollout-2020-01-01T00-00-00-${id(n)}.jsonl`,
   );
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, header(n));
+  writeFileSync(file, header(n, base));
   utimesSync(file, old, old);
   return file;
 }
 function capsule(n: number) {
-  const path = join(
-    new ArtifactStore(join(root, "unregistered")).runsDir(),
-    `run-${n}`,
-    "attempts",
-    "a01",
-    "session-capsule.json",
-  );
+  const path = join(runDir(n), "attempts", "a01", "session-capsule.json");
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(
     path,
@@ -188,31 +187,51 @@ it("protects archived SQL sessions, retained run capsules and resumable pins, an
 });
 it("keeps all homes on unreadable capsule/session references; valid proof permits retirement", async () => {
   const cold = seed(4);
+  const home = defaultNativeCodexHome();
+  expect(home).toBe(join(root, "engine", "native", "codex"));
+  const other = seed(6, undefined, home);
   const path = capsule(2);
   writeFileSync(path, "torn");
   const gc = native();
-  expect((await gc(request())).errors.join()).toContain("native retention");
+  const torn = await gc(request());
+  expect(torn.errors).toContainEqual(
+    expect.stringContaining(`native retention: native references ${path}`),
+  );
   expect(existsSync(cold)).toBe(true);
+  expect(existsSync(other)).toBe(true);
   rmSync(path);
   const thread = sql.graph.threads.createThread({ title: "broken", workspace: "in_place" });
   sql.graph.threads.recordSession(thread.id, "codex", id(1));
+  const session = sql.store
+    .prepare("SELECT id,pid FROM session WHERE thread_id=?")
+    .get(thread.id) as { id: string; pid: number };
   sql.store
     .prepare("UPDATE session SET body=? WHERE thread_id=?")
     .run(Buffer.from("bad"), thread.id);
-  expect((await gc(request())).errors.length).toBeGreaterThan(0);
+  const corrupt = await gc(request());
+  expect(corrupt.errors).toContainEqual(
+    expect.stringContaining(`retention session ${session.id} in partition ${session.pid}`),
+  );
   expect(existsSync(cold)).toBe(true);
+  expect(existsSync(other)).toBe(true);
   sql.store.prepare("DELETE FROM session WHERE thread_id=?").run(thread.id);
   expect((await gc(request())).errors).toEqual([]);
   expect(existsSync(cold)).toBe(false);
+  expect(existsSync(other)).toBe(false);
 });
 it("keeps homes during setup work, then retires after setup settles", async () => {
   const cold = seed(4);
   const gc = native();
   busy = true;
-  expect((await gc(request())).reports.every((row) => row.status === "not_pruned")).toBe(true);
+  const blocked = await gc(request());
+  expect(blocked.reports.map((row) => [row.profile_id, row.status])).toEqual([
+    [null, "not_pruned"],
+    ["disabled", "not_pruned"],
+  ]);
   expect(existsSync(cold)).toBe(true);
   busy = false;
   expect((await gc(request())).freedBytes).toBe(ROLLOUT_BYTES);
+  expect(existsSync(cold)).toBe(false);
 });
 
 it.each(["SQL session", "new project session", "completed run capsule", "active setup"])(
@@ -235,20 +254,8 @@ it.each(["SQL session", "new project session", "completed run capsule", "active 
         if (kind === "SQL session" || kind === "new project session")
           sql.graph.threads.recordSession(thread.id, "codex", id(4));
         else {
-          const path = capsule(4);
-          const commands = sql.graph.commands.current();
-          commands.accept({
-            id: "late",
-            params: { prompt: "Work" },
-            idempotencyKey: "late",
-            clientId: "fixture",
-          });
-          commands.update("late", {
-            state: "succeeded",
-            runId: "run-4",
-            runDir: dirname(dirname(dirname(path))),
-            finishedAt: new Date().toISOString(),
-          });
+          capsule(4);
+          command(4, "succeeded");
         }
         // The completed producer is already terminal at the unlink check.
         busy = false;
@@ -278,14 +285,16 @@ it("integrates native cleanup with GC even without opt-in and discloses it only 
       hasPurgeLeftovers: () => false,
       nativeHomes: native(),
     });
-  seed(4);
+  const cold = seed(4);
   const preview = await make()({ dry_run: true, native_home_report: true });
-  expect(
-    preview.native_homes?.find((row) => row.profile_id === "disabled")?.deleted_files,
-  ).toHaveLength(1);
+  expect(preview.native_homes?.find((row) => row.profile_id === "disabled")?.deleted_files).toEqual(
+    [cold],
+  );
+  expect(existsSync(cold)).toBe(true);
   const result = await make()({ dry_run: false });
   expect(result.freed_bytes).toBe(ROLLOUT_BYTES);
   expect(result).not.toHaveProperty("native_homes");
+  expect(existsSync(cold)).toBe(false);
 });
 it("declares unsupported vendor contracts instead of guessing database ownership", () => {
   const adapters = buildRegistry({ includeFakes: false });
@@ -304,8 +313,28 @@ it("completes with zero holds using the production default native registry and n
   const home = defaultNativeCodexHome();
   expect(home.startsWith(root + "/")).toBe(true);
   mkdirSync(home, { recursive: true });
-  const run = recordedNative();
+  const read = sql.graph.threads.retentionReferences.bind(sql.graph.threads);
+  const closed: ReturnType<typeof vi.fn>[] = [];
+  const inventory = vi
+    .spyOn(sql.graph.threads, "retentionReferences")
+    .mockImplementation(async (...args) => {
+      const proof = await read(...args);
+      const close = vi.fn(proof.close);
+      closed.push(close);
+      return { ...proof, close };
+    });
+  const nativeHomes = createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => false,
+  });
+  const run = recordedNative(nativeHomes);
   const receipt = await run({ dry_run: false, native_home_report: true });
+  expect(receipt.errors).toEqual([]);
+  expect(inventory).toHaveBeenCalledTimes(1);
+  expect(closed[0]).toHaveBeenCalledTimes(1);
+  expect(receipt.native_homes ?? []).toContainEqual(
+    expect.objectContaining({ harness_id: "codex", home, status: "checked" }),
+  );
   expect(
     receipt.native_homes?.filter((home) => home.status === "not_pruned").length,
   ).toBeGreaterThan(0);
@@ -316,6 +345,15 @@ it("completes with zero holds using the production default native registry and n
     holds: [],
     held: { roots: 0, native_homes: 0 },
   });
+  // A standalone pass must acquire and release its own proof.
+  const standalone = await nativeHomes(request());
+  expect(standalone.errors).toEqual([]);
+  expect(standalone.reports).toContainEqual(
+    expect.objectContaining({ harness_id: "codex", home, status: "checked" }),
+  );
+  expect(inventory).toHaveBeenCalledTimes(2);
+  expect(closed[0]).toHaveBeenCalledTimes(1);
+  expect(closed[1]).toHaveBeenCalledTimes(1);
 });
 
 it("keeps foreign Codex entries informational across repeated passes", async () => {
@@ -343,6 +381,22 @@ it("keeps foreign Codex entries informational across repeated passes", async () 
     });
     expect(existsSync(foreign)).toBe(true);
   }
+  const standalone = createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => busy,
+    registry: () => new Map([["codex", createCodexAdapter()]]),
+    profiles: () => [],
+  });
+  const unknown = await standalone(request());
+  expect(unknown.heldHomes).toBe(0);
+  expect(unknown.holds).toEqual([]);
+  expect(unknown.reports[0]?.kept_unknown).toBe(1);
+  busy = true;
+  const vetoed = await standalone(request());
+  expect(vetoed.heldHomes).toBe(1);
+  expect(vetoed.holds).toEqual([
+    { class: "native_home_veto", count: 1, example: expect.any(String) },
+  ]);
 });
 
 it("records an unreadable retained header as a home veto until the header is complete", async () => {
@@ -521,60 +575,149 @@ it("preserves native hold history when cancelled as native evaluation starts", a
   });
 });
 
-it("counts only vetoed homes while retaining informational unknown-file counts", async () => {
-  const adapter = createCodexAdapter();
-  adapter.nativeHomeLifetime = {
-    status: "managed",
-    home: () => join(root, "native"),
-    preserves: "fixture",
-    prune: async () => ({
-      deleted_files: [],
-      errors: [],
-      freed_bytes: 0,
-      kept_referenced: 0,
-      kept_recent: 0,
-      kept_unknown: 1,
-      truncated: false,
-    }),
-  };
-  const run = createNativeHomeRetention({
-    threads: sql.graph.threads,
-    isBusy: () => busy,
-    registry: () => new Map([["codex", adapter]]),
-    profiles: () => [],
-  });
-  const unknown = await run(request());
-  expect(unknown.heldHomes).toBe(0);
-  expect(unknown.holds).toEqual([]);
-  expect(unknown.reports[0]?.kept_unknown).toBe(1);
-  busy = true;
-  const vetoed = await run(request());
-  expect(vetoed.heldHomes).toBe(1);
-  expect(vetoed.holds).toEqual([
-    { class: "native_home_veto", count: 1, example: expect.any(String) },
-  ]);
-});
-
 it("prunes under unrelated thread metadata writes and unbound queued work", async () => {
   const thread = sql.graph.threads.createThread({ title: "Unrelated", workspace: "in_place" });
-  const cold = seed(4);
-  const gc = native(() =>
-    sql.graph.threads.updateThread(thread.id, { title: "Renamed during scan" }),
-  );
-  expect((await gc(request())).errors).toEqual([]);
-  expect(existsSync(cold)).toBe(false);
-  seed(4);
-  sql.graph.commands.current().accept({
-    id: "queued",
-    params: { prompt: "queued" },
-    idempotencyKey: "queued",
+  for (const stage of ["idle", "queued", "failed"]) {
+    if (stage === "queued")
+      sql.graph.commands.current().accept({
+        id: "queued",
+        params: { prompt: "queued" },
+        idempotencyKey: "queued",
+        clientId: "fixture",
+      });
+    if (stage === "failed")
+      sql.graph.commands
+        .current()
+        .update("queued", { state: "failed", finishedAt: new Date().toISOString() });
+    const cold = seed(4);
+    const gc = native(() => sql.graph.threads.updateThread(thread.id, { title: stage }));
+    expect((await gc(request())).errors).toEqual([]);
+    expect(sql.graph.threads.getThread(thread.id)?.title).toBe(stage);
+    expect(existsSync(cold)).toBe(false);
+  }
+});
+
+function runDir(n: number) {
+  return join(new ArtifactStore(join(root, "unregistered")).runsDir(), `run-${n}`);
+}
+function command(n: number, state: "running" | "succeeded" | "failed", extra = {}) {
+  const commands = sql.graph.commands.current();
+  commands.accept({
+    id: `command-${n}`,
+    params: { prompt: "Work", ...extra },
+    idempotencyKey: `command-${n}`,
     clientId: "fixture",
   });
-  expect((await gc(request())).errors).toEqual([]);
+  commands.update(`command-${n}`, {
+    state,
+    runId: `run-${n}`,
+    runDir: runDir(n),
+    ...(state === "running" ? {} : { finishedAt: new Date().toISOString() }),
+  });
+}
+it("prunes unrelated cold rollouts while active output and a queued continuation chain stay protected", async () => {
+  const held = [seed(1), seed(2), seed(3)];
+  for (const n of [1, 2, 3]) capsule(n);
+  command(1, "running");
+  command(3, "failed");
+  command(2, "failed", { continueFrom: "run-3" });
+  sql.graph.commands.current().accept({
+    id: "queued-successor",
+    params: { prompt: "Continue", continueFrom: "run-2" },
+    idempotencyKey: "queued-successor",
+    clientId: "fixture",
+  });
+  const cold = seed(4);
+  const recent = seed(5);
+  utimesSync(recent, new Date(), new Date());
+  const receipt = await native()(request());
+  expect(receipt.errors).toEqual([]);
+  expect(receipt.reports.flatMap((home) => home.deleted_files)).toEqual([cold]);
   expect(existsSync(cold)).toBe(false);
-  sql.graph.commands
-    .current()
-    .update("queued", { state: "failed", finishedAt: new Date().toISOString() });
-  expect((await gc(request())).errors).toEqual([]);
+  for (const file of [...held, recent]) expect(existsSync(file)).toBe(true);
+});
+it.each(["active capsule", "completed command", "SQL session"] as const)(
+  "rechecks a late %s and keeps the fork and its history while reclaiming its neighbor",
+  async (kind) => {
+    const base = seed(3);
+    const held = seed(4, 3);
+    const cold = seed(5);
+    if (kind === "active capsule") command(4, "running");
+    let wrote = false;
+    const gc = native(() => {
+      wrote = true;
+      if (kind === "SQL session") {
+        const thread = sql.graph.threads.createThread({
+          title: "Late native owner",
+          workspace: "in_place",
+        });
+        sql.graph.threads.recordSession(thread.id, "codex", id(4));
+      } else {
+        capsule(4);
+        if (kind === "completed command") command(4, "succeeded");
+      }
+    });
+    const receipt = await gc(request());
+    expect(wrote).toBe(true);
+    expect(receipt.errors).toEqual([]);
+    expect([held, base].every(existsSync)).toBe(true);
+    expect(existsSync(cold)).toBe(false);
+  },
+);
+it("lets running work before its run directory hold nothing and names an unrecognized state", async () => {
+  const cold = seed(4);
+  const commands = sql.graph.commands.current();
+  commands.accept({
+    id: "unlocated-work",
+    params: { prompt: "Work" },
+    idempotencyKey: "unlocated-work",
+    clientId: "fixture",
+  });
+  commands.update("unlocated-work", { state: "running" });
+  expect((await native()(request())).errors).toEqual([]);
+  expect(existsSync(cold)).toBe(false);
+  const held = seed(5);
+  sql.store.transaction(() =>
+    sql.store.prepare("UPDATE command SET state='unrecognized' WHERE id='unlocated-work'").run(),
+  );
+  const receipt = await native()(request());
+  expect(receipt.errors).toContainEqual(expect.stringMatching(/unlocated-work .*unrecognized/));
+  expect(existsSync(held)).toBe(true);
+});
+
+it("follows active continuation addresses outside the hashed layout through their ancestors", async () => {
+  const held = [seed(2), seed(3)];
+  const cold = seed(4);
+  for (const n of [2, 3]) {
+    capsule(n);
+    renameSync(runDir(n), join(root, `legacy-${n}`));
+  }
+  command(1, "running");
+  writeContinuationSources(runDir(1), [
+    { runId: "run-2", runDir: join(root, "legacy-2"), state: "failed" },
+  ]);
+  writeContinuationSources(join(root, "legacy-2"), [
+    { runId: "run-3", runDir: join(root, "legacy-3"), state: "failed" },
+  ]);
+  const receipt = await native()(request());
+  expect(receipt.errors).toEqual([]);
+  expect(receipt.reports.flatMap((home) => home.deleted_files)).toEqual([cold]);
+  for (const file of held) expect(existsSync(file)).toBe(true);
+});
+it("names a corrupt late active capsule and releases the hold after repair", async () => {
+  const held = seed(4),
+    cold = seed(5);
+  command(4, "running");
+  const file = join(runDir(4), "attempts", "a01", "session-capsule.json");
+  const receipt = await native(() => {
+    capsule(4);
+    writeFileSync(file, "broken JSON");
+  })(request());
+  expect(receipt.errors.join()).toContain(file);
+  expect(existsSync(held)).toBe(true);
+  expect(existsSync(cold)).toBe(true);
+  capsule(4);
+  expect((await native()(request())).errors).toEqual([]);
+  expect(existsSync(held)).toBe(true);
   expect(existsSync(cold)).toBe(false);
 });

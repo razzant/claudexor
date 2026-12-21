@@ -42,8 +42,16 @@ export function contentRefusalOutcome(
 }
 
 /** Only a terminal answer with an observed model establishes a substitution.
- * Keep that fact even when a content refusal supplies no account evidence. */
-export function withModelMismatch(result: ModelCallResult, requested: string): ModelCallResult {
+ * Keep that fact even when a content refusal supplies no account evidence.
+ * An adapter that resolves selectors itself (Claude's aliases, `[1m]`, dated
+ * snapshots) states the verdict; it is kept as stated, null included, and
+ * its absence stays unknown (`ModelAdapter.statesModelMismatch`). */
+export function withModelMismatch(
+  result: ModelCallResult,
+  requested: string,
+  stated = false,
+): ModelCallResult {
+  if (stated || result.modelMismatch !== undefined) return result;
   const observed = result.route.model;
   return (result.outcome === "completed" || result.outcome === "incomplete") &&
     observed !== null &&
@@ -69,6 +77,8 @@ export async function modelCapabilityOutcome(args: {
   hasAlternative: () => Promise<Alternatives>;
   /** Auto overload/server_error snapshot: whether another distinct clean sibling remains. */
   otherCleanAccounts?: () => Promise<boolean | undefined>;
+  /** The source states its own model verdict: only a proven match (null) is service. */
+  statedModelMismatch?: boolean;
 }): Promise<ModelCallResult> {
   const { request, result, binding, ledger, routing, retry } = args;
   const ownRoute =
@@ -80,8 +90,12 @@ export async function modelCapabilityOutcome(args: {
     args.observationBinding !== undefined
       ? (args.observations?.current(args.observationBinding) ?? false)
       : ledger.current(binding);
+  // An unknown answering model neither clears nor confirms the requested one.
+  const servedAsRequested = args.statedModelMismatch
+    ? result.modelMismatch === null
+    : !result.modelMismatch;
   const success =
-    args.dispatched && result.outcome === "completed" && !result.problem && !result.modelMismatch;
+    args.dispatched && result.outcome === "completed" && !result.problem && servedAsRequested;
   if (success && obsCurrent) {
     args.observations?.clearServed(
       binding.harnessId,
@@ -96,13 +110,16 @@ export async function modelCapabilityOutcome(args: {
   if (
     obsCurrent &&
     args.dispatched &&
-    result.outcome === "failed" &&
+    result.outcome !== "completed" &&
     request.account.mode === "auto" &&
     problem &&
     problem.code !== "processing_unavailable" &&
     parsedFailure?.success &&
     (parsedFailure.data.cause === "overload" || parsedFailure.data.cause === "server_error")
   ) {
+    // The provider failed this account's request either way; only a request
+    // that provably never generated may be offered to another account.
+    const eligible = result.outcome === "failed";
     if (!ledger.servedAfter(binding)) {
       args.observations?.recordServerFailure(
         {
@@ -116,8 +133,9 @@ export async function modelCapabilityOutcome(args: {
         args.observationBinding,
       );
     }
-    const otherClean = await args.otherCleanAccounts?.();
     if (retry) routing.differentialOutcome = "inconclusive";
+    if (!eligible) return { ...result, routing };
+    const otherClean = await args.otherCleanAccounts?.();
     if (otherClean === undefined) return { ...result, routing };
     return {
       ...result,
@@ -300,6 +318,9 @@ const NOT_ACCOUNT_REFUSALS = new Set([
   "model_retry_invalid",
   "invalid_continuation",
   "model_capability_refused",
+  // The request's own size, or the installed client the source launches.
+  "request_too_large",
+  "vendor_cli_too_old",
 ]);
 
 /** A provider's definite HTTP 4xx refusal of a dispatched request that may be
@@ -312,6 +333,9 @@ function definiteProviderRefusal(problem: ControlProblem): boolean {
   const { httpStatus: status, vendorCode, parameter, failure } = problem.context;
   const parsedFailure = ModelFailureFact.safeParse(failure);
   if (parsedFailure.success && parsedFailure.data.cause === "context_overflow") return false;
+  // A typed subscription denial already refuses the login for every model
+  // through the credential channel (model-account-evidence.ts).
+  if (problem.context.entitlementDenial !== undefined) return false;
   return (
     typeof status === "number" &&
     status >= 400 &&

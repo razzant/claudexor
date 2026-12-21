@@ -132,12 +132,44 @@ describe("event stream finite bulk handoff", () => {
     await streamRunEvents(f.ctx, "run-x", 0, f.req as any, f.res as any);
     expect(f.res.body).toContain("event: run.completed\n");
     expect(f.res.ended).toBe(false);
+    expect(f.res.body).not.toContain("event: end");
     const ended = new Promise<void>((resolve) => f.res.once("close", resolve));
     pending = false;
     f.wake();
     await ended;
     expect(f.res.ended).toBe(true);
     expect(f.res.body.match(/event: run.completed/g)).toHaveLength(1);
+    expect(f.res.body.match(/^event: end$/gm)).toHaveLength(1);
+  });
+
+  it("delivers the canonical terminal appended during the status await before ending (QA-018)", async () => {
+    const f = fixture('{"type":"run.started","seq":1}\n{"type":"output.ready","seq":2}\n');
+    f.ctx.opts.pollMs = 5;
+    let appended = false;
+    f.ctx.opts.daemon.status = async () => {
+      if (!appended) {
+        appended = true;
+        appendFileSync(
+          f.path,
+          '{"type":"budget.cash","seq":3}\n{"type":"run.completed","seq":4,"lifecycle":"succeeded"}\n',
+        );
+        f.wake();
+      }
+      return { ...f.record, state: "succeeded" };
+    };
+    await streamRunEvents(f.ctx, "run-x", 0, f.req as never, f.res as never);
+    expect([...f.res.body.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1]))).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect([...f.res.body.matchAll(/^event: (.+)$/gm)].map((m) => m[1])).toEqual([
+      "run.started",
+      "output.ready",
+      "budget.cash",
+      "run.completed",
+      "end",
+    ]);
+    expect(f.res.body.trimEnd().endsWith("event: end\ndata: {}")).toBe(true);
+    expect(f.res.ended).toBe(true);
   });
 
   it("propagates the first worker failure before sending successful HTTP headers", async () => {

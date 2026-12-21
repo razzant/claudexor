@@ -10,7 +10,8 @@ struct ThreadHistoryStoreTests {
         let store = try source.store()
         await store.open()
         #expect(source.requests == [nil])
-        #expect(store.rows.count == 20 && store.rows.first?.ordinal == 35)
+        #expect(store.rows.map(\.ordinal) == Array(35..<55))
+        #expect(store.following && store.hasOlder && !store.hasNewer)
         let anchor = try #require(store.rows.first?.id)
         await store.earlier(retaining: 8)
         #expect(source.requests.last! == .beforeTurnId(anchor))
@@ -19,12 +20,37 @@ struct ThreadHistoryStoreTests {
         await store.later()
         #expect(source.requests.last! == .afterTurnId(edge))
         #expect(store.rows.count == 20 && store.rows.contains { $0.id == edge })
-        for _ in 0..<8 { await store.earlier(retaining: 2) }
-        #expect(!store.hasOlder && store.rows.first?.ordinal == 0)
+        // A 20-turn passage overlaps its neighbour to keep the reader's anchor.
+        for start in [15, 0, 0] {
+            await store.earlier(retaining: 2)
+            #expect(store.rows.map(\.ordinal) == Array(start..<(start + 20)))
+            #expect(!store.following && store.hasNewer)
+        }
+        #expect(!store.hasOlder)
         #expect(store.records.count <= 40 && store.retainedPages.count <= 2)
         #expect(store.cacheBytes <= 4 * 1024 * 1024)
+        for start in [10, 20, 30, 35, 35] {
+            await store.later()
+            #expect(store.rows.map(\.ordinal) == Array(start..<(start + 20)))
+            #expect(store.following == (start == 35))
+        }
+        #expect(!store.hasNewer)
+
+        await store.earlier(retaining: 2)
+        let reading = store.mountedIDs
+        for count in [56, 100] {
+            (source.detail, source.runs) = try HistoryMockupFixtures.make(count: count, short: true)
+            await store.refresh()
+            #expect(store.mountedIDs == reading && store.hasNewer && !store.following)
+            #expect(store.newCount == count - 55)
+        }
         await store.jump()
         #expect(source.requests.last! == nil && store.tailMounted)
+        #expect(store.rows.map(\.ordinal) == Array(80..<100))
+        (source.detail, source.runs) = try HistoryMockupFixtures.make(count: 101, short: true)
+        await store.refresh()
+        #expect(store.following && store.newCount == 0)
+        #expect(store.rows.map(\.ordinal) == Array(81..<101))
     }
 
     @Test func oldRevisionsCannotRegressRowsOrHeader() async throws {
@@ -105,6 +131,7 @@ struct ThreadHistoryStoreTests {
         (source.detail, source.runs) = try HistoryMockupFixtures.make(count: 10, short: true)
         await store.jump()
         let ids = store.mountedIDs
+        #expect(ids == (0..<10).map { "mock-turn-\($0)" })
         source.fail = true
         await store.refresh()
         #expect(store.mountedIDs == ids && store.state == .ready && store.errorMessage != nil)
@@ -122,15 +149,30 @@ struct ThreadHistoryStoreTests {
         #expect(store.presentation.expanded["answer:mock-turn-79"] == true)
     }
 
-    @Test func boundaryPageRetainsRowsAndReverseTravelUsesTheirEdges() async throws {
-        let source = try HistoryTestSource(count: 4)
-        let store = try source.store(loaded: true)
+    @Test(arguments: [0, 1, 4, 20, 21])
+    func boundaryPageRetainsRowsAndReverseTravelUsesTheirEdges(count: Int) async throws {
+        let source = try HistoryTestSource(count: count)
+        let store = try source.store()
+        await store.open()
         let ids = store.mountedIDs
+        let first = count == 21 ? 1 : 0
+        #expect(store.rows.map(\.ordinal) == Array(first..<count))
+        #expect(store.following && !store.hasNewer && store.hasOlder == (count == 21))
         await store.earlier(retaining: 2)
-        #expect(store.mountedIDs == ids && !store.hasOlder)
+        #expect(!store.hasOlder && store.hasNewer == (count == 21))
+        if count == 21 {
+            #expect(store.rows.map(\.ordinal) == Array(0..<20))
+        } else {
+            #expect(store.mountedIDs == ids)
+        }
+        let edge = store.mountedIDs.last
         await store.later()
-        #expect(source.requests.last! == .afterTurnId(ids.last!))
-        #expect(store.mountedIDs == ids && !store.hasNewer)
+        if let edge {
+            #expect(source.requests.last! == .afterTurnId(edge))
+        } else {
+            #expect(source.requests == [nil])
+        }
+        #expect(store.mountedIDs == ids && !store.hasNewer && store.following)
     }
 
     @Test func byteLimitedTravelShrinksTheIslandAndRetainsItsAnchor() async throws {

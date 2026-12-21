@@ -17,9 +17,10 @@ import {
 
 /** Start under the run's policy and bind the receipt to the root turn, not a child.
  * Without a reply naming the turn (a non-empty id), the first root `turn/started`
- * stands in. `proven`: the turn is this run's own, since the reply named it or the
- * thread is fresh (a resumed thread may already run another). The started turn
- * of an exact run carries its receipt: its thread echoed the mode. */
+ * stands in. An unnamed exact fresh start only considers the starts the tracker
+ * admitted since dispatch; a refused repeat of an earlier start is none.
+ * A resumed fallback does not prove ownership. An exact run's receipt means
+ * that its thread echoed the mode. */
 export async function startCodexTurn(input: {
   spec: HarnessRunSpec;
   threadId: string;
@@ -27,12 +28,12 @@ export async function startCodexTurn(input: {
   sandboxPolicy?: JsonObject;
   requiredMcpServers: string[];
   preTurnReadError?: Error;
+  /** Read the queue boundary set immediately before the physical first send. */
+  firstSendBoundary?(): number;
+  /** Whether the tracker admitted a root start; only the windowed fallback consults it. */
+  admittedStart?(notification: JsonObject): boolean;
   request(method: string, params: JsonObject): Promise<JsonObject>;
-  nextNotification(
-    method: string,
-    accept: (params: JsonObject | null) => boolean,
-    consume: boolean,
-  ): Promise<JsonObject>;
+  nextNotification: ReturnType<typeof codexNotificationReaders>["nextNotification"];
 }): Promise<{ event: HarnessEvent; proven: boolean }> {
   const { spec, threadId, request, nextNotification } = input;
   // A known missing required method before this first write still refuses the mode.
@@ -47,6 +48,11 @@ export async function startCodexTurn(input: {
   });
   const named = asObject(turnResult["turn"])?.["id"];
   const requestedTurnId = typeof named === "string" && named ? named : null;
+  const mode = spec.reasoning_mode;
+  const from =
+    mode && !spec.resume_session_id && requestedTurnId === null
+      ? input.firstSendBoundary?.()
+      : undefined;
   const started = await nextNotification(
     "turn/started",
     (params) =>
@@ -54,10 +60,12 @@ export async function startCodexTurn(input: {
       (requestedTurnId === null || asObject(params?.["turn"])?.["id"] === requestedTurnId),
     // Preserve arrival order so an earlier completion sees the new start queued.
     false,
+    from,
+    from === undefined ? undefined : input.admittedStart,
   );
   const turnId = requestedTurnId ?? asObject(asObject(started["params"])?.["turn"])?.["id"];
   if (typeof turnId !== "string") throw new Error("Codex app-server omitted active turn id");
-  const mode = spec.reasoning_mode;
+  const proven = !!turnId && (requestedTurnId !== null || !spec.resume_session_id);
   const event: HarnessEvent = {
     type: "started",
     session_id: spec.session_id,
@@ -65,7 +73,8 @@ export async function startCodexTurn(input: {
     ...(mode ? { effort_resolution: codexReasoningModeReceipt(mode) } : {}),
     payload: {
       native_session_id: threadId,
-      native_turn_id: turnId,
+      // The fallback preserves startup; on exact resume it does not prove ownership.
+      native_turn_id: mode && !proven ? null : turnId,
       ...(input.requiredMcpServers.length
         ? {
             mcp_servers: input.requiredMcpServers.map((name) => ({ name, status: "connected" })),
@@ -73,7 +82,7 @@ export async function startCodexTurn(input: {
         : {}),
     },
   };
-  return { event, proven: !!turnId && (requestedTurnId !== null || !spec.resume_session_id) };
+  return { event, proven };
 }
 
 /** Initialize the server and record its own version before starting or resuming a thread;
@@ -123,10 +132,18 @@ export function codexNotificationReaders(
     method: string,
     accept: (params: JsonObject | null) => boolean = () => true,
     consume = true,
+    /** Frames queued before this index are invisible to this reader. */
+    from = 0,
+    /** Frames it must not take even inside its window. */
+    admitted?: (frame: JsonObject) => boolean,
   ): Promise<JsonObject> => {
     for (;;) {
       const index = notifications.findIndex(
-        (item) => item["method"] === method && accept(asObject(item["params"])),
+        (item, index) =>
+          index >= from &&
+          item["method"] === method &&
+          accept(asObject(item["params"])) &&
+          (admitted === undefined || admitted(item)),
       );
       if (index >= 0) return consume ? notifications.splice(index, 1)[0]! : notifications[index]!;
       assertLive();

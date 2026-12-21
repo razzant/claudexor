@@ -157,7 +157,7 @@ function scope(settled: () => Promise<ScopeReapOutcome | null>) {
         opened.push(marker);
         return { marker };
       },
-      settleScope: settled,
+      settleScope: vi.fn(settled),
       quiet: async () => ({ status: "quiet" as const }),
     },
   };
@@ -247,6 +247,11 @@ describe.runIf(process.platform !== "win32")(
           PreparationCleanupFailed,
         );
         const tree = w.tree("handover-held");
+        const original = readThreadPreparation(tree)!;
+        expect(original.cleanup_basis).toEqual({
+          basis: "handover",
+          generation: `thread:handover-held:${original.opened_at}:`,
+        });
         refuseRecordRemoval = false;
         let exit = () => {};
         const directExit = new Promise<void>((resolve) => {
@@ -268,18 +273,26 @@ describe.runIf(process.platform !== "win32")(
       },
     );
 
-    it("opens the scope before the first Git step: the project's initialization and the base snapshot run its filters inside it", async () => {
-      const w = world(true); // a plain folder: initialization's `add` cleans a.f
-      const s = scope(async () => outcome());
-      const made = await ensureThreadWorktree(w.repo, "th", s.options);
-      expect(made.created).toBe(true);
-      expect(made.projectGitInitialization).toMatchObject({ initialized: true });
-      const runs = w.runs();
-      expect(runs.some((run) => run.side === "clean")).toBe(true);
-      expect(runs.some((run) => run.side === "smudge")).toBe(true);
-      // Every filter run of this preparation carried exactly its scope's marker.
-      for (const run of runs) expect(run.markers, run.side).toEqual([s.marker.replace(/=1$/, "")]);
-    });
+    it.each([true, false])(
+      "scopes the first clean and the checkout smudge (initialization: %s)",
+      async (plain) => {
+        const w = world(plain);
+        const s = scope(async () => outcome());
+        const made = await ensureThreadWorktree(w.repo, "th", s.options);
+        expect(made.created).toBe(true);
+        if (plain) expect(made.projectGitInitialization).toMatchObject({ initialized: true });
+        else {
+          expect(made.projectGitInitialization).toBeNull();
+          expect(readFileSync(join(made.path, "b.f"), "utf8")).toBe("dirty, untracked\n");
+        }
+        const runs = w.runs();
+        expect(runs.some((run) => run.side === "clean")).toBe(true);
+        expect(runs.some((run) => run.side === "smudge")).toBe(true);
+        // Every filter run of this preparation carried exactly its scope's marker.
+        for (const run of runs)
+          expect(run.markers, run.side).toEqual([s.marker.replace(/=1$/, "")]);
+      },
+    );
 
     it("a ready tree gets no new scope", async () => {
       const w = world();
@@ -358,7 +371,9 @@ describe.runIf(process.platform !== "win32")(
       ],
     ])("%s names no living member: the healthy turn gets its tree", async (_name, settle) => {
       const w = world();
-      const made = await ensureThreadWorktree(w.repo, "th", scope(settle).options);
+      const s = scope(settle);
+      const made = await ensureThreadWorktree(w.repo, "th", s.options);
+      expect(s.options.settleScope).toHaveBeenCalledTimes(1);
       expect(made).toMatchObject({ path: w.tree("th"), created: true });
       expect(threadTreeState(w.tree("th"))).toBe("ready");
     });

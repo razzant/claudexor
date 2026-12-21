@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   RunScopeSpentError,
   observeRunOwnedLaunches,
@@ -145,6 +145,10 @@ describe("run-owned launches", () => {
       directLaunches('import { spawn, type ChildProcess } from "node:child_process";'),
     ).toEqual(["spawn"]);
     expect(directLaunches('import type { ChildProcess } from "node:child_process";')).toEqual([]);
+    expect(directLaunches('import type { spawn } from "node:child_process";')).toEqual([]);
+    expect(directLaunches('import { type exec, spawn as launch } from "child_process";')).toEqual([
+      "spawn",
+    ]);
     expect(directLaunches('import * as cp from "child_process";')).toEqual(["* (namespace)"]);
     expect(directLaunches('const cp = await import("node:child_process");')).toEqual(["dynamic"]);
   });
@@ -228,6 +232,16 @@ describe("spawnRunOwned", () => {
       { marker, shared: undefined },
       { marker: undefined, shared: "status-cache" },
     ]);
+  });
+
+  it("reports a launch at once, and only for a child the OS created", () => {
+    const onLaunched = vi.fn();
+    // A failed spawn returns a handle with no pid; its error event comes later.
+    spawnRunOwned("missing", [], { env: {} }, { spawnFn: fakeSpawn().spawnFn, onLaunched });
+    expect(onLaunched).not.toHaveBeenCalled();
+    const spawnFn = () => Object.assign(new EventEmitter(), { pid: 313 }) as never;
+    spawnRunOwned("present", [], { env: {} }, { spawnFn, onLaunched });
+    expect(onLaunched).toHaveBeenCalledOnce();
   });
 
   it("registers the child under its run's marker when asked", () => {

@@ -142,6 +142,7 @@ async function measuredRun(events: number) {
       messages: ofType("message"),
       toolCalls: ofType("tool_call"),
       toolResults: ofType("tool_result"),
+      usage: ofType("usage"),
       fsSync: total("fs."),
       childSync: total("child_process."),
       terminalFsyncs: calls.byName.get("fs.fsyncSync") ?? 0,
@@ -157,7 +158,7 @@ async function measuredRun(events: number) {
 }
 
 describe("a run's main thread and its streamed harness events (#688)", { timeout: 120_000 }, () => {
-  it("makes as many synchronous storage and child-process calls for 500 events as for 50", async () => {
+  it("keeps synchronous work flat across 50 and 500 steps and reads each POSIX child's identity once", async () => {
     // The first run of the process may learn its own start time and identity once.
     await measuredRun(1);
     const fifty = await measuredRun(50);
@@ -174,26 +175,24 @@ describe("a run's main thread and its streamed harness events (#688)", { timeout
     ] as const) {
       expect(measured.result.lifecycle).toBe("succeeded");
       expect(measured.messages).toBe(events + 1);
-      expect([measured.toolCalls, measured.toolResults]).toEqual([events, events]);
+      expect([measured.toolCalls, measured.toolResults, measured.usage]).toEqual([
+        events,
+        events,
+        events,
+      ]);
       expect(measured.terminalFsyncs).toBeGreaterThan(0);
     }
-  });
-
-  it.runIf(process.platform !== "win32")(
-    "runs the identity helper once per spawned child",
-    async () => {
-      const run = await measuredRun(50);
-      expect(run.result.lifecycle).toBe("succeeded");
+    if (process.platform !== "win32") {
       // Direction 1: no child's identity is read twice: helper runs equal children.
-      expect(run.childReads.length).toBeGreaterThan(0);
-      expect(new Set(run.childReads).size).toBe(run.childReads.length);
+      expect(fifty.childReads.length).toBeGreaterThan(0);
+      expect(new Set(fifty.childReads).size).toBe(fifty.childReads.length);
       // Direction 2: each child the run registered was read once, at spawn, and
       // recorded as its own process group's leader.
-      expect(run.children.length).toBeGreaterThan(0);
-      for (const child of run.children) {
-        expect(run.childReads.filter((pid) => pid === child.pid)).toHaveLength(1);
+      expect(fifty.children.length).toBeGreaterThan(0);
+      for (const child of fifty.children) {
+        expect(fifty.childReads.filter((pid) => pid === child.pid)).toHaveLength(1);
         expect(child.pgid).toBe(child.pid);
       }
-    },
-  );
+    }
+  });
 });

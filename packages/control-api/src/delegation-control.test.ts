@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cancelDelegationFamily, type DelegationControlRecord } from "./delegation-control.js";
+import { cancelDelegationFamily } from "./delegation-control.js";
 
 const parent = { id: "job-parent", runId: "run-parent", state: "running" };
 const child = { id: "job-child", runId: "run-child", state: "running" };
@@ -7,7 +7,7 @@ const child = { id: "job-child", runId: "run-child", state: "running" };
 describe("cancelDelegationFamily", () => {
   it("fences before the child snapshot, cancels descendants, then drains them", async () => {
     const order: string[] = [];
-    const records = new Map<string, DelegationControlRecord>([[child.id, { ...child }]]);
+    let polls = 0;
     const result = await cancelDelegationFamily({
       daemon: {
         async fenceDelegationParent() {
@@ -15,18 +15,17 @@ describe("cancelDelegationFamily", () => {
         },
         async cancel(id) {
           order.push(`cancel:${id}`);
-          const record = records.get(id);
-          if (record) record.state = "cancelled";
         },
         async status(id) {
           order.push(`status:${id}`);
-          return records.get(id)!;
+          return { ...child, state: ++polls === 1 ? "running" : "cancelled" };
         },
       },
       parent,
+      pollMs: 1,
       descendantsAfterFence: async () => {
         order.push("snapshot");
-        return [...records.values()];
+        return [child];
       },
     });
     expect(result.descendants).toEqual([expect.objectContaining({ id: "job-child" })]);
@@ -35,6 +34,7 @@ describe("cancelDelegationFamily", () => {
       "snapshot",
       "cancel:job-child",
       "cancel:job-parent",
+      "status:job-child",
       "status:job-child",
     ]);
   });
@@ -103,7 +103,7 @@ describe("cancelDelegationFamily", () => {
 });
 
 describe("cancel reason forwarding (X-5)", () => {
-  it("forwards the typed reasonCode to every family member's cancel", async () => {
+  it("forwards a supplied reason to the whole family and preserves an omitted reason", async () => {
     const cancelled: Array<[string, string | undefined]> = [];
     const daemon = {
       status: async (id: string) => ({ id, state: "cancelled" }),
@@ -119,25 +119,16 @@ describe("cancel reason forwarding (X-5)", () => {
       pollMs: 1,
       reasonCode: "owner_task_gone",
     });
-    expect(cancelled).toContainEqual(["p1", "owner_task_gone"]);
-    expect(cancelled).toContainEqual(["c1", "owner_task_gone"]);
-  });
-
-  it("an absent reasonCode still cancels (wire compatibility)", async () => {
-    const cancelled: Array<[string, string | undefined]> = [];
-    const daemon = {
-      status: async (id: string) => ({ id, state: "cancelled" }),
-      cancel: async (id: string, reasonCode?: string) => {
-        cancelled.push([id, reasonCode]);
-      },
-      fenceDelegationParent: async () => {},
-    };
     await cancelDelegationFamily({
       daemon,
       parent: { id: "p2", state: "running" },
       descendantsAfterFence: async () => [],
       pollMs: 1,
     });
-    expect(cancelled).toContainEqual(["p2", undefined]);
+    expect(cancelled).toEqual([
+      ["c1", "owner_task_gone"],
+      ["p1", "owner_task_gone"],
+      ["p2", undefined],
+    ]);
   });
 });

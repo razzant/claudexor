@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { holdWriteSlot } from "../test-support/held-write.js";
 
 /**
  * Every leaf operation removeTree makes goes through this mock: it counts what
@@ -22,6 +23,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 const leaf = vi.hoisted(() => ({
   inFlight: 0,
   maxInFlight: 0,
+  attempted: 0,
   removed: [] as string[],
   /** Entries a directory `rm` found inside it: always 0 when each entry goes alone. */
   nonEmptyDirectoryRemovals: [] as string[],
@@ -42,8 +44,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       leaf.inFlight -= 1;
     }
   };
-  const rm: typeof actual.rm = (path, options) =>
-    observed(async () => {
+  const rm: typeof actual.rm = (path, options) => {
+    leaf.attempted++;
+    return observed(async () => {
       const target = String(path);
       const failure = leaf.failRm?.(target);
       if (failure) throw failure;
@@ -53,6 +56,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       await actual.rm(path, options);
       leaf.removed.push(target);
     });
+  };
   const readdir = ((path: string, options: never) =>
     observed(async () => {
       const entries = await actual.readdir(path, options);
@@ -67,7 +71,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 const { removeTree } = await import("./remove-tree.js");
-const { withPoolWriteSlot } = await import("./libuv-pool.js");
 
 const roots: string[] = [];
 afterAll(() => {
@@ -113,6 +116,7 @@ function envelope(): string {
 beforeEach(() => {
   leaf.inFlight = 0;
   leaf.maxInFlight = 0;
+  leaf.attempted = 0;
   leaf.removed = [];
   leaf.nonEmptyDirectoryRemovals = [];
   leaf.afterReaddir = null;
@@ -120,6 +124,13 @@ beforeEach(() => {
 });
 
 describe("removeTree (#688)", () => {
+  const rootOwn = [
+    "owner.json",
+    "private-clone-v1",
+    "bridge-created.json",
+    "continuation-custody.json",
+    "artifact-created.json",
+  ];
   it("removes one entry at a time: one operation in flight, and no directory removal fans out", async () => {
     const base = envelope();
     await removeTree(base);
@@ -132,19 +143,14 @@ describe("removeTree (#688)", () => {
     // Every entry got its own rm (9 directories, 11 files), the root last.
     expect(leaf.removed).toHaveLength(21);
     expect(leaf.removed.at(-1)).toBe(base);
+    const order = leaf.removed.map((path) => relative(base, path));
+    expect(new Set(order.slice(-6, -1))).toEqual(new Set(rootOwn));
   });
 
   it("removes the root's own entries after every subtree, the named last entry last", async () => {
     const base = envelope();
     await removeTree(base, { lastEntry: "owner.json" });
     const order = leaf.removed.map((path) => relative(base, path));
-    const rootOwn = [
-      "owner.json",
-      "private-clone-v1",
-      "bridge-created.json",
-      "continuation-custody.json",
-      "artifact-created.json",
-    ];
     const firstRootOwn = Math.min(...rootOwn.map((name) => order.indexOf(name)));
     // Every entry under a subdirectory, and the subdirectories, went first.
     const subtree = order.filter((path) => path.includes(sep) || ["home", "tree"].includes(path));
@@ -154,44 +160,28 @@ describe("removeTree (#688)", () => {
     expect(new Set(order.slice(-6, -1))).toEqual(new Set(rootOwn));
     expect(order.at(-2)).toBe("owner.json");
     expect(order.at(-1)).toBe("");
-    // Without a named entry the root's own entries still follow every subtree.
-    const again = envelope();
-    leaf.removed = [];
-    await removeTree(again);
-    const plain = leaf.removed.map((path) => relative(again, path));
-    expect(new Set(plain.slice(-6, -1))).toEqual(new Set(rootOwn));
-    expect(plain.at(-1)).toBe("");
   });
 
   it("waits for a pool write slot for each removal, and removes once one is released", async () => {
-    const applied = Symbol.for("claudexor.libuvPoolSize");
-    const global = globalThis as Record<symbol, unknown>;
-    const saved = global[applied];
-    global[applied] = 3; // a pool of three leaves one write slot
-    try {
-      const base = envelope();
-      let release!: () => void;
-      const holder = withPoolWriteSlot(
-        undefined,
-        () => new Promise<void>((resolve) => (release = resolve)),
-      );
-      const removal = removeTree(base, { lastEntry: "owner.json" });
-      for (let turn = 0; turn < 40; turn += 1) await new Promise((r) => setImmediate(r));
-      // Direction 1: listing goes on (reads are not gated), but no entry is removed
-      // while another write holds the only slot.
-      expect(leaf.removed).toEqual([]);
-      expect(existsSync(join(base, "home", ".codex", "sessions", "rollout.jsonl"))).toBe(true);
-      release();
-      await holder;
-      await removal;
-      // Direction 2: released, every entry went, one slot at a time.
-      expect(existsSync(base)).toBe(false);
-      expect(leaf.removed).toHaveLength(21);
-      expect(leaf.maxInFlight).toBe(1);
-    } finally {
-      if (saved === undefined) delete global[applied];
-      else global[applied] = saved;
-    }
+    const base = envelope();
+    let listed = false;
+    leaf.afterReaddir = (dir, names) => {
+      if (names.every((name) => !lstatSync(join(dir, name)).isDirectory())) listed = true;
+    };
+    await holdWriteSlot(
+      () => removeTree(base, { lastEntry: "owner.json" }),
+      async () => {
+        await vi.waitFor(() => expect(listed).toBe(true), { interval: 2, timeout: 5000 });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(leaf.attempted).toBe(0);
+        expect(leaf.removed).toEqual([]);
+        expect(existsSync(join(base, "home", ".codex", "sessions", "rollout.jsonl"))).toBe(true);
+      },
+    );
+    // Direction 2: released, every entry went, one slot at a time.
+    expect(existsSync(base)).toBe(false);
+    expect(leaf.removed).toHaveLength(21);
+    expect(leaf.maxInFlight).toBe(1);
   });
 
   it.runIf(process.platform !== "win32")(

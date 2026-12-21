@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DaemonClient, DaemonLocalClient, DaemonServer, type RunContext } from "@claudexor/daemon";
 import type { ControlGcReceipt } from "@claudexor/schema";
 import { orderedAppender } from "@claudexor/util";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import {
   DaemonRuntimeShutdown,
@@ -79,94 +79,58 @@ describe("DaemonRuntimeShutdown", () => {
     expect(observed).toHaveBeenCalledWith(failure);
   });
 
-  it("refuses active setup without fencing any writer", () => {
+  function recorded(hasActiveWork: () => boolean) {
     const events: string[] = [];
-    const runtime = new DaemonRuntimeShutdown({
+    const { runtime } = machine({
       daemon: { stop: async () => void events.push("daemon-stop") },
       setup: {
-        hasActiveWork: () => true,
+        hasActiveWork,
         beginDrain: () => void events.push("setup-fence"),
         shutdown: async () => void events.push("setup-stop"),
       },
       control: () => ({ stop: async () => void events.push("control-stop") }),
       journal: { close: () => void events.push("journal-close") },
-      forceExit: () => undefined,
     });
+    return { runtime, events };
+  }
 
+  it.each([
+    [(): boolean => true, "runtime_replacement_busy", 409],
+    [
+      () => {
+        throw new Error("setup journal unavailable");
+      },
+      "runtime_activity_unknown",
+      503,
+    ],
+  ] as const)("refuses replacement before fencing any writer %#", (activity, code, status) => {
+    const { runtime, events } = recorded(activity);
     expect(() => runtime.beginRuntimeReplacement()).toThrowError(
-      expect.objectContaining({ code: "runtime_replacement_busy", status: 409, retryable: true }),
+      expect.objectContaining({ code, status, retryable: true }),
     );
     expect(events).toEqual([]);
   });
 
-  it("maps setup authority failure to activity-unknown without fencing any writer", () => {
-    const events: string[] = [];
-    const runtime = new DaemonRuntimeShutdown({
-      daemon: { stop: async () => void events.push("daemon-stop") },
-      setup: {
-        hasActiveWork: () => {
-          throw new Error("setup journal unavailable");
-        },
-        beginDrain: () => void events.push("setup-fence"),
-        shutdown: async () => void events.push("setup-stop"),
-      },
-      control: () => ({ stop: async () => void events.push("control-stop") }),
-      journal: { close: () => void events.push("journal-close") },
-      forceExit: () => undefined,
-    });
-
-    expect(() => runtime.beginRuntimeReplacement()).toThrowError(
-      expect.objectContaining({ code: "runtime_activity_unknown", status: 503, retryable: true }),
-    );
-    expect(events).toEqual([]);
-  });
-
-  it("fences setup, control, and daemon synchronously after replacement admission", async () => {
-    const events: string[] = [];
-    const runtime = new DaemonRuntimeShutdown({
-      daemon: { stop: async () => void events.push("daemon-stop") },
-      setup: {
-        hasActiveWork: () => false,
-        beginDrain: () => void events.push("setup-fence"),
-        shutdown: async () => void events.push("setup-stop"),
-      },
-      control: () => ({ stop: async () => void events.push("control-stop") }),
-      journal: { close: () => void events.push("journal-close") },
-      forceExit: () => undefined,
-    });
-
-    const stopping = runtime.beginRuntimeReplacement();
-    expect(events).toEqual(["setup-fence", "control-stop", "daemon-stop", "setup-stop"]);
-    await stopping;
-    expect(events.at(-1)).toBe("journal-close");
-  });
-
-  it("fences setup, stops every writer, then closes the journal once", async () => {
-    const events: string[] = [];
-    const runtime = new DaemonRuntimeShutdown({
-      daemon: { stop: async () => void events.push("daemon-stop") },
-      setup: {
-        hasActiveWork: () => false,
-        beginDrain: () => void events.push("setup-fence"),
-        shutdown: async () => void events.push("setup-stop"),
-      },
-      control: () => ({ stop: async () => void events.push("control-stop") }),
-      journal: { close: () => void events.push("journal-close") },
-      forceExit: () => undefined,
-    });
-
-    const first = runtime.beginShutdown("test");
-    expect(runtime.beginShutdown("again")).toBe(first);
-    expect(events).toEqual(["setup-fence", "control-stop", "daemon-stop", "setup-stop"]);
-    await first;
-    expect(events).toEqual([
-      "setup-fence",
-      "control-stop",
-      "daemon-stop",
-      "setup-stop",
-      "journal-close",
-    ]);
-  });
+  it.each(["replacement", "direct"])(
+    "fences setup, stops every writer, then closes the journal once: %s",
+    async (trigger) => {
+      const { runtime, events } = recorded(() => false);
+      const first =
+        trigger === "replacement"
+          ? runtime.beginRuntimeReplacement()
+          : runtime.beginShutdown("test");
+      expect(runtime.beginShutdown("again")).toBe(first);
+      expect(events).toEqual(["setup-fence", "control-stop", "daemon-stop", "setup-stop"]);
+      await first;
+      expect(events).toEqual([
+        "setup-fence",
+        "control-stop",
+        "daemon-stop",
+        "setup-stop",
+        "journal-close",
+      ]);
+    },
+  );
 
   it("starts the abort and fences admission before even a failing diagnostic sink", async () => {
     const controller = new AbortController();
@@ -189,24 +153,12 @@ describe("DaemonRuntimeShutdown", () => {
     expect(controller.signal.reason).toBe("host_cancelled");
   });
 
-  it("keeps the journal open when any writer fails to stop", async () => {
-    let journalClosed = false;
-    const { runtime } = machine({
-      daemon: {
-        stop: async () => {
-          throw new Error("final persist failed");
-        },
-      },
-      journal: { close: () => void (journalClosed = true) },
-      onStopFailure: () => undefined,
-    });
-
-    await expect(runtime.beginShutdown("test")).rejects.toThrow(/shutdown failed/);
-    await expect(runtime.wait()).rejects.toThrow(/shutdown failed/);
-    expect(journalClosed).toBe(false);
+  afterEach(() => {
+    if (vi.isFakeTimers()) vi.useRealTimers();
   });
 
   it("every trigger gets the escalation ladder: a HUNG stop is force-exited after the deadline (W3.5/W-C8)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const { runtime, exits, log } = machine({
       daemon: { stop: () => new Promise<void>(() => {}) }, // never resolves — the immortal-daemon class
       stopDeadlineMs: 20,
@@ -217,20 +169,23 @@ describe("DaemonRuntimeShutdown", () => {
     expect(log.join("\n")).toContain("shutdown requested (socket-rpc stop)");
     expect(log.join("\n")).toContain("force-exit deadline 20ms");
     expect(log.join("\n")).not.toContain("forcing exit");
-    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    await vi.advanceTimersByTimeAsync(19);
+    expect(exits).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
     expect(exits).toEqual([1]);
     expect(log).toContain("graceful stop exceeded 20ms; forcing exit");
   });
 
   it("sweeps a leaked handle after a CLEAN stop with a disclosed drain-grace exit", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const { runtime, exits, log } = machine({ stopDeadlineMs: 5_000, drainGraceMs: 20 });
 
     await runtime.beginShutdown("test");
     expect(log.join("\n")).toContain("leaked-handle grace after a clean stop 20ms");
     expect(log.join("\n")).not.toContain("forcing exit");
-    await new Promise<void>((resolve) => setTimeout(resolve, 60));
-    // In-process the loop is naturally alive (the test runner holds it), so
-    // the sweep fires: a real clean daemon exits first and never reaches it.
+    await vi.advanceTimersByTimeAsync(19);
+    expect(exits).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
     expect(exits).toEqual([0]);
     expect(log).toContain(
       "event loop still alive 20ms after a clean stop (leaked handle); forcing exit",
@@ -239,26 +194,21 @@ describe("DaemonRuntimeShutdown", () => {
 
   it("the drain sweep reads the exit code at FIRE time, not arm time (sol #17)", async () => {
     const prevExitCode = process.exitCode;
-    const { runtime, exits } = machine({
-      stopDeadlineMs: 5_000,
-      drainGraceMs: 40,
-      // A clean stop that sets a FAILURE exit code during the grace window.
-      daemon: {
-        stop: async () => {
-          process.exitCode = 1;
-        },
-      },
-    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { runtime, exits } = machine({ stopDeadlineMs: 5_000, drainGraceMs: 40 });
     try {
+      process.exitCode = 0;
       await runtime.beginShutdown("test");
-      await new Promise<void>((resolve) => setTimeout(resolve, 90));
-      expect(exits).toEqual([1]); // NOT the arm-time 0
+      process.exitCode = 1;
+      await vi.advanceTimersByTimeAsync(40);
+      expect(exits).toEqual([1]);
     } finally {
       process.exitCode = prevExitCode;
     }
   });
 
   it("a CLEAN stop clears the hung-stop deadline — never force-exited nonzero", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     // The deadline (exit 1) is the timer a clean shutdown must escape, and
     // the clean-stop continuation itself owns the clearing — there is no
     // external finalize() hook anymore (the F2.5 one also cancelled the
@@ -267,17 +217,20 @@ describe("DaemonRuntimeShutdown", () => {
     // caught the first replacement test for this as vacuous).
     const { runtime, exits, log } = machine({ stopDeadlineMs: 40, drainGraceMs: 5_000 });
     await runtime.beginShutdown("test");
-    await new Promise<void>((resolve) => setTimeout(resolve, 90));
+    await vi.advanceTimersByTimeAsync(90);
     expect(exits).toEqual([]); // no exit-1 escalation after the clean stop
     expect(log.join("\n")).not.toContain("forcing exit");
   });
 
   it("a failed stop keeps the deadline armed and reports through onStopFailure", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let observed: unknown = null;
     const logForcedExit = vi.fn(() => {
       throw new Error("unwritable log");
     });
+    const close = vi.fn();
     const { runtime, exits, log } = machine({
+      journal: { close },
       daemon: {
         stop: async () => {
           throw new Error("drain failed");
@@ -292,21 +245,16 @@ describe("DaemonRuntimeShutdown", () => {
 
     await expect(runtime.beginShutdown("SIGTERM")).rejects.toThrow(/shutdown failed/);
     expect(observed).toBeInstanceOf(AggregateError);
+    await expect(runtime.wait()).rejects.toBe(observed);
+    expect(close).not.toHaveBeenCalled();
     expect(log.join("\n")).toContain("shutdown FAILED");
-    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    await vi.advanceTimersByTimeAsync(19);
+    expect(exits).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
     expect(exits).toEqual([1]); // the deadline still guarantees termination
     expect(logForcedExit).toHaveBeenCalledExactlyOnceWith(
       "graceful stop exceeded 20ms; forcing exit",
     );
-  });
-
-  it("coalesced triggers are disclosed and share one completion", async () => {
-    const { runtime, log } = machine();
-    const first = runtime.beginShutdown("SIGTERM");
-    const second = runtime.beginShutdown("socket-rpc stop");
-    expect(second).toBe(first);
-    await first;
-    expect(log.join("\n")).toContain("shutdown already in progress (socket-rpc stop coalesced)");
   });
 });
 
@@ -467,9 +415,13 @@ function barrier() {
   return { promise, release };
 }
 
-const compositionCleanups: Array<() => Promise<void>> = [];
+const compositionCleanups: Array<() => Promise<() => void>> = [];
 afterEachClosed(async () => {
-  for (const close of compositionCleanups.splice(0).reverse()) await close();
+  const remove: Array<() => void> = [];
+  for (const close of compositionCleanups.splice(0).reverse()) remove.push(await close());
+  return () => {
+    for (const dispose of remove) dispose();
+  };
 });
 
 /** The production order over real owners: SQL commands, DaemonServer with its
@@ -562,7 +514,7 @@ async function composition(
     if (fault) fault.armed = false;
     await runtime.beginShutdown("test cleanup").catch(() => undefined);
     await sql.close();
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    return () => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   await passStarted.promise;
   const local = new DaemonLocalClient(() => server);

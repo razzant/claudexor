@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONTINUITY_PROFILE_LOCATOR_ENV, type HarnessContinuityCapability } from "@claudexor/core";
+import {
+  CONTINUITY_HELD_FILE_ENV,
+  CONTINUITY_PROFILE_KIND_ENV,
+  CONTINUITY_PROFILE_LOCATOR_ENV,
+  type HarnessContinuityCapability,
+} from "@claudexor/core";
 import type { CredentialProfile, SessionCapsule } from "@claudexor/schema";
 import {
   readSessionCapsule,
@@ -67,6 +72,13 @@ describe("session capsule", () => {
     expect(registryProfile([row], "a", "claude")).toBe(row);
     expect(registryProfile([row], "zz", "claude")).toBeNull();
     expect(registryProfile([row], null, "claude")).toBeNull();
+  });
+
+  it("carries the OAuth store hint when there is no profile locator", () => {
+    const file = "/scoped/projects/work/sid.jsonl";
+    expect(
+      storeEnvFor({}, { isolation_locator: null, credential_kind: "oauth_token" }, file),
+    ).toEqual({ [CONTINUITY_PROFILE_KIND_ENV]: "oauth_token", [CONTINUITY_HELD_FILE_ENV]: file });
   });
 
   it.each([false, true])(

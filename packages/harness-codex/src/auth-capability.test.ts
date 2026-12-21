@@ -16,6 +16,8 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
   clearCodexEffortCache();
   const events: HarnessEvent[] = [];
   const methods: string[] = [];
+  const turns: unknown[] = [];
+  let prompt: string | undefined;
   const probeLogin = vi.fn(async () => ({
     authed: true,
     method: "chatgpt" as const,
@@ -47,8 +49,6 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
           evidence_policy: "stream_only",
         });
         expect(input.env.CODEX_HOME).toBe(join(root, "native", "codex"));
-        const challenge = /^Return exactly (\S+) and no other text\./.exec(input.spec.prompt)?.[1];
-        if (!challenge) throw new Error("missing capability challenge");
         const replies: string[] = [];
         let wake: (() => void) | undefined;
         let stopped = false;
@@ -88,7 +88,15 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
                   expect(request.params?.config).not.toHaveProperty("model_context_window");
                   respond({ thread: { id: "native-codex-smoke" } });
                   break;
-                case "turn/start":
+                case "turn/start": {
+                  const input = request.params?.input;
+                  turns.push(input);
+                  // The peer can only answer the challenge that made it onto the wire.
+                  const text = Array.isArray(input) ? input[0]?.text : undefined;
+                  const challenge =
+                    typeof text === "string"
+                      ? /^Return exactly (\S+) and no other text\./.exec(text)?.[1]
+                      : undefined;
                   respond({ turn: { id: "turn-smoke" } });
                   push({
                     method: "turn/started",
@@ -97,7 +105,11 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
                   push({
                     method: "item/completed",
                     params: {
-                      item: { type: "agentMessage", id: "smoke-answer", text: challenge },
+                      item: {
+                        type: "agentMessage",
+                        id: "smoke-answer",
+                        text: challenge ?? "missing challenge",
+                      },
                     },
                   });
                   push({
@@ -105,6 +117,7 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
                     params: { turn: { id: "turn-smoke", status: "completed" } },
                   });
                   break;
+                }
                 case "thread/read":
                   respond({ thread: { status: { type: "idle" } } });
                   break;
@@ -144,6 +157,7 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
           ? {
               ...adapter,
               async *run(spec) {
+                prompt = spec.prompt;
                 for await (const event of adapter.run(spec)) {
                   events.push(event);
                   yield event;
@@ -162,6 +176,8 @@ it("verifies default-store Codex auth after the native adapter's effort preparat
     });
     const receipt = await verifier.verify({ binding, startedAt: new Date().toISOString() });
 
+    expect(prompt).toMatch(/^Return exactly \S+ and no other text\. Do not call tools\.$/);
+    expect(turns).toEqual([[{ type: "text", text: prompt }]]);
     expect(probeLogin).toHaveBeenCalledTimes(1);
     expect(probeEfforts).toHaveBeenCalledTimes(1);
     expect(transport).toHaveBeenCalledTimes(1);

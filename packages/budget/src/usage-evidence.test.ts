@@ -255,19 +255,17 @@ describe("a reported amount is evidence apart from its size (#171)", () => {
     return { settlement, ledger };
   }
 
-  it("settles a cash zero as present without inventing a valuation", () => {
-    const { settlement, ledger } = settled(tracked("api_key", usage(0)));
-    expect(settlement.source).toBe("harness-usage-by-route");
+  it.each([
+    [false, "exact"],
+    [true, "estimated"],
+  ] as const)("settles a reported cash zero (estimated=%s) as %s", (estimated, knowledge) => {
+    const { settlement, ledger } = settled(tracked("api_key", usage(0, estimated)));
+    expect(settlement).toMatchObject({ source: "harness-usage-by-route", knowledge, cashUsd: 0 });
     expect(settlement).not.toHaveProperty("valuationKnowledge");
-    expect(ledger.cashKnowledge()).toBe("exact");
+    expect(ledger.cashKnowledge()).toBe(knowledge);
+    expect(ledger.spend()).toBe(0);
+    expect(ledger.estimated()).toBe(estimated);
     expect(ledger.valuationKnowledge()).toBe("unknown");
-  });
-
-  it("keeps an estimated cash zero estimated", () => {
-    const { settlement, ledger } = settled(tracked("api_key", usage(0, true)));
-    expect(settlement).toMatchObject({ source: "harness-usage-by-route", knowledge: "estimated" });
-    expect(ledger.cashKnowledge()).toBe("estimated");
-    expect(ledger.estimated()).toBe(true);
   });
 
   it.each([
@@ -295,24 +293,15 @@ describe("a reported amount is evidence apart from its size (#171)", () => {
     });
     expect(settled(included).settlement.source).toBe("harness-route-usage-missing");
     // A caller-built split that states knowledge but no observation stays missing.
-    expect(
-      attemptUsageCostSettlement(0, false, "a", "h", "api_key", {
-        cashUsd: 0,
-        valuationUsd: 0,
-        unknownUsd: 0,
-        cashKnowledge: "exact",
-        valuationKnowledge: "exact",
-      }),
-    ).toMatchObject({ source: "harness-route-usage-missing" });
-    expect(
-      attemptUsageCostSettlement(0, false, "a", "h", "api_key", {
-        cashUsd: 0,
-        valuationUsd: 0,
-        unknownUsd: 0,
-        cashKnowledge: "exact",
-        valuationKnowledge: "exact",
-      }),
-    ).not.toHaveProperty("valuationUsd");
+    const split = attemptUsageCostSettlement(0, false, "a", "h", "api_key", {
+      cashUsd: 0,
+      valuationUsd: 0,
+      unknownUsd: 0,
+      cashKnowledge: "exact",
+      valuationKnowledge: "exact",
+    });
+    expect(split).toMatchObject({ source: "harness-route-usage-missing" });
+    expect(split).not.toHaveProperty("valuationUsd");
     expect(
       reviewUsageCostSettlement(0, 0, { cash: "exact", valuation: "exact" }, ["review:panel"]),
     ).toMatchObject({ source: "review-usage-missing" });

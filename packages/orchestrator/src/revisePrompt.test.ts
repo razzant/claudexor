@@ -45,6 +45,7 @@ describe("revise prompt contract (a blocked attempt must not just re-emit)", () 
 
   it("requires re-reading the diff and grouping by root cause instead of one-at-a-time patching", () => {
     expect(prompt).toContain("Do not patch findings one at a time");
+    expect(prompt).toContain("Re-read the whole diff first");
     expect(prompt).toContain("group the findings by root cause");
   });
 

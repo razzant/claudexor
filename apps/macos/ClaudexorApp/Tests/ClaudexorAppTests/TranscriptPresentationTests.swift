@@ -61,11 +61,12 @@ import ClaudexorKit
     }
 
     @Test func overlongChatNarrationIsPreviewedWithoutLosingRawArtifactTruth() {
-        let source = String(repeating: "x", count: 5_000)
-        let preview = TranscriptPresentation.chatMessage(source)
+        let kept = String(repeating: "x", count: 4_000)
+        let preview = TranscriptPresentation.chatMessage(kept + String(repeating: "y", count: 1_000))
         #expect(preview.omittedCharacters == 1_000)
-        #expect(preview.text.hasPrefix(String(repeating: "x", count: 4_000)))
-        #expect(preview.text.contains("events.jsonl"))
+        #expect(preview.text.components(separatedBy: "\n").first == kept)
+        #expect(!preview.text.contains("yy"))
+        #expect(preview.text.contains("1000 more characters") && preview.text.contains("events.jsonl"))
     }
 
     /// W-C5 status line: the terminal turn's frozen duration label.

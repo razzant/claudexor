@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -103,16 +104,23 @@ describe("the daemon package without node:sqlite (B1)", () => {
   });
 
   it("refuses typed through the real module graph when the store is opened", () => {
-    const result = run(
-      `const { EngineStore } = await import(${JSON.stringify(pathToFileURL(join(dist, "store", "store.js")).href)});` +
-        `try { await EngineStore.open({ daemonDir: process.cwd() + "/never-created-" + process.pid }); process.stdout.write("opened"); }` +
-        `catch (error) { process.stdout.write(JSON.stringify({ code: error.code, status: error.status, name: error.name })); }`,
-    );
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual({
-      code: "engine_runtime_unsupported",
-      status: 503,
-      name: "EngineRuntimeUnsupportedError",
-    });
+    const root = mkdtempSync(join(tmpdir(), "store-refusal-"));
+    try {
+      const daemonDir = join(root, "daemon");
+      const result = run(
+        `const { EngineStore } = await import(${JSON.stringify(pathToFileURL(join(dist, "store", "store.js")).href)});` +
+          `try { await EngineStore.open({ daemonDir: ${JSON.stringify(daemonDir)} }); process.stdout.write("opened"); }` +
+          `catch (error) { process.stdout.write(JSON.stringify({ code: error.code, status: error.status, name: error.name })); }`,
+      );
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        code: "engine_runtime_unsupported",
+        status: 503,
+        name: "EngineRuntimeUnsupportedError",
+      });
+      expect(existsSync(daemonDir)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

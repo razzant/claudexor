@@ -510,6 +510,7 @@ describe("DaemonServer", () => {
 
   it.each([
     ["cap", "delegation_subrun_cap"],
+    ["cap with ordinary lineage", "delegation_subrun_cap"],
     ["fence", "delegation_budget_parent_unavailable"],
   ] as const)(
     "replays an accepted delegated command after the parent %s without admitting a new child",
@@ -528,6 +529,18 @@ describe("DaemonServer", () => {
         runId: "run-parent",
         startedAt: new Date().toISOString(),
       });
+      // Thread/retry lineage in the store does not consume Delegate admissions.
+      if (_condition === "cap with ordinary lineage")
+        for (let i = 0; i < 20; i++) {
+          const id = `job-ordinary-${i}`;
+          commands.store.accept({
+            id,
+            params: { parentRunId: "run-parent" },
+            idempotencyKey: id,
+            clientId: "test",
+          });
+          commands.store.update(id, { runId: `run-ordinary-${i}`, state: "running" });
+        }
       let refuseNew = false;
       let accepted = 0;
       const server = new DaemonServer({
@@ -537,7 +550,11 @@ describe("DaemonServer", () => {
         delegationAuthority: {
           assertCanAdmitChild: () => {
             if (!refuseNew) return;
-            throw Object.assign(new Error(refusalCode), { code: refusalCode, status: 409 });
+            const message =
+              refusalCode === "delegation_subrun_cap"
+                ? "delegation sub-run cap reached (8/8)"
+                : refusalCode;
+            throw Object.assign(new Error(message), { code: refusalCode, status: 409 });
           },
           noteChildAccepted: () => {
             accepted += 1;
@@ -560,14 +577,22 @@ describe("DaemonServer", () => {
           clientId: "belt",
           operation: "delegated-run",
         };
-        const first = await client.enqueue(child, options);
+        const submitted = client.enqueue(child, options);
+        await expect(submitted).resolves.toMatchObject({ reused: false });
+        const first = await submitted;
         refuseNew = true;
         const replay = await client.enqueue(child, options);
         expect(replay.id).toBe(first.id);
         expect(accepted).toBe(1);
         await expect(
           client.enqueue(child, { ...options, idempotencyKey: "child-two" }),
-        ).rejects.toMatchObject({ code: refusalCode, status: 409 });
+        ).rejects.toMatchObject({
+          code: refusalCode,
+          status: 409,
+          ...(refusalCode === "delegation_subrun_cap"
+            ? { message: expect.stringContaining("cap reached (8/8)") }
+            : {}),
+        });
       } finally {
         await server.stop();
         commands.journal.close();
@@ -590,20 +615,22 @@ describe("DaemonServer", () => {
       runId: "run-parent",
       startedAt: new Date().toISOString(),
     });
-    const pending = new Set<string>();
+    const pending = new Map<string, string>();
+    let atFailure: Array<[string, string]> = [];
     const server = new DaemonServer({
       socketPath,
       token: "token",
       commands: legacyCommandFixture(commands.slot),
       delegationAuthority: {
         assertCanAdmitChild: () => {},
-        noteChildAccepted: (_parentRunId, admissionId) => pending.add(admissionId),
-        cancelAcceptedChild: (_parentRunId, admissionId) => {
-          pending.delete(admissionId);
+        noteChildAccepted: (parentRunId, admissionId) => pending.set(admissionId, parentRunId),
+        cancelAcceptedChild: (parentRunId, admissionId) => {
+          if (pending.get(admissionId) === parentRunId) pending.delete(admissionId);
         },
         beginParentClose: () => {},
       },
       runner: async () => {
+        atFailure = [...pending];
         throw new Error("pre-announce contract failure");
       },
     });
@@ -619,7 +646,8 @@ describe("DaemonServer", () => {
         { idempotencyKey: "child", clientId: "belt", operation: "delegated-run" },
       );
       await expect(terminal(client, child.id)).resolves.toMatchObject({ state: "failed" });
-      expect(pending).toEqual(new Set());
+      expect(atFailure).toEqual([[child.id, "run-parent"]]);
+      expect(pending.size).toBe(0);
     } finally {
       await server.stop();
       commands.journal.close();
@@ -867,34 +895,7 @@ describe("DaemonServer", () => {
   });
 
   it("rejects an already-terminal command result that disagrees with journal RunFacts", () => {
-    const dir = tempDir("terminal-result-mismatch");
-    const runDir = join(dir, "run-result-mismatch");
-    mkdirSync(join(runDir, "final"), { recursive: true });
-    const first = commandAuthority(dir);
-    first.store.accept({
-      id: "job-result-mismatch",
-      params: { value: 1 },
-      idempotencyKey: "result-mismatch",
-      clientId: "test",
-    });
-    first.store.update("job-result-mismatch", {
-      state: "running",
-      runId: "run-result-mismatch",
-      taskId: "task-result-mismatch",
-      runDir,
-    });
-    const facts = recoveredFailureFacts("run-result-mismatch", "task-result-mismatch");
-    first.journal.append(
-      "run.event",
-      RunEvent.parse({
-        seq: 1,
-        ts: "2026-07-26T12:00:01.000Z",
-        run_id: facts.run_id,
-        task_id: facts.task_id,
-        type: "run.failed",
-        payload: recoveredTerminalPayload(facts),
-      }),
-    );
+    const { dir, runDir, first, facts } = recoveryFixture("result-mismatch", { seq: 1 });
     first.store.update("job-result-mismatch", {
       state: "failed",
       result: {
@@ -911,34 +912,7 @@ describe("DaemonServer", () => {
   });
 
   it("retries a provisional recovery state from durable journal authority on startup", () => {
-    const dir = tempDir("terminal-provisional-recovery");
-    const runDir = join(dir, "run-provisional");
-    mkdirSync(join(runDir, "final"), { recursive: true });
-    const first = commandAuthority(dir);
-    first.store.accept({
-      id: "job-provisional",
-      params: { value: 1 },
-      idempotencyKey: "provisional",
-      clientId: "test",
-    });
-    first.store.update("job-provisional", {
-      state: "running",
-      runId: "run-provisional",
-      taskId: "task-provisional",
-      runDir,
-    });
-    const facts = recoveredFailureFacts("run-provisional", "task-provisional");
-    first.journal.append(
-      "run.event",
-      RunEvent.parse({
-        seq: 1,
-        ts: "2026-07-26T12:00:01.000Z",
-        run_id: facts.run_id,
-        task_id: facts.task_id,
-        type: "run.failed",
-        payload: recoveredTerminalPayload(facts),
-      }),
-    );
+    const { dir, first, facts } = recoveryFixture("provisional", { seq: 1 });
     first.store.update("job-provisional", {
       state: "interrupted",
       error: "local finalization failed",
@@ -1063,9 +1037,13 @@ describe("DaemonServer", () => {
     );
   });
 
-  it("fails loud when a schema-valid receipt disagrees with journal authority", () => {
-    const { dir, runDir, first, facts } = recoveryFixture("receipt-differs");
-    first.store.update("job-receipt-differs", {
+  it.each([
+    ["invalid", /violates the canonical schema/],
+    ["differs", /receipt does not match journal authority/],
+  ] as const)("preserves a conflicting receipt and reports the cause (%s)", (kind, reason) => {
+    const name = `receipt-${kind}`;
+    const { dir, runDir, first, facts } = recoveryFixture(name);
+    first.store.update(`job-${name}`, {
       state: "interrupted",
       error: "local finalization failed",
       errorCode: "terminal_recovery_required",
@@ -1073,142 +1051,94 @@ describe("DaemonServer", () => {
       errorRetryable: false,
     });
     first.journal.close();
-    writeFileSync(
-      join(runDir, "final", "run_facts.yaml"),
-      `${JSON.stringify({ ...facts, generated_at: "2026-07-27T09:09:09.000Z" }, null, 2)}\n`,
-    );
-
-    expect(() => commandAuthority(dir)).toThrow(/receipt does not match journal authority/);
+    const path = join(runDir, "final", "run_facts.yaml");
+    const text =
+      kind === "invalid"
+        ? "hello: world\n"
+        : `${JSON.stringify({ ...facts, generated_at: "2026-07-27T09:09:09.000Z" }, null, 2)}\n`;
+    writeFileSync(path, text);
+    expect(() => commandAuthority(dir)).toThrow(reason);
+    expect(readFileSync(path, "utf8")).toBe(text);
   });
 
-  it("fails loud on a schema-invalid receipt instead of silently rebuilding it", () => {
-    const { dir, runDir, first } = recoveryFixture("receipt-invalid");
-    first.store.update("job-receipt-invalid", {
-      state: "interrupted",
-      error: "local finalization failed",
-      errorCode: "terminal_recovery_required",
-      errorStatus: 503,
-      errorRetryable: false,
-    });
-    first.journal.close();
-    writeFileSync(join(runDir, "final", "run_facts.yaml"), "hello: world\n");
-
-    expect(() => commandAuthority(dir)).toThrow(/violates the canonical schema/);
-    // The invalid bytes survive as corruption evidence; no silent rebuild.
-    expect(readFileSync(join(runDir, "final", "run_facts.yaml"), "utf8")).toBe("hello: world\n");
-  });
-
-  it("keeps the partition ready when retention reclaimed an already-terminal run directory", () => {
-    const { dir, runDir, first, facts } = recoveryFixture("terminal-reclaimed");
-    first.store.update("job-terminal-reclaimed", {
-      state: "failed",
-      result: {
-        lifecycle: "failed",
-        facts: facts.outcome,
-        runId: facts.run_id,
-        taskId: facts.task_id,
-        runDir,
-      },
-      finishedAt: "2026-07-26T12:00:02.000Z",
-    });
-    first.journal.close();
-    rmSync(runDir, { recursive: true, force: true });
-
-    const recovered = commandAuthority(dir);
-    try {
-      expect(recovered.journal.state().status).toBe("ready");
-      expect(recovered.store.get("job-terminal-reclaimed")).toMatchObject({
-        state: "failed",
-        result: { lifecycle: "failed", runId: facts.run_id, taskId: facts.task_id },
-      });
-      // The journal is the authority: no filesystem repair resurrects the dir.
-      expect(existsSync(runDir)).toBe(false);
-    } finally {
-      recovered.journal.close();
-    }
-  });
-
-  it("keeps the partition ready over a tombstone-only run directory", () => {
-    const { dir, runDir, first, facts } = recoveryFixture("terminal-tombstone");
-    first.store.update("job-terminal-tombstone", {
-      state: "failed",
-      result: {
-        lifecycle: "failed",
-        facts: facts.outcome,
-        runId: facts.run_id,
-        taskId: facts.task_id,
-        runDir,
-      },
-      finishedAt: "2026-07-26T12:00:02.000Z",
-    });
-    first.journal.close();
-    rmSync(runDir, { recursive: true, force: true });
-    // Disk retention recreates the run root holding only its reclaim marker
-    // (mirrored literally here: daemon has no control-api dependency).
-    mkdirSync(runDir, { recursive: true });
-    writeFileSync(join(runDir, "tombstone.yaml"), "reclaimed: true\n");
-
-    const recovered = commandAuthority(dir);
-    try {
-      expect(recovered.journal.state().status).toBe("ready");
-      expect(recovered.store.get("job-terminal-tombstone")).toMatchObject({ state: "failed" });
+  function expectReclaimed(runDir: string, kind: "reclaimed" | "tombstone") {
+    if (kind === "reclaimed") expect(existsSync(runDir)).toBe(false);
+    else {
       expect(existsSync(join(runDir, "final"))).toBe(false);
-    } finally {
-      recovered.journal.close();
+      expect(readFileSync(join(runDir, "tombstone.yaml"), "utf8")).toBe("reclaimed: true\n");
     }
-  });
+  }
 
-  it("recovers a provisional terminal from journal authority after its run directory was reclaimed", () => {
-    const { dir, runDir, first, facts } = recoveryFixture("terminal-provisional-reclaimed");
-    first.store.update("job-terminal-provisional-reclaimed", {
-      state: "interrupted",
-      error: "local finalization failed",
-      errorCode: "terminal_recovery_required",
-      errorStatus: 503,
-      errorRetryable: false,
-    });
-    first.journal.close();
+  function reclaim(runDir: string, kind: "reclaimed" | "tombstone") {
     rmSync(runDir, { recursive: true, force: true });
-
-    const recovered = commandAuthority(dir);
-    try {
-      const record = recovered.store.get("job-terminal-provisional-reclaimed");
-      expect(record).toMatchObject({
-        state: "failed",
-        result: { lifecycle: "failed", runId: facts.run_id, taskId: facts.task_id },
-      });
-      expect(record?.errorCode).toBeUndefined();
-      expect(existsSync(runDir)).toBe(false);
-    } finally {
-      recovered.journal.close();
+    if (kind === "tombstone") {
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(join(runDir, "tombstone.yaml"), "reclaimed: true\n");
     }
-  });
+  }
 
-  it("recovers a provisional terminal over a tombstone-only run directory without repair", () => {
-    const { dir, runDir, first, facts } = recoveryFixture("terminal-provisional-tombstone");
-    first.store.update("job-terminal-provisional-tombstone", {
-      state: "interrupted",
-      error: "local finalization failed",
-      errorCode: "terminal_recovery_required",
-      errorStatus: 503,
-      errorRetryable: false,
-    });
-    first.journal.close();
-    rmSync(runDir, { recursive: true, force: true });
-    mkdirSync(runDir, { recursive: true });
-    writeFileSync(join(runDir, "tombstone.yaml"), "reclaimed: true\n");
-
-    const recovered = commandAuthority(dir);
-    try {
-      expect(recovered.store.get("job-terminal-provisional-tombstone")).toMatchObject({
+  it.each(["reclaimed", "tombstone"] as const)(
+    "keeps the partition ready after a terminal loses its run files (%s)",
+    (kind) => {
+      const name = `terminal-${kind}`;
+      const { dir, runDir, first, facts } = recoveryFixture(name);
+      first.store.update(`job-${name}`, {
         state: "failed",
-        result: { lifecycle: "failed", runId: facts.run_id, taskId: facts.task_id },
+        result: {
+          lifecycle: "failed",
+          facts: facts.outcome,
+          runId: facts.run_id,
+          taskId: facts.task_id,
+          runDir,
+        },
+        finishedAt: "2026-07-26T12:00:02.000Z",
       });
-      expect(existsSync(join(runDir, "final"))).toBe(false);
-    } finally {
-      recovered.journal.close();
-    }
-  });
+      first.journal.close();
+      reclaim(runDir, kind);
+
+      const recovered = commandAuthority(dir);
+      try {
+        expect(recovered.journal.state().status).toBe("ready");
+        expect(recovered.store.get(`job-${name}`)).toMatchObject({
+          state: "failed",
+          result: { lifecycle: "failed", runId: facts.run_id, taskId: facts.task_id },
+        });
+        expectReclaimed(runDir, kind);
+      } finally {
+        recovered.journal.close();
+      }
+    },
+  );
+
+  it.each(["reclaimed", "tombstone"] as const)(
+    "recovers a provisional terminal from journal authority with no run files (%s)",
+    (kind) => {
+      const name = `terminal-provisional-${kind}`;
+      const { dir, runDir, first, facts } = recoveryFixture(name);
+      first.store.update(`job-${name}`, {
+        state: "interrupted",
+        error: "local finalization failed",
+        errorCode: "terminal_recovery_required",
+        errorStatus: 503,
+        errorRetryable: false,
+      });
+      first.journal.close();
+      reclaim(runDir, kind);
+
+      const recovered = commandAuthority(dir);
+      try {
+        const record = recovered.store.get(`job-${name}`);
+        expect(record).toMatchObject({
+          state: "failed",
+          result: { lifecycle: "failed", runId: facts.run_id, taskId: facts.task_id },
+        });
+        expect(record?.errorCode).toBeUndefined();
+        expectReclaimed(runDir, kind);
+      } finally {
+        recovered.journal.close();
+      }
+    },
+  );
 
   it("does not re-read per-run evidence for an already-reconciled terminal command", () => {
     const { dir, runDir, first, facts } = recoveryFixture("terminal-no-reread");
@@ -1351,69 +1281,51 @@ describe("DaemonServer", () => {
     }
   });
 
-  it("rejects new durable RunFacts recovery without complete command identity", () => {
-    const dir = tempDir("terminal-missing-command-identity");
-    const first = commandAuthority(dir);
-    first.store.accept({
-      id: "job-incomplete",
-      params: { value: 1 },
-      idempotencyKey: "incomplete",
-      clientId: "test",
-    });
-    first.store.update("job-incomplete", {
-      state: "running",
-      runId: "run-incomplete",
-    });
-    const facts = recoveredFailureFacts("run-incomplete", "task-incomplete");
-    first.journal.append(
-      "run.event",
-      RunEvent.parse({
-        seq: 1,
-        ts: "2026-07-26T12:00:01.000Z",
-        run_id: "run-incomplete",
-        task_id: "task-incomplete",
-        type: "run.failed",
-        payload: recoveredTerminalPayload(facts),
-      }),
-    );
-    first.journal.close();
+  it.each(["both", "taskId", "runDir"] as const)(
+    "rejects recovery without complete command identity (missing %s)",
+    (missing) => {
+      const dir = tempDir("terminal-missing-command-identity");
+      const first = commandAuthority(dir);
+      first.store.accept({
+        id: "job-incomplete",
+        params: { value: 1 },
+        idempotencyKey: "incomplete",
+        clientId: "test",
+      });
+      const runDir = join(dir, "run-incomplete");
+      mkdirSync(join(runDir, "final"), { recursive: true });
+      first.store.update("job-incomplete", {
+        state: "running",
+        runId: "run-incomplete",
+        ...(missing === "taskId" ? { runDir } : {}),
+        ...(missing === "runDir" ? { taskId: "task-incomplete" } : {}),
+      });
+      const facts = recoveredFailureFacts("run-incomplete", "task-incomplete");
+      first.journal.append(
+        "run.event",
+        RunEvent.parse({
+          seq: 1,
+          ts: "2026-07-26T12:00:01.000Z",
+          run_id: "run-incomplete",
+          task_id: "task-incomplete",
+          type: "run.failed",
+          payload: recoveredTerminalPayload(facts),
+        }),
+      );
+      first.journal.close();
 
-    expect(() => commandAuthority(dir)).toThrow(/missing the command run identity or directory/);
-  });
+      expect(() => commandAuthority(dir)).toThrow(/missing the command run identity or directory/);
+    },
+  );
 
   it("rejects arbitrary malformed EOF instead of truncating committed evidence", () => {
-    const dir = tempDir("terminal-garbage-eof");
-    const runDir = join(dir, "run-garbage");
-    mkdirSync(join(runDir, "final"), { recursive: true });
-    const first = commandAuthority(dir);
-    first.store.accept({
-      id: "job-garbage",
-      params: { value: 1 },
-      idempotencyKey: "garbage",
-      clientId: "test",
-    });
-    first.store.update("job-garbage", {
-      state: "running",
-      runId: "run-garbage",
-      taskId: "task-garbage",
-      runDir,
-    });
-    const facts = recoveredFailureFacts("run-garbage", "task-garbage");
-    first.journal.append(
-      "run.event",
-      RunEvent.parse({
-        seq: 2,
-        ts: "2026-07-26T12:00:01.000Z",
-        run_id: "run-garbage",
-        task_id: "task-garbage",
-        type: "run.failed",
-        payload: recoveredTerminalPayload(facts),
-      }),
-    );
-    writeFileSync(join(runDir, "events.jsonl"), '{"unrelated":"garbage"');
+    const { dir, runDir, first } = recoveryFixture("garbage");
+    const path = join(runDir, "events.jsonl");
+    const partial = '{"unrelated":"garbage"';
+    writeFileSync(path, partial);
     first.journal.close();
-
     expect(() => commandAuthority(dir)).toThrow(/malformed committed evidence/);
+    expect(readFileSync(path, "utf8")).toBe(partial);
   });
 
   it("rejects full per-run evidence from another run", () => {
@@ -1456,6 +1368,12 @@ describe("DaemonServer", () => {
     );
     duplicate.first.journal.close();
     expect(() => commandAuthority(duplicate.dir)).toThrow(/duplicate or non-monotonic/);
+
+    const repeated = recoveryFixture("duplicate");
+    const line = JSON.stringify(repeated.terminalEvent) + "\n";
+    writeFileSync(join(repeated.runDir, "events.jsonl"), line + line);
+    repeated.first.journal.close();
+    expect(() => commandAuthority(repeated.dir)).toThrow(/duplicate|multiple terminal events/);
 
     const outOfBounds = recoveryFixture("terminal-local-out-of-bounds", { seq: 2 });
     writeFileSync(
@@ -1522,42 +1440,6 @@ describe("DaemonServer", () => {
     } finally {
       recovered.journal.close();
     }
-  });
-
-  it("rejects duplicate identical terminal events in the per-run log", () => {
-    const dir = tempDir("terminal-local-duplicate");
-    const runDir = join(dir, "run-duplicate");
-    mkdirSync(join(runDir, "final"), { recursive: true });
-    const first = commandAuthority(dir);
-    first.store.accept({
-      id: "job-duplicate",
-      params: { value: 1 },
-      idempotencyKey: "duplicate",
-      clientId: "test",
-    });
-    first.store.update("job-duplicate", {
-      state: "running",
-      runId: "run-duplicate",
-      taskId: "task-duplicate",
-      runDir,
-    });
-    const facts = recoveredFailureFacts("run-duplicate", "task-duplicate");
-    const terminalEvent = RunEvent.parse({
-      seq: 2,
-      ts: "2026-07-26T12:00:01.000Z",
-      run_id: "run-duplicate",
-      task_id: "task-duplicate",
-      type: "run.failed",
-      payload: recoveredTerminalPayload(facts),
-    });
-    first.journal.append("run.event", terminalEvent);
-    writeFileSync(
-      join(runDir, "events.jsonl"),
-      `${JSON.stringify(terminalEvent)}\n${JSON.stringify(terminalEvent)}\n`,
-    );
-    first.journal.close();
-
-    expect(() => commandAuthority(dir)).toThrow(/duplicate|multiple terminal events/);
   });
 
   it("omitted embedder capacity admits the twenty-fifth regular job", async () => {
@@ -1776,14 +1658,35 @@ describe("DaemonServer", () => {
     });
     await server.start();
     const client = new DaemonClient(socketPath, "token");
-    await client.enqueue({ id: 1 });
-    await client.enqueue({ id: 2 });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    const stopping = server.stop();
-    await expect(client.enqueue({ id: 3 })).rejects.toThrow();
-    await stopping;
-    expect(starts).toBe(1);
-    authority.journal.close();
+    try {
+      const first = await client.enqueue({ id: 1 });
+      const second = await client.enqueue({ id: 2 });
+      expect((await client.status(first.id)).state).toBe("running");
+      expect((await client.status(second.id)).state).toBe("queued");
+      const stopping = server.stop();
+      await expect(
+        server.dispatch("claudexor.enqueue", {
+          request: { id: 3 },
+          clientId: "test",
+          idempotencyKey: "new",
+        }),
+      ).rejects.toMatchObject({ code: "daemon_stopping", status: 503 });
+      await expect(client.enqueue({ id: 3 })).rejects.toMatchObject({
+        code: expect.stringMatching(/^daemon_(stopping|unavailable)$/),
+        status: 503,
+      });
+      await stopping;
+      expect(starts).toBe(1);
+      expect(
+        authority.store
+          .records()
+          .map((row) => row.id)
+          .sort(),
+      ).toEqual([first.id, second.id].sort());
+    } finally {
+      await server.stop();
+      authority.journal.close();
+    }
   });
 
   it("replacement stop refuses running work without calling shutdown or fencing admission", async () => {
@@ -1813,8 +1716,8 @@ describe("DaemonServer", () => {
     await server.start();
     const client = new DaemonClient(socketPath, "token");
     try {
-      await client.enqueue({ id: 1 });
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      const active = await client.enqueue({ id: 1 });
+      expect((await client.status(active.id)).state).toBe("running");
       await expect(client.shutdownForRuntimeReplacement(TEST_RUNTIME_TARGET)).rejects.toMatchObject(
         {
           code: "runtime_replacement_busy",
@@ -1824,7 +1727,10 @@ describe("DaemonServer", () => {
       );
       expect(shutdownRequests).toBe(0);
       expect(aborted).toBe(false);
-      await expect(client.enqueue({ id: 2 })).resolves.toMatchObject({ state: "queued" });
+      const next = await client.enqueue({ id: 2 });
+      expect(next).toMatchObject({ state: "queued", reused: false });
+      expect((await client.status(next.id)).state).toBe("queued");
+      expect((await client.status(active.id)).state).toBe("running");
     } finally {
       await server.stop();
       authority.journal.close();
@@ -1915,8 +1821,22 @@ describe("DaemonServer", () => {
     await server.start();
     const client = new DaemonClient(socketPath, "token");
     try {
-      await client.shutdownForRuntimeReplacement(TEST_RUNTIME_TARGET).catch(() => undefined);
-      await expect(client.enqueue({ id: 1 })).rejects.toThrow();
+      // The accepted shutdown can close the socket before its receipt arrives.
+      await client.shutdownForRuntimeReplacement(TEST_RUNTIME_TARGET).then(
+        (receipt) => expect(receipt).toEqual({ ok: true, fenced: true, targetBound: true }),
+        (error) => expect(error).toMatchObject({ code: "daemon_unavailable", status: 503 }),
+      );
+      await expect(
+        server.dispatch("claudexor.enqueue", {
+          request: { id: 1 },
+          clientId: "test",
+          idempotencyKey: "new",
+        }),
+      ).rejects.toMatchObject({ code: "daemon_stopping", status: 503 });
+      await expect(client.enqueue({ id: 1 })).rejects.toMatchObject({
+        code: expect.stringMatching(/^daemon_(stopping|unavailable)$/),
+        status: 503,
+      });
       expect(authority.store.records()).toHaveLength(0);
       await server.waitForShutdown();
     } finally {
@@ -1925,80 +1845,48 @@ describe("DaemonServer", () => {
     }
   });
 
-  it("replacement stop rejects a stale serving identity before fencing admission", async () => {
-    const dir = tempDir("rep-identity");
-    const authority = commandAuthority(dir);
-    const socketPath = join(dir, "daemon.sock");
-    let shutdownRequests = 0;
-    const server = new DaemonServer({
-      socketPath,
-      token: "token",
-      commands: legacyCommandFixture(authority.slot),
-      runtimeIdentity: TEST_RUNTIME_IDENTITY,
-      runtimeLeaseOwner: TEST_RUNTIME_LEASE,
-      onRuntimeReplacementRequested: async () => {
-        shutdownRequests += 1;
-      },
-      runner: async () => ({ lifecycle: "succeeded" }),
-    });
-    await server.start();
-    const client = new DaemonClient(socketPath, "token");
-    try {
-      await expect(
-        client.shutdownForRuntimeReplacement({
-          version: TEST_RUNTIME_IDENTITY.version,
-          buildSha: "b".repeat(40),
-          leaseOwner: TEST_RUNTIME_LEASE,
-        }),
-      ).rejects.toMatchObject({
-        code: "runtime_activity_unknown",
-        status: 503,
-        retryable: true,
+  it.each([
+    ["build", { ...TEST_RUNTIME_TARGET, buildSha: "b".repeat(40) }],
+    ["old owner", { ...TEST_RUNTIME_IDENTITY, leaseOwner: { pid: 3131, token: "prior-process" } }],
+    ["pid", { ...TEST_RUNTIME_IDENTITY, leaseOwner: { ...TEST_RUNTIME_LEASE, pid: 3131 } }],
+    [
+      "token",
+      { ...TEST_RUNTIME_IDENTITY, leaseOwner: { ...TEST_RUNTIME_LEASE, token: "prior-process" } },
+    ],
+  ] as const)(
+    "replacement stop rejects a stale %s before fencing admission",
+    async (_part, target) => {
+      const dir = tempDir("rep-identity");
+      const authority = commandAuthority(dir);
+      const socketPath = join(dir, "daemon.sock");
+      let shutdownRequests = 0;
+      const server = new DaemonServer({
+        socketPath,
+        token: "token",
+        commands: legacyCommandFixture(authority.slot),
+        runtimeIdentity: TEST_RUNTIME_IDENTITY,
+        runtimeLeaseOwner: TEST_RUNTIME_LEASE,
+        onRuntimeReplacementRequested: async () => {
+          shutdownRequests += 1;
+        },
+        runner: async () => ({ lifecycle: "succeeded" }),
       });
-      expect(shutdownRequests).toBe(0);
-      await expect(client.enqueue({ id: 1 })).resolves.toBeDefined();
-    } finally {
-      await server.stop();
-      authority.journal.close();
-    }
-  });
-
-  it("rejects a same-build successor when the caller names the prior writer lease", async () => {
-    const dir = tempDir("rpi");
-    const authority = commandAuthority(dir);
-    const socketPath = join(dir, "daemon.sock");
-    let shutdownRequests = 0;
-    const server = new DaemonServer({
-      socketPath,
-      token: "token",
-      commands: legacyCommandFixture(authority.slot),
-      runtimeIdentity: TEST_RUNTIME_IDENTITY,
-      runtimeLeaseOwner: TEST_RUNTIME_LEASE,
-      onRuntimeReplacementRequested: async () => {
-        shutdownRequests += 1;
-      },
-      runner: async () => ({ lifecycle: "succeeded" }),
-    });
-    await server.start();
-    const client = new DaemonClient(socketPath, "token");
-    try {
-      await expect(
-        client.shutdownForRuntimeReplacement({
-          ...TEST_RUNTIME_IDENTITY,
-          leaseOwner: { pid: 3131, token: "prior-process" },
-        }),
-      ).rejects.toMatchObject({
-        code: "runtime_activity_unknown",
-        status: 503,
-        retryable: true,
-      });
-      expect(shutdownRequests).toBe(0);
-      await expect(client.enqueue({ id: 1 })).resolves.toBeDefined();
-    } finally {
-      await server.stop();
-      authority.journal.close();
-    }
-  });
+      await server.start();
+      const client = new DaemonClient(socketPath, "token");
+      try {
+        await expect(client.shutdownForRuntimeReplacement(target)).rejects.toMatchObject({
+          code: "runtime_activity_unknown",
+          status: 503,
+          retryable: true,
+        });
+        expect(shutdownRequests).toBe(0);
+        await expect(client.enqueue({ id: 1 })).resolves.toBeDefined();
+      } finally {
+        await server.stop();
+        authority.journal.close();
+      }
+    },
+  );
 
   it("returns an identity-bound receipt only for the exact serving identity", async () => {
     const dir = tempDir("rep-id-ok");
@@ -2036,6 +1924,7 @@ describe("DaemonServer", () => {
     const authority = commandAuthority(dir);
     const socketPath = join(dir, "daemon.sock");
     const failures: unknown[] = [];
+    let saved: { id: string; prompt: string };
     const server = new DaemonServer({
       socketPath,
       token: "token",
@@ -2070,16 +1959,20 @@ describe("DaemonServer", () => {
       ]);
       // A credential-shaped prompt is ordinary work: it is journaled exactly (INV-146).
       const fixturePrompt = `use sk-${"a".repeat(32)}`;
-      await client.enqueue({ prompt: fixturePrompt });
+      const job = await client.enqueue({ prompt: fixturePrompt });
+      saved = { id: job.id, prompt: fixturePrompt };
+      expect((await terminal(client, job.id)).state).toBe("succeeded");
       expect(authority.store.records()).toHaveLength(2);
-      expect(
-        authority.store
-          .records()
-          .some((record) => (record.params as { prompt?: string })?.prompt === fixturePrompt),
-      ).toBe(true);
+      expect(authority.store.get(job.id)?.params).toMatchObject({ prompt: fixturePrompt });
     } finally {
       await server.stop();
       authority.journal.close();
+    }
+    const replay = commandAuthority(dir);
+    try {
+      expect(replay.store.get(saved.id)?.params).toMatchObject({ prompt: saved.prompt });
+    } finally {
+      replay.journal.close();
     }
   });
 
@@ -2129,20 +2022,20 @@ describe("DaemonServer", () => {
 });
 
 describe("InteractionRegistry", () => {
-  it("isolates identical native interaction ids by run", async () => {
+  it("isolates identical question ids by run and releases unanswered questions on termination", async () => {
     const journal = new DurableJournal({
       rootDir: join(tempDir("interactions"), "journal"),
       partition: "global",
     });
     const store = legacyInteractionPort(new InteractionStore(journal));
     const registry = new InteractionRegistry({ forRequest: () => store, forRun: () => store });
-    const context = (runId: string) => ({
+    const context = (runId: string, interactionId = "same") => ({
       runId,
       taskId: `task-${runId}`,
       attemptId: "a01",
       harnessId: "test",
       request: {
-        interaction_id: "same",
+        interaction_id: interactionId,
         source_tool: "AskUserQuestion",
         delivery: "blocking" as const,
         questions: [],
@@ -2150,87 +2043,43 @@ describe("InteractionRegistry", () => {
       requestedAt: new Date().toISOString(),
       timeoutAt: new Date(Date.now() + 60_000).toISOString(),
     });
-    const first = registry.register(context("run-a"), {});
-    const second = registry.register(context("run-b"), {});
-    expect(registry.pendingForRun("run-a")).toHaveLength(1);
-    expect(registry.pendingForRun("run-b")).toHaveLength(1);
-    const answer = { interaction_id: "same", answers: [] };
-    registry.answer("run-a", "same", answer);
-    registry.answer("run-b", "same", answer);
-    await expect(first).resolves.toEqual(answer);
-    await expect(second).resolves.toEqual(answer);
-    journal.close();
-  });
-
-  it("drops pending questions when a run terminates", async () => {
-    const journal = new DurableJournal({
-      rootDir: join(tempDir("interactions"), "journal"),
-      partition: "global",
-    });
-    const store = legacyInteractionPort(new InteractionStore(journal));
-    const registry = new InteractionRegistry({ forRequest: () => store, forRun: () => store });
-    const pending = registry.register(
-      {
-        runId: "run",
-        taskId: "task",
-        attemptId: "a01",
-        harnessId: "test",
-        request: {
-          interaction_id: "question",
-          source_tool: "AskUserQuestion",
-          delivery: "blocking",
-          questions: [],
-        },
-        requestedAt: new Date().toISOString(),
-        timeoutAt: new Date(Date.now() + 60_000).toISOString(),
-      },
-      {},
-    );
-    registry.dropForRun("run");
-    await expect(pending).resolves.toEqual({ kind: "released", reason: "run_terminal" });
-    expect(registry.pendingForRun("run")).toEqual([]);
-    journal.close();
-  });
-
-  it("interrupts pending interactions on journal restart", () => {
-    const rootDir = join(tempDir("interaction-restart"), "journal");
-    const firstJournal = new DurableJournal({ rootDir, partition: "global" });
-    const first = new InteractionStore(firstJournal);
-    first.request({
-      runId: "run-restart",
-      taskId: "task",
-      attemptId: "a01",
-      harnessId: "test",
-      request: { interaction_id: "question", source_tool: "AskUserQuestion", questions: [] },
-      requestedAt: new Date().toISOString(),
-      timeoutAt: new Date(Date.now() + 60_000).toISOString(),
-    });
-    firstJournal.close();
-
-    const secondJournal = new DurableJournal({ rootDir, partition: "global" });
-    const second = new InteractionStore(secondJournal);
-    second.recoverAfterStartup();
-    expect(second.pendingForRun("run-restart")).toEqual([]);
-    expect(second.status("run-restart", "question")).toBe("resolved");
-    secondJournal.close();
+    try {
+      const first = registry.register(context("run-a"), {});
+      const second = registry.register(context("run-b"), {});
+      expect(registry.pendingForRun("run-a")).toHaveLength(1);
+      expect(registry.pendingForRun("run-b")).toHaveLength(1);
+      const answer = { interaction_id: "same", answers: [] };
+      expect(registry.answer("run-a", "same", answer).status).toBe("delivered");
+      expect(await Promise.race([first, null])).toEqual(answer);
+      expect(registry.pendingForRun("run-a")).toEqual([]);
+      expect(registry.pendingForRun("run-b")).toMatchObject([{ interactionId: "same" }]);
+      expect(await Promise.race([second, null])).toBeNull();
+      expect(registry.answer("run-b", "same", answer).status).toBe("delivered");
+      expect(await Promise.race([second, null])).toEqual(answer);
+      const pending = registry.register(context("run", "question"), {});
+      expect(registry.pendingForRun("run")).toHaveLength(1);
+      registry.dropForRun("run");
+      expect(await Promise.race([pending, null])).toEqual({
+        kind: "released",
+        reason: "run_terminal",
+      });
+      expect(registry.pendingForRun("run")).toEqual([]);
+    } finally {
+      journal.close();
+    }
   });
 });
 
 describe("jobStateFromResult (terminal commit truth, QA-027)", () => {
-  it("preserves a recognized committed lifecycle across a later abort", () => {
-    expect(jobStateFromResult({ lifecycle: "succeeded" }, true)).toBe("succeeded");
-    expect(jobStateFromResult({ lifecycle: "cancelled" }, true)).toBe("cancelled");
-  });
-
-  it("uses abort as the fail-closed fallback for a malformed result", () => {
-    expect(jobStateFromResult({}, true)).toBe("cancelled");
-  });
-
-  it("preserves the honest lifecycle when not aborted", () => {
-    expect(jobStateFromResult({ lifecycle: "succeeded" }, false)).toBe("succeeded");
-    expect(jobStateFromResult({ lifecycle: "cancelled" }, false)).toBe("cancelled");
-    // Unrecognized lifecycle is never success-by-default.
-    expect(jobStateFromResult({ lifecycle: "weird" }, false)).toBe("failed");
-    expect(jobStateFromResult({}, false)).toBe("failed");
+  it.each([
+    [{ lifecycle: "succeeded" }, true, "succeeded"],
+    [{ lifecycle: "cancelled" }, true, "cancelled"],
+    [{}, true, "cancelled"],
+    [{ lifecycle: "succeeded" }, false, "succeeded"],
+    [{ lifecycle: "cancelled" }, false, "cancelled"],
+    [{ lifecycle: "weird" }, false, "failed"],
+    [{}, false, "failed"],
+  ] as const)("projects %j with aborted=%s as %s", (result, aborted, expected) => {
+    expect(jobStateFromResult(result, aborted)).toBe(expected);
   });
 });

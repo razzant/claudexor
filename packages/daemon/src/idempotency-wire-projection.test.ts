@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ControlRunStartRequest } from "@claudexor/schema";
+import { commandDigests } from "./command-store.js";
 import { hashJson } from "@claudexor/util";
 import { idempotencyWireProjection } from "./idempotency-wire-projection.js";
 import { threadCreationIdempotency, turnIdempotency } from "./thread-store-support.js";
@@ -13,6 +14,8 @@ const legacyParsedShape = {
   scope: { kind: "project", root: "/tmp/proj", context: "auto" },
   execution: { isolation: "envelope" },
 };
+// v3.2.1 SHA-256 of the sorted, parsed request above, before the two new defaults.
+const legacyDigest = "sha256:e9ceffe3a44341518c01a118bde6a0016c2ca284455da7ce8bcae683ba00de18";
 
 const wireBody = {
   prompt: "fix the bug",
@@ -30,9 +33,11 @@ describe("idempotencyWireProjection (upgrade replay must return the original han
     const projected = idempotencyWireProjection(parsed) as Record<string, unknown>;
     expect(projected["execution"]).toEqual({ isolation: "envelope" });
     expect(projected["scope"]).toEqual({ kind: "project", root: "/tmp/proj", context: "auto" });
-    expect(hashJson(idempotencyWireProjection(parsed))).toBe(
-      hashJson(idempotencyWireProjection(legacyParsedShape)),
-    );
+    expect(hashJson(projected)).toBe(legacyDigest);
+    expect(hashJson(idempotencyWireProjection(legacyParsedShape))).toBe(legacyDigest);
+    expect(
+      commandDigests("p1", { params: parsed, idempotencyKey: "k", clientId: "c" }).requestDigest,
+    ).toBe(legacyDigest);
   });
 
   it("keeps an explicit delegation or one-shot declaration in the digest", () => {
@@ -61,16 +66,10 @@ describe("idempotencyWireProjection (upgrade replay must return the original han
 
   it("gives thread create/turn records the same digest for legacy and current parses", () => {
     const parsed = ControlRunStartRequest.parse(wireBody);
-    for (const idem of [threadCreationIdempotency, turnIdempotency] as const) {
-      const stored =
-        idem === turnIdempotency
-          ? turnIdempotency("p1", "t1", { key: "k", client: "c", request: legacyParsedShape })
-          : threadCreationIdempotency("p1", { key: "k", client: "c", request: legacyParsedShape });
-      const replayed =
-        idem === turnIdempotency
-          ? turnIdempotency("p1", "t1", { key: "k", client: "c", request: parsed })
-          : threadCreationIdempotency("p1", { key: "k", client: "c", request: parsed });
-      expect(stored?.requestDigest).toBe(replayed?.requestDigest);
+    for (const request of [legacyParsedShape, parsed]) {
+      const input = { key: "k", client: "c", request };
+      expect(threadCreationIdempotency("p1", input)?.requestDigest).toBe(legacyDigest);
+      expect(turnIdempotency("p1", "t1", input)?.requestDigest).toBe(legacyDigest);
     }
   });
 });

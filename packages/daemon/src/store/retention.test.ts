@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DurableJournal } from "./test-support/fixtures/legacy/journal/index.js";
 import { beforeEach, describe, expect, it } from "vitest";
-import { journalFoldPolicy } from "../journal-fold-policy.js";
+import { journalFoldPolicy } from "./test-support/fixtures/legacy/daemon/journal-fold-policy.js";
+import { observeReads } from "./test-support/observed-reads.js";
+import { JOURNAL_PAGE_SIZE_SQL, JOURNAL_PAGE_READ_SQL } from "./cursors.js";
 import { applyCommandPruneInTx } from "./command-prune.js";
 import { createPartition } from "./partitions.js";
 import {
@@ -13,7 +15,6 @@ import {
   EVENT_SLOT_DELETE_SQL,
   RETAINED_PREDECESSOR_SQL,
   appendEvent,
-  commandKind,
   commandRetentionCandidates,
   deleteEventKeysInTx,
   queryPlan,
@@ -147,7 +148,7 @@ describeStore("event retention through the journal fold verdicts (SYNTHESIS_R5 Â
     ).toBe(recordSequence().length + 1);
   });
 
-  it("reports the payload digests its retire/slot deletes released (owner changes for the GC)", async () => {
+  it("persists fold keys in sequence and releases only digests of retired events for GC", async () => {
     const store = await openStore();
     const generation = store.transaction(() => createPartition(store, "global"));
     const digestA = "a".repeat(64);
@@ -160,6 +161,12 @@ describeStore("event retention through the journal fold verdicts (SYNTHESIS_R5 Â
       }),
     );
     expect(first.releasedDigests).toEqual([]);
+    store.transaction(() => {
+      appendEvent(store, generation.pid, {
+        type: "run.event",
+        payload: { run_id: "r", task_id: "k", type: "run.created", ts: "t" },
+      });
+    });
     const live = store.transaction(() =>
       appendEvent(store, generation.pid, {
         type: "run.event",
@@ -168,6 +175,18 @@ describeStore("event retention through the journal fold verdicts (SYNTHESIS_R5 Â
       }),
     );
     expect(live.releasedDigests).toEqual([]);
+    const rows = store
+      .prepare("SELECT seq, slot_key, group_key FROM event WHERE pid = ? ORDER BY seq")
+      .all(generation.pid) as Array<{
+      seq: number;
+      slot_key: string | null;
+      group_key: string | null;
+    }>;
+    expect(rows).toEqual([
+      { seq: 1, slot_key: "t:t", group_key: null },
+      { seq: 2, slot_key: "r:r:c", group_key: null },
+      { seq: 3, slot_key: null, group_key: "r:r:live" },
+    ]);
     // The slot replacement releases digest A; the terminal retires the live group and releases B.
     const replaced = store.transaction(() =>
       appendEvent(store, generation.pid, {
@@ -191,37 +210,6 @@ describeStore("event retention through the journal fold verdicts (SYNTHESIS_R5 Â
       }),
     );
     expect(plain.releasedDigests).toEqual([]);
-  });
-
-  it("writes slot and group keys the way the policy names them", async () => {
-    const store = await openStore();
-    const generation = store.transaction(() => createPartition(store, "global"));
-    store.transaction(() => {
-      appendEvent(store, generation.pid, {
-        type: "thread.head.updated",
-        payload: { thread_id: "t", revision: 1 },
-      });
-      appendEvent(store, generation.pid, {
-        type: "run.event",
-        payload: { run_id: "r", task_id: "k", type: "run.created", ts: "t" },
-      });
-      appendEvent(store, generation.pid, {
-        type: "run.event",
-        payload: { run_id: "r", task_id: "k", type: "harness.started", ts: "t" },
-      });
-    });
-    const rows = store
-      .prepare("SELECT seq, slot_key, group_key FROM event WHERE pid = ? ORDER BY seq")
-      .all(generation.pid) as Array<{
-      seq: number;
-      slot_key: string | null;
-      group_key: string | null;
-    }>;
-    expect(rows).toEqual([
-      { seq: 1, slot_key: "t:t", group_key: null },
-      { seq: 2, slot_key: "r:r:c", group_key: null },
-      { seq: 3, slot_key: null, group_key: "r:r:live" },
-    ]);
   });
 });
 
@@ -302,44 +290,48 @@ describeStore("event key deletes stay index-addressed (#446)", () => {
   it("executes only the pinned statements for slot, retire and prune deletes", async () => {
     const store = await openStore();
     const generation = store.transaction(() => createPartition(store, "global"));
-    const executed: string[] = [];
-    const observed = {
-      get inTransaction() {
-        return store.inTransaction;
-      },
-      now: store.now,
-      prepare: (sql: string) => {
-        executed.push(sql);
-        return store.prepare(sql);
-      },
-    };
-    store.transaction(() => {
-      const thread = (revision: number) => ({
-        type: "thread.head.updated",
-        payload: { thread_id: "t", revision },
-      });
-      appendEvent(observed, generation.pid, thread(1));
-      appendEvent(observed, generation.pid, thread(2));
-      appendEvent(observed, generation.pid, {
-        type: "run.event",
-        payload: { run_id: "r", task_id: "k", type: "harness.started", ts: "t" },
-      });
-      appendEvent(observed, generation.pid, {
-        type: "run.event",
-        payload: { run_id: "r", task_id: "k", type: "run.completed", ts: "t", run_facts: {} },
-      });
-      applyCommandPruneInTx(observed, [
-        {
-          id: "x",
-          pid: generation.pid,
-          run_id: "r",
-          scope_root: null,
-          params_sha: "p".repeat(64),
-          result_sha: null,
-        },
-      ]);
-    });
-    const deletes = executed.filter((sql) => /^DELETE FROM event\b/.test(sql));
+    const removed = (sql: string, key: string) =>
+      expect.objectContaining({ sql, args: [generation.pid, key], rows: 1 });
+    const { prepared } = observeReads(store, (reads) =>
+      store.transaction(() => {
+        const thread = (revision: number) => ({
+          type: "thread.head.updated",
+          payload: { thread_id: "t", revision },
+        });
+        appendEvent(store, generation.pid, thread(1));
+        appendEvent(store, generation.pid, thread(2));
+        expect(reads).toContainEqual(removed(EVENT_SLOT_DELETE_SQL, "t:t"));
+        appendEvent(store, generation.pid, {
+          type: "run.event",
+          payload: { run_id: "r", task_id: "k", type: "harness.started", ts: "t" },
+        });
+        appendEvent(store, generation.pid, {
+          type: "run.event",
+          payload: { run_id: "r", task_id: "k", type: "run.completed", ts: "t", run_facts: {} },
+        });
+        expect(reads).toContainEqual(removed(EVENT_GROUP_DELETE_SQL, "r:r:live"));
+        appendEvent(store, generation.pid, {
+          type: "command.accepted",
+          payload: {
+            record: { id: "x", state: "queued", createdAt: "t" },
+            keyDigest: "k",
+            requestDigest: "r",
+          },
+        });
+        applyCommandPruneInTx(store, [
+          {
+            id: "x",
+            pid: generation.pid,
+            run_id: "r",
+            scope_root: null,
+            params_sha: "p".repeat(64),
+            result_sha: null,
+          },
+        ]);
+        expect(reads).toContainEqual(removed(EVENT_GROUP_DELETE_SQL, "c:x:a"));
+      }),
+    );
+    const deletes = prepared.filter((sql) => /^\s*DELETE\s+FROM\s+event\b/i.test(sql));
     expect(new Set(deletes)).toEqual(new Set([EVENT_SLOT_DELETE_SQL, EVENT_GROUP_DELETE_SQL]));
   });
 
@@ -391,38 +383,18 @@ describeStore("event key deletes stay index-addressed (#446)", () => {
   it("rolls back the slot delete when the group delete fails in the same transaction", async () => {
     const store = await openStore();
     const generation = store.transaction(() => createPartition(store, "global"));
-    store.transaction(() =>
-      insertRow(store, { pid: generation.pid, seq: 1, slot: "k", digest: "d" }),
-    );
-    const failing = {
-      get inTransaction() {
-        return store.inTransaction;
-      },
-      prepare: (sql: string) =>
-        sql === EVENT_GROUP_DELETE_SQL
-          ? ({
-              all: () => {
-                throw new Error("injected group failure");
-              },
-            } as unknown as ReturnType<EngineStore["prepare"]>)
-          : store.prepare(sql),
-    };
+    store.transaction(() => {
+      insertRow(store, { pid: generation.pid, seq: 1, slot: "k", digest: "d" });
+      insertRow(store, { pid: generation.pid, seq: 2, group: "k", digest: "g" });
+    });
+    // Only fail after the slot is gone, so a skipped first delete cannot pass.
+    store.exec(`CREATE TEMP TRIGGER fail_group BEFORE DELETE ON event
+      WHEN OLD.group_key='k' AND NOT EXISTS(SELECT 1 FROM event WHERE pid=OLD.pid AND slot_key='k')
+      BEGIN SELECT RAISE(ABORT,'injected group failure'); END`);
     expect(() =>
-      store.transaction(() => deleteEventKeysInTx(failing, generation.pid, ["k"])),
+      store.transaction(() => deleteEventKeysInTx(store, generation.pid, ["k"])),
     ).toThrow("injected group failure");
-    expect(survivors(store)).toEqual([`${generation.pid}:1`]);
-  });
-});
-
-describeStore("command kind (R5_AMENDMENTS A1)", () => {
-  it("classifies at accept from id prefix and params", () => {
-    expect(commandKind("account-reset-1", {})).toBe("account_reset");
-    expect(commandKind("delivery-1", {})).toBe("delivery");
-    expect(commandKind("cmd-1", { kind: "model", request: {} })).toBe("model");
-    expect(commandKind("cmd-2", { kind: "harness_maintenance", harness: "codex" })).toBe(
-      "maintenance",
-    );
-    expect(commandKind("cmd-3", { prompt: "hi" })).toBe("product");
+    expect(survivors(store)).toEqual([`${generation.pid}:1`, `${generation.pid}:2`]);
   });
 });
 
@@ -555,10 +527,8 @@ describeStore("bounded command retention (R5_AMENDMENTS B1/C1, T-RET-1)", () => 
       count: queryPlan(store, COMMAND_TERMINAL_COUNT_SQL),
       page: queryPlan(store, COMMAND_PRUNABLE_PAGE_SQL),
       predecessor: queryPlan(store, RETAINED_PREDECESSOR_SQL),
-      cursor: queryPlan(
-        store,
-        "SELECT seq, time, type, payload FROM event WHERE pid = ? AND seq > ? ORDER BY seq",
-      ),
+      sizes: queryPlan(store, JOURNAL_PAGE_SIZE_SQL),
+      cursor: queryPlan(store, JOURNAL_PAGE_READ_SQL),
     });
     const oneX = plans();
     expect(oneX.count.join("\n")).toMatch(/SCAN command USING (COVERING )?INDEX command_terminal/);
@@ -568,7 +538,9 @@ describeStore("bounded command retention (R5_AMENDMENTS B1/C1, T-RET-1)", () => 
     );
     expect(oneX.page.join("\n")).not.toMatch(/TEMP B-TREE|SCAN command/);
     expect(oneX.predecessor.join("\n")).toMatch(/MULTI-INDEX OR|command_run|PRIMARY KEY/);
-    expect(oneX.cursor.join("\n")).toMatch(/SEARCH event USING PRIMARY KEY \(pid=\? AND seq>\?\)/);
+    expect(oneX.sizes).toContain("SEARCH e USING PRIMARY KEY (pid=? AND seq>? AND seq<?)");
+    expect(oneX.cursor).toContain("SEARCH event USING PRIMARY KEY (pid=? AND seq>? AND seq<?)");
+    expect([...oneX.sizes, ...oneX.cursor].join("\n")).not.toMatch(/TEMP B-TREE/);
     const selection = commandRetentionCandidates(store, {
       now: NOW,
       retentionMs: MONTH,

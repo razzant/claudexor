@@ -26,20 +26,29 @@ describe("known request scope beside typed quota refusal", () => {
     });
     expect(error.message).toBe("opaque vendor-independent message");
   });
-  it("pool scope stays request-local and does not borrow a healthy sibling model", () => {
+
+  it.each([
+    ["text", "requested-text", "text-profile"],
+    ["image", "requested-image", "image-profile"],
+  ] as const)("a pool exhaustion keeps the %s request scope", (requestKind, model, profileId) => {
     const error = credentialPoolExhausted({
       harnessId: "agy",
-      profileId: "fixture",
-      model: "claude-opus-future",
-      requestKind: "text",
+      profileId,
+      model,
+      requestKind,
       reason: "profile_headroom_preflight",
       subjectLimit: null,
       candidates: [],
     });
-    expect((error as any).problem.context).toMatchObject({
-      model: "claude-opus-future",
-      requestKind: "text",
-      subject: { harness: "agy", profile_id: "fixture" },
+    expect(error).toMatchObject({
+      code: "credential_pool_exhausted",
+      problem: {
+        context: {
+          model,
+          requestKind,
+          subject: { harness: "agy", profile_id: profileId },
+        },
+      },
     });
   });
 });

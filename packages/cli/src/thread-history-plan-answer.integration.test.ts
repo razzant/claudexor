@@ -135,7 +135,7 @@ describe("indexed off-page plan answers", () => {
     expect(f.page().header.headRun?.runId).toBe(newerId);
     expect(f.page().turns[0]?.answeredByTurnId).toBe(answer.id);
     expect(f.page({ aroundTurnId: newerPlan.id }).turns[0]?.answeredByTurnId).toBe(newerAnswer.id);
-    f.refuse(answer.id, false); // The bound run still owns submission despite this refusal.
+    f.refuse(answer.id, false); // Even a late refusal cannot unbind this older answer.
     expect(f.page().turns[0]?.answeredByTurnId).toBe(answer.id);
   });
 
@@ -169,9 +169,17 @@ describe("indexed off-page plan answers", () => {
     f.refuse(answer.id, true);
     assertBoth(true);
     f.refuse(answer.id, false);
-    f.bind(answer.id);
-    f.refuse(answer.id, false);
-    assertBoth(true); // Bound wins, even if the original refusal was false.
+    const runId = f.bind(answer.id);
+    expect(f.graph.threads.getTurn(answer.id)).toMatchObject({
+      run_id: runId,
+      enqueue_error: null,
+    });
+    f.refuse(answer.id, false); // A late enqueue error cannot replace a bound run.
+    expect(f.graph.threads.getTurn(answer.id)).toMatchObject({
+      run_id: runId,
+      enqueue_error: null,
+    });
+    assertBoth(true);
   });
 
   it("uses the expression index among thousands of unrelated turns without decoding their bodies", async () => {
@@ -201,6 +209,7 @@ describe("indexed off-page plan answers", () => {
   it("bounds off-page answer prompts and refuses missing or oversized relation evidence", async () => {
     const f = await fixture();
     const answer = f.turn("🐍".repeat(20000), f.planRunId);
+    f.turn("unrelated tail"); // The header reads the latest turn independently.
     const row = f.page().turns[0]!;
     expect(row.answeredByPrompt?.promptInfo).toEqual({
       textBytes: THREAD_HISTORY_PROMPT_BYTES,

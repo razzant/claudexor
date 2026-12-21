@@ -3,8 +3,9 @@ import { CLAUDE_PROGRAM } from "./program.js";
 import {
   selectProgramLauncher,
   resolveSelectedProgramAsync,
-  composeBaseEnv,
+  composeSpawnEnv,
 } from "@claudexor/core";
+import { selectorFreeEnv } from "./native-home.js";
 /**
  * Effort discovery for the INSTALLED claude CLI.
  *
@@ -195,11 +196,15 @@ export async function detectClaudeVersion(
   abortSignal?: AbortSignal,
   patchPath?: string,
 ): Promise<string | null> {
-  const environment = composeBaseEnv("mirror_native");
-  if (patchPath !== undefined) environment.PATH = patchPath;
+  const environment = composeSpawnEnv("mirror_native", probeEnv(patchPath));
   return (await resolveSelectedProgramAsync(CLAUDE_PROGRAM, { environment, abortSignal }))
     .versionOutput;
 }
+
+/** The env patch of the `--help` and `--version` children: the run's PATH when it
+ * carries one, and no provider credential or selector (those questions need none). */
+const probeEnv = (patchPath?: string) =>
+  selectorFreeEnv(patchPath === undefined ? {} : { PATH: patchPath });
 
 /**
  * How many lines of a wrapped `--effort` block the parse will read. Generous
@@ -331,10 +336,7 @@ async function helpProbeIdentity(
     patchPath === undefined
       ? harnessBinaryIdentity(resolveClaudeBin())
       : harnessBinaryIdentityOnPath(resolveClaudeBin(), patchPath);
-  const program = await observeHarnessProgram(
-    CLAUDE_PROGRAM,
-    patchPath === undefined ? undefined : { PATH: patchPath },
-  );
+  const program = await observeHarnessProgram(CLAUDE_PROGRAM, probeEnv(patchPath));
   return {
     cacheable: program.selection?.path != null,
     key: JSON.stringify([
@@ -383,7 +385,7 @@ async function sharedHelpCapture(patchPath?: string): Promise<ClaudeHelpProbe> {
   const pending = sharedLaunch("claude-help-probe", async (): Promise<ClaudeHelpProbe> => {
     try {
       const result = await runCapture(spawn, ["--help"], {
-        ...(patchPath !== undefined ? { env: { PATH: patchPath } } : {}),
+        env: probeEnv(patchPath),
         timeoutMs: HELP_PROBE_TIMEOUT_MS,
         cancelSignal: "SIGTERM",
         cancelKillDelayMs: 0,
@@ -404,7 +406,10 @@ async function sharedHelpCapture(patchPath?: string): Promise<ClaudeHelpProbe> {
     if (helpProbes.get(key) === pending) helpProbes.delete(key);
   };
   void pending.then((probe) => {
-    if (!cacheable || !probe.ok || probe.code === null) forget();
+    // A non-zero exit is not a lasting fact about the binary either: a wrapper
+    // or a half-updated install answers it once, and a kept answer would hide
+    // the flag the next run needs.
+    if (!cacheable || !probe.ok || probe.code === null || probe.code !== 0) forget();
   }, forget);
   return pending;
 }
@@ -528,5 +533,57 @@ export function claudeEffortClampedEvent(
     ts: nowIso(),
     text: `[effort] clamped: ${detail}`,
     payload: { ignored_settings: [detail] },
+  };
+}
+
+export interface ClaudeReadonlyProfileProbe {
+  supported: boolean;
+  missingFlags: string[];
+  detail: string;
+}
+
+const CLAUDE_READONLY_REQUIRED_FLAGS = [
+  "--tools",
+  "--setting-sources",
+  "--strict-mcp-config",
+  "--permission-mode",
+  "--disable-slash-commands",
+  "--no-chrome",
+] as const;
+
+/**
+ * Derived from the SHARED `--help` capture on every call instead of behind a
+ * second cache of its own. That cache had the same defect as the one under it —
+ * a probe that failed once (or that a cancelled run read) stayed failed for the
+ * process lifetime, so a long-lived daemon reported readonly enforcement
+ * unavailable forever. It bought nothing either: the spawn is already memoized,
+ * and what is left is a handful of `includes` over text we already hold. A
+ * run's PATH patch selects the binary the flags are read from, as for the ladder.
+ */
+export async function probeClaudeReadonlyProfile(
+  abortSignal?: AbortSignal,
+  patchPath?: string,
+): Promise<ClaudeReadonlyProfileProbe> {
+  const probe = await probeClaudeHelp(abortSignal, patchPath);
+  if (!probe.ok) {
+    return {
+      supported: false,
+      missingFlags: [...CLAUDE_READONLY_REQUIRED_FLAGS],
+      detail: `readonly enforcement probe failed: ${probe.error}`,
+    };
+  }
+  const help = probe.help;
+  const missingFlags: string[] = CLAUDE_READONLY_REQUIRED_FLAGS.filter(
+    (flag) => !help.includes(flag),
+  );
+  const hasPlanMode = help.includes('"plan"') || help.includes("plan,") || help.includes(", plan");
+  if (!hasPlanMode) missingFlags.push("--permission-mode=plan");
+  const supported = probe.code === 0 && missingFlags.length === 0;
+  return {
+    supported,
+    missingFlags,
+    detail: supported
+      ? "installed Claude CLI exposes the complete restrictive readonly flag set"
+      : `readonly enforcement unavailable; missing ${missingFlags.join(", ") || `help exited ${probe.code}`}`,
   };
 }

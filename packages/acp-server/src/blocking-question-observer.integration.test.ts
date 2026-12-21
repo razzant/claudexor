@@ -228,35 +228,6 @@ async function parkOnQuestion(
 }
 
 describe("ACP: a stale blocking question never holds the prompt", () => {
-  it("polls while the agent is parked, without answering or unparking it", async () => {
-    const release = deferred();
-    const f = await questionDaemon((run, resolved) =>
-      parkOnQuestion(run, resolved, release.promise),
-    );
-    const editor = acpEditor(neverReplies);
-    await editor.prompt(async (prompt) => {
-      const { run, pending } = await f.asked();
-      expect(pending[0]).toMatchObject({ interactionId: "blocking-1", delivery: "blocking" });
-      await vi.waitFor(() => expect(editor.permissions).toHaveLength(1), { timeout: WAIT_MS });
-      expect(JSON.stringify(editor.permissions[0]!.params.toolCall.content)).not.toContain(
-        "keeps working",
-      );
-      // Parked: the daemon keeps answering polls and nothing answered or declined it.
-      const held = await f.pending(run.runId, 1);
-      expect(held[0]).toMatchObject({ interactionId: "blocking-1", delivery: "blocking" });
-      const detail = await f.http("GET", `/runs/${encodeURIComponent(run.runId)}`);
-      expect(detail.body.summary).toMatchObject({ waitingOnUser: true, asyncQuestionsOnly: false });
-      expect(f.resolved).toEqual([]);
-      expect(f.bridgePosts).toEqual([]);
-      expect((await f.answerElsewhere(run.runId)).status).toBe(200);
-      release.resolve();
-      expect(await within(prompt)).toEqual({
-        status: "fulfilled",
-        value: expect.objectContaining({ stopReason: "end_turn" }),
-      });
-    });
-  }, 30_000);
-
   it("withdraws the prompt when another surface answers, while the run keeps working", async () => {
     const release = deferred();
     const f = await questionDaemon((run, resolved) =>
@@ -264,8 +235,12 @@ describe("ACP: a stale blocking question never holds the prompt", () => {
     );
     const editor = acpEditor(neverReplies);
     await editor.prompt(async (prompt) => {
-      const { run } = await f.asked();
+      const { run, pending } = await f.asked();
       await vi.waitFor(() => expect(editor.permissions).toHaveLength(1), { timeout: WAIT_MS });
+      const shown = JSON.stringify(editor.permissions[0]!.params.toolCall.content);
+      const held = await f.pending(run.runId, 1);
+      const detail = await f.http("GET", `/runs/${encodeURIComponent(run.runId)}`);
+      const beforeAnswer = { resolved: [...f.resolved], posts: [...f.bridgePosts] };
       expect((await f.answerElsewhere(run.runId)).status).toBe(200);
       await f.pending(run.runId, 0);
       // The stale prompt closes on the wire and as a tool call, with the run still going.
@@ -288,6 +263,11 @@ describe("ACP: a stale blocking question never holds the prompt", () => {
         status: "fulfilled",
         value: expect.objectContaining({ stopReason: "end_turn" }),
       });
+      expect(pending[0]).toMatchObject({ interactionId: "blocking-1", delivery: "blocking" });
+      expect(held[0]).toMatchObject({ interactionId: "blocking-1", delivery: "blocking" });
+      expect(detail.body.summary).toMatchObject({ waitingOnUser: true, asyncQuestionsOnly: false });
+      expect(shown).not.toContain("keeps working");
+      expect(beforeAnswer).toEqual({ resolved: [], posts: [] });
       expect((await f.terminal(run.id)).state).toBe("succeeded");
     });
   }, 30_000);
@@ -595,6 +575,7 @@ describe("MCP surface runner: a hook that ignores its signal never holds the wai
       status: "fulfilled",
       value: { status: "succeeded" },
     });
+    expect(f.bridgePosts).toEqual([]);
   }, 30_000);
 
   it("carries the caller's cancellation to the run", async () => {

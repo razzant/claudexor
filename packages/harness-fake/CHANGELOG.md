@@ -1,5 +1,24 @@
 # @claudexor/harness-fake
 
+## 6.8.0
+
+### Patch Changes
+
+- Updated dependencies [44f57cf]
+- Updated dependencies [c03da54]
+- Updated dependencies [3018581]
+- Updated dependencies [d0609aa]
+- Updated dependencies [598ec41]
+- Updated dependencies [598ec41]
+- Updated dependencies [04a4ad7]
+- Updated dependencies
+- Updated dependencies [c761f44]
+- Updated dependencies [4aec497]
+- Updated dependencies [598ec41]
+  - @claudexor/schema@6.8.0
+  - @claudexor/core@6.8.0
+  - @claudexor/util@6.8.0
+
 ## 6.7.0
 
 ### Patch Changes

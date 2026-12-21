@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { HarnessEvent } from "@claudexor/schema";
 import { HarnessRunSpec } from "@claudexor/schema";
 import { EffortPreferenceRejectedError, normalizeEffort, resolveEffort } from "@claudexor/core";
@@ -15,7 +17,8 @@ import {
   claudeSnapshotTrustedForVersion,
   parseClaudeEffortHelp,
 } from "./effort-probe.js";
-import { claudeArgsForSpec, createClaudeAdapter } from "./index.js";
+import { createClaudeAdapter } from "./index.js";
+import { shellQuote } from "../../core/src/test-support/process-fixtures.js";
 
 /** The run's receipt for a live-probed ladder, as the disclosure seams read it. */
 const receipt = (hint: string | null, advertised: readonly string[]) =>
@@ -56,6 +59,7 @@ describe("the claude ladder is a property of the INSTALLED binary", () => {
   it("keeps the release snapshot equal to the recorded 2.1.281 help ladder", () => {
     const help = readFileSync(new URL("../fixtures/help-2.1.281.txt", import.meta.url), "utf8");
     expect(CLAUDE_EFFORT_SNAPSHOT_VERIFIED_AGAINST).toBe("2.1.281");
+    expect(CLAUDE_EFFORT_SNAPSHOT).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(parseClaudeEffortHelp(help)).toEqual(CLAUDE_EFFORT_SNAPSHOT);
   });
 
@@ -111,22 +115,14 @@ describe("the claude ladder is a property of the INSTALLED binary", () => {
   });
 
   it("reads xhigh from a CLI whose --help advertises it (2.1.165)", () => {
-    expect(parseClaudeEffortHelp(HELP_2_1_165)).toEqual(["low", "medium", "high", "xhigh", "max"]);
-  });
-
-  it("does NOT invent xhigh on a CLI whose --help omits it (2.1.89)", () => {
-    expect(parseClaudeEffortHelp(HELP_2_1_89)).toEqual(["low", "medium", "high", "max"]);
-  });
-
-  it("xhigh passes through on a CLI that advertises it", () => {
     const advertised = parseClaudeEffortHelp(HELP_2_1_165);
-    expect(advertised).not.toBeNull();
+    expect(advertised).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(normalizeEffort("xhigh", advertised ?? [])).toBe("xhigh");
   });
 
   it("uses recorded same-provider order to resolve xhigh downward when current help omits it", () => {
     const advertised = parseClaudeEffortHelp(HELP_2_1_89) ?? [];
-    expect(advertised).not.toContain("xhigh");
+    expect(advertised).toEqual(["low", "medium", "high", "max"]);
     expect(normalizeEffort("xhigh", advertised, claudeEffortLadders(advertised))).toBe("high");
     // Without that recorded order the missing value cannot be placed.
     expect(resolveEffort("xhigh", advertised).status).toBe("rejected");
@@ -138,7 +134,7 @@ describe("the claude ladder is a property of the INSTALLED binary", () => {
     expect(check.status).toBe("rejected");
     if (check.status !== "rejected") throw new Error("expected a rejection");
     // "ultracode" is a Claude Code menu item, not an API effort level.
-    expect(check.message).toContain("low, medium, high, xhigh, max");
+    expect(check.message).toContain("(advertised: low, medium, high, xhigh, max)");
   });
 
   it("passes an unranked level through when a future CLI advertises it", () => {
@@ -155,22 +151,29 @@ describe("the claude ladder is a property of the INSTALLED binary", () => {
 describe("the claude effort probe degrades gracefully", () => {
   it("returns null when --help documents no --effort flag at all", () => {
     expect(parseClaudeEffortHelp("  --debug [filter]   Enable debug mode")).toBeNull();
+    expect(parseClaudeEffortHelp("garbage")).toBeNull();
   });
 
   it("returns null when the --effort line carries no value list", () => {
     expect(parseClaudeEffortHelp("  --effort <level>   Effort level for the session")).toBeNull();
   });
 
-  it("skips a leading annotation and reads the real value list, not the first paren", () => {
-    // A vendor annotation BEFORE the list is the trap: `beta` is a well-formed
-    // slug, so anchoring on the first `(` published ["beta"] as this binary's
-    // whole ladder — a bogus one-level ladder that looks live, instead of the
-    // snapshot fallback a failed parse is supposed to produce.
-    const help = [
-      "  --effort <level>                      Effort level (beta) (low, medium, high, xhigh, max)",
-      "  --fallback-model <model>              Fallback model",
-    ].join("\n");
-    expect(parseClaudeEffortHelp(help)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  it.each([
+    [
+      "next flag",
+      [
+        "  --effort <level>                      Effort level (beta) (low, medium, high, xhigh, max)",
+        "  --fallback-model <model>              Fallback model",
+      ],
+      ["low", "medium", "high", "xhigh", "max"],
+    ],
+    [
+      "blank line",
+      ["  --effort <level>                      Effort level (beta) (low, medium, high)", ""],
+      ["low", "medium", "high"],
+    ],
+  ] as const)("skips a leading annotation before the effort list (%s)", (_, lines, expected) => {
+    expect(parseClaudeEffortHelp(lines.join("\n"))).toEqual(expected);
   });
 
   it("skips a TRAILING annotation too, rather than taking the last paren blindly", () => {
@@ -232,38 +235,6 @@ describe("the claude effort probe degrades gracefully", () => {
     expect(parseClaudeEffortHelp(badChars)).toBeNull();
   });
 
-  it("still skips NON-list parentheticals (annotations) — strictness is per value list", () => {
-    // `(beta)` does not enumerate, so it is an annotation, not a malformed
-    // list: the real list after it still parses.
-    const help = [
-      "  --effort <level>                      Effort level (beta) (low, medium, high)",
-      "",
-    ].join("\n");
-    expect(parseClaudeEffortHelp(help)).toEqual(["low", "medium", "high"]);
-  });
-
-  it("the snapshot fallback drives arg emission ONLY on the version it was captured from", () => {
-    // A failed parse falls back to the snapshot, but the snapshot is another
-    // CLI version's recorded --help: it is that binary's truth only on the
-    // exact version stamped on it. Same-version fallback keeps the full
-    // ladder usable end to end...
-    expect(parseClaudeEffortHelp("garbage")).toBeNull();
-    expect([...CLAUDE_EFFORT_SNAPSHOT]).toEqual(["low", "medium", "high", "xhigh", "max"]);
-    const fallback = { levels: CLAUDE_EFFORT_SNAPSHOT, live: false };
-    const sameVersion = claudeAdvertisedEffortsForRun(
-      fallback,
-      `${CLAUDE_EFFORT_SNAPSHOT_VERIFIED_AGAINST} (Claude Code)`,
-    );
-    expect([...sameVersion]).toEqual([...CLAUDE_EFFORT_SNAPSHOT]);
-    expect(normalizeEffort("xhigh", sameVersion)).toBe("xhigh");
-    // ...while a MISMATCHED installed version distrusts the snapshot: the run
-    // ladder is honestly empty, so the normalizer sends NO flag rather than a
-    // level another version advertised (INV-105 — an installed 2.1.89 must
-    // never be handed the current snapshot's xhigh).
-    expect(claudeAdvertisedEffortsForRun(fallback, "2.1.89 (Claude Code)")).toEqual([]);
-    expect(normalizeEffort("xhigh", claudeAdvertisedEffortsForRun(fallback, "2.1.89"))).toBeNull();
-  });
-
   it("snapshot trust is exact-version, and an unknown/unparseable version never vouches", () => {
     expect(claudeSnapshotTrustedForVersion("2.1.281")).toBe(true);
     expect(claudeSnapshotTrustedForVersion("2.1.281 (Claude Code)")).toBe(true);
@@ -274,6 +245,12 @@ describe("the claude effort probe degrades gracefully", () => {
     expect(claudeSnapshotTrustedForVersion("2.1.2810")).toBe(false);
     expect(claudeSnapshotTrustedForVersion(null)).toBe(false);
     expect(claudeSnapshotTrustedForVersion("claude (version unknown)")).toBe(false);
+    const fallback = { levels: CLAUDE_EFFORT_SNAPSHOT, live: false };
+    const same = claudeAdvertisedEffortsForRun(fallback, "2.1.281 (Claude Code)");
+    expect(same).toEqual(CLAUDE_EFFORT_SNAPSHOT);
+    expect(normalizeEffort("xhigh", same)).toBe("xhigh");
+    expect(claudeAdvertisedEffortsForRun(fallback, "2.1.89 (Claude Code)")).toEqual([]);
+    expect(normalizeEffort("xhigh", claudeAdvertisedEffortsForRun(fallback, "2.1.89"))).toBeNull();
   });
 
   it("a LIVE parse is the binary's own answer — trusted on any version, no gate", () => {
@@ -287,6 +264,41 @@ describe("the claude effort probe degrades gracefully", () => {
   });
 });
 
+function recordingAdapter(
+  version: string,
+  live: boolean,
+  levels: readonly string[] = CLAUDE_EFFORT_SNAPSHOT,
+) {
+  const launches: string[][] = [];
+  const adapter = createClaudeAdapter({
+    detectVersion: async () => version,
+    probeReadonlyProfile: async () => ({ supported: true, missingFlags: [], detail: "ok" }),
+    probeAuthStatus: async () => ({
+      loggedIn: true,
+      authed: true,
+      authMethod: "claude.ai",
+      probeError: null,
+    }),
+    anthropicApiKey: () => null,
+    claudeOAuthToken: () => null,
+    probeEffortLevels: async () => ({ levels: [...levels], live }),
+    runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
+      launches.push(options.args);
+      yield {
+        type: "completed",
+        session_id: options.spec.session_id,
+        ts: "2026-01-01T00:00:00.000Z",
+      };
+    },
+  });
+  return { adapter, launches };
+}
+function sentEffort(launches: string[][]) {
+  expect(launches).toHaveLength(1);
+  const [args] = launches;
+  return args!.flatMap((arg, i) => (arg === "--effort" ? [args![i + 1]] : []));
+}
+
 describe("an effort dropped AFTER preflight is disclosed on the run (INV-105)", () => {
   it("claudeEffortIgnoredEvent yields the ignored-settings disclosure exactly when the flag is dropped", () => {
     const advertised = ["low", "medium", "high", "max"] as const; // a 2.1.89-shaped binary
@@ -296,7 +308,7 @@ describe("an effort dropped AFTER preflight is disclosed on the run (INV-105)", 
     ).toBeNull();
     expect(
       claudeEffortClampedEvent(seam("xhigh"), advertised, receipt("xhigh", advertised))?.text,
-    ).toContain("high");
+    ).toContain("clamped to high:");
     expect(
       claudeEffortIgnoredEvent(seam("max"), advertised, receipt("max", advertised)),
     ).toBeNull();
@@ -313,70 +325,21 @@ describe("an effort dropped AFTER preflight is disclosed on the run (INV-105)", 
     // Preflight passed `xhigh` against the manifest ladder; the INSTALLED
     // binary the run probes stops at `max` — the run must say so, not silently
     // execute at the vendor default.
-    let cliArgs: string[] | undefined;
-    const adapter = createClaudeAdapter({
-      detectVersion: async () => "2.1.89",
-      probeReadonlyProfile: async () => ({ supported: true, missingFlags: [], detail: "ok" }),
-      probeAuthStatus: async () => ({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-      }),
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      probeEffortLevels: async () => ({ levels: ["low", "medium", "high", "max"], live: true }),
-      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
-        cliArgs = options.args;
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
-    const spec = HarnessRunSpec.parse({
-      session_id: "claude-effort-drop",
-      intent: "implement",
-      prompt: "do it",
-      cwd: "/repo",
-      effort_hint: "xhigh",
-      auth_preference: "auto",
-    });
+    const { adapter, launches } = recordingAdapter("2.1.89", true, [
+      "low",
+      "medium",
+      "high",
+      "max",
+    ]);
+    const spec = xhighSpec("claude-effort-drop");
     const events: HarnessEvent[] = [];
     for await (const ev of adapter.run(spec)) events.push(ev);
     const disclosure = events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
     expect(disclosure?.payload?.["ignored_settings"]).toEqual([
       expect.stringContaining("effort=xhigh"),
     ]);
-    expect(cliArgs).toBeDefined();
-    expect(cliArgs?.[cliArgs.indexOf("--effort") + 1]).toBe("high");
+    expect(sentEffort(launches)).toEqual(["high"]);
   });
-
-  const snapshotFallbackAdapter = (installedVersion: string, capture: (args: string[]) => void) =>
-    createClaudeAdapter({
-      detectVersion: async () => installedVersion,
-      probeReadonlyProfile: async () => ({ supported: true, missingFlags: [], detail: "ok" }),
-      probeAuthStatus: async () => ({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-      }),
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      // The C1 shape: the live parse FAILED, so the probe answered with the
-      // recorded snapshot (live: false) — which advertises xhigh.
-      probeEffortLevels: async () => ({ levels: [...CLAUDE_EFFORT_SNAPSHOT], live: false }),
-      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
-        capture(options.args);
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
 
   const xhighSpec = (sessionId: string) =>
     HarnessRunSpec.parse({
@@ -392,16 +355,12 @@ describe("an effort dropped AFTER preflight is disclosed on the run (INV-105)", 
     // The confirmed C1 defect: installed 2.1.89, --help parse failed, the
     // 2.1.165 snapshot filled in, and `--effort xhigh` went to a binary that
     // rejects the level. The version gate must drop the flag and say so.
-    let cliArgs: string[] | undefined;
-    const adapter = snapshotFallbackAdapter("2.1.89 (Claude Code)", (args) => {
-      cliArgs = args;
-    });
+    const { adapter, launches } = recordingAdapter("2.1.89 (Claude Code)", false);
     const events: HarnessEvent[] = [];
     for await (const ev of adapter.run(xhighSpec("claude-effort-snapshot-mismatch")))
       events.push(ev);
-    expect(cliArgs).toBeDefined();
-    expect(cliArgs).not.toContain("--effort");
-    expect(cliArgs).not.toContain("xhigh");
+    expect(sentEffort(launches)).toEqual([]);
+    expect(launches[0]).not.toContain("xhigh");
     const disclosure = events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
     expect(disclosure?.payload?.["ignored_settings"]).toEqual([
       expect.stringContaining("effort=xhigh"),
@@ -412,19 +371,14 @@ describe("an effort dropped AFTER preflight is disclosed on the run (INV-105)", 
   });
 
   it("a SAME-version snapshot fallback keeps trusting the snapshot: the flag rides, nothing is disclosed", async () => {
-    let cliArgs: string[] | undefined;
-    const adapter = snapshotFallbackAdapter(
+    const { adapter, launches } = recordingAdapter(
       `${CLAUDE_EFFORT_SNAPSHOT_VERIFIED_AGAINST} (Claude Code)`,
-      (args) => {
-        cliArgs = args;
-      },
+      false,
     );
     const events: HarnessEvent[] = [];
     for await (const ev of adapter.run(xhighSpec("claude-effort-snapshot-same-version")))
       events.push(ev);
-    expect(cliArgs).toBeDefined();
-    expect(cliArgs).toContain("--effort");
-    expect(cliArgs).toContain("xhigh");
+    expect(sentEffort(launches)).toEqual(["xhigh"]);
     expect(events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]))).toBeUndefined();
   });
 });
@@ -441,106 +395,22 @@ describe("an effort the resolution CLAMPED is disclosed too (INV-105) — the co
       },
     );
 
-  it("discloses `ultra` clamped onto `max`: the shared order places it above a max-capped binary", async () => {
-    // The claude-shaped clamp: the binary advertises up to `max`, Claude's own
-    // order never lists `ultra`, the shared preference order places it above
-    // `max`, so the run resolves ultra -> max DOWNWARD — and the seam says so,
-    // naming both levels and the order that did the placing.
-    const run = await runSeam("ultra");
-    expect(run.resolution).toMatchObject({
-      requested: "ultra",
-      submitted: "max",
-      resolution: "downward",
-      source: "live_probe",
-      parameter: "--effort",
-    });
-    expect(run.resolution.reason).toContain("shared preference order");
-    const clamped = run.event;
-    expect(clamped.type).toBe("status");
-    expect(clamped.text).toContain("clamped");
-    expect(clamped.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("effort=ultra"),
-    ]);
-    expect(clamped.payload?.["ignored_settings"]).toEqual([expect.stringContaining("max")]);
-    expect(clamped.payload?.["ignored_settings"]).toEqual([
-      expect.stringContaining("shared preference order"),
-    ]);
-    // ...and the arg builder sends exactly the receipt's level, so the
-    // disclosure and the flag cannot disagree.
-    const spec = HarnessRunSpec.parse({
-      session_id: "s1",
-      intent: "implement",
-      prompt: "do it",
-      cwd: "/repo",
-      effort_hint: "ultra",
-    });
-    const args = claudeArgsForSpec(spec, false, false, run.resolution.submitted);
-    expect(args[args.indexOf("--effort") + 1]).toBe("max");
-  });
-
-  it("keeps diagnostic seams exclusive for exact, placed and unplaceable requests", async () => {
-    // Advertised verbatim: neither seam fires.
-    const exact = await runSeam("max");
-    expect(exact.resolution.resolution).toBe("exact");
-    expect(
-      claudeEffortClampedEvent(
-        { session_id: "s1", effort_hint: "max" },
-        maxCapped,
-        exact.resolution,
-      ),
-    ).toBeNull();
-    expect(
-      claudeEffortIgnoredEvent(
-        { session_id: "s1", effort_hint: "max" },
-        maxCapped,
-        exact.resolution,
-      ),
-    ).toBeNull();
-    // `ultra` is placed by the shared order: the CLAMP seam owns it, the drop
-    // seam stays silent, and the run gate emits no rejection.
-    const ultra = await runSeam("ultra");
-    expect(ultra.resolution.resolution).toBe("downward");
-    expect(
-      claudeEffortClampedEvent(
-        { session_id: "s1", effort_hint: "ultra" },
-        maxCapped,
-        ultra.resolution,
-      )?.text,
-    ).toContain("clamped to max");
-    expect(
-      claudeEffortIgnoredEvent(
-        { session_id: "s1", effort_hint: "ultra" },
-        maxCapped,
-        ultra.resolution,
-      ),
-    ).toBeNull();
-    // A word neither order knows is still a typed rejection: the drop seam
-    // reports it and the run gate never starts native work.
-    const typo = await runSeam("ulta");
-    expect(typo.resolution.resolution).toBe("rejected");
-    expect(() => {
-      if (typo.resolution.resolution === "rejected")
-        throw new EffortPreferenceRejectedError(typo.resolution.reason ?? "");
-    }).toThrow(/cannot place/);
-    expect(
-      claudeEffortClampedEvent(
-        { session_id: "s1", effort_hint: "ulta" },
-        maxCapped,
-        typo.resolution,
-      ),
-    ).toBeNull();
-    expect(
-      claudeEffortIgnoredEvent(
-        { session_id: "s1", effort_hint: "ulta" },
-        maxCapped,
-        typo.resolution,
-      )?.payload?.["ignored_settings"],
-    ).toEqual([expect.stringContaining("effort=ulta")]);
-    // Nothing requested: nothing to disclose.
-    const none = await runSeam(null);
-    expect(
-      claudeEffortClampedEvent({ session_id: "s1", effort_hint: null }, maxCapped, none.resolution),
-    ).toBeNull();
+  it.each([
+    ["max", "exact"],
+    ["ultra", "downward"],
+    ["ulta", "rejected"],
+    [null, "omitted"],
+  ] as const)("keeps clamp and drop disclosures exclusive for %s", async (hint, expected) => {
+    const { resolution } = await runSeam(hint);
+    expect(resolution.resolution).toBe(expected);
+    const spec = { session_id: "s1", effort_hint: hint };
+    const clamp = claudeEffortClampedEvent(spec, maxCapped, resolution);
+    const drop = claudeEffortIgnoredEvent(spec, maxCapped, resolution);
+    if (hint === "ultra") expect(clamp?.text).toContain("clamped to max");
+    else expect(clamp).toBeNull();
+    if (hint === "ulta")
+      expect(drop?.payload?.["ignored_settings"]).toEqual([expect.stringContaining("effort=ulta")]);
+    else expect(drop).toBeNull();
   });
 });
 
@@ -557,28 +427,6 @@ it("describes effort preparation without claiming a dispatch or observed vendor 
 });
 
 describe("the RUN adapts shared-order words onto the installed ladder and refuses only unknown words", () => {
-  const liveAdapter = (levels: readonly string[], capture: (args: string[]) => void) =>
-    createClaudeAdapter({
-      detectVersion: async () => "2.1.281 (Claude Code)",
-      probeReadonlyProfile: async () => ({ supported: true, missingFlags: [], detail: "ok" }),
-      probeAuthStatus: async () => ({
-        loggedIn: true,
-        authed: true,
-        authMethod: "claude.ai",
-        probeError: null,
-      }),
-      anthropicApiKey: () => null,
-      claudeOAuthToken: () => null,
-      probeEffortLevels: async () => ({ levels: [...levels], live: true }),
-      runCliHarness: async function* (options): AsyncGenerator<HarnessEvent> {
-        capture(options.args);
-        yield {
-          type: "completed",
-          session_id: options.spec.session_id,
-          ts: "2026-01-01T00:00:00.000Z",
-        };
-      },
-    });
   const specFor = (hint: string) =>
     HarnessRunSpec.parse({
       session_id: `claude-shared-${hint}`,
@@ -596,16 +444,16 @@ describe("the RUN adapts shared-order words onto the installed ladder and refuse
   ] as const)(
     "%s on a max-capped binary starts with --effort %s (%s), receipt == argv",
     async (hint, sent, resolution) => {
-      let cliArgs: string[] | undefined;
-      const adapter = liveAdapter(CLAUDE_EFFORT_SNAPSHOT, (args) => {
-        cliArgs = args;
-      });
+      const { adapter, launches } = recordingAdapter("2.1.281 (Claude Code)", true);
       const events: HarnessEvent[] = [];
       for await (const ev of adapter.run(specFor(hint))) events.push(ev);
       // The run STARTED (the 2026-10-04 incident was a typed refusal here).
-      expect(cliArgs).toBeDefined();
-      expect(cliArgs?.[cliArgs.indexOf("--effort") + 1]).toBe(sent);
-      const disclosed = events.find((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
+      expect(sentEffort(launches)).toEqual([sent]);
+      const receipts = events.filter((ev) => Array.isArray(ev.payload?.["ignored_settings"]));
+      expect(receipts).toHaveLength(1);
+      const [disclosed] = receipts;
+      expect(disclosed?.type).toBe("status");
+      expect(disclosed?.text).toContain(`clamped to ${sent}:`);
       expect(disclosed?.effort_resolution).toMatchObject({
         requested: hint,
         submitted: sent,
@@ -615,23 +463,24 @@ describe("the RUN adapts shared-order words onto the installed ladder and refuse
       });
       expect(disclosed?.effort_resolution?.reason).toContain("shared preference order");
       expect(disclosed?.payload?.["ignored_settings"]).toEqual([
-        expect.stringContaining(`effort=${hint}`),
+        expect.stringContaining(`effort=${hint} (clamped to ${sent}:`),
+      ]);
+      expect(disclosed?.payload?.["ignored_settings"]).toEqual([
+        expect.stringContaining("shared preference order"),
       ]);
     },
   );
 
   it("a word outside both orders is still refused before spawn (knob route)", async () => {
-    let cliArgs: string[] | undefined;
-    const adapter = liveAdapter(CLAUDE_EFFORT_SNAPSHOT, (args) => {
-      cliArgs = args;
-    });
+    const { adapter, launches } = recordingAdapter("2.1.281 (Claude Code)", true);
     const events: HarnessEvent[] = [];
-    await expect(
-      (async () => {
-        for await (const ev of adapter.run(specFor("ulta"))) events.push(ev);
-      })(),
-    ).rejects.toThrow(EffortPreferenceRejectedError);
-    expect(cliArgs).toBeUndefined();
+    const run = (async () => {
+      for await (const ev of adapter.run(specFor("ulta"))) events.push(ev);
+    })();
+    await expect(run).rejects.toThrow(EffortPreferenceRejectedError);
+    await expect(run).rejects.toThrow(/cannot place/);
+    expect(launches).toEqual([]);
+    expect(events.at(-1)?.effort_resolution?.reason).toContain("cannot place");
     expect(events.at(-1)?.effort_resolution).toMatchObject({
       requested: "ulta",
       submitted: null,
@@ -641,4 +490,51 @@ describe("the RUN adapts shared-order words onto the installed ladder and refuse
       "outside the shared preference order",
     );
   });
+});
+
+describe("the --help and --version children carry no provider credential or selector", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
+
+  it.skipIf(process.platform === "win32")(
+    "spawns both without the daemon's provider credentials or selectors, PATH and config kept",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "claudexor-effort-env-"));
+      dirs.push(dir);
+      const bin = join(dir, "claude-stub");
+      // Record presence only, never the child's environment or any value.
+      writeFileSync(
+        bin,
+        "#!/bin/sh\n" +
+          'printf "%s\\n" "${ANTHROPIC_PROFILE+set}" "${ANTHROPIC_CUSTOM_HEADERS+set}" ' +
+          '"${CLAUDE_CODE_OAUTH_REFRESH_TOKEN+set}" "${CLAUDE_CODE_USE_BEDROCK+set}" ' +
+          '"${OPENAI_API_KEY+set}" "${CODEX_ACCESS_TOKEN+set}" ' +
+          '"${PATH:+present}" "${CLAUDE_CONFIG_DIR:+present}" > ' +
+          shellQuote(dir) +
+          '/"$1".env\n' +
+          'if [ "$1" = "--version" ]; then echo 2.1.89; else echo "  --effort <level> (low, high)"; fi\n',
+      );
+      chmodSync(bin, 0o755);
+      vi.resetModules();
+      vi.stubEnv("CLAUDEXOR_CLAUDE_BIN", bin);
+      vi.stubEnv("ANTHROPIC_PROFILE", "work");
+      vi.stubEnv("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: k");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh");
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      // Synthetic placeholders: another vendor's credential reaches neither child.
+      vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-key");
+      vi.stubEnv("CODEX_ACCESS_TOKEN", "synthetic-codex-token");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", join(dir, "config"));
+      const { detectClaudeVersion, probeClaudeEffortLevels } = await import("./effort-probe.js");
+      expect(await detectClaudeVersion()).toBe("2.1.89");
+      expect(await probeClaudeEffortLevels()).toEqual({ levels: ["low", "high"], live: true });
+      for (const question of ["--version", "--help"]) {
+        const env = readFileSync(join(dir, `${question}.env`), "utf8");
+        expect(env).toBe("\n\n\n\n\n\npresent\npresent\n");
+      }
+    },
+  );
 });

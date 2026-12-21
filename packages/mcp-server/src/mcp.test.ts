@@ -1,14 +1,10 @@
-import { PassThrough } from "node:stream";
-import { createInterface } from "node:readline";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { wire, wireCall } from "../test-support/wire.js";
+import publicTools from "../test-support/public-tools.json" with { type: "json" };
 import { makeOutcomeFacts, SCHEMA_VERSION, validateRunFactsInvariants } from "@claudexor/schema";
-import { defaultClaudexorTools, serveClaudexorMcp, type McpTool, type RunnerFn } from "./index.js";
+import { defaultClaudexorTools, type McpTool, type RunnerFn } from "./index.js";
 import { accountsTool } from "./accounts-tool.js";
 import { beltClaudexorTools } from "./delegation-belt.js";
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
 
 function validPlanRunFacts(runId: string) {
   return validateRunFactsInvariants({
@@ -50,52 +46,11 @@ function validPlanRunFacts(runId: string) {
   });
 }
 
-/** Drive the REAL stdio wire (newline JSON-RPC over streams) against the served factory. */
-function wire(tools: McpTool[], opts: { version?: string } = {}) {
-  const c2s = new PassThrough();
-  const s2c = new PassThrough();
-  const handle = serveClaudexorMcp({
-    version: opts.version ?? "0.0.0-test",
-    tools,
-    transport: { read: c2s, write: s2c },
-  });
-  const responses: any[] = [];
-  const requests: any[] = [];
-  const rl = createInterface({ input: s2c });
-  rl.on("line", (l) => {
-    if (!l.trim()) return;
-    const msg = JSON.parse(l);
-    if (msg.method) requests.push(msg);
-    else responses.push(msg);
-  });
-  const send = (obj: unknown): void => {
-    c2s.write(JSON.stringify(obj) + "\n");
-  };
-  const initialize = async (extraCapabilities: Record<string, unknown> = {}): Promise<void> => {
-    send({
-      jsonrpc: "2.0",
-      id: "init",
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: extraCapabilities,
-        clientInfo: { name: "test-host", version: "1.0" },
-      },
-    });
-    await sleep(80);
-    send({ jsonrpc: "2.0", method: "notifications/initialized" });
-    await sleep(20);
-  };
-  return { send, initialize, responses, requests, close: () => handle.close() };
-}
-
 async function wireToolCall(tools: McpTool[], name: string, args: Record<string, unknown>) {
-  const w = wire(tools);
-  await w.initialize();
-  w.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
-  await sleep(120);
-  await w.close();
-  return w.responses.find((response) => response.id === 1)?.result;
+  const reply = await wireCall(tools, args, name);
+  expect(reply.error).toBeUndefined();
+  expect(reply.result).toBeDefined();
+  return reply.result;
 }
 
 describe("Claudexor MCP server (SDK v2)", () => {
@@ -113,12 +68,18 @@ describe("Claudexor MCP server (SDK v2)", () => {
       "claudexor_create",
       "claudexor_thread_turn",
     ]) {
-      const result = await wireToolCall(tools, name, {
-        prompt: "read document",
-        ...(name === "claudexor_thread_turn" ? { threadId: "t" } : {}),
-        attachments: [{ resourceId: "r", path: "/host/file", base64: "abc" }],
-      });
-      expect(result?.isError).toBe(true);
+      for (const attachment of [
+        { resourceId: "r", path: "/host/file" },
+        { resourceId: "r", base64: "abc" },
+        { resourceId: "r", path: "/host/file", base64: "abc" },
+      ]) {
+        const result = await wireToolCall(tools, name, {
+          prompt: "read document",
+          ...(name === "claudexor_thread_turn" ? { threadId: "t" } : {}),
+          attachments: [attachment],
+        });
+        expect(result.isError, name).toBe(true);
+      }
     }
     expect(calls).toBe(0);
   });
@@ -224,102 +185,52 @@ describe("Claudexor MCP server (SDK v2)", () => {
   );
 
   it("negotiates the client's 2025-06-18 era, lists 41 tools, and answers PING during a slow call", async () => {
-    const tools = defaultClaudexorTools(async (p) => {
-      if (p.mode === "agent") {
-        await sleep(500);
-        return {
-          summary: "slow done",
-          runId: "run-slow",
-          runDir: "/tmp/run-slow",
-          status: "succeeded",
-        };
-      }
-      return { summary: `ran in ${p.mode} mode` };
+    let entered = false;
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
     });
-    const w = wire(tools);
-    await w.initialize();
-    w.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    await sleep(60);
-    // The old hand-rolled loop awaited each call inline: a multi-minute race
-    // blocked ping/tools/list. The SDK dispatches concurrently —
-    // the ping MUST answer while the slow tools/call is still running.
-    w.send({
-      jsonrpc: "2.0",
-      id: 3,
-      method: "tools/call",
-      params: { name: "claudexor_run", arguments: { prompt: "go" } },
-    });
-    await sleep(80);
-    w.send({ jsonrpc: "2.0", id: 4, method: "ping" });
-    await sleep(120);
-    expect(w.responses.some((r) => r.id === 4)).toBe(true);
-    expect(w.responses.some((r) => r.id === 3)).toBe(false); // still running
-    await sleep(500);
-    await w.close();
-
-    const init = w.responses.find((r) => r.id === "init");
-    expect(init?.result?.protocolVersion).toBe("2025-06-18");
-    expect(init?.result?.serverInfo?.name).toBe("claudexor");
-    const listedTools = w.responses.find((r) => r.id === 2)?.result?.tools;
-    expect(listedTools).toHaveLength(41);
-    expect(listedTools.map((tool: { name: string }) => tool.name)).toEqual(
-      expect.arrayContaining([
-        "claudexor_store_identity",
-        "claudexor_upload_import",
-        "claudexor_upload_create",
-        "claudexor_upload_import_local",
-        "claudexor_upload_status",
-        "claudexor_upload_finalize",
-        "claudexor_upload_cancel",
-        "claudexor_account_resources",
-        "claudexor_account_reset",
-        "claudexor_run_time_limit",
-        "claudexor_run_message",
-        "claudexor_run_wait",
-        "claudexor_runs_wait",
-        "claudexor_task_group_runs",
-        "claudexor_thread_history",
-        "claudexor_thread_prompt",
-        "claudexor_run_event_read",
-        "claudexor_run_continue",
-        "claudexor_next_message",
-        "claudexor_next_message_read",
-      ]),
+    const w = wire(
+      defaultClaudexorTools(async (p) => {
+        if (p.mode === "agent") {
+          entered = true;
+          await pending;
+          return {
+            summary: "slow done",
+            runId: "run-slow",
+            runDir: "/tmp/run-slow",
+            status: "succeeded",
+          };
+        }
+        return { summary: `ran in ${p.mode} mode` };
+      }),
     );
-    const call = w.responses.find((r) => r.id === 3);
-    expect(call?.result?.content?.[0]?.text).toContain("slow done");
-  });
-
-  it("returns the run SUMMARY plus the runId/artifacts trailer (hosts get a handle)", async () => {
-    const tools = defaultClaudexorTools(async () => ({
-      runId: "r1",
-      runDir: "/tmp/r1",
-      status: "succeeded",
-      summary: "Did the thing.",
-      winner: "A",
-    }));
-    const w = wire(tools);
-    await w.initialize();
-    w.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "claudexor_run", arguments: { prompt: "go" } },
-    });
-    await sleep(120);
-    await w.close();
-
-    const text = w.responses.find((r) => r.id === 1)?.result?.content?.[0]?.text as string;
-    // Summary first, then the artifact handle — an MCP host must be able to
-    // inspect/apply/follow the run it just started (the
-    // old "never contains runId" pin is deliberately retired).
-    expect(text.startsWith("Did the thing.")).toBe(true);
-    expect(text).toContain("runId: r1");
-    expect(text).toContain("artifacts: /tmp/r1");
-    expect(text).toContain("status: succeeded");
-    // Still never a raw JSON dump of the internal run object.
-    expect(text).not.toContain("winner");
-    expect(text).not.toContain("{");
+    try {
+      const init = await w.initialize();
+      expect(init.serverInfo?.name).toBe("claudexor");
+      const list = await w.request({ id: 2, method: "tools/list" });
+      expect(list.result.tools.map((tool: { name: string }) => tool.name).sort()).toEqual(
+        publicTools,
+      );
+      // A stalled tool used to block the stdio loop, including ping.
+      w.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "claudexor_run", arguments: { prompt: "go" } },
+      });
+      await vi.waitFor(() => expect(entered).toBe(true), { interval: 5 });
+      const ping = await w.request({ id: 4, method: "ping" });
+      expect(ping.error).toBeUndefined();
+      expect(ping.result).toEqual({});
+      expect(w.replies.has(3)).toBe(false);
+      finish();
+      const call = await w.receive(3);
+      expect(call.result?.content?.[0]?.text).toContain("slow done");
+    } finally {
+      finish();
+      await w.close();
+    }
   });
 
   it("marks belt policy refusals and non-success child terminals as MCP errors", async () => {
@@ -441,13 +352,13 @@ describe("Claudexor MCP server (SDK v2)", () => {
       method: "tools/call",
       params: { name: "claudexor_status", arguments: {} },
     });
-    await sleep(150);
+    const [cap, status] = await Promise.all([w.receive(1), w.receive(2)]);
     await w.close();
-    const cap = w.responses.find((r) => r.id === 1);
     expect(cap?.result?.isError).not.toBe(true);
     expect(String(cap?.result?.content?.[0]?.text ?? "")).toContain("0.0.0-test");
-    const status = w.responses.find((r) => r.id === 2);
-    expect(status?.result?.isError).not.toBe(true);
+    expect(status.error).toBeUndefined();
+    expect(status.result?.isError).not.toBe(true);
+    expect(status.result?.structuredContent).toEqual({ harnesses: [], available: [] });
   });
 
   it("rejects invalid tool arguments as isError tool results before invoking the runner", async () => {
@@ -540,18 +451,16 @@ describe("Claudexor MCP server (SDK v2)", () => {
         params: { name: call.name, arguments: call.arguments },
       });
     }
-    await sleep(250);
+    const results = await Promise.all(invalidCalls.map((c) => w.receive(c.id)));
     await w.close();
-
     expect(calls).toBe(0);
-    const results = invalidCalls.map((c) => w.responses.find((r) => r.id === c.id));
     expect(results.every((r) => r !== undefined)).toBe(true);
     // The official SDK's contract: argument failures are isError TOOL results
     // (its own structural validation behaves the same), not -32602 protocol
     // errors — assert the STRICT shape so a silent contract change fails.
     expect(results.every((r) => r.result?.isError === true)).toBe(true);
     const textOf = (id: number): string => {
-      const r = w.responses.find((x) => x.id === id);
+      const r = w.replies.get(id);
       return String(r?.result?.content?.[0]?.text ?? r?.error?.message ?? "");
     };
     expect(textOf(25)).not.toBe("");
@@ -564,24 +473,15 @@ describe("Claudexor MCP server (SDK v2)", () => {
       return "queued";
     });
     const fixture = "sk-" + "abcdefghijklmnopqrstuvwxyz123456";
-    const w = wire(tools);
-    await w.initialize();
     const prompt = `review: expect(auth).toBe("Bearer ${fixture}")`;
-    w.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: {
-        name: "claudexor_run",
-        arguments: { prompt, tests: [{ program: "echo", args: [fixture] }] },
-      },
+    const result = await wireToolCall(tools, "claudexor_run", {
+      prompt,
+      tests: [{ program: "echo", args: [fixture] }],
     });
-    await sleep(250);
-    await w.close();
-    expect(w.responses.find((r) => r.id === 1)?.result?.isError).not.toBe(true);
+    expect(result.isError).not.toBe(true);
     expect(received).toHaveLength(1);
     expect(received[0]?.["prompt"]).toBe(prompt);
-    expect(JSON.stringify(received[0]?.["tests"])).toContain(fixture);
+    expect(received[0]?.["tests"]).toEqual([{ program: "echo", args: [fixture] }]);
   });
 
   it("exposes persistent thread tools with strict route controls and durable handles", async () => {
@@ -698,10 +598,9 @@ describe("Claudexor MCP server (SDK v2)", () => {
     const tools = defaultClaudexorTools(async () => queued);
     const w = wire(tools);
     await w.initialize();
-    w.send({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
-    await sleep(80);
+    const response = await w.request({ id: 1, method: "tools/list", params: {} });
     await w.close();
-    const listed = (w.responses.find((r) => r.id === 1)?.result?.tools as any[]).find(
+    const listed = (response.result.tools as any[]).find(
       (tool) => tool.name === "claudexor_thread_turn",
     );
     // 2025-era hosts would otherwise receive {result: handle} instead of the handle.
@@ -757,7 +656,10 @@ describe("Claudexor MCP server (SDK v2)", () => {
       fieldErrors: { prompt: [`contains ${secret}`] },
       requiredActions: [`remove ${secret}`],
       details: { nested: { token: secret } },
-      context: { stderr: `${secret}${"x".repeat(3_000)}` },
+      context: {
+        stderr: `${secret}${"x".repeat(3_000)}`,
+        output: `begin ${"abc ".repeat(800)}end-marker`,
+      },
     });
     const result = await wireToolCall(
       defaultClaudexorTools(async () => {
@@ -771,6 +673,10 @@ describe("Claudexor MCP server (SDK v2)", () => {
     expect(JSON.stringify(failure)).not.toContain(secret);
     expect(JSON.stringify(failure)).toContain("[redacted]");
     expect(JSON.stringify(failure).length).toBeLessThan(12_000);
+    const output = (failure.context as { output: string }).output;
+    expect(output).toHaveLength(2_000);
+    expect(output).toMatch(/^begin .*… \(truncated \d+ chars\)$/);
+    expect(output).not.toContain("end-marker");
   });
 
   it("run tools return structuredContent mirroring the text (summary, handles, applyEligibility)", async () => {
@@ -780,6 +686,7 @@ describe("Claudexor MCP server (SDK v2)", () => {
       runDir: "/tmp/r-s1",
       status: "succeeded",
       summary: "Did the thing.",
+      winner: "A",
       runFacts,
       applyEligibility: {
         eligible: false,
@@ -788,32 +695,29 @@ describe("Claudexor MCP server (SDK v2)", () => {
         requiredAction: "decision",
       },
     }));
-    const w = wire(tools);
-    await w.initialize();
-    w.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "claudexor_run", arguments: { prompt: "go" } },
-    });
-    await sleep(150);
-    await w.close();
-    const res = w.responses.find((r) => r.id === 1)?.result;
+    const res = await wireToolCall(tools, "claudexor_run", { prompt: "go" });
     expect(res?.isError).not.toBe(true);
     const sc = res?.structuredContent as Record<string, any>;
     expect(sc?.summary).toBe("Did the thing.");
     expect(sc?.runId).toBe("r-s1");
+    expect(sc?.runDir).toBe("/tmp/r-s1");
     expect(sc?.status).toBe("succeeded");
+    const text = res.content[0].text as string;
+    expect(text.startsWith(sc.summary)).toBe(true);
+    expect(text).toContain(`runId: ${sc.runId}`);
+    expect(text).toContain(`artifacts: ${sc.runDir}`);
+    expect(text).toContain(`status: ${sc.status}`);
+    expect(text).not.toContain("winner");
+    expect(text).not.toContain("{");
     expect(sc?.runFacts).toEqual(runFacts);
     expect(sc?.applyEligibility?.eligible).toBe(false);
     expect(sc?.applyEligibility?.requiredAction).toBe("decision");
     // Read-only vs mutating annotations ride tools/list.
     const w2 = wire(tools);
     await w2.initialize();
-    w2.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    await sleep(80);
+    const response = await w2.request({ id: 2, method: "tools/list" });
     await w2.close();
-    const list = w2.responses.find((r) => r.id === 2)?.result?.tools as Array<Record<string, any>>;
+    const list = response.result.tools as Array<Record<string, any>>;
     const byName = Object.fromEntries(list.map((t) => [t.name, t]));
     for (const name of [
       "claudexor_ask",
@@ -877,17 +781,7 @@ describe("Claudexor MCP server (SDK v2)", () => {
       outcomeBanner: "Plan drafted — 2 open questions",
       planReadiness: { state: "needs_answers", questionCount: 2 },
     }));
-    const w = wire(tools);
-    await w.initialize();
-    w.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "claudexor_plan", arguments: { prompt: "plan it" } },
-    });
-    await sleep(150);
-    await w.close();
-    const res = w.responses.find((r) => r.id === 1)?.result;
+    const res = await wireToolCall(tools, "claudexor_plan", { prompt: "plan it" });
     // The SDK validates structuredContent against the DECLARED outputSchema;
     // isError:true here would mean the new fields drifted from the schema.
     expect(res?.isError).not.toBe(true);
@@ -924,17 +818,7 @@ describe("Claudexor MCP server (SDK v2)", () => {
     for (const tool of list) expect(tool.outputSchema).toBeTruthy();
 
     for (const name of ["claudexor_inspect", "claudexor_run_status", "claudexor_run_result"]) {
-      const w = wire(tools);
-      await w.initialize();
-      w.send({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name, arguments: { runId: "r-h1" } },
-      });
-      await sleep(120);
-      await w.close();
-      const res = w.responses.find((r) => r.id === 1)?.result;
+      const res = await wireToolCall(tools, name, { runId: "r-h1" });
       expect(res?.isError, `${name} result should conform to its outputSchema`).not.toBe(true);
       const sc = res?.structuredContent as Record<string, any>;
       expect(sc?.runId).toBe("r-h1");
@@ -1002,30 +886,26 @@ describe("Claudexor MCP server (SDK v2)", () => {
         ],
       },
     }));
-    const w = wire(tools);
-    await w.initialize();
-    w.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "claudexor_plan", arguments: { prompt: "plan it", council: true } },
-    });
-    await sleep(150);
-    await w.close();
-    const res = w.responses.find((r) => r.id === 1)?.result;
+    const res = await wireToolCall(tools, "claudexor_plan", { prompt: "plan it", council: true });
     expect(res?.isError).not.toBe(true);
     const sc = res?.structuredContent as Record<string, any>;
     expect(sc?.council?.requested).toBe(2);
     expect(sc?.council?.drafted).toBe(2);
     expect(sc?.council?.mergedBy).toBe("cursor");
-    expect(sc?.council?.members).toHaveLength(2);
+    expect(sc.council.degraded).toBe(false);
+    expect(sc.council.members).toEqual([
+      { harnessId: "cursor", role: "primary", status: "merged" },
+      { harnessId: "codex", role: "member", status: "drafted" },
+    ]);
   });
 
   it("host notifications/cancelled aborts the runner's signal (typed cancel, like Ctrl-C)", async () => {
+    let observed: AbortSignal | undefined;
     let sawAbort = false;
     const runner: RunnerFn = async (_p, hooks) =>
       new Promise((resolve) => {
         const signal = hooks?.signal;
+        observed = signal;
         if (!signal) {
           resolve({ summary: "no signal offered" });
           return;
@@ -1038,22 +918,25 @@ describe("Claudexor MCP server (SDK v2)", () => {
         });
       });
     const w = wire(defaultClaudexorTools(runner));
-    await w.initialize();
-    w.send({
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: { name: "claudexor_run", arguments: { prompt: "go" } },
-    });
-    await sleep(150);
-    w.send({
-      jsonrpc: "2.0",
-      method: "notifications/cancelled",
-      params: { requestId: 7, reason: "host cancelled" },
-    });
-    for (let i = 0; i < 40 && !sawAbort; i += 1) await sleep(50);
-    await w.close();
-    expect(sawAbort).toBe(true);
+    try {
+      await w.initialize();
+      w.send({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "claudexor_run", arguments: { prompt: "go" } },
+      });
+      await vi.waitFor(() => expect(observed?.aborted).toBe(false), { interval: 5 });
+      w.send({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 7, reason: "host cancelled" },
+      });
+      // Closing the server also aborts its requests. Only a live connection proves notification handling.
+      await vi.waitFor(() => expect(sawAbort).toBe(true), { interval: 5, timeout: 2000 });
+    } finally {
+      await w.close();
+    }
   });
 
   it("exposes advanced run controls and forwards them to the runner", async () => {
@@ -1065,6 +948,7 @@ describe("Claudexor MCP server (SDK v2)", () => {
     const runTool = tools.find((t) => t.name === "claudexor_run");
     const schema = runTool?.inputSchema as any;
     expect(schema?.additionalProperties).toBe(false);
+    expect(schema?.properties?.review?.type).toBe("boolean");
     expect(schema?.properties?.reviewerPanel?.type).toBe("array");
     expect(schema?.properties?.reviewerPanel?.minItems).toBe(1);
     expect(schema?.properties?.reviewerPanel?.items?.properties?.authPreference).toBeUndefined();
@@ -1103,6 +987,7 @@ describe("Claudexor MCP server (SDK v2)", () => {
     expect(schema?.properties?.paidBudget?.anyOf).toHaveLength(2);
     expect(schema?.properties?.access?.enum).toContain("workspace_write");
     expect(schema?.properties?.access?.enum).not.toContain("external_sandbox_full");
+    expect(schema?.properties?.protectedPathApprovals?.type).toBe("array");
     expect(schema?.properties?.protectedPathApprovals?.items?.required).toEqual(["path"]);
 
     await runTool?.handler(
@@ -1209,22 +1094,26 @@ describe("Claudexor MCP server (SDK v2)", () => {
     const [listing, atomic, resources] = members.map(
       (member) => member.properties as Record<string, unknown>,
     );
-    expect(resources?.quota).toMatchObject({ properties: { resources: expect.any(Object) } });
-    expect(listing).toMatchObject({ profiles: expect.any(Object) });
+    expect(resources?.quota).toMatchObject({ properties: { resources: { type: "array" } } });
+    expect(listing).toMatchObject({ profiles: { type: "array" } });
     expect(listing?.quotaEventCursor).toBeUndefined();
     expect(atomic).toMatchObject({
-      harnesses: expect.any(Object),
-      git: expect.any(Object),
-      quota: expect.any(Object),
-      quotaEventCursor: expect.any(Object),
-      profiles: expect.any(Object),
+      harnesses: { type: "array" },
+      git: { type: "object" },
+      quota: { type: "object" },
+      quotaEventCursor: { type: "string" },
+      profiles: { type: "array" },
     });
     const result = await accounts!.handler({}, {});
     const structured = typeof result === "string" ? {} : (result.structured ?? {});
     expect(structured).toMatchObject({
       profiles: snapshot.profiles,
-      harnesses: [{ id: "claude", status: "ok", manifest: { id: "claude" } }],
+      accountPools: snapshot.accountPools,
+      harnesses: [
+        { id: "claude", status: "ok", manifest: { id: "claude", capabilities: { plan: true } } },
+      ],
     });
+    expect(typeof result === "string" ? result : result.text).toBe(JSON.stringify(snapshot));
     expect((structured as any).harnesses[0].manifest.capabilities).not.toHaveProperty(
       "engine_added_capability",
     );
@@ -1261,21 +1150,30 @@ describe("Claudexor MCP server (SDK v2)", () => {
     ]);
   });
 
-  it("REFUSES to serve when the plugin artifact version does not match the CLI", async () => {
-    const prev = process.env["CLAUDEXOR_PLUGIN_VERSION"];
-    process.env["CLAUDEXOR_PLUGIN_VERSION"] = "0.1.0";
+  it.each([
+    { binding: undefined, version: "0.2.0" },
+    { binding: "", version: "4.0.0" },
+  ])("refuses a fixed artifact from 0.1.0 when serving $version", ({ binding, version }) => {
+    vi.stubEnv("CLAUDEXOR_HOST_BINDING_VERSION", binding);
+    vi.stubEnv("CLAUDEXOR_PLUGIN_VERSION", "0.1.0");
     try {
       expect(() =>
         wire(
           defaultClaudexorTools(async () => "ok"),
-          { version: "0.2.0" },
+          { version },
         ),
-      ).toThrowError(
-        /plugin_artifact_skew: .*version 0\.1\.0 but the CLI is 0\.2\.0.*plugin repair all/,
+      ).toThrow(
+        expect.objectContaining({
+          code: "plugin_artifact_skew",
+          message: expect.stringMatching(
+            new RegExp(
+              `plugin_artifact_skew: .*version 0\\.1\\.0 but the CLI is ${version.replaceAll(".", "\\.")}.*plugin repair all`,
+            ),
+          ),
+        }),
       );
     } finally {
-      if (prev === undefined) delete process.env["CLAUDEXOR_PLUGIN_VERSION"];
-      else process.env["CLAUDEXOR_PLUGIN_VERSION"] = prev;
+      vi.unstubAllEnvs();
     }
   });
 
@@ -1307,7 +1205,11 @@ describe("Claudexor MCP server (SDK v2)", () => {
         defaultClaudexorTools(async () => "ok"),
         { version: "0.2.0" },
       );
-      await w.close();
+      try {
+        expect((await w.initialize()).serverInfo?.version).toBe("0.2.0");
+      } finally {
+        await w.close();
+      }
     } finally {
       if (prev === undefined) delete process.env["CLAUDEXOR_PLUGIN_VERSION"];
       else process.env["CLAUDEXOR_PLUGIN_VERSION"] = prev;

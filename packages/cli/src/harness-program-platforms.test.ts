@@ -1,4 +1,5 @@
 import childProcess, { spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,9 +18,10 @@ import { HarnessRunSpec, type HarnessProgram, type HarnessProgramCommand } from 
 import { harnessPrograms } from "./harness-programs.js";
 import { installerRuntime } from "./harness-install-runtime.js";
 import { inspectHarness, runHarnessUpdate } from "./harness-maintenance.js";
-import { newestSource, observeNewest } from "./harness-newest.js";
+import { observeNewest } from "./harness-newest.js";
 import { prepareProgramCommand } from "./harness-program-command.js";
 import {
+  writeWindowsImage as image,
   SCRIPT,
   executable,
   result,
@@ -34,14 +36,6 @@ afterEach(() => {
 /** Exactly the version question's argv: declared child-update arguments, then --version. */
 const asksVersion = (program: HarnessProgram, args: readonly string[]) =>
   JSON.stringify(args) === JSON.stringify([...(program.childUpdateArgs ?? []), "--version"]);
-function image(path: string) {
-  const bytes = Buffer.alloc(512);
-  bytes.write("MZ");
-  bytes.writeUInt32LE(128, 60);
-  bytes.write("PE\0\0", 128);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, bytes);
-}
 /** The stock folders below SystemRoot, in the order a maintenance child searches them. */
 const systemFolders = (root: string) => [
   join(root, "System32"),
@@ -49,7 +43,6 @@ const systemFolders = (root: string) => [
   join(root, "System32/Wbem"),
   join(root, "System32/WindowsPowerShell/v1.0"),
 ];
-
 describe("adapter vendor declarations", () => {
   it("derives all seven local programs, with no fixture stamps in install commands", () => {
     expect(programs.map((program) => program.id)).toEqual([
@@ -75,12 +68,13 @@ describe("adapter vendor declarations", () => {
         else expect(data.newest?.url).not.toContain("npmjs");
         expect(data.update || data.reasons?.update).toBeTruthy();
         expect(data.install || data.reasons?.install).toBeTruthy();
-        expect(
-          data.exactVersion || data.reasons?.exactVersion || program.id === "opencode",
-        ).toBeTruthy();
+        expect(data.exactVersion || data.reasons?.exactVersion).toBeTruthy();
         expect(JSON.stringify(data.install ?? null)).not.toMatch(
           /npm|release-tested|vendor-cli-version/,
         );
+        expect(
+          [...(data.install?.args ?? []), ...Object.values(data.install?.env ?? {})].join(" "),
+        ).not.toMatch(/\d+\.\d+\.\d+/);
       }
   });
   it("passes verified release-notes addresses through without inventing missing ones", async () => {
@@ -362,6 +356,8 @@ describe("adapter vendor declarations", () => {
       throw new Error("Discovery must not start a child");
     });
     try {
+      // Core uses named ESM imports for both child-process APIs.
+      syncBuiltinESMExports();
       Object.defineProperty(process, "platform", { value: "win32" });
       const spec = HarnessRunSpec.parse({
         session_id: "s",
@@ -386,17 +382,19 @@ describe("adapter vendor declarations", () => {
       expect(run.bin).toBe(row.path);
       expect(run.evidence().path).toBe(row.path);
       run.observeVersion("1.0.109");
-      for (let i = 0; i < 18; i++)
-        expect(
-          (await observeHarnessProgram(program, undefined, undefined, { environment })).program
-            ?.path,
-        ).toBe(installed);
+      for (let i = 0; i < 18; i++) {
+        const observed = await observeHarnessProgram(program, undefined, undefined, {
+          environment,
+        });
+        expect(observed.program).toMatchObject({ path: installed, version: "1.0.109" });
+      }
       expect(sync).not.toHaveBeenCalled();
       expect(asyncSpawn).not.toHaveBeenCalled();
     } finally {
       Object.defineProperty(process, "platform", descriptor);
       sync.mockRestore();
       asyncSpawn.mockRestore();
+      syncBuiltinESMExports();
       invalidateProgramObservations(program.id);
     }
   });
@@ -599,7 +597,7 @@ echo "${id} 1.2.3"
       expect(asked()).toEqual(Array(4).fill(question));
     },
   );
-  it("states Windows limits and holds OpenCode to its V1 command", async () => {
+  it("states Windows limits and holds OpenCode version requests and metadata to V1", async () => {
     const w = vendorFixture();
     roots.push(w.home);
     for (const [id, issue] of [
@@ -619,10 +617,6 @@ echo "${id} 1.2.3"
       });
     }
     const opencode = programs.find((p) => p.id === "opencode")!;
-    expect(opencode.platforms.darwin!.install).toMatchObject({
-      url: "https://opencode.ai/install",
-    });
-    expect(opencode.platforms.darwin!.update).toMatchObject({ args: ["upgrade"] });
     executable(w.installed, "1.19.5");
     const selected = {
       ...w.options,
@@ -648,22 +642,30 @@ echo "${id} 1.2.3"
     });
   });
   it("picks newest values with one HTTPS read per declaration, including architecture and script extraction", async () => {
+    const answers: Record<string, string> = {
+      agy: '{"version":"1.2.3"}',
+      claude: "1.2.3",
+      codex: '{"tag_name":"rust-v1.2.3"}',
+      copilot: '{"tag_name":"v1.2.3"}',
+      cursor: "DOWNLOAD=versions/2026.11.10-abc123/linux",
+      grok: "1.2.3",
+      opencode: '{"version":"1.2.3"}',
+    };
     for (const program of programs) {
-      const source = newestSource(program, "darwin", "arm64")!;
       const version = program.id === "cursor" ? "2026.11.10-abc123" : "1.2.3";
-      const body =
-        source.pick.kind === "text"
-          ? version
-          : source.pick.kind === "json"
-            ? JSON.stringify({ [source.pick.field]: `${source.pick.stripPrefix ?? ""}${version}` })
-            : `DOWNLOAD=versions/${version}/linux`;
-      const fetcher = vi.fn(async () => new Response(body));
-      expect(await observeNewest(program, "darwin", "arm64", fetcher)).toMatchObject({
+      const fetcher = vi.fn(
+        async (_input: string | URL | Request) => new Response(answers[program.id]),
+      );
+      const reply = await observeNewest(program, "darwin", "arm64", fetcher);
+      expect(reply, program.id).toMatchObject({
         status: "available",
         version,
       });
       expect(fetcher).toHaveBeenCalledOnce();
-      if (program.id === "agy") expect(source.url).toContain("darwin_arm64.json");
+      if (program.id === "agy") {
+        expect(reply.source).toContain("darwin_arm64.json");
+        expect(fetcher.mock.calls[0]?.[0]).toBe(reply.source);
+      }
     }
   });
   it("reads Windows Cursor's newest build from Cursor's Windows installer, whole", async () => {

@@ -12,6 +12,7 @@ import { readJournalEvents } from "./cursors.js";
 import { EngineStore } from "./store.js";
 import { SqlThreadStore } from "./threads.js";
 import { legacyOracle } from "./test-support/legacy-oracle.js";
+import { observeReads } from "./test-support/observed-reads.js";
 import {
   applyImportedHeadRevision,
   applyThreadMutation,
@@ -119,16 +120,28 @@ describe("SQL conversation parity with frozen 820e849cd", () => {
     );
     const second = both((s) => s.createTurn(thread.id, "second"));
     expect([turn.kind, second.kind]).toEqual(["initial", "followup"]);
-    both((s) =>
+    const token = "Bearer " + "f".repeat(32);
+    both((s) => {
       s.setTurnEnqueueError(turn.id, {
-        message: "trust refused",
+        message: `trust refused ${token}`,
         code: "trust",
         retryable: true,
-        required_actions: ["retry"],
-        context: { message: "detail" },
-      }),
-    );
+        required_actions: [`retry ${token}`],
+        context: { message: `detail ${token}` },
+      });
+    });
+    const refusal = sql.getTurn(turn.id)?.enqueue_error;
+    expect(refusal).toEqual({
+      message: "trust refused [redacted]",
+      code: "trust",
+      retryable: true,
+      required_actions: ["retry [redacted]"],
+      context: { message: "detail [redacted]" },
+      failed_at: clock.at,
+    });
+    expect(refusal).toEqual(legacy.getTurn(turn.id)?.enqueue_error);
     both((s) => s.bindTurnRun(turn.id, "run-1"));
+    expect(sql.getTurn(turn.id)?.enqueue_error).toBeNull();
     const revision = sql.revision(thread.id);
     both((s) => s.bindTurnRun(turn.id, "run-1"));
     expect(sql.revision(thread.id)).toBe(revision);
@@ -353,13 +366,14 @@ describe("SQL conversation parity with frozen 820e849cd", () => {
         for (let n = 0; n < count; n++)
           insert.run(`unrelated-${count}-${n}`, `foreign-${count}`, n);
       });
-      expect(sql.getTurn(turn.id)?.prompt).toBe("selected");
+      const { reads, result } = observeReads(store, () => sql.getTurn(turn.id));
+      expect(result?.prompt).toBe("selected");
       expect(read).toHaveBeenCalledTimes(1);
       read.mockClear();
-      const plans = store
-        .prepare("EXPLAIN QUERY PLAN SELECT body,prompt_sha FROM turn WHERE id=? AND pid=?")
-        .all(turn.id, sql.generation.pid) as Array<{ detail: string }>;
-      expect(plans.some((p) => p.detail.includes("SEARCH turn USING INDEX"))).toBe(true);
+      const turns = reads.filter((read) => /\bFROM\s+turn\b/i.test(read.sql));
+      expect(turns).toHaveLength(1);
+      expect(turns[0]!.rows).toBe(1);
+      expect(turns[0]!.plan()).toMatch(/SEARCH turn USING INDEX \S+ \(id=\?\)/);
     }
   });
 
@@ -403,4 +417,17 @@ describe("SQL thread prompts are working content (INV-146)", () => {
     expect(sql.getTurn(turn.id)?.prompt).toBe(prompt);
     expect(sql.turnsFor(thread.id).map((row) => row.prompt)).toEqual([prompt]);
   });
+});
+
+it("atomically transfers a Claude native binding with its checkpoint and only stales the matching source", () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const turn = sql.createTurn(t.id, "verified moved session");
+  sql.recordSession(t.id, "claude", "moved", null, "a");
+  sql.recordSession(t.id, "claude", "untouched", null, "c");
+  sql.recordSession(t.id, "codex", "moved", null, "a");
+  sql.recordSession(t.id, "claude", "moved", null, "b", "a", turn.id);
+  expect(sql.resumeMap(t.id, "a")).toEqual({ codex: { sessionId: "moved", profileId: "a" } });
+  expect(sql.resumeMap(t.id, "b").claude).toEqual({ sessionId: "moved", profileId: "b" });
+  expect(sql.resumeMap(t.id, "c").claude?.sessionId).toBe("untouched");
+  expect(sql.laneCheckpoint(t.id, "claude", "b")).toBe(turn.id);
 });

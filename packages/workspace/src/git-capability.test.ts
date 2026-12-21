@@ -130,7 +130,7 @@ describe("Git capability", () => {
     }
   });
 
-  it("resolves git.exe on win32 where the bare name never exists", () => {
+  it("resolves only the platform-specific Git filename when each is offered alone", () => {
     const root = mkdtempSync(join(tmpdir(), "claudexor-git-win32-"));
     const bin = join(root, "bin");
     mkdirSync(bin);
@@ -146,20 +146,13 @@ describe("Git capability", () => {
       expect(resolveGitExecutable(bin, "win32")).toBe(realpathSync(join(bin, "git.exe")));
       // POSIX resolution must NOT pick up the Windows-only name.
       expect(resolveGitExecutable(bin, "linux")).toBeNull();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
 
-  it("does not resolve a POSIX-named git on win32", () => {
-    const root = mkdtempSync(join(tmpdir(), "claudexor-git-win32-neg-"));
-    const bin = join(root, "bin");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "git"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-    chmodSync(join(bin, "git"), 0o700);
-    try {
-      expect(resolveGitExecutable(bin, "win32")).toBeNull();
-      expect(resolveGitExecutable(bin, "linux")).toBe(realpathSync(join(bin, "git")));
+      const bare = join(root, "bare");
+      mkdirSync(bare);
+      writeFileSync(join(bare, "git"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      chmodSync(join(bare, "git"), 0o700);
+      expect(resolveGitExecutable(bare, "win32")).toBeNull();
+      expect(resolveGitExecutable(bare, "linux")).toBe(realpathSync(join(bare, "git")));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -186,9 +179,18 @@ describe("Git capability", () => {
       join(managed, "node"),
       process.platform,
     );
+    const originalPath = process.env.PATH;
+    const originalExecPath = process.execPath;
     try {
-      expect(resolveGitExecutable(env.PATH)).toBe(realpathSync(join(managed, "git")));
+      const expected = realpathSync(join(managed, "git"));
+      expect(resolveGitExecutable(env.PATH)).toBe(expected);
+      process.env.PATH = inherited;
+      process.execPath = join(managed, "node");
+      expect(resolveGitExecutable()).toBe(expected);
     } finally {
+      process.execPath = originalExecPath;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
       rmSync(root, { recursive: true, force: true });
     }
   });

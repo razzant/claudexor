@@ -82,7 +82,7 @@ async function fixture() {
 }
 
 describe("SQL observationRecords addressed scalar selection", () => {
-  it("joins the owning generation and deduplicates aliases without selecting any body column", async () => {
+  it("joins only live products to their generation and deduplicates aliases without selecting bodies", async () => {
     const f = await fixture();
     const project = f.store.transaction(() =>
       createPartition(f.store, "project:fixture", {
@@ -93,6 +93,15 @@ describe("SQL observationRecords addressed scalar selection", () => {
     f.seed("job-queued", { runId: undefined, state: "queued" });
     f.seed("job-project", { runId: "run-project" }, project.pid);
     f.seed("job-unrelated", { params: { mode: "ask", prompt: "p".repeat(70_000) } });
+    f.seed("job-product", { runId: "run-product" });
+    f.seed("job-retired", { runId: "run-retired" }, f.generation.pid, false);
+    f.seed("delivery-copy", { runId: "run-delivery" });
+    f.seed("job-model", { runId: "run-model", params: { kind: "model" } });
+    f.seed("job-maintenance", {
+      runId: "run-maintenance",
+      params: { kind: "harness_maintenance", harness: "codex" },
+    });
+    f.seed("account-reset-fixture", { runId: "run-reset", params: { kind: "account_reset" } });
     // Neither selected nor unrelated compact summaries may be decoded.
     f.store.transaction(() =>
       f.store
@@ -107,6 +116,18 @@ describe("SQL observationRecords addressed scalar selection", () => {
       "run-a",
       "job-queued",
       "run-project",
+      "job-product",
+      "run-product",
+      "job-retired",
+      "run-retired",
+      "delivery-copy",
+      "run-delivery",
+      "job-model",
+      "run-model",
+      "job-maintenance",
+      "run-maintenance",
+      "account-reset-fixture",
+      "run-reset",
       "missing",
     ]);
     expect([...rows].sort((a, b) => a.jobId.localeCompare(b.jobId))).toEqual([
@@ -116,6 +137,14 @@ describe("SQL observationRecords addressed scalar selection", () => {
         partition: "global",
         epoch: EPOCH,
         state: "succeeded",
+        createdAt: TIME,
+      },
+      {
+        jobId: "job-product",
+        runId: "run-product",
+        partition: "global",
+        epoch: EPOCH,
+        state: "running",
         createdAt: TIME,
       },
       {
@@ -143,44 +172,6 @@ describe("SQL observationRecords addressed scalar selection", () => {
     const projection = commandReads[0]!.split(/\bFROM\b/i)[0]!;
     expect(projection).not.toMatch(/\*|\b(summary|params_sha|result_sha|error|run_dir)\b/i);
     expect(commandReads[0]).toMatch(/\bJOIN\s+partition\b/i);
-  });
-
-  it("excludes non-product and retired rows even when addressed by their exact handles", async () => {
-    const f = await fixture();
-    f.seed("job-product", { runId: "run-product" });
-    f.seed("job-retired", { runId: "run-retired" }, f.generation.pid, false);
-    f.seed("delivery-copy", { runId: "run-delivery" });
-    f.seed("job-model", { runId: "run-model", params: { kind: "model" } });
-    f.seed("job-maintenance", {
-      runId: "run-maintenance",
-      params: { kind: "harness_maintenance", harness: "codex" },
-    });
-    f.seed("account-reset-fixture", { runId: "run-reset", params: { kind: "account_reset" } });
-    expect(
-      f.queries.observationRecords([
-        "job-product",
-        "run-product",
-        "job-retired",
-        "run-retired",
-        "delivery-copy",
-        "run-delivery",
-        "job-model",
-        "run-model",
-        "job-maintenance",
-        "run-maintenance",
-        "account-reset-fixture",
-        "run-reset",
-      ]),
-    ).toEqual([
-      {
-        jobId: "job-product",
-        runId: "run-product",
-        partition: "global",
-        epoch: EPOCH,
-        state: "running",
-        createdAt: TIME,
-      },
-    ]);
   });
 
   it("does not query history for an empty addressed set", async () => {
@@ -244,18 +235,20 @@ describe("SQL pendingIdentityDigest", () => {
     expect(a.pending).toBe(true);
     expect(b.pending).toBe(true);
     expect(b.digest).not.toBe(a.digest);
-    f.store.transaction(() => {
-      f.store.prepare("DELETE FROM interaction").run();
-      f.identity("run-a", "a");
-      f.identity("run-a", "bc");
-    });
-    const ab = f.pending.pendingIdentityDigest("run-a");
-    f.store.transaction(() => {
-      f.store.prepare("DELETE FROM interaction").run();
-      f.identity("run-a", "ab");
-      f.identity("run-a", "c");
-    });
-    expect(f.pending.pendingIdentityDigest("run-a").digest).not.toBe(ab.digest);
+    function digest(ids: string[]) {
+      f.store.transaction(() => {
+        f.store.prepare("DELETE FROM interaction").run();
+        for (const id of ids) f.identity("run-a", id);
+      });
+      return f.pending.pendingIdentityDigest("run-a").digest;
+    }
+    expect(digest(["a", "bc"])).not.toBe(digest(["ab", "c"]));
+    // Include the run prefix and NUL separator in the collision, in SQLite key order.
+    const left = ["a", "brun-a\0c"];
+    const right = ["arun-a\0b", "c"];
+    const joined = (ids: string[]) => ids.map((id) => interactionKey("run-a", id)).join("");
+    expect(joined(left)).toBe(joined(right));
+    expect(digest(left)).not.toBe(digest(right));
     const prefix = "question-" + "q".repeat(4096);
     f.store.transaction(() => {
       f.store.prepare("DELETE FROM interaction").run();

@@ -25,7 +25,7 @@ async function* chunks(...values: string[]): AsyncIterable<Uint8Array> {
 }
 
 describe("ResourceStore", () => {
-  it("streams, fsyncs, finalizes, resolves by immutable id and deduplicates blobs", async () => {
+  it("streams, finalizes, resolves by immutable id and deduplicates blobs", async () => {
     const store = new ResourceStore(reapMk(join(tmpdir(), "claudexor-resources-")));
     const bytes = Buffer.from("generic sentinel");
     const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
@@ -68,7 +68,7 @@ describe("ResourceStore", () => {
     expect(store.finalize(second.uploadId, undefined, "finalize-second").deduplicated).toBe(true);
   });
 
-  it("reports progress and cancels without producing a resource", async () => {
+  it("reports an empty open upload and refuses to finalize it after cancellation", async () => {
     const store = new ResourceStore(reapMk(join(tmpdir(), "claudexor-resource-cancel-")));
     const upload = store.create(
       { kind: "image", mime: "image/png", name: "x.png", sizeBytes: 4 },

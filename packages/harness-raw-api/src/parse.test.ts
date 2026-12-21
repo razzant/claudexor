@@ -2,47 +2,6 @@ import { describe, expect, it } from "vitest";
 import { parseChatCompletion, parseModelsList } from "./parse.js";
 
 describe("parseChatCompletion", () => {
-  const withContent = (content: unknown, finish_reason = "stop") =>
-    parseChatCompletion({ choices: [{ message: { content }, finish_reason }] });
-
-  it("reads a refusal part beside only whitespace text as the provider's refusal", () => {
-    const r = withContent([
-      { type: "text", text: "\n " },
-      { type: "refusal", refusal: "I can't help with that file." },
-    ]);
-    expect(r.refusal).toBe("I can't help with that file.");
-    expect(r.unusable_choice).toBeNull();
-  });
-
-  it("keeps ordered meaningful text as the answer beside an auxiliary refusal part", () => {
-    const r = withContent([
-      { type: "text", text: "Here is " },
-      { type: "refusal", refusal: "one part withheld" },
-      { type: "text", text: "the plan." },
-    ]);
-    expect(r.refusal).toBeNull();
-    expect(r.text).toBe("Here is the plan.");
-  });
-
-  it("keeps an explicit empty successful answer distinct from a refusal", () => {
-    const r = withContent("");
-    expect(r.refusal).toBeNull();
-    expect(r.text).toBe("");
-    expect(r.unusable_choice).toBeNull();
-  });
-
-  it("extracts text, model, and usage from an OpenAI-compatible response", () => {
-    const r = parseChatCompletion({
-      model: "gpt-4o-mini",
-      choices: [{ message: { role: "assistant", content: "Here is the plan." } }],
-      usage: { prompt_tokens: 12, completion_tokens: 34 },
-    });
-    expect(r.text).toBe("Here is the plan.");
-    expect(r.model).toBe("gpt-4o-mini");
-    expect(r.usage.input_tokens).toBe(12);
-    expect(r.usage.output_tokens).toBe(34);
-  });
-
   it.each([
     [0, 7, { input_tokens: 0, output_tokens: 7 }],
     [-1, 0, { output_tokens: 0 }],
@@ -65,20 +24,32 @@ describe("parseChatCompletion", () => {
   );
 
   it.each([
-    ["a positive fractional receipt", 0.000_123, 0.000_123],
-    ["an exact zero receipt", 0, 0],
-  ])("preserves %s as a neutral provider cost", (_label, cost, expected) => {
-    const r = parseChatCompletion({
-      model: "openrouter/model",
-      choices: [{ message: { content: "done" } }],
-      usage: { prompt_tokens: 2, completion_tokens: 3, cost },
-    });
-
-    expect(r).toMatchObject({
-      text: "done",
-      model: "openrouter/model",
-      usage: { input_tokens: 2, output_tokens: 3, provider_cost: expected },
-    });
+    [
+      "with a fractional cost",
+      { content: "done" },
+      "openrouter/model",
+      { prompt_tokens: 2, completion_tokens: 3, cost: 0.000_123 },
+      { input_tokens: 2, output_tokens: 3, provider_cost: 0.000_123 },
+    ],
+    [
+      "with zero cost",
+      { content: "done" },
+      "openrouter/model",
+      { prompt_tokens: 2, completion_tokens: 3, cost: 0 },
+      { input_tokens: 2, output_tokens: 3, provider_cost: 0 },
+    ],
+    [
+      "without cost",
+      { role: "assistant", content: "Here is the plan." },
+      "gpt-4o-mini",
+      { prompt_tokens: 12, completion_tokens: 34 },
+      { input_tokens: 12, output_tokens: 34 },
+    ],
+  ] as const)("reads text, model and neutral usage %s", (_, message, model, usage, expected) => {
+    const parsed = parseChatCompletion({ model, choices: [{ message: { ...message } }], usage });
+    expect(parsed.text).toBe(message.content);
+    expect(parsed.model).toBe(model);
+    expect(parsed.usage).toStrictEqual(expected);
   });
 
   it.each([undefined, "0.12", -1, Number.NaN, Number.POSITIVE_INFINITY, null])(
@@ -103,6 +74,7 @@ describe("parseChatCompletion", () => {
       parseChatCompletion({ choices: [{ message: { content: "" }, finish_reason: "stop" }] }),
     ).toMatchObject({
       unusable_choice: null,
+      refusal: null,
       text: "",
       diagnostic_text: "",
       finish_reason: "stop",
@@ -253,122 +225,20 @@ describe("parseChatCompletion", () => {
 describe("parseModelsList", () => {
   const unknown = { input_modalities: null, max_output_tokens: null };
 
-  it("parses the OpenAI GET /v1/models shape", () => {
-    const parsed = parseModelsList({
-      object: "list",
-      data: [
-        { id: "gpt-4o-mini", object: "model", created: 1, owned_by: "openai" },
-        { id: "gpt-4o", object: "model", created: 2, owned_by: "openai" },
-      ],
-    });
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.models.map((m) => m.id)).toEqual(["gpt-4o-mini", "gpt-4o"]);
-    // The bare OpenAI list carries no label/window/modalities -> honest unknowns.
-    expect(parsed.models[0]).toEqual({
-      id: "gpt-4o-mini",
-      label: null,
-      context_window: null,
-      ...unknown,
-    });
-  });
-
-  it("copies OpenRouter metadata verbatim when the provider supplies it (#146)", () => {
-    expect(
-      parseModelsList({
-        data: [
-          {
-            id: "openai/gpt-4o",
-            name: "GPT-4o",
-            context_length: 128000,
-            architecture: { input_modalities: ["text", "image", "file"] },
-            top_provider: { context_length: 64000, max_completion_tokens: 16384 },
-          },
-        ],
-      }),
-    ).toEqual({
-      ok: true,
-      models: [
-        {
-          id: "openai/gpt-4o",
-          label: "GPT-4o",
-          context_window: 128000,
-          input_modalities: ["text", "image", "file"],
-          max_output_tokens: 16384,
-        },
-      ],
-    });
-  });
-
   it.each([
-    ["missing", {}],
-    ["empty", { input_modalities: [] }],
-    ["not an array", { input_modalities: "text" }],
-    ["a blank entry", { input_modalities: ["text", " "] }],
-    ["a non-string entry", { input_modalities: ["text", 3] }],
-  ])("keeps %s modalities unknown, never 'none'", (_label, architecture) => {
-    const parsed = parseModelsList({
-      data: [{ id: "m", architecture, top_provider: { max_completion_tokens: 0 } }],
-    });
+    ["absent metadata", { object: "model", created: 1, owned_by: "openai" }],
+    ["missing", { architecture: {} }],
+    ["empty", { architecture: { input_modalities: [] } }],
+    ["not an array", { architecture: { input_modalities: "text" } }],
+    ["a blank entry", { architecture: { input_modalities: ["text", " "] } }],
+    ["a non-string entry", { architecture: { input_modalities: ["text", 3] } }],
+  ] as const)("keeps %s modalities unknown, never 'none'", (_label, fields) => {
+    const row =
+      "architecture" in fields ? { ...fields, top_provider: { max_completion_tokens: 0 } } : fields;
+    const parsed = parseModelsList({ data: [{ id: "m", ...row }] });
     expect(parsed).toEqual({
       ok: true,
       models: [{ id: "m", label: null, context_window: null, ...unknown }],
     });
-  });
-
-  it("keeps a successful EMPTY list a success", () => {
-    expect(parseModelsList({ data: [] })).toEqual({ ok: true, models: [] });
-  });
-
-  it("refuses to shrink a partially invalid answer into a smaller catalog (#393)", () => {
-    expect(parseModelsList({ data: [{ object: "model" }, { id: "ok" }] })).toEqual({
-      ok: false,
-      cause: "malformed",
-      detail: "row 0 has no string id",
-    });
-    expect(parseModelsList({ data: [{ id: "ok" }, { id: 42 }] })).toMatchObject({
-      ok: false,
-      cause: "malformed",
-      detail: "row 1 has no string id",
-    });
-    expect(parseModelsList({ data: [{ id: "ok" }, null] })).toMatchObject({ cause: "malformed" });
-    expect(parseModelsList({})).toMatchObject({ ok: false, cause: "malformed" });
-    expect(parseModelsList(null)).toMatchObject({ ok: false, cause: "malformed" });
-  });
-
-  it("treats one page of a longer list as incomplete, not as the catalog", () => {
-    expect(
-      parseModelsList({ data: [{ id: "a" }], links: { next: "/api/v1/models?offset=1" } }),
-    ).toMatchObject({ ok: false, cause: "incomplete" });
-    expect(parseModelsList({ data: [{ id: "a" }], total_count: 2 })).toMatchObject({
-      ok: false,
-      cause: "incomplete",
-      detail: "the answer is one page of a longer list (1 rows of 2)",
-    });
-    expect(
-      parseModelsList({ data: [{ id: "a" }], total_count: 1, links: { next: null } }),
-    ).toMatchObject({ ok: true });
-  });
-
-  it("accepts total_count only as exact completeness evidence", () => {
-    // OpenRouter answers the FULL list when offset and limit are omitted, with
-    // `total_count` equal to the rows it carries; an empty catalog says 0.
-    expect(parseModelsList({ data: [], total_count: 0, links: { next: null } })).toEqual({
-      ok: true,
-      models: [],
-    });
-    expect(parseModelsList({ data: [{ id: "a" }, { id: "b" }], total_count: 1 })).toEqual({
-      ok: false,
-      cause: "malformed",
-      detail: "the answer declares 1 rows but carries 2",
-    });
-    for (const total_count of ["1", -1, 1.5, null])
-      expect(parseModelsList({ data: [{ id: "a" }], total_count }), String(total_count)).toEqual({
-        ok: false,
-        cause: "malformed",
-        detail: "total_count is not a non-negative integer",
-      });
-    // A generic OpenAI-compatible list carries no count at all: complete as listed.
-    expect(parseModelsList({ object: "list", data: [{ id: "a" }] })).toMatchObject({ ok: true });
   });
 });

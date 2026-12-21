@@ -135,7 +135,10 @@ it("walks every page through the head its first page captured, then tails from a
     return page([], req.after!, "h3");
   });
   const stream = frames(await connect());
-  await vi.waitFor(() => expect(stream.ids()).toHaveLength(5));
+  await vi.waitFor(() => {
+    expect(stream.ids()).toHaveLength(5);
+    expect(requests.length).toBeGreaterThanOrEqual(5);
+  });
   expect(stream.ids()).toEqual(["id: c1", "id: c2", "id: c3", "id: c4", "id: c5"]);
   expect(requests.slice(0, 5)).toEqual([
     { after: undefined },
@@ -230,22 +233,11 @@ it("stops when the client leaves before headers, during a page read, or while th
   expect(fullReads).toBe(atDisconnect);
 });
 
-it("refuses a cursor before headers and closes the stream when a later page is refused", async () => {
-  const refused = await serve(async () => {
-    throw Object.assign(new Error("journal cursor is stale epoch; resnapshot is required"), {
-      status: 409,
-      code: "journal_cursor_invalid",
-    });
-  });
-  const answer = await refused.connect({ "Last-Event-ID": "stale" });
-  expect(answer.statusCode).toBe(409);
-  expect(answer.headers["content-type"]).toContain("application/problem+json");
-  answer.resume();
-
-  let calls = 0;
-  const replaced = await serve(async () => {
-    calls += 1;
-    if (calls === 1) return page([event(1)], "c1", "c1");
+it("closes a refused journal tail after the first page and rejects legacy arrays", async () => {
+  const requests: JournalEventPageRequest[] = [];
+  const replaced = await serve(async (_partition, request) => {
+    requests.push(request);
+    if (requests.length === 1) return page([event(1)], "c1", "c1");
     throw Object.assign(new Error("journal cursor is stale epoch; resnapshot is required"), {
       status: 409,
       code: "journal_cursor_invalid",
@@ -257,6 +249,7 @@ it("refuses a cursor before headers and closes the stream when a later page is r
   live.on("error", () => {});
   await stream.done;
   expect(stream.ids()).toEqual(["id: c1"]);
+  expect(requests).toEqual([{ after: undefined }, { after: "c1", through: undefined }]);
   expect(stream.received.some((frame) => frame.startsWith("event: end"))).toBe(false);
   await vi.waitFor(() => expect(replaced.sseClients.size).toBe(0));
 

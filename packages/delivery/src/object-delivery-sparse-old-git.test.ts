@@ -166,6 +166,14 @@ describe("a sparse checkout whose Git has no sparse-checkout check-rules", () =>
     const f = await fixture(true);
     process.env["CX_OLD_GIT"] = "1";
     expect(await snapshotTree(f.repo)).toBe(git(f.repo, "rev-parse", "HEAD"));
+    expect(timesAsked()).toBeGreaterThan(0);
+
+    // The user's status misses this deletion. Falling back to HEAD would restore it.
+    git(f.repo, "update-index", "--skip-worktree", "near/n.txt");
+    rmSync(join(f.repo, "near/n.txt"));
+    expect(git(f.repo, "status", "--porcelain")).toBe("");
+    const snapshot = await snapshotTree(f.repo);
+    expect(git(f.repo, "ls-tree", "-r", "--name-only", snapshot)).toBe("far/x.txt");
   });
 });
 
@@ -179,6 +187,7 @@ describe("a checkout that is not sparse (the control)", () => {
     });
     const applied = await f.apply();
     expect(applied).toMatchObject({ applied: true });
+    expect(read(f.repo, "near/n.txt")).toBe("n delivered\n");
     const anchor = await createPairRevertAnchor(f.repo, applied.deliveryPair!, f.repo);
     expect(await revertInPlaceFromAnchor(f.repo, anchor, f.repo)).toMatchObject({
       reverted: true,

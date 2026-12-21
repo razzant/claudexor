@@ -46,110 +46,74 @@ describe("built-in raw-api registry cost wiring", () => {
     process.env = { ...ORIGINAL_ENV };
   });
 
-  it("declares the provider's account-charge receipt as exact USD", async () => {
-    const fetchMock = vi.fn(
-      async (_input: string | URL | Request, _init?: RequestInit) =>
-        new Response(
-          JSON.stringify({
-            model: "openrouter/model",
-            choices: [{ message: { content: "done" }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 2, completion_tokens: 3, cost: 0.125 },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const adapter = buildRegistry({ includeFakes: false }).get("openrouter");
-    expect(adapter).toBeDefined();
-
-    const events = await collect(
-      adapter!.run(
-        HarnessRunSpec.parse({
-          session_id: "registry-openrouter-cost",
-          intent: "explain",
-          model_hint: "vendor/chosen",
-          prompt: "x",
-          cwd: process.cwd(),
-          access: "readonly",
-          external_context_policy: "auto",
-          tool_permission_policy: { web: "auto", allow: [], deny: [] },
-        }),
-      ),
-    );
-    const rawUsageEvent = events.find((event) => event.type === "usage");
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://unit.test/openrouter/v1/chat/completions");
-    expect(rawUsageEvent).toStrictEqual({
-      type: "usage",
-      session_id: "registry-openrouter-cost",
-      ts: expect.any(String),
+  it.each([
+    {
+      harness: "openrouter",
+      session: "registry-openrouter-cost",
+      observed: "openrouter/model",
+      response: { prompt_tokens: 2, completion_tokens: 3, cost: 0.125 },
       usage: { input_tokens: 2, output_tokens: 3, cost_usd: 0.125 },
-      observed_model: "openrouter/model",
-    });
-    expect(rawUsageEvent?.usage).not.toHaveProperty("provider_cost");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
+    },
+    {
+      harness: "raw-api",
+      session: "registry-generic-cost",
+      observed: "compatible/model",
+      response: { prompt_tokens: 5, completion_tokens: 8, cost: 0.5 },
+      usage: { input_tokens: 5, output_tokens: 8 },
+    },
+  ])(
+    "credits only declared USD charges on $harness",
+    async ({ harness, session, observed, response, usage }) => {
+      const fetchMock = vi.fn(
+        async (_input: string | URL | Request, _init?: RequestInit) =>
+          new Response(
+            JSON.stringify({
+              model: observed,
+              choices: [{ message: { content: "done" }, finish_reason: "stop" }],
+              usage: response,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const adapter = buildRegistry({ includeFakes: false }).get(harness);
+      expect(adapter).toBeDefined();
 
-    const usageEvent = HarnessEvent.parse(rawUsageEvent);
-    expect(usageEvent).toMatchObject({
-      usage: { input_tokens: 2, output_tokens: 3, cost_usd: 0.125 },
-      observed_model: "openrouter/model",
-    });
-    expect(usageEvent?.usage).not.toHaveProperty("estimated");
-  });
-
-  it("keeps the default raw-api instance untrusted for the same provider extension", async () => {
-    const fetchMock = vi.fn(
-      async (_input: string | URL | Request, _init?: RequestInit) =>
-        new Response(
-          JSON.stringify({
-            model: "compatible/model",
-            choices: [{ message: { content: "done" }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 5, completion_tokens: 8, cost: 0.5 },
+      const events = await collect(
+        adapter!.run(
+          HarnessRunSpec.parse({
+            session_id: session,
+            intent: "explain",
+            model_hint: "vendor/chosen",
+            prompt: "x",
+            cwd: process.cwd(),
+            access: "readonly",
+            external_context_policy: "auto",
+            tool_permission_policy: { web: "auto", allow: [], deny: [] },
           }),
-          { status: 200, headers: { "content-type": "application/json" } },
         ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const adapter = buildRegistry({ includeFakes: false }).get("raw-api");
-    expect(adapter).toBeDefined();
+      );
+      const rawUsageEvent = events.find((event) => event.type === "usage");
 
-    const events = await collect(
-      adapter!.run(
-        HarnessRunSpec.parse({
-          session_id: "registry-generic-cost",
-          intent: "explain",
-          model_hint: "vendor/chosen",
-          prompt: "x",
-          cwd: process.cwd(),
-          access: "readonly",
-          external_context_policy: "auto",
-          tool_permission_policy: { web: "auto", allow: [], deny: [] },
-        }),
-      ),
-    );
-    const rawUsageEvent = events.find((event) => event.type === "usage");
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://unit.test/raw-api/v1/chat/completions");
-    expect(rawUsageEvent).toStrictEqual({
-      type: "usage",
-      session_id: "registry-generic-cost",
-      ts: expect.any(String),
-      usage: { input_tokens: 5, output_tokens: 8 },
-      observed_model: "compatible/model",
-    });
-    expect(rawUsageEvent?.usage).not.toHaveProperty("cost_usd");
-    expect(rawUsageEvent?.usage).not.toHaveProperty("provider_cost");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-
-    const usageEvent = HarnessEvent.parse(rawUsageEvent);
-    expect(usageEvent).toMatchObject({
-      usage: { input_tokens: 5, output_tokens: 8 },
-      observed_model: "compatible/model",
-    });
-    expect(usageEvent.usage).not.toHaveProperty("cost_usd");
-  });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(`https://unit.test/${harness}/v1/chat/completions`);
+      expect(rawUsageEvent).toStrictEqual({
+        type: "usage",
+        session_id: session,
+        ts: expect.any(String),
+        usage,
+        observed_model: observed,
+      });
+      expect(rawUsageEvent?.usage).not.toHaveProperty("provider_cost");
+      expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
+      const parsed = HarnessEvent.parse(rawUsageEvent);
+      expect(parsed).toMatchObject({ usage, observed_model: observed });
+      if (harness === "raw-api") {
+        expect(rawUsageEvent?.usage).not.toHaveProperty("cost_usd");
+        expect(parsed.usage).not.toHaveProperty("cost_usd");
+      } else expect(parsed.usage).not.toHaveProperty("estimated");
+    },
+  );
 });
 
 describe("native media admission on the built-in registry", () => {

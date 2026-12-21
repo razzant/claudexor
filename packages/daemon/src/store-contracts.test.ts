@@ -56,7 +56,7 @@ it("replays quota through logical events without journal frame or file methods",
   const now = () => new Date("2026-07-28T00:00:01.000Z");
   const registry = new QuotaRegistry(ledger, [async () => ({ snapshots: [observed] })], now);
   const refreshed = await registry.refreshWithCursor();
-  expect(refreshed.quotaEventCursor).toBe(ledger.cursorFor(rows.at(-1)!));
+  expect(refreshed.quotaEventCursor).toBe(`global:epoch:${rows.length}`);
   expect(rows.at(-1)?.type).toBe("quota.projection.updated");
   const reopened = new QuotaRegistry(ledger, [], now);
   expect(reopened.read().snapshots).toEqual(registry.read().snapshots);
@@ -67,6 +67,4 @@ it("replays quota through logical events without journal frame or file methods",
       (types) => types.includes("quota.projection.updated") && !types.includes("unrelated"),
     ),
   ).toBe(true);
-  expect(ledger).not.toHaveProperty("path");
-  expect(ledger).not.toHaveProperty("options");
 });

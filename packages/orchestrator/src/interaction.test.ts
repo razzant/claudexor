@@ -275,13 +275,20 @@ describe("interactionChannelFor finite-or-disabled policy", () => {
     ).toMatchObject({ interaction_id: "int-1", reason: "run_cancelled", answer_count: 1 });
   });
 
-  it("keeps the finite policy and emits one benign automatic timeout", async () => {
+  it("registers before announcing a finite wait and discards a late answer after expiry", async () => {
     vi.useFakeTimers();
     const events: CapturedEvent[] = [];
+    let answer!: (result: InteractionHandlerResult) => void;
+    let announcedAtRegistration: number | undefined;
     const channel = interactionChannelFor(
       {
         interactionTimeoutMs: 50,
-        onInteraction: () => new Promise(() => undefined),
+        onInteraction: () => {
+          announcedAtRegistration = events.length;
+          return new Promise<InteractionHandlerResult>((resolve) => {
+            answer = resolve;
+          });
+        },
       },
       eventLog(events) as never,
       "run-2",
@@ -291,40 +298,51 @@ describe("interactionChannelFor finite-or-disabled policy", () => {
       true,
       900_000,
     );
-    const pending = channel!.request(request() as never);
+    const pending = channel!.request({
+      ...request(),
+      delivery: "blocking",
+      questions: [
+        { id: "q1", question: "Answer me?", header: null, options: [], multi_select: false },
+      ],
+    });
+    expect(announcedAtRegistration).toBe(0);
+    expect(events.map((e) => e.type)).toEqual(["interaction.requested"]);
     await vi.advanceTimersByTimeAsync(50);
     await expect(pending).resolves.toBeNull();
     const requested = events.find((event) => event.type === "interaction.requested");
     expect(typeof requested?.payload["timeout_at"]).toBe("string");
     expect(events.filter((event) => event.type === "interaction.timeout")).toHaveLength(1);
+    answer({
+      interaction_id: "int-1",
+      answers: [{ question_id: "q1", selected_labels: [], free_text: "too late" }],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events.map((e) => e.type)).toEqual([
+      "interaction.requested",
+      "interaction.timeout",
+      "interaction.answer_discarded",
+    ]);
+    expect(events.at(-1)?.payload).toMatchObject({
+      interaction_id: "int-1",
+      reason: "timed_out",
+      answer_count: 1,
+    });
   });
 
-  it("releases a disabled wait when its live answer owner terminates", async () => {
+  it.each([
+    [null, null, 0],
+    [50, "timeout", 1],
+    [1, "run_terminal", 0],
+    [null, "timeout", 0],
+  ] as const)("settles a %s ms wait released with %s", async (timeout, reason, count) => {
+    // Only a daemon timeout under a finite policy can expire a wait here:
+    // the local clock never advances, even in the 1 ms case.
+    vi.useFakeTimers();
     const events: CapturedEvent[] = [];
     const channel = interactionChannelFor(
       {
-        interactionTimeoutMs: null,
-        onInteraction: async () => null,
-      },
-      eventLog(events) as never,
-      "run-3",
-      "task-3",
-      "a01",
-      "claude",
-      true,
-      900_000,
-    );
-    await expect(channel!.request(request() as never)).resolves.toBeNull();
-    expect(channel!.pendingCount!()).toBe(0);
-    expect(events.some((event) => event.type === "interaction.timeout")).toBe(false);
-  });
-
-  it("preserves a daemon-owned timeout disposition and emits exactly one timeout", async () => {
-    const events: CapturedEvent[] = [];
-    const channel = interactionChannelFor(
-      {
-        interactionTimeoutMs: 50,
-        onInteraction: async () => ({ kind: "released", reason: "timeout" }),
+        interactionTimeoutMs: timeout,
+        onInteraction: async () => (reason === null ? null : { kind: "released", reason }),
       },
       eventLog(events) as never,
       "run-daemon-timeout",
@@ -336,50 +354,8 @@ describe("interactionChannelFor finite-or-disabled policy", () => {
     );
 
     await expect(channel!.request(request() as never)).resolves.toBeNull();
-    expect(events.filter((event) => event.type === "interaction.timeout")).toHaveLength(1);
-  });
-
-  it("does not relabel a daemon terminal release as a timeout", async () => {
-    // This is an ordering assertion, not a scheduler-speed benchmark. A real
-    // 1 ms wall-clock timer races the immediate handler under loaded Node 20 CI.
-    vi.useFakeTimers();
-    const events: CapturedEvent[] = [];
-    const channel = interactionChannelFor(
-      {
-        interactionTimeoutMs: 1,
-        onInteraction: async () => ({ kind: "released", reason: "run_terminal" }),
-      },
-      eventLog(events) as never,
-      "run-terminal-release",
-      "task-terminal-release",
-      "a01",
-      "claude",
-      true,
-      900_000,
-    );
-
-    await expect(channel!.request(request() as never)).resolves.toBeNull();
-    expect(events.some((event) => event.type === "interaction.timeout")).toBe(false);
-  });
-
-  it("does not let a tagged release invent expiry under a disabled policy", async () => {
-    const events: CapturedEvent[] = [];
-    const channel = interactionChannelFor(
-      {
-        interactionTimeoutMs: null,
-        onInteraction: async () => ({ kind: "released", reason: "timeout" }),
-      },
-      eventLog(events) as never,
-      "run-disabled-release",
-      "task-disabled-release",
-      "a01",
-      "claude",
-      true,
-      900_000,
-    );
-
-    await expect(channel!.request(request() as never)).resolves.toBeNull();
-    expect(events.some((event) => event.type === "interaction.timeout")).toBe(false);
+    expect(channel!.pendingCount!()).toBe(0);
+    expect(events.filter((e) => e.type === "interaction.timeout")).toHaveLength(count);
   });
 
   it("chunks a finite timeout above Node's single-timer ceiling", async () => {
@@ -547,16 +523,6 @@ describe("interactionChannelFor delivery", () => {
     ]);
   });
 
-  it("states blocking delivery when a caller omits it", async () => {
-    const events: CapturedEvent[] = [];
-    const channel = channelWith(events, async () => null);
-    const { delivery: _omitted, ...legacy } = { ...request(), delivery: undefined };
-    await expect(channel.request(legacy as never)).resolves.toBeNull();
-    expect(
-      events.find((event) => event.type === "interaction.requested")?.payload["delivery"],
-    ).toBe("blocking");
-  });
-
   it("expires an async question without answering it and says which kind expired", async () => {
     vi.useFakeTimers();
     const events: CapturedEvent[] = [];
@@ -604,6 +570,7 @@ describe("interactionChannelFor answer-surface failure (#622 class)", () => {
       throw cause;
     });
     const before = channel.suspensionVersion!();
+    expect(before).toBe(0);
     const outcome = channel.request(request() as never).then(
       () => "resolved",
       (error: unknown) => error,
@@ -611,6 +578,7 @@ describe("interactionChannelFor answer-surface failure (#622 class)", () => {
     const error = await outcome;
     expect(error).toBeInstanceOf(InteractionChannelError);
     expect(error).toMatchObject({
+      name: "InteractionChannelError",
       code: "answer_channel_failed",
       message: "interaction store unavailable",
       cause,
@@ -623,6 +591,7 @@ describe("interactionChannelFor answer-surface failure (#622 class)", () => {
 
   it("rejects after an announced question whose surface later fails, with every wait cleaned up", async () => {
     vi.useFakeTimers();
+    const timers = vi.getTimerCount();
     const events: CapturedEvent[] = [];
     const run = new AbortController();
     const requestAbort = new AbortController();
@@ -643,6 +612,7 @@ describe("interactionChannelFor answer-surface failure (#622 class)", () => {
     // The wait, and its listener on the run, begins once the announcement landed.
     await vi.advanceTimersByTimeAsync(0);
     expect(getEventListeners(run.signal, "abort")).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(timers + 1);
     fail("bridge lost");
     const error = await outcome;
     expect(error).toBeInstanceOf(InteractionChannelError);
@@ -651,43 +621,9 @@ describe("interactionChannelFor answer-surface failure (#622 class)", () => {
     expect(getEventListeners(run.signal, "abort")).toHaveLength(0);
     expect(getEventListeners(requestAbort.signal, "abort")).toHaveLength(0);
     // The expiry timer is gone too: no timeout ever follows the failure.
+    expect(vi.getTimerCount()).toBe(timers);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(events.map((event) => event.type)).toEqual(["interaction.requested"]);
-  });
-
-  it("withdraws what the surface registered when the journal refuses the announcement, failing with the journal's own error", async () => {
-    const appendFailure = new Error("journal append failed");
-    const requestAbort = new AbortController();
-    let surfaceSignal: AbortSignal | undefined;
-    const channel = interactionChannelFor(
-      {
-        interactionTimeoutMs: 60_000,
-        onInteraction: (ctx) => {
-          surfaceSignal = ctx.signal;
-          return new Promise(() => undefined);
-        },
-      },
-      {
-        // The journal refuses the announcement when its line lands.
-        emitLanded: () => Promise.reject(appendFailure),
-      } as never,
-      "run-failure",
-      "task-failure",
-      "a01",
-      "codex",
-      true,
-    )!;
-    const before = channel.suspensionVersion!();
-    await expect(channel.request(request() as never, requestAbort.signal)).rejects.toBe(
-      appendFailure,
-    );
-    // The registration is released through the request signal the surface
-    // was handed; the asking harness's own signal is neither aborted nor held.
-    expect(surfaceSignal?.aborted).toBe(true);
-    expect(requestAbort.signal.aborted).toBe(false);
-    expect(getEventListeners(requestAbort.signal, "abort")).toHaveLength(0);
-    expect(channel.pendingCount!()).toBe(0);
-    expect(channel.suspensionVersion!()).toBe(before + 2);
   });
 
   it("leaves an answered, expired or cancelled question's registration to its own owner", async () => {
@@ -824,10 +760,13 @@ describe("interactionChannelFor answer-surface failure (#622 class)", () => {
       "claude",
       true,
     )!;
-    await channel.request(request() as never);
-    await channel.request({ ...request(), delivery: "async" } as never);
+    await expect(channel.request(request() as never)).resolves.toBeNull();
+    await expect(channel.request({ ...request(), delivery: "async" } as never)).resolves.toBeNull();
     expect(seen).toEqual(["blocking", "async"]);
-    expect(events.map((event) => event.payload["delivery"])).toEqual(["blocking", "async"]);
+    expect(events).toMatchObject([
+      { type: "interaction.requested", payload: { delivery: "blocking" } },
+      { type: "interaction.requested", payload: { delivery: "async" } },
+    ]);
   });
 });
 
@@ -860,13 +799,13 @@ describe("interactionChannelFor on a run's queued log", () => {
         undefined,
         { queued: true },
       );
-      let surfaceSignal: AbortSignal | undefined;
+      const signals: Array<AbortSignal | undefined> = [];
       const channel = interactionChannelFor(
         {
           interactionTimeoutMs: 60_000,
           onInteraction: (ctx) => {
             order.push("registered");
-            surfaceSignal = ctx.signal;
+            signals.push(ctx.signal);
             // An immediate answer: the request still waits for its announcement.
             return refuse ? new Promise(() => undefined) : Promise.resolve(ANSWERS);
           },
@@ -886,14 +825,20 @@ describe("interactionChannelFor on a run's queued log", () => {
       await orderedAppender.settled(join(root, "events.jsonl"));
 
       refuse = true;
-      order.length = 0;
-      const before = channel.suspensionVersion!();
-      await expect(channel.request(request() as never)).rejects.toBe(refusal);
-      // Registered, refused at landing, and withdrawn through the surface's signal.
-      expect(order).toEqual(["registered", "persist:interaction.requested"]);
-      expect(surfaceSignal?.aborted).toBe(true);
-      expect(channel.pendingCount!()).toBe(0);
-      expect(channel.suspensionVersion!()).toBe(before + 2);
+      for (const caller of [undefined, new AbortController()]) {
+        signals.length = 0;
+        order.length = 0;
+        const before = channel.suspensionVersion!();
+        await expect(channel.request(request() as never, caller?.signal)).rejects.toBe(refusal);
+        expect(order).toEqual(["registered", "persist:interaction.requested"]);
+        expect(signals[0]?.aborted).toBe(true);
+        if (caller) {
+          expect(caller.signal.aborted).toBe(false);
+          expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+        }
+        expect(channel.pendingCount!()).toBe(0);
+        expect(channel.suspensionVersion!()).toBe(before + 2);
+      }
       // The refusal was the request's alone: the log goes on and terminalizes.
       expect(() => log.emit("output.ready", { kind: "summary" })).not.toThrow();
       await expect(log.emitTerminal("run.completed", {})).resolves.toMatchObject({
@@ -906,6 +851,7 @@ describe("interactionChannelFor on a run's queued log", () => {
       expect(types).toEqual([
         "interaction.requested",
         "interaction.answered",
+        "interaction.requested",
         "interaction.requested",
         "output.ready",
         "run.completed",

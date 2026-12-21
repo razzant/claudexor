@@ -8,6 +8,7 @@ export { assertCouncilWidth } from "./council.js";
 export { retryProcessingIntent } from "./retry-processing-intent.js";
 export {
   effectiveAuthPreference,
+  pinnedVerificationSuffix,
   probeCredentialProfileStatus,
   profileStatusAdmits,
   vendorVerifiedProfileStatus,

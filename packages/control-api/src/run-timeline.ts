@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { preparationStopSummary } from "@claudexor/workspace";
 import {
+  CLAUDE_NATIVE_RESUME_OPEN,
+  CLAUDE_NATIVE_WRITER_REAPED,
   ControlTimelineEvent,
   type ControlEvidenceIntegrity,
   ControlWebEvidence,
@@ -293,11 +295,18 @@ export function addTimelineEvent(
   ev: Record<string, unknown>,
   size = 0,
 ): void {
-  if (
-    String(ev["type"] ?? "event") === "harness.event" &&
-    eventPayload(eventPayload(ev))["buffered"] === true
-  )
-    return;
+  if (String(ev["type"] ?? "event") === "harness.event") {
+    const frame = eventPayload(ev);
+    const nested = eventPayload(frame);
+    if (
+      nested["buffered"] === true ||
+      (frame["harness_id"] === "claude" &&
+        frame["type"] === "status" &&
+        (nested["code"] === CLAUDE_NATIVE_RESUME_OPEN ||
+          nested["code"] === CLAUDE_NATIVE_WRITER_REAPED))
+    )
+      return;
+  }
   window.eligible++;
   if (window.rows.length < TIMELINE_EVENTS_MAX) {
     window.rows.push(ev);

@@ -10,9 +10,12 @@ import Testing
         let factory = try await manager.factory(for: RemoteConnection(sshAlias: "example"))
         #expect(factory.controlPath.hasPrefix("/tmp/cx-\(getuid())-"))
         #expect(factory.controlPath.utf8.count <= 103)
+        let root = URL(fileURLWithPath: factory.controlPath).deletingLastPathComponent().path
+        let attributes = try? FileManager.default.attributesOfItem(atPath: root)
+        #expect(attributes?[.type] as? FileAttributeType == .typeDirectory)
+        #expect(attributes?[.posixPermissions] as? Int == 0o700)
         await manager.shutdown()
-        #expect(!FileManager.default.fileExists(
-            atPath: URL(fileURLWithPath: factory.controlPath).deletingLastPathComponent().path))
+        #expect(!FileManager.default.fileExists(atPath: root))
     }
 
     @Test func refusesASymlinkedControlSocketRoot() async throws {
@@ -35,21 +38,33 @@ import Testing
 
     @Test func cancellingAProcessTaskTerminatesTheChildPromptly() async throws {
         let manager = SSHConnectionManager()
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let script = """
+            trap 'echo terminated > "$1"; exit 0' TERM
+            echo ready > "$1"
+            i=0
+            while [ "$i" -lt 25 ]; do sleep 1; i=$((i + 1)); done
+            """
         let invocation = SSHInvocation(
             executable: "/bin/sh",
-            arguments: ["-c", "trap 'exit 0' TERM; while :; do sleep 1; done"])
+            arguments: ["-c", script, "ssh-child", marker.path])
         let started = ContinuousClock.now
         let task = Task {
             try await manager.runForTesting(invocation)
         }
-        try await Task.sleep(for: .milliseconds(100))
+        func state() -> String? { try? String(contentsOf: marker, encoding: .utf8) }
+        while state() != "ready\n", ContinuousClock.now - started < .seconds(15) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(state() == "ready\n")
         task.cancel()
         do {
             _ = try await task.value
             Issue.record("cancelled SSH process unexpectedly succeeded")
         } catch is CancellationError {
-            // Not a speed SLA (#705): a loaded runner took 3.5 s. A lost cancellation would
-            // instead hang this test until the release step's own time limit.
+            #expect(state() == "terminated\n")
+            // A generous ceiling for a lost cancellation, not a speed SLA (#705).
             #expect(ContinuousClock.now - started < .seconds(20))
         }
         await manager.shutdown()

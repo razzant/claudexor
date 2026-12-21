@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   REOPENING_UNKNOWN_COOLDOWN_ID,
-  REOPENING_UNKNOWN_REFUSAL_CODE,
   type CredentialProfile,
   type QuotaConstraint,
   type QuotaSnapshot,
@@ -96,16 +95,13 @@ const policy: ProfilePolicy = {
 };
 
 describe("profileQuotaBlock (A4 cooldown reader)", () => {
-  it("a STALE snapshot with a live cooldown blocks, with typed evidence", () => {
+  it("a stale snapshot blocks only until its cooldown expires", () => {
     expect(profileQuotaBlock([cooldownSnapshot("a")], "cursor", "a", "local_session")).toEqual({
       blocked: true,
       constraint_id: "cooldown",
       resets_at: FUTURE,
       kind: "cooldown",
     });
-  });
-
-  it("an expired cooldown never blocks", () => {
     expect(
       profileQuotaBlock(
         [cooldownSnapshot("a", { cooldown_until: PAST })],
@@ -236,7 +232,7 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
       harness: "cursor",
       profileId: "a",
     }) as Error & { problem: { code: string; context: Record<string, unknown> }; code: string };
-    expect(error.problem.code).toBe(REOPENING_UNKNOWN_REFUSAL_CODE);
+    expect(error.problem.code).toBe("vendor_limit_rejected");
     expect(error.problem.context["resetsAt"]).toBeNull();
     expect(error.message).toContain("no reopening time named");
     expect(error.message).not.toContain("resets ");
@@ -335,19 +331,15 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
     expect(profileQuotaBlock([nativeDefault], "cursor", null, "local_session")).not.toBeNull();
   });
 
-  it("a Gemini-scoped cooldown never cools the grok lane on the same account", () => {
-    const scoped = [cooldownSnapshot("a", { applies_to_models: ["Gemini 3.7 Flash High"] })];
-    expect(profileQuotaBlock(scoped, "cursor", "a", "local_session", "grok-4.6")).toBeNull();
-    expect(
-      profileQuotaBlock(scoped, "cursor", "a", "local_session", "Gemini 3.7 Flash High"),
-    ).not.toBeNull();
-  });
-
   it("fails OPEN when a display label cannot be proven to cover the routed slug", () => {
     // The init frame reports "Gemini 3.7 Flash High"; the router spends by
     // slug. Unprovable coverage must leave the subject spendable, never cool
     // every model on the account.
     const scoped = [cooldownSnapshot("a", { applies_to_models: ["Gemini 3.7 Flash High"] })];
+    expect(profileQuotaBlock(scoped, "cursor", "a", "local_session", "grok-4.6")).toBeNull();
+    expect(
+      profileQuotaBlock(scoped, "cursor", "a", "local_session", "Gemini 3.7 Flash High"),
+    ).not.toBeNull();
     expect(
       profileQuotaBlock(scoped, "cursor", "a", "local_session", "gemini-3.7-flash"),
     ).toBeNull();
@@ -409,7 +401,7 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
     ).toBeNull();
   });
 
-  it("inherits same-subject unspecified-model scope from raw primary snapshots without scanning unrelated profiles", () => {
+  it("inherits same-subject unspecified-model scope from raw primary snapshots without reading other profiles' constraints", () => {
     const primary = (
       profileId: string,
       route: "vendor_native" | "managed_api_key" = "vendor_native",
@@ -490,14 +482,15 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
     const crossRoute = [primary("a", "vendor_native"), reactive("a", "managed_api_key")];
     expect(profileQuotaBlock(crossRoute, "agy", "a", null, null)).toBeNull();
 
-    // Linear scan check across a 64-profile pool (128 snapshots): calling profileQuotaBlock
-    // for every profile must never touch unrelated profiles' constraints (O(N), not O(N^2)).
+    // Count reads of constraints, separately from filtering snapshot metadata.
     let constraintReads = 0;
+    const subjects = new Set<string | null | undefined>();
     const instrument = (snapshot: QuotaSnapshot): QuotaSnapshot => {
       const constraints = snapshot.constraints;
       return Object.defineProperty({ ...snapshot }, "constraints", {
         enumerable: true,
         get() {
+          subjects.add(snapshot.subject.subject_id);
           constraintReads += 1;
           return constraints;
         },
@@ -506,20 +499,18 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
     const pool = Array.from({ length: 64 }, (_, i) => `p-${i}`);
     const snapshots = pool.flatMap((id) => [instrument(primary(id)), instrument(reactive(id))]);
 
-    constraintReads = 0;
-    for (const id of pool) {
-      expect(
-        profileQuotaBlock(snapshots, "agy", id, "local_session", "gemini-4-carbon-high"),
-      ).toBeNull();
+    for (const model of ["gemini-4-carbon-high", null]) {
+      constraintReads = 0;
+      for (const id of pool) {
+        subjects.clear();
+        const block = profileQuotaBlock(snapshots, "agy", id, "local_session", model);
+        if (model === null) expect(block?.blocked).toBe(true);
+        else expect(block).toBeNull();
+        expect(subjects).toEqual(new Set([id]));
+      }
+      if (model === null) expect(constraintReads).toBeLessThanOrEqual(400);
+      else expect(constraintReads).toBe(128);
     }
-    expect(constraintReads).toBe(128);
-
-    constraintReads = 0;
-    for (const id of pool) {
-      expect(profileQuotaBlock(snapshots, "agy", id, "local_session", null)?.blocked).toBe(true);
-    }
-    // Each profile reads its own primary + reactive constraints (never the other 63 profiles).
-    expect(constraintReads).toBeLessThanOrEqual(400);
   });
 });
 
@@ -545,7 +536,7 @@ describe("A4 wiring: rotation and preflight see observed live blocks", () => {
   });
 
   it("a PINNED profile's live cooldown refuses TYPED for EVERY limit_action — a pin never rotates (D-U6 + A4)", async () => {
-    for (const limit_action of ["rotate", "fail", "auto"] as const) {
+    for (const limit_action of ["rotate", "fail", "ask", "auto"] as const) {
       const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
       await expect(
         resolveAccountForRun(
@@ -646,43 +637,21 @@ describe("credentialPoolExhausted reset fold (dead-subject exclusion)", () => {
   const resetsAt = (failure: Error): string | null =>
     (failure as Error & { resetsAt: string | null }).resetsAt;
 
-  it("a DEAD subject's own limit reset is excluded — the fold reflects only evidenced pool members", () => {
-    const failure = credentialPoolExhausted({
-      harnessId: "cursor",
-      profileId: "a",
-      reason: "vendor_limit_rejected",
-      candidates: [deadSubjectRow, memberRow("b", FUTURE)],
-      subjectLimit: { resets_at: SUBJECT_RESET },
-      subjectUnusable: { code: "auth_revoked" },
-    });
-    // The dead subject's EARLIER reset must not become the reopen promise.
-    expect(resetsAt(failure)).toBe(FUTURE);
-  });
-
-  it("a dead subject with NO evidenced members leaves the reset honestly unknown", () => {
-    const failure = credentialPoolExhausted({
-      harnessId: "cursor",
-      profileId: "a",
-      reason: "vendor_limit_rejected",
-      candidates: [deadSubjectRow],
-      subjectLimit: { resets_at: SUBJECT_RESET },
-      subjectUnusable: { code: "auth_revoked" },
-    });
-    expect(resetsAt(failure)).toBeNull();
-    expect(failure.message).toContain("observed unusable (auth_revoked)");
-  });
-
-  it("a LIVE subject's own limit still joins the fold (unchanged A5 contract)", () => {
-    const failure = credentialPoolExhausted({
-      harnessId: "cursor",
-      profileId: "a",
-      reason: "vendor_limit_rejected",
-      candidates: [memberRow("b", FUTURE)],
-      subjectLimit: { resets_at: SUBJECT_RESET },
-      subjectUnusable: null,
-    });
-    expect(resetsAt(failure)).toBe(SUBJECT_RESET);
-  });
+  it.each([true, false])(
+    "includes the subject reset only for a usable credential (revoked=%s)",
+    (revoked) => {
+      const sibling = memberRow("b", FUTURE);
+      const failure = credentialPoolExhausted({
+        harnessId: "cursor",
+        profileId: "a",
+        reason: "vendor_limit_rejected",
+        candidates: revoked ? [deadSubjectRow, sibling] : [sibling],
+        subjectLimit: { resets_at: SUBJECT_RESET },
+        subjectUnusable: revoked ? { code: "auth_revoked" } : null,
+      });
+      expect(resetsAt(failure)).toBe(revoked ? FUTURE : SUBJECT_RESET);
+    },
+  );
 
   it("a dead MEMBER-labeled row neither shapes nor poisons the fold", () => {
     // A dead already-tried row with an UNKNOWN reset would poison the fold to

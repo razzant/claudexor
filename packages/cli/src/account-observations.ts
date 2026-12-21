@@ -15,10 +15,21 @@ import {
   type CredentialProfile,
   type CredentialProfileStatus,
 } from "@claudexor/schema";
-import { claudeAccountIdentity } from "@claudexor/harness-claude";
+import { claudeAccountIdentity, selectorFreeEnv } from "@claudexor/harness-claude";
 import { codexAccountIdentity } from "@claudexor/harness-codex";
 import { registerStatusProjection, STATUS_PROJECTION_TTL_MS } from "./status-projection-cache.js";
 import type { CurrentLoginReadiness, ModelLoginReadiness } from "./model-login-readiness.js";
+
+/** A Claude `--version` child these reads start carries no provider selector,
+ * as the model path's own reads; PATH and the program override stay, so it is
+ * the same observation. Other harnesses keep the daemon's environment. */
+const observeProgram = (program?: HarnessProgram, options?: { fresh?: boolean }) =>
+  observeHarnessProgram(
+    program,
+    program?.id === "claude" ? selectorFreeEnv() : undefined,
+    undefined,
+    options,
+  );
 
 interface Observation<T> {
   value: T;
@@ -216,10 +227,7 @@ class AccountObservations {
     };
     assertBasis();
     const sequence = this.startObservation();
-    const observed = await waitForRead(
-      observeHarnessProgram(program, undefined, undefined, { fresh }),
-      signal,
-    );
+    const observed = await waitForRead(observeProgram(program, { fresh }), signal);
     if (
       generation !== this.generationFor(profile.harness_id) ||
       (kind !== "profile" && catalogGeneration !== this.catalogGeneration)
@@ -263,10 +271,7 @@ class AccountObservations {
       controller.signal,
     )
       .then(async (value) => {
-        assertSameProgram(
-          observed,
-          await waitForRead(observeHarnessProgram(program), controller.signal),
-        );
+        assertSameProgram(observed, await waitForRead(observeProgram(program), controller.signal));
         controller.signal.throwIfAborted();
         if (this.entries.get(key) !== entry)
           throw Object.assign(
@@ -489,9 +494,9 @@ export function retainAccountProbeObservations(adapter: HarnessAdapter): Harness
     ...(adapter.program
       ? {
           discover: async () => {
-            const program = await observeHarnessProgram(adapter.program);
+            const program = await observeProgram(adapter.program);
             const manifest = await adapter.discover();
-            assertSameProgram(program, await observeHarnessProgram(adapter.program));
+            assertSameProgram(program, await observeProgram(adapter.program));
             return { ...manifest, sourceProgram: program.program };
           },
         }
@@ -503,12 +508,10 @@ export function retainAccountProbeObservations(adapter: HarnessAdapter): Harness
           ) => {
             const generation = accountObservations.generationFor(args[0].harness_id);
             const sequence = accountObservations.startObservation();
-            const program = adapter.program
-              ? await observeHarnessProgram(adapter.program)
-              : undefined;
+            const program = adapter.program ? await observeProgram(adapter.program) : undefined;
             const asked = accountObservations.asking(args[0], args[1]);
             const status = await profileProbe(...args);
-            if (program) assertSameProgram(program, await observeHarnessProgram(adapter.program));
+            if (program) assertSameProgram(program, await observeProgram(adapter.program));
             accountObservations.observeProfile(
               args[0],
               { status, identity: profileAccountIdentity(args[0]) },
@@ -528,12 +531,10 @@ export function retainAccountProbeObservations(adapter: HarnessAdapter): Harness
           ) => {
             const generation = accountObservations.generationFor(args[0].harness_id);
             const sequence = accountObservations.startObservation();
-            const program = adapter.program
-              ? await observeHarnessProgram(adapter.program)
-              : undefined;
+            const program = adapter.program ? await observeProgram(adapter.program) : undefined;
             const asked = accountObservations.asking(args[0], args[1]);
             const receipt = await accountProbe(...args);
-            if (program) assertSameProgram(program, await observeHarnessProgram(adapter.program));
+            if (program) assertSameProgram(program, await observeProgram(adapter.program));
             accountObservations.observeProfile(
               args[0],
               receipt,

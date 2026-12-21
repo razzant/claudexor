@@ -30,7 +30,10 @@ function replay(name: string): { frames: Frame[]; events: HarnessEvent[] } {
     .filter(Boolean)
     .map((line) => JSON.parse(line) as Frame);
   const parse = createCursorParser();
-  return { frames, events: frames.flatMap((frame) => parse(frame, "ses-fixture") ?? []) };
+  return {
+    frames,
+    events: frames.flatMap((frame) => parse(structuredClone(frame), "ses-fixture") ?? []),
+  };
 }
 
 function nativeResult(frames: Frame[], callId: string): unknown {
@@ -40,14 +43,15 @@ function nativeResult(frames: Frame[], callId: string): unknown {
   return frame?.tool_call?.shellToolCall?.result;
 }
 
-function shellCall(result: unknown, callId = "u1", command = "run it"): HarnessEvent {
+function shellCall(result: unknown): HarnessEvent {
+  const callId = "u1";
   const parse = createCursorParser();
   parse(
     {
       type: "tool_call",
       subtype: "started",
       call_id: callId,
-      tool_call: { shellToolCall: { args: { command } } },
+      tool_call: { shellToolCall: { args: { command: "run it" } } },
     },
     "s1",
   );
@@ -76,6 +80,8 @@ describe("Cursor shell command outcomes (#450, synthetic fixture)", () => {
     const stats = validateTypedStream(events);
     expect(stats.statuslessToolResults).toBe(0);
     expect(streamExpectationViolations(events, manifest.fixtures[name]!.expectations!)).toEqual([]);
+    for (const event of events.filter((e) => e.type === "tool_result"))
+      expect(HarnessEvent.parse(JSON.parse(JSON.stringify(event)))).toEqual(event);
   });
 
   it("records an observed exit with its exit code and keeps the display text unchanged", () => {
@@ -149,12 +155,6 @@ describe("Cursor shell command outcomes (#450, synthetic fixture)", () => {
     expect(spawn.tool?.command_outcome).toBeUndefined();
     expect(spawn.tool?.error_summary).toContain("spawnError");
   });
-
-  it("round-trips every typed result through the HarnessEvent schema", () => {
-    for (const event of events.filter((e) => e.type === "tool_result")) {
-      expect(HarnessEvent.parse(JSON.parse(JSON.stringify(event)))).toEqual(event);
-    }
-  });
 });
 
 describe("Cursor shell command outcome edge shapes (#450)", () => {
@@ -193,9 +193,10 @@ describe("Cursor shell command outcome edge shapes (#450)", () => {
         backgroundReason: "SHELL_BACKGROUND_REASON_USER_REQUEST",
       },
     });
-    const evidence = JSON.stringify(event.payload?.["native_result"]);
-    expect(evidence).toContain(`GITHUB_TOKEN=${token}`);
-    expect(evidence).not.toContain("[redacted]");
+    expect(event.payload?.native_result).toMatchObject({
+      success: { stdout: `GITHUB_TOKEN=${token}\n` },
+    });
+    expect(JSON.stringify(event.payload?.native_result)).not.toContain("[redacted]");
   });
 
   it("reports an unrecognized or missing shell result as unknown, never as a finished command", () => {
@@ -244,14 +245,7 @@ describe("Cursor shell command outcome edge shapes (#450)", () => {
     );
   });
 
-  it("adds no command facts to denied, legacy-failed or non-shell results", () => {
-    // The only RECORDED Cursor shell frame (cursor-agent 2026.08.11-e8db854).
-    const { events } = replay("plan/plan-ask-permission-denied-recorded.jsonl");
-    const denied = events.find((e) => e.type === "tool_result" && e.tool?.kind === "command");
-    expect(denied?.tool?.status).toBe("denied");
-    expect(denied?.tool?.command_outcome).toBeUndefined();
-    expect(denied?.payload).toBeUndefined();
-
+  it("adds no command facts to legacy failures or non-shell results", () => {
     const parse = createCursorParser();
     const legacy = parse(
       {
@@ -276,6 +270,10 @@ describe("Cursor shell command outcome edge shapes (#450)", () => {
       },
       "s1",
     );
+    expect(write?.[0]).toMatchObject({
+      type: "tool_result",
+      tool: { name: "write", status: "ok", use_id: "w1" },
+    });
     expect(write?.[0]?.tool?.command_outcome).toBeUndefined();
     expect(write?.[0]?.payload).toBeUndefined();
   });

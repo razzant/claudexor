@@ -9,12 +9,14 @@ import {
 import { BudgetLedger, rankHarnesses } from "@claudexor/budget";
 import {
   ModelFamilyUnresolvedError,
-  prepareHarnessProcessing,
-  selectModelFamilyVariant,
+  type HarnessModelSpec,
   type HarnessProcessingSpec,
   type PreparedHarnessProcessing,
 } from "@claudexor/core";
-import { GlobalConfig, type QuotaSnapshot } from "@claudexor/schema";
+import { GlobalConfig, HarnessModel, HarnessRunSpec, type QuotaSnapshot } from "@claudexor/schema";
+import { prepareAgyProcessing } from "../../harness-agy/src/processing.js";
+import { cursorProcessingMethods } from "../../harness-cursor/src/processing.js";
+import { prepareReviewerRunSpec } from "../../review/src/reviewerPreparation.js";
 import { familyMemberBlock } from "./family-account-admission.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import type { ReviewerSpec } from "@claudexor/review";
@@ -68,11 +70,8 @@ describe("processing cost before ranking and reserve", () => {
     };
     expect(
       processingCostEvidence(explicit, "subscription_entitlement", ["explicit"]),
-    ).toMatchObject({
-      billing: "unknown",
-    });
+    ).toMatchObject({ billing: "unknown", knowledge: "unknown", estimatedUsd: null });
   });
-
   it("premium mode outranks auth-only free inference without inventing an estimate", () => {
     const cost = processingCostEvidence(
       prepared("fast", "paid_credits"),
@@ -159,107 +158,100 @@ describe("processing cost before ranking and reserve", () => {
 });
 
 describe("routing-time preparation leaves an unresolved family selector to the spawn gate", () => {
-  const unresolved = () =>
-    vi.fn(async () => {
-      throw new ModelFamilyUnresolvedError('model family selector "family/x" was refused');
-    });
   const config = GlobalConfig.parse({});
   const budget = { kind: "finite" as const, maxUsd: 1 };
 
-  it("a run route keeps no routing-time receipt instead of failing the run start", async () => {
+  it("defers a family without a routing-time receipt to dispatch", async () => {
+    const prepareProcessing = vi.fn((spec: HarnessProcessingSpec) =>
+      prepareAgyProcessing(spec, async () => []),
+    );
     const route = {
-      adapter: { id: "agy", prepareProcessing: unresolved() },
+      adapter: { id: "agy", prepareProcessing },
       quotaAdmission: { model: "family/x", profile: null },
       settings: null,
     } as unknown as RoutedAdapter;
     const input = { repoRoot: "/fixture", effort: "high" } as unknown as RunInput;
-    await prepareRoutedProcessing([route], input, "/fixture", config, budget, undefined, "allowed");
+    const refused = await prepareRoutedProcessing(
+      [route],
+      input,
+      "/fixture",
+      config,
+      budget,
+      undefined,
+      "allowed",
+    );
+    expect(prepareProcessing).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ model: "family/x", effort: "high" }),
+    );
+    expect(refused).toEqual([]);
     expect(route.processing).toBeUndefined();
     expect(route.processingIntent).toBeUndefined();
   });
 
-  it("a deferred reviewer keeps the preference and paid policy its dispatch prepares under", async () => {
-    const reviewer = {
-      adapter: { id: "cursor", prepareProcessing: unresolved() },
-      providerFamily: "cursor",
-      requestedModel: "family/x",
-    } as unknown as ReviewerSpec;
-    const input = { repoRoot: "/fixture", processingPreference: "fast" } as RunInput;
-    expect(await prepareReviewerProcessing([reviewer], input, config, budget)).toEqual([
-      { ...reviewer, processingPreference: "fast", processingAllowPaid: true },
-    ]);
-  });
-
-  /** A Cursor-shaped carrier: a family member, then its listed `-fast` pair only
-   * when paid work is allowed and Fast was asked for (harness-cursor's rule). */
-  const recovering = () => {
-    const reads: string[][] = [[], ["grok-4.7-high", "grok-4.7-high-fast", "grok-4.7-low"]];
-    let read = 0;
-    const prepareProcessing = vi.fn(async (spec: HarnessProcessingSpec) => {
-      const ids = reads[Math.min(read++, reads.length - 1)]!;
-      const rows = ids.map((id) => ({
-        id,
-        label: null,
-        context_window: null,
-        routes: null,
-        origin: "live" as const,
-      }));
-      const member = selectModelFamilyVariant(spec.effort, spec.model!, rows, "empty list").model!;
-      const fast =
-        spec.allowPaid !== false && spec.preference === "fast" && ids.includes(`${member}-fast`);
-      const submittedNative = fast ? `${member}-fast` : member;
-      return {
-        model: submittedNative,
-        receipt: {
-          requested: spec.preference ?? null,
-          submitted: fast ? ("fast" as const) : ("standard" as const),
-          submittedNative,
-          observed: "unknown" as const,
-          observedNative: [],
-          reason: null,
-          source: "fixture",
-        },
-        costBasis: { nativeMode: submittedNative, kind: "unknown" as const, source: "fixture" },
-      };
-    });
-    return prepareProcessing;
-  };
-  /** The dispatch preparation, field for field as review's prepareReviewerRunSpec builds it. */
-  const dispatch = (reviewer: ReviewerSpec) =>
-    prepareHarnessProcessing(reviewer.adapter, {
-      preference: reviewer.processingPreference,
-      model: reviewer.requestedModel ?? null,
-      effort: reviewer.requestedEffort ?? null,
-      cwd: "/fixture",
-      credentialProfile: null,
-      allowPaid: reviewer.processingAllowPaid,
-    });
-
   it.each([
-    ["paid_fallback never keeps Standard", "never", "grok-4.7-high"],
-    ["an explicit Fast stays Fast", "allowed", "grok-4.7-high-fast"],
+    ["no paid fallback", "never", "high", "grok-4.7-high"],
+    ["Fast allowed", "allowed", "high", "grok-4.7-high-fast"],
+    ["no effort", "allowed", undefined, undefined],
   ] as const)(
-    "empty catalog at routing, recovered at dispatch: %s",
-    async (_name, paidFallback, sent) => {
-      const prepareProcessing = recovering();
+    "preserves the deferred reviewer at dispatch (%s)",
+    async (_case, paidFallback, effort, sent) => {
+      const read = vi
+        .fn<() => Promise<HarnessModel[]>>()
+        .mockResolvedValueOnce([])
+        .mockResolvedValue(
+          ["grok-4.7-high", "grok-4.7-high-fast", "grok-4.7-low"].map((id) =>
+            HarnessModel.parse({ id, origin: "live" }),
+          ),
+        );
+      const methods = cursorProcessingMethods({ models: read, contexts: async () => [] });
+      const prepareProcessing = vi.fn(methods.prepareProcessing!);
       const reviewer = {
         adapter: { id: "cursor", prepareProcessing },
         providerFamily: "cursor",
-        requestedModel: "family/grok-4.7",
-        requestedEffort: "high",
+        requestedModel: effort ? "family/grok-4.7" : "family/x",
+        ...(effort ? { requestedEffort: effort } : {}),
       } as unknown as ReviewerSpec;
-      const input = { repoRoot: "/fixture", processingPreference: "fast" } as RunInput;
-      const routingConfig = GlobalConfig.parse(
-        paidFallback === "never" ? { routing: { paid_fallback: "never" } } : {},
+      const original = { ...reviewer };
+      const routingConfig =
+        paidFallback === "never"
+          ? GlobalConfig.parse({ routing: { paid_fallback: "never" } })
+          : config;
+      const seats = await prepareReviewerProcessing(
+        [reviewer],
+        { repoRoot: "/fixture", processingPreference: "fast" },
+        routingConfig,
+        budget,
       );
-      const [deferred] = await prepareReviewerProcessing([reviewer], input, routingConfig, budget);
-      // Empty first read: no routing-time receipt, the policy is still carried.
-      expect(deferred?.processing).toBeUndefined();
-      expect(deferred?.processingPreference).toBe("fast");
-      expect(deferred?.processingAllowPaid).toBe(paidFallback !== "never");
-      const final = await dispatch(deferred!);
+      expect(seats).toEqual([
+        {
+          ...original,
+          processingPreference: "fast",
+          processingAllowPaid: paidFallback !== "never",
+        },
+      ]);
+      const seat = seats[0]!;
+      expect(seat.processing).toBeUndefined();
+      expect(read).toHaveBeenCalledTimes(effort ? 1 : 0);
+      const final = prepareReviewerRunSpec(
+        seat.adapter,
+        HarnessRunSpec.parse({
+          session_id: "review",
+          intent: "review",
+          prompt: "test",
+          cwd: "/fixture",
+          model_hint: seat.requestedModel,
+          effort_hint: seat.requestedEffort ?? null,
+          processing_preference: seat.processingPreference,
+          processing_allow_paid: seat.processingAllowPaid,
+        }),
+      );
+      if (sent) {
+        expect((await final).spec.processing?.submittedNative).toBe(sent);
+      } else {
+        await expect(final).rejects.toBeInstanceOf(ModelFamilyUnresolvedError);
+      }
       expect(prepareProcessing).toHaveBeenCalledTimes(2);
-      expect(final.receipt.submittedNative).toBe(sent);
+      expect(read).toHaveBeenCalledTimes(effort ? 2 : 0);
     },
   );
 
@@ -525,24 +517,7 @@ describe("a profile-less family member is judged on the route its explicit prefe
 
 describe("a lane's catalog is read on the source its send's preference names", () => {
   const budget = { kind: "finite" as const, maxUsd: 1 };
-  /** A Cursor-shaped catalog: an explicit subscription reads the session's own
-   * list; any other preference reads the API key's list (harness-cursor's rule
-   * for a lane whose key is present), which lacks this family. */
-  const catalogs = { subscription: ["x-high"], key: ["x-low"] };
-  const adapter = () => ({
-    id: "cursor",
-    prepareProcessing: vi.fn(async (spec: HarnessProcessingSpec) => {
-      const source = spec.authPreference === "subscription" ? "subscription" : "key";
-      const member = catalogs[source].find((id) => id.endsWith(`-${spec.effort}`));
-      if (!member)
-        throw new ModelFamilyUnresolvedError(`the ${source} catalog lists no "${spec.model}"`);
-      return {
-        ...prepared("standard", "unknown"),
-        model: member,
-        receipt: { ...prepared("standard", "unknown").receipt, submittedNative: member },
-      };
-    }),
-  });
+  // The key can offer a lower member or a different family entirely.
   // [case, run preference, harness preference, admission, the send's preference]
   const cases = [
     [
@@ -577,22 +552,46 @@ describe("a lane's catalog is read on the source its send's preference names", (
   ] as const;
 
   it.each(cases)("%s", async (_name, run, harness, admission, sent) => {
-    const route = {
-      adapter: adapter(),
-      quotaAdmission: { model: "family/x", profile: null, route: "vendor_native", ...admission },
-      authRouteEstimate: "local_session",
-      settings: null,
-    } as unknown as RoutedAdapter;
     const config = GlobalConfig.parse(
       harness ? { harnesses: { cursor: { auth_preference: harness } } } : {},
     );
     const input = { repoRoot: "/fixture", effort: "high", authPreference: run } as RunInput;
-    await prepareRoutedProcessing([route], input, "/f", config, budget, undefined, "allowed");
-    const read = route.adapter.prepareProcessing as ReturnType<typeof adapter>["prepareProcessing"];
-    expect(read.mock.calls.map(([spec]) => spec.authPreference)).toEqual([sent]);
-    // The member is the one the send's own catalog lists, or none when that list lacks it.
-    expect(route.processing?.receipt.submittedNative).toBe(
-      sent === "subscription" ? "x-high" : undefined,
-    );
+    for (const keyModel of sent === "api_key" ? ["x-low", "y-low"] : ["x-low"]) {
+      const read = vi.fn(async (spec?: HarnessModelSpec) => [
+        HarnessModel.parse({
+          id: spec?.authPreference === "subscription" ? "x-high" : keyModel,
+          origin: "live",
+        }),
+      ]);
+      const route = {
+        adapter: {
+          id: "cursor",
+          ...cursorProcessingMethods({ models: read, contexts: async () => [] }),
+        },
+        quotaAdmission: { model: "family/x", profile: null, route: "vendor_native", ...admission },
+        authRouteEstimate: "local_session",
+        settings: null,
+      } as unknown as RoutedAdapter;
+      const refused = await prepareRoutedProcessing(
+        [route],
+        input,
+        "/f",
+        config,
+        budget,
+        undefined,
+        "allowed",
+      );
+      expect(read.mock.calls.map(([spec]) => spec?.authPreference)).toEqual([sent]);
+      expect(refused).toEqual([]);
+      if (keyModel === "y-low") expect(route.processing).toBeUndefined();
+      else if (sent === "api_key") {
+        expect(route.processing?.receipt.submittedNative).toBe("x-low");
+        expect(route.processing?.effort).toMatchObject({
+          requested: "high",
+          submitted: "low",
+          resolution: "downward",
+        });
+      } else expect(route.processing?.receipt.submittedNative).toBe("x-high");
+    }
   });
 });

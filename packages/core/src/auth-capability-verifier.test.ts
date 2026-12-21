@@ -266,13 +266,7 @@ describe("AuthCapabilityVerifier", () => {
 
   it("refuses a registry key/adapter identity mismatch without running it", async () => {
     const run = vi.fn();
-    const wrong = adapterWith(
-      async function* () {
-        run();
-      },
-      undefined,
-      "codex",
-    );
+    const wrong = adapterWith(async function* () {}, run, "codex");
     const { subject } = verifier(wrong);
     const receipt = await subject.verify({
       binding: prepare(subject),
@@ -413,8 +407,10 @@ describe("AuthCapabilityVerifier", () => {
   });
 
   it("turns adapter exceptions into redacted failed receipts", async () => {
+    let reachedFailure = false;
     const { subject } = verifier(
       adapterWith(async function* () {
+        reachedFailure = true;
         throw new Error("secret-bearing vendor output");
       }),
     );
@@ -422,6 +418,7 @@ describe("AuthCapabilityVerifier", () => {
       binding: prepare(subject),
       startedAt: now().toISOString(),
     });
+    expect(reachedFailure).toBe(true);
     expect(receipt).toMatchObject({ verification: "failed", selectionReason: "adapter_error" });
     expect(JSON.stringify(receipt)).not.toContain("secret-bearing");
   });
@@ -432,7 +429,7 @@ describe("AuthCapabilityVerifier", () => {
       binding: prepare(subject),
       startedAt: now().toISOString(),
     });
-    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledExactlyOnceWith("claude");
     expect(receipt).toMatchObject({
       availability: "unavailable",
       verification: "failed",
@@ -442,11 +439,7 @@ describe("AuthCapabilityVerifier", () => {
 
   it("binds the request before execution and refuses a changed digest", async () => {
     const run = vi.fn();
-    const { subject } = verifier(
-      adapterWith(async function* () {
-        run();
-      }),
-    );
+    const { subject } = verifier(adapterWith(async function* () {}, run));
     const binding = { ...prepare(subject), requestDigest: "f".repeat(64) };
     const receipt = await subject.verify({ binding, startedAt: now().toISOString() });
     expect(run).not.toHaveBeenCalled();

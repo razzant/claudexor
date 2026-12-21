@@ -6,12 +6,13 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  statSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import {
@@ -316,21 +317,6 @@ describe("a replayed apply never records over what happened after it", () => {
     expect(await replay.json()).toMatchObject({ applied: true });
   };
 
-  it("a replay after revert_run stays reverted over the reverted tree, its anchor unchanged", async () => {
-    const { f } = await applied();
-    expect((await f.post("/decision", { action: "revert_run" }, "R1")).status).toBe(200);
-    unchanged(f.project);
-    const reverted = recorded(f);
-    expect(reverted.applyState).toBe("reverted");
-    await replayK1(f);
-    expect((await f.get()).summary?.result).toMatchObject({
-      applyState: "reverted",
-      revertable: false,
-    });
-    expect(recorded(f)).toEqual(reverted);
-    unchanged(f.project);
-  });
-
   it("a replay after a discard stays discarded, its anchor unchanged", async () => {
     const { f } = await applied();
     // The route refuses `discard` of a patch result, so the state a later decision
@@ -343,17 +329,23 @@ describe("a replayed apply never records over what happened after it", () => {
     expect((await f.get()).summary?.result?.applyState).toBe("discarded");
   });
 
-  it("a replay of an applied run rewrites nothing", async () => {
+  it("leaves state intact on replay before and after revert, then records the next delivery's anchor", async () => {
     const { f, anchor } = await applied();
     const before = recorded(f);
     await replayK1(f);
     expect(recorded(f)).toEqual(before);
     expect(recorded(f).revertAnchorId).toBe(anchor);
-  });
-
-  it("after a revert, a new key is a new delivery and records applied with its own anchor", async () => {
-    const { f, anchor } = await applied();
     expect((await f.post("/decision", { action: "revert_run" }, "R1")).status).toBe(200);
+    unchanged(f.project);
+    const reverted = recorded(f);
+    expect(reverted.applyState).toBe("reverted");
+    await replayK1(f);
+    expect((await f.get()).summary?.result).toMatchObject({
+      applyState: "reverted",
+      revertable: false,
+    });
+    expect(recorded(f)).toEqual(reverted);
+    unchanged(f.project);
     // An anchor is named by its pair: a target that moved on makes this delivery's own.
     writeFileSync(join(f.project, "y"), "later\n");
     f.git("add", "y");
@@ -409,6 +401,20 @@ describe("taken decision", () => {
     );
     expect(first.status).toBe(200);
     expect(await first.json()).toMatchObject({ accepted: true, status: "taken" });
+    const state = join(f.run, "final/delivery_state.yaml");
+    const log = join(f.run, "events.jsonl");
+    const before = readFileSync(state, "utf8");
+    const { takenAt, takenReason } = parse(before);
+    expect(takenReason).toBe("captured_result");
+    expect(takenAt).toEqual(expect.any(String));
+    const identity = statSync(state, { bigint: true });
+    const events = readFileSync(log, "utf8");
+    const applied = events
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((row) => row.type === "control.applied");
+    expect(applied).toMatchObject([{ payload: { decision: "taken", reason: "captured_result" } }]);
     const second = await f.post(
       "/decision",
       { action: "taken", reason: "captured_result" },
@@ -416,26 +422,27 @@ describe("taken decision", () => {
     );
     expect(second.status).toBe(200);
     expect(await second.json()).toMatchObject({ accepted: true, status: "taken" });
-    expect(parse(readFileSync(join(f.run, "final/delivery_state.yaml"), "utf8"))).toMatchObject({
-      takenReason: "captured_result",
-    });
+    expect(readFileSync(state, "utf8")).toBe(before);
+    const after = statSync(state, { bigint: true });
+    expect([after.ino, after.mtimeNs]).toEqual([identity.ino, identity.mtimeNs]);
+    expect(readFileSync(log, "utf8")).toBe(events);
   });
 });
 
 describe("a refused delivery answers its typed reason as the 409 problem code", () => {
-  it.each(CASES)("POST /runs/:id/apply: $code", async ({ code, mode }) => {
+  it.each(
+    CASES.flatMap(({ code, mode }) => [
+      { code, path: "/apply", body: { mode }, key: `apply-${code}` },
+      {
+        code,
+        path: "/decision",
+        body: { action: "accept_clean_patch", applyMode: mode },
+        key: `decision-${code}`,
+      },
+    ]),
+  )("answers $code for $path and its replay", async ({ code, path, body, key }) => {
     const f = await fixture();
-    const problem = await refusedTwice(f, "/apply", { mode }, `apply-${code}`);
-    expect(problem).toMatchObject({ code, requiredActions: [] });
-    expect(problem.context).toEqual({});
-    unchanged(f.project);
-    expect((await f.get()).summary?.result?.applyState).toBe("not_applied");
-  });
-
-  it.each(CASES)("POST /runs/:id/decision accept_clean_patch: $code", async ({ code, mode }) => {
-    const f = await fixture();
-    const body = { action: "accept_clean_patch", applyMode: mode };
-    const problem = await refusedTwice(f, "/decision", body, `decision-${code}`);
+    const problem = await refusedTwice(f, path, body, key);
     expect(problem).toMatchObject({ code, requiredActions: [] });
     expect(problem.context).toEqual({});
     unchanged(f.project);
@@ -473,12 +480,7 @@ describe("a refused delivery answers its typed reason as the 409 problem code", 
     },
   );
 
-  it("a write taken back whose HEAD could not return is recorded without a revert anchor, naming the way back", async () => {
-    const f = await fixture();
-    await realUnprovableResult(f);
-    const headBefore = f.git("rev-parse", "HEAD");
-    // The proof's own filter deletes the branch HEAD came from: the take-back
-    // restores the tree, the return to `main` then has nothing to return to.
+  function strandCheckout(f: Fixture) {
     const clean = join(mkdtempSync(join(tmpdir(), "cx-refusal-filter-")), "clean.sh");
     removals.push(() => rmSync(join(clean, ".."), { recursive: true, force: true }));
     writeFileSync(
@@ -487,6 +489,15 @@ describe("a refused delivery answers its typed reason as the 409 problem code", 
     );
     chmodSync(clean, 0o755);
     f.git("config", "filter.up.clean", clean);
+  }
+
+  it("a write taken back whose HEAD could not return is recorded without a revert anchor, naming the way back", async () => {
+    const f = await fixture();
+    await realUnprovableResult(f);
+    const headBefore = f.git("rev-parse", "HEAD");
+    // The proof's own filter deletes the branch HEAD came from: the take-back
+    // restores the tree, the return to `main` then has nothing to return to.
+    strandCheckout(f);
 
     const response = await f.post("/apply", { mode: "branch", branch: "claudexor/gone" }, "gone");
 
@@ -546,14 +557,7 @@ describe("a refused delivery answers its typed reason as the 409 problem code", 
     expect(oldAnchor).toBeTruthy();
     expect((await f.post("/decision", { action: "revert_run" }, "R1")).status).toBe(200);
     // The same fault as above: the take-back restores the tree, HEAD cannot return.
-    const clean = join(mkdtempSync(join(tmpdir(), "cx-refusal-filter-")), "clean.sh");
-    removals.push(() => rmSync(join(clean, ".."), { recursive: true, force: true }));
-    writeFileSync(
-      clean,
-      `#!/bin/sh\nenv -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${f.project}" update-ref -d refs/heads/main 2>/dev/null\nexec tr a-z A-Z\n`,
-    );
-    chmodSync(clean, 0o755);
-    f.git("config", "filter.up.clean", clean);
+    strandCheckout(f);
 
     const response = await f.post("/apply", { mode: "branch", branch: "claudexor/gone" }, "gone");
 
@@ -641,7 +645,7 @@ describe("a refused delivery answers its typed reason as the 409 problem code", 
   }
 
   it.each(ROUTES)(
-    "%s: a write that stays is said on the wire with its recovery and recorded revertable, never not_applied",
+    "%s: a replay of a refusal whose write stayed answers its journal, and a reverted run stays reverted",
     async (_route, path, body) => {
       const { f, problem, revert } = await writeThatStays(path, body);
       expect(problem).toMatchObject({
@@ -656,14 +660,6 @@ describe("a refused delivery answers its typed reason as the 409 problem code", 
         applyState: "applied_review_blocked",
         revertable: true,
       });
-      await revert();
-    },
-  );
-
-  it.each(ROUTES)(
-    "%s: a replay of a refusal whose write stayed answers its journal, and a reverted run stays reverted",
-    async (_route, path, body) => {
-      const { f, problem, revert } = await writeThatStays(path, body);
       await revert();
       const replay = await f.post(path, body, "write-stays");
       expect(replay.status).toBe(409);
@@ -882,6 +878,12 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(response.status).toBe(503);
       expect(await response.json()).toMatchObject({ code: "artifact_read_failed" });
       unchanged(f.project);
+
+      rmSync(join(f.run, "final/work_product.yaml"));
+      const absent = await f.post(path, body, `absent${path}`);
+      expect(absent.status).toBe(404);
+      expect(await absent.json()).toMatchObject({ message: "no patch artifact for this run" });
+      unchanged(f.project);
     });
 
     it("POST /runs/:id/decision accept_risk answers typed, never 'nothing to unblock'", async () => {
@@ -896,20 +898,6 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(response.status).toBe(503);
       expect(await response.json()).toMatchObject({ code: "artifact_read_failed" });
     });
-
-    it.each(READS)(
-      "%s: a record that is not there is still no patch artifact (control)",
-      async (_name, path, body) => {
-        const f = await fixture();
-        rmSync(join(f.run, "final/work_product.yaml"));
-
-        const response = await f.post(path, body, `absent${path}`);
-
-        expect(response.status).toBe(404);
-        expect(await response.json()).toMatchObject({ message: "no patch artifact for this run" });
-        unchanged(f.project);
-      },
-    );
   },
 );
 
@@ -926,7 +914,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       child.spawn = originalSpawn;
       syncBuiltinESMExports();
       for (const path of locked.splice(0)) if (existsSync(path)) chmodSync(path, 0o700);
-    });
+    }, 0);
     const lock = (dir: string) => {
       locked.push(dir);
       chmodSync(dir, 0o500);
@@ -945,9 +933,15 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       let scratch: string | undefined;
       atSpawn((env) => {
         const index = env["GIT_INDEX_FILE"];
-        if (index?.includes("claudexor-materialize-")) scratch = dirname(index);
-        if (index?.includes("claudexor-proof-") && scratch && !locked.includes(scratch))
-          lock(scratch);
+        if (!index) return;
+        const dir = dirname(index);
+        if (dirname(dir) !== tmpdir()) return;
+        if (basename(dir).startsWith("claudexor-materialize-")) scratch = dir;
+        if (basename(dir).startsWith("claudexor-proof-") && scratch && !locked.includes(scratch)) {
+          const owned = scratch;
+          lock(owned);
+          removals.push(() => rmSync(owned, { recursive: true, force: true }));
+        }
       });
       return () => scratch;
     };
@@ -963,6 +957,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(applied.status).toBe(200);
       expect(await applied.json()).toMatchObject({ applied: true, treeMutated: true });
       expect(locked).toContain(applyScratch());
+      expect(existsSync(join(applyScratch()!, "index"))).toBe(true);
       expect(readFileSync(join(f.project, "x"), "utf8")).toBe("candidate\n");
       expect((await f.get()).summary?.result).toMatchObject({
         applyState: "applied",
@@ -973,6 +968,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       const reverted = await f.post("/decision", { action: "revert_run" }, "T2");
 
       expect(locked).toContain(revertScratch());
+      expect(existsSync(join(revertScratch()!, "index"))).toBe(true);
       unchanged(f.project);
       expect(reverted.status).toBe(200);
       expect(

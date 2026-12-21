@@ -1,4 +1,5 @@
 import type { ThreadContinuityContext } from "@claudexor/orchestrator";
+import { reconcileClaudeMove } from "@claudexor/harness-claude";
 
 /** The thread-store reads this projection needs; narrower than the whole store. */
 export interface ThreadContinuitySource {
@@ -45,6 +46,57 @@ export function threadRunResumeInputs(
     resumeSessions: threads.resumeMapAuto(threadId),
     threadAccountBindings: threads.accountBindings(threadId),
   };
+}
+
+/** Reconcile all exact Claude IDs on this thread, including a lane displaced
+ * by a packet. Publication may replace an older checkpoint, never a newer one. */
+export async function reconcileClaudeThread(
+  threads: Parameters<typeof threadRunResumeInputs>[0] &
+    Pick<ThreadContinuitySource, "turnsFor" | "laneCheckpointsForThread"> & {
+      sessionsForThread(
+        threadId: string,
+      ): ReadonlyArray<{ harness_id: string; native_session_id: string | null }>;
+      recordSession(
+        threadId: string,
+        harness: string,
+        sessionId: string,
+        model: string | null,
+        holder: string | null,
+        movedFrom: string | null,
+        turnId: string,
+      ): void;
+    },
+  threadId: string | undefined,
+): Promise<void> {
+  if (!threadId) return;
+  const sessions = new Set(
+    threads
+      .sessionsForThread(threadId)
+      .flatMap(({ harness_id, native_session_id }) =>
+        harness_id === "claude" && native_session_id ? [native_session_id] : [],
+      ),
+  );
+  for (const sid of sessions)
+    await reconcileClaudeMove(sid, undefined, (move) => {
+      if (move.threadId !== threadId) return false;
+      const turns = threads.turnsFor(threadId);
+      const index = turns.findIndex((row) => row.id === move.turnId && row.run_id === move.runId);
+      if (index < 0) return false;
+      const turn = turns[index]!;
+      const from = move.source.holderProfileId;
+      const to = move.target.holderProfileId;
+      const b = threads.resumeMap(threadId, to).claude;
+      const checkpoint = threads
+        .laneCheckpointsForThread(threadId)
+        .find((row) => row.harness_id === "claude" && row.profile_id === to);
+      if (b?.sessionId === sid && checkpoint?.turn_id === turn.id) return true;
+      if (b || checkpoint) {
+        const last = turns.findIndex((row) => row.id === checkpoint?.turn_id);
+        if (last < 0 || last >= index) return false;
+      }
+      threads.recordSession(threadId, "claude", sid, move.target.requestedModel, to, from, turn.id);
+      return true;
+    });
 }
 
 /**

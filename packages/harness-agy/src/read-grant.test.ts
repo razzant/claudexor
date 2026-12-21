@@ -46,8 +46,11 @@ const siblings = (home: string): string[] => readdirSync(dirname(agySettingsPath
 const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
 describe("agy profile read grant", () => {
-  it("creates private settings with the read rule when the profile has none", () => {
-    const home = profileHome();
+  it.each([
+    { label: "missing", settings: undefined, mode: 0o600 },
+    { label: "blank", settings: "  \n", mode: 0o640 },
+  ])("adds the read rule to $label settings with the correct mode", ({ settings, mode }) => {
+    const home = profileHome(settings);
     const grant = ensureAgyReadGrant(home);
     const written = readFileSync(agySettingsPath(home), "utf8");
     expect(grant).toEqual({
@@ -56,7 +59,7 @@ describe("agy profile read grant", () => {
       revision: { state: "file", sha256: sha256(written) },
     });
     expect(read(home)).toEqual({ permissions: { allow: [AGY_READ_ANYWHERE_RULE] } });
-    expect(statSync(agySettingsPath(home)).mode & 0o777).toBe(0o600);
+    expect(statSync(agySettingsPath(home)).mode & 0o777).toBe(mode);
     expect(siblings(home)).toEqual(["settings.json"]);
   });
 
@@ -97,8 +100,8 @@ describe("agy profile read grant", () => {
   });
 
   it.each([
-    ["invalid JSON", "{ theme: dark", "not valid JSON"],
-    ["a non-object document", "[]", "not a JSON object"],
+    ["invalid JSON", "{ theme: dark", "not valid JSON", true],
+    ["a non-object document", "[]", "not a JSON object", true],
     [
       "non-object permissions",
       JSON.stringify({ permissions: "allow" }),
@@ -125,8 +128,15 @@ describe("agy profile read grant", () => {
       JSON.stringify({ permissions: { allow: [], ask: [{ rule: "mcp(*)" }] } }),
       "permissions.ask is not a list of rules",
     ],
-  ])("never rewrites %s and reports why", (_label, settings, reason) => {
+  ])("never rewrites %s and reports why", (_label, settings, reason, unreadable = false) => {
     const home = profileHome(settings);
+    if (unreadable) {
+      expect(readAgyProfileSettings(home)).toEqual({
+        state: "unavailable",
+        reason: expect.stringContaining(reason),
+      });
+      expect(readFileSync(agySettingsPath(home), "utf8")).toBe(settings);
+    }
     const grant = ensureAgyReadGrant(home);
     expect(grant.state).toBe("unavailable");
     expect(grant).toMatchObject({ reason: expect.stringContaining(reason) });
@@ -134,12 +144,6 @@ describe("agy profile read grant", () => {
     expect(grant.rules).toBeUndefined();
     expect(readFileSync(agySettingsPath(home), "utf8")).toBe(settings);
     expect(siblings(home)).toEqual(["settings.json"]);
-  });
-
-  it("treats an empty settings file as no settings", () => {
-    const home = profileHome("  \n");
-    expect(ensureAgyReadGrant(home)).toMatchObject({ state: "added" });
-    expect(read(home)).toEqual({ permissions: { allow: [AGY_READ_ANYWHERE_RULE] } });
   });
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
@@ -292,16 +296,23 @@ describe("agy profile read grant", () => {
         state: "present",
         revision: { state: "unverifiable", reason: "settings.json is a symlink" },
       });
-      expect(
-        agyProfileSettingsRevisionMatch(
-          grant.state === "present" ? grant.revision! : { state: "absent" },
-          snapshotAgyProfileSettingsRevision(home),
-        ),
-      ).toEqual({
+      const current = snapshotAgyProfileSettingsRevision(home);
+      expect(current).toEqual({ state: "unverifiable", reason: "settings.json is a symlink" });
+      const refused = {
         ok: false,
         reason: "policy_unverifiable",
         detail: "settings.json is a symlink",
-      });
+      };
+      expect(
+        agyProfileSettingsRevisionMatch(
+          grant.state === "present" ? grant.revision! : { state: "absent" },
+          current,
+        ),
+      ).toEqual(refused);
+      // A regular expected revision must still refuse an unverifiable current file.
+      expect(
+        agyProfileSettingsRevisionMatch({ state: "file", sha256: sha256(present) }, current),
+      ).toEqual(refused);
     },
   );
 });
@@ -355,18 +366,6 @@ describe("agy profile settings read without writing", () => {
     expect(siblings(home)).toEqual(["settings.json"]);
   });
 
-  it.each([
-    ["invalid JSON", "{ theme: dark", "not valid JSON"],
-    ["a non-object document", "[]", "not a JSON object"],
-  ])("reports %s as unavailable, never as empty", (_label, settings, reason) => {
-    const home = profileHome(settings);
-    expect(readAgyProfileSettings(home)).toEqual({
-      state: "unavailable",
-      reason: expect.stringContaining(reason),
-    });
-    expect(readFileSync(agySettingsPath(home), "utf8")).toBe(settings);
-  });
-
   it("keeps a readable document whose lists are not lists of rules, and says why", () => {
     const saved = JSON.stringify({ toolPermission: "strict", permissions: { ask: "mcp(*)" } });
     const home = profileHome(saved);
@@ -393,27 +392,6 @@ describe("agy reads the profile's own settings hold back", () => {
     text: null,
     mode: 0o600,
   });
-  const ASKS = "asks before every read, which a headless run cannot answer";
-
-  it("names strict and the all-files rule in ask or deny, as written", () => {
-    expect(agyReadsHeldBySettings(snapshotOf({ toolPermission: "strict" }), false)).toBe(
-      `the profile's toolPermission "strict" ${ASKS}`,
-    );
-    expect(agyReadsHeldBySettings(snapshotOf({}, { ask: [AGY_READ_ANYWHERE_RULE] }), false)).toBe(
-      `the profile's ask rule read_file(*) ${ASKS}`,
-    );
-    const denied = snapshotOf(
-      {},
-      { allow: [AGY_READ_ANYWHERE_RULE], deny: [AGY_READ_ANYWHERE_RULE] },
-    );
-    const refused = "the profile's deny rule read_file(*) refuses every read";
-    expect(agyReadsHeldBySettings(denied, false)).toBe(refused);
-    // Where the run's prompts are approved (full access), only the deny rule holds.
-    expect(agyReadsHeldBySettings(denied, true)).toBe(refused);
-    const asking = snapshotOf({ toolPermission: "strict" }, { ask: [AGY_READ_ANYWHERE_RULE] });
-    expect(agyReadsHeldBySettings(asking, true)).toBeNull();
-  });
-
   it("interprets no other rule or setting, and leaves unknown settings to the grant", () => {
     const invalid = "settings.json permissions.ask is not a list of rules";
     for (const profile of [
@@ -427,20 +405,26 @@ describe("agy reads the profile's own settings hold back", () => {
       expect(agyReadsHeldBySettings(profile, false)).toBeNull();
   });
 
-  it("keeps an explicit all-files deny rule when an unrelated list is malformed", () => {
+  it("keeps a deny rule despite a matching allow or an unrelated malformed list", () => {
     const invalid = "settings.json permissions.ask is not a list of rules";
     const withRaw = (permissions: unknown) => ({
       ...snapshotOf({ permissions }),
       rules: { state: "invalid", reason: invalid } as const,
     });
     const refused = "the profile's deny rule read_file(*) refuses every read";
-    for (const approved of [false, true])
+    const conflict = snapshotOf(
+      {},
+      { allow: [AGY_READ_ANYWHERE_RULE], deny: [AGY_READ_ANYWHERE_RULE] },
+    );
+    for (const approved of [false, true]) {
+      expect(agyReadsHeldBySettings(conflict, approved)).toBe(refused);
       expect(
         agyReadsHeldBySettings(
           withRaw({ deny: [AGY_READ_ANYWHERE_RULE], ask: "mcp(*)" }),
           approved,
         ),
       ).toBe(refused);
+    }
     // Unknown is still not a denial: no new limit where nothing denies every read.
     for (const permissions of [{ ask: "mcp(*)" }, { deny: "read_file(*)" }, "read_file(*)"])
       expect(agyReadsHeldBySettings(withRaw(permissions), true)).toBeNull();

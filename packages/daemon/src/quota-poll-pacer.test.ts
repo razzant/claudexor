@@ -59,13 +59,14 @@ describe("subject poll floors", () => {
     }
   });
 
-  it("an obsolete credential generation cannot record an in-flight source's429", async () => {
-    let current = true;
+  it("records an in-flight 429 only for the current credential generation", async () => {
+    let calls = 0,
+      current = true;
     const lanes = buildRefresherLanes([
       {
         vendor: "claude",
         refresh: async (cycle) => {
-          current = false;
+          if (++calls === 1) current = false;
           cycle?.pacing?.noteRateLimited(subject, 1000, 600_000);
           return { snapshots: [] };
         },
@@ -75,7 +76,7 @@ describe("subject poll floors", () => {
     await selected.running[0]!.refresh();
     expect(lanes.lanes[0]!.pacer.rateLimitCooldownUntil(1000, subject)).toBeNull();
     current = true;
-    lanes.lanes[0]!.pacer.noteRateLimited(1000, 600_000, subject);
+    await selected.running[0]!.refresh();
     expect(lanes.lanes[0]!.pacer.rateLimitCooldownUntil(1000, subject)).toBe(601_000);
   });
 });

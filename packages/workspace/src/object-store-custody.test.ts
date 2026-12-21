@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { objectIds } from "../test-support/git.js";
 import { controlDir, livePendingRecords } from "./object-store-leases.js";
 import { retainedPairOf } from "./object-store-roots.js";
 import {
@@ -116,6 +117,9 @@ describe("a root record", () => {
     const store = await emptyStore();
     writeFileSync(join(controlDir(store, "roots"), "broken.json"), "{");
     expect(() => liveRootRecords(store)).toThrow(/unreadable; pruning refused/);
+    await expect(pruneObjectStore({ store, graceMs: 0, objectFormat: "sha1" })).rejects.toThrow(
+      /unreadable; pruning refused/,
+    );
   });
 
   // #535 R4 class audit: only ENOENT and ENOTDIR say an owner is gone. An owner under
@@ -191,20 +195,18 @@ describe("the prune walk", () => {
       if (at % 4096 === 0) utimesSync(join(objects, hex.slice(0, 2), hex.slice(2)), old, old);
     }
     let turns = 0;
-    let running = true;
     const tick = () => {
       turns += 1;
-      if (running) setImmediate(tick);
+      timer = setImmediate(tick);
     };
-    setImmediate(tick);
+    let timer = setImmediate(tick);
 
     const pruned = await pruneObjectStore({
       store,
       graceMs: 60_000,
       dryRun: true,
       objectFormat: "sha1",
-    });
-    running = false;
+    }).finally(() => clearImmediate(timer));
 
     expect(pruned.yielded).toBe(false);
     expect(turns).toBeGreaterThanOrEqual(4);
@@ -234,15 +236,16 @@ describe("adopting whole packs", () => {
     const destination = join(root, "destination.git");
     mkdirSync(source);
     git(source, ["init", "-q", "-b", "main"]);
-    const oids: string[] = [];
     for (let at = 0; at < 200; at += 1) {
       writeFileSync(join(source, `f${at}.txt`), `content ${at}\n`);
-      oids.push(git(source, ["hash-object", "-w", `f${at}.txt`]));
     }
     git(source, ["add", "-A"]);
     git(source, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "c"]);
     git(source, ["repack", "-adq"]);
     expect(git(source, ["count-objects", "-v"])).toMatch(/in-pack: 20[0-9]/);
+    const oids = git(source, ["rev-parse", "HEAD:f0.txt", "HEAD:f1.txt", "HEAD:f2.txt"]).split(
+      "\n",
+    );
     git(root, ["init", "-q", "--bare", destination]);
     readSizes.length = 0;
 
@@ -257,13 +260,14 @@ describe("adopting whole packs", () => {
         env: storeEnv(destination),
         objectsDir: join(destination, "objects"),
       },
-      oids.slice(0, 3),
+      oids,
       20,
     );
 
     expect(moved.linkedPacks).toBe(0);
     expect(moved.streamedObjects).toBe(3);
     // Only the fixed header was read: 4 KiB chunks of ids hold 80 KiB and never came.
+    expect(readSizes).toContain(8 + 256 * 4);
     expect(readSizes.every((size) => size <= 8 + 256 * 4)).toBe(true);
   });
 
@@ -296,5 +300,6 @@ describe("adopting whole packs", () => {
 
     expect(moved.linkedPacks).toBe(1);
     expect(moved.streamedObjects).toBe(0);
+    expect(objectIds(destination, storeEnv(destination))).toEqual(listed.slice().sort());
   });
 });

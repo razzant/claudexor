@@ -55,6 +55,7 @@ function facade(
     onList?: (query?: CommandListQuery) => void;
     honorQuery?: boolean;
     onCancel?: (id: string) => void;
+    onFence?: (id: string) => void;
   } = {},
 ): DaemonFacadeClient {
   return {
@@ -81,6 +82,7 @@ function facade(
       return records;
     },
     async fenceDelegationParent(runId) {
+      options.onFence?.(runId);
       return { runId, fenced: true };
     },
     async cancel(id) {
@@ -131,26 +133,15 @@ describe("addressed run detail", () => {
       }),
     );
     const queries: Array<CommandListQuery | undefined> = [];
-    const strict: DaemonFacadeClient = {
-      ...facade([parent, child, ...noise], { honorQuery: true }),
-      async list(query) {
+    const strict = facade([parent, child, ...noise], {
+      honorQuery: true,
+      onList(query) {
         queries.push(query);
         if (!query || (!("id" in query) && !("delegatedFromRunId" in query))) {
           throw new Error("unqualified daemon list on an addressed route");
         }
-        if ("id" in query) {
-          const hit = [parent, child, ...noise].find(
-            (record) => record.id === query.id || record.runId === query.id,
-          );
-          return hit ? [hit] : [];
-        }
-        return [child].filter(
-          (record) =>
-            (record.params as { delegatedFromRunId?: string }).delegatedFromRunId ===
-            query.delegatedFromRunId,
-        );
       },
-    };
+    });
 
     await withApi(strict, async (base) => {
       const response = await get(base, "/runs/run-parent");
@@ -168,7 +159,23 @@ describe("addressed run detail", () => {
     const children = Array.from({ length: 12 }, (_, index) =>
       delegatedChild(`run-kid-${index}`, "run-target", index),
     );
-    const decoysFirst = [runRecord({ id: "job-decoy", runId: "run-decoy" }), ...children, target];
+    const older = runRecord({ id: "job-d1", runId: "run-d1", state: "succeeded" });
+    const fillers: DaemonRunRecord[] = Array.from({ length: 220 }, (_, index) => ({
+      id: `job-fill-${index}`,
+      runId: `run-fill-${index}`,
+      state: "succeeded",
+      params: { parentRunId: "run-unrelated" },
+    }));
+    const child: DaemonRunRecord = {
+      id: "job-child-old",
+      runId: "run-child-old",
+      state: "succeeded",
+      params: {
+        parentRunId: "run-parent-other-field",
+        delegatedFromRunId: "run-d1",
+      },
+    };
+    const decoysFirst = [older, ...fillers, child, ...children, target];
 
     await withApi(facade(decoysFirst, { honorQuery: false }), async (base) => {
       const response = await get(base, "/runs/run-target");
@@ -179,7 +186,22 @@ describe("addressed run detail", () => {
       };
       expect(body.summary.runId).toBe("run-target");
       expect(body.children).toHaveLength(MAX_DELEGATED_CHILDREN);
-      expect(body.children[0]!.runId).toBe("run-kid-0");
+      expect(body.children.map(({ runId }) => runId)).toEqual([
+        "run-kid-0",
+        "run-kid-1",
+        "run-kid-2",
+        "run-kid-3",
+        "run-kid-4",
+        "run-kid-5",
+        "run-kid-6",
+        "run-kid-7",
+      ]);
+      const previous = await get(base, "/runs/run-d1");
+      expect(previous.status).toBe(200);
+      expect(await previous.json()).toMatchObject({
+        summary: { runId: "run-d1" },
+        children: [{ runId: "run-child-old", delegatedFromRunId: "run-d1" }],
+      });
     });
   });
 });
@@ -222,40 +244,71 @@ describe("addressed reads keep the honest present/absent distinctions", () => {
       const response = await get(base, "/runs/run-target");
       expect(response.status).toBe(500);
       // A transport failure is never the 404 an absent run would produce.
-      expect(await response.json()).not.toMatchObject({ code: "http_404" });
+      expect(await response.json()).toMatchObject({ code: "daemon_unreachable" });
     });
   });
 });
 
 describe("Delegate cancellation cascade", () => {
-  it("cancels every transitive descendant, past the direct-child display cap", async () => {
-    const parent = runRecord({ id: "job-parent", runId: "run-parent", params: { delegate: true } });
-    // A deep chain: more descendants than the bounded direct-child projection
-    // shows, and deeper than one generation. Cancellation must reach all of them.
-    const chain = Array.from({ length: MAX_DELEGATED_CHILDREN + 4 }, (_, index) =>
-      delegatedChild(
-        `run-desc-${index}`,
-        index === 0 ? "run-parent" : `run-desc-${index - 1}`,
-        index,
-      ),
-    );
-    const cancelledIds: string[] = [];
-    const daemon = facade([parent, ...chain], { onCancel: (id) => cancelledIds.push(id) });
-
-    await withApi(daemon, async (base) => {
-      const response = await post(base, "/runs/run-parent/control", {
-        control: { kind: "cancel" },
+  it.each([1, MAX_DELEGATED_CHILDREN + 4])(
+    "cancels every transitive descendant at depth %i while leaving an ordinary follow-up active",
+    async (depth) => {
+      const parent: DaemonRunRecord = {
+        id: "job-parent",
+        runId: "run-parent",
+        state: "running",
+        params: { delegate: true },
+        ...(depth > 1 ? { runDir: runDir() } : {}),
+      };
+      const followup: DaemonRunRecord = {
+        id: "job-followup",
+        runId: "run-followup",
+        state: "running",
+        params: { parentRunId: "run-parent" },
+      };
+      // A deep chain: more descendants than the bounded direct-child projection
+      // shows, and deeper than one generation. Cancellation must reach all of them.
+      const chain: DaemonRunRecord[] =
+        depth === 1
+          ? [
+              {
+                id: "job-child",
+                runId: "run-child",
+                state: "running",
+                params: { parentRunId: "run-parent", delegatedFromRunId: "run-parent" },
+              },
+            ]
+          : Array.from({ length: depth }, (_, index) =>
+              delegatedChild(
+                `run-desc-${index}`,
+                index === 0 ? "run-parent" : `run-desc-${index - 1}`,
+                index,
+              ),
+            );
+      const cancelledIds: string[] = [];
+      const fenced: string[] = [];
+      const daemon = facade([parent, ...chain, followup], {
+        onCancel: (id) => cancelledIds.push(id),
+        onFence: (id) => fenced.push(id),
       });
-      expect(response.status).toBe(200);
-      const body = (await response.json()) as { cascadeRunIds: string[] };
-      expect(body.cascadeRunIds).toEqual(chain.map((record) => record.runId));
-      expect(body.cascadeRunIds.length).toBeGreaterThan(MAX_DELEGATED_CHILDREN);
-    });
-    expect(cancelledIds).toEqual(
-      [...chain]
-        .reverse()
-        .map((record) => record.id)
-        .concat("job-parent"),
-    );
-  });
+
+      await withApi(daemon, async (base) => {
+        const response = await post(base, "/runs/run-parent/control", {
+          control: { kind: "cancel" },
+        });
+        expect(response.status).toBe(200);
+        const body = (await response.json()) as { cascadeRunIds: string[] };
+        expect(body.cascadeRunIds).toEqual(chain.map((record) => record.runId));
+        if (depth > 1) expect(body.cascadeRunIds.length).toBeGreaterThan(MAX_DELEGATED_CHILDREN);
+        expect(fenced).toEqual(["run-parent"]);
+        expect(followup.state).toBe("running");
+      });
+      expect(cancelledIds).toEqual(
+        [...chain]
+          .reverse()
+          .map((record) => record.id)
+          .concat("job-parent"),
+      );
+    },
+  );
 });

@@ -10,11 +10,14 @@
  * session has one holder at a time. Readers: the in-run continuation loop,
  * the `continueFrom` run chain and the thread store's projection.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { SessionCapsule, type CredentialProfile } from "@claudexor/schema";
+import { SessionCapsule, type CredentialProfile, type HarnessRunSpec } from "@claudexor/schema";
 import {
   CONTINUITY_PROFILE_LOCATOR_ENV,
+  CONTINUITY_PROFILE_KIND_ENV,
+  CONTINUITY_HELD_FILE_ENV,
   type EnvMap,
   type HarnessContinuityCapability,
 } from "@claudexor/core";
@@ -25,30 +28,69 @@ export function sessionCapsulePath(attemptDir: string): string {
   return join(attemptDir, SESSION_CAPSULE_FILE);
 }
 
-/** Atomic-enough write (temp + rename is overkill for a one-line JSON; a torn
- * write fails `readSessionCapsule`'s parse and reads as "no capsule"). */
+/** Atomic write (temp + rename in the same directory): a process that dies
+ * mid-write leaves the previous capsule in place, never a torn file that
+ * reads as "no capsule" while the session itself is intact. */
 export function writeSessionCapsule(attemptDir: string, capsule: SessionCapsule): void {
   const path = sessionCapsulePath(attemptDir);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(SessionCapsule.parse(capsule), null, 2) + "\n");
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(SessionCapsule.parse(capsule), null, 2) + "\n");
+    renameSync(temp, path);
+  } catch (err) {
+    rmSync(temp, { force: true });
+    throw err;
+  }
 }
 
 export { readSessionCapsule } from "@claudexor/workspace";
+
+/** A handshake identifies native state; only relocation can locate its bytes. */
+export function startedCapsule(
+  previous: SessionCapsule | null,
+  nativeSessionId: string,
+  holderProfileId: string | null,
+  harness: string,
+  spec: HarnessRunSpec,
+): SessionCapsule {
+  const located = previous?.nativeSessionId === nativeSessionId ? previous : null;
+  return {
+    harness,
+    nativeSessionId,
+    holderProfileId,
+    file: located?.file ?? null,
+    mtimeMs: located?.mtimeMs ?? null,
+    sidecars: located?.sidecars ?? [],
+    cwd: spec.cwd,
+    requestedModel: spec.model_hint ?? null,
+  };
+}
 
 /**
  * The EnvMap the adapter's `locate`/`move` resolve a store from: the child's
  * spec env plus the registry locator of the profile that holds the session.
  * The engine names the row's `isolation_locator` under ONE neutral key; the
  * adapter maps it onto its vendor variable (INV-135, no vendor paths here).
+ * A locator-less OAuth row needs its kind to resolve the actual scoped store.
  */
 export function storeEnvFor(
   specEnv: Record<string, string> | undefined,
-  profile: Pick<CredentialProfile, "isolation_locator"> | null | undefined,
+  profile:
+    | (Pick<CredentialProfile, "isolation_locator"> &
+        Partial<Pick<CredentialProfile, "credential_kind">>)
+    | null
+    | undefined,
+  heldFile?: string | null,
 ): EnvMap {
   const locator = profile?.isolation_locator ?? null;
   return {
     ...(specEnv ?? {}),
     ...(locator ? { [CONTINUITY_PROFILE_LOCATOR_ENV]: locator } : {}),
+    ...(!locator && profile?.credential_kind === "oauth_token"
+      ? { [CONTINUITY_PROFILE_KIND_ENV]: profile.credential_kind }
+      : {}),
+    ...(heldFile ? { [CONTINUITY_HELD_FILE_ENV]: heldFile } : {}),
   };
 }
 

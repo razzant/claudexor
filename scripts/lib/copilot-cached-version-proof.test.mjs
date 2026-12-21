@@ -248,26 +248,32 @@ describe.skipIf(process.platform === "win32")(
     });
 
     test("keeps the full output of the seed, the direct asks and each sync question in named files", () => {
-      const labels = [
-        "seed",
-        "direct-unswitched",
-        "engine-sync-1-first-switched",
-        "engine-sync-2-same-switched-reread",
-        "direct-switched",
-        "engine-sync-3-control-without-switch",
-      ];
+      const answers = {
+        seed: "1.0.112",
+        "direct-unswitched": "1.0.112",
+        "engine-sync-1-first-switched": "1.0.110",
+        "engine-sync-2-same-switched-reread": "1.0.110",
+        "direct-switched": "1.0.110",
+        "engine-sync-3-control-without-switch": "1.0.112",
+      };
       expect(readdirSync(passing.evidenceDir).sort()).toEqual(
-        labels.flatMap((label) => [`${label}.stderr.txt`, `${label}.stdout.txt`]).sort(),
+        Object.keys(answers)
+          .flatMap((label) => [`${label}.stderr.txt`, `${label}.stdout.txt`])
+          .sort(),
       );
+      for (const [label, version] of Object.entries(answers)) {
+        const output = (stream) =>
+          readFileSync(join(passing.evidenceDir, `${label}.${stream}.txt`), "utf8");
+        expect(output("stdout"), label).toBe(
+          `GitHub Copilot CLI ${version}.\nRun 'copilot update' to check for updates.\n`,
+        );
+        expect(output("stderr"), label).toBe("vendor note ".repeat(500));
+      }
       const { stderr, stdout } = passing.consumers.moduleSync.cold.child;
       expect(stderr.length).toBe("vendor note ".length * 500);
       expect(stderr.preview.length).toBeLessThan(stderr.length);
-      expect(readFileSync(join(passing.evidenceDir, stderr.file), "utf8")).toHaveLength(
-        stderr.length,
-      );
-      expect(readFileSync(join(passing.evidenceDir, stdout.file), "utf8")).toBe(
-        "GitHub Copilot CLI 1.0.110.\nRun 'copilot update' to check for updates.\n",
-      );
+      expect(stderr.file).toBe("engine-sync-1-first-switched.stderr.txt");
+      expect(stdout.file).toBe("engine-sync-1-first-switched.stdout.txt");
     });
 
     test.each([
@@ -295,6 +301,7 @@ describe.skipIf(process.platform === "win32")(
       {
         name: "a first question stopped at the limit once",
         options: { spawn: stopping((asked) => asked === 1) },
+        reread: "1.0.110",
         precondition: "established",
         outcome: "unanswered_timeout",
         reason: /first switched question gave unanswered_timeout/,
@@ -318,7 +325,11 @@ describe.skipIf(process.platform === "win32")(
       );
       expect(verdict.coldStart).toMatchObject({ status: "failed", outcome: expected.outcome });
       expect(allReasons(verdict)).toMatch(expected.reason);
-      expect(proofSummary(evidence, verdict)).toContain(`(${expected.outcome})`);
+      if (expected.reread)
+        expect(evidence.consumers.moduleSync.reread.selection.version).toBe(expected.reread);
+      const summary = proofSummary(evidence, verdict);
+      expect(summary.split("\n")[0]).toMatch(/: FAILED$/);
+      expect(summary).toContain(`(${expected.outcome})`);
       const { census } = evidence.unwarmed;
       if (expected.outcome === "unanswered_timeout") {
         // The census keeps its complete listing beside the matching lines.
@@ -349,6 +360,8 @@ describe.skipIf(process.platform === "win32")(
       expect(verdict.coldStart).toMatchObject({ status: "not_run", outcome: "answered_installed" });
       expect(allReasons(verdict)).toMatch(/existed before the first switched question/);
       expect(verdict.status).toBe("not_run");
+      expect(PROOF_EXIT[verdict.status]).not.toBe(0);
+      expect(proofSummary(evidence, verdict).split("\n")[0]).toMatch(/: NOT_RUN$/);
     });
 
     const timedOut = (read) => {
@@ -378,13 +391,6 @@ describe.skipIf(process.platform === "win32")(
         reason: /re-read reported no version/,
       },
       {
-        name: "a stopped cold question despite an answered re-read",
-        status: "failed",
-        part: ["coldStart", "failed"],
-        mutate: (e) => timedOut(e.consumers.moduleSync.cold),
-        reason: /first switched question gave unanswered_timeout/,
-      },
-      {
         name: "a stopped cold question without an unswitched version",
         status: "failed",
         part: ["coldStart", "failed"],
@@ -400,13 +406,6 @@ describe.skipIf(process.platform === "win32")(
         part: ["coldStart", "failed"],
         mutate: (e) => (e.consumers.moduleSync.cold.selection.version = "1.0.112"),
         reason: /first switched question gave 1\.0\.112/,
-      },
-      {
-        name: "an installed package extracted before the first question",
-        status: "not_run",
-        part: ["coldStart", "not_run"],
-        mutate: (e) => (e.unwarmed.marker.state = "present"),
-        reason: /existed before the first switched question/,
       },
       {
         name: "an extraction marker that could not be read",
@@ -430,11 +429,18 @@ describe.skipIf(process.platform === "win32")(
         reason: /run flags lack/,
       },
       {
-        name: "another native selection",
+        name: "a native selection error",
         status: "failed",
         part: ["cacheAnswer", "failed"],
         mutate: (e) => (e.consumers.nativeRunSelection = { error: "differs" }),
-        reason: /native run selection/,
+        reason: /native run selection: differs/,
+      },
+      {
+        name: "another native selection",
+        status: "failed",
+        part: ["cacheAnswer", "failed"],
+        mutate: (e) => (e.consumers.nativeRunSelection = { path: "other/copilot" }),
+        reason: /native run selection selected other\/copilot/,
       },
       {
         name: "a control without the contrast",
@@ -501,7 +507,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test("chooses the newest stable release and the one before it", () => {
-  const published = ["1.0.9", "1.0.10", "1.0.11-0", "1.0.11", "1.0.12", "1.0.13-1.unstable"];
+  const published = ["1.0.12", "1.0.9", "1.0.11-0", "1.0.11", "1.0.10", "1.0.13-1.unstable"];
   expect(chooseVersions(published)).toEqual({ installed: "1.0.11", cached: "1.0.12" });
   expect(chooseVersions(["1.0.12", "1.0.13-0"])).toBeNull();
 });
@@ -529,7 +535,9 @@ test("removes credentials, Copilot variables and overrides; Windows keeps its re
     XDG_CACHE_HOME: join("/h", ".cache"),
     XDG_STATE_HOME: join("/h", ".local", "state"),
   });
-  expect(proofEnvironment(source, { ...options, home: "C:\\U", platform: "win32" })).toEqual({
+  const windows = { ...source, USERPROFILE: "C:\\U" };
+  expect(proofEnvironment(windows, { ...options, home: "C:\\U", platform: "win32" })).toEqual({
+    USERPROFILE: "C:\\U",
     PATH: "/bin",
     LOCALAPPDATA: "C:\\L",
     HOME: "C:\\U",
@@ -594,7 +602,7 @@ test.skipIf(process.platform === "win32")(
 test.each([
   ["linux", "ps"],
   ["win32", "powershell.exe"],
-])("a %s census keeps only processes below the installed package", (platform, binary) => {
+])("a %s census filters process lines by the installed package path", (platform, binary) => {
   const spawn = vi.fn(() => ({
     status: 0,
     stdout: "1 0 /PKG/copilot --version\n2 0 /other/node\n",

@@ -93,8 +93,25 @@ describe("routing cost evidence", () => {
 
   it("preserves compatible observed history on auth-only records and clears it on unpriced work", () => {
     const root = temporaryConfig();
-    recordHarnessMetric(root, "adapter", { costUsd: 0.2, durationMs: 1_000 });
+    recordHarnessMetric(root, "adapter", {
+      costUsd: 0.2,
+      durationMs: 1000,
+      authMode: "local_session",
+    });
+    expect(loadHarnessMetrics(root).adapter).toMatchObject({
+      samples: 1,
+      last_auth_mode: "local_session",
+    });
+    recordHarnessMetric(root, "adapter", { authMode: "api_key" });
+    expect(loadHarnessMetrics(root).adapter).toMatchObject({
+      samples: 1,
+      last_auth_mode: "api_key",
+    });
     recordHarnessMetric(root, "adapter", { costUsd: 0.4, durationMs: 2_000 });
+    expect(loadHarnessMetrics(root).adapter).toMatchObject({
+      samples: 2,
+      last_auth_mode: "api_key",
+    });
     recordHarnessMetric(root, "adapter", { authMode: "api_key" });
     expect(loadHarnessMetrics(root).adapter).toEqual({
       avg_cost_usd: 0.26,

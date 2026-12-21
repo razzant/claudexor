@@ -19,6 +19,8 @@ import { GROK_PROGRAM } from "../../harness-grok/src/program.js";
 import { OPENCODE_PROGRAM } from "../../harness-opencode/src/program.js";
 import { inspectHarness, runHarnessUpdate } from "./harness-maintenance.js";
 import {
+  writeWindowsImage as image,
+  writeNpmLauncher,
   SCRIPT,
   executable,
   result,
@@ -35,15 +37,20 @@ function world() {
   roots.push(w.home);
   return w;
 }
-function oldCopy(w: ReturnType<typeof world>, remote = false) {
+// A dangling launcher is still a directory entry, even when existsSync is false.
+function expectLauncher(path: string, retained: boolean) {
+  if (retained) expect(existsSync(path), path).toBe(true);
+  else expect(lstatSync(path, { throwIfNoEntry: false }), path).toBeUndefined();
+}
+function oldCopy(w: ReturnType<typeof world>, remote = false, name = "@fixture/harness") {
   const prefix = join(w.home, remote ? ".claudexor/remote/vendor" : ".claudexor/node");
-  const pkg = join(prefix, "lib/node_modules/@fixture/harness");
+  const pkg = join(prefix, "lib/node_modules", name);
   const entry = join(pkg, "bin/fixture-harness");
   executable(entry);
   writeFileSync(
     join(pkg, "package.json"),
     JSON.stringify({
-      name: "@fixture/harness",
+      name,
       version: "9.9.9",
       bin: { "fixture-harness": "bin/fixture-harness" },
     }),
@@ -166,7 +173,7 @@ throw new Error('The child must die while the package is hidden');
       expect(acknowledgments).toContain(`Recovering interrupted npm conversion at ${hidden}.`);
       expect(existsSync(hidden)).toBe(false);
       expect(existsSync(old.pkg)).toBe(!acceptable);
-      expect(existsSync(old.launcher)).toBe(!acceptable);
+      expectLauncher(old.launcher, !acceptable);
       expect(receipt.after?.version).toBe(acceptable ? "2.0.0" : "1.0.0");
       expect(receipt.ok).toBe(acceptable);
       expect(receipt.limitations.join(" ")).not.toContain("hidden package identity is not proven");
@@ -280,7 +287,7 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
       expect(commands).toBe(exactRan ? 2 : 1);
       expect(receipt.after?.version).toBe(answers ? (exactRan ? "3.0.0" : "2.0.0") : "1.0.0");
       expect(existsSync(old.pkg)).toBe(!answers);
-      expect(existsSync(old.launcher)).toBe(!answers);
+      expectLauncher(old.launcher, !answers);
       expect(existsSync(`${old.pkg}.claudexor-converted`)).toBe(false);
       if (answers) {
         expect(receipt.problem).toBeNull();
@@ -292,19 +299,20 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
   );
   it("updates a person's npm copy without converting when the adapter never owned that package", async () => {
     const w = world();
-    const old = oldCopy(w);
+    const old = oldCopy(w, false, "@xai-official/grok");
     w.program.legacyNpmPackage = GROK_PROGRAM.legacyNpmPackage;
     const calls: string[] = [];
-    const fetcher = vi.fn();
+    const fetcher = vi.fn(w.options.fetch);
     w.options.fetch = fetcher;
     w.options.spawn = ((bin: string, args: readonly string[] = [], opts: SpawnSyncOptions = {}) => {
       if (args[0] === "--version") return spawnSync(bin, args, opts);
       calls.push(bin);
       return result("Vendor update handled this copy");
     }) as typeof spawnSync;
-    expect((await runHarnessUpdate("fixture", undefined, w.options)).ok).toBe(true);
-    expect(calls).toEqual([old.launcher]);
+    const receipt = await runHarnessUpdate("fixture", undefined, w.options);
     expect(fetcher).not.toHaveBeenCalled();
+    expect(receipt.ok).toBe(true);
+    expect(calls).toEqual([old.launcher]);
     expect(existsSync(old.pkg)).toBe(true);
     expect(existsSync(old.launcher)).toBe(true);
   });
@@ -367,7 +375,7 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
     async (remote) => {
       const w = world();
       const old = oldCopy(w, remote);
-      const calls: string[] = [];
+      const calls: { binary: string; args: string[]; script?: string }[] = [];
       w.options.spawn = ((
         bin: string,
         args: readonly string[] = [],
@@ -375,12 +383,18 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
       ) => {
         if (args[0] === "query") return result("", 1);
         if (args[0] === "--version") return spawnSync(bin, args, opts);
-        calls.push(bin);
+        const path = args[0];
+        calls.push({
+          binary: bin,
+          args: [...args],
+          script: path && existsSync(path) ? readFileSync(path, "utf8") : undefined,
+        });
         executable(w.installed, "2.0.0");
         return result("Installed vendor copy");
       }) as typeof spawnSync;
       const receipt = await runHarnessUpdate("fixture", undefined, w.options);
-      expect(calls).toEqual(["/bin/sh"]);
+      const path = receipt.commands[0]!.args[0]!;
+      expect(calls).toEqual([{ binary: "/bin/sh", args: [path], script: SCRIPT }]);
       expect(receipt).toMatchObject({
         ok: true,
         outcome: "changed",
@@ -388,13 +402,13 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
         after: { path: w.installed, version: "2.0.0" },
       });
       expect(existsSync(old.pkg)).toBe(false);
-      expect(existsSync(old.launcher)).toBe(false);
+      expectLauncher(old.launcher, false);
       expect(receipt.commands[0]!.script).toEqual({
         url: "https://example.invalid/install",
         size: Buffer.byteLength(SCRIPT),
         sha256: createHash("sha256").update(SCRIPT).digest("hex"),
       });
-      expect(existsSync(receipt.commands[0]!.args[0]!)).toBe(false);
+      expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined();
     },
   );
   it.each([true, false])(
@@ -406,14 +420,6 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
         entry = join(pkg, "bin/fixture-harness.exe");
       const launcher = join(prefix, "fixture-harness.cmd"),
         installed = `${w.installed}.exe`;
-      const image = (path: string) => {
-        const bytes = Buffer.alloc(512);
-        bytes.write("MZ");
-        bytes.writeUInt32LE(128, 60);
-        bytes.write("PE\0\0", 128);
-        mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(path, bytes);
-      };
       image(entry);
       writeFileSync(
         join(pkg, "package.json"),
@@ -422,20 +428,7 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
           bin: { "fixture-harness": "bin/fixture-harness.exe" },
         }),
       );
-      writeFileSync(
-        launcher,
-        [
-          "@ECHO off",
-          "GOTO start",
-          ":find_dp0",
-          "SET dp0=%~dp0",
-          "EXIT /b",
-          ":start",
-          "SETLOCAL",
-          "CALL :find_dp0",
-          '"%dp0%\\node_modules\\@fixture\\harness\\bin\\fixture-harness.exe"   %*',
-        ].join("\r\n"),
-      );
+      writeNpmLauncher(launcher);
       w.program.platforms.win32 = {
         ...w.program.platforms.darwin!,
         install: { kind: "exec", command: "fixture-installer.exe", args: [] },
@@ -470,42 +463,24 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
       expect(existsSync(launcher)).toBe(!verified);
     },
   );
-  it.each(["installer", "missing-version", "explicit-old-override"])(
-    "failed conversion preserves the old copy (%s)",
-    async (failure) => {
-      const w = world();
-      const old = oldCopy(w);
-      if (failure === "explicit-old-override") w.options.sourceEnv!.FIXTURE_BIN = old.launcher;
-      w.options.spawn = ((
-        bin: string,
-        args: readonly string[] = [],
-        opts: SpawnSyncOptions = {},
-      ) => {
-        if (args[0] === "query") return result("", 1);
-        if (args[0] === "--version") return spawnSync(bin, args, opts);
-        if (failure !== "installer")
-          executable(w.installed, failure === "missing-version" ? "" : "2.0.0");
-        return result(
-          failure === "installer" ? "Download failed" : "Installed",
-          failure === "installer" ? 9 : 0,
-        );
-      }) as typeof spawnSync;
-      const receipt = await runHarnessUpdate("fixture", undefined, w.options);
-      expect(receipt.ok).toBe(false);
-      expect(receipt.problem?.message).toMatch(
-        failure === "installer"
-          ? /Download failed/
-          : failure === "explicit-old-override"
-            ? /override pins/
-            : /conversion removed nothing/,
-      );
-      expect(existsSync(old.pkg)).toBe(true);
-      expect((await inspectHarness("fixture", w.options)).selection).toMatchObject({
-        path: old.launcher,
-        version: "1.0.0",
-      });
-    },
-  );
+  it("preserves the npm copy when the installed program answers with an empty version", async () => {
+    const w = world();
+    const old = oldCopy(w);
+    w.options.spawn = ((bin: string, args: readonly string[] = [], opts: SpawnSyncOptions = {}) => {
+      if (args[0] === "query") return result("", 1);
+      if (args[0] === "--version") return spawnSync(bin, args, opts);
+      executable(w.installed, "");
+      return result("Installed");
+    }) as typeof spawnSync;
+    const receipt = await runHarnessUpdate("fixture", undefined, w.options);
+    expect(receipt.ok).toBe(false);
+    expect(receipt.problem?.message).toContain("conversion removed nothing");
+    expect(existsSync(old.pkg)).toBe(true);
+    expect((await inspectHarness("fixture", w.options)).selection).toMatchObject({
+      path: old.launcher,
+      version: "1.0.0",
+    });
+  });
   it.each(
     [false, true].flatMap((failExact) =>
       [0, 2316632107].map((installerExit) => ({ failExact, installerExit })),
@@ -516,9 +491,12 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
       const w = world();
       const old = oldCopy(w);
       const prepared: unknown[] = [];
+      const exactCalls: string[][] = [];
       w.options.beforeMutation = async (receipt) => {
-        prepared.push(structuredClone(receipt.commands));
-        expect(existsSync(old.pkg)).toBe(true);
+        prepared.push({
+          commands: structuredClone(receipt.commands),
+          present: existsSync(old.pkg),
+        });
       };
       w.options.spawn = ((
         bin: string,
@@ -531,14 +509,23 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
           executable(w.installed, "2.0.0");
           return result("Native installed", installerExit);
         }
-        expect(bin).toBe(w.installed);
-        expect(args).toEqual(["update", "--version", "3.4.5"]);
+        exactCalls.push([bin, ...args]);
         if (failExact) return result("Exact release unavailable", 7);
         executable(w.installed, "3.4.5");
         return result("Exact installed");
       }) as typeof spawnSync;
       const receipt = await runHarnessUpdate("fixture", "3.4.5", w.options);
-      expect(prepared).toHaveLength(2);
+      expect(prepared).toMatchObject([
+        { commands: [{ binary: "/bin/sh" }], present: true },
+        {
+          commands: [
+            { binary: "/bin/sh" },
+            { binary: w.installed, args: ["update", "--version", "3.4.5"] },
+          ],
+          present: true,
+        },
+      ]);
+      expect(exactCalls).toEqual([[w.installed, "update", "--version", "3.4.5"]]);
       expect(receipt.commands).toHaveLength(2);
       expect(receipt.exitCode).toBe(failExact ? 7 : 0);
       expect(receipt.limitations).toContain(`Vendor installer exit status: ${installerExit}.`);
@@ -548,8 +535,13 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
         path: failExact ? old.launcher : w.installed,
         version: failExact ? "1.0.0" : "3.4.5",
       });
-      if (failExact)
+      if (failExact) {
         expect(receipt.progress).toEqual(["Native installed", "Exact release unavailable"]);
+        expect(receipt.problem).toMatchObject({
+          code: "vendor_command_failed",
+          message: installerExit === 0 ? "Exact release unavailable" : "Native installed",
+        });
+      }
       // A failed installer stays the problem, and the exact step's failure stays visible.
       expect(
         receipt.limitations.includes(
@@ -622,7 +614,7 @@ echo ${commands === 1 ? "2.0.0" : "3.0.0"}
       const receipt = await runHarnessUpdate("fixture", exact ? "1.19.6" : undefined, w.options);
       expect(receipt.ok).toBe(accepted);
       expect(existsSync(old.pkg)).toBe(!accepted);
-      expect(existsSync(old.launcher)).toBe(!accepted);
+      expectLauncher(old.launcher, !accepted);
       expect(receipt.after?.version).toBe(accepted ? (exact ? "1.19.6" : "1.19.5") : "1.18.9");
       expect(commands).toHaveLength(accepted && exact ? 2 : 1);
       if (!accepted) {
@@ -751,64 +743,59 @@ echo 1.18.0
     // One inventory read, then two reads before and two after: none without the switch.
     expect(asked(log)).toEqual(Array(5).fill("--fixture-no-update --version"));
   });
-  it.each([false, true])(
-    "accepts a nonzero installer only when it leaves an acceptable replacement (%s)",
-    async (healthy) => {
+  it.each([
+    {
+      replacement: "1.0.109",
+      healthy: true,
+      exit: 2316632107,
+      message: "No available upgrade found",
+    },
+    {
+      replacement: "0.9.0",
+      healthy: false,
+      exit: 2316632107,
+      message: "No available upgrade found",
+    },
+    { replacement: null, healthy: false, exit: 2316632107, message: "No available upgrade found" },
+    { replacement: null, healthy: false, exit: 9, message: "Download failed" },
+  ])(
+    "checks the replacement and preserves a nonzero installer result: %j",
+    async ({ replacement, healthy, exit, message }) => {
       const w = world(),
         old = oldCopy(w);
-      w.program.versionScheme = "semver";
-      executable(w.installed, healthy ? "1.0.109" : "0.9.0");
+      if (replacement) {
+        w.program.versionScheme = "semver";
+        executable(w.installed, replacement);
+      }
       w.options.spawn = ((
         bin: string,
         args: readonly string[] = [],
         opts: SpawnSyncOptions = {},
-      ) =>
-        args[0] === "--version"
-          ? spawnSync(bin, args, opts)
-          : result("No available upgrade found", 2316632107)) as typeof spawnSync;
+      ) => {
+        if (args[0] === "query") return result("", 1);
+        return args[0] === "--version" ? spawnSync(bin, args, opts) : result(message, exit);
+      }) as typeof spawnSync;
       const receipt = await runHarnessUpdate("fixture", undefined, w.options);
-      expect(receipt).toMatchObject({
-        ok: healthy,
-        exitCode: 2316632107,
-        progress: ["No available upgrade found"],
-      });
+      expect(receipt).toMatchObject({ ok: healthy, exitCode: exit, progress: [message] });
       expect(existsSync(old.pkg)).toBe(!healthy);
+      expectLauncher(old.launcher, !healthy);
       if (healthy) {
         expect(receipt.limitations.join(" ")).toContain("installer exited 2316632107");
         expect(receipt.limitations.join(" ")).not.toContain("npm copy conversion failed");
       } else {
-        // The installer's exit remains the problem; the conversion's own
-        // reason is retained beside it instead of disappearing (#672).
-        expect(receipt.problem).toMatchObject({
-          code: "vendor_command_failed",
-          message: "No available upgrade found",
-        });
+        expect(receipt.problem).toMatchObject({ code: "vendor_command_failed", message });
+        const reason = replacement
+          ? `(conversion_older_program): After the installer, ${w.installed} version 0.9.0 is found first and is older than the selected 1.0.0; the installer's copy may be hidden behind it. Conversion removed nothing.`
+          : "(conversion_verification_failed): Vendor installation did not produce a selected program with a version while the old npm launcher was masked; conversion removed nothing";
         expect(receipt.limitations).toContain(
-          `After the installer exited 2316632107, npm copy conversion failed (conversion_older_program): After the installer, ${w.installed} version 0.9.0 is found first and is older than the selected 1.0.0; the installer's copy may be hidden behind it. Conversion removed nothing.`,
+          `After the installer exited ${exit}, npm copy conversion failed ${reason}`,
         );
+        const retained = { path: old.launcher, version: "1.0.0" };
+        expect(receipt.after).toMatchObject(retained);
+        expect((await inspectHarness("fixture", w.options)).selection).toMatchObject(retained);
       }
     },
   );
-  it("retains why conversion failed after a nonzero installer left no versioned replacement", async () => {
-    const w = world(),
-      old = oldCopy(w);
-    w.options.spawn = ((bin: string, args: readonly string[] = [], opts: SpawnSyncOptions = {}) =>
-      args[0] === "--version"
-        ? spawnSync(bin, args, opts)
-        : result("No available upgrade found", 2316632107)) as typeof spawnSync;
-    const receipt = await runHarnessUpdate("fixture", undefined, w.options);
-    expect(receipt).toMatchObject({
-      ok: false,
-      exitCode: 2316632107,
-      problem: { code: "vendor_command_failed", message: "No available upgrade found" },
-      after: { path: old.launcher, version: "1.0.0" },
-    });
-    expect(receipt.limitations).toContain(
-      "After the installer exited 2316632107, npm copy conversion failed (conversion_verification_failed): Vendor installation did not produce a selected program with a version while the old npm launcher was masked; conversion removed nothing",
-    );
-    expect(existsSync(old.pkg)).toBe(true);
-    expect(existsSync(old.launcher)).toBe(true);
-  });
   it("keeps the commit-point failure and the hidden package when the old npm copy cannot be restored", async () => {
     const w = world(),
       old = oldCopy(w);
@@ -968,6 +955,8 @@ echo 1.18.0
         ok: healthy,
         exitCode: exit,
         progress: ["Cleaning up npm installations"],
+        outcome: "changed",
+        mutation: "applied",
       });
       expect(existsSync(old.pkg)).toBe(false);
       expect(receipt.after?.version).toBe(healthy ? "2.1.322" : null);
@@ -1024,6 +1013,12 @@ echo 1.18.0
         problem: { code: "program_action_unavailable", message: row.actions.update.reason },
       });
     }
+    expect(existsSync(old.pkg)).toBe(true);
+    expect((await inspectHarness("fixture", w.options)).selection).toMatchObject({
+      path: old.launcher,
+      version: "1.0.0",
+      overrideValue: old.launcher,
+    });
     expect(fetcher).not.toHaveBeenCalled();
     expect(cleanup).not.toHaveBeenCalled();
     expect(existsSync(old.entry)).toBe(true);
@@ -1039,7 +1034,7 @@ echo 1.18.0
   });
   it.each(
     [false, true].flatMap((dryRun) =>
-      ["answers", "second", "never"].map((answer) => ({ dryRun, answer })),
+      (["answers", "second", "never"] as const).map((answer) => ({ dryRun, answer })),
     ),
   )(
     "Install verifies its before and final state, including a dry run: %j",
@@ -1048,9 +1043,11 @@ echo 1.18.0
       const healthy = answer !== "never";
       executable(w.installed);
       const marker = join(w.home, "first-version-ask");
+      const log = join(w.home, "version-asks");
       writeFileSync(
         w.installed,
         `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
 if [ '${answer}' = never ]; then exit 1; fi
 if [ '${answer}' = second ] && [ ! -e '${marker}' ]; then : > '${marker}'; exit 1; fi
 echo 1.0.0
@@ -1073,6 +1070,8 @@ echo 1.0.0
       );
       expect(receipt.before?.version).toBe(healthy ? "1.0.0" : null);
       expect(receipt.after?.version).toBe(healthy ? "1.0.0" : null);
+      const reads = { answers: 2, second: 3, never: 4 }[answer];
+      expect(asked(log)).toEqual(Array(reads).fill("--version"));
       expect(
         receipt.limitations.filter((line) => line.includes("next check answered")),
       ).toHaveLength(answer === "second" ? 1 : 0);
@@ -1114,7 +1113,7 @@ ${answers ? "echo 1.5.0" : "exit 1"}
         problem: answers ? { code: "conversion_older_program" } : null,
       });
       expect(existsSync(old.pkg)).toBe(answers);
-      expect(existsSync(old.launcher)).toBe(answers);
+      expectLauncher(old.launcher, answers);
       expect(
         receipt.limitations.filter((line) => line.includes("next check answered")),
       ).toHaveLength(answers ? 1 : 0);
@@ -1193,41 +1192,52 @@ ${answers ? "echo 1.5.0" : "exit 1"}
     expect(selected.actions.update.available).toBe(true);
     expect(selected.actions.install.reason).toBe("A program is already selected; use Update.");
   });
-  it("acknowledges profile cleanup paths before removal and records effects even when the program stays unchanged", async () => {
-    const w = world();
-    executable(w.installed);
-    const removedPath = join(w.home, "obsolete-profile-program");
-    writeFileSync(removedPath, "fixture");
-    const acknowledgments: unknown[] = [];
-    const receipt = await runHarnessUpdate("fixture", undefined, {
-      ...w.options,
-      credentialProfiles: [],
-      planProfileProgramCleanup: (_profiles, _selected, mode) => ({
-        paths: mode?.recoverOnly ? [] : [removedPath],
-        limitations: [],
-        execute: () => {
-          expect(acknowledgments).toHaveLength(2);
-          rmSync(removedPath);
-          return { removed: [removedPath], limitations: [] };
+  it.each([false, true])(
+    "acknowledges paths before cleanup, then verifies selection (broken: %s)",
+    async (breaks) => {
+      const w = world();
+      executable(w.installed);
+      const removedPath = join(w.home, "obsolete-profile-program");
+      writeFileSync(removedPath, "fixture");
+      const acknowledgments: unknown[] = [];
+      let acknowledgedAtRemoval = 0;
+      const receipt = await runHarnessUpdate("fixture", undefined, {
+        ...w.options,
+        credentialProfiles: [],
+        planProfileProgramCleanup: (_profiles, _selected, mode) => ({
+          paths: mode?.recoverOnly ? [] : [removedPath],
+          limitations: [],
+          execute: () => {
+            acknowledgedAtRemoval = acknowledgments.length;
+            rmSync(removedPath);
+            if (breaks) rmSync(w.installed);
+            return { removed: [removedPath], limitations: [] };
+          },
+        }),
+        beforeMutation: async (evidence) => {
+          acknowledgments.push({ present: existsSync(removedPath), ...structuredClone(evidence) });
         },
-      }),
-      beforeMutation: async (evidence) => {
-        acknowledgments.push(JSON.parse(JSON.stringify(evidence)));
-        expect(existsSync(removedPath)).toBe(true);
-      },
-    });
-    expect(receipt).toMatchObject({
-      ok: true,
-      outcome: "not_changed",
-      mutation: "applied",
-      profileCleanup: { plannedPaths: [removedPath], removedPaths: [removedPath] },
-    });
-    expect((acknowledgments[1] as typeof receipt).profileCleanup?.removedPaths).toEqual([]);
-    expect((acknowledgments[1] as typeof receipt).after).toMatchObject({
-      path: w.installed,
-      version: "1.0.0",
-    });
-  });
+      });
+      expect(acknowledgedAtRemoval).toBe(2);
+      expect(acknowledgments).toMatchObject([
+        { present: true },
+        {
+          present: true,
+          profileCleanup: { plannedPaths: [removedPath], removedPaths: [] },
+          after: { path: w.installed, version: "1.0.0" },
+        },
+      ]);
+      expect(existsSync(removedPath)).toBe(false);
+      expect(receipt).toMatchObject({
+        ok: !breaks,
+        after: { version: breaks ? null : "1.0.0" },
+        outcome: breaks ? "changed" : "not_changed",
+        mutation: "applied",
+        profileCleanup: { plannedPaths: [removedPath], removedPaths: [removedPath] },
+        problem: breaks ? { code: "program_verification_failed" } : null,
+      });
+    },
+  );
   it.each([
     { answer: "answers", copies: 2 },
     { answer: "second", copies: 2 },
@@ -1318,33 +1328,6 @@ echo 2.0.0
       answer === "second" ? 1 : 0,
     );
   });
-  it.each([false, true])(
-    "verifies the selected program after cleanup (cleanup breaks selection: %s)",
-    async (breaks) => {
-      const w = world();
-      executable(w.installed);
-      const path = join(w.home, "obsolete");
-      writeFileSync(path, "old");
-      const receipt = await runHarnessUpdate("fixture", undefined, {
-        ...w.options,
-        credentialProfiles: [],
-        planProfileProgramCleanup: (_profiles, _selected, mode) => ({
-          paths: mode?.recoverOnly ? [] : [path],
-          limitations: [],
-          execute() {
-            rmSync(path);
-            if (breaks) rmSync(w.installed);
-            return { removed: [path], limitations: [] };
-          },
-        }),
-      });
-      expect(receipt.ok).toBe(!breaks);
-      expect(receipt.after?.version).toBe(breaks ? null : "1.0.0");
-      expect(receipt.problem).toEqual(
-        breaks ? expect.objectContaining({ code: "program_verification_failed" }) : null,
-      );
-    },
-  );
   it.each(
     [false, true].flatMap((dependent) =>
       [false, true].flatMap((override) =>
@@ -1406,7 +1389,7 @@ echo 2.0.0
         planProfileProgramCleanup: planCursorProfileProgramCleanup,
       });
       expect(receipt).toMatchObject({ ok: true, after: { version: "2026.11.10-731fb78" } });
-      expect(existsSync(target)).toBe(dependent);
+      expectLauncher(target, dependent);
       expect(existsSync(hidden)).toBe(false);
       if (dependent) {
         expect(receipt.profileCleanup?.removedPaths).toEqual([]);
@@ -1433,7 +1416,14 @@ echo 2.0.0
       executable(w.installed, "2.0.0");
       return result();
     }) as typeof spawnSync;
-    expect((await runHarnessUpdate("fixture", undefined, w.options)).ok).toBe(true);
+    const receipt = await runHarnessUpdate("fixture", undefined, w.options);
+    expect(receipt).toMatchObject({
+      ok: true,
+      outcome: "changed",
+      before: { version: "1.0.0" },
+      after: { version: "2.0.0" },
+      commands: [{ binary: w.installed, args: ["update"] }],
+    });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it("reports a changed unselected copy while keeping the selected wrapper", async () => {
@@ -1483,35 +1473,54 @@ echo 2.0.0
     expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(env).not.toHaveProperty("RANDOM_SECRET");
     expect(receipt.progress).toHaveLength(40);
+    expect(receipt.progress[0]).toBe("line 6");
+    expect(receipt.progress.at(-1)).toBe("Authorization: [redacted]");
     expect(receipt.progress.join("\n")).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789");
   });
-  it("awaits durable evidence before mutation and does not mutate if it is rejected", async () => {
-    const w = world();
-    executable(w.installed);
-    let mutated = false;
-    w.options.spawn = ((bin: string, args: readonly string[] = [], opts: SpawnSyncOptions = {}) => {
-      if (args[0] === "--version") return spawnSync(bin, args, opts);
-      mutated = true;
-      return result();
-    }) as typeof spawnSync;
-    const receipt = await runHarnessUpdate("fixture", undefined, {
-      ...w.options,
-      beforeMutation: async (evidence) => {
-        expect(evidence).toMatchObject({
+  it.each(["absent", "empty"])(
+    "stops and releases the install lease on failed acknowledgment (code: %s)",
+    async (code) => {
+      const w = world();
+      executable(w.installed);
+      let mutated = false;
+      w.options.spawn = ((
+        bin: string,
+        args: readonly string[] = [],
+        opts: SpawnSyncOptions = {},
+      ) => {
+        if (args[0] === "--version") return spawnSync(bin, args, opts);
+        mutated = true;
+        return result();
+      }) as typeof spawnSync;
+      const lock = join(w.home, ".claudexor", "harness-install.lock");
+      const attempts: unknown[] = [];
+      const receipt = await runHarnessUpdate("fixture", undefined, {
+        ...w.options,
+        beforeMutation: async (evidence) => {
+          attempts.push({ locked: existsSync(lock), ...structuredClone(evidence) });
+          const error = new Error("store unavailable");
+          if (code === "empty") Object.assign(error, { code: "" });
+          throw error;
+        },
+      });
+      expect(attempts).toMatchObject([
+        {
+          locked: true,
           phase: "installing",
           before: { version: "1.0.0" },
           commands: [{ binary: w.installed, args: ["update"] }],
-        });
-        throw new Error("store unavailable");
-      },
-    });
-    expect(mutated).toBe(false);
-    expect(receipt).toMatchObject({
-      ok: false,
-      mutation: "none",
-      problem: { message: "store unavailable" },
-    });
-  });
+        },
+      ]);
+      expect(mutated).toBe(false);
+      expect(receipt).toMatchObject({
+        ok: false,
+        phase: "settled",
+        mutation: "none",
+        problem: { code: "maintenance_failed", message: "store unavailable" },
+      });
+      expect(existsSync(lock)).toBe(false);
+    },
+  );
   it.each(["none", "removes", "fails"] as const)(
     "reads the selection again before the vendor command only after recovery cleanup started (%s)",
     async (recovery) => {
@@ -1595,23 +1604,6 @@ echo 2.0.0
       }
     },
   );
-  it("falls back to the owning code for an empty thrown code and still releases the lease", async () => {
-    const w = world();
-    executable(w.installed);
-    const receipt = await runHarnessUpdate("fixture", undefined, {
-      ...w.options,
-      beforeMutation: async () => {
-        throw Object.assign(new Error("store unavailable"), { code: "" });
-      },
-    });
-    expect(receipt).toMatchObject({
-      ok: false,
-      phase: "settled",
-      mutation: "none",
-      problem: { code: "maintenance_failed", message: "store unavailable" },
-    });
-    expect(existsSync(join(w.home, ".claudexor/harness-install.lock"))).toBe(false);
-  });
   it("only a declared exact-version command can select an explicit target", async () => {
     const w = world();
     executable(w.installed);

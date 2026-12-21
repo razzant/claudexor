@@ -17,15 +17,17 @@
  */
 import {
   ControlRouteHealth,
-  POST_6_6_4_FAILURE_CODES,
+  CONTROL_FAILURE_CODES_VERSION,
   RETIRED_EXTERNAL_SANDBOX_FULL,
   ROUTE_HEALTH_MESSAGE_MAX_CHARS,
   ROUTE_HEALTH_TOP_FAILURES,
   ROUTE_HEALTH_WINDOW_DAYS,
   isTerminalLifecycle,
+  knowsFailureCode,
   selectRunListPage,
   type ControlRouteHealthFailure,
   type ControlRouteHealthRoute,
+  type FailureCodesVersion,
   type RunListQuery,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
@@ -33,16 +35,14 @@ import type { DaemonRunRecord } from "./run-record.js";
 import type { RouteHealthFacts } from "./route-health-facts.js";
 import { summarizeRunPage } from "./run-list.js";
 
-/** Route health as a reader without `x-claudexor-failure-codes: 1` reads it: a
- * group in POST_6_6_4_FAILURE_CODES keeps its
- * category, message and count with code null. */
+/** A group with a code outside the reader's vocabulary keeps its other facts. */
 export function routeHealthForReader(
   health: ControlRouteHealth,
-  failureCodes: boolean,
+  failureCodes?: FailureCodesVersion,
 ): ControlRouteHealth {
-  if (failureCodes) return health;
+  if (failureCodes === CONTROL_FAILURE_CODES_VERSION) return health;
   const released = (group: ControlRouteHealthFailure) =>
-    group.code !== null && POST_6_6_4_FAILURE_CODES.has(group.code)
+    group.code !== null && !knowsFailureCode(group.code, failureCodes)
       ? { ...group, code: null }
       : group;
   return {

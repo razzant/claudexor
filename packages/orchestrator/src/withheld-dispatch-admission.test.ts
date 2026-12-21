@@ -1,14 +1,13 @@
-import { describe, expect, it } from "vitest";
-import type { HarnessRunSpec } from "@claudexor/schema";
+import { describe, expect, it, vi } from "vitest";
+import { BudgetLedger, attemptCostEvidence } from "@claudexor/budget";
+import type { HarnessRunSpec, QuotaSnapshot } from "@claudexor/schema";
 import { admitPreparedProcessing } from "@claudexor/core";
 import {
   admitFamilyMember,
-  bindFamilyMemberAdmission,
   familyMemberBlock,
   preferenceRoute,
   withReviewerFamilyGate,
 } from "./family-account-admission.js";
-import type { QuotaSnapshot } from "@claudexor/schema";
 import { admitCurrentProfileDispatch } from "./modelGovernance.js";
 import { bindProcessingAdmission } from "./processing-dispatch.js";
 
@@ -26,68 +25,46 @@ const route = (diagnosticGeneration: "allowed" | "forbidden", pinned = false) =>
 });
 
 describe("a withheld $0 Ask prices each send by that send's own proof", () => {
-  it("never lets a receipt's included class stand for an unverified base login", async () => {
-    const spec = specOf();
-    await admitCurrentProfileDispatch(route("forbidden"), spec);
-    expect(spec.extra["routeBillingKnowledge"]).toBe("unknown");
-    expect(spec.processing_cost_basis?.kind).toBe("unknown");
-  });
-
-  it("keeps the vendor-verified native pin included on a send strictly on that login", async () => {
-    const spec = specOf(null, "subscription");
-    await admitCurrentProfileDispatch(route("forbidden", true), spec);
-    expect(spec.extra["routeBillingKnowledge"]).toBe("subscription_entitlement");
-    expect(spec.processing_cost_basis?.kind).toBe("included");
-  });
-
-  it("leaves an allowed Ask and a named account's own verification untouched", async () => {
-    const allowed = specOf();
-    await admitCurrentProfileDispatch(route("allowed"), allowed);
-    expect(allowed.extra["routeBillingKnowledge"]).toBeUndefined();
-    expect(allowed.processing_cost_basis?.kind).toBe("included");
-    const named = specOf({ profile_id: "p", credential_kind: "config_dir_login" });
-    await admitCurrentProfileDispatch(
-      { ...route("forbidden"), billingVerificationForProfile: async () => "passed" as const },
-      named,
-    );
-    expect(named.extra["routeBillingKnowledge"]).toBe("subscription_entitlement");
-    expect(named.processing_cost_basis?.kind).toBe("included");
-  });
-
-  it("prices a send that left the pinned login, or a row with only a local login, as unknown", async () => {
-    const left = [specOf(null, "api_key"), specOf(null)];
-    for (const spec of left) await admitCurrentProfileDispatch(route("forbidden", true), spec);
-    const local = specOf({ profile_id: "p", credential_kind: "config_dir_login" }, "subscription");
-    await admitCurrentProfileDispatch(
-      {
-        ...route("forbidden", true),
-        billingVerificationForProfile: async () => "not_run" as const,
-      },
-      local,
-    );
-    for (const spec of [...left, local]) {
-      expect(spec.extra["routeBillingKnowledge"]).toBe("unknown");
-      expect(spec.processing_cost_basis?.kind).toBe("unknown");
-    }
+  const withheld = route("forbidden");
+  const pin = route("forbidden", true);
+  const named = { profile_id: "p", credential_kind: "config_dir_login" };
+  const verified = { ...withheld, billingVerificationForProfile: async () => "passed" as const };
+  const localOnly = { ...pin, billingVerificationForProfile: async () => "not_run" as const };
+  it.each([
+    ["unverified login", specOf(), withheld, "unknown", "unknown"],
+    ["native pin", specOf(null, "subscription"), pin, "subscription_entitlement", "included"],
+    ["allowed diagnostics", specOf(), route("allowed"), undefined, "included"],
+    ["verified account", specOf(named), verified, "subscription_entitlement", "included"],
+    ["pin left for key", specOf(null, "api_key"), pin, "unknown", "unknown"],
+    ["pin without preference", specOf(), pin, "unknown", "unknown"],
+    ["local account", specOf(named, "subscription"), localOnly, "unknown", "unknown"],
+  ] as const)("%s", async (_label, spec, admission, billing, kind) => {
+    await admitCurrentProfileDispatch(admission, spec);
+    expect(spec.extra["routeBillingKnowledge"]).toBe(billing);
+    expect(spec.processing_cost_basis?.kind).toBe(kind);
   });
 
   it("reprices even a send with no receipt by its own verdict, never by the earlier lease", async () => {
-    const priced: string[] = [];
-    const ledger = {
-      repriceReservedLease: (lease: string, cost: { billing: string }) => {
-        priced.push(`${lease}:${cost.billing}`);
-        return { granted: true };
-      },
-      markPhysicalDispatchStarted: () => {},
-    };
-    for (const auth of ["subscription", "api_key"] as const) {
-      const spec = { ...specOf(null, auth), processing_cost_basis: undefined };
-      const reserved = { lease_id: "lease", cost: { estimatedUsd: null } };
-      bindProcessingAdmission(spec, ledger as never, reserved as never, "claude", "a01");
-      await admitCurrentProfileDispatch(route("forbidden", true), spec);
-    }
-    // The strict pin reprices as included; the send that left it as unknown, which $0 refuses.
-    expect(priced).toEqual(["lease:subscription_entitlement", "lease:unknown"]);
+    const ledger = new BudgetLedger({ kind: "finite", maxUsd: 0 });
+    const lease = ledger.reserve({
+      taskId: "task",
+      attemptId: "a01",
+      intent: "explain",
+      harnessId: "claude",
+      cost: attemptCostEvidence("claude", "a01", 0, "subscription_entitlement"),
+    }).lease!;
+    const reprice = vi.spyOn(ledger, "repriceReservedLease");
+    const native = { ...specOf(null, "subscription"), processing_cost_basis: undefined };
+    bindProcessingAdmission(native, ledger, lease, "claude", "a01");
+    await admitCurrentProfileDispatch(pin, native);
+    const keyed = { ...native, extra: { ...native.extra }, auth_preference: "api_key" as const };
+    await expect(admitCurrentProfileDispatch(pin, keyed)).rejects.toMatchObject({
+      code: "finite_zero",
+    });
+    expect(reprice.mock.calls.map(([id, cost]) => [id, cost.billing])).toEqual([
+      [lease.lease_id, "subscription_entitlement"],
+      [lease.lease_id, "unknown"],
+    ]);
   });
 });
 
@@ -99,65 +76,53 @@ describe("a dispatch admitted as the only native send (#818)", () => {
       single,
     );
     expect(single.extra["singleNativeDispatch"]).toBe(true);
-    // Explicit singleNativeDispatch (e.g. bounded max_turns: 1 summary pass) is preserved too.
-    const summarySpec = specOf();
-    await admitCurrentProfileDispatch(
-      { quotaAdmission: { profile: null }, singleNativeDispatch: true },
-      summarySpec,
-    );
-    expect(summarySpec.extra["singleNativeDispatch"]).toBe(true);
     // A later dispatch of a copied spec without that admission drops it.
     const later = { ...single, extra: { ...single.extra } } as HarnessRunSpec;
     await admitCurrentProfileDispatch({ quotaAdmission: { profile: null } }, later);
     expect(later.extra["singleNativeDispatch"]).toBeUndefined();
   });
 
-  it("re-checks resolved family member quota through processingAdmission on continuation sends", async () => {
-    let blocked = false;
-    const base = specOf({ profile_id: "agy-1", credential_kind: "config_dir_login" });
-    const bound = bindFamilyMemberAdmission(base, "gemini-4-carbon-high", (_profile, member) =>
-      blocked ? new Error(`quota blocked for ${member}`) : null,
-    );
-    await expect(admitPreparedProcessing(bound)).resolves.toBeUndefined();
-    blocked = true;
-    await expect(admitPreparedProcessing(bound)).rejects.toThrow(
-      "quota blocked for gemini-4-carbon-high",
-    );
-  });
-
-  it("re-checks live (profile, model) quota for explicit model ids while free Gemini and another profile continue", async () => {
+  function thirdPartyCooldown(): QuotaSnapshot {
     const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
-    let cooled = false;
-    const snapshots = (): QuotaSnapshot[] =>
-      cooled
-        ? [
-            {
-              subject: {
-                harness: "agy",
-                credential_route: "vendor_native",
-                plan_label: null,
-                subject_id: "agy-1",
-              },
-              source: "agy_rate_limit",
-              observed_at: new Date().toISOString(),
-              freshness: "fresh",
-              constraints: [
-                {
-                  id: "cooldown:third-party",
-                  label: "Third-party quota",
-                  applies_to_models: null,
-                  applies_to_model_prefixes: ["claude-", "gpt-"],
-                  used_ratio: null,
-                  window_seconds: null,
-                  resets_at: resetsAt,
-                  cooldown_until: resetsAt,
-                },
-              ],
-            },
-          ]
-        : [];
-    const check = familyMemberBlock(snapshots, "agy", "local_session");
+    return {
+      subject: {
+        harness: "agy",
+        credential_route: "vendor_native",
+        plan_label: null,
+        subject_id: "agy-1",
+      },
+      source: "agy_rate_limit",
+      observed_at: new Date().toISOString(),
+      freshness: "fresh",
+      constraints: [
+        {
+          id: "cooldown:third-party",
+          label: "Third-party quota",
+          applies_to_models: null,
+          applies_to_model_prefixes: ["claude-", "gpt-"],
+          used_ratio: null,
+          window_seconds: null,
+          resets_at: resetsAt,
+          cooldown_until: resetsAt,
+        },
+      ],
+    };
+  }
 
+  it("rechecks the resolved family member and explicit models against live profile quotas", async () => {
+    const windows: QuotaSnapshot[] = [];
+    const snapshots = () => windows;
+    const check = familyMemberBlock(snapshots, "agy", "local_session");
+    const member = "gemini-4-carbon-high";
+    const family = admitFamilyMember(
+      {
+        ...specOf({ profile_id: "agy-1", credential_kind: "config_dir_login" }),
+        model_hint: "family/gemini-4-carbon",
+      },
+      member,
+      check,
+    );
+    await expect(admitPreparedProcessing(family)).resolves.toBeUndefined();
     const claudeOnA = admitFamilyMember(
       {
         ...specOf({ profile_id: "agy-1", credential_kind: "config_dir_login" }),
@@ -184,7 +149,8 @@ describe("a dispatch admitted as the only native send (#818)", () => {
     );
 
     // Parallel 429 lands on profile agy-1 for claude-*/gpt-* after Turn 0:
-    cooled = true;
+    const cooldown = thirdPartyCooldown();
+    windows.push(cooldown);
     await expect(admitPreparedProcessing(claudeOnA)).rejects.toThrow("claude-sonnet-5-5-high");
     await expect(admitPreparedProcessing(geminiOnA)).resolves.toBeUndefined();
     await expect(admitPreparedProcessing(claudeOnB)).resolves.toBeUndefined();
@@ -210,36 +176,28 @@ describe("a dispatch admitted as the only native send (#818)", () => {
     await expect(gated.onBeforeDispatch!(0, geminiOnA)).resolves.toBeUndefined();
     await expect(gated.onBeforeDispatch!(0, claudeOnB)).resolves.toBeUndefined();
     expect(admitted).toEqual([geminiOnA, claudeOnB]);
+
+    // A later window on the same account covers only the resolved Gemini member.
+    windows.push({
+      ...cooldown,
+      constraints: [
+        {
+          ...cooldown.constraints[0]!,
+          id: "cooldown:gemini",
+          label: "Gemini",
+          applies_to_models: [member],
+          applies_to_model_prefixes: [],
+        },
+      ],
+    });
+    await expect(admitPreparedProcessing(family)).rejects.toThrow(
+      'cannot send "gemini-4-carbon-high", the member its family selector resolved to',
+    );
   });
 
   it("judges an implicit model's continuation by the model its confirmed conversation reported", async () => {
-    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
-    // Synthetic reactive third-party cooldown on profile agy-1 only (prefix-scoped, as recorded).
-    const snapshots = (): QuotaSnapshot[] => [
-      {
-        subject: {
-          harness: "agy",
-          credential_route: "vendor_native",
-          plan_label: null,
-          subject_id: "agy-1",
-        },
-        source: "agy_rate_limit",
-        observed_at: new Date().toISOString(),
-        freshness: "fresh",
-        constraints: [
-          {
-            id: "cooldown:third-party",
-            label: "Third-party quota",
-            applies_to_models: null,
-            applies_to_model_prefixes: ["claude-", "gpt-"],
-            used_ratio: null,
-            window_seconds: null,
-            resets_at: resetsAt,
-            cooldown_until: resetsAt,
-          },
-        ],
-      },
-    ];
+    const cooldown = thirdPartyCooldown();
+    const snapshots = () => [cooldown];
     const check = familyMemberBlock(snapshots, "agy", "local_session");
     let budget = 0;
     const implicitOn = (profile: string) => {
@@ -400,11 +358,14 @@ describe("a dispatch admitted as the only native send (#818)", () => {
 
   it("judges a profile-less reviewer seat by the route its declared modes let its preference name", async () => {
     let snapshots: QuotaSnapshot[] = [];
+    const admitted: HarnessRunSpec[] = [];
     const seat = (authModes?: Array<"local_session" | "api_key">) =>
       withReviewerFamilyGate(
         {
           reviewers: [{ adapter: { id: "lane" } as never, providerFamily: "google", authModes }],
-          onBeforeDispatch: async (_index: number, _actual: HarnessRunSpec) => {},
+          onBeforeDispatch: async (_index: number, actual: HarnessRunSpec) => {
+            admitted.push(actual);
+          },
         },
         () => snapshots,
       ).onBeforeDispatch!;
@@ -415,7 +376,11 @@ describe("a dispatch admitted as the only native send (#818)", () => {
       ["vendor_native", "api_key"],
     ] as const) {
       snapshots = [cooldownOn(cooled)];
-      await expect(seat(both)(0, specOf(null, preference))).resolves.toBeUndefined();
+      const actual = specOf(null, preference);
+      await expect(seat(both)(0, actual)).resolves.toBeUndefined();
+      expect(admitted.splice(0)).toMatchObject([
+        { auth_preference: preference, credential_profile: null },
+      ]);
     }
     // Negative: the route's own cooldown, an unknown declaration, and a preference the seat
     // cannot accept each keep the limit; a named row decides by its own kind.
@@ -434,6 +399,7 @@ describe("a dispatch admitted as the only native send (#818)", () => {
     for (const [cooled, modes, spec] of refusals) {
       snapshots = [cooldownOn(cooled, spec.credential_profile ? "row" : null)];
       await expect(seat(modes && [...modes])(0, spec)).rejects.toThrow(/cannot send this request/);
+      expect(admitted).toHaveLength(0);
     }
   });
 

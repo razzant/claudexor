@@ -42,9 +42,18 @@ struct HistoryReviewRegressionTests {
         #expect(history.renderedRun(for: history.rows[0], live: live)?.pendingInteractions.count == 1)
     }
 
-    @Test func patchResponseMustUpdateSelectedHistoryMetadata() throws {
+    @Test func patchResponseMustUpdateSelectedHistoryMetadata() async throws {
         let source = try HistoryTestSource(count: 1)
-        let history = try source.store(loaded: true)
+        let gate = HistoryTestGate()
+        defer { gate.release() }
+        let history = ThreadHistoryStore(locationID: .local, threadID: source.detail.thread.id) { selector, limit, _ in
+            let page = try source.page(selector, limit: limit)
+            if selector != nil { await gate.wait() }
+            return page
+        }
+        await history.open()
+        let read = Task { await history.refresh() }
+        try await gate.entered()
         let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
         model.selectedThreadId = source.detail.thread.id
         model.selectedHistory = history
@@ -59,17 +68,11 @@ struct HistoryReviewRegressionTests {
         #expect(model.currentThread?.title == "Renamed by PATCH")
         #expect(model.effectiveThreadAccess == "readonly")
         #expect(model.currentThread?.primaryHarness == "claude")
-    }
-
-    @Test func remoteRetirementMustDiscardItsHistoryProjection() throws {
-        let source = try HistoryTestSource(count: 1)
-        let location = ExecutionLocationID.remote(UUID(uuidString: "12345678-1234-1234-1234-123456789ABC")!)
-        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
-        model.selectedExecutionLocation = location
-        model.selectedThreadId = source.detail.thread.id
-        model.selectedHistory = try source.store(location: location, loaded: true)
-        model.discardRemoteDaemonProjections(at: location)
-        #expect(model.selectedHistory == nil)
+        gate.release()
+        await read.value
+        #expect(history.header?.thread.title == "Renamed by PATCH")
+        await history.jump()
+        #expect(history.header?.thread.title == source.detail.thread.title)
     }
 
     @Test func arrivalsCountMustCountTurnsInsteadOfHeaderRefreshes() async throws {
@@ -87,8 +90,10 @@ struct HistoryReviewRegressionTests {
         let source = try HistoryTestSource(count: 55)
         var cursorLimits: [String: Int] = [:]
         var mismatches: [String] = []
+        var replayed: [String: Int] = [:]
         let history = ThreadHistoryStore(locationID: .local, threadID: source.detail.thread.id) { selector, limit, _ in
             // Exact contract from thread-history-read.ts:113-120.
+            if case .cursor(let cursor) = selector { replayed[cursor] = limit }
             if case .cursor(let cursor) = selector, let original = cursorLimits[cursor], original != limit {
                 mismatches.append("\(cursor): expected limit \(original), received \(limit)")
                 throw GatewayError.http(status: 409, body: #"{"code":"thread_history_cursor_stale","message":"history cursor scope changed; read a fresh page"}"#)
@@ -108,16 +113,22 @@ struct HistoryReviewRegressionTests {
         await history.earlier(retaining: retaining)
         history.following = false
         history.readingAnchor = "mock-turn-30"
+        func checkReplay(limit: Int) async {
+            for _ in 0..<2 {
+                let previous = Set(replayed.keys)
+                await history.refresh()
+                let issued = replayed.filter { !previous.contains($0.key) }
+                #expect(issued.values.contains(limit))
+            }
+        }
         let navigation = history.navigationRevision
-        await history.refresh()
-        await history.refresh()
+        await checkReplay(limit: 20 - retaining)
         #expect(mismatches.isEmpty)
         #expect(history.navigationRevision == navigation)
         await history.later()
         let afterLater = history.navigationRevision
         let mounted = history.mountedIDs
-        await history.refresh()
-        await history.refresh()
+        await checkReplay(limit: 10)
         #expect(mismatches.isEmpty)
         #expect(history.navigationRevision == afterLater && history.mountedIDs == mounted)
     }
@@ -127,8 +138,10 @@ struct HistoryReviewRegressionTests {
         let location = ExecutionLocationID.remote(UUID(uuidString: "12345678-1234-1234-1234-123456789ABC")!)
         var replaced = false
         var wrongPins = 0
+        var pins: [String?] = []
         func makeStore() -> ThreadHistoryStore {
             ThreadHistoryStore(locationID: location, threadID: source.detail.thread.id) { selector, limit, expectedStore in
+                pins.append(expectedStore)
                 if replaced, expectedStore != nil, expectedStore != "replacement-store" {
                     wrongPins += 1
                     throw GatewayError.http(status: 409, body: #"{"code":"store_mismatch","message":"history belongs to another store"}"#)
@@ -145,12 +158,14 @@ struct HistoryReviewRegressionTests {
         model.selectedHistory = makeStore()
         await model.selectedHistory?.open()
         model.discardRemoteDaemonProjections(at: location)
+        #expect(model.selectedHistory == nil)
         replaced = true
         // loadThread creates a store only if the located selection has changed/missing history.
         if model.selectedHistory == nil { model.selectedHistory = makeStore() }
         await model.selectedHistory?.open()
         await model.selectedHistory?.open()
         #expect(wrongPins == 0)
+        #expect(pins == [nil, nil, "replacement-store"])
         #expect(model.selectedHistory?.storeID == "replacement-store")
     }
 }

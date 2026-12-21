@@ -64,6 +64,18 @@ export function claudeProcessingCost(
   };
 }
 
+/** A result's `total_cost_usd` is a list-price valuation only when every
+ * `modelUsage` row states `costBasis: "list"`; otherwise its basis is unknown.
+ * Agent usage and the raw model route read this one rule. */
+export function claudeCostBasis(result: unknown): UsageCostBasis {
+  const usage = (result as { modelUsage?: unknown } | null)?.modelUsage;
+  const rows = usage && typeof usage === "object" ? Object.values(usage) : [];
+  const basis = (entry: unknown) => (entry as { costBasis?: unknown } | null)?.costBasis;
+  return rows.length > 0 && rows.every((entry) => basis(entry) === "list")
+    ? { kind: "valuation", source: "claude.modelUsage.costBasis=list" }
+    : { kind: "unknown", source: "claude.total_cost_usd_without_amount_basis" };
+}
+
 /** Native totals keep only the last speed; aggregate per-message observations. */
 export function claudeProcessingObserver(initial: ProcessingReceipt, basis: ProcessingCostBasis) {
   let receipt = initial;
@@ -138,19 +150,9 @@ export function claudeProcessingObserver(initial: ProcessingReceipt, basis: Proc
               : basis;
         event.processing_cost_basis = event.type === "usage" ? observedBasis : basis;
         if (event.type === "usage" && event.usage?.cost_usd !== undefined) {
-          const rows =
-            obj?.modelUsage && typeof obj.modelUsage === "object"
-              ? Object.values(obj.modelUsage)
-              : [];
-          const list = rows.length > 0 && rows.every((entry: any) => entry?.costBasis === "list");
-          const cost_basis: UsageCostBasis = {
-            kind: list ? "valuation" : "unknown",
-            source: list
-              ? "claude.modelUsage.costBasis=list"
-              : "claude.total_cost_usd_without_amount_basis",
-          };
+          const cost_basis = claudeCostBasis(obj);
           Object.assign(event.usage, { cost_basis });
-          if (list) event.usage.estimated = true;
+          if (cost_basis.kind === "valuation") event.usage.estimated = true;
         }
         if (typeof obj?.fast_mode_state === "string")
           event.payload = { ...event.payload, native_fast_mode_state: obj.fast_mode_state };

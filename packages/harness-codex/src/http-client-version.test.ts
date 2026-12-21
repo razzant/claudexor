@@ -48,14 +48,6 @@ describe("codexCatalogClientVersion", () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
-  it("declares the verified transport level as its own constant, separate from the installer pin", () => {
-    expect(CODEX_HTTP_CLIENT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
-    // The two constants may coincide in a given release, but the URL must never
-    // read the installer pin: the catalog is about what the TRANSPORT verified.
-    expect(codexVersionTriple(CODEX_HTTP_CLIENT_VERSION)).not.toBeNull();
-    expect(codexVersionTriple(CODEX_VENDOR_CLI_VERSION)).not.toBeNull();
-  });
-
   it("raises the declared version to a NEWER installed CLI and names that source", async () => {
     const declared = await codexCatalogClientVersion({
       bin,
@@ -95,6 +87,9 @@ describe("codexCatalogClientVersion", () => {
   });
 
   it("retains a wrapper's answer after an unanswered fresh ask, but not after file replacement", async () => {
+    expect(CODEX_HTTP_CLIENT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(codexVersionTriple(CODEX_HTTP_CLIENT_VERSION)).not.toBeNull();
+    expect(codexVersionTriple(CODEX_VENDOR_CLI_VERSION)).not.toBeNull();
     const target = join(dir, "reported-version");
     writeFileSync(target, "codex-cli 9.0.0");
     writeFileSync(bin, `#!/bin/sh\n/bin/cat '${target}'\n`);
@@ -120,14 +115,6 @@ describe("codexCatalogClientVersion", () => {
       source: "verified_transport",
       program: { path: bin, version: null },
     });
-  });
-  it("honors injected version answers, including detection failure", async () => {
-    const answers = ["codex-cli 9.0.0", "codex-cli 9.1.0", null, "codex-cli 9.2.0"];
-    const deps = { bin, env: env(), detectVersion: async () => answers.shift() ?? null };
-    expect((await codexCatalogClientVersion(deps)).version).toBe("9.0.0");
-    expect((await codexCatalogClientVersion(deps)).version).toBe("9.1.0");
-    expect((await codexCatalogClientVersion(deps)).source).toBe("verified_transport");
-    expect((await codexCatalogClientVersion(deps)).version).toBe("9.2.0");
   });
 });
 

@@ -75,13 +75,16 @@ describe.each([
   ["the stream (no clone here)", true],
 ])("sparse files in a directory result: %s", (_name, noClone) => {
   const withhold = () => {
-    if (noClone) vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
+    const clone = vi.spyOn(fileCopyHost, "clone");
+    if (noClone) clone.mockResolvedValue(false);
+    return clone;
   };
 
-  it.each([true, false])(
+  // Live input is mutable. Only isolated copies can use the clone route.
+  it.each(noClone ? [false] : [true, false])(
     "in place %s: one private blob per content, exact bytes, independent delivery",
     async (inPlace) => {
-      withhold();
+      const clone = withhold();
       const f = await fixture(inPlace);
       const tree = f.env.worktree_path;
       expect(await digest(join(tree, "disk.img"))).toBe(IMAGE_SHA);
@@ -113,7 +116,11 @@ describe.each([
       await verifyWorkspaceFiles(captured.manifest, f.run);
       await truncate(join(tree, "disk.img"), 1);
       expect(await digest(blob)).toBe(IMAGE_SHA);
-      if (inPlace) return;
+      if (inPlace) {
+        expect(clone).not.toHaveBeenCalled();
+        return;
+      }
+      expect(clone).toHaveBeenCalled();
 
       // Delivery: the original gets the captured output as its own file.
       await truncate(join(tree, "disk.img"), 0);
@@ -174,7 +181,6 @@ describe.each([
 describe("a directory capture that cannot fit", () => {
   it("is a typed refusal with no manifest when free space is too little", async () => {
     const f = await fixture(true);
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(0);
     const error = await f.manager.captureFiles(f.env, f.run).catch((caught: unknown) => caught);
     expect(captureFailureEvidence(error as Error)).toMatchObject({
@@ -191,7 +197,6 @@ describe("a directory capture that cannot fit", () => {
   it("is a typed refusal when free space is unknown and the file exceeds the margin", async () => {
     const f = await fixture(true);
     await truncate(join(f.env.worktree_path, "disk.img"), 65 * MiB);
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(null);
     const error = await f.manager.captureFiles(f.env, f.run).catch((caught: unknown) => caught);
     expect(captureFailureEvidence(error as Error)).toMatchObject({
@@ -221,7 +226,6 @@ describe("a directory capture that cannot fit", () => {
 
   it("captures a small result when free space is unknown", async () => {
     const f = await fixture(true);
-    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
     vi.spyOn(fileCopyHost, "availableBytes").mockReturnValue(null);
     const captured = await f.manager.captureFiles(f.env, f.run);
     expect(fileOf(captured.manifest.entries.find((e) => e.path === "disk.img")!.after).sha256).toBe(

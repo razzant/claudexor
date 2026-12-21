@@ -13,11 +13,8 @@ import {
   ModelCapabilityLedger,
   QuotaRegistry,
 } from "@claudexor/daemon";
-import {
-  createCodexAdapter,
-  createCodexModelAdapter,
-  describeCodexClientVersion,
-} from "@claudexor/harness-codex";
+import { createCodexAdapter, createCodexModelAdapter } from "@claudexor/harness-codex";
+import { createClaudeAdapter, createClaudeModelAdapter } from "@claudexor/harness-claude";
 import {
   ControlGcReceipt,
   ControlProblem,
@@ -25,6 +22,7 @@ import {
   GlobalConfig,
   ModelCallRequest,
   ModelCallResult,
+  type HarnessModel,
   QuotaAbsence,
   QuotaSnapshot,
   REOPENING_UNKNOWN_COOLDOWN_ID,
@@ -59,7 +57,6 @@ beforeEach(() => accountObservations.invalidate());
 
 import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { createModelServices, defaultModelSources } from "./model-services.js";
-import { describeCatalogClient } from "./model-catalog-selection.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 import { requestBodyText } from "../../harness-codex/src/test-support/request-body.js";
 
@@ -73,6 +70,8 @@ afterEachClosed(async () => {
     for (const remove of ownedRemovals) remove();
   };
 });
+
+type ClaudeSeams = NonNullable<Parameters<typeof createClaudeModelAdapter>[0]>;
 
 function model(id = "test-model"): ModelCatalogEntry {
   return {
@@ -97,6 +96,8 @@ async function fixture(
     nativeAdapter?: HarnessAdapter;
     /** Omit `sources` so the host's default model transports are composed. */
     defaultSources?: boolean;
+    /** Also offer opt-in Claude: its real model adapter with these seams, one synthetic login. */
+    claude?: ClaudeSeams;
   } = {},
 ) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-ms-")));
@@ -137,7 +138,23 @@ async function fixture(
       isolation_locator: join(root, id),
     }),
   );
-  const cfg = GlobalConfig.parse({ credential_profiles: profiles });
+  // A synthetic config-dir login (no credential), inside the owned root the locator check requires.
+  let claudeLogin: CredentialProfile | null = null;
+  if (options.claude) {
+    const owned = realpathSync.native(process.env.CLAUDEXOR_CONFIG_DIR!);
+    const claudeDir = mkdtempSync(join(owned, "cx-ms-claude-"));
+    removals.push(() => rmSync(claudeDir, { recursive: true, force: true }));
+    claudeLogin = CredentialProfile.parse({
+      profile_id: "claude-a",
+      harness_id: "claude",
+      display_name: "claude-a",
+      credential_kind: "config_dir_login",
+      isolation_locator: claudeDir,
+    });
+  }
+  const cfg = GlobalConfig.parse({
+    credential_profiles: claudeLogin ? [...profiles, claudeLogin] : profiles,
+  });
   const catalogModels: Record<string, ModelCatalogEntry[]> = { a: [model()], b: [model()] };
   const failures: Record<string, string> = {};
   // The vendor-shaped `context` each account's typed refusal carries. A
@@ -156,6 +173,32 @@ async function fixture(
       last_verified_at: null,
     }),
   );
+  // Same stub as Codex: the account probe is faked, the native program is not read.
+  const claudeNative: Array<[string, HarnessAdapter]> = options.claude
+    ? [["claude", { ...createClaudeAdapter(), program: undefined, probeCredentialProfile: probe }]]
+    : [];
+  // The host's default Claude entry (label, harness, processing) around the real adapter, with seams.
+  const defaults = options.claude
+    ? defaultModelSources({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: "on" })
+    : [];
+  const defaultClaude = defaults.find((source) => source.adapter.id === "claude") ?? null;
+  const claudeSource = options.claude
+    ? [
+        {
+          ...defaultClaude!,
+          adapter: createClaudeModelAdapter({
+            scratchRoot: () => join(root, "claude-scratch"),
+            // The installed binary's live `--effort` ladder, without a real `--help`.
+            probeEffortLevels: async () => ({
+              levels: ["low", "medium", "high", "xhigh", "max"],
+              live: true,
+            }),
+            detectVersion: async () => "2.1.340",
+            ...options.claude,
+          }),
+        },
+      ]
+    : [];
   const catalog = vi.fn<ModelAdapter["catalog"]>(async ({ profile }) => ({
     source: "codex",
     credentialProfileId: profile.profile_id,
@@ -227,7 +270,7 @@ async function fixture(
     warn,
     migrationGate: () => null,
     // These provider/readiness stubs read no native program; program-observation tests own that boundary.
-    registry: new Map([
+    registry: new Map<string, HarnessAdapter>([
       [
         "codex",
         options.nativeAdapter ?? {
@@ -236,6 +279,7 @@ async function fixture(
           probeCredentialProfile: probe,
         },
       ],
+      ...claudeNative,
     ]),
     ...(options.defaultSources
       ? {}
@@ -251,6 +295,7 @@ async function fixture(
               label: "Codex",
               credentialHarness: "codex",
             },
+            ...claudeSource,
           ],
         }),
   });
@@ -267,6 +312,9 @@ async function fixture(
   removals.push(() => rmSync(root, { recursive: true, force: true }));
   cleanups.push(async () => {
     services.close();
+    // Every adapter built here (the defaults' Codex too) may subscribe to
+    // program observations; none outlives its fixture.
+    for (const source of [...defaults, ...claudeSource]) source.adapter.close?.();
     await server.stop();
     await sql.close();
   });
@@ -323,6 +371,7 @@ async function fixture(
     services,
     resources,
     profiles,
+    claudeLogin,
     cfg,
     catalogModels,
     failures,
@@ -758,39 +807,937 @@ describe("production model service composition", () => {
     });
   });
 
-  it("offers both Codex and Claude as default model sources", async () => {
-    const f = await fixture({ lazy: true, defaultSources: true });
+  it("offers Claude Code as a default source only when the operator turns it on", async () => {
+    vi.stubEnv("CLAUDEXOR_CLAUDE_MODEL_SOURCE", undefined);
+    const f = await fixture({ lazy: true, defaultSources: true }).finally(() => vi.unstubAllEnvs());
     expect(await f.services.routes.modelSources()).toEqual({
-      sources: [
-        { id: "codex", label: "Codex", credentialHarness: "codex" },
-        { id: "claude", label: "Claude", credentialHarness: "claude" },
-      ],
+      sources: [{ id: "codex", label: "Codex", credentialHarness: "codex" }],
     });
     const accounts = await f.services.routes.modelSources("accounts");
-    expect(accounts.sources.map((source) => [source.id, source.accountCatalog])).toEqual([
-      ["codex", true],
-      ["claude", true],
+    expect(accounts.sources.map((source) => [source.id, source.processingPreferences])).toEqual([
+      ["codex", ["standard", "fast", "ultrafast", "economy"]],
     ]);
     // Composition alone probes nothing: no account read, no native program.
     expect(f.probe).not.toHaveBeenCalled();
     expect(f.resources).not.toHaveBeenCalled();
-    expect(
-      defaultModelSources().map(({ adapter, credentialHarness }) => [
+    const offered = (env: NodeJS.ProcessEnv) => {
+      const sources = defaultModelSources(env);
+      const rows = sources.map(({ adapter, credentialHarness, processingPreferences }) => [
         adapter.id,
         credentialHarness,
         adapter.inventoryAbsence,
-      ]),
-    ).toEqual([
-      ["codex", "codex", "advisory"],
-      ["claude", "claude", "advisory"],
+        processingPreferences,
+      ]);
+      for (const { adapter } of sources) adapter.close?.();
+      return rows;
+    };
+    expect(offered({})).toEqual([["codex", "codex", "advisory", undefined]]);
+    expect(offered({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: "off" })).toEqual(offered({}));
+    expect(offered({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: "claude" })).toEqual(offered({}));
+    // It submits no processing preference, so none is offered for it.
+    expect(offered({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: " On " })).toEqual([
+      ["codex", "codex", "advisory", undefined],
+      ["claude", "claude", "advisory", []],
     ]);
   });
 
-  it("names the requested source, not Codex, in a non-Codex catalog miss", () => {
-    const catalog = { clientVersion: null, clientVersionSource: null } as const;
-    expect(describeCatalogClient("claude", catalog)).toBe("the claude model source");
-    expect(describeCatalogClient("claude", catalog)).not.toMatch(/codex/i);
-    expect(describeCatalogClient("codex", catalog)).toBe(describeCodexClientVersion(catalog));
+  it("composes Claude Code from the default registration only on opt-in, and starts no Agent", async () => {
+    const composed = async (value: string) => {
+      vi.stubEnv("CLAUDEXOR_CLAUDE_MODEL_SOURCE", value);
+      try {
+        const f = await fixture({ lazy: true, defaultSources: true });
+        return { f, ids: (await f.services.routes.modelSources()).sources.map(({ id }) => id) };
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    };
+    const on = await composed("on");
+    const off = await composed("off");
+    expect(on.ids).toEqual(["codex", "claude"]);
+    expect(off.ids).toEqual(["codex"]);
+    await expect(off.f.services.routes.modelCatalog("claude")).rejects.toMatchObject({
+      code: "model_source_unavailable",
+    });
+    expect(on.f.probe).not.toHaveBeenCalled();
+    expect(on.f.agentRunner).not.toHaveBeenCalled();
+  });
+
+  it("serves a Claude step as one launch: a corrected structured reply is one canonical call, a partial one is never rerun", async () => {
+    const MODEL = "claude-haiku-5-5";
+    const lines = (...frames: unknown[]) =>
+      frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n";
+    const init = {
+      type: "system",
+      subtype: "init",
+      apiKeySource: "none",
+      tools: ["StructuredOutput"],
+    };
+    const turn = (id: string, content: unknown[]) => ({
+      type: "assistant",
+      message: { id, model: MODEL, role: "assistant", content },
+      parent_tool_use_id: null,
+    });
+    const toolResult = (id: string, content: string, is_error = false) => ({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] },
+    });
+    const terminal = (extra: Record<string, unknown>) => ({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      stop_reason: "tool_use",
+      ...extra,
+    });
+    const reply = {
+      content: null,
+      tool_calls: [{ name: "get_weather", arguments: { city: "Paris" } }],
+    };
+    let stdout = "";
+    const spawn = vi.fn(async (_launch: Parameters<NonNullable<ClaudeSeams["spawn"]>>[0]) => ({
+      code: 0,
+      signal: null,
+      stdout: Buffer.from(stdout, "utf8"),
+      stderr: "",
+      stdoutEnded: true,
+    }));
+    const probeAuthStatus = vi.fn(async (_bin?: string, _options?: { env?: unknown }) => ({
+      loggedIn: true,
+      authed: true,
+      authMethod: "claude.ai",
+      probeError: null,
+    }));
+    const probeModels = async (): Promise<{ rows: HarnessModel[]; observedAtMs: number }> => ({
+      rows: [
+        {
+          id: MODEL,
+          label: null,
+          context_window: null,
+          routes: null,
+          origin: "live",
+          resolved_model: null,
+        },
+      ],
+      observedAtMs: Date.now(),
+    });
+    const f = await fixture({ claude: { spawn, probeAuthStatus, probeModels } });
+    const call = {
+      source: "claude",
+      model: MODEL,
+      messages: [
+        { role: "system", content: "own prompt" },
+        { role: "user", content: "Weather in Paris?" },
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "get_weather",
+            description: "Current weather.",
+            parameters: {
+              type: "object",
+              properties: { city: { type: "string" } },
+              required: ["city"],
+            },
+          },
+        },
+      ],
+    } satisfies Partial<ModelCallRequest>;
+    const stored = async (id: string) =>
+      ModelCallResult.parse(
+        JSON.parse((await f.services.routes.readModelResult(id)).bytes.toString()),
+      );
+
+    // The CLI corrected its own first structured reply inside the one launch.
+    stdout = lines(
+      init,
+      turn("msg_1", [
+        { type: "tool_use", id: "tu_1", name: "StructuredOutput", input: { content: "DRAFT" } },
+      ]),
+      toolResult("tu_1", "tool_calls is required", true),
+      turn("msg_2", [{ type: "tool_use", id: "tu_2", name: "StructuredOutput", input: reply }]),
+      toolResult("tu_2", "ok"),
+      terminal({
+        structured_output: reply,
+        result: JSON.stringify(reply),
+        usage: {
+          input_tokens: 13,
+          cache_read_input_tokens: 7,
+          cache_creation_input_tokens: 5,
+          output_tokens: 4,
+        },
+      }),
+    );
+    const corrected = await f.run(undefined, call);
+    const result = await stored(corrected.id);
+    expect(corrected).toMatchObject({
+      state: "succeeded",
+      dispatch: { state: "response_received", route: { credentialProfileId: "claude-a" } },
+      problem: null,
+    });
+    expect(result.message?.tool_calls).toEqual([
+      {
+        id: expect.stringMatching(/^call_[0-9a-f]{24}$/),
+        type: "function",
+        function: { name: "get_weather", arguments: '{"city":"Paris"}' },
+      },
+    ]);
+    expect(JSON.stringify(result)).not.toContain("DRAFT");
+    expect(result.cost.provenance.join(" ")).toContain("disclosed 2 provider responses");
+    expect(result.usage).toMatchObject({ input_tokens: 25, output_tokens: 4 });
+    expect(corrected.usage).toEqual(result.usage);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    // The synthetic config-dir login is what the vendor CLI is probed and launched with.
+    const configDir = f.claudeLogin!.isolation_locator;
+    expect(spawn.mock.calls[0]![0].env).toMatchObject({ CLAUDE_CONFIG_DIR: configDir });
+    expect(probeAuthStatus).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ env: expect.objectContaining({ CLAUDE_CONFIG_DIR: configDir }) }),
+    );
+
+    // Output streamed, then the CLI failed: the generation started, so no rerun is offered.
+    stdout = lines(
+      init,
+      turn("msg_3", [{ type: "text", text: "Half an ans" }]),
+      terminal({ is_error: true, api_error_status: 529, stop_reason: "end_turn" }),
+    );
+    const partial = await f.run(undefined, call);
+    expect(partial).toMatchObject({
+      state: "interrupted",
+      dispatch: { state: "response_received" },
+      problem: {
+        code: "provider_failed",
+        retryable: false,
+        context: { httpStatus: 529, failure: { generation: "started" } },
+      },
+    });
+    expect(partial.problem?.context.retryOnOtherAccount).not.toBe(true);
+    expect(await stored(partial.id)).toMatchObject({ outcome: "incomplete", message: null });
+    expect(f.capabilities.live()).toEqual([]);
+    // The provider still failed this login: it orders after others for a while,
+    // although the started generation is never offered to another account.
+    expect(f.observations.liveOverloads()).toMatchObject([
+      { harness_id: "claude", profile_id: "claude-a", cause: "overload" },
+    ]);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(f.agentRunner).not.toHaveBeenCalled();
+  });
+
+  describe("Claude step evidence on the shared account owners", () => {
+    const lines = (...frames: unknown[]) =>
+      frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n";
+    const init = (model = "claude-sonnet-5-5") => ({
+      type: "system",
+      subtype: "init",
+      model,
+      apiKeySource: "none",
+      tools: [],
+      claude_code_version: "2.1.340",
+    });
+    const reply = (
+      model: string,
+      start: Record<string, unknown> = init(model),
+      ...before: unknown[]
+    ) =>
+      lines(
+        start,
+        ...before,
+        {
+          type: "assistant",
+          message: {
+            id: "msg_1",
+            model,
+            role: "assistant",
+            content: [{ type: "text", text: "Hi" }],
+          },
+          parent_tool_use_id: null,
+        },
+        {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          stop_reason: "end_turn",
+          result: "Hi",
+          usage: { input_tokens: 9, output_tokens: 2 },
+        },
+      );
+    /** A launch the API refused before generating, after the given frames. */
+    const refused = (terminal: Record<string, unknown>, ...before: unknown[]) =>
+      lines(init(), ...before, {
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        stop_reason: "end_turn",
+        ...terminal,
+      });
+    const limit = (info: Record<string, unknown>) => ({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", ...info },
+    });
+
+    /** The picker resolves these aliases; every other row is an exact id. */
+    const aliases: Record<string, string> = {
+      haiku: "claude-haiku-5-5",
+      default: "claude-opus-5-5[1m]",
+    };
+    async function claudeSteps(...models: string[]) {
+      let stdout = "";
+      const spawn = vi.fn(async () => ({
+        code: 0,
+        signal: null,
+        stdout: Buffer.from(stdout, "utf8"),
+        stderr: "",
+        stdoutEnded: true,
+      }));
+      // At each login check: the catalog read's, then the launch's.
+      const hooks: { auth?: () => void } = {};
+      const f = await fixture({
+        claude: {
+          spawn,
+          probeAuthStatus: async () => {
+            hooks.auth?.();
+            return { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
+          },
+          probeModels: async () => ({
+            rows: models.map((id) => ({
+              id,
+              label: null,
+              context_window: null,
+              routes: null,
+              origin: "live" as const,
+              resolved_model: aliases[id] ?? null,
+            })),
+            observedAtMs: Date.now(),
+          }),
+        },
+      });
+      const step = (model: string, next: string, account?: ModelCallRequest["account"]) => {
+        stdout = next;
+        return f.run(account, {
+          source: "claude",
+          model,
+          messages: [
+            { role: "system", content: "own prompt" },
+            { role: "user", content: "Hi?" },
+          ],
+        });
+      };
+      return { ...f, spawn, step, hooks };
+    }
+
+    it("keeps a weekly Opus refusal to Opus on that login, and pauses the login on an undated one", async () => {
+      const f = await claudeSteps("claude-opus-5-5", "claude-sonnet-5-5");
+      const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+      const opus = await f.step(
+        "claude-opus-5-5",
+        refused(
+          { api_error_status: 429 },
+          limit({ status: "blocked", rateLimitType: "seven_day_opus", resetsAt }),
+        ),
+      );
+      expect(opus).toMatchObject({
+        state: "failed",
+        dispatch: { state: "response_received" },
+        problem: {
+          code: "subscription_window_exhausted",
+          context: { vendorCode: "seven_day_opus" },
+        },
+      });
+      expect(f.quota.read().snapshots.flatMap((snapshot) => snapshot.constraints)).toContainEqual(
+        expect.objectContaining({
+          applies_to_models: ["opus"],
+          applies_to_model_prefixes: ["claude-opus-"],
+        }),
+      );
+      const again = await f.step("claude-opus-5-5", reply("claude-opus-5-5"));
+      expect(again.dispatch.state).toBe("not_started");
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      const sonnet = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+      expect(sonnet.state).toBe("succeeded");
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+      // The window owns this refusal: no soft or capability mark.
+      expect(f.refusals.live()).toEqual([]);
+      expect(f.capabilities.live()).toEqual([]);
+
+      // A refusing window that names no reset is still a timed window: the login pauses.
+      const g = await claudeSteps("claude-sonnet-5-5");
+      const undated = await g.step(
+        "claude-sonnet-5-5",
+        refused({ api_error_status: 429 }, limit({ rateLimitType: "five_hour" })),
+      );
+      expect(undated.problem?.code).toBe("subscription_window_exhausted");
+      // No reset is invented for the caller.
+      expect(undated.problem?.context.resetsAt ?? null).toBeNull();
+      expect(g.quota.read().snapshots.map((snapshot) => snapshot.subject.subject_id)).toEqual([
+        "claude-a",
+      ]);
+      const paused = await g.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+      expect(paused.dispatch.state).toBe("not_started");
+      expect(g.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("records each window one launch was refused by, whichever came first", async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+      const account = limit({ rateLimitType: "five_hour", resetsAt: now + 600 });
+      const opus = limit({
+        status: "blocked",
+        rateLimitType: "seven_day_opus",
+        resetsAt: now + 7200,
+      });
+      for (const order of [
+        [account, opus],
+        [opus, account],
+      ]) {
+        const f = await claudeSteps("claude-opus-5-5", "claude-sonnet-5-5");
+        const refusal = await f.step(
+          "claude-opus-5-5",
+          refused({ api_error_status: 429 }, ...order),
+        );
+        expect(refusal.problem?.code).toBe("subscription_window_exhausted");
+        const windows = f.quota.read().snapshots.flatMap((snapshot) => snapshot.constraints);
+        expect(windows).toContainEqual(
+          expect.objectContaining({ id: "cooldown:seven_day_opus", resets_at: at(now + 7200) }),
+        );
+        expect(windows).toContainEqual(
+          expect.objectContaining({ id: "cooldown", resets_at: at(now + 600) }),
+        );
+        // The account-wide window pauses every model of the login.
+        const sonnet = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+        expect(sonnet.dispatch.state).toBe("not_started");
+        expect(f.spawn).toHaveBeenCalledTimes(1);
+      }
+      // One window refused twice keeps its later reset in either order: the
+      // login stays paused between the two resets.
+      const earlier = limit({ rateLimitType: "five_hour", resetsAt: now - 60 });
+      for (const order of [
+        [account, earlier],
+        [earlier, account],
+      ]) {
+        const f = await claudeSteps("claude-sonnet-5-5");
+        const refusal = await f.step(
+          "claude-sonnet-5-5",
+          refused({ api_error_status: 429 }, ...order),
+        );
+        expect(refusal.problem?.context.resetsAt).toBe(at(now + 600));
+        const windows = f.quota.read().snapshots.flatMap((snapshot) => snapshot.constraints);
+        expect(windows.filter((constraint) => constraint.id === "cooldown")).toEqual([
+          expect.objectContaining({ resets_at: at(now + 600) }),
+        ]);
+        const paused = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+        expect(paused.dispatch.state).toBe("not_started");
+        expect(f.spawn).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it.each([
+      ["a later window's recording fails once", false, 1],
+      ["an earlier window's recording keeps failing", true, 2],
+    ] as const)("keeps each refused window's scope when %s", async (_n, opusFirst, failures) => {
+      const now = Math.floor(Date.now() / 1000);
+      const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+      const account = limit({ rateLimitType: "five_hour", resetsAt: now + 600 });
+      const opus = limit({
+        status: "blocked",
+        rateLimitType: "seven_day_opus",
+        resetsAt: now + 7200,
+      });
+      const f = await claudeSteps("claude-opus-5-5");
+      const ingest = f.quota.ingest.bind(f.quota);
+      let attempts = 0;
+      vi.spyOn(f.quota, "ingest").mockImplementation((harnessId, value, payer) => {
+        const refusal = (value as { rate_limit?: { constraint_id?: string } }).rate_limit;
+        if (refusal?.constraint_id === "seven_day_opus" && ++attempts <= failures)
+          throw new Error("quota store unavailable");
+        ingest(harnessId, value, payer);
+      });
+      const order = opusFirst ? [opus, account] : [account, opus];
+      await f.step("claude-opus-5-5", refused({ api_error_status: 429 }, ...order));
+      expect(f.warn).toHaveBeenCalledWith(
+        expect.stringContaining("Model quota evidence was not recorded"),
+      );
+      // One more attempt, never a third; no refusal becomes the account's.
+      expect(attempts).toBe(2);
+      const windows = f.quota.read().snapshots.flatMap((snapshot) => snapshot.constraints);
+      const cooldowns = windows
+        .filter((constraint) => constraint.id.startsWith("cooldown"))
+        .map(({ id, resets_at }) => [id, resets_at]);
+      expect(cooldowns.sort()).toEqual([
+        ["cooldown", at(now + 600)],
+        ...(failures === 1 ? [["cooldown:seven_day_opus", at(now + 7200)]] : []),
+      ]);
+    });
+
+    it("keeps a refusal that followed a partial reply on the login, with no retry offer", async () => {
+      const partial = {
+        type: "assistant",
+        message: {
+          id: "msg_1",
+          model: "claude-sonnet-5-5",
+          role: "assistant",
+          content: [{ type: "text", text: "Hal" }],
+        },
+        parent_tool_use_id: null,
+      };
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const limited = await f.step(
+        "claude-sonnet-5-5",
+        refused({ api_error_status: 429 }, partial, limit({ rateLimitType: "five_hour" })),
+      );
+      expect(limited.problem).toMatchObject({
+        code: "subscription_window_exhausted",
+        context: { failure: { generation: "started" } },
+      });
+      expect(limited.problem?.context.retryOnOtherAccount).toBeUndefined();
+      const paused = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+      expect(paused.dispatch.state).toBe("not_started");
+      const g = await claudeSteps("claude-sonnet-5-5");
+      const denied = await g.step(
+        "claude-sonnet-5-5",
+        refused({ api_error_status: 403, api_error_code: "verification_required" }, partial),
+      );
+      expect(denied.problem?.context).toMatchObject({ entitlementDenial: "verification_required" });
+      expect(denied.problem?.context.retryOnOtherAccount).toBeUndefined();
+      expect(g.unusable.live()).toEqual([
+        expect.objectContaining({ harness_id: "claude", profile_id: "claude-a" }),
+      ]);
+    });
+
+    it("judges an alias by the catalog read that selected it", async () => {
+      const f = await claudeSteps("haiku", "claude-haiku-5-5");
+      const result = async (id: string) =>
+        JSON.parse((await f.services.routes.readModelResult(id)).bytes.toString());
+      const served = await f.step("haiku", reply("claude-haiku-5-5"));
+      expect(served.state).toBe("succeeded");
+      expect(await result(served.id)).toMatchObject({
+        route: { model: "claude-haiku-5-5" },
+        modelMismatch: null,
+      });
+      expect(f.substitutions.live()).toEqual([]);
+      const swapped = await f.step("haiku", reply("claude-sonnet-5-5"));
+      expect(await result(swapped.id)).toMatchObject({
+        modelMismatch: { requested: "haiku", observed: "claude-sonnet-5-5" },
+      });
+      expect(f.substitutions.live()).toMatchObject([{ requested_model: "haiku" }]);
+    });
+
+    it.each([
+      ["haiku", "claude-haiku-5-5", []],
+      ["haiku", "claude-sonnet-5-5", ["haiku"]],
+      ["sonnet", "claude-sonnet-5-5", ["sonnet"]],
+    ] as const)(
+      "heals a coded 404 of %s by a later launch of it answered by %s only on a stated match",
+      async (requested, answered, left) => {
+        const f = await claudeSteps("haiku", "sonnet", "claude-haiku-5-5", "claude-sonnet-5-5");
+        const held = (stdout: string) => {
+          let release!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          f.spawn.mockImplementationOnce(async () => {
+            await gate;
+            return {
+              code: 0,
+              signal: null,
+              stdout: Buffer.from(stdout, "utf8"),
+              stderr: "",
+              stdoutEnded: true,
+            };
+          });
+          return release;
+        };
+        const blocked = () => f.unusable.live().map((row) => row.model);
+        const notFound = refused({ api_error_status: 404, api_error_code: "model_not_found" });
+        const refusals = [held(notFound), held(notFound)];
+        const served = held(reply(answered));
+        const exact = f.step(answered, "");
+        await vi.waitFor(() => expect(f.spawn).toHaveBeenCalledTimes(1));
+        const selector = f.step(requested, "");
+        await vi.waitFor(() => expect(f.spawn).toHaveBeenCalledTimes(2));
+        // Launched before either refusal is known, it is served after both.
+        const later = f.step(requested, "");
+        await vi.waitFor(() => expect(f.spawn).toHaveBeenCalledTimes(3));
+        for (const release of refusals) release();
+        expect((await exact).problem?.code).toBe("model_unavailable");
+        expect((await selector).problem?.code).toBe("model_unavailable");
+        expect(blocked().sort()).toEqual([answered, requested].sort());
+        served();
+        expect((await later).state).toBe("succeeded");
+        // The id that answered always heals. The selector heals only when the
+        // adapter stated that it answered: a shared name or an unknown verdict
+        // proves nothing.
+        expect(blocked()).toEqual(left);
+      },
+    );
+
+    it("refuses the login for every model on a typed subscription denial, with no soft mark or retry offer", async () => {
+      const f = await claudeSteps("claude-sonnet-5-5", "claude-opus-5-5");
+      const denied = await f.step(
+        "claude-sonnet-5-5",
+        refused({ api_error_status: 403, api_error_code: "verification_required" }),
+      );
+      expect(denied).toMatchObject({
+        state: "failed",
+        dispatch: { state: "response_received" },
+        problem: {
+          code: "provider_refused",
+          context: { entitlementDenial: "verification_required" },
+        },
+      });
+      expect(denied.problem?.context.retryOnOtherAccount).toBeUndefined();
+      expect(f.unusable.live()).toEqual([
+        expect.objectContaining({ harness_id: "claude", profile_id: "claude-a" }),
+      ]);
+      expect(f.refusals.live()).toEqual([]);
+      expect(f.capabilities.live()).toEqual([]);
+      // Another model of the same login is not launched either.
+      const other = await f.step("claude-opus-5-5", reply("claude-opus-5-5"));
+      expect(other.dispatch.state).toBe("not_started");
+      // A strict pin also names this hold's remedy, as run admission does.
+      const pinned = await f.step("claude-opus-5-5", reply("claude-opus-5-5"), {
+        mode: "pin",
+        profileId: "claude-a",
+      });
+      expect(pinned.problem).toMatchObject({
+        code: "auth_unavailable",
+        message:
+          "The pinned model account has no verified current authentication: verification_required",
+      });
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("names a verification hold recorded while a pin's login was probed", async () => {
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const ready = f.probe.getMockImplementation()!;
+      f.probe.mockImplementationOnce(async (profile) => {
+        // Another launch's typed denial lands while this pin's login is probed.
+        f.unusable.record({
+          harness_id: "claude",
+          credential_route: "vendor_native",
+          profile_id: "claude-a",
+          model: null,
+          code: "capability_refused",
+          source: "attempt_stream",
+          detail: "verification_required",
+          observed_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+        return ready(profile);
+      });
+      const pinned = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"), {
+        mode: "pin",
+        profileId: "claude-a",
+      });
+      expect(f.probe).toHaveBeenCalledTimes(1);
+      expect(pinned.problem).toMatchObject({
+        code: "auth_unavailable",
+        message:
+          "The pinned model account has no verified current authentication: verification_required",
+      });
+      expect(f.spawn).not.toHaveBeenCalled();
+    });
+
+    it("refuses the login when a failed launch's retried request carried the exact denial, never after a recovered one", async () => {
+      const denial = {
+        type: "system",
+        subtype: "api_retry",
+        attempt: 1,
+        max_retries: 10,
+        error: "oauth_org_not_allowed",
+      };
+      // The retry recovered: the reply stands and nothing is refused.
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const recovered = await f.step(
+        "claude-sonnet-5-5",
+        reply("claude-sonnet-5-5", init(), denial),
+      );
+      expect(recovered.state).toBe("succeeded");
+      expect(f.unusable.live()).toEqual([]);
+      // The typed retry, then an uncoded 403: the login is refused for every model.
+      const g = await claudeSteps("claude-sonnet-5-5", "claude-opus-5-5");
+      const denied = await g.step("claude-sonnet-5-5", refused({ api_error_status: 403 }, denial));
+      expect(denied.problem).toMatchObject({
+        code: "provider_refused",
+        context: { entitlementDenial: "oauth_org_not_allowed" },
+      });
+      expect(g.unusable.live()).toEqual([
+        expect.objectContaining({ harness_id: "claude", profile_id: "claude-a", model: null }),
+      ]);
+      const other = await g.step("claude-opus-5-5", reply("claude-opus-5-5"));
+      expect(other.dispatch.state).toBe("not_started");
+      // A pin names no detail of a denial that is not a verification hold.
+      const pinned = await g.step("claude-opus-5-5", reply("claude-opus-5-5"), {
+        mode: "pin",
+        profileId: "claude-a",
+      });
+      expect(pinned.problem).toMatchObject({ code: "auth_unavailable" });
+      expect(pinned.problem?.message).toBe(
+        "The pinned model account has no verified current authentication",
+      );
+      expect(g.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["an oversized request", { api_error_status: 413 }, "request_too_large"],
+      [
+        "a client too old for the model",
+        { api_error_status: 400, api_error_code: "claude_code_version_too_old" },
+        "vendor_cli_too_old",
+      ],
+    ])("marks no account for %s", async (_label, terminal, code) => {
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const failed = await f.step("claude-sonnet-5-5", refused(terminal));
+      expect(failed).toMatchObject({ state: "failed", problem: { code } });
+      expect(failed.problem?.context.retryOnOtherAccount).toBeUndefined();
+      expect(f.refusals.live()).toEqual([]);
+      expect(f.capabilities.live()).toEqual([]);
+      expect(f.unusable.live()).toEqual([]);
+      // The login keeps serving.
+      expect((await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"))).state).toBe(
+        "succeeded",
+      );
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+    });
+
+    it("lets usage billed to a foreign key source vouch for nothing of the managed login", async () => {
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const foreign = reply("claude-sonnet-5-5", { ...init(), apiKeySource: "ANTHROPIC_API_KEY" });
+      const withheld = await f.step("claude-sonnet-5-5", foreign);
+      expect(withheld.problem?.code).toBe("credential_source_unconfirmed");
+      expect(f.unusable.honored()).toEqual([]);
+      // The managed login's own service still vouches for it.
+      expect((await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"))).state).toBe(
+        "succeeded",
+      );
+      expect(f.unusable.honored().some((row) => row.profile_id === "claude-a")).toBe(true);
+    });
+
+    it("records a login's native windows whatever the terminal, never a foreign key's or a replaced login's", async () => {
+      const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+      const refusal = limit({ rateLimitType: "five_hour", resetsAt });
+      const f = await claudeSteps("claude-sonnet-5-5");
+      // A success measured near its limit keeps the measurement and pauses nothing.
+      const warning = limit({
+        status: "allowed_warning",
+        rateLimitType: "seven_day",
+        utilization: 0.9,
+        resetsAt,
+      });
+      const warned = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5", init(), warning));
+      expect(warned.state).toBe("succeeded");
+      expect(f.quota.read().snapshots.flatMap((snapshot) => snapshot.constraints)).toContainEqual(
+        expect.objectContaining({ id: "seven_day", used_ratio: 0.9 }),
+      );
+      // A refusal reported before the launch ended without a result pauses the login.
+      await f.step("claude-sonnet-5-5", lines(init(), refusal));
+      const paused = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+      expect(paused.dispatch.state).toBe("not_started");
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+
+      const g = await claudeSteps("claude-sonnet-5-5");
+      // Billed to an announced key, the window is not this login's.
+      await g.step(
+        "claude-sonnet-5-5",
+        reply("claude-sonnet-5-5", { ...init(), apiKeySource: "ANTHROPIC_API_KEY" }, refusal),
+      );
+      // The login was replaced during the launch: its window binds no current credential.
+      g.spawn.mockImplementationOnce(async () => {
+        g.unusable.credentials.clearSubject("claude", "claude-a");
+        return {
+          code: 0,
+          signal: null,
+          stdout: Buffer.from(lines(init(), refusal), "utf8"),
+          stderr: "",
+          stdoutEnded: true,
+        };
+      });
+      await g.step("claude-sonnet-5-5", "");
+      expect(g.quota.read().snapshots).toEqual([]);
+      expect((await g.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"))).state).toBe(
+        "succeeded",
+      );
+    });
+
+    it("orders a login's measurements by when they arrived, not by when their launch ended", async () => {
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const t0 = Date.now();
+      const resetsAt = Math.floor(t0 / 1000) + 3600;
+      const measured = async (utilization: number, receivedAt: number) => {
+        const stdout = reply(
+          "claude-sonnet-5-5",
+          init(),
+          limit({ status: "allowed", rateLimitType: "seven_day", utilization, resetsAt }),
+        );
+        // The capture's receipt clock, keyed by the window line's ending LF.
+        const lf = stdout.indexOf("\n", stdout.indexOf("rate_limit_event"));
+        const exit = {
+          code: 0,
+          signal: null,
+          stdout: Buffer.from(stdout, "utf8"),
+          stderr: "",
+          stdoutEnded: true,
+          rateLimitReceivedAt: [{ lastLF: lf, at: receivedAt }],
+        };
+        f.spawn.mockImplementationOnce(async () => exit);
+        expect((await f.step("claude-sonnet-5-5", stdout)).state).toBe("succeeded");
+      };
+      // The second launch ends last, but its window was read before the first one's.
+      await measured(0.6, t0 - 1000);
+      await measured(0.3, t0 - 5000);
+      const windows = f.quota.read().snapshots.flatMap((snapshot) => snapshot.constraints);
+      expect(windows.filter((constraint) => constraint.id === "seven_day")).toEqual([
+        expect.objectContaining({ used_ratio: 0.6 }),
+      ]);
+    });
+
+    it("paces the login when its native window could not be recorded at first", async () => {
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const ingest = f.quota.ingest.bind(f.quota);
+      let failed = false;
+      vi.spyOn(f.quota, "ingest").mockImplementation((harnessId, value, payer) => {
+        if (!failed && (value as { rate_limit?: unknown }).rate_limit) {
+          failed = true;
+          throw new Error("quota store unavailable");
+        }
+        ingest(harnessId, value, payer);
+      });
+      const resetsAt = Math.floor(Date.now() / 1000) + 600;
+      const refusal = await f.step(
+        "claude-sonnet-5-5",
+        refused({ api_error_status: 429 }, limit({ rateLimitType: "five_hour", resetsAt })),
+      );
+      expect(refusal.problem?.code).toBe("subscription_window_exhausted");
+      expect(failed).toBe(true);
+      expect(f.warn).toHaveBeenCalledWith(
+        expect.stringContaining("Model quota evidence was not recorded"),
+      );
+      // The window's one more attempt at the step's end holds the login.
+      const paused = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+      expect(paused.dispatch.state).toBe("not_started");
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    /** Another run's weekly Opus refusal of this login. */
+    const opusWindow = (f: { quota: QuotaRegistry }) =>
+      f.quota.ingest("claude", {
+        type: "status",
+        session_id: "fixture-other-run",
+        ts: new Date().toISOString(),
+        credential_route: "vendor_native",
+        credential_profile_id: "claude-a",
+        rate_limit: {
+          resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+          retry_delay_ms: null,
+          constraint_id: "seven_day_opus",
+          applies_to_models: ["opus"],
+          applies_to_model_prefixes: ["claude-opus-"],
+        },
+      });
+
+    it("holds a default its read resolves to Opus behind a weekly Opus window, through dispatch", async () => {
+      // The selector names no family; the selected read's resolution meets the window.
+      const f = await claudeSteps("default", "claude-sonnet-5-5");
+      opusWindow(f);
+      const held = await f.step("default", reply("claude-opus-5-5"));
+      expect(held.dispatch.state).toBe("not_started");
+      expect(f.spawn).not.toHaveBeenCalled();
+      // No mark under either name, and the login still serves other models.
+      expect(f.refusals.live()).toEqual([]);
+      expect((await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"))).state).toBe(
+        "succeeded",
+      );
+      // Recorded after selection, before the launch: the dispatch gate asks again.
+      const g = await claudeSteps("default");
+      let checks = 0;
+      g.hooks.auth = () => {
+        if (++checks === 2) opusWindow(g);
+      };
+      const late = await g.step("default", reply("claude-opus-5-5"));
+      expect(late.dispatch.state).toBe("not_started");
+      expect(checks).toBe(2);
+      expect(g.spawn).not.toHaveBeenCalled();
+    });
+
+    it.each(["launch", "admission", "display"] as const)(
+      "judges a slower picker read a newer, different read replaced (%s)",
+      async (kind) => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let reads = 0;
+        const spawn = vi.fn();
+        const f = await fixture({
+          claude: {
+            spawn,
+            probeAuthStatus: async () => ({
+              loggedIn: true,
+              authed: true,
+              authMethod: "claude.ai",
+              probeError: null,
+            }),
+            // The version probe never answered: each operation reads its own picker.
+            observeProgram: async () => ({
+              selection: null,
+              program: null,
+              key: "unanswered",
+              versionSource: "unknown" as const,
+            }),
+            // The first read saw default as Sonnet, then answered after a newer read saw Opus.
+            probeModels: async () => {
+              const first = ++reads === 1;
+              const observedAtMs = Date.now() - (first ? 1000 : 0);
+              if (first) await gate;
+              const resolved = first ? "claude-sonnet-5-5" : "claude-opus-5-5[1m]";
+              const row = { id: "default", label: null, context_window: null, routes: null };
+              return {
+                rows: [{ ...row, origin: "live" as const, resolved_model: resolved }],
+                observedAtMs,
+              };
+            },
+          },
+        });
+        opusWindow(f);
+        const step: Partial<ModelCallRequest> = {
+          source: "claude",
+          model: "default",
+          messages: [
+            { role: "system", content: "own prompt" },
+            { role: "user", content: "Hi?" },
+          ],
+        };
+        // The slower read is a launch, a pinned GET admitting the same
+        // selector, or a display that names no model.
+        const model = kind === "admission" ? "default" : undefined;
+        const read = () => f.services.routes.modelCatalog("claude", "claude-a", model, !!model);
+        const slow: Promise<unknown> =
+          kind === "launch" ? f.run(undefined, step) : read().catch((error: unknown) => error);
+        await vi.waitFor(() => expect(reads).toBe(1));
+        // The newer read resolves default to Opus, which the weekly window holds.
+        expect((await f.run(undefined, step)).dispatch.state).toBe("not_started");
+        release();
+        const expected = {
+          launch: { dispatch: { state: "not_started" }, problem: { code: "auth_changed" } },
+          admission: { code: "auth_changed" },
+          // A display names no model: its older read is returned, unbound.
+          display: { source: "claude", credentialProfileId: "claude-a" },
+        }[kind];
+        expect(await slow).toMatchObject(expected);
+        expect(spawn).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps an uncoded 404 an unclassified refusal: a soft mark, no model condemned", async () => {
+      const f = await claudeSteps("claude-sonnet-5-5");
+      const refused404 = await f.step("claude-sonnet-5-5", refused({ api_error_status: 404 }));
+      expect(refused404.problem).toMatchObject({
+        code: "provider_refused",
+        context: { httpStatus: 404 },
+      });
+      expect(f.unusable.live()).toEqual([]);
+      expect(f.refusals.live()).toMatchObject([
+        { profile_id: "claude-a", requested_model: "claude-sonnet-5-5" },
+      ]);
+    });
   });
 
   it("catalog omission uses Auto and pin reads only its exact account, without a union", async () => {
@@ -798,13 +1745,14 @@ describe("production model service composition", () => {
     f.catalogModels.a = [model("only-a")];
     f.catalogModels.b = [model("only-b")];
     expect((await f.services.routes.modelCatalog("codex")).credentialProfileId).toBe("a");
+    f.catalog.mockClear();
     const catalog = await f.services.routes.modelCatalog("codex", "b");
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["b"]);
     expect(catalog.models.map((entry) => entry.id)).toEqual(["only-b"]);
     expect(catalog.models[0]?.maxContextWindow).toBe(872000);
     await expect(f.services.routes.modelCatalog("codex", "absent")).rejects.toMatchObject({
       code: "model_account_unavailable",
     });
-    f.profiles[1]!.enabled = false;
     f.cfg.credential_profiles[1]!.enabled = false;
     await expect(f.services.routes.modelCatalog("codex", "b")).rejects.toMatchObject({
       code: "model_account_unavailable",
@@ -944,8 +1892,11 @@ describe("production model service composition", () => {
   it("catalog failure plus genuine quota retains unavailability without a whole-request reset", async () => {
     const f = await fixture({ inventoryAbsence: "advisory" });
     f.failures.b = "subscription_window_exhausted";
-    await f.run({ mode: "pin", profileId: "b" });
+    const pinned = await f.run({ mode: "pin", profileId: "b" });
+    expect(pinned.problem?.code).toBe("subscription_window_exhausted");
+    expect(f.quota.read().snapshots.map((s) => s.subject.subject_id)).toEqual(["b"]);
     f.invoke.mockClear();
+    f.catalog.mockClear();
     f.catalog.mockRejectedValue(
       Object.assign(new Error("catalog offline"), {
         problem: ControlProblem.parse({
@@ -961,6 +1912,7 @@ describe("production model service composition", () => {
       context: { poolCause: "unavailable", resetsAt: null },
     });
     expect(done.dispatch.state).toBe("not_started");
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
     expect(f.invoke).not.toHaveBeenCalled();
     await expect(
       f.services.routes.modelCatalog("codex", "a", "test-model", true),
@@ -989,6 +1941,12 @@ describe("production model service composition", () => {
     const first = await f.run();
     // One generation, an unchanged outcome and a fact the caller can act on.
     expect(first.state).toBe("succeeded");
+    expect(first.problem).toBeNull();
+    expect(first.routing).toMatchObject({
+      selectionReason: "listed",
+      poolEvents: [{ type: "route.account.pool_selected", payload: { profile_id: "a" } }],
+    });
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
     expect(first.dispatch.route).toMatchObject({ credentialProfileId: "a", model: "other-model" });
     expect(await result(first.id)).toMatchObject({
       outcome: "completed",
@@ -1063,6 +2021,24 @@ describe("production model service composition", () => {
     expect(
       JSON.parse((await f.services.routes.readModelResult(failed.id)).bytes.toString()),
     ).not.toHaveProperty("modelMismatch");
+    expect(f.substitutions.live()).toEqual([]);
+  });
+
+  it("keeps a source's own verdict that a differently named answer is the requested model", async () => {
+    // A source that resolves its selectors (an alias, a dated snapshot) says so itself.
+    const f = await fixture();
+    f.served.a = "test-model-20261201";
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (request, context) => ({
+      ...(await invoke(request, context)),
+      modelMismatch: null,
+    }));
+    const done = await f.run({ mode: "pin", profileId: "a" });
+    expect(done.state).toBe("succeeded");
+    expect(done.dispatch.route).toMatchObject({ model: "test-model-20261201" });
+    expect(
+      JSON.parse((await f.services.routes.readModelResult(done.id)).bytes.toString()),
+    ).toMatchObject({ modelMismatch: null });
     expect(f.substitutions.live()).toEqual([]);
   });
 
@@ -1267,79 +2243,77 @@ describe("production model service composition", () => {
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
-  it.each(["catalog_unavailable"])(
-    "types a pool that lost every catalog to %s as unavailable, not as spent quota",
-    async (code) => {
-      const f = await fixture();
-      f.catalog.mockRejectedValue(
-        Object.assign(new Error("catalog refusal"), {
-          problem: ControlProblem.parse({ code, message: "catalog refusal", retryable: false }),
-        }),
-      );
-      const done = await f.run();
-      expect(done.problem).toMatchObject({
-        code: "credential_pool_exhausted",
-        context: { poolCause: "unavailable" },
-      });
-      expect(f.catalog).toHaveBeenCalledTimes(2);
-      expect(f.invoke).not.toHaveBeenCalled();
-    },
-  );
-
-  const unreachable = (sharedEndpoint = false) =>
+  const unreachable = (sharedEndpoint = false, errorCode = "ENOTFOUND") =>
     // The live adapter's refusal when the catalog fetch never reached the provider.
     Object.assign(new Error("fetch failed"), {
       problem: ControlProblem.parse({
         code: "catalog_unavailable",
-        message: "The model provider could not be reached from this machine (ENOTFOUND).",
+        message: `The model provider could not be reached from this machine (${errorCode}).`,
         retryable: true,
         context: {
           cause: "network",
-          errorCode: "ENOTFOUND",
+          errorCode,
           ...(sharedEndpoint ? { networkScope: "shared_endpoint" } : {}),
         },
       }),
     });
-  it("names a network outage as an unreachable provider, never as an exhausted pool", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValue(unreachable());
-    const done = await f.run();
-    expect(done.problem).toMatchObject({
-      code: "catalog_unavailable",
-      message: expect.stringContaining("could not be reached from this machine (ENOTFOUND)"),
-      retryable: true,
-      context: { poolCause: "network", cause: "network", errorCode: "ENOTFOUND", poolCauses: [] },
-    });
-    expect(f.catalog).toHaveBeenCalledTimes(2);
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
+  it.each(["ENOTFOUND", "ECONNREFUSED"])(
+    "names account-scoped %s as a network outage only after trying both catalogs",
+    async (errorCode) => {
+      const f = await fixture();
+      f.catalog.mockRejectedValue(unreachable(false, errorCode));
+      const done = await f.run();
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b"]);
+      expect(done.problem).toMatchObject({
+        code: "catalog_unavailable",
+        message: expect.stringContaining(`could not be reached from this machine (${errorCode})`),
+        retryable: true,
+        context: { poolCause: "network", cause: "network", errorCode, poolCauses: [] },
+      });
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+  );
 
-  it("stops before probing a sibling when the preferred catalog proves the shared endpoint unreachable", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValue(
-      Object.assign(new Error("fetch failed"), {
-        problem: ControlProblem.parse({
-          code: "catalog_unavailable",
-          message: "The model provider could not be reached from this machine (ENOTFOUND).",
-          retryable: true,
-          context: {
-            cause: "network",
-            errorCode: "ENOTFOUND",
-            networkScope: "shared_endpoint",
-          },
-        }),
-      }),
-    );
-    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
-    expect(f.catalog).toHaveBeenCalledTimes(1);
-    expect(f.probe.mock.calls.map(([profile]) => profile.profile_id)).toEqual(["a"]);
-    expect(done.problem).toMatchObject({
-      code: "catalog_unavailable",
-      retryable: true,
-      context: { poolCause: "network", cause: "network", errorCode: "ENOTFOUND", poolCauses: [] },
-    });
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
+  it.each([true, false])(
+    "stops selection and catalog reads on a proven shared outage (preferred=%s)",
+    async (preferred) => {
+      const f = await fixture();
+      if (!preferred) {
+        f.cfg.credential_profiles.push({
+          ...f.profiles[0]!,
+          profile_id: "c",
+          isolation_locator: join(f.root, "c"),
+        });
+        f.catalogModels.c = [model()];
+      }
+      const admissions = vi.spyOn(f.quota, "readAdmission");
+      const readiness = vi.spyOn(f.services.loginReadiness, "probe");
+      let atFailure: number[] = [];
+      f.catalog.mockImplementation(async () => {
+        atFailure = [admissions.mock.calls.length, readiness.mock.calls.length];
+        throw unreachable(true);
+      });
+      const done = await f.run(
+        preferred ? { mode: "auto", preferredProfileId: "a" } : { mode: "auto" },
+      );
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
+      if (preferred)
+        expect(f.probe.mock.calls.map(([profile]) => profile.profile_id)).toEqual(["a"]);
+      expect([admissions.mock.calls.length, readiness.mock.calls.length]).toEqual(atFailure);
+      expect(done.problem).toMatchObject({
+        code: "catalog_unavailable",
+        retryable: true,
+        context: {
+          poolCause: "network",
+          cause: "network",
+          errorCode: "ENOTFOUND",
+          networkScope: "shared_endpoint",
+          poolCauses: [],
+        },
+      });
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+  );
 
   async function sharedOutageWithFallback(accountFingerprint: string | null) {
     const f = await fixture({ inventoryAbsence: "advisory" });
@@ -1655,28 +2629,34 @@ describe("production model service composition", () => {
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
-  it("keeps an unproven catalog failure as an unavailable pool, without a reset", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValue(
-      // A retryable catalog_unavailable carrying no connection evidence at all.
-      Object.assign(new Error("network is unreachable"), {
-        problem: ControlProblem.parse({
-          code: "catalog_unavailable",
-          message: "The selected Codex account's catalog could not be reached.",
-          retryable: true,
-          context: {},
+  it.each([
+    [true, "The selected Codex account's catalog could not be reached."],
+    [false, "catalog refusal"],
+    [false, "Codex did not return a model catalog."],
+  ] as const)(
+    "keeps a catalog failure without network evidence as an unavailable pool (%s, %s)",
+    async (retryable, message) => {
+      const f = await fixture();
+      f.catalog.mockRejectedValue(
+        Object.assign(new Error(retryable ? "network is unreachable" : "catalog refusal"), {
+          problem: ControlProblem.parse({
+            code: "catalog_unavailable",
+            message,
+            retryable,
+            context: {},
+          }),
         }),
-      }),
-    );
-    const done = await f.run();
-    expect(done.problem).toMatchObject({
-      code: "credential_pool_exhausted",
-      message: "No managed account can currently serve this model request",
-      context: { poolCause: "unavailable", resetsAt: null },
-    });
-    expect(f.catalog).toHaveBeenCalledTimes(2);
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
+      );
+      const done = await f.run();
+      expect(done.problem).toMatchObject({
+        code: "credential_pool_exhausted",
+        message: "No managed account can currently serve this model request",
+        context: { poolCause: "unavailable", resetsAt: null },
+      });
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b"]);
+      expect(f.invoke).not.toHaveBeenCalled();
+    },
+  );
 
   it("preserves existing vendor-poller auth proof for Auto and pin without another probe generation", async () => {
     const f = await fixture();
@@ -1701,6 +2681,7 @@ describe("production model service composition", () => {
       context: { poolCause: "auth" },
     });
     expect((await f.run({ mode: "pin", profileId: "a" })).problem?.code).toBe("auth_required");
+    expect(f.probe).not.toHaveBeenCalled();
     expect(f.catalog).not.toHaveBeenCalled();
     expect(f.invoke).not.toHaveBeenCalled();
   });
@@ -1729,9 +2710,16 @@ describe("production model service composition", () => {
     async (code) => {
       const f = await fixture();
       f.failures.a = code;
+      const reset = new Date(f.clock.now + 60_000).toISOString();
+      f.failureContext.a = { resetsAt: reset };
       const done = await f.run({ mode: "pin", profileId: "a" });
       expect(done.problem?.code).toBe(code);
-      expect(f.quota.read().snapshots[0]?.subject.subject_id).toBe("a");
+      expect(f.quota.read().snapshots).toMatchObject([
+        {
+          subject: { subject_id: "a" },
+          constraints: [{ id: "cooldown", resets_at: reset, cooldown_until: reset }],
+        },
+      ]);
       expect(f.unusable.live()).toEqual([]);
     },
   );
@@ -1838,20 +2826,26 @@ describe("production model service composition", () => {
     // freshness it could not confirm is no proof that a new login is needed.
     f.failureContext.a = { httpStatus: 401 };
     f.failures.a = "auth_refresh_failed";
-    await f.run({ mode: "pin", profileId: "a" });
+    expect(await f.run({ mode: "pin", profileId: "a" })).toMatchObject({
+      dispatch: { state: "response_received", route: { credentialProfileId: "a" } },
+      problem: { code: "auth_refresh_failed", context: { httpStatus: 401 } },
+    });
     expect(f.unusable.live()).toEqual([]);
     expect(f.quota.read().snapshots).toEqual([]);
     const g = await fixture();
     g.failureContext.a = { httpStatus: 401 };
     g.failures.a = "auth_required";
-    await g.run({ mode: "pin", profileId: "a" });
+    expect(await g.run({ mode: "pin", profileId: "a" })).toMatchObject({
+      dispatch: { state: "response_received", route: { credentialProfileId: "a" } },
+      problem: { code: "auth_required", context: { httpStatus: 401 } },
+    });
     expect(g.unusable.live()).toMatchObject([
       { profile_id: "a", code: "auth_revoked", model: null, detail: "authentication_failed" },
     ]);
     expect(g.quota.read().snapshots).toEqual([]);
   });
 
-  it("shares confirmed auth loss with existing Agent account readiness", async () => {
+  it("rejects a pin and moves Auto to a sibling after confirmed authentication loss", async () => {
     const f = await fixture();
     f.failureContext.a = { httpStatus: 401 };
     f.failures.a = "auth_required";
@@ -1873,8 +2867,8 @@ describe("production model service composition", () => {
     ).toBe("b");
   });
 
-  it.each(["auth_required", "subscription_window_exhausted"])(
-    "rotates a confirmed catalog %s before inference, while preserving strict pin",
+  it.each(["auth_required", "subscription_window_exhausted", "catalog_unavailable"])(
+    "tries the sibling after catalog %s before inference, while preserving strict pin",
     async (code) => {
       const f = await fixture();
       const original = f.catalog.getMockImplementation()!;
@@ -1883,7 +2877,9 @@ describe("production model service composition", () => {
       const vendorFact =
         code === "auth_required"
           ? { httpStatus: 401 }
-          : { resetsAt: new Date(Date.now() + 60000).toISOString() };
+          : code === "subscription_window_exhausted"
+            ? { resetsAt: new Date(Date.now() + 60000).toISOString() }
+            : {};
       f.catalog.mockImplementation(async (context) => {
         if (context.profile.profile_id === "a")
           throw Object.assign(new Error("catalog refused"), {
@@ -1899,6 +2895,7 @@ describe("production model service composition", () => {
       const done = await f.run({ mode: "auto", preferredProfileId: "a" });
       expect(done.state).toBe("succeeded");
       expect(done.dispatch.route?.credentialProfileId).toBe("b");
+      expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b"]);
       expect(f.invoke).toHaveBeenCalledTimes(1);
       const g = await fixture();
       g.catalog.mockRejectedValueOnce(
@@ -1912,52 +2909,10 @@ describe("production model service composition", () => {
         context: { source: "codex", credentialProfileId: "a" },
       });
       expect(pinned.dispatch.state).toBe("not_started");
-      expect(g.catalog).toHaveBeenCalledTimes(1);
+      expect(g.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a"]);
       expect(g.invoke).not.toHaveBeenCalled();
     },
   );
-
-  it("advances to a healthy sibling on a catalog refusal outside the rotation codes", async () => {
-    const f = await fixture();
-    const original = f.catalog.getMockImplementation()!;
-    f.catalog.mockImplementation(async (context) => {
-      if (context.profile.profile_id === "a")
-        throw Object.assign(new Error("catalog unavailable"), {
-          problem: ControlProblem.parse({
-            code: "catalog_unavailable",
-            message: "catalog unavailable",
-            retryable: false,
-          }),
-        });
-      return original(context);
-    });
-    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
-    expect(done.state).toBe("succeeded");
-    expect(done.dispatch.route?.credentialProfileId).toBe("b");
-    expect(f.catalog).toHaveBeenCalledTimes(2);
-    expect(f.invoke).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps an explicit pin strict on a catalog refusal outside the rotation codes", async () => {
-    const f = await fixture();
-    f.catalog.mockRejectedValueOnce(
-      Object.assign(new Error("catalog unavailable"), {
-        problem: ControlProblem.parse({
-          code: "catalog_unavailable",
-          message: "catalog unavailable",
-          retryable: false,
-        }),
-      }),
-    );
-    const pinned = await f.run({ mode: "pin", profileId: "a" });
-    expect(pinned.problem).toMatchObject({
-      code: "catalog_unavailable",
-      context: { source: "codex", credentialProfileId: "a" },
-    });
-    expect(pinned.dispatch.state).toBe("not_started");
-    expect(f.catalog).toHaveBeenCalledTimes(1);
-    expect(f.invoke).not.toHaveBeenCalled();
-  });
 
   it("does not turn local verification failure into a confirmed sign-in requirement", async () => {
     const f = await fixture();
@@ -1973,7 +2928,8 @@ describe("production model service composition", () => {
     });
     const result = await f.run({ mode: "pin", profileId: "a" });
     expect(result.state).toBe("failed");
-    expect(result.problem?.code).not.toBe("auth_required");
+    expect(result.problem?.code).toBe("auth_unavailable");
+    expect(result.dispatch.state).toBe("not_started");
     expect(f.invoke).not.toHaveBeenCalled();
   });
 
@@ -2013,6 +2969,13 @@ describe("production model service composition", () => {
         });
       const done = await f.run({ mode: "auto", preferredProfileId: "a" });
       expect(done.problem?.code).toBe("subscription_window_exhausted");
+      expect(done.problem?.context.resetsAt).toBeNull();
+      if (brokenEvidence) {
+        expect(f.quota.ingest).toHaveBeenCalledTimes(2);
+        expect(f.warn).toHaveBeenCalledWith(
+          expect.stringContaining("quota evidence was not recorded: Error: journal unavailable"),
+        );
+      } else expect(f.warn).not.toHaveBeenCalled();
       expect(f.catalog.mock.calls.map(([context]) => context.profile.profile_id)).toEqual([
         "a",
         "b",
@@ -2046,7 +3009,7 @@ describe("production model service composition", () => {
   it("keeps legacy GC receipt shape and exposes model cleanup only on request", async () => {
     const f = await fixture();
     const cancel = vi.fn(async () => {});
-    const hasMore = () => true;
+    const hasMore = vi.fn(() => true);
     const gc = f.services.withRetention(
       Object.assign(
         async (request: { dry_run: boolean }) =>
@@ -2068,19 +3031,22 @@ describe("production model service composition", () => {
     );
     await gc.cancel!();
     expect(cancel).toHaveBeenCalledOnce();
-    expect(gc.hasMore).toBe(hasMore);
+    expect(gc.hasMore?.()).toBe(true);
+    expect(hasMore).toHaveBeenCalledOnce();
     const reconcile = vi
       .spyOn(f.services.operations, "reconcileResources")
       .mockReturnValue({ released: ["model-ref"], errors: ["cleanup pending"] });
-    const legacy = await gc({ dry_run: true });
-    expect(legacy).not.toHaveProperty("model_payloads");
-    expect(legacy.errors).toEqual(["cleanup pending"]);
-    const detailed = await gc({ dry_run: false, model_payload_report: true });
-    expect(detailed.model_payloads).toEqual({
-      released: ["model-ref"],
-      errors: ["cleanup pending"],
-    });
-    expect(reconcile.mock.calls).toEqual([[true], [false]]);
+    for (const dry_run of [true, false]) {
+      const legacy = await gc({ dry_run });
+      expect(legacy).not.toHaveProperty("model_payloads");
+      expect(legacy.errors).toEqual(["cleanup pending"]);
+      const detailed = await gc({ dry_run, model_payload_report: true });
+      expect(detailed.model_payloads).toEqual({
+        released: ["model-ref"],
+        errors: ["cleanup pending"],
+      });
+    }
+    expect(reconcile.mock.calls).toEqual([[true], [true], [false], [false]]);
   });
 
   it("aborts in-flight catalog work when the daemon starts its graceful close", async () => {
@@ -2185,11 +3151,17 @@ describe("account/model capability routing", () => {
       expect(f.capabilities.live()).toEqual([]);
       expect(f.unusable.live()).toEqual([]);
       expect(f.substitutions.live()).toEqual([]);
+      expect(f.observations.liveOverloads()).toEqual([]);
       expect(f.quota.read().snapshots).toEqual([]);
       const { bytes } = await f.services.routes.readModelResult(first.id);
       const result = ModelCallResult.parse(JSON.parse(bytes.toString()));
       expect(result).not.toHaveProperty("failureEvidence");
-      const accounts = await f.routingStatus({ capabilities: true, credentialUnusable: true });
+      const accounts = await f.routingStatus({
+        capabilities: true,
+        credentialUnusable: true,
+        observations: true,
+      });
+      expect(accounts.overloads).toEqual([]);
       const lines = routingEvidenceLines({ routingEvidence: accounts }, "codex", "a");
       expect(lines).toEqual([]);
       const visible = JSON.stringify([first, result, accounts, f.warn.mock.calls]);
@@ -2280,6 +3252,13 @@ describe("account/model capability routing", () => {
     expect(first.problem?.code).toBe("model_capability_refused");
     f.clock.now += 4 * 60 * 60_000;
     const before = f.capabilities.live();
+    f.substitutions.record({
+      harness_id: "codex",
+      profile_id: "a",
+      requested_model: "older-model",
+    });
+    const substitutions = f.substitutions.live();
+    expect(substitutions).toMatchObject([{ profile_id: "a", requested_model: "older-model" }]);
     expect(before).toMatchObject([{ profile_id: "a", state: "probe_due" }]);
     probing = true;
     const probe = await f.run(
@@ -2293,7 +3272,7 @@ describe("account/model capability routing", () => {
       message: { role: "assistant", content: "" },
     });
     expect(f.capabilities.live()).toEqual(before);
-    expect(f.substitutions.live()).toEqual([]);
+    expect(f.substitutions.live()).toEqual(substitutions);
     expect(f.posts.mock.calls).toEqual([["a"], ["a"]]);
   });
   it("still records a soft overload observation (never quota) when the display option is enabled", async () => {
@@ -2354,6 +3333,46 @@ describe("account/model capability routing", () => {
     expect(fallback.dispatch.route?.credentialProfileId).toBe("a");
     expect(fallback.routing?.selectionReason).toBe("unlisted_fallback");
   });
+  it("refuses a retained fallback whose fingerprint-less catalog another read changed", async () => {
+    const f = await fixture({ inventoryAbsence: "advisory" });
+    f.catalogModels.a = f.catalogModels.b = [];
+    const read = f.catalog.getMockImplementation()!;
+    f.catalog.mockImplementation(async (ctx) => {
+      const catalog = { ...(await read(ctx)), accountFingerprint: null };
+      if (ctx.profile.profile_id === "b") {
+        // While B is read, another request's GET observes A's changed catalog.
+        f.catalogModels.a = [model("other-model")];
+        await f.services.routes.modelCatalog("codex", "a");
+      }
+      return catalog;
+    });
+    const done = await f.run({ mode: "auto", preferredProfileId: "a" });
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b", "a"]);
+    expect(done.problem).toMatchObject({ code: "auth_changed" });
+    expect(done.dispatch.state).toBe("not_started");
+    expect(f.invoke).not.toHaveBeenCalled();
+  });
+  it("offers no other account on a read a newer, different read of it replaced", async () => {
+    const f = await refusing();
+    const read = f.catalog.getMockImplementation()!;
+    let raced = false;
+    f.catalog.mockImplementation(async (ctx) => {
+      const catalog = await read(ctx);
+      if (ctx.profile.profile_id !== "b" || raced) return catalog;
+      raced = true;
+      // While the alternative scan reads B, another request's GET records a newer, different B.
+      f.catalogModels.b = [model("other-model")];
+      await f.services.routes.modelCatalog("codex", "b");
+      return { ...catalog, observedAt: new Date(Date.now() - 1000).toISOString() };
+    });
+    const first = await f.run();
+    // No other read is made for the scan.
+    expect(f.catalog.mock.calls.map(([ctx]) => ctx.profile.profile_id)).toEqual(["a", "b", "b"]);
+    expect(first.problem).toMatchObject({
+      code: "model_capability_refused",
+      context: { retryOnOtherAccount: false, alternativeRemains: false },
+    });
+  });
   it("marks immediately, yields a preferred account, and confirms only a correlated successful retry", async () => {
     const f = await refusing();
     const first = await f.run();
@@ -2393,6 +3412,11 @@ describe("account/model capability routing", () => {
     f.failures.b = "model_capability_refused";
     f.failureContext.b = { ...refusal, providerReason: "B cannot serve this model either" };
     const first = await f.run();
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementationOnce(async (request, context) => {
+      const result = await invoke(request, context);
+      return { ...result, problem: { ...result.problem!, message: "separate second refusal" } };
+    });
     const second = await f.run({ mode: "auto" }, { retryOfOperationId: first.id });
     expect(second.problem).toMatchObject({
       code: first.problem!.code,
@@ -2401,7 +3425,11 @@ describe("account/model capability routing", () => {
         credentialProfileId: "a",
         retryOnOtherAccount: false,
         differentialOutcome: "equivalent_refusal",
-        accountsTried: [{ credentialProfileId: "a" }, { credentialProfileId: "b" }],
+        providerReason: refusal.providerReason,
+        accountsTried: [
+          { credentialProfileId: "a", providerReason: refusal.providerReason },
+          { credentialProfileId: "b", providerReason: "B cannot serve this model either" },
+        ],
       },
     });
     expect(f.capabilities.live()).toMatchObject([
@@ -2671,6 +3699,16 @@ describe("account/model capability routing", () => {
     ).toEqual(["a", "b"]);
     const third = await f.run({ mode: "auto" }, { retryOfOperationId: second.id });
     expect(third.problem?.code).toBe("model_retry_invalid");
+    // A normal new operation may use an unmarked third account.
+    f.cfg.credential_profiles.push({
+      ...f.profiles[1]!,
+      profile_id: "c",
+      isolation_locator: join(f.root, "c"),
+    });
+    f.catalogModels.c = [model()];
+    const fresh = await f.run();
+    expect(fresh.state).toBe("succeeded");
+    expect(fresh.dispatch.route?.credentialProfileId).toBe("c");
   });
   it("orders a recently refusing listed account after an unlisted one, and success clears it", async () => {
     const f = await fixture({ inventoryAbsence: "advisory" });
@@ -2846,6 +3884,34 @@ describe("account/model capability routing", () => {
       expect(f.capabilities.live()).toEqual([]);
     },
   );
+  it.each([
+    ["incomplete", "started", "response_received"],
+    ["unknown", "unknown", "unknown"],
+  ] as const)(
+    "offers no retry for a refusal on an %s outcome, where generation may have begun",
+    async (outcome, generation, dispatch) => {
+      // The same 400 that a failed outcome turns into a retry on account B.
+      const f = await fixture({ inventoryAbsence: "advisory" });
+      f.failures.a = "invalid_request";
+      f.failureContext.a = {
+        ...unrecognized,
+        failure: { cause: "bad_request", scope: "request", generation },
+      };
+      const invoke = f.invoke.getMockImplementation()!;
+      f.invoke.mockImplementationOnce(async (request, context) => ({
+        ...(await invoke(request, context)),
+        outcome,
+      }));
+      const done = await f.run();
+      expect(done).toMatchObject({ state: "interrupted", dispatch: { state: dispatch } });
+      expect(done.problem?.code).toBe("invalid_request");
+      expect(done.problem?.context).not.toHaveProperty("retryOnOtherAccount");
+      expect(done.problem?.context).not.toHaveProperty("generationStarted");
+      expect(f.refusals.live()).toEqual([]);
+      expect(f.capabilities.live()).toEqual([]);
+      expect(f.invoke).toHaveBeenCalledTimes(1);
+    },
+  );
   it("keeps the 4.4.0 strict shapes for clients that ask for no routing evidence", async () => {
     const f = await refusing();
     const legacy = await f.run({ mode: "auto" }, {}, false);
@@ -2853,7 +3919,7 @@ describe("account/model capability routing", () => {
     expect(legacy.problem?.context.retryOnOtherAccount).toBe(true);
     expect(legacy).not.toHaveProperty("routing");
     expect(() =>
-      ControlModelOperationDetail.omit({ routing: true }).strict().parse(legacy),
+      ControlModelOperationDetail.omit({ routing: true, preparation: true }).strict().parse(legacy),
     ).not.toThrow();
     const { bytes } = await f.services.routes.readModelResult(legacy.id);
     const result = JSON.parse(bytes.toString("utf8"));
@@ -2862,7 +3928,9 @@ describe("account/model capability routing", () => {
     const evidence = await f.routingStatus();
     expect(evidence).not.toHaveProperty("capabilities");
     expect(() =>
-      ControlAccountRoutingEvidenceResponse.omit({ capabilities: true }).strict().parse(evidence),
+      ControlAccountRoutingEvidenceResponse.pick({ refusals: true, lastService: true })
+        .strict()
+        .parse(evidence),
     ).not.toThrow();
     // Only a client that asks receives the field (its rows are covered by the HTTP consumer test).
     expect(await f.routingStatus({ capabilities: true })).toHaveProperty("capabilities");
@@ -2904,7 +3972,7 @@ describe("account/model capability routing", () => {
     const next = await f.run();
     expect(next.dispatch.route?.credentialProfileId).toBe("a");
     expect(next.routing?.selectionReason).toBe("marked_fallback");
-    expect(f.profiles[0]!.enabled).toBe(true);
+    expect(f.cfg.credential_profiles.find((p) => p.profile_id === "a")?.enabled).toBe(true);
   });
   it.each(["invalid_request", "unsupported_parameter", "transport_unknown"])(
     "does not mark or suggest a capability retry for %s",
@@ -2931,13 +3999,25 @@ describe("account/model capability routing", () => {
         reasoning_tokens: null,
       },
     }));
-    await f.run();
+    const partial = await f.run();
+    expect(partial).toMatchObject({
+      state: "failed",
+      dispatch: { state: "response_received" },
+      problem: { code: "model_capability_refused" },
+      usage: { output_tokens: 1 },
+    });
     expect(f.capabilities.live()).toEqual([]);
     f.invoke.mockImplementation(async (req, ctx) => ({
       ...(await invoke(req, ctx)),
       outcome: "unknown",
     }));
-    await f.run();
+    const unknown = await f.run();
+    expect(unknown).toMatchObject({
+      state: "interrupted",
+      dispatch: { state: "unknown" },
+      problem: { code: "model_capability_refused" },
+    });
+    expect(f.invoke).toHaveBeenCalledTimes(2);
     expect(f.capabilities.live()).toEqual([]);
   });
   it("reads existing pre-progress refusal memory and clears it on service", async () => {
@@ -2961,10 +4041,17 @@ describe("account/model capability routing", () => {
     f.failures.a = "model_capability_refused";
     await f.run();
     delete f.failures.a;
+    expect(f.capabilities.live()).toMatchObject([{ profile_id: "a", state: "provisional" }]);
     f.catalogModels.a = [model(), model("new-model")];
-    // The refusal's own observation orders a after b, so b serves; the next read of
-    // a's changed catalog clears the mark, and a serves once it is the only account.
+    // The soft refusal ranks a behind b. A fresh catalog read must retire
+    // the old capability mark before any successful generation can clear it.
     expect((await f.run()).dispatch.route?.credentialProfileId).toBe("b");
+    const calls = f.invoke.mock.calls.length;
+    expect((await f.services.routes.modelCatalog("codex", "a")).models.map((m) => m.id)).toContain(
+      "new-model",
+    );
+    expect(f.invoke).toHaveBeenCalledTimes(calls);
+    expect(f.capabilities.live()).toEqual([]);
     f.cfg.credential_profiles[1]!.enabled = false;
     expect((await f.run()).dispatch.route?.credentialProfileId).toBe("a");
     expect(f.capabilities.live()).toEqual([]);
@@ -3085,6 +4172,13 @@ describe("account/model capability routing", () => {
     const result = await f.run();
     expect(result.state).toBe("succeeded");
     expect(result.routing?.selectionReason).toBe("listed");
+    expect(f.warn).toHaveBeenCalledWith(
+      expect.stringContaining("capability evidence was not recorded: Error: evidence failed"),
+    );
+    const { bytes } = await f.services.routes.readModelResult(result.id);
+    expect(ModelCallResult.parse(JSON.parse(bytes.toString())).message?.content).toBe(
+      "own model reply",
+    );
   });
   it("serves while a login holds the credential window and keeps earlier marks", async () => {
     const f = await refusing();
@@ -3225,7 +4319,11 @@ describe("account/model capability routing", () => {
     expect(third.routing?.selectionReason).toBe("listed");
     expect(posts).toEqual(["a", "b", "c"]);
     expect(f.unusable.live()).toEqual([]);
-    expect(f.cfg.credential_profiles.every((profile) => profile.enabled)).toBe(true);
+    expect(f.cfg.credential_profiles.map((p) => [p.profile_id, p.enabled])).toEqual([
+      ["a", true],
+      ["b", true],
+      ["c", true],
+    ]);
   });
   it("serves the real Codex HTTP refusal through daemon operations, receipts and Accounts status", async () => {
     const posts: Array<{ account: string; body: unknown }> = [];
@@ -3384,7 +4482,10 @@ describe("account/model capability routing", () => {
     expect(pin.routing?.selectionReason).toBe("pinned");
     expect(posts.map((p) => p.account)).toEqual(["a", "b", "b", "a"]);
     expect(f.unusable.live()).toEqual([]);
-    expect(f.profiles.every((p) => p.enabled)).toBe(true);
+    expect(f.cfg.credential_profiles.map((p) => [p.profile_id, p.enabled])).toEqual([
+      ["a", true],
+      ["b", true],
+    ]);
   });
 });
 
@@ -3451,6 +4552,29 @@ async function readinessFixture() {
     owner,
     call,
     publishProgram,
+  };
+}
+
+function holdReadinessProbe(f: Awaited<ReturnType<typeof readinessFixture>>) {
+  const identity = vi.spyOn(f.adapter, "credentialProfileIdentity");
+  const raw = f.probe.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.probe.mockImplementation(async (profile, signal) => {
+    await gate;
+    return raw(profile, signal);
+  });
+  return {
+    release,
+    async afterSecondIdentity() {
+      // Neither reader can finish a physical probe. Let the second real
+      // file read settle and its waiter join before inspecting the signals.
+      await vi.waitFor(() => expect(identity).toHaveBeenCalledTimes(2));
+      await identity.mock.results[1]!.value;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    },
   };
 }
 
@@ -3626,51 +4750,44 @@ describe("admission-grade login readiness", () => {
   });
   it("a run-start pin's physical probe keeps the pin fact and never joins an ordinary one", async () => {
     const f = await readinessFixture();
-    const raw = f.probe.getMockImplementation()!;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    f.probe.mockImplementation(async (profile, signal) => {
-      await gate;
-      return raw(profile, signal);
-    });
+    const held = holdReadinessProbe(f);
     const runStart = f.owner.runStartProbe(f.adapter);
     const ordinary = runStart(f.profile);
+    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledOnce());
     const pinned = runStart(f.profile, undefined, { pinned: true });
-    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(2));
-    expect(f.probe.mock.calls.map((call) => (call as unknown[])[2])).toEqual([
-      undefined,
-      { pinned: true },
-    ]);
-    release();
-    await Promise.all([ordinary, pinned]);
+    try {
+      await held.afterSecondIdentity();
+      expect(f.probe.mock.calls.map((call) => (call as unknown[])[2])).toEqual([
+        undefined,
+        { pinned: true },
+      ]);
+    } finally {
+      held.release();
+      await Promise.all([ordinary, pinned]);
+    }
   });
   it("shares a raw probe, keeps the remaining reader, and cancels when all leave", async () => {
     const f = await readinessFixture();
-    const raw = f.probe.getMockImplementation()!;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    f.probe.mockImplementationOnce(async (profile, signal) => {
-      await gate;
-      return raw(profile, signal);
-    });
+    const held = holdReadinessProbe(f);
     const one = new AbortController(),
       two = new AbortController();
-    const a = f.call(one.signal).catch((e) => e),
-      b = f.call(two.signal).catch((e) => e);
-    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(1));
-    // Both readers have completed their asynchronous file identity reads.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    one.abort();
-    await a;
-    expect(f.probe.mock.calls[0]![1]!.aborted).toBe(false);
-    two.abort();
-    await b;
-    expect(f.probe.mock.calls[0]![1]!.aborted).toBe(true);
-    release();
+    const a = f.call(one.signal).catch((e) => e);
+    await vi.waitFor(() => expect(f.probe).toHaveBeenCalledOnce());
+    const b = f.call(two.signal).catch((e) => e);
+    try {
+      await held.afterSecondIdentity();
+      expect(f.probe).toHaveBeenCalledOnce();
+      const firstReason = new Error("first caller left");
+      one.abort(firstReason);
+      expect(await a).toBe(firstReason);
+      expect(f.probe.mock.calls[0]![1]!.aborted).toBe(false);
+      const lastReason = new Error("last caller left");
+      two.abort(lastReason);
+      expect(await b).toBe(lastReason);
+      expect(f.probe.mock.calls[0]![1]!.aborted).toBe(true);
+    } finally {
+      held.release();
+    }
     await f.call();
     expect(f.probe).toHaveBeenCalledTimes(2);
     await f.call();

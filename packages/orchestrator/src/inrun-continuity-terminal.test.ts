@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { ConformanceReport, HarnessManifest, type QuotaSnapshot } from "@claudexor/schema";
 import { Orchestrator } from "./orchestrator.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import { run, seedSession, limit, crash } from "./inrun-continuity.test-support.js";
+import { run, seedSession, limit, crash, RESET } from "./inrun-continuity.test-support.js";
 
 describe("unfinished terminal facts", () => {
   it.each(["agent", "ask"] as const)(
@@ -22,7 +22,23 @@ describe("unfinished terminal facts", () => {
           } else yield* crash(emit);
         },
       });
+      expect(o.result.lifecycle).toBe("failed");
+      expect(o.spawns.slice(0, 2).map((s) => s.profile)).toEqual(["a", "b"]);
+      expect(
+        o.events
+          .filter((e) => e.type === "harness.event" && e.payload["rate_limit"])
+          .map((e) => e.payload["rate_limit"]),
+      ).toMatchObject([{ resets_at: RESET, constraint_id: "five_hour" }]);
+      expect(o.rotated).toMatchObject([
+        {
+          from_profile_id: "a",
+          to_profile_id: "b",
+          reason: "vendor_limit_rejected",
+          resets_at: RESET,
+        },
+      ]);
       expect(o.resumable).toMatchObject({
+        workspace: { kind: "in_place", root: o.root },
         cause: "transport",
         resetsAt: null,
         limitWindow: null,
@@ -55,20 +71,6 @@ describe("unfinished terminal facts", () => {
     expect(
       new ArtifactStore(o.root).readYaml(join(o.result.runDir, "final", "resumable.yaml")),
     ).toEqual(o.resumable);
-  });
-
-  it("failed project Ask retains its execution root", async () => {
-    const o = await run({
-      mode: "ask",
-      profiles: ["a"],
-      maxRetries: 0,
-      script: function* ({ emit }) {
-        yield emit({ type: "started", payload: { native_session_id: "sid-root" } });
-        yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
-        yield* crash(emit);
-      },
-    });
-    expect(o.resumable).toMatchObject({ workspace: { kind: "in_place", root: o.root } });
   });
 
   it.each([false, true])(
@@ -226,6 +228,15 @@ it("pool-exhausted resumable uses the same folded earliest reset as failure.yaml
       yield* limit(emit, profile === "a" ? early : late);
     },
   });
+  expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
+  expect(
+    o.events
+      .filter((e) => e.type === "harness.event" && e.payload["rate_limit"])
+      .map((e) => e.payload["rate_limit"]),
+  ).toMatchObject([{ resets_at: early }, { resets_at: late }]);
+  expect(
+    o.events.find((e) => e.type === "route.profile.rotation_exhausted")?.payload,
+  ).toMatchObject({ from_profile_id: "b", reason: "vendor_limit_rejected" });
   expect(o.result.lifecycle).toBe("failed");
   expect(
     new ArtifactStore(o.root).readYaml(join(o.result.runDir, "final", "failure.yaml")),
@@ -328,6 +339,12 @@ it("review preflight failure after a completed harness try preserves continuatio
     });
     expect(o.result.lifecycle).toBe("failed");
     expect(o.spawns).toHaveLength(1);
+    expect(
+      new ArtifactStore(o.root).readYaml(join(o.result.runDir, "final", "failure.yaml")),
+    ).toMatchObject({
+      phase: "review",
+      safeMessage: expect.stringContaining("fixture evidence unavailable"),
+    });
     expect(o.resumable).toMatchObject({
       cause: "other",
       session: { nativeSessionId: "sid-review-failure" },

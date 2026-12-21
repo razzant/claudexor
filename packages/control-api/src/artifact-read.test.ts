@@ -32,7 +32,8 @@ describe("finite artifact bulk reads", () => {
 
   it("keeps list ordering, MIME, hidden git exclusion and both response envelopes", () => {
     mkdirSync(join(root, "sub"));
-    mkdirSync(join(root, ".git"));
+    mkdirSync(join(root, ".git", "objects", "e5"), { recursive: true });
+    writeFileSync(join(root, ".git", "objects", "e5", "tmp_obj_x"), "x");
     writeFileSync(join(root, ".git", "hidden"), "hidden");
     writeFileSync(join(root, "sub", "note.md"), "note");
     writeFileSync(join(root, "image.png"), new Uint8Array([0, 1, 2]));
@@ -99,10 +100,11 @@ describe("finite artifact bulk reads", () => {
       runArtifact: true,
     });
     expect(text(full)).toBe(output);
-    expect(readArtifact({ kind: "fetch", root, relative: "../preview.txt" })).toMatchObject({
-      kind: "error",
-      status: 404,
-    });
+    for (const relative of ["../preview.txt", "final/../preview.txt"])
+      expect(readArtifact({ kind: "fetch", root, relative })).toMatchObject({
+        kind: "error",
+        status: 404,
+      });
   });
 
   it("checks the current tombstone when a queued run artifact job actually executes", () => {

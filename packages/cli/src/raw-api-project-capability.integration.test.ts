@@ -20,6 +20,8 @@ import {
   KEY_ENV,
   asDoctorOk,
   committed,
+  deliverFromBase,
+  git,
   failureRecord,
   nativeReader,
   nonReadingReviewer,
@@ -49,7 +51,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env[KEY_ENV];
   removeOwnedDirs();
-});
+}, 0); // Synchronous cleanup has no elapsed-time verdict (#376).
 
 const openrouter = () =>
   createRawApiAdapter({
@@ -101,6 +103,7 @@ describe("a route that cannot read files plans no project (#137)", () => {
       harnesses: ["openrouter"],
       models: MODEL,
     });
+    expect(provider.gets).toEqual([]);
     expect(provider.posts).toEqual([]);
     expect(result.lifecycle).toBe("failed");
     expect(result.summary).toContain(REFUSAL);
@@ -204,6 +207,8 @@ describe("a route that cannot read files plans no project (#137)", () => {
     });
     expect(result.lifecycle, result.summary).toBe("succeeded");
     expect(provider.posts).toEqual([]);
+    for (const drafts of [one, two])
+      expect(drafts.filter((spec) => spec.intent === "plan")).toHaveLength(1);
     expect([...one, ...two].map((spec) => spec.intent).sort()).toEqual([
       "plan",
       "plan",
@@ -302,73 +307,84 @@ describe("change review belongs to agents that read the files themselves (#137, 
       n: 1,
       review: true,
     });
-  const producer = () =>
-    nativeReader("producer", "anthropic", [], (spec) => {
+  const producer = (runs: HarnessRunSpec[] = []) =>
+    nativeReader("producer", "anthropic", runs, (spec) => {
       writeFileSync(join(spec.cwd, "README.md"), "# native\n");
     });
 
-  it("an explicit panel naming the route refuses before any candidate spends", async () => {
-    const result = await reviewedRun(
-      { reviewerPanel: [{ harness: "openrouter", model: "vendor/big" }] },
-      new Map<string, any>([
-        ["producer", producer()],
-        ["openrouter", openrouter()],
-      ]),
-    );
-    expect(provider.posts).toEqual([]);
-    expect(result.lifecycle).toBe("failed");
-    expect(failureRecord(result.runDir).phase).toBe("review_preflight");
-    expect(result.summary).toContain(
-      "reviewer harness 'openrouter' cannot read the candidate evidence files itself",
-    );
-  });
-
-  it("a panel pinning a saved account refuses too: a key does not make the route read", async () => {
-    savedAccount();
-    const result = await reviewedRun(
-      {
-        reviewerPanel: [
-          { harness: "openrouter", model: "vendor/big", credentialProfileId: "work" },
-        ],
-      },
-      new Map<string, any>([
-        ["producer", producer()],
-        ["openrouter", withProfileProbe(openrouter())],
-      ]),
-    );
-    expect(provider.posts).toEqual([]);
-    expect(result.lifecycle).toBe("failed");
-    expect(result.summary).toContain(
-      "reviewer harness 'openrouter' cannot read the candidate evidence files itself",
-    );
-  });
-
-  it("the automatic panel skips the route with its reason; native reviewers still review", async () => {
-    savedAccount();
-    const reviewerA: HarnessRunSpec[] = [];
-    const reviewerB: HarnessRunSpec[] = [];
-    const result = await reviewedRun(
-      { reviewerModels: { unknown: "vendor/big" } },
-      new Map<string, any>([
-        ["openrouter", withProfileProbe(openrouter())],
-        ["producer", producer()],
-        ["reader-a", nativeReader("reader-a", "anthropic", reviewerA)],
-        ["reader-b", nativeReader("reader-b", "google", reviewerB)],
-      ]),
-    );
-    expect(provider.posts).toEqual([]);
-    const reviewed = [...reviewerA, ...reviewerB].map((spec) => spec.intent);
-    expect(reviewed).toContain("review");
-    const preflight = runEvents(result.runDir)
-      .filter((event) => event.type === "review.preflight")
-      .flatMap((event) => (event.payload["ignored_settings"] ?? []) as string[]);
-    expect(preflight.join("\n")).toContain(
-      "reviewer family 'openrouter' skipped: it cannot read the candidate evidence files itself",
-    );
-  });
+  it.each(["raw", "saved", "blind"])(
+    "an explicit %s reviewer that cannot read blocks even the producer",
+    async (source) => {
+      const candidates: HarnessRunSpec[] = [];
+      const reviews: HarnessRunSpec[] = [];
+      if (source === "saved") savedAccount();
+      const reviewer =
+        source === "blind"
+          ? nonReadingReviewer("blind", "openai", reviews)
+          : source === "saved"
+            ? withProfileProbe(openrouter())
+            : openrouter();
+      const entry =
+        source === "blind"
+          ? { harness: "blind" }
+          : {
+              harness: "openrouter",
+              model: "vendor/big",
+              ...(source === "saved" ? { credentialProfileId: "work" } : {}),
+            };
+      const result = await reviewedRun(
+        { reviewerPanel: [entry] },
+        new Map([
+          ["producer", producer(candidates)],
+          [reviewer.id, reviewer],
+        ]),
+      );
+      expect(candidates).toEqual([]);
+      expect(reviews).toEqual([]);
+      expect(provider.posts).toEqual([]);
+      expect(result.lifecycle).toBe("failed");
+      expect(failureRecord(result.runDir).phase).toBe("review_preflight");
+      expect(result.summary).toContain(
+        `reviewer harness '${entry.harness}' cannot read the candidate evidence files itself`,
+      );
+    },
+  );
+  it.each(["openrouter", "blind"])(
+    "the automatic panel skips %s with its reason and uses readers",
+    async (id) => {
+      const skipped: HarnessRunSpec[] = [];
+      const reviewerA: HarnessRunSpec[] = [];
+      const reviewerB: HarnessRunSpec[] = [];
+      if (id === "openrouter") savedAccount();
+      const reviewer =
+        id === "openrouter"
+          ? withProfileProbe(openrouter())
+          : nonReadingReviewer("blind", "openai", skipped);
+      const result = await reviewedRun(
+        id === "openrouter" ? { reviewerModels: { unknown: "vendor/big" } } : {},
+        new Map([
+          [id, reviewer],
+          ["producer", producer()],
+          ["reader-a", nativeReader("reader-a", "anthropic", reviewerA)],
+          ["reader-b", nativeReader("reader-b", "google", reviewerB)],
+        ]),
+      );
+      expect(provider.posts).toEqual([]);
+      expect(skipped).toEqual([]);
+      expect([...reviewerA, ...reviewerB].map((spec) => spec.intent)).toContain("review");
+      const preflight = runEvents(result.runDir)
+        .filter((event) => event.type === "review.preflight")
+        .flatMap((event) => (event.payload["ignored_settings"] ?? []) as string[]);
+      expect(preflight.join("\n")).toContain(
+        `reviewer family '${id}' skipped: it cannot read the candidate evidence files itself`,
+      );
+    },
+  );
 
   it("a raw producer keeps its Agent run, reviewed by a native reader", async () => {
     const reviewer: HarnessRunSpec[] = [];
+    const repo = committed();
+    const base = git(repo, "rev-parse", "HEAD");
     provider.answers = [{ patch: WORK_PATCH }];
     const result = await new Orchestrator({
       registry: new Map<string, any>([
@@ -377,7 +393,7 @@ describe("change review belongs to agents that read the files themselves (#137, 
       ]),
       reviewerPanel: [{ harness: "reader-a" }],
     }).run({
-      repoRoot: committed(),
+      repoRoot: repo,
       prompt: "Update the heading",
       mode: "agent",
       harnesses: ["openrouter"],
@@ -387,65 +403,12 @@ describe("change review belongs to agents that read the files themselves (#137, 
     });
     expect(provider.posts).toHaveLength(1); // the patch, never a review
     expect(reviewer.map((spec) => spec.intent)).toEqual(["review"]);
-    expect(result.runDir).toBeTruthy();
+    expect(result.lifecycle, result.summary).toBe("succeeded");
+    deliverFromBase(repo, base, result.runDir, { "README.md": "# raw implemented\n" });
   });
 });
 
 describe("the reviewer contract is file reading, whatever a route declares about review (#137)", () => {
-  const writer = () =>
-    nativeReader("producer", "anthropic", [], (spec) => {
-      writeFileSync(join(spec.cwd, "README.md"), "# native\n");
-    });
-  const reviewed = (deps: Record<string, unknown>, registry: Map<string, any>) =>
-    new Orchestrator({ registry, ...deps }).run({
-      repoRoot: committed(),
-      prompt: "Update the heading",
-      mode: "agent",
-      harnesses: ["producer"],
-      n: 1,
-      review: true,
-    });
-
-  it("an explicit panel refuses a reviewer that declares review but no file reading", async () => {
-    const blind: HarnessRunSpec[] = [];
-    const result = await reviewed(
-      { reviewerPanel: [{ harness: "blind" }] },
-      new Map<string, any>([
-        ["producer", writer()],
-        ["blind", nonReadingReviewer("blind", "openai", blind)],
-      ]),
-    );
-    expect(blind).toEqual([]);
-    expect(result.lifecycle).toBe("failed");
-    expect(failureRecord(result.runDir).phase).toBe("review_preflight");
-    expect(result.summary).toContain(
-      "reviewer harness 'blind' cannot read the candidate evidence files itself",
-    );
-  });
-
-  it("the automatic panel passes it over with the reason; reading reviewers review", async () => {
-    const blind: HarnessRunSpec[] = [];
-    const readerA: HarnessRunSpec[] = [];
-    const readerB: HarnessRunSpec[] = [];
-    const result = await reviewed(
-      {},
-      new Map<string, any>([
-        ["blind", nonReadingReviewer("blind", "openai", blind)],
-        ["producer", writer()],
-        ["reader-a", nativeReader("reader-a", "anthropic", readerA)],
-        ["reader-b", nativeReader("reader-b", "google", readerB)],
-      ]),
-    );
-    expect(blind).toEqual([]);
-    expect([...readerA, ...readerB].map((spec) => spec.intent)).toContain("review");
-    const preflight = runEvents(result.runDir)
-      .filter((event) => event.type === "review.preflight")
-      .flatMap((event) => (event.payload["ignored_settings"] ?? []) as string[]);
-    expect(preflight.join("\n")).toContain(
-      "reviewer family 'blind' skipped: it cannot read the candidate evidence files itself",
-    );
-  });
-
   it("`claudexor review` of a diff refuses it before any reviewer runs", async () => {
     const blind: HarnessRunSpec[] = [];
     const orchestrator = new Orchestrator({
@@ -687,9 +650,10 @@ describe("a reviewer list the engine did not resolve meets the same contract (#1
   });
 
   it("a panel's reviewer is not probed again at dispatch: its own discovery is enough", async () => {
-    const dispatched: HarnessRunSpec[] = [];
-    const a = counted(nativeReader("reader-a", "openai", dispatched));
-    const b = counted(nativeReader("reader-b", "google", dispatched));
+    const first: HarnessRunSpec[] = [];
+    const second: HarnessRunSpec[] = [];
+    const a = counted(nativeReader("reader-a", "openai", first));
+    const b = counted(nativeReader("reader-b", "google", second));
     const afterPanel = { a: -1, b: -1 };
     const producer = nativeReader("producer", "anthropic", [], (run) => {
       afterPanel.a = a.discovery.calls;
@@ -711,7 +675,9 @@ describe("a reviewer list the engine did not resolve meets the same contract (#1
       n: 1,
       review: true,
     });
-    expect(dispatched.map((run) => run.intent)).toEqual(["review", "review"]);
+    expect(first.map((run) => run.intent)).toEqual(["review"]);
+    expect(second.map((run) => run.intent)).toEqual(["review"]);
+    expect(afterPanel.b).toBeGreaterThan(0);
     expect(result.facts.review).toBe("approved");
     expect(afterPanel.a).toBeGreaterThan(0);
     expect(a.discovery.calls).toBe(afterPanel.a);

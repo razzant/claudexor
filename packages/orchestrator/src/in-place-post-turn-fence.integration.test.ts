@@ -1,4 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { git as gitWithEnv } from "../../workspace/test-support/git.js";
+import { GitObjectResult } from "@claudexor/schema";
+import { objectStorePath, storeEnv } from "@claudexor/workspace";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,9 +32,9 @@ vi.mock(import("../../workspace/dist/git-snapshot.js"), async (original) => {
   const real = await original();
   return {
     ...real,
-    snapshotTree: async (repo: string, exact?: readonly string[]) => {
-      observed.snapshots.push(repo);
-      return real.snapshotTree(repo, exact);
+    snapshotTree: async (...args: Parameters<typeof real.snapshotTree>) => {
+      observed.snapshots.push(args[0]);
+      return real.snapshotTree(...args);
     },
   };
 });
@@ -63,8 +65,7 @@ afterEach(() => {
   for (const dispose of cleanup.splice(0).reverse()) dispose();
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-const git = (root: string, ...args: string[]) =>
-  execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+const git = (root: string, ...args: string[]) => gitWithEnv(root, args);
 
 function repo(prefix: string): string {
   const root = mkdtempSync(join(tmpdir(), `cx-fence-${prefix}-`));
@@ -231,7 +232,9 @@ describe("the post-turn fence of a live single-candidate turn (#502)", () => {
     // A (pre-turn) and B (envelope base) only: no post-turn fence.
     expect.soft(run.snapshots).toBe(2);
     expect(observed.captures).toBe(2);
-    expect(run.meta?.git_result?.base_tree).toBe(run.meta?.git_result?.candidate_tree);
+    const result = GitObjectResult.parse(run.meta?.git_result);
+    expect(result.base_tree).toBe(git(run.execution, "rev-parse", "HEAD^{tree}"));
+    expect(result.candidate_tree).toBe(result.base_tree);
     expect(run.meta).toMatchObject({
       capturedNoGitChange: true,
       adopted: null,
@@ -261,7 +264,14 @@ describe("the post-turn fence of a live single-candidate turn (#502)", () => {
     expect(run.result.lifecycle).toBe("succeeded");
     expect(run.snapshots).toBe(3);
     const postTree = git(run.execution, "rev-parse", `${run.meta?.post_turn_sha}^{tree}`);
-    expect(postTree).not.toBe(run.meta?.git_result?.candidate_tree);
+    const { candidate_tree: candidate } = GitObjectResult.parse(run.meta?.git_result);
+    const store = objectStorePath(run.project);
+    expect(gitWithEnv(store, ["ls-tree", candidate, "other.txt"], storeEnv(store))).toBe(
+      git(run.execution, "ls-tree", "HEAD", "other.txt"),
+    );
+    expect(postTree).not.toBe(candidate);
+    expect(git(run.execution, "show", `${postTree}:other.txt`)).toBe("caller edit");
+    expect(read(run.execution, "other.txt")).toBe("caller edit\n");
     expect(run.meta).toMatchObject({ adopted: true, apply_state: "applied" });
     expect(run.meta?.revert_anchor_id).toEqual(expect.stringMatching(/^sha256:/));
     const reverted = await revert(run);

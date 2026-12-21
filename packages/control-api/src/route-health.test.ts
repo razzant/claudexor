@@ -57,11 +57,11 @@ describe("route health aggregation", () => {
     const runs: RouteHealthRun[] = [
       ...Array.from({ length: 3 }, () => run("succeeded", "agy", "readonly")),
       ...Array.from({ length: 3 }, () => run("failed", "agy", "readonly", { failure: refused })),
+      run("failed", "agy", "readonly", { failure: failure({ category: "internal" }) }),
+      run("failed", "agy", "readonly", { failure: failure({ category: "budget" }) }),
       run("failed", "agy", "readonly", {
         failure: failure({ category: "auth", code: "subscription_window_exhausted" }),
       }),
-      run("failed", "agy", "readonly", { failure: failure({ category: "budget" }) }),
-      run("failed", "agy", "readonly", { failure: failure({ category: "internal" }) }),
       run("cancelled", "agy", "readonly"),
       run("interrupted", "agy", "readonly"),
       ...Array.from({ length: 19 }, () => run("succeeded", "claude", "readonly")),
@@ -150,10 +150,20 @@ describe("route health aggregation", () => {
         },
         { lifecycle: "succeeded", facts: summary({ state: "succeeded", primaryHarness: "" }) },
         { lifecycle: "succeeded", facts: summary({ state: "succeeded" }) },
+        {
+          lifecycle: "failed",
+          facts: summary({
+            state: "failed",
+            route: { harnessId: "claude" },
+            failure: failure({ harnessId: "cursor" }),
+            primaryHarness: "codex",
+          }),
+        },
       ],
       scan,
     );
     expect(health.routes.map((r) => [r.harnessId, r.runs])).toEqual([
+      ["claude", 1],
       ["codex", 1],
       ["cursor", 1],
       ["tried", 1],
@@ -208,13 +218,13 @@ describe("route health aggregation", () => {
 
   it("keeps the first line of a message, redacts it and cuts it at 160 characters", () => {
     expect(failureMessageLine("  one line  \r\nsecond")).toBe("one line");
-    expect(failureMessageLine(`Authorization: Bearer ${"d".repeat(40)} refused`)).toContain(
-      "[redacted]",
-    );
+    const token = "d".repeat(40);
+    const message = failureMessageLine(`Authorization: Bearer ${token} refused`);
+    expect(message).toContain("[redacted]");
+    expect(message).not.toContain(token);
     expect(failureMessageLine("m".repeat(160))).toBe("m".repeat(160));
     const cut = failureMessageLine("m".repeat(161));
     expect(cut).toBe(`${"m".repeat(159)}…`);
-    expect(cut).toHaveLength(160);
     // A cut never leaves half of an astral character behind.
     const astral = failureMessageLine(`${"m".repeat(158)}\u{1F600}${"m".repeat(10)}`);
     expect(astral).toBe(`${"m".repeat(158)}…`);
@@ -275,6 +285,7 @@ describe("route health scan", () => {
       // even though it finished inside, and the walk ends here, complete.
       record("straggler", "succeeded", "2026-10-21T11:59:59.999Z", "2026-10-21T13:00:00.000Z"),
       record("old", "failed", "2026-10-01T00:00:00.000Z", "2026-10-01T00:10:00.000Z"),
+      ...series(ROUTE_HEALTH_PAGE_LIMIT, Date.parse("2026-09-30T00:00:00Z")),
     ]);
     const health = await scanRouteHealth(source, now);
     expect(health).toMatchObject({
@@ -319,7 +330,8 @@ describe("route health scan", () => {
     const cache: RouteHealthFactsCache = new Map();
     const records = series(ROUTE_HEALTH_SCAN_BOUND);
     const first = pageSource(records, undefined, cache);
-    await scanRouteHealth(first, now);
+    const full = await scanRouteHealth(first, now);
+    expect(full).toMatchObject({ scannedRuns: 2000, complete: true, incompleteReason: null });
     expect(first.facts).toHaveBeenCalledTimes(ROUTE_HEALTH_SCAN_BOUND);
     // One new terminal run pushes the oldest past the scan bound: only the new
     // run is read, and the cache becomes exactly this answer's runs.
@@ -361,15 +373,6 @@ describe("route health scan", () => {
       scannedRuns: ROUTE_HEALTH_SCAN_BOUND,
       complete: false,
       incompleteReason: "scan_bound",
-    });
-  });
-
-  it("is complete when exactly the bound was retained and nothing older exists", async () => {
-    const health = await scanRouteHealth(pageSource(series(ROUTE_HEALTH_SCAN_BOUND)), now);
-    expect(health).toMatchObject({
-      scannedRuns: ROUTE_HEALTH_SCAN_BOUND,
-      complete: true,
-      incompleteReason: null,
     });
   });
 

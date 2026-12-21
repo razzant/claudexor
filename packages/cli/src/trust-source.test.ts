@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -65,7 +65,7 @@ describe("scoped trust says whether the file exists", () => {
     expect(body.entries[0]).toMatchObject({ allowFullAccess: false, source: "file" });
   });
 
-  it("returns file for an explicit refusal the daemon cannot read", async () => {
+  it("returns file for an explicit refusal the daemon cannot read", async ({ skip }) => {
     isolated();
     const repo = join("/tmp", "cx-trust-unreadable");
     updateTrustConfig(repo, (cfg) => ({ ...cfg, allow_full_access: false }));
@@ -74,6 +74,15 @@ describe("scoped trust says whether the file exists", () => {
     try {
       const body = await listTrustService({ repoRoot: repo });
       expect(body.entries[0]).toMatchObject({ allowFullAccess: false, source: "file" });
+      let error: unknown;
+      try {
+        readFileSync(path);
+      } catch (cause) {
+        error = cause;
+      }
+      if (!error && (process.platform === "win32" || process.getuid?.() === 0))
+        skip("This process can read a mode-000 file");
+      expect(error).toMatchObject({ code: "EACCES" });
     } finally {
       chmodSync(path, 0o600);
     }

@@ -429,11 +429,11 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 Control API read projections keep the released run and thread shapes unless the
 client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
-Opted-in readers get the enriched route and inconclusive-readiness facts. Likewise
-post-6.6.4 failure codes and request-refusal kinds on run, thread-history and
-route-health reads use
-`X-Claudexor-Failure-Codes: 1`; other readers get such a failure with
-`code: null` and no refusal, which 6.6.4 strict readers decode.
+Opted-in readers get the enriched route and inconclusive-readiness facts. Run,
+thread-history and route-health reads negotiate failure vocabulary separately:
+`X-Claudexor-Failure-Codes: 2` adds the Claude journal refusal to vocabulary `1`.
+Unknown codes become `null` and unknown request refusals are omitted for that
+reader; the surrounding failure facts stay intact.
 
 Every routed spawn passes the per-spawn gate, which records, just before it
 dispatches the adapter, what the engine prepared for that route
@@ -1097,7 +1097,12 @@ its `source` the adapter or the serving app-server). The refusal is reported
 before waiting for process cleanup; a missing method before `turn/start` keeps its own
 `codex_capability_unsupported` beside such a receipt, while a process failure or
 Stop keeps its own report. Only such a run maps native sleeps, and its sleeps and
-steering reach only its own root turn running where they arrive. Exact Retry
+steering reach only its own root turn running where they arrive. A final answer
+must come from that turn too. If `turn/start` names no turn, an exact fresh
+run takes its anchor only from starts accepted by the tracker after dispatch,
+excluding rejected repeats of earlier starts. In the same case a resumed run
+records the mode but no turn ID. An exact turn that completes
+without an attributable answer reports an error instead of earlier narration. Exact Retry
 replays it. A `continueFrom` successor must request the mode again; thread turns
 and deferred messages cannot carry it.
 Raw model operations refuse `persistent`.
@@ -1313,10 +1318,16 @@ through the deliverable-less tool-error exception. On normal shutdown, an explic
 completed root answer with settled lifecycle and no other failure survives the
 Windows-only whole-tree proof limitation. Its unchanged `termination_unconfirmed`
 payload records uncertainty separately from answer text; empty survivors prove no
-death. Other unresolved reasons, observed survivors and cancellation remain errors.
-After stopping the process, drained root system errors, failed or interrupted
-completions and new root turns invalidate the candidate answer even when POSIX
-cleanup confirmed death. Child-thread lifecycle frames never invalidate it.
+death. If local admission refused the very first `turn/start`, that same Windows
+limitation alone does not turn the refusal into a process failure. A status
+event records the uncertainty before the caller receives the original denial.
+This does not authorize replay after an admitted turn. An independent read
+failure, other unresolved reasons, observed survivors and cancellation still
+preclude that exception.
+Root system errors, required MCP startup failures (including during the final
+lifecycle read), failed or interrupted completions and new root turns invalidate
+the answer even after confirmed POSIX cleanup. The Windows exception then no
+longer applies. Child-thread lifecycle frames never invalidate a root answer.
 An inherited pipe has a bounded post-exit drain: complete frames already read
 are delivered, while forced closure is disclosed as `payload.output_drain:
 "truncated"` on the terminal event of Codex, the shared CLI loop and ACP (a
@@ -1457,11 +1468,14 @@ prompt. The Antigravity entry of the
 deployment order.
 Claude's native `auth status` probe keeps that distinction under transient
 child-process or Keychain transport failure: concurrent reads of one exact
-`(binary, config-dir)` store share one bounded probe, a retry stays inside the
+store with matching launcher, program, provider selectors and working directory
+share one bounded probe, a retry stays inside the
 original ten-second budget, and a positive result may be reused only as a
-typed, process-local stale observation for at most one minute. Daemon-observed
-login, profile, or secret mutations clear that observation (including
-an in-flight probe); an external vendor login/logout may remain visible for the
+typed, process-local stale observation for at most one minute. A change to a
+Claude login profile clears its store's observation and pending probes. Other
+profiles and secrets leave them alone. A global invalidation (login lifecycle,
+settings change or unknown store) clears all. An external vendor login/logout
+may remain visible for the
 bounded grace window. Stale evidence is never reported as a fresh passed login
 and does not alter profile selection or paid-route policy: an already explicit
 pin or durable thread binding may keep its exact config-dir route alive for
@@ -1656,8 +1670,17 @@ unknown amount/count is null, not zero. Amount strings retain provider units,
 nullable currency and provider-reported `decimal_places`. Reset offer/grant
 `description` is display copy; `clears` retains native scope identifiers. Diagnostic
 codes retain provenance while their detail explains the state, including false/unknown.
-For named Codex profiles, a modern reply without payer proof or a legacy reply
-naming a different workspace clears financial facets, including reset offers.
+For named Codex profiles, a modern reply without payer proof, a conflicting
+workspace or a login change during a poll clears financial facets, including
+reset offers. An unconfirmed poll cannot replace a previous full quota reading.
+Before Codex reported `ordinaryUsageAllowed`, numerical usage still counted
+toward exhaustion and the saved reserve. It still does for a matching workspace
+and unchanged payer, or for the older wire format without an `accountId` field
+on an unchanged profile store. An explicit null ID in a legacy reply permits
+the existing informational resource display, not a numerical quota update.
+An accepted legacy poll replaces the full inventory: if only image usage was
+measured, text usage becomes unknown, not a fresh reading of the old ratio.
+Neither legacy format proves eligibility for credits.
 A missing facet from a confirmed reply never inherits a previous payer's data.
 Transport failures still leave last-known values. Display does not authorize spending; see the
 [admission path](#native-credit-admission) that leaves the quota ratios,
@@ -2298,8 +2321,11 @@ time; contacts covering different boundaries stay separate until one actual
 contact covers both, because combining their maxima would fabricate a recovery
 that never happened. The bounded
 collection counts retained contacts, not only account keys. Only an observed
-model heals a model-scoped refusal; the request does not prove which model was
-served. Credential mutation windows still make observations ineligible while the
+model heals a model-scoped refusal by default; the request does not prove which
+model was served. A completed Claude model operation with usage and an explicit
+adapter match under its still-current catalog can also heal a refusal for the
+requested selector. The same dispatch and observation time cover both identities.
+Credential mutation windows still make observations ineligible while the
 vendor may be changing the store. External native changes not observed by that
 lifecycle remain a limitation until a covering vendor observation or expiry; this
 is not a token-change detector.
@@ -3732,8 +3758,11 @@ Claude's producer is the prompt-free `initialize` handshake of the installed
 `claude` binary (`harness-claude/src/model-probe.ts`): one stdin frame, the
 picker rows of the `control_response` (`value`, `displayName`, `resolvedModel`),
 exit on EOF, never `--model` (the CLI echoes it as a row), `--setting-sources ""`
-and `--strict-mcp-config` (no hooks or settings echo), model-override env
-scrubbed. Scopes (owner decision 2026-09-24): a `config_dir_login` profile is
+and `--strict-mcp-config` (no hooks or settings echo). The raw-model source
+removes every `ANTHROPIC_*`, `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_OAUTH_*`
+variable; Agent discovery scopes now drop those selectors too, except a credential
+scope's own key. Agent doctor/readiness (config-dir) ignores inherited selectors,
+while an Agent run keeps its own and re-proves the login at start. Scopes (owner decision 2026-09-24): a `config_dir_login` profile is
 probed under its own config dir and keychain bridge, an `api_key`/`oauth_token`
 profile with its own credential in its runs' env var under a scratch HOME (cache
 keyed by profile id, never a secret), so the account view carries the account's
@@ -3765,7 +3794,8 @@ schedule. After a change the daemon does not observe (BACKLOG W-f, a vendor
 logout), `models()` keeps the previous rows until its first call past the hour, an
 observed invalidation, a changed binary or a daemon restart; its `fresh` bypass
 serves only a direct adapter caller, since no daemon models route accepts it and
-no production read passes it. The account view adds a retained observation of its
+no Agent read passes it (the raw Claude Code catalog below probes separately).
+The account view adds a retained observation of its
 own with no expiry (`accountObservations`): it keeps those rows past the hour until
 an observed invalidation, harness maintenance, an explicit Accounts refresh
 (`snapshot=true`), a changed profile row or a restart discards it, and a refresh
@@ -3777,6 +3807,113 @@ that binary. Two stated bounds: the memo is one slot (a patched run alternating
 with host-keyed callers re-reads `--help`, one bounded spawn per alternation),
 and a relative patch PATH entry resolves as the daemon sees it, so a binary
 reachable only through a project-relative entry falls back to the snapshot ladder.
+
+The opt-in Claude Code raw-model source (`CLAUDEXOR_CLAUDE_MODEL_SOURCE`,
+`harness-claude/src/model.ts`) is the one exception to a single provider
+generation (INV-014). An operation is bounded by one launch of the user's
+unmodified `claude` binary, and only that CLI may retry, continue an interrupted
+reply or correct structured output inside the launch. Claudexor never launches
+it again, retries generation, switches the model, compacts or runs the caller's
+tools. The source is off by default and offers no processing preferences. It
+admits only a `config_dir_login` profile, the managed claude.ai sign-in made
+with Claudexor's own login commands. The adapter refuses an `api_key` or
+`oauth_token` profile as `auth_required` before any probe or launch, but the
+daemon filters those profiles earlier (`model-account-admission.ts`): a pin
+surfaces `model_account_unavailable` and Auto excludes them. The model path reads,
+injects and forwards no token and removes every inherited `ANTHROPIC_*`,
+`CLAUDE_CODE_USE_*` or `CLAUDE_CODE_OAUTH_*` variable (any case), so no key,
+profile, endpoint, cloud route or model override can stand in for that sign-in.
+The daemon's Claude quota refresher is a separate reader and still reads each
+config dir's OAuth token transiently (see Design constraints). Right before the
+launch `claude auth status` runs again with the same launcher, working directory
+and environment as inference. An observed program change invalidates that
+proof through the dispatch write. A logout or
+a login other than claude.ai stops it as `auth_required`, an unreadable or only
+cached verdict as retryable `credential_probe_failed`, and an `apiProvider`
+other than `firstParty` as `credential_source_unconfirmed`, all before dispatch.
+A launch whose `init` reports an `apiKeySource` other than `none` has its reply
+withheld under that code.
+
+Each step launches `claude -p` once with stream-json input and output,
+`--tools ""`, `--strict-mcp-config`, `--setting-sources ""`,
+`--disable-slash-commands`, `--no-session-persistence` and `--max-turns 1` (two
+for a structured reply, which adds a fixed `--json-schema`), with compaction,
+model fallback and auto-memory turned off through the CLI's own environment
+settings (the stream, not the setting, decides whether they held), in one stable
+empty directory under the native state root. The system prompt (transport rules, the
+caller's functions and leading instructions) is written to a mode-0600 file in
+a per-call directory there and deleted after the launch. It is a transient
+on-disk copy of caller content outside the model request resource; a crashed
+daemon's leftovers are removed at the next start once their owning process is
+gone (`reclaimClaudeModelScratch`). History is stateless (no `--resume`): one
+user frame holds each canonical record as one JSON line (U+0085, U+2028 and
+U+2029 escaped) and each image as a base64 `image` block right after its own
+part, and with unchanged rules and functions the prompt prefix stays identical
+as history grows. The CLI, not Claudexor, places the prompt-cache breakpoints.
+On stock CLI 2.1.353 against a loopback provider the two system-prompt
+breakpoints matched across launches and the history breakpoint moved beyond the
+common prefix. No real cache hit or subscription usage has been measured, and
+`cacheKey` is accepted and not applied. The CLI can also declare a reserved
+`DeferredToolPlaceholder` beside `StructuredOutput` without listing it in
+`init`; it counts as a tool violation only if it runs.
+
+This source checks login and runs a prompt-free `initialize` under the profile's
+config dir. It uses no stored picker result or in-flight Agent probe. Concurrent
+source reads can share one capture for the same profile, known credential
+generation and observed program version. Each caller gets its own catalog and
+the selector resolutions from that read. Their digest participates in the
+internal catalog binding even if all public rows stay the same. The catalog carries
+`provenance: "claude_cli_initialize"` and the capture's start
+as `observedAt`. Only `live` picker rows count; hint-only rows answer a
+retryable `catalog_unavailable` and a logout `auth_required`. Entries state no
+context window, output limit or input modality and list the installed CLI's
+`--effort` ladder, unverified for the account. A row shows that the picker lists
+the model for this login, not entitlement or a successful generation, so
+`inventoryAbsence` is advisory: an explicit model the picker omits is still sent
+unchanged, after accounts that list it. Through dispatch, quota checks include
+the model the selected picker resolved, so `default` can meet an Opus window.
+The native rate-limit reader reports measurements and refusals to the same
+credential binding even if no terminal follows. Windows are dated as their lines
+arrive on stdout. Within one launch, each refused scope keeps its latest reset.
+A terminal quota refusal is
+`subscription_window_exhausted`, with the reported reset, scope and constraints
+when available. `quotaWindows` preserves simultaneous scopes and resets; the
+longest reported wait heads the problem. An organization disabling subscription
+access or a required verification can refuse the login for every model as an
+`entitlementDenial`.
+
+A text reply is the text of one provider response, the last attempt when the CLI
+retried the request (`api_retry`), and `result` must equal that text or its last
+block. Responses are never joined: after a cut the CLI asks the model to resume
+(an `isSynthetic` user turn), and the next response may continue or start over
+without the stream showing which. That reply is withheld as `incomplete` with no
+message or tool call, although the cut and resumed requests may already have
+used quota. Two responses on any other boundary, any other `result`, an
+unreadable line or a second result are withheld the same way. A text reply
+completes only on `end_turn` or `stop_sequence`. A structured reply (functions
+offered and `toolChoice` not `none`) is read only from the CLI's native
+structured-output carrier, whose fixed schema does not enforce each function's
+own parameters: the adapter checks the top-level shape, declared function names,
+object arguments and required properties, derives deterministic call ids and
+refuses `strict: true` on an offered function as `unsupported_parameter`. It
+completes on `tool_use`, `end_turn` or `stop_sequence` and is withheld without
+one of them. A compaction boundary makes the answer incomplete; a subsequent
+typed failure takes precedence over `context_overflow`. `usage` is the
+CLI's top-level count, with input, cache-read and cache-write tokens summed
+into `input_tokens`. It can span several requests and omit auxiliary work
+listed only in `modelUsage`. Cost provenance states the responses,
+retries and resume turns the CLI reported (a request it repeated without
+reporting is not counted), the last response's input and distinct responding
+models when they differ. `total_cost_usd` is an estimated valuation only if all
+reported `modelUsage` rows give `costBasis: list`. Cash is unknown. A launch that
+never started is `transport_not_delivered` with no generation; an API error or a
+missing result after any output is `incomplete` with generation `started`, never
+retryable. A failed retry without output, a truncated capture or conflicting
+results cannot establish that no generation started. Remote URLs,
+non-`auto` detail, files, other part types and images outside the CLI's declared
+types and limits are typed `unsupported_input`, never stripped;
+`processingPreference`, `maxOutputTokens`, `temperature` and `serviceTier` are
+refused as `unsupported_parameter`.
 
 Codex's account rows and per-model effort come from one `model/list` read of the
 installed CLI (`harness-codex/src/effort-probe.ts`): a prompt-free `app-server`
@@ -3805,8 +3942,10 @@ account view's retained observation keeps those rows past the ten minutes on the
 terms stated above for Claude, and a refresh inside them retains the adapter's
 still-cached rows again.
 
-The engine also accepts one raw model generation independently of Agent Runs.
-`ModelAdapter` in core and the model-operation schemas define caller-owned
+The engine also accepts a raw model step independently of Agent Runs. It
+dispatches at most once (INV-014): one provider generation or, for the opt-in
+Claude Code source above, one launch of the user's CLI. `ModelAdapter` in core
+and the model-operation schemas define caller-owned
 messages, function tools, tool choice, generation options, account selection,
 native continuation and the observed result. The caller keeps its system prompt,
 conversation, tool execution and cognitive loop; no Run, Thread, plan, workspace,
@@ -3897,8 +4036,14 @@ exclusions: a change about another
 account neither restarts the selection nor re-reads a catalog, and an account
 whose read failed is not tried again. A pool refusal reports the causes of its
 own decision, so an account blocked now reports that block rather than an
-earlier refusal of the same selection. Each consumer then performs its own
-bind/reserve/changed and release.
+earlier refusal of the same selection. Model-constrained reads bind to the
+catalog revision at selection, including GET admission and alternative-account
+checks. A newer, different read of the same account can make the binding stale;
+a selection cannot return on a proven stale binding. Identical reads can share
+the revision, and unknown generations do not prove a change. A display that
+names no model needs no such binding. Generation also reserves and releases its
+own slot. An observed Claude CLI replacement voids a selected Claude catalog
+before inference, even if the picker read has already completed.
 The public catalog GET may reuse a dated positive login probe. It reads the catalog
 physically and cancels on HTTP disconnect. Accounts retains its display observation
 until invalidation. Refresh checks the login physically, and the first catalog read
@@ -3925,8 +4070,11 @@ of this operation: concurrent probes can sum above the elapsed `totalMs`, and a
 wait that joined a shared read measures only its remaining part. `catalogRead`
 covers the adapter read; its nested `catalogTransport` measures the vendor
 fetch/body wait, including a shared read. `loginProbe` counts physical login
-probes this operation launched or joined; `loginReady` counts readiness reused
-without a probe. Steps overlap and must not be summed.
+probes this operation launched or joined directly. A login probe inside a
+shared Claude catalog read contributes to `loginProbe` only for the operation
+that initiated the read. Joiners measure their wait in `catalogRead`.
+`loginReady` counts readiness reused without a probe. Steps overlap and must
+not be summed.
 Process `eventLoopActiveMs`/`eventLoopIdleMs` use the same utilization source as
 loop-facts; `childLaunches`/`childLaunchMs` measure launches including synchronous
 leader identity capture. These process deltas include other concurrent work
@@ -3962,7 +4110,8 @@ defines the qualifying failures, correlation, mark settlement, episode start
 (`modelMarks[].since`) and remaining alternatives. An explicit
 [content refusal](MODEL_CAPABILITY_ROUTING.md#content-refusals) ends the request
 without changing account evidence or granting a retry. Each operation still
-dispatches at most once.
+dispatches at most once (INV-014); the Claude Code source counts one CLI launch,
+inside which the CLI may repeat requests.
 
 The process-local capability ledger has a four-hour TTL
 (`MODEL_CAPABILITY_TTL_MS`). Expiry admits one concurrent probe. Service clears
@@ -3995,8 +4144,9 @@ the same SQL daemon with a mocked adapter covers unrecognized refusals (service
 elsewhere confirms a mark, a second refusal marks nothing, every excluded failure
 class leaves ordering unchanged) and the soft-before-mark fallback order.
 
-Its single inference POST follows a committed dispatch receipt and a completed
-`flushed()` barrier. A barrier failure or cancellation while the adapter still
+The Codex transport's single inference POST, like the Claude Code launch,
+follows a committed dispatch receipt and a completed `flushed()` barrier. A
+barrier failure or cancellation while the adapter still
 waits inside that callback sends nothing and keeps `not_started` with the attempt
 stamp and route; once the callback returns, an uncertain outcome stays unknown.
 The JSON body is compressed before that receipt (zstd level 3,
@@ -4056,14 +4206,16 @@ the model's token capacity. Responses SSE is translated structurally, including
 image blocks, original tool IDs and complete native output items. Unknown
 model/window/usage/cash stays unknown; `maxOutputTokens` and `temperature` are
 explicit unsupported options, not silently dropped, and CLI compaction percentages
-do not reduce catalog capacity. Other installed harnesses remain Agent
-capabilities, not raw model sources.
+do not reduce catalog capacity. Outside Codex and the opt-in Claude Code
+source, installed harnesses expose only Agent capabilities.
 
 Catalog `inputModalities` is declared metadata (the `ModelCatalogEntry` field
 states its semantics), not an admission gate: a text-only list or a missing model
 row never stops a request on modality grounds. User and tool image blocks and
 replayable native continuations are serialized and sent exactly as for any model, and the
-provider's own answer decides. The declaration does not prove that a given image
+provider's own answer decides; the Claude Code transport also refuses what it cannot
+carry (files, PDFs, remote image URLs and over-limit images) as `unsupported_input`
+before dispatch. The declaration does not prove that a given image
 reached or was understood by the model.
 
 The optional top-level `nativeContinuation` carries live transport state in the
@@ -4142,7 +4294,11 @@ the optional private `failureEvidence` in `ModelCallResult` holds every byte
 returned to the reader, encoded reversibly, plus the original exception, causes
 and aggregate members. SSE, non-success inference HTTP bodies and post-dispatch
 fetch errors share one capture owner. An absent response contributes zero body
-bytes. `bodyComplete` means observed reader EOF, independently of provider
+bytes. For the Claude Code source the reader is the launch's stdout capture: the
+exact stream-json bytes, including a reply Claudexor withheld, with stage
+`claude_cli_stdout` (`claude_cli_launch` when the CLI never started); stderr
+appears only as a redacted tail of at most 500 characters in the problem
+context. `bodyComplete` means observed reader EOF, independently of provider
 terminal framing; an unreceived suffix is never claimed captured. Successful
 completed results carry no duplicate wire. The evidence follows the existing
 result resource, GET, ACK and expiry; only compact structural diagnostics enter
@@ -4181,7 +4337,9 @@ candidate, while a pin refuses with that same typed refusal. A failed quota
 observation feeds the pool's existing quota owner, with no second retry planner
 or account store. Cooldown evidence is written only when the vendor named a reset
 time or retry delay; a refusal carrying neither creates no cooldown rather than a
-block until an invented time. Pool refusal is projected
+block until an invented time. The exception is a refusing Claude Code window,
+which records the undated cooldown a native Claude session records, scoped to
+the models that window binds. Pool refusal is projected
 from typed per-account causes: an all-quota pool is
 `subscription_window_exhausted`, an all-authentication pool is `auth_required`,
 and a mixed, unknown, empty or disabled pool stays unavailable with compact
@@ -4218,9 +4376,13 @@ version could open it, and it reports such operations as not found.
 A terminal response may disclose a model other than the requested one, with no
 error and nothing in the account's quota. The result then carries the optional
 `modelMismatch` fact (`requested`, `observed`), set only for a completed or
-incomplete response whose known observed model differs by exact id; outcome,
-message, usage and custody are unchanged, and the engine neither retries nor
-discards the generation. Accepting it or creating another operation is the
+incomplete response whose known observed model differs by exact id, or by the
+adapter's own verdict. Claude Code reports the final provider response's model
+and resolves aliases through the catalog that selected the account. A context
+suffix such as `[1m]` is ignored; a dated id can match an undated one, but two
+different dates cannot match. The adapter returns `null` on a match and omits
+the field when it cannot tell. Outcome, message, usage and custody are unchanged, and the engine
+neither retries nor discards the generation. Accepting it or creating another operation is the
 caller's choice. The same composition point records a
 `ModelSubstitutionObservation` in the daemon's in-memory
 `AccountObservationLedger`: bounded (64 rows per kind), newest-wins per verified
@@ -4242,8 +4404,9 @@ Runs do not pass substitutions.
 
 Catalog `provenance: "provider_http"` means the adapter read and validated a
 successful upstream HTTP catalog response at `observedAt`; reuse keeps that time.
-Other provenance values, including historical diagnostic strings, certify no
-provider contact. The control API forwards these adapter-owned fields without
+Other provenance values, including `claude_cli_initialize` (a local capture of
+the installed Claude CLI's model picker) and historical diagnostic strings,
+certify no provider contact. The control API forwards these adapter-owned fields without
 turning loopback reachability into upstream evidence, and catalog failure returns
 the typed problem, never a refreshed timestamp on an earlier catalog.
 
@@ -8950,12 +9113,15 @@ AGY its terminal non-`SUCCESS` `result` (the result's own `status` as the code,
 its error words, `agy_result`). Codex reads its
 session rollout's last `task_complete.error` (`codex_error_info` + message), read
 fail-soft from the run's own `CODEX_HOME` and bound to the turn this process ran
-(the record must be the last completion, match the last started turn when the
-rollout carries turn markers, and not predate the spawn second; any doubt yields
-nothing — disclosed residual: an earlier turn that failed within the same second
-as a resumed spawn that wrote no turn marker of its own); when that yields
-nothing, the app-server wire's own record of the root turn (`codexErrorInfo` and
-its words, `codex_app_server`) stands. The orchestrator
+(the last completion must match the last started turn when markers are present
+and not predate the spawn second). On the app-server it must also name the
+failed root turn identified by the stream. Without a matching record, the
+wire's own `codexErrorInfo` and words (`codex_app_server`) stand. Typed evidence
+outranks words alone. If the two typed accounts disagree on quota, keep the
+non-quota diagnostic and give neither authority to establish a limit. For legacy
+`exec` without a turn ID, a same-second rollout can refer to the prior turn;
+retain it as a diagnostic only, not proof of quota or rejected carried state.
+The orchestrator
 reads it from any completion the harness voiced its error on, with OS exit
 evidence or none (a Codex app-server turn ends with neither an exit code nor a
 signal); a signal kill and a cancelled completion carry none. It belongs to
@@ -8977,8 +9143,10 @@ untyped `harness_error` record leads its next actions with one step to read it;
 a typed refusal keeps its own remedy. The one translation is the adapter's own,
 from the native record it read. Codex's typed usage refusal
 (`usage_limit_exceeded` in the rollout, `usageLimitExceeded` on the app-server
-wire, whichever arrives first, once per try) rides that event as a typed
-`rate_limit` with `reopening: unknown` and no reset. AGY's inference-quota
+wire) yields one typed `rate_limit` with `reopening: unknown` and no reset
+after comparing the failed turn's evidence at completion. Another turn's
+refusal or a contradictory typed record cannot justify a paid retry. A printed Codex error,
+including a 429 message, is not a quota signal. AGY's inference-quota
 refusals (`Individual quota reached`, account-wide; `Third-party quota reached`,
 third-party model group) are reconciled once per try across `result.error`,
 non-tool error steps, and the terminal stderr error record (`AGY_ERROR` or a
@@ -9028,8 +9196,39 @@ read that typed signal (see "In-run continuation" and the quota admission
 rules), never the forwarded code. The app-server run loop keeps
 that code, and the turn's own record (a typed record outranks words alone), on
 arrival for the root turn they belong to, from a non-retrying `error` frame or a
-failed turn, and a new root turn clears both; the settled terminal takes them
-once the process stopped, so a durable `systemError` loses them neither when the
+failed turn. A new root turn clears both. An authorized retry retires the
+previous turn's evidence at the next admitted `turn/start` write: its reply
+must name a new turn. The adapter buffers early events for that identity,
+keeps a delayed start from wiping its answer, and never attributes an earlier
+completion to it. Before confirmation it declines new approval requests on
+the retry; it can still match a buffered action to a later request once the
+turn is proven. The first turn on a fresh thread retains its own approval path.
+A queued active status is not a subsequent `systemError`. The error belongs
+to the turn at arrival, even if the adapter has to wait for its start reply.
+A lifecycle read can confirm failure only for a proven turn that stays current
+through that read; a typed refusal still needs its own matching evidence.
+Ordinary runs keep the thread diagnostic separate from the vendor cause.
+After a complete drain, an ordinary non-credit attempt can report a transient
+transport failure of the same settled turn. A companion frame without a code
+or a confirming thread status does not erase the diagnosis. Uncoded network
+errors and connection or stream failures without an HTTP reply qualify;
+HTTP denials, typed usage refusals and conflicting codes do not. The
+transport observation is independent of the displayed diagnostic. Reconcile
+the terminal signal with a same-turn rollout before forwarding: a conflicting
+typed quota refusal permits neither signal. A signal is not a retry authorization.
+On a handback an earlier completion can prompt another status check, never
+supply its result. Before an exact turn is confirmed, guardian review notices
+and their call details remain in the turn's existing arrival buffer. Binding
+records them only in the owned turn that was active when each arrived; it
+neither offers access early nor changes which actions can be authorized.
+If a lifecycle poll is the only fatal status and no separate vendor detail
+was recorded for an ordinary run, keep the failed completion's diagnostic
+after owned background work ends. That text alone cannot establish a turn ID
+or authorize a retry.
+An answerless completion can identify its turn without proving a native
+failure (`native_failure_unproven`); it cannot trigger a rollout-based retry.
+The terminal reads
+the evidence once the process has stopped, so `systemError` loses it neither when the
 frame came first nor when the stopped process wrote it last, and nothing waits
 for a frame that may never come. A sub-agent thread's frames never limit or
 speak for the root. Codex's carried-state rejection reads a record's code, never
@@ -9375,21 +9574,65 @@ without upgrading access, and the refused action is not retried (at most 2 per c
 per native try; finite across an attempt's retries). Only when it cannot go on does one
 `permission_denial` leave the adapter; it records
 `capability_refused`/`permission_denied` without upgrading access or retrying.
-A DONE tool without output is diagnostic, not successful read evidence. After progress: a typed vendor limit on an
+A DONE tool without output is diagnostic, not successful read evidence.
+
+<a id="claude-moved-session-custody"></a>
+After progress: a typed vendor limit on an
 unpinned `rotate` route hops to the next eligible account and the next try
 carries the work — `native_moved` when the adapter's `continuity` located the
 session and moved it into the target store (claude: `<sid>.jsonl` + `<sid>/`
-sidecars; codex: every rollout part, copied without following a link; a linked
-part is still located and its move fails with a reason; two spellings of one
-home are the same store and the move copies nothing). The capsule's holder is the source, even
-if another account's packet try failed before starting. A move copies and
-verifies all parts, then the engine writes the target capsule and invokes the
-adapter's retirement callback; a failed move removes its destination copies.
-The try's receipt records `sourceRetirement: retired` when that callback
-completed and `not_confirmed` when it failed, possibly part-way; the field is
-absent when no move retired a source. It reaches Control API and MCP
-continuation facts verbatim; a long-lived strict reader of an older version
-drops such receipts (MCP: the whole `continuity` list) until it is updated.
+sidecars; codex: every rollout part, copied without following a link). Claude
+stages verified bytes, sets aside the source, then installs the destination
+exclusively. Profiles in the same physical store change only the holder. The
+source remains the capsule's holder until a matching init followed by positive
+progress (or a successful clean result) and exact staged-prefix growth. Later
+errors or stops do not undo verified progress. Reversal keeps A's independent
+backup through B's cleanup and gates each transcript discard on A's restored
+bytes. Unaccepted moves keep A's quota evidence and unique B bytes. Only a
+definite target HTTP 429 before work can hop again: the before/after writable
+trees must match, and the restored transcript is rechecked after account
+readiness reads when acquiring the next move.
+An unaccepted move vetoes further dispatch on context exhaustion as well.
+Before a Claude transfer, the engine checks recorded launches of the SID on
+its holder in the addressed run, prior thread turns and Continue chain,
+including retained links after command cleanup. Before spawn and outside the
+inactivity window, each managed native resume waits for the local journal
+appends queued through its opening entry and for the file to close. A write
+failure covered by that barrier or a close error reports
+`claude_native_resume_journal_unavailable` and keeps the prior holder without
+dispatch or failover. Stop prevents spawn and keeps the holder; a hung journal
+can still delay settlement. The record covers a process crash, without fsync.
+Legacy native receipts and old Plan native-resume notices can identify a possible
+writer without init. A launch needs its own recorded exit or reap, or complete
+settlement of its terminal run scope. Unreadable predecessors block transfers
+of inherited history; a recorded fresh origin can separate an unrelated gap
+from the new SID without skipping any readable writer evidence.
+An accepted handover proves only its named launch. A later transfer verifies
+the accepted transcript prefix and rechecks the measured file at acquisition;
+later appends can carry forward. If proof is missing or the history has changed,
+Agent and Ask stop the in-run transfer with the holder preserved; a separate
+Continue across profiles uses a fresh session and an evidence packet. If the
+in-run transfer stopped on writer proof before moving any files, the holder's
+saved native session and limit remain available for Continue on that account.
+Eligible same-account retries still reopen the same SID. Local resume can choose the
+newest regular file in its owned store; a move still requires a unique source.
+A packet Continue, or a fresh Continue with a move outcome, stays partial on later native tries.
+A completed
+target turn with unsettled custody keeps its result and runs the policy and
+review gates, but no further repair launches. Uncertain steering from an
+unaccepted try travels as a reference for reconciliation, never as a resent
+live command. Claude never moves into a disposable envelope's store.
+Stop or restart never removes a copy while a writer may remain. The
+per-session record lets the original thread publish an accepted transfer again
+before selecting its next carrier. Unresolved custody uses a packet: on macOS
+and Windows an empty process census after an interrupted launch cannot settle
+the move, so native recovery can remain unavailable indefinitely. Named private
+backups, stages and quarantine files can contain full conversation copies and
+sidecars; retained names are for recovery and their cleanup is not inferred
+from the run terminal.
+The strict receipt is unchanged: `move_outcome`, recovery notes and
+`account_switch_consent` live on the surrounding `run.continuity` payload.
+Codex keeps eager source retirement after capsule write.
 When moving is unavailable, the carrier is `packet` (a fresh session whose
 prompt is the original prompt plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not
@@ -9435,7 +9678,8 @@ successor ends typed. A typed request refusal ends the
 attempt with no retry, continuation or rotation, after its try settles like any
 other: its progress still counts as acted work and its cause is `other`. Any
 other typed refusal after progress also ends it (`other`), except one: when this
-attempt's own hop moved the work to an account whose try ends in the
+attempt's own hop carried the work (outside a pending reversible Claude move)
+to an account whose try ends in the
 adapter-proven account-wide denial (`entitlement_denied`: Claude's
 `verification_required` or the organization's exact refusal) before any work of
 that try (no agent progress, file change or accepted answer, which alone decide
@@ -9477,7 +9721,8 @@ the packet carries recorded it. A work order cut by its section budget names
 its true size and the complete `context/work-order.md` when the run has one; a
 route that cannot read files (`git_patch_envelope`) receives that complete
 work order inline in its packet prompt instead. Full evidence paths and tool counts
-survive prose truncation. Only begun continued tries settle with a
+survive prose truncation. Begun continued tries, launched Claude resumes that pass
+account-switch consent, and preparatory Claude moves stopped before launch receive a
 `run.continuity` receipt (try index, carrier, cause, from/to profiles, memory
 full/partial/unknown from the session's recorded origin rather than the carrier
 word, so a packet-born session stays partial on later native resumes, moves and
@@ -9492,10 +9737,12 @@ decided by the work outcome, never by the lifecycle word. Completed harness trie
 also retain continuation facts when gates, review or arbitration leave acted work
 unfinished (`cause: other`). Cancellation includes these facts for Ask as well as
 Agent. An in-place or read-only execution root is `workspace: in_place`; an
-isolated envelope is `none` in this release. Limit fields belong only to the
-terminal limit cause and its try; pool exhaustion uses the pool's earliest typed
-reset. A mid-stream hard budget cap ends the attempt without preparing another
-try. The separate Plan pipeline keeps today's behavior: it does not use this
+isolated envelope is `none` in this release. Ordinary pool exhaustion uses the
+pool's earliest typed reset. A reversed Claude move keeps the restored holder's
+own dated limit, even when the next carrier is a packet. Claude records reversal
+intent before any restore. The next thread turn or Continue carries corrections
+left outside the restored history. A mid-stream hard budget cap prepares no further try.
+The separate Plan pipeline keeps today's behavior: it does not use this
 controller and does not emit these in-run `resumable` facts. Live plan checklists
 ride typed
 `HarnessEvent.plan_progress` (codex `todo_list` items; claude
@@ -10134,8 +10381,10 @@ the published, pinned-key release of its version in a disposable Linux CI
 container. An already published release can be checked that way separately
 before the next one; it is not a standing CI job.
 
-Vendor program maintenance is declared beside each local adapter in its
-program declaration: launchers and folders, install/update/exact-version commands,
+### Vendor program maintenance
+
+The program declaration lives beside each local adapter and names its
+launchers and folders, install/update/exact-version commands,
 installation inputs, one HTTPS newest-version source and pick rule, version
 scheme, optional release-notes address and observed child-updater controls.
 `cli/src/harness-programs.ts` derives the inventory from the adapter registry.
@@ -10291,11 +10540,43 @@ and the hidden sibling instead of claiming the old copy is back. Each commit
 refusal names what it compared: the previous and current package/launcher
 relation with the ordinary selection it was read from, the expected and observed
 path/real path/version, or a launcher's differing stat fields.
-The next explicit maintenance restores a leftover and applies the same
-version/major/ordering proof to retire it or leave it restored. A linked HOME is
-accepted when the real package parent stays inside the real product prefix.
+The next available maintenance action restores a leftover and applies the same
+version, major, ordering and declared target-path checks before retiring it.
+If the selected program blocks Update, an explicit CLI Install can still run recovery.
+A linked HOME is accepted when the real package parent stays inside the real product prefix.
 Observed collisions or changes leave those paths in place with a limitation;
 recovery has no journal or background timer.
+
+A platform may name the one file its `install` script writes (`nativeInstall`)
+when the vendor's own updater can fetch another line. That script then serves
+Install, Update and an exact version, passing the version to the same script in
+one step, in three cases: nothing is selected, an eligible product npm copy is
+selected, or the selection's real path is that file, compared through the real
+path of its folder so that a linked HOME or an alias matches. A maintenance
+operation shares its availability decision with execution (including dry-run)
+until a new selection is read. Install refuses to overwrite a link, folder or
+unselectable file. Before conversion, an existing target must be the program
+found with the npm launchers masked and answer on the declared line. Inventory
+probes it asynchronously; maintenance uses the version recheck above. For a
+missing target, the same resolver checks the PATH entries ahead of the target
+without running version probes there. Conversion refuses if another program
+would win that search after npm retirement. A pinned npm copy gets neither
+of these checks. The final conversion check still requires the target at any
+requested exact version.
+
+The selected target gets only an exact version if it is on another line or
+does not answer `--version`. A selection of another major elsewhere gets no
+plain Update; a repeat Install on another major ends `program_unsupported_major`.
+A real path matching the declared `displaced` pattern gets no Update or exact
+version: the vendor updater would write the target and leave this copy selected.
+Every other selection keeps the vendor commands. Only the installer child puts
+the target's folder first. If the target is missing and another launcher is
+present, a temporary link to the system `false` shadows just that name before
+the remaining PATH entries. Every directory stays available for other tools.
+Fresh Install with no competing launcher needs no link. A standalone install
+or update that leaves the wrong file or exact version selected ends
+`program_verification_failed`; so does a plain Update that installs a known
+older version over the selected target. The receipt keeps the observed change.
 
 The inventory exposes action command previews, newest observation time/failure,
 selected identity, last operation and optional release notes. The engine's
@@ -10360,11 +10641,17 @@ and explicit overrides/PATH may select a different copy.
 | Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly; installation and update stay with Cursor (#667) |
 | Antigravity | `~/.local/bin/agy` | `%LOCALAPPDATA%\agy\bin` |
 | Copilot | `~/.local/bin/copilot` | `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` for the MSI, declared for runs, probes and inventory; WinGet may also provide links |
-| OpenCode | `~/.opencode/bin/opencode` (also `~/.local/bin`) | Unattended installation unsupported (#668) |
+| OpenCode | `~/.opencode/bin/opencode`, the pinned 1.x installer's file (also `~/.local/bin`) | Unattended installation unsupported (#668) |
 | Grok | `~/.local/bin/grok` (also `~/.grok/bin`) | `%USERPROFILE%\.local\bin` / `%USERPROFILE%\.grok\bin` |
 
-OpenCode stays on its 1.x installer/update line; its second line is outside this
-adapter (#668). The five Windows installation routes are Claude, Codex,
+OpenCode stays on its 1.x line; its second line is outside this adapter (#668).
+`https://opencode.ai/install`, which 1.x's own `upgrade` also fetches for a
+program under `.opencode/bin` or `.local/bin`, now serves 2.x. On macOS and
+Linux OpenCode therefore names `~/.opencode/bin/opencode` as its installer's
+file and runs the vendor's 1.x installer pinned to one commit, with
+`--no-modify-path`; its `displaced` pattern covers other `.opencode/bin` and
+`.local/bin` copies, and package-manager 1.x copies keep `opencode upgrade`.
+The five Windows installation routes are Claude, Codex,
 Antigravity, Copilot and Grok. Their version proof does not establish login,
 model execution or app-server compatibility. Vendor pruning or OS file locks
 can affect running programs; Claudexor records the vendor's result rather than
@@ -10407,7 +10694,11 @@ update can be refused for that inspection; the next resolution rechecks it.
 POSIX executability rules are unchanged. The required cross-platform proof
 `scripts/vendor-program-smoke.mjs` installs, reads back, repeats Install as a
 no-op, invokes each updater, and converts previous releases made by real npm
-for the four declared product packages. Each installed route prepares a native
+for the four declared product packages. On macOS and Linux each OpenCode
+installation, conversion and Update must run one command, the pinned 1.x
+installer with its recorded SHA-256, and leave no `opencode2` launcher; the
+Update route installs exact 1.19.5 at `~/.opencode/bin/opencode`, then requires
+a newer 1.x there, and conversion must leave a 1.x there selected. Each installed route prepares a native
 run without login and checks that it selects the receipt's file. A failed Update
 is reported as a vendor refusal only while the program still answers and the
 same command also fails directly under the runner environment. A direct success

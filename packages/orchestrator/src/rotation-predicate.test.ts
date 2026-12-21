@@ -1,25 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { AnswerAssembly } from "@claudexor/core";
-import type { HarnessFailureCategory } from "@claudexor/schema";
 import { refusedBeforeOwnWork } from "./rotation-predicate.js";
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { TransientFailureObservation } from "./transientClassify.js";
 
-const observation = (
-  category: HarnessFailureCategory,
-  entitlementDenied = false,
-): TransientFailureObservation => ({
+const exit: TransientFailureObservation = {
   kind: "unknown",
-  category,
-  retryable: category === "rate_limited" || category === "unknown_harness_error",
+  category: "unknown_harness_error",
+  retryable: false,
   retryDelayMs: null,
   httpStatus: null,
   signal: null,
   adapterCode: null,
-  ...(entitlementDenied ? { entitlementDenied: true as const } : {}),
-});
-const held = observation("capability_refused", true);
-const exit = { ...observation("unknown_harness_error"), retryable: false };
+};
+const held: TransientFailureObservation = {
+  ...exit,
+  category: "capability_refused",
+  entitlementDenied: true,
+};
 const hop: ContinuedTry = {
   carrier: "native_moved",
   cause: "vendor_limit",
@@ -30,6 +28,17 @@ const hop: ContinuedTry = {
   summarized: false,
 };
 const quiet = { sawAgentProgress: false, fileChanges: 0, sawSessionStart: true };
+const observation = (
+  category: TransientFailureObservation["category"],
+): TransientFailureObservation => ({
+  ...exit,
+  category,
+});
+const finalAnswer = () => {
+  const answer = new AnswerAssembly();
+  answer.observe({ type: "message", text: "done", final: true });
+  return answer;
+};
 const facts = (over: Partial<Parameters<typeof refusedBeforeOwnWork>[0]> = {}) => ({
   newTransients: [held, exit],
   markers: quiet,
@@ -37,20 +46,23 @@ const facts = (over: Partial<Parameters<typeof refusedBeforeOwnWork>[0]> = {}) =
   harnessErrored: true,
   ...over,
 });
-const finalAnswer = () => {
-  const answer = new AnswerAssembly();
-  answer.observe({ type: "message", text: "done", final: true, session_id: "s", ts: "t" } as never);
-  return answer;
-};
 
 describe("refusedBeforeOwnWork", () => {
-  it("holds for the hop target's proven account denial with no work of its own", () => {
-    expect(refusedBeforeOwnWork(facts(), hop, undefined)).toBe(true);
+  it.each<[string, Parameters<typeof refusedBeforeOwnWork>]>([
+    ["a read-only lane", [facts(), hop, undefined]],
     // The candidate lane: the try left the tree exactly as the previous try did.
-    expect(refusedBeforeOwnWork(facts({ workspaceIdentity: "tree-1" }), hop, "tree-1")).toBe(true);
+    [
+      "a writable lane with the tree unchanged",
+      [facts({ workspaceIdentity: "tree-1" }), hop, "tree-1"],
+    ],
     // A packet hop (no movable session) is the same newly selected account.
-    expect(refusedBeforeOwnWork(facts(), { ...hop, carrier: "packet" }, undefined)).toBe(true);
-  });
+    ["a packet hop", [facts(), { ...hop, carrier: "packet" }, undefined]],
+  ])(
+    "holds for the hop target's proven account denial with no work of its own (%s)",
+    (_name, args) => {
+      expect(refusedBeforeOwnWork(...args)).toBe(true);
+    },
+  );
 
   it.each<[string, Parameters<typeof refusedBeforeOwnWork>]>([
     ["the attempt's first try or a fresh replay", [facts(), null, undefined]],

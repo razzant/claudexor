@@ -26,16 +26,25 @@ it("publishes a flushed continuation list atomically and preserves the prior lis
   const file = join(root, "context", "continuation.json");
   const rename = vi.mocked(fs.renameSync);
   const original = rename.getMockImplementation()!;
-  vi.mocked(fs.fsyncSync).mockClear();
   rename.mockImplementationOnce(() => {
     throw new Error("publication failed");
   });
   expect(() => writeContinuationSources(root, after)).toThrow("publication failed");
   expect(readContinuationSources(root, { strict: true })).toEqual(before);
+  const sync = vi.mocked(fs.fsyncSync);
+  const flush = sync.getMockImplementation()!;
+  sync.mockClear();
+  let flushed: fs.Stats | undefined;
+  sync.mockImplementationOnce((fd) => {
+    flush(fd);
+    flushed = fs.fstatSync(fd);
+  });
   rename.mockImplementationOnce((temp, target) => {
     expect(target).toBe(file);
     expect(temp).not.toBe(file);
-    expect(fs.fsyncSync).toHaveBeenCalled();
+    expect(sync).toHaveBeenCalled();
+    const { dev, ino, size } = fs.statSync(temp);
+    expect(flushed).toMatchObject({ dev, ino, size });
     expect(readContinuationSources(root, { strict: true })).toEqual(before);
     original(temp, target);
   });

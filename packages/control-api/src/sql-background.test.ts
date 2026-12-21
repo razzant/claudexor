@@ -62,8 +62,13 @@ async function sse(response: Response) {
         if (boundary >= 0) {
           const frame = buffered.slice(0, boundary);
           buffered = buffered.slice(boundary + 2);
-          const data = frame.split("\n").find((line) => line.startsWith("data: "));
-          if (data) return JSON.parse(data.slice(6));
+          const lines = frame.split("\n");
+          const data = lines.find((line) => line.startsWith("data: "));
+          if (data) {
+            const value = JSON.parse(data.slice(6)) as { cursor: string };
+            expect(lines.filter((line) => line.startsWith("id:"))).toEqual([`id: ${value.cursor}`]);
+            return value;
+          }
           continue;
         }
         const chunk = await reader.read();
@@ -121,12 +126,16 @@ it("keeps global, project and setup SSE cursors usable during SQL maintenance an
       throw new Error("no run");
     },
   };
+  const firstRead = new Map<string, string | undefined>();
   const server = new DaemonControlApiServer({
     token: "sql-background-fixture-token",
     daemon,
     pollMs: 2,
     services: {
-      journalEvents: async (partition, request) => sql.graph.journalEvents(partition, request),
+      journalEvents: async (partition, request) => {
+        if (!firstRead.has(partition)) firstRead.set(partition, request.after);
+        return sql.graph.journalEvents(partition, request);
+      },
       setupJobStatus: async () => setup.status("setup-background-fixture"),
       setupJobEvents: async (input) =>
         setup.events("setup-background-fixture", (input as { afterCursor?: string }).afterCursor),
@@ -168,6 +177,9 @@ it("keeps global, project and setup SSE cursors usable during SQL maintenance an
     const globalStream = await connect("/global/events", initialGlobal);
     const projectPath = `/projects/${projectId}/events`;
     const projectStream = await connect(projectPath, initialProject);
+    const projectPartition = `project:${projectId}`;
+    expect(firstRead.get("global")).toBe(initialGlobal);
+    expect(firstRead.get(projectPartition)).toBe(initialProject);
     const setupStream = await connect("/setup/jobs/setup-background-fixture/events", initialSetup);
     let lastSetup = initialSetup,
       lastGlobal = initialGlobal,
@@ -191,6 +203,8 @@ it("keeps global, project and setup SSE cursors usable during SQL maintenance an
         acknowledged.map((record) => ledger.cursorFor(record)),
       );
       expect([first.payload, second.payload]).toEqual(acknowledged.map((record) => record.payload));
+      const partition = ordinal === 0 ? "global" : projectPartition;
+      expect([first.partition, second.partition]).toEqual([partition, partition]);
       const setupEvent = ControlSetupJobEvent.parse(await setupStream.next());
       expect(setupEvent.previousCursor).toBe(lastSetup);
       expect(setupEvent.job.message).toBe(`during maintenance ${ordinal}`);
@@ -222,8 +236,18 @@ it("keeps global, project and setup SSE cursors usable during SQL maintenance an
     ).toBeLessThan(sequence(project));
     global.append("fixture.after", { retained: "global" });
     project.append("fixture.after", { retained: "project" });
-    expect(ControlJournalEvent.parse(await globalStream.next()).type).toBe("fixture.after");
-    expect(ControlJournalEvent.parse(await projectStream.next()).type).toBe("fixture.after");
+    const afterGlobal = ControlJournalEvent.parse(await globalStream.next());
+    const afterProject = ControlJournalEvent.parse(await projectStream.next());
+    expect(afterGlobal).toMatchObject({
+      partition: "global",
+      type: "fixture.after",
+      payload: { retained: "global" },
+    });
+    expect(afterProject).toMatchObject({
+      partition: projectPartition,
+      type: "fixture.after",
+      payload: { retained: "project" },
+    });
     const histories = ["global", `project:${projectId}`].map((name) =>
       readJournalEvents(sql.store, name, undefined, sql.graph.blobs),
     );
@@ -241,20 +265,24 @@ it("keeps global, project and setup SSE cursors usable during SQL maintenance an
     ).toEqual(histories);
     const resumedGlobal = await connect("/global/events", lastGlobal),
       resumedProject = await connect(projectPath, lastProject);
-    expect(ControlJournalEvent.parse(await resumedGlobal.next()).type).toBe("fixture.after");
-    expect(ControlJournalEvent.parse(await resumedProject.next()).type).toBe("fixture.after");
+    expect(ControlJournalEvent.parse(await resumedGlobal.next())).toEqual(afterGlobal);
+    expect(ControlJournalEvent.parse(await resumedProject.next())).toEqual(afterProject);
     const resumedSetup = await connect("/setup/jobs/setup-background-fixture/events", lastSetup);
     setup.update("setup-background-fixture", { message: "after reopen" });
     const resumed = ControlSetupJobEvent.parse(await resumedSetup.next());
     expect(resumed.previousCursor).toBe(lastSetup);
     expect(resumed.job.message).toBe("after reopen");
-    expect(
-      (
-        await fetch(`${base}/v2/global/events`, {
-          headers: { ...headers, "Last-Event-ID": initialProject },
-        })
-      ).status,
-    ).toBe(409);
+    for (const cursor of [initialProject, "stale"]) {
+      const refusal = await fetch(`${base}/v2/global/events`, {
+        headers: { ...headers, "Last-Event-ID": cursor },
+      });
+      expect(refusal.status).toBe(409);
+      expect(refusal.headers.get("content-type")).toBe("application/problem+json");
+      expect(await refusal.json()).toMatchObject({
+        code: "journal_cursor_invalid",
+        requiredActions: ["resnapshot"],
+      });
+    }
   } finally {
     rmSync(gate, { force: true });
     await background?.catch(() => {});

@@ -151,7 +151,9 @@ describe("one project keeps one Git object format", () => {
     expect(seen.filter((paths) => paths.includes(join(store, "objects")))).toEqual([]);
     expect(storeFormat(project)).toBe("sha256");
     writeFileSync(join(first, "file.txt"), "changed again\n");
+    alternatesSeen = [];
     expect((await capture(first, project)).captureIncomplete).toBe(false);
+    expect(alternatesSeen).toContainEqual(expect.stringContaining(join(store, "objects")));
   });
 
   it("the store itself is never made, nor used, in another format than its project's", async () => {

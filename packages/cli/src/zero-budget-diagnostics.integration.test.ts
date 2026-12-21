@@ -133,9 +133,13 @@ async function setup(options: {
 const probes = () => Object.values(zero.paidProbeCalls).reduce((a, b) => a + b, 0);
 
 describe("read-only Ask at an effective $0 paid limit", () => {
-  it.each(["project", "none"] as const)(
-    "a ready subscription account answers with no paid diagnostic request (%s scope)",
-    async (scope) => {
+  it.each([
+    ["project", "request"],
+    ["none", "request"],
+    ["project", "Settings"],
+  ] as const)(
+    "a ready subscription account answers without a paid diagnostic (%s scope, %s)",
+    async (scope, source) => {
       // A ready native session beside every fictitious key and setup-token source.
       zero.sources = {
         nativeClaude: true,
@@ -145,7 +149,7 @@ describe("read-only Ask at an effective $0 paid limit", () => {
       };
       // No metrics file and no earlier run: the route is known only from the
       // ready native session itself.
-      const { ask } = await setup({});
+      const { ask } = await setup(source === "Settings" ? { settingsBudget: ZERO } : {});
       // The daemon opened inside the file's one owned sandbox, fixed before production modules
       // loaded: control-services captured its projectless root at load and created it on open; a
       // binding that predated the sandbox would have created the ambient one instead.
@@ -159,7 +163,7 @@ describe("read-only Ask at an effective $0 paid limit", () => {
       );
       expect(process.env["CLAUDEXOR_CLAUDE_NATIVE_DIR"]).toBeUndefined();
       expect(process.env["CLAUDEXOR_CODEX_NATIVE_HOME"]).toBeUndefined();
-      const { run, result } = await ask(scope, { paidBudget: ZERO });
+      const { run, result } = await ask(scope, source === "Settings" ? {} : { paidBudget: ZERO });
       expect(run.state, String(run.error)).toBe("succeeded");
       // The Ask answer artifact, `# Answer` title included, read through the real MCP projection.
       expect(result?.["summary"]).toBe("# Answer\n\ndone");
@@ -180,23 +184,6 @@ describe("read-only Ask at an effective $0 paid limit", () => {
     },
     120_000,
   );
-
-  it("a ready subscription answers when the zero limit comes from Settings", async () => {
-    zero.sources = {
-      nativeClaude: true,
-      anthropicKey: true,
-      claudeSetupToken: true,
-      openaiKey: true,
-    };
-    const { ask } = await setup({ settingsBudget: ZERO });
-    const { run, result } = await ask("project");
-    expect(run.state, String(run.error)).toBe("succeeded");
-    expect(result?.["summary"]).toBe("# Answer\n\ndone");
-    expect(zero.spawns).toMatchObject([
-      { harness: "claude", authPreference: "subscription", route: "subscription" },
-    ]);
-    expect(zero.paidProbeCalls).toEqual({ claudeApiKey: 0, claudeSetupToken: 0, codexApiKey: 0 });
-  }, 120_000);
 
   it("an explicit allowance beside a ready subscription is not pinned and keeps today's checks", async () => {
     zero.sources = {
@@ -247,20 +234,26 @@ describe("read-only Ask at an effective $0 paid limit", () => {
     120_000,
   );
 
-  it.each(["project", "none"] as const)(
-    "key-only and setup-token-only executors are not verified, not spawned, and the refusal says why (%s scope)",
-    async (scope) => {
+  it.each([
+    ["project", "all"],
+    ["none", "all"],
+    ["project", "token"],
+  ] as const)(
+    "withholds paid verification before any spawn (%s scope, %s)",
+    async (scope, sources) => {
       zero.sources = {
         nativeClaude: false,
-        anthropicKey: true,
+        anthropicKey: sources === "all",
         claudeSetupToken: true,
-        openaiKey: true,
+        openaiKey: sources === "all",
       };
       const { ask } = await setup({});
       const { run } = await ask(scope, { paidBudget: ZERO });
       expect(run.state).toBe("failed");
       expect(run.error).toMatch(/no doctor-OK default route/);
-      expect(run.error).toMatch(/verification not run: paid diagnostic generation is disabled/);
+      expect(run.error).toContain(
+        "Claude setup-token verification not run: paid diagnostic generation is disabled",
+      );
       expect(zero.paidProbeCalls).toEqual({ claudeApiKey: 0, claudeSetupToken: 0, codexApiKey: 0 });
       expect(zero.spawns).toEqual([]);
     },
@@ -277,6 +270,10 @@ describe("read-only Ask at an effective $0 paid limit", () => {
     const { ask } = await setup({ settingsBudget: ZERO });
     const settingsZero = await ask("project");
     expect(settingsZero.run.state).toBe("failed");
+    expect(settingsZero.run.error).toContain(
+      "Claude API-key verification not run: paid diagnostic generation is disabled",
+    );
+    expect(zero.spawns).toEqual([]);
     expect(probes()).toBe(0);
     // An explicit unlimited request wins over Settings: today's verification runs.
     invalidateDoctorCache();

@@ -33,11 +33,11 @@ const values = [
 describe.runIf(process.platform !== "win32")("preparation fixture command quoting", () => {
   it.each(values)("keeps a literal shell word: %j", (value) => {
     expect(
-      execFileSync("/bin/sh", ["-c", `printf '%s' ${shellQuote(value)}`], {
+      execFileSync("/bin/sh", ["-c", `set -- ${shellQuote(value)}; printf '%s:%s' "$#" "$1"`], {
         env,
         encoding: "utf8",
       }),
-    ).toBe(value);
+    ).toBe(`1:${value}`);
   });
 
   it("executes a literal filter path and preserves its shell arguments through real Git", () => {

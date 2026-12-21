@@ -1,5 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { ArtifactStore } from "@claudexor/artifact-store";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SCHEMA_VERSION, makeOutcomeFacts, validateRunFactsInvariants } from "@claudexor/schema";
@@ -146,17 +147,6 @@ describe("RunFacts CLI projections (GH #29)", () => {
     });
   });
 
-  it("returns the exact validated receipt already carried by run detail", () => {
-    const projected = projectRunFacts(
-      {
-        summary: { runId: "run-facts", taskId: "task-facts" },
-        runFacts: terminalReceipt,
-      },
-      { runId: "run-facts" },
-    );
-    expect(JSON.stringify(projected)).toBe(JSON.stringify(terminalReceipt));
-  });
-
   it("keeps terminal runFacts three-state: missing/unavailable are null, invalid throws", () => {
     // Unavailable detail (transport hiccup or 404/legacy run): null.
     expect(projectTerminalDetailFields(null)).toEqual({ runFacts: null });
@@ -179,37 +169,44 @@ describe("RunFacts CLI projections (GH #29)", () => {
       reason: "review_blocked",
       requiredAction: "accept_risk",
     };
-    const delegation = { requested: true, effective: true, used: true, reason: null };
-    expect(
-      projectTerminalRunOutput(
-        {
-          runId: "run-facts",
-          runDir: "/runs/run-facts",
-          status: "succeeded",
-          jobId: "job-facts",
-        },
-        "plan",
-        {
-          summary: { runId: "run-facts", taskId: "task-facts", delegation },
-          outcomeBanner: "Done · needs review",
-          applyEligibility,
-          runFacts: terminalReceipt,
-        },
-        { frame: "run.terminal", summary: "human decision required" },
-      ),
-    ).toEqual({
-      frame: "run.terminal",
+    const delegation = {
+      requested: true,
+      effective: true,
+      used: true,
+      reason: "used",
+      remediation: null,
+    };
+    const outcome = {
       runId: "run-facts",
       runDir: "/runs/run-facts",
       status: "succeeded",
       jobId: "job-facts",
-      mode: "plan",
-      summary: "human decision required",
+    };
+    const detail = {
+      summary: { runId: "run-facts", taskId: "task-facts", delegation },
       outcomeBanner: "Done · needs review",
-      delegation,
       applyEligibility,
       runFacts: terminalReceipt,
-    });
+    };
+    for (const options of [{}, { frame: "run.terminal" as const }]) {
+      const output = projectTerminalRunOutput(outcome, "plan", detail, {
+        ...options,
+        summary: "human decision required",
+      });
+      expect(output).toStrictEqual({
+        ...options,
+        runId: "run-facts",
+        runDir: "/runs/run-facts",
+        status: "succeeded",
+        jobId: "job-facts",
+        mode: "plan",
+        summary: "human decision required",
+        outcomeBanner: "Done · needs review",
+        delegation,
+        applyEligibility,
+        runFacts: terminalReceipt,
+      });
+    }
   });
 
   it("preserves typed RunFailure in the shared JSON and NDJSON terminal envelope", () => {
@@ -227,24 +224,21 @@ describe("RunFacts CLI projections (GH #29)", () => {
       nextActions: ["Log in again"],
     };
 
-    expect(
-      projectTerminalRunOutput(
-        {
-          runId: "run-failed",
-          runDir: "/runs/run-failed",
-          status: "failed",
-          jobId: "job-failed",
-        },
-        "agent",
-        { failure },
-        { frame: "run.terminal" },
-      ),
-    ).toMatchObject({
-      frame: "run.terminal",
+    const outcome = {
+      runId: "run-failed",
+      runDir: "/runs/run-failed",
       status: "failed",
-      failure,
-      runFacts: null,
-    });
+      jobId: "job-failed",
+    };
+    for (const options of [{}, { frame: "run.terminal" as const }]) {
+      const output = projectTerminalRunOutput(outcome, "agent", { failure }, options);
+      expect(output).toMatchObject({
+        ...options,
+        status: "failed",
+        failure,
+        runFacts: null,
+      });
+    }
   });
 
   it("binds the receipt lifecycle to the settled daemon job state (unified with control-api)", () => {
@@ -258,9 +252,9 @@ describe("RunFacts CLI projections (GH #29)", () => {
       /canonical RunFacts receipt is invalid/,
     );
     // The matching lifecycle serves the exact receipt.
-    expect(projectTerminalRunOutput({ ...out, status: "succeeded" }, "plan", detail)).toMatchObject(
-      { runFacts: terminalReceipt },
-    );
+    const output = projectTerminalRunOutput({ ...out, status: "succeeded" }, "plan", detail);
+    expect(output).toMatchObject({ runFacts: terminalReceipt });
+    expect(JSON.stringify(output["runFacts"])).toBe(JSON.stringify(terminalReceipt));
   });
 
   it("keeps an early JSON failure typed while reporting a missing legacy receipt", () => {
@@ -308,13 +302,15 @@ describe("RunFacts CLI projections (GH #29)", () => {
   });
 
   it("retains legacy null only for a missing receipt and fails loudly for malformed data", () => {
-    expect(projectRunFacts(null)).toBeNull();
-    expect(readRunFactsArtifact(jsonReader, emptyFinalDir())).toBeNull();
-    expect(() => projectRunFacts({ runFacts: { run_id: "partial" } })).toThrow(
+    const malformedFinalDir = emptyFinalDir();
+    const store = new ArtifactStore(dirname(malformedFinalDir));
+    expect(readRunFactsArtifact(store, malformedFinalDir)).toBeNull();
+    writeFileSync(join(malformedFinalDir, "run_facts.yaml"), "{not-json", "utf8");
+    // The disk reader returns null for a malformed YAML file. Only a
+    // missing artifact is allowed to mean a legacy run.
+    expect(() => readRunFactsArtifact(store, malformedFinalDir)).toThrow(
       /canonical RunFacts receipt is invalid/,
     );
-    const malformedFinalDir = emptyFinalDir();
-    writeFileSync(join(malformedFinalDir, "run_facts.yaml"), "{not-json", "utf8");
     expect(() => readRunFactsArtifact(jsonReader, malformedFinalDir)).toThrow(
       /canonical RunFacts receipt is invalid/,
     );
@@ -334,6 +330,14 @@ describe("RunFacts CLI projections (GH #29)", () => {
   });
 
   it("fails closed when a receipt identity differs from the requested run or task", () => {
+    const expected = { runId: "run-facts", taskId: "task-facts" };
+    const foreign = { ...terminalReceipt, run_id: "run-other" };
+    expect(() => projectRunFacts({ summary: expected, runFacts: foreign }, expected)).toThrow(
+      /canonical RunFacts receipt is invalid/,
+    );
+    expect(() => readRunFactsArtifact(jsonReader, finalDirWithReceipt(foreign), expected)).toThrow(
+      /canonical RunFacts receipt is invalid/,
+    );
     expect(() =>
       projectRunFacts(
         {

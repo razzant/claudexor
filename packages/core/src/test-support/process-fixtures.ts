@@ -44,21 +44,28 @@ export const startOf = (pid: number): string | "gone" | null => {
     return (
       execFileSync("ps", ["-o", "lstart=", "-p", String(pid)])
         .toString()
-        .trim() || "gone"
+        .trim() || null
     );
   } catch (error) {
     // ps exits 1 with no output for a pid it does not find.
-    const status = (error as { status?: number }).status;
-    const out = String((error as { stdout?: unknown }).stdout ?? "").trim();
-    return status === 1 && out === "" ? "gone" : null;
+    const { status, stdout, stderr } = error as {
+      status?: number;
+      stdout?: unknown;
+      stderr?: unknown;
+    };
+    return status === 1 && String(stdout ?? "") === "" && String(stderr ?? "") === ""
+      ? "gone"
+      : null;
   }
 };
 
 /** A published PID: a whole positive decimal above 1, or the record is defective. */
 export function publishedPid(text: string, source: string): number {
-  if (!/^[1-9][0-9]*$/.test(text) || Number(text) <= 1)
+  const pid = Number(text);
+  // Node accepts signed 32-bit process IDs. Zero and negative numbers address groups.
+  if (!/^[1-9][0-9]*$/.test(text) || pid <= 1 || pid > 0x7fff_ffff)
     throw new Error(`${source} published ${JSON.stringify(text)}, not a process id`);
-  return Number(text);
+  return pid;
 }
 
 /** The PIDs published so far in `dir`: one file per publication, put there by

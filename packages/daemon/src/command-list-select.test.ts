@@ -1,4 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { parseCommandListQuery } from "./command-list-select.js";
+import { applyCommandInTx, prepareCommandRow } from "./store/command-rows.js";
+import { currentGeneration } from "./store/partitions.js";
+import { sourceSqlFixture } from "./store/test-support/source-sql-fixture.js";
+import { describe, expect, it, vi } from "vitest";
 import { continuationRefusal, selectRunListPage, type CommandListQuery } from "@claudexor/schema";
 import { selectProductCommands } from "./store/test-support/fixtures/legacy/daemon/command-retention.js";
 import { publicCommandList } from "./store/test-support/fixtures/legacy/daemon/command-list-projection.js";
@@ -20,12 +27,12 @@ describe("addressed command selection", () => {
   it.each([undefined, null, {}, { surprise: true }, { id: "x", activeOnly: true }])(
     "refuses an unaddressed or mixed query %j",
     (query) => {
-      expect(() => publicCommandList([], query)).toThrowError(
-        expect.objectContaining({
-          status: 400,
-          code: query == null ? "list_query_required" : "invalid_command_list_query",
-        }),
-      );
+      const problem = expect.objectContaining({
+        status: 400,
+        code: query == null ? "list_query_required" : "invalid_command_list_query",
+      });
+      expect(() => parseCommandListQuery(query)).toThrowError(problem);
+      expect(() => publicCommandList([], query)).toThrowError(problem);
       expect(publicCommandList([], { id: "missing" })).toEqual([]);
     },
   );
@@ -109,7 +116,7 @@ describe("addressed command selection", () => {
     expect(selected[0]).toHaveProperty("promptPreview", "large input ".repeat(20) + "...");
   });
 
-  it("selects thread, ids and uncapped descendants without unrelated bodies; one full turn retry", () => {
+  it("selects thread, ids and uncapped descendants without unrelated bodies; one full turn retry", async () => {
     const poison = record("foreign", {
       instructions: {
         get body() {
@@ -139,15 +146,47 @@ describe("addressed command selection", () => {
       [{ ids: ["run-parent", "job-child-0"] }, 2],
       [{ id: "run-parent" }, 1],
       [{ turnId: "turn" }, 1],
+      [{ threadId: "missing" }, 0],
+      [{ threadId: "undefined" }, 0],
+      [{ threadIds: ["null", "undefined"] }, 0],
     ];
-    for (const [query, count] of cases) expect(publicCommandList(all, query)).toHaveLength(count);
-    expect(publicCommandList(all, { turnId: "turn" })[0]).toMatchObject({
-      id: "job-child-1009",
-      params: { prompt: "original prompt" },
-    });
-    expect(publicCommandList(all, { threadId: "missing" })).toEqual([]);
-    expect(publicCommandList(all, { threadId: "undefined" })).toEqual([]);
-    expect(publicCommandList(all, { threadIds: ["null", "undefined"] })).toEqual([]);
-    expect(selectProductCommands(all, { delegatedDescendantsOf: "run-parent" })).toEqual(children);
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cx-command-select-")));
+    const { store, graph, close } = await sourceSqlFixture(root);
+    try {
+      const pid = currentGeneration(store, "global")!.pid;
+      // The poison getter guards the array reader. The SQL equivalent is an unrelated
+      // ordinary row plus a guard against any collection body read.
+      const prepared = [record("foreign"), parent, ...children].map((row) =>
+        prepareCommandRow(row, { pid, live: true, operation: "ask", clientId: "test" }, (bytes) =>
+          graph.blobs.prepareBody(bytes),
+        ),
+      );
+      store.transaction(() => {
+        for (const row of prepared) applyCommandInTx(store, row, "accept");
+      });
+      const reads = vi.spyOn(graph.blobs, "read");
+      const queries = graph.commands.queries;
+      for (const [query, count] of cases) {
+        const expected = publicCommandList(all, query);
+        expect(expected).toHaveLength(count);
+        reads.mockClear();
+        const actual = queries.publicList(query);
+        expect(
+          actual.map((r) => r.id),
+          JSON.stringify(query),
+        ).toEqual(expected.map((r) => r.id));
+        if ("turnId" in query) {
+          const last = { id: "job-child-1009", params: { prompt: "original prompt" } };
+          expect(expected[0]).toMatchObject(last);
+          expect(actual[0]).toMatchObject(last);
+        } else if (!("id" in query)) expect(reads).not.toHaveBeenCalled();
+      }
+      expect(selectProductCommands(all, { delegatedDescendantsOf: "run-parent" })).toEqual(
+        children,
+      );
+    } finally {
+      await close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -116,7 +116,13 @@ async function engine(options: EngineOptions = {}) {
       ? { runStartTimeoutMs: options.runStartTimeoutMs }
       : {}),
     ...(identity ? { storeId: identity } : {}),
-    services: threadTurnServices(sql.graph.threads, sql.graph.resources),
+    services: {
+      ...threadTurnServices(sql.graph.threads, sql.graph.resources),
+      createThread: async (input) =>
+        sql.graph.threads.createThread(
+          input as Parameters<typeof sql.graph.threads.createThread>[0],
+        ),
+    },
   });
   const { host, port } = await control.start();
   cleanups.push(() => control.stop());
@@ -140,6 +146,7 @@ async function engine(options: EngineOptions = {}) {
   const thread = () => sql.graph.threads.createThread({ title: "fixture", mode: "ask" }).id;
   return {
     sql,
+    root,
     client,
     base,
     real,
@@ -178,15 +185,19 @@ describe.each(DISPOSITIONS)("an ordinary %s admission", (_name, prompt, status, 
 
     // A replay of the same key is the same accepted job, projected for this request.
     const replay = await f.post("/runs", f.run(prompt), "opted-in", true);
+    expect(replay.status).toBe(status);
     const replayBody = (await replay.json()) as Record<string, unknown>;
     expect(receiptStore(status, replayBody)).toBe(f.real);
     const handle = (value: Record<string, unknown>) =>
       status >= 400 ? ControlProblem.parse(value).context["jobId"] : value["jobId"];
     expect(handle(replayBody)).toBe(handle(body));
     const unopted = await f.post("/runs", f.run(prompt), "opted-in", false);
+    expect(unopted.status).toBe(status);
     const unoptedBody = (await unopted.json()) as Record<string, unknown>;
     expect(handle(unoptedBody)).toBe(handle(body));
     expect(receiptStore(status, unoptedBody)).toBeUndefined();
+    expect(handle(body)).toMatch(/.+/);
+    expect(f.sql.records().map((row) => row.id)).toEqual([handle(legacyBody), handle(body)]);
   });
 
   it("names the accepting store on POST /v2/threads/:id/turns only for a request that opted in", async () => {
@@ -206,6 +217,12 @@ describe.each(DISPOSITIONS)("an ordinary %s admission", (_name, prompt, status, 
     const optIn = await f.post(`/threads/${threadId}/turns`, { prompt }, "opted-in", true);
     expect(optIn.status).toBe(status);
     const body = (await optIn.json()) as Record<string, unknown>;
+    if (status === 202) {
+      // The shipped queued branch is strict. Only the opted-in field breaks it.
+      expect(ShippedThreadTurnResponse.safeParse(body).success).toBe(false);
+      const { storeId: _store, ...shape } = body;
+      expect(ShippedThreadTurnResponse.safeParse(shape).success).toBe(true);
+    }
     expect(receiptStore(status, body)).toBe(f.real);
     if (status < 400) {
       expect(ControlThreadTurnResponse.parse(body)).toMatchObject({ threadId, storeId: f.real });
@@ -217,32 +234,20 @@ describe.each(DISPOSITIONS)("an ordinary %s admission", (_name, prompt, status, 
   });
 });
 
-describe("store identity on the strict queued thread-turn receipt", () => {
-  it("is why the field is opt-in: the shipped strict branch refuses an unsolicited key", async () => {
-    const f = await engine({ runStartTimeoutMs: 0 });
-    const optIn = (await (
-      await f.post(`/threads/${f.thread()}/turns`, { prompt: WAIT }, "opted-in", true)
-    ).json()) as Record<string, unknown>;
-    expect(optIn["storeId"]).toBe(f.real);
-    expect(ShippedThreadTurnResponse.safeParse(optIn).success).toBe(false);
-    const { storeId: _store, ...shape } = optIn;
-    expect(ShippedThreadTurnResponse.safeParse(shape).success).toBe(true);
-  });
-});
-
 describe("an accepted job whose start could not be read back", () => {
   it("keeps its handle and claims no store, because no store answered for that job", async () => {
     const f = await engine({ statusFails: true });
     const run = await f.post("/runs", f.run(WAIT), "run", true);
     expect(run.status).toBe(500);
     const runContext = ControlProblem.parse(await run.json()).context;
-    expect(runContext["jobId"]).toEqual(expect.any(String));
+    expect(runContext["jobId"]).toMatch(/.+/);
     expect(runContext).not.toHaveProperty("storeId");
     const threadId = f.thread();
     const turn = await f.post(`/threads/${threadId}/turns`, { prompt: WAIT }, "turn", true);
     expect(turn.status).toBe(500);
     const turnContext = ControlProblem.parse(await turn.json()).context;
-    expect(turnContext).toMatchObject({ threadId, jobId: expect.any(String) });
+    expect(turnContext).toMatchObject({ threadId, jobId: expect.stringMatching(/.+/) });
+    expect(f.sql.records().map((row) => row.id)).toEqual([runContext.jobId, turnContext.jobId]);
     expect(turnContext).not.toHaveProperty("storeId");
   });
 });
@@ -314,11 +319,9 @@ describe("an engine without a store identity", () => {
     expect(await turn.json()).not.toHaveProperty("storeId");
     const absent = await f.get("/runs/run-missing");
     expect(absent.status).toBe(404);
-    expect(ControlProblem.parse(await absent.json())).toMatchObject({
-      code: "http_404",
-      message: "no such run",
-      context: {},
-    });
+    const problem = ControlProblem.parse(await absent.json());
+    expect(problem).toMatchObject({ code: "http_404", message: "no such run" });
+    expect(problem.context).not.toHaveProperty("storeId");
   });
 });
 
@@ -390,12 +393,16 @@ describe("the MCP status read", () => {
 });
 
 describe("the MCP thread-turn tool", () => {
-  async function tool(f: Awaited<ReturnType<typeof engine>>) {
+  function connect(f: Awaited<ReturnType<typeof engine>>) {
     vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
       client: f.client,
       addr: f.addr,
       engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
     } as never);
+  }
+
+  function tool(f: Awaited<ReturnType<typeof engine>>) {
+    connect(f);
     const turn = defaultClaudexorTools(mcpSurfaceRunner()).find(
       (candidate) => candidate.name === "claudexor_thread_turn",
     )!;
@@ -409,7 +416,7 @@ describe("the MCP thread-turn tool", () => {
     ["queued", WAIT, 0],
   ] as const)("keeps the accepting store on a %s turn handle", async (_name, prompt, timeout) => {
     const f = await engine({ runStartTimeoutMs: timeout });
-    const { turn, validate } = await tool(f);
+    const { turn, validate } = tool(f);
     const answer = await turn.handler({ threadId: f.thread(), prompt, idempotencyKey: "turn" }, {});
     if (typeof answer === "string") throw new Error(answer);
     expect(answer.isError, JSON.stringify(answer)).toBeFalsy();
@@ -420,7 +427,7 @@ describe("the MCP thread-turn tool", () => {
 
   it("keeps a valid handle when the engine has no store to name", async () => {
     const f = await engine({ identity: () => undefined, runStartTimeoutMs: 0 });
-    const { turn, validate } = await tool(f);
+    const { turn, validate } = tool(f);
     const answer = await turn.handler(
       { threadId: f.thread(), prompt: WAIT, idempotencyKey: "turn" },
       {},
@@ -433,12 +440,13 @@ describe("the MCP thread-turn tool", () => {
 
   it("does not ask for the store identity when it creates a thread", async () => {
     const f = await engine();
-    await tool(f);
+    connect(f);
     const fetch = vi.spyOn(globalThis, "fetch");
-    await mcpSurfaceRunner()({ mode: "__thread_create", repoPath: "/fixture-project" }).catch(
-      () => undefined,
-    );
-    const init = fetch.mock.calls.at(-1)?.[1];
+    const result = await mcpSurfaceRunner()({ mode: "__thread_create", repoPath: f.root });
+    expect(result).toMatchObject({ threadId: expect.stringMatching(/.+/), repoRoot: f.root });
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(url).toBe(`${f.base}/v2/threads`);
     expect(init?.method).toBe("POST");
     expect(new Headers(init?.headers).has(CONTROL_STORE_IDENTITY_HEADER)).toBe(false);
   });
@@ -481,7 +489,10 @@ describe("the CLI and MCP launch path", () => {
   it("keeps a usable handle when the engine has no store to name", async () => {
     const f = await engine({ identity: () => undefined, runStartTimeoutMs: 0 });
     const out = await launch(f, WAIT);
-    expect(out.jobId).toEqual(expect.any(String));
+    expect(out.jobId).toMatch(/.+/);
+    expect(f.sql.records().map((row) => row.id)).toEqual([out.jobId]);
+    expect(out.runId).toBe("");
+    expect(out.runDir).toBe("");
     expect(out).not.toHaveProperty("storeId");
     expect(projectTerminalRunOutput(out, "ask", null)).not.toHaveProperty("storeId");
   });
@@ -500,12 +511,16 @@ describe("the operation catalog", () => {
     const f = await engine();
     const catalog = ControlOperationCatalog.parse(await (await f.get("/operations")).json());
     const optedIn = catalog.operations
-      .filter((operation) =>
-        operation.parameters?.some(
+      .flatMap((operation) => {
+        const headers = operation.parameters?.filter(
           (parameter) => parameter.name.toLowerCase() === CONTROL_STORE_IDENTITY_HEADER,
-        ),
-      )
-      .map((operation) => `${operation.method} ${operation.path}`)
+        );
+        if (!headers?.length) return [];
+        expect(headers).toEqual([
+          expect.objectContaining({ location: "header", required: false, enum: ["1"] }),
+        ]);
+        return [`${operation.method} ${operation.path}`];
+      })
       .sort();
     expect(optedIn).toEqual(
       [

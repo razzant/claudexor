@@ -60,7 +60,7 @@ const roots: string[] = [];
 afterEach(() => {
   fixture.spawns.length = 0;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
+}, 0);
 
 const init = (conversation?: string) => ({
   event: "init",
@@ -252,6 +252,7 @@ async function run(
   };
   const events: RunEvent[] = [];
   const live: HarnessEvent[] = [];
+  const startedAt = Date.now();
   const result = await new Orchestrator({
     registry: new Map([["agy", adapter]]),
     reviewers: [],
@@ -276,6 +277,7 @@ async function run(
     ["run.failed", "run.completed", "run.blocked"].includes(e.type),
   );
   return {
+    startedAt,
     root,
     result,
     events,
@@ -307,6 +309,35 @@ const DROPPED =
 const PIPE =
   'agent executor error: generating and executing: request failed: Post "https://model.example.test/v1internal:streamGenerateContent?alt=sse": write tcp 192.0.2.10:64004->198.51.100.4:443: write: broken pipe';
 const INFERENCE_QUOTA = "Individual quota reached. Resets in 68h48m15s.";
+const agyError = (fields: Record<string, unknown>) => ({
+  __stderr: `AGY_ERROR: ${JSON.stringify(fields)}`,
+});
+const individualWindow = (68 * 60 + 48) * 60 + 15;
+const thirdPartyWindow = (3 * 60 + 44) * 60 + 33;
+
+/** No quota registry is injected here. The triggering send supplies the window. */
+type ObservedRun = Awaited<ReturnType<typeof run>>;
+function vendorReset(out: ObservedRun, seconds = thirdPartyWindow) {
+  const limit = out.live.findLast((event) => event.rate_limit);
+  expect(limit).toBeDefined();
+  const observed = Date.parse(limit!.ts);
+  expect(observed).toBeGreaterThanOrEqual(out.startedAt);
+  expect(observed).toBeLessThanOrEqual(Date.now());
+  const expected = new Date(observed + seconds * 1000).toISOString();
+  expect(limit!.rate_limit?.resets_at).toBe(expected);
+  return expected;
+}
+function datedFailure(
+  out: ObservedRun,
+  cause: "pool_exhausted" | "vendor_limit" | "pinned_limit",
+  seconds = thirdPartyWindow,
+) {
+  const resetsAt = vendorReset(out, seconds);
+  const failure = out.failure();
+  expect(failure.resetsAt).toBe(resetsAt);
+  expect(out.terminal?.payload["resumable"]).toMatchObject({ cause, resetsAt });
+  return failure;
+}
 const NOTICE =
   "The assistant text this run retained (not an accepted final answer) is in final/retained-output.md.";
 
@@ -333,7 +364,7 @@ describe("AGY failed terminal after streamed text (actual consumer boundary)", (
       expect(fixture.spawns).toHaveLength(1);
       expect(out.conversations).toEqual([null]);
       expect(out.result.lifecycle).toBe("failed");
-      expect(out.failure()).toMatchObject({
+      expect(datedFailure(out, "pool_exhausted", individualWindow)).toMatchObject({
         vendorFailure: { code: "ERROR", message: INFERENCE_QUOTA, source: "agy_result" },
         poolAttempts: [
           expect.objectContaining({
@@ -341,16 +372,6 @@ describe("AGY failed terminal after streamed text (actual consumer boundary)", (
           }),
         ],
       });
-      // With the fixture's sole profile and the existing rotate policy, the
-      // typed refusal ends at the rotation boundary without starting a native
-      // continuation, carrying the derived absolute reset instant (#819).
-      const resumable = out.terminal?.payload["resumable"] as {
-        cause?: string;
-        resetsAt?: string | null;
-      };
-      expect(resumable).toMatchObject({ cause: "pool_exhausted" });
-      expect(typeof resumable?.resetsAt).toBe("string");
-      expect(Date.parse(resumable!.resetsAt!)).toBeGreaterThan(Date.now() + 68 * 3600_000);
     },
   );
 
@@ -491,10 +512,14 @@ describe("AGY failed terminal after streamed text (actual consumer boundary)", (
     const answer =
       'The answer.\n\n```json\n{"work_report":{"state":"completed","required_inputs":[]}}\n```';
     const chunks = ["The ", "answer", ".", "\n", "\n", answer.slice("The answer.\n\n".length)];
-    expect(text(chunks)).toBe(answer);
     const out = await run("ask", [[init("conv-1"), ...fragments(chunks), succeededResult(answer)]]);
     expect(out.result.lifecycle).toBe("succeeded");
-    expect(out.read("answer.md")).toContain("The answer.");
+    const messages = out.live.filter((event) => event.type === "message");
+    expect(messages.filter((e) => e.payload?.["delta"] === true).map((e) => e.text)).toEqual(
+      chunks,
+    );
+    expect(messages.filter((e) => e.final).map((e) => e.text)).toEqual([answer]);
+    expect(out.read("answer.md")).toBe("# Answer\n\nThe answer.\n");
     expect(out.exists("retained-output.md")).toBe(false);
     expect(out.exists("failure.yaml")).toBe(false);
   });
@@ -618,9 +643,6 @@ describe("AGY non-SUCCESS response repeating its fragments across a tool", () =>
 
 describe("AGY's explicit not-retryable record (stderr `AGY_ERROR`, exit 3)", () => {
   // Neutral synthetic vendor words and ids in the vendor's documented line shape.
-  const agyError = (fields: Record<string, unknown>) => ({
-    __stderr: `AGY_ERROR: ${JSON.stringify(fields)}`,
-  });
   const acted = (tail: unknown[]) => [
     init("conv-1"),
     ...viewTool(1),
@@ -780,9 +802,6 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
   const THIRD_PARTY_5H =
     "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h44m33s. (response may be truncated)";
   const THIRD_PARTY_UNDATED = "Third-party quota reached. Please switch to Gemini models.";
-  const agyError = (fields: Record<string, unknown>) => ({
-    __stderr: `AGY_ERROR: ${JSON.stringify(fields)}`,
-  });
   const answer =
     'Done on second profile.\n\n```json\n{"work_report":{"state":"completed","required_inputs":[]}}\n```';
 
@@ -852,26 +871,23 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
     expect(out.result.lifecycle).toBe("failed");
     expect(out.profiles).toEqual(["a"]);
     expect(out.conversations).toEqual([null]);
-    expect(out.failure().code).toBe("subscription_window_exhausted");
-    const resumable = out.terminal?.payload["resumable"] as {
-      cause?: string;
-      resetsAt?: string | null;
-    };
-    expect(resumable?.cause).toBe("pinned_limit");
-    expect(typeof resumable?.resetsAt).toBe("string");
-    expect(Date.parse(resumable!.resetsAt!)).toBeGreaterThan(Date.now() + 3 * 3600_000);
+    expect(datedFailure(out, "pinned_limit").code).toBe("subscription_window_exhausted");
   });
 
-  it.each(["fail", "ask"] as const)(
-    "unpinned limit_action=%s after progress stops with vendor_limit and preserves resetsAt in both resumable and failure.yaml",
-    async (limitAction) => {
+  it.each([
+    ["fail", "after_progress"],
+    ["ask", "after_progress"],
+    ["fail", "pre_progress"],
+    ["ask", "pre_progress"],
+  ] as const)(
+    "unpinned limit_action=%s stops at %s with the vendor reset",
+    async (limitAction, phase) => {
       const out = await run(
         "ask",
         [
           [
             init("conv-1"),
-            ...viewTool(1),
-            ...fragments(FIRST),
+            ...(phase === "after_progress" ? [...viewTool(1), ...fragments(FIRST)] : []),
             failedResult("ERROR", THIRD_PARTY_5H),
             { __exit: 3 },
           ],
@@ -883,49 +899,12 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
       expect(out.result.lifecycle).toBe("failed");
       expect(out.profiles).toEqual(["a"]);
       expect(out.conversations).toEqual([null]);
-      const resumable = out.terminal?.payload["resumable"] as {
-        cause?: string;
-        resetsAt?: string | null;
-      };
-      expect(resumable?.cause).toBe("vendor_limit");
-      expect(typeof resumable?.resetsAt).toBe("string");
-      const failure = out.failure();
+      const failure = datedFailure(out, "vendor_limit");
       expect(failure.code).toBe("subscription_window_exhausted");
       expect(failure.category).toBe("harness_unavailable");
-      expect(failure.resetsAt).toBe(resumable.resetsAt);
       expect(failure.poolAttempts[0]).toMatchObject({
         profileId: "a",
-        category: "rate_limited",
-        vendorFailure: { source: "agy_result" },
-      });
-    },
-  );
-
-  it.each(["fail", "ask"] as const)(
-    "unpinned limit_action=%s BEFORE progress stops on one try with typed resetsAt in failure.yaml (no same-profile retries)",
-    async (limitAction) => {
-      const out = await run(
-        "ask",
-        [
-          [init("conv-1"), failedResult("ERROR", THIRD_PARTY_5H), { __exit: 3 }],
-          [init("conv-2"), succeededResult("must never run")],
-        ],
-        undefined,
-        { profiles: ["a", "b"], limitAction, model: "claude-opus-5-5-high" },
-      );
-      expect(out.result.lifecycle).toBe("failed");
-      expect(out.profiles).toEqual(["a"]);
-      const resumable = out.terminal?.payload["resumable"] as {
-        cause?: string;
-        resetsAt?: string | null;
-      };
-      expect(resumable?.cause).toBe("vendor_limit");
-      expect(typeof resumable?.resetsAt).toBe("string");
-      const failure = out.failure();
-      expect(failure.code).toBe("subscription_window_exhausted");
-      expect(failure.resetsAt).toBe(resumable.resetsAt);
-      expect(failure.poolAttempts[0]).toMatchObject({
-        profileId: "a",
+        phase,
         category: "rate_limited",
         vendorFailure: { source: "agy_result" },
       });
@@ -952,9 +931,8 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
     );
     expect(out.result.lifecycle).toBe("failed");
     expect(out.profiles).toEqual(["a"]);
-    const failure = out.failure();
+    const failure = datedFailure(out, "vendor_limit");
     expect(failure.code).toBe("subscription_window_exhausted");
-    expect(typeof failure.resetsAt).toBe("string");
     expect(failure.vendorFailure).toMatchObject({
       code: "RESOURCE_EXHAUSTED",
       source: "agy_stderr",
@@ -984,13 +962,11 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
     );
     expect(out.result.lifecycle).toBe("failed");
     expect(out.profiles).toEqual(["a", "b"]);
-    expect(out.failure().code).toBe("credential_pool_exhausted");
-    const resumable = out.terminal?.payload["resumable"] as {
-      cause?: string;
-      resetsAt?: string | null;
-    };
-    expect(resumable?.cause).toBe("pool_exhausted");
-    expect(typeof resumable?.resetsAt).toBe("string");
+    expect(out.live.filter((e) => e.rate_limit).map((e) => e.credential_profile_id)).toEqual([
+      "a",
+      "b",
+    ]);
+    expect(datedFailure(out, "pool_exhausted").code).toBe("credential_pool_exhausted");
   });
 
   it("durationless third-party refusal rotates unpinned pool and stays undated when exhausted", async () => {
@@ -1102,13 +1078,7 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
     );
     expect(out.result.lifecycle).toBe("failed");
     expect(out.profiles).toEqual(["a"]);
-    const failure = out.failure();
-    expect(failure.code).toBe("subscription_window_exhausted");
-    expect(typeof failure.resetsAt).toBe("string");
-    expect(out.terminal?.payload["resumable"]).toMatchObject({
-      cause: "pinned_limit",
-      resetsAt: failure.resetsAt,
-    });
+    expect(datedFailure(out, "pinned_limit").code).toBe("subscription_window_exhausted");
   });
 
   it("unpinned solo AGY Plan under limit_action=fail records subscription_window_exhausted with resetsAt (rotate keeps harness_error)", async () => {
@@ -1123,7 +1093,7 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
     const failRecord = failPlan.failure();
     expect(failRecord.category).toBe("harness_unavailable");
     expect(failRecord.code).toBe("subscription_window_exhausted");
-    expect(typeof failRecord.resetsAt).toBe("string");
+    expect(failRecord.resetsAt).toBe(vendorReset(failPlan));
 
     fixture.spawns.length = 0;
     const rotatePlan = await run(
@@ -1153,10 +1123,9 @@ describe("AGY third-party quota rotation, pinned refusal, limit_action, and cros
     );
     expect(failAsk.result.lifecycle).toBe("failed");
     expect(failAsk.profiles).toEqual(["a"]);
-    const failRecord = failAsk.failure();
+    const failRecord = datedFailure(failAsk, "vendor_limit");
     expect(failRecord.category).toBe("harness_unavailable");
     expect(failRecord.code).toBe("subscription_window_exhausted");
-    expect(typeof failRecord.resetsAt).toBe("string");
 
     // Positive control: under rotate, single-native-try still enforces the 1-dispatch bound.
     fixture.spawns.length = 0;

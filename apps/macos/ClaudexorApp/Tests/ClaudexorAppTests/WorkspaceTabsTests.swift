@@ -1,4 +1,6 @@
+import ClaudexorKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import ClaudexorApp
 
@@ -12,6 +14,8 @@ import Testing
             loadKey: remote, loadedRunKey: local, hydrated: true))
         #expect(RunEvidenceSection.needsDetailLoad(
             loadKey: remote, loadedRunKey: nil, hydrated: false))
+        #expect(RunEvidenceSection.needsDetailLoad(
+            loadKey: local, loadedRunKey: local, hydrated: false))
         #expect(!RunEvidenceSection.needsDetailLoad(
             loadKey: remote, loadedRunKey: remote, hydrated: true))
     }
@@ -24,24 +28,18 @@ import Testing
         #expect(WorkspaceTab.allCases == [.changes, .artifacts, .evidence, .terminal])
     }
 
-    @Test func wholeThreadDefaultsToChanges() {
-        #expect(WorkspaceTabPolicy.defaultTab(inputs()) == .changes)
-    }
-
-    @Test func selectedRunWithOutputDefaultsToChanges() {
-        #expect(WorkspaceTabPolicy.defaultTab(inputs(runSelected: true, failedNoOutput: false)) == .changes)
-    }
-
-    @Test func selectedRunFailedNoOutputDefaultsToEvidence() {
-        // A failure-shaped run with no primary output: its diagnostics ARE the
-        // deliverable, so open Evidence.
-        #expect(WorkspaceTabPolicy.defaultTab(inputs(runSelected: true, failedNoOutput: true)) == .evidence)
-    }
-
-    @Test func failedNoOutputWithoutSelectionStaysChanges() {
-        // Only meaningful when a receipt is selected; the whole-thread view never
-        // opens on Evidence just because some run failed.
-        #expect(WorkspaceTabPolicy.defaultTab(inputs(runSelected: false, failedNoOutput: true)) == .changes)
+    /// The hosted panel itself, offscreen: Terminal is a remote-thread tab only.
+    @MainActor @Test func workspaceExposesTerminalOnlyForRemoteThreads() async throws {
+        let detail = try HistoryMockupFixtures.make(count: 0).0
+        let common = ["Changes", "Artifacts", "Evidence"]
+        for location in [ExecutionLocationID.local, .remote(UUID())] {
+            let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
+            model.selectedExecutionLocation = location
+            model.selectedThreadDetail = detail
+            let labels = await hostedLabels(ThreadWorkspacePanel().environment(model), width: 900)
+            let tabs = labels.filter { common.contains($0) || $0 == "Terminal" }
+            #expect(tabs == (location == .local ? common : common + ["Terminal"]))
+        }
     }
 
     @Test func noJumpAfterManualSelection() {
@@ -54,12 +52,15 @@ import Testing
     }
 
     @Test func tracksDefaultUntilManualSelection() {
-        let whole = WorkspaceTabPolicy.resolve(current: .evidence, userSelected: false, inputs: inputs())
-        #expect(whole == .changes)
-        let failed = WorkspaceTabPolicy.resolve(
-            current: .changes, userSelected: false,
-            inputs: inputs(runSelected: true, failedNoOutput: true))
-        #expect(failed == .evidence)
+        let cases: [(Bool, Bool, WorkspaceTab)] = [
+            (false, false, .changes), (false, true, .changes),
+            (true, false, .changes), (true, true, .evidence),
+        ]
+        for (selected, failed, expected) in cases {
+            let current: WorkspaceTab = expected == .changes ? .evidence : .changes
+            #expect(WorkspaceTabPolicy.resolve(current: current, userSelected: false,
+                inputs: inputs(runSelected: selected, failedNoOutput: failed)) == expected)
+        }
     }
 
     @Test func remoteOnlyTerminalResetsWhenLocalThreadIsSelected() {

@@ -172,58 +172,55 @@ describe("BudgetLedger", () => {
     ]);
   });
 
-  it("settles all native token costs as valuation while API-key costs remain cash", async () => {
+  it("settles all native token costs as valuation while API-key costs remain cash", () => {
     expect(isSubscriptionValuation("local_session")).toBe(true);
     expect(isSubscriptionValuation("api_key")).toBe(false);
     expect(isSubscriptionValuation(null)).toBe(false);
-    const native = new BudgetLedger({ kind: "finite", maxUsd: 1 });
-    const nativeLease = native.reserve({
-      taskId: "native-task",
-      attemptId: "native-attempt",
-      intent: "implement",
-      harnessId: "codex",
-      cost: routeCostEvidence({
-        billing: "subscription_entitlement",
+    const finite = { kind: "finite", maxUsd: 1 } as const;
+    const unlimited = { kind: "unlimited" } as const;
+    for (const { name, harnessId, budget, amount, estimated, knowledge } of [
+      {
+        name: "native",
+        harnessId: "codex",
+        budget: finite,
+        amount: 0.25,
+        estimated: true,
+        knowledge: "estimated",
+      },
+      {
+        name: "native-exact",
+        harnessId: "claude",
+        budget: unlimited,
+        amount: 0.37,
+        estimated: false,
         knowledge: "exact",
-        source: "native-route",
-        provenance: ["route:local_session"],
-        estimatedUsd: 0,
-      }),
-    });
-    native.settle(
-      nativeLease.lease!.lease_id,
-      attemptUsageCostSettlement(0.25, true, "native-attempt", "codex", "local_session"),
-    );
-    expect(native.spend()).toBe(0);
-    expect(native.valuation()).toBe(0.25);
-    expect(native.estimated()).toBe(false);
-    expect(native.valuationKnowledge()).toBe("estimated");
-    expect(native.terminal()).toBeNull();
-
-    const nativeExact = new BudgetLedger({ kind: "unlimited" });
-    const nativeExactLease = nativeExact.reserve({
-      taskId: "native-exact-task",
-      attemptId: "native-exact-attempt",
-      intent: "implement",
-      harnessId: "claude",
-      cost: routeCostEvidence({
-        billing: "subscription_entitlement",
-        knowledge: "exact",
-        source: "native-route",
-        provenance: ["route:local_session"],
-        estimatedUsd: 0,
-      }),
-    });
-    nativeExact.settle(
-      nativeExactLease.lease!.lease_id,
-      attemptUsageCostSettlement(0.37, false, "native-exact-attempt", "claude", "local_session"),
-    );
-    expect(nativeExact.spend()).toBe(0);
-    expect(nativeExact.valuation()).toBe(0.37);
-    expect(nativeExact.estimated()).toBe(false);
-    expect(nativeExact.valuationKnowledge()).toBe("exact");
-    expect(nativeExact.terminal()).toBeNull();
-
+      },
+    ]) {
+      const native = new BudgetLedger(budget);
+      const attemptId = `${name}-attempt`;
+      const lease = native.reserve({
+        taskId: `${name}-task`,
+        attemptId,
+        intent: "implement",
+        harnessId,
+        cost: routeCostEvidence({
+          billing: "subscription_entitlement",
+          knowledge: "exact",
+          source: "native-route",
+          provenance: ["route:local_session"],
+          estimatedUsd: 0,
+        }),
+      });
+      native.settle(
+        lease.lease!.lease_id,
+        attemptUsageCostSettlement(amount, estimated, attemptId, harnessId, "local_session"),
+      );
+      expect(native.spend()).toBe(0);
+      expect(native.valuation()).toBe(amount);
+      expect(native.estimated()).toBe(false);
+      expect(native.valuationKnowledge()).toBe(knowledge);
+      expect(native.terminal()).toBeNull();
+    }
     const api = new BudgetLedger({ kind: "finite", maxUsd: 1 });
     const apiLease = api.reserve({
       taskId: "api-task",
@@ -249,57 +246,33 @@ describe("BudgetLedger", () => {
     expect(api.terminal()).toBeNull();
   });
 
-  it("settles mixed reviewer routes as separated cash and valuation", async () => {
-    const ledger = new BudgetLedger({ kind: "unlimited" });
-    const lease = ledger.reserve({
-      taskId: "review-task",
-      attemptId: "review-panel",
-      intent: "review",
-      harnessId: "review-panel",
-    });
-    ledger.settle(
-      lease.lease!.lease_id,
-      reviewUsageCostSettlement(0.25, 0.75, { cash: "exact", valuation: "estimated" }, [
-        "review:panel",
-      ]),
-    );
-    expect(ledger.spend()).toBe(0.25);
-    expect(ledger.valuation()).toBe(0.75);
-  });
-
-  it("keeps subscription-only review cash exact and API-only valuation unknown", async () => {
-    const subscription = new BudgetLedger({ kind: "unlimited" });
-    const subscriptionLease = subscription.reserve({
-      taskId: "subscription-review",
-      intent: "review",
-      harnessId: "review-panel",
-    }).lease!;
-    subscription.settle(
-      subscriptionLease.lease_id,
-      reviewUsageCostSettlement(0, 0.75, { cash: "exact", valuation: "estimated" }, [
-        "review:subscription",
-      ]),
-    );
-    expect(subscription.spend()).toBe(0);
-    expect(subscription.estimated()).toBe(false);
-    expect(subscription.valuation()).toBe(0.75);
-    expect(subscription.valuationKnowledge()).toBe("estimated");
-
-    const api = new BudgetLedger({ kind: "unlimited" });
-    const apiLease = api.reserve({
-      taskId: "api-review",
-      intent: "review",
-      harnessId: "review-panel",
-    }).lease!;
-    api.settle(
-      apiLease.lease_id,
-      reviewUsageCostSettlement(0.25, 0, { cash: "exact", valuation: "unknown" }, ["review:api"]),
-    );
-    expect(api.spend()).toBe(0.25);
-    expect(api.estimated()).toBe(false);
-    expect(api.valuation()).toBe(0);
-    expect(api.valuationKnowledge()).toBe("unknown");
-  });
+  it.each([
+    ["review-task", "review:panel", 0.25, 0.75, "estimated", "review-panel"],
+    ["subscription-review", "review:subscription", 0, 0.75, "estimated", undefined],
+    ["api-review", "review:api", 0.25, 0, "unknown", undefined],
+  ] as const)(
+    "accounts separately for cash and valuation on %s",
+    (taskId, source, cash, valuation, knowledge, attemptId) => {
+      const ledger = new BudgetLedger({ kind: "unlimited" });
+      const lease = ledger.reserve({
+        taskId,
+        ...(attemptId ? { attemptId } : {}),
+        intent: "review",
+        harnessId: "review-panel",
+      });
+      ledger.settle(
+        lease.lease!.lease_id,
+        reviewUsageCostSettlement(cash, valuation, { cash: "exact", valuation: knowledge }, [
+          source,
+        ]),
+      );
+      expect(ledger.spend()).toBe(cash);
+      expect(ledger.estimated()).toBe(false);
+      expect(ledger.cashKnowledge()).toBe("exact");
+      expect(ledger.valuation()).toBe(valuation);
+      expect(ledger.valuationKnowledge()).toBe(knowledge);
+    },
+  );
 
   it("fails a finite review closed when a paid route reports no cash usage", () => {
     const ledger = new BudgetLedger({ kind: "finite", maxUsd: 1 });
@@ -574,8 +547,13 @@ describe("BudgetLedger", () => {
     led.recordPrompt(fp);
     led.recordPrompt(fp);
     expect(led.isLoop(fp)).toBe(false);
+    const other = promptFingerprint("Explain the bug");
+    expect(other).not.toBe(fp);
+    led.recordPrompt(other);
+    expect(led.isLoop(fp)).toBe(false);
     led.recordPrompt(fp);
     expect(led.isLoop(fp)).toBe(true);
+    expect(led.isLoop(other)).toBe(false);
   });
 });
 
@@ -611,6 +589,11 @@ describe("router", () => {
     expect(() => selectHarness([cand("other")], routeContext(led, "quality"))).toThrow(
       RoutingPreflightError,
     );
+    for (const mismatch of [{ model: "another-model" }, { effort: "low" }] as const) {
+      expect(() => selectHarness([cand("claude", mismatch)], routeContext(led, "quality"))).toThrow(
+        RoutingPreflightError,
+      );
+    }
   });
 
   it("returns null when nothing is available", () => {
@@ -628,29 +611,12 @@ describe("router", () => {
       routeContext(led, "economy"),
     );
     expect(best?.harnessId).toBe("sub");
-  });
-
-  it("auto spends the route with the larger positive expiring-quota slack", () => {
-    const led = new BudgetLedger();
-    const reset = new Date(Date.now() + 9_000_000).toISOString();
-    for (const [harness_id, used_ratio] of [
-      ["codex", 0.1],
-      ["claude", 0.45],
-    ] as const) {
-      led.observe({
-        harness_id,
-        ts: new Date().toISOString(),
-        quality: "native",
-        kind: "quota_constraint",
-        constraint_id: "five-hour",
-        used_ratio,
-        window_seconds: 18_000,
-        resets_at: reset,
-      });
-    }
-    expect(
-      selectHarness([cand("claude"), cand("codex")], routeContext(led, "auto"))?.harnessId,
-    ).toBe("codex");
+    const unknown = cand("native", { credentialRoute: "vendor_native", incrementalCostUsd: null });
+    const included = cand("sub", {
+      billingKnowledge: "subscription_entitlement",
+      incrementalCostUsd: null,
+    });
+    expect(selectHarness([unknown, included], routeContext(led, "economy"))).toBe(included);
   });
 
   it("routes from durable quota snapshots without crossing credential identities", () => {
@@ -702,12 +668,11 @@ describe("router", () => {
 
     const native = cand("codex", { credentialRoute: "vendor_native" });
     expect(selectHarness([cand("claude"), native], routeContext(led, "auto"))).toBe(native);
-    expect(
-      selectHarness(
-        [cand("claude"), cand("codex", { credentialRoute: "managed_api_key" })],
-        routeContext(led, "auto"),
-      )?.harnessId,
-    ).toBe("claude");
+    const paid = cand("codex", { credentialRoute: "managed_api_key" });
+    expect(selectHarness([cand("claude"), paid], routeContext(led, "auto"))?.harnessId).toBe(
+      "claude",
+    );
+    expect(selectHarness([paid], routeContext(led, "auto"))).toBeNull();
   });
 
   it("keeps a fresh saturated quota route unavailable until its reset", () => {
@@ -949,35 +914,24 @@ describe("router", () => {
   });
 
   it("only the typed rate_limit field trips a cooldown (no regex governance over prose)", () => {
-    const ts = new Date().toISOString();
-    // Error PROSE alone never trips a cooldown here — detection is the adapter's
-    // job and arrives as the typed field; the budget layer just projects it.
-    expect(
-      observationsFromEvent("x", {
-        type: "error",
-        session_id: "s",
-        ts,
-        error: "HTTP 429 Too Many Requests",
-      }),
-    ).toEqual([]);
-    expect(
-      observationsFromEvent("x", {
-        type: "error",
-        session_id: "s",
-        ts,
-        error: "received 429 items",
-      }),
-    ).toEqual([]);
-    // The typed field drives the observation; a retry_delay_ms becomes the cooldown.
-    const [obs] = observationsFromEvent("x", {
-      type: "error",
-      session_id: "s",
-      ts,
-      error: "rate limited",
-      rate_limit: { resets_at: null, retry_delay_ms: 1000 },
-    });
-    expect(obs?.kind).toBe("rate_limited");
-    expect(obs?.cooldown_until).toBeTruthy();
+    const now = Date.parse("2026-11-01T00:00:00Z");
+    const input = { type: "error" as const, session_id: "s", ts: new Date(now).toISOString() };
+    for (const error of ["HTTP 429 Too Many Requests", "received 429 items", "rate limited"]) {
+      expect(observationsFromEvent("x", { ...input, error })).toEqual([]);
+    }
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const observations = observationsFromEvent("x", {
+        ...input,
+        error: "rate limited",
+        rate_limit: { resets_at: null, retry_delay_ms: 1000 },
+      });
+      expect(observations).toMatchObject([
+        { kind: "rate_limited", cooldown_until: "2026-11-01T00:00:01.000Z" },
+      ]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("projects a reported zero as spend and an absent amount as nothing (#171)", () => {
@@ -1078,10 +1032,9 @@ describe("wave guard (estimate holds)", () => {
 });
 
 describe("quota observation", () => {
-  it("keeps every quota window and computes the binding minimum pacing slack", async () => {
-    const { observationsFromEvent } = await import("./observe.js");
-    const { BudgetLedger } = await import("./ledger.js");
-    const ts = new Date().toISOString();
+  it("keeps every quota window and computes the binding minimum pacing slack", () => {
+    const now = Date.parse("2026-11-01T00:00:00Z");
+    const ts = new Date(now).toISOString();
     const obs = observationsFromEvent("codex", {
       type: "usage",
       session_id: "s",
@@ -1097,7 +1050,7 @@ describe("quota observation", () => {
             label: "5 hour",
             used_ratio: 0.4,
             window_seconds: 18_000,
-            resets_at: new Date(Date.now() + 9_000_000).toISOString(),
+            resets_at: new Date(now + 9_000_000).toISOString(),
             cooldown_until: null,
           },
           {
@@ -1105,26 +1058,28 @@ describe("quota observation", () => {
             label: "weekly",
             used_ratio: 0.2,
             window_seconds: 604_800,
-            resets_at: new Date(Date.now() + 453_600_000).toISOString(),
+            resets_at: new Date(now + 453_600_000).toISOString(),
             cooldown_until: null,
           },
         ],
       },
     } as never);
-    expect(obs).toHaveLength(2);
-    expect(obs[0]).toMatchObject({ kind: "quota_constraint", constraint_id: "five-hour" });
-    const ledger = new BudgetLedger();
-    for (const item of obs) ledger.observe(item);
-    expect(ledger.bindingPaceSlack("codex")).toBeCloseTo(0.05, 2);
-    expect(ledger.bindingPaceSlack("claude")).toBeNull();
+    expect(obs).toMatchObject([
+      { kind: "quota_constraint", constraint_id: "five-hour" },
+      { kind: "quota_constraint", constraint_id: "weekly" },
+    ]);
+    for (const order of [obs, obs.toReversed()]) {
+      const ledger = new BudgetLedger();
+      for (const item of order) ledger.observe(item);
+      expect(ledger.bindingPaceSlack("codex", undefined, undefined, now)).toBeCloseTo(0.05, 2);
+      expect(ledger.bindingPaceSlack("claude", undefined, undefined, now)).toBeNull();
+    }
   });
 });
 
 describe("routing telemetry", () => {
-  it("keeps EMA metrics as telemetry; economy consumes explicit incremental cost only", async () => {
+  it("uses explicitly supplied incremental costs from the recorded averages in economy mode", async () => {
     const { recordHarnessMetric, loadHarnessMetrics } = await import("./metrics.js");
-    const { selectHarness } = await import("./router.js");
-    const { BudgetLedger } = await import("./ledger.js");
     const { mkdtempSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
@@ -1144,39 +1099,17 @@ describe("routing telemetry", () => {
         incrementalCostUsd: metrics[id]!.avg_cost_usd ?? undefined,
       });
       const ledger = new BudgetLedger();
-      const cheap = selectHarness([mk("codex"), mk("claude")], routeContext(ledger, "economy"));
-      expect(cheap?.harnessId).toBe("codex");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("last_auth_mode is route evidence: persists, updates without a perf sample, ignores unknown values", async () => {
-    const { recordHarnessMetric, loadHarnessMetrics } = await import("./metrics.js");
-    const { mkdtempSync, rmSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const dir = mkdtempSync(join(tmpdir(), "claudexor-metrics-auth-"));
-    try {
-      recordHarnessMetric(dir, "codex", {
-        costUsd: 0.02,
-        durationMs: 30_000,
-        authMode: "local_session",
-      });
-      let m = loadHarnessMetrics(dir);
-      expect(m["codex"]!.last_auth_mode).toBe("local_session");
-      expect(m["codex"]!.samples).toBe(1);
-      // Auth-only record (errored attempt disclosing its route): route updates,
-      // sample count does NOT — a fast-failing harness earns no latency average.
-      recordHarnessMetric(dir, "codex", { authMode: "api_key" });
-      m = loadHarnessMetrics(dir);
-      expect(m["codex"]!.last_auth_mode).toBe("api_key");
-      expect(m["codex"]!.samples).toBe(1);
-      // Absent/unknown auth keeps the last disclosed route.
-      recordHarnessMetric(dir, "codex", { costUsd: 0.01, durationMs: 10_000 });
-      m = loadHarnessMetrics(dir);
-      expect(m["codex"]!.last_auth_mode).toBe("api_key");
-      expect(m["codex"]!.samples).toBe(2);
+      const codex = mk("codex");
+      const claude = mk("claude");
+      const context = routeContext(ledger, "economy");
+      expect(selectHarness([codex, claude], context)?.harnessId).toBe("codex");
+      expect(selectHarness([claude, codex], context)?.harnessId).toBe("codex");
+      expect(
+        selectHarness(
+          [codex, claude].map((c) => ({ ...c, incrementalCostUsd: null })),
+          context,
+        )?.harnessId,
+      ).toBe("claude");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1283,7 +1216,10 @@ describe("routing telemetry", () => {
       });
       expect(r.reason).toBe("all_incremental_cash_unknown");
       expect(r.order).toEqual(["codex", "claude"]);
-      expect(r.entries.every((e) => e.billing_knowledge === "unknown")).toBe(true);
+      expect(r.entries).toMatchObject([
+        { harness_id: "codex", billing_knowledge: "unknown" },
+        { harness_id: "claude", billing_knowledge: "unknown" },
+      ]);
 
       // A verified native route flips the decisive reason to entitlement-first.
       const r2 = explainRanking(
@@ -1374,10 +1310,12 @@ describe("routing telemetry", () => {
           resets_at: reset,
         });
       }
-      const r = explainRanking([cand("claude"), cand("codex")], routeContext(led, "auto"));
+      const pool = [cand("claude"), cand("codex")];
+      const context = routeContext(led, "auto");
+      const r = explainRanking(pool, context);
       expect(r.reason).toBe("expiring_quota_slack");
-      // codex has the larger positive slack -> it leads.
       expect(r.order).toEqual(["codex", "claude"]);
+      expect(selectHarness(pool, context)?.harnessId).toBe("codex");
     });
 
     it("falls to quality_tier when no quota slack exists but declared tiers separate the pool", () => {
@@ -1401,41 +1339,8 @@ describe("routing telemetry", () => {
       expect(r.order).toEqual(["alpha", "beta"]);
     });
 
-    // Round-4 #3 (third recurrence): non-null but EQUAL slacks. The comparator
-    // subtracts equal effective values -> order 0 -> it neither reorders the pool
-    // NOR falls through to tiers, so the honest reason is declared_order even
-    // though the declared tiers (claude 0, codex 1) would differ. The old
-    // `slackDecided = some(non-null)` heuristic falsely claimed expiring_quota_slack.
-    it("reports declared_order for EQUAL non-null slacks (does not fall through to tiers)", () => {
-      const led = new BudgetLedger();
-      const reset = new Date(Date.now() + 9_000_000).toISOString();
-      // Identical used_ratio + window + reset for both -> identical binding pace
-      // slack, so the slack axis is in force yet separates nothing.
-      for (const harness_id of ["codex", "claude"] as const) {
-        led.observe({
-          harness_id,
-          ts: new Date().toISOString(),
-          quality: "native",
-          kind: "quota_constraint",
-          constraint_id: "five-hour",
-          used_ratio: 0.3,
-          window_seconds: 18_000,
-          resets_at: reset,
-        });
-      }
-      const r = explainRanking([cand("claude"), cand("codex")], routeContext(led, "auto"));
-      expect(r.reason).toBe("declared_order");
-      // Equal slacks: the stable sort preserves the declared input order.
-      expect(r.order).toEqual(["claude", "codex"]);
-    });
-
-    // The above used to be a coin flip on a busy machine: the ranking pass read
-    // Date.now() once per candidate, so a millisecond crossing between the two
-    // reads made two IDENTICAL quota states differ by ~5.6e-11 of pace slack,
-    // the comparator returned a non-zero order, and the rationale claimed
-    // expiring_quota_slack. This pins the clock to advance on EVERY read, which
-    // turns that race into a certainty; the pass must still see equal slacks
-    // because it evaluates them at one instant.
+    // Advance on every clock read. One ranking pass must see a single instant,
+    // even for the explanation of two equal quota windows.
     it("holds declared_order when the clock ticks between reads (one pinned instant per pass)", () => {
       const led = new BudgetLedger();
       const base = Date.now();
@@ -1455,31 +1360,49 @@ describe("routing telemetry", () => {
       let tick = 0;
       const clock = vi.spyOn(Date, "now").mockImplementation(() => base + tick++);
       try {
-        const r = explainRanking([cand("claude"), cand("codex")], routeContext(led, "auto"));
-        expect(r.reason).toBe("declared_order");
-        expect(r.order).toEqual(["claude", "codex"]);
-        // One pinned instant for the whole pass: the sort and the reason walk
-        // may not each pin their own, or they could explain different orders.
-        expect(tick).toBe(1);
+        for (const order of [
+          ["claude", "codex"],
+          ["codex", "claude"],
+        ]) {
+          const before = tick;
+          const r = explainRanking(
+            order.map((id) => cand(id)),
+            routeContext(led, "auto"),
+          );
+          const reads = tick - before;
+          expect(r.reason).toBe("declared_order");
+          expect(r.order).toEqual(order);
+          expect(reads).toBe(1);
+        }
       } finally {
         clock.mockRestore();
       }
     });
   });
 
-  it("quota cooldown integration: an observed rate-limit removes the harness from selection until reset", async () => {
-    const { BudgetLedger } = await import("./ledger.js");
-    const { selectHarness } = await import("./router.js");
+  it("excludes the cheaper route only until its observed cooldown expires", () => {
+    const now = Date.parse("2026-11-01T00:00:00Z");
     const ledger = new BudgetLedger();
+    const pool = [
+      cand("codex", { incrementalCostUsd: 0.1 }),
+      cand("claude", { incrementalCostUsd: 1 }),
+    ];
+    const pick = (at: number) =>
+      selectHarness(pool, { ...routeContext(ledger, "economy"), now: at })?.harnessId;
+    expect(pick(now)).toBe("codex");
     ledger.observe({
       harness_id: "codex",
-      ts: new Date().toISOString(),
+      ts: new Date(now).toISOString(),
       quality: "observed",
       kind: "rate_limited",
-      cooldown_until: new Date(Date.now() + 60_000).toISOString(),
+      cooldown_until: new Date(now + 60000).toISOString(),
     });
-    const pick = selectHarness([cand("codex"), cand("claude")], routeContext(ledger, "economy"));
-    expect(pick?.harnessId).toBe("claude");
+    expect(
+      selectHarness([cand("codex"), cand("claude")], { ...routeContext(ledger, "economy"), now })
+        ?.harnessId,
+    ).toBe("claude");
+    expect(pick(now + 59999)).toBe("claude");
+    expect(pick(now + 60000)).toBe("codex");
   });
 });
 

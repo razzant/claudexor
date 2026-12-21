@@ -60,10 +60,11 @@ describe("shared account evidence composition", () => {
         },
       ],
     };
+    const before = structuredClone(quota);
     expect(
       composeCredentialProfileEvidence(status, { ...evidence([negative]), quota }).verification,
     ).toBe("passed");
-    expect(quota.absences).toHaveLength(1);
+    expect(quota).toEqual(before);
     expect(
       composeCredentialProfileEvidence(status, {
         ...evidence([negative]),

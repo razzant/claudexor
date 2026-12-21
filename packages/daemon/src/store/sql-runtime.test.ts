@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { DurableJournal } from "./test-support/fixtures/legacy/journal/index.js";
 import { describe, expect, it, vi } from "vitest";
 import { DaemonLocalClient } from "../daemon-local-client.js";
 import { DaemonServer, type RunnerFn } from "../server.js";
@@ -80,12 +79,6 @@ describe("SQL daemon composition through the existing RPC boundary", () => {
       observed.push(params);
       return { summary: "done", lifecycle: "succeeded" };
     });
-    vi.spyOn(DurableJournal.prototype, "append").mockImplementation(() => {
-      throw new Error("legacy write in SQL graph");
-    });
-    vi.spyOn(DurableJournal.prototype, "appendBatch").mockImplementation(() => {
-      throw new Error("legacy batch in SQL graph");
-    });
     const projectRoot = join(f.root, "project");
     mkdirSync(projectRoot);
     const project = f.graph.projects.register({
@@ -126,49 +119,79 @@ describe("SQL daemon composition through the existing RPC boundary", () => {
     expect("all" in f.graph.commands).toBe(false);
   });
 
-  it("routes turns, deliveries and interactions by current generation without a partition-store scan", async () => {
-    const f = await fixture();
-    const thread = f.graph.threads.createThread({ title: "SQL", workspace: "in_place" });
-    const turn = f.graph.threads.createTurn(thread.id, "full prompt", {
-      idempotency: { key: "turn", client: "fixture", request: { prompt: "full prompt" } },
-    });
-    const delivery = f.graph.threads.beginDelivery(
-      { threadId: thread.id },
-      {
-        key: "delivery",
-        client: "fixture",
-        operation: "apply",
-        request: { turnId: turn.id },
-      },
-    );
-    f.graph.threads.completeDelivery(delivery.id, { applied: true });
-    expect(f.graph.commands.findById(delivery.id)?.get(delivery.id)?.state).toBe("succeeded");
-    const runId = "run-interaction";
-    const waiting = f.graph.interactions.register(
-      {
-        runId,
-        taskId: "task",
-        attemptId: "a01",
-        harnessId: "fake",
-        request: {
-          interaction_id: "question",
-          source_tool: "ask",
-          delivery: "blocking",
-          questions: [
-            { id: "q", question: "Continue?", header: null, multi_select: false, options: [] },
-          ],
+  it.each(["global", "project"] as const)(
+    "routes %s turns, deliveries and interactions without a partition-store scan",
+    async (scope) => {
+      const f = await fixture();
+      function register(name: string) {
+        const root = join(f.root, name);
+        mkdirSync(root);
+        return f.graph.projects.register({ root, clientId: "fixture", idempotencyKey: name })
+          .project;
+      }
+      register("neighbor");
+      const project = register("selected");
+      const pid = scope === "global" ? f.global.pid : f.graph.projects.partition(project.id)!.pid;
+      const thread = f.graph.threads.createThread({
+        title: "SQL",
+        workspace: "in_place",
+        ...(scope === "project" ? { repoRoot: project.root } : {}),
+      });
+      const list = vi.spyOn(f.graph.projects, "list");
+      const threads = vi.spyOn(f.graph.threads, "threadStore");
+      const commands = vi.spyOn(f.graph.commands, "commandStore");
+      const turn = f.graph.threads.createTurn(thread.id, "full prompt", {
+        idempotency: { key: "turn", client: "fixture", request: { prompt: "full prompt" } },
+      });
+      const delivery = f.graph.threads.beginDelivery(
+        { threadId: thread.id },
+        {
+          key: "delivery",
+          client: "fixture",
+          operation: "apply",
+          request: { turnId: turn.id },
         },
-        requestedAt: new Date().toISOString(),
-        timeoutAt: null,
-      },
-      { threadId: thread.id },
-    );
-    expect(f.graph.interactions.pendingForRun(runId)).toHaveLength(1);
-    f.graph.interactions.dropForRun(runId);
-    await expect(waiting).resolves.toEqual({ kind: "released", reason: "run_terminal" });
-    expect(f.graph.interactions.pendingForRun(runId)).toEqual([]);
-    expect(f.graph.threads.turnsFor(thread.id)[0]?.prompt).toBe("full prompt");
-  });
+      );
+      f.graph.threads.completeDelivery(delivery.id, { applied: true });
+      expect(f.graph.commands.findById(delivery.id)?.get(delivery.id)?.state).toBe("succeeded");
+      const runId = "run-interaction";
+      const waiting = f.graph.interactions.register(
+        {
+          runId,
+          taskId: "task",
+          attemptId: "a01",
+          harnessId: "fake",
+          request: {
+            interaction_id: "question",
+            source_tool: "ask",
+            delivery: "blocking",
+            questions: [
+              { id: "q", question: "Continue?", header: null, multi_select: false, options: [] },
+            ],
+          },
+          requestedAt: new Date().toISOString(),
+          timeoutAt: null,
+        },
+        { threadId: thread.id },
+      );
+      expect(f.graph.interactions.pendingForRun(runId)).toHaveLength(1);
+      expect(f.store.prepare("SELECT pid FROM turn WHERE id=?").get(turn.id)).toEqual({ pid });
+      expect(f.store.prepare("SELECT pid FROM command WHERE id=?").get(delivery.id)).toEqual({
+        pid,
+      });
+      expect(f.store.prepare("SELECT pid FROM interaction WHERE run_id=?").all(runId)).toEqual([
+        { pid },
+      ]);
+      f.graph.interactions.dropForRun(runId);
+      await expect(waiting).resolves.toEqual({ kind: "released", reason: "run_terminal" });
+      expect(f.graph.interactions.pendingForRun(runId)).toEqual([]);
+      expect(f.graph.threads.turnsFor(thread.id)[0]?.prompt).toBe("full prompt");
+      expect(list).not.toHaveBeenCalled();
+      for (const routes of [threads.mock.calls, commands.mock.calls]) {
+        expect(new Set(routes.map(([generation]) => generation.pid))).toEqual(new Set([pid]));
+      }
+    },
+  );
 
   it("persists each question's delivery and reads a historical row as blocking (#628)", async () => {
     const f = await fixture();

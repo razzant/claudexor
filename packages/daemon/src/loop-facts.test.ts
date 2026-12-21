@@ -88,7 +88,8 @@ describe("delayed loop windows (#707)", () => {
   });
 
   it("counts a long delay sample or a late close, never a missing histogram", () => {
-    const at = LOOP_STALL_THRESHOLD_MS;
+    const at = 1_000;
+    expect(LOOP_STALL_THRESHOLD_MS).toBe(at);
     expect(isDelayedLoopWindow(facts(10_000, at), 10_000)).toBe(true);
     expect(isDelayedLoopWindow(facts(10_000 + at, null), 10_000)).toBe(true);
     expect(isDelayedLoopWindow(facts(10_000 + at - 1, at - 1), 10_000)).toBe(false);

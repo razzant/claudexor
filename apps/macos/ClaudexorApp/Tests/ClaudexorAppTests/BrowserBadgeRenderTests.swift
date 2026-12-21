@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import SwiftUI
 import Testing
-import Vision
 import ClaudexorKit
 @testable import ClaudexorApp
 
@@ -20,14 +19,6 @@ struct BrowserBadgeRenderTests {
         "codexBrowserCancelled", "codexBrowserStillStarting", "codexBrowserNotObserved",
         "codexBrowserMixed", "codexBrowserUnavailable",
     ]
-
-    private static func ocr(_ image: CGImage) throws -> String {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = false
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-    }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CX_BROWSER_BADGE_RENDER_OUT"] != nil))
     func browserBadgeRendersWithoutAWindow() throws {
@@ -68,7 +59,10 @@ struct BrowserBadgeRenderTests {
                 let cgImage = try #require(image)
                 let png = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
                 try png.write(to: out.appendingPathComponent("\(name)-\(appearanceName).png"))
-                entry["ocr-\(appearanceName)"] = try Self.ocr(cgImage)
+                let text = try WebAccessFactsRenderTests.ocr(cgImage)
+                entry["ocr-\(appearanceName)"] = text
+                #expect(text.contains(badge.text), "\(name) \(appearanceName): \(text)")
+                #expect(!application.isActive)
             }
             record[name] = entry
         }

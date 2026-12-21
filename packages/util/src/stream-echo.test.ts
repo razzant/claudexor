@@ -103,6 +103,9 @@ describe("StreamEcho: which complete message exactly repeats streamed text", () 
     echo.reset();
     expect(echo.complete("Hello", { buffered: false, final: false })).toBeNull();
     expect(echo.fragment("a")).toBe(false);
+    echo.complete("Again", { buffered: true, final: false });
+    echo.reset();
+    expect(echo.complete("Again", { buffered: false, final: true })).toBeNull();
   });
 
   it("reports whether a fragment continues the open run", () => {

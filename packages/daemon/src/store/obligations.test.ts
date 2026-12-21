@@ -110,70 +110,23 @@ describeStore("effect obligations (SYNTHESIS_R5 §4.6, R5_AMENDMENTS A2)", () =>
       state: "pending",
       materialized_g: null,
     });
-    // Materialize both: the generation is the last registration, or a fresh mark for an empty set.
+    // This tick precedes the last registration, even if the ACK arrives after materialization.
+    const stale = pass(store);
+    const last = obligations.registerEffect("terminal_files", "partial", finalDir);
     const gPartial = obligations.materialize("terminal_files", "partial");
+    expect(gPartial).toBe(last);
     const gEmpty = obligations.materialize("terminal_files", "empty");
     expect(stateOf(store, "terminal_files", "partial")).toEqual({
       state: "materialized",
       materialized_g: gPartial,
     });
     expect(gEmpty).toBeGreaterThan(gPartial);
+    expect((await stale).g).toBeLessThan(last);
     expect(openCount(store)).toBe(2);
     const report = await pass(store);
     expect(report.g).toBeGreaterThanOrEqual(gEmpty);
     expect(openCount(store)).toBe(0);
     expect(store.facts().flusher.pending_registrations).toBe(0);
-  });
-
-  it("T-OBL-2: a failed file step keeps the row pending; the retry materializes it without a restart", async () => {
-    const store = await openStore();
-    const obligations = new Obligations(store);
-    store.transaction(() => obligations.create("terminal_files", "run-2", 1, { facts: "f" }));
-    const finalDir = join(root, "run-2", "final");
-    const materializeFiles = (fail: boolean) => {
-      writeExternalFile(store, {
-        dir: finalDir,
-        name: "run_facts.yaml",
-        bytes: Buffer.from("facts"),
-        purpose: "terminal_receipt",
-      });
-      obligations.registerEffect("terminal_files", "run-2", finalDir);
-      if (fail) throw new Error("EIO: telemetry");
-      writeExternalFile(store, {
-        dir: finalDir,
-        name: "telemetry.yaml",
-        bytes: Buffer.from("t"),
-        purpose: "terminal_receipt",
-      });
-      obligations.registerEffect("terminal_files", "run-2", finalDir);
-      obligations.materialize("terminal_files", "run-2");
-    };
-    expect(() => materializeFiles(true)).toThrow(/EIO/);
-    await pass(store);
-    expect(stateOf(store, "terminal_files", "run-2")?.state).toBe("pending");
-    expect(openCount(store)).toBe(1);
-    materializeFiles(false);
-    expect(stateOf(store, "terminal_files", "run-2")?.state).toBe("materialized");
-    await pass(store);
-    expect(openCount(store)).toBe(0);
-  });
-
-  it("materializes inside an open transaction when the owner is in one", async () => {
-    const store = await openStore();
-    const obligations = new Obligations(store);
-    store.transaction(() =>
-      obligations.create("publish_blob", "upl-1", 0, { sha: "a".repeat(64) }),
-    );
-    const generation = obligations.registerEffect("publish_blob", "upl-1", root);
-    runMutation(store, (tx) => {
-      tx.prepare(
-        "INSERT INTO upload(id, state, received_bytes, body) VALUES('upl-1','published',1,x'00')",
-      ).run();
-      obligations.materializeInTx(tx, "publish_blob", "upl-1", generation);
-    });
-    expect(stateOf(store, "publish_blob", "upl-1")?.state).toBe("materialized");
-    await pass(store);
-    expect(openCount(store)).toBe(0);
   });
 
   it.each([false, true])(
@@ -188,8 +141,13 @@ describeStore("effect obligations (SYNTHESIS_R5 §4.6, R5_AMENDMENTS A2)", () =>
         // The obligation is the ONLY owner of the digest.
         obligations.create("publish_blob", "upl-sole", 0, { sha: ref.sha256, resource_id: "res" });
       });
-      obligations.registerEffect("publish_blob", "upl-sole", store.paths.blobs);
+      const registered = obligations.registerEffect("publish_blob", "upl-sole", store.paths.blobs);
       const gMaterialized = obligations.materialize("publish_blob", "upl-sole");
+      expect(gMaterialized).toBe(registered);
+      expect(stateOf(store, "publish_blob", "upl-sole")).toEqual({
+        state: "materialized",
+        materialized_g: registered,
+      });
       // The GC waits on the pass that will also clear the obligation.
       const collector = separateHelper ? new BlobFiles(store) : blobs;
       const collecting = collector.gc(ref.sha256);
@@ -343,15 +301,19 @@ describeStore("effect obligations (SYNTHESIS_R5 §4.6, R5_AMENDMENTS A2)", () =>
     await pass(store);
     expect(openCount(store)).toBe(1);
     expect(store.owners.generationOf(`blob:${"d".repeat(64)}`)).toBeUndefined();
-    runMutation(store, (tx) => {
+    const committed = runMutation(store, (tx) => {
       tx.prepare("UPDATE upload SET state='published' WHERE id='upl-rollback'").run();
       tx.changes.uploadChanged("upl-rollback");
-      obligations.materializeInTx(tx, "publish_blob", "upl-rollback", generation);
+      return obligations.materializeInTx(tx, "publish_blob", "upl-rollback", generation);
     });
+    expect(committed).toBe(generation);
     expect(store.prepare("SELECT state FROM upload WHERE id='upl-rollback'").get()).toEqual({
       state: "published",
     });
-    expect(stateOf(store, "publish_blob", "upl-rollback")?.state).toBe("materialized");
+    expect(stateOf(store, "publish_blob", "upl-rollback")).toEqual({
+      state: "materialized",
+      materialized_g: generation,
+    });
     await pass(store);
     expect(openCount(store)).toBe(0);
   });

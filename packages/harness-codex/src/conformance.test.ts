@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  acceptedTryOutput,
+  AnswerAssembly,
   streamExpectationViolations,
   validateTypedStream,
   type FixtureStreamExpectations,
@@ -10,11 +12,7 @@ import {
   type spawnProcess,
 } from "@claudexor/core";
 import { HarnessRunSpec, type HarnessEvent, type InteractionRequest } from "@claudexor/schema";
-import {
-  CodexAppServerController,
-  codexAppServerEvents,
-  runCodexAppServer,
-} from "./app-server-run.js";
+import { CodexAppServerController, runCodexAppServer } from "./app-server-run.js";
 import { parseCodexEvent, type CodexParseState } from "./parse.js";
 import { parse as parseYaml } from "yaml";
 
@@ -60,51 +58,49 @@ function parseLines(raw: string): {
 }
 
 describe("codex adapter conformance fixtures", () => {
-  it("maps recorded app-server retry notices to schema-valid nonterminal activity", () => {
-    const events = readFileSync(join(FIXTURES, "app-server/retry-status-0.156.1.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .flatMap((line) => codexAppServerEvents(JSON.parse(line), "ses-fixture", {}) ?? []);
-    expect(events).toHaveLength(2);
-    expect(
-      events.every((event) => event.type === "status" && event.status?.kind === "api_retry"),
-    ).toBe(true);
-    const stats = validateTypedStream(events);
-    expect(stats.errors).toBe(0);
-    expect(stats.completed).toBe(0);
-  });
-
-  it("maps the recorded 0.156.1 app-server stream with lifecycle parity", () => {
+  it("maps the recorded 0.156.1 app-server stream with lifecycle parity", async () => {
     const name = "app-server/recorded-run-0.156.1.jsonl";
-    const state: CodexParseState = { startedEmitted: true };
-    const events: HarnessEvent[] = [
-      {
-        type: "started",
+    const lines = readFileSync(join(FIXTURES, name), "utf8").split("\n").filter(Boolean);
+    // This capture contains notifications only. Supply replies to the adapter's own RPCs.
+    const reply = (id: number, result: unknown) => JSON.stringify({ id, result });
+    const { spawn } = appServerReplay([
+      reply(1, {}),
+      reply(2, { thread: { id: "thread-fixture" } }),
+      reply(3, { turn: { id: "turn-fixture" } }),
+      ...lines,
+      reply(4, { thread: { status: { type: "idle" } } }),
+      reply(5, { goal: null }),
+      reply(6, { data: [] }),
+    ]);
+    const events: HarnessEvent[] = [];
+    for await (const event of runCodexAppServer({
+      bin: "codex",
+      args: [],
+      env: {},
+      spawn,
+      pollIntervalMs: 0,
+      spec: HarnessRunSpec.parse({
         session_id: "ses-fixture",
-        ts: "2026-09-25T00:00:00.000Z",
-        payload: { native_session_id: "thread-fixture", native_turn_id: "turn-fixture" },
-      },
-    ];
-    for (const line of readFileSync(join(FIXTURES, name), "utf8").split("\n").filter(Boolean)) {
-      const notification = JSON.parse(line) as Record<string, unknown>;
-      const mapped = codexAppServerEvents(notification, "ses-fixture", state);
-      if (mapped) events.push(...mapped);
-      if (notification["method"] === "turn/completed") {
-        const final = parseCodexEvent({ type: "turn.completed", usage: {} }, "ses-fixture", state);
-        if (final) events.push(...final.filter((event) => event.type !== "usage"));
-        events.push({
-          type: "completed",
-          session_id: "ses-fixture",
-          ts: "2026-09-25T00:00:00.000Z",
-        });
-      }
-    }
-
+        intent: "explain",
+        cwd: process.cwd(),
+        access: "readonly",
+        prompt: "Run `printf fixture-ok` in the shell, then reply with exactly: fixture complete",
+      }),
+    }))
+      events.push(event);
+    expect(events[0]).toMatchObject({
+      type: "started",
+      payload: { native_session_id: "thread-fixture", native_turn_id: "turn-fixture" },
+    });
+    expect(events.at(-1)?.type).toBe("completed");
+    expect(events.find((event) => event.final)?.text).toBe("fixture complete");
     const expectations = manifest.fixtures[name]?.expectations;
     expect(expectations).toBeTruthy();
     expect(streamExpectationViolations(events, expectations!)).toEqual([]);
     const stats = validateTypedStream(events);
     expect(stats.started).toBe(1);
+    expect(stats.completed).toBe(1);
+    expect(stats.errors).toBe(0);
     expect(stats.toolCalls).toBe(1);
     expect(stats.toolResults).toBe(1);
     expect(stats.statuslessToolResults).toBe(0);
@@ -133,15 +129,14 @@ describe("codex adapter conformance fixtures", () => {
         expect(stats.errorToolResults).toBeGreaterThan(0); // synthetic fixture exercises the failure path
       }
       if (name.startsWith("session-resume")) {
-        // v0.9 contract: the native session id is surfaced for thread resume,
-        // and a 429 becomes the TYPED rate_limit signal (never prose-matched).
+        // The native session id is surfaced for resume. This fixture's 429 is
+        // only a sentence: preserve the error, not a vendor quota refusal.
         const started = events.find((e) => (e as { type?: string }).type === "started") as
           { payload?: Record<string, unknown> } | undefined;
         expect(started?.payload?.["native_session_id"]).toBeTruthy();
-        const limited = events.find(
-          (e) => (e as { rate_limit?: unknown }).rate_limit !== undefined,
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: "error", error: expect.stringContaining("429") }),
         );
-        expect(limited).toBeTruthy();
       }
       if (name.startsWith("recorded-plan-progress")) {
         const planSnapshots = events.filter(
@@ -242,6 +237,100 @@ function appServerReplay(lines: string[]): {
   return { spawn, writes };
 }
 
+describe("Codex exact-mode answer ownership fixture (CX68-01)", () => {
+  it.each([true, false])("accepts only the latest turn's answer (present: %s)", async (present) => {
+    const name = "app-server/synthetic-persistent-turn-finality-0.177.1.jsonl";
+    const lines = readFileSync(join(FIXTURES, name), "utf8").trim().split("\n");
+    const { spawn, writes } = appServerReplay(
+      lines.filter((line) => present || JSON.parse(line).params?.item?.id !== "current"),
+    );
+    const own: Array<string | null> = [];
+    const events: HarnessEvent[] = [];
+    for await (const event of runCodexAppServer({
+      bin: "codex",
+      args: [],
+      env: {},
+      managedSubscription: true,
+      effort: "persistent",
+      spawn,
+      pollIntervalMs: 0,
+      ownTurn: (id) => void own.push(id),
+      spec: HarnessRunSpec.parse({
+        session_id: "ses-persistent",
+        intent: "explain",
+        prompt: "Fixture prompt",
+        cwd: process.cwd(),
+        access: "readonly",
+        model_hint: "fixture-model",
+        reasoning_mode: "persistent",
+        resume_session_id: "thread-persistent",
+        output_schema: { type: "object" },
+      }),
+    }))
+      events.push(event);
+
+    expect(writes.map(({ method }) => method)).toEqual([
+      "initialize",
+      "initialized",
+      "model/list",
+      "thread/resume",
+      "turn/start",
+      "thread/read",
+      "thread/goal/get",
+      "thread/backgroundTerminals/list",
+    ]);
+    expect(own).toEqual(["turn-1", "turn-2"]);
+    expect(events[0]).toMatchObject({
+      type: "started",
+      payload: { native_turn_id: "turn-1" },
+      effort_resolution: { submitted: "persistent", observed: null },
+    });
+    expect(events.at(-1)).toMatchObject({
+      type: "completed",
+      payload: { native_session_id: "thread-persistent", native_turn_id: "turn-2" },
+    });
+    const stats = validateTypedStream(events);
+    expect(stats.started).toBe(1);
+    expect(stats.completed).toBe(1);
+    expect(stats.toolCalls).toBe(1);
+    expect(stats.toolResults).toBe(1);
+    expect(stats.statuslessToolResults).toBe(0);
+    expect(stats.usageEvents).toBe(1);
+    expect(events.flatMap((event) => (event.native_wait ? [event.native_wait] : []))).toEqual(
+      ["started", "completed"].map((phase) => ({
+        kind: "sleep",
+        item_id: "turn-2/wait-2",
+        duration_ms: 1_000,
+        phase,
+      })),
+    );
+    expect(events.some((event) => event.text === "First turn progress.")).toBe(true);
+    expect(events.some((event) => event.payload?.["delivery"] === "async")).toBe(true);
+    expect(events.some((event) => event.text === "Earlier turn answer.")).toBe(false);
+    const answer = new AnswerAssembly();
+    for (const event of events) answer.observe(event);
+    if (present) {
+      expect(streamExpectationViolations(events, manifest.fixtures[name]!.expectations!)).toEqual(
+        [],
+      );
+      expect(stats.errors).toBe(0);
+      expect(answer.text()).toBe("Second turn answer.");
+      expect(JSON.parse(answer.machineText())).toEqual({
+        work_report: { state: "completed", required_inputs: [] },
+        output: "Second turn answer.",
+      });
+    } else {
+      expect(answer.hasFinal()).toBe(false);
+      expect(stats.errors).toBe(1);
+      expect(events.at(-1)?.payload?.["native_failure_unproven"]).toBe(true);
+      expect(events.find((event) => event.type === "error")?.error).toContain(
+        "without an attributable answer",
+      );
+      expect(acceptedTryOutput(answer, true)).toBe("");
+    }
+  });
+});
+
 describe("codex live-message fixture (turn/steer)", () => {
   it("replays the recorded 0.156.1 steer stream through the run: accepted, then the echo delivers", async () => {
     const name = "app-server/recorded-steer-0.156.1.jsonl";
@@ -307,8 +396,22 @@ describe("codex live-message fixture (turn/steer)", () => {
         native_context_window: { requested_tokens: null, observed_tokens: 258_400 },
       }),
     ]);
+    const frames = lines.filter((line) => JSON.parse(line).method === "account/rateLimits/updated");
+    expect(frames).toHaveLength(4);
     const quotaEvents = events.filter((event) => event.quota);
     expect(quotaEvents).toHaveLength(4);
+    // These sanitized zero and epoch values describe the recording, not live headroom.
+    for (const event of quotaEvents) {
+      expect(event.quota?.constraints).toMatchObject([
+        {
+          id: "codex:primary",
+          used_ratio: 0,
+          window_seconds: null,
+          resets_at: "1970-01-01T00:00:00.000Z",
+        },
+      ]);
+      expect(event.payload).toEqual({ codex_credits_depleted: true });
+    }
     expect(quotaEvents.every((event) => event.quota?.source === "codex_app_server_event")).toBe(
       true,
     );

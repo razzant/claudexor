@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import type { CliRunLoopOptions, runCliHarness } from "@claudexor/core";
+import { composeSpawnEnv, type CliRunLoopOptions, type runCliHarness } from "@claudexor/core";
 import { createClaudeAdapter } from "./index.js";
 
 const nativeReady = {
@@ -82,12 +82,19 @@ describe("Claude strict subscription spawn", () => {
   });
 
   it("rides the native session and sends neither the key nor the setup-token beside it", async () => {
+    vi.stubEnv("ANTHROPIC_API_KEY", "ambient-key");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-token");
     const { adapter, sent } = fixture(nativeReady);
     await collect(adapter.run(spec()));
     expect(sent).toHaveLength(1);
     expect(sent[0]!.spec.auth_preference).toBe("subscription");
-    expect(sent[0]!.env?.["ANTHROPIC_API_KEY"]).toBeFalsy();
-    expect(sent[0]!.env?.["CLAUDE_CODE_OAUTH_TOKEN"]).toBeFalsy();
+    const patch = sent[0]!.env;
+    const child = composeSpawnEnv(sent[0]!.spec.env_inheritance, patch);
+    for (const key of ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+      expect(patch?.[key]).toBeNull();
+      expect(child[key]).toBeUndefined();
+    }
+    expect(child.CLAUDE_CONFIG_DIR).toBe(join(root, "native", "claude", "default"));
   });
 
   it("ends typed, without any spawn, when the native session is lost and a key and token exist", async () => {

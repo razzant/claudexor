@@ -42,10 +42,12 @@ describe("CLI and MCP account wire parity", () => {
       "same-key",
     ]);
     expect(await accountResetCommand(args, true)).toBe(1);
+    expect(controlApiFetch).toHaveBeenCalledOnce();
     const tools = accountResourceTools(mcpSurfaceRunner());
     const result = await tools
       .find((t) => t.name === "claudexor_account_reset")!
       .handler({ ...receipt.request, idempotency_key: "same-key" }, {});
+    expect(controlApiFetch).toHaveBeenCalledTimes(2);
     const first = vi.mocked(controlApiFetch).mock.calls[0]!;
     const second = vi.mocked(controlApiFetch).mock.calls[1]!;
     expect(first.slice(1)).toEqual(second.slice(1));
@@ -66,12 +68,15 @@ describe("CLI and MCP account wire parity", () => {
         true,
       ),
     ).toBe(0);
+    expect(controlApiFetch).toHaveBeenCalledOnce();
     const tool = accountResourceTools(mcpSurfaceRunner()).find(
       (t) => t.name === "claudexor_account_resources",
     )!;
     expect(await tool.handler({ refresh: true, target }, {})).toMatchObject({ structured: rich });
     const calls = vi.mocked(controlApiFetch).mock.calls;
+    expect(calls).toHaveLength(2);
     expect(calls[0]?.slice(1)).toEqual(calls[1]?.slice(1));
+    expect(calls[1]?.[2]).toMatchObject({ method: "POST", body: JSON.stringify({ target }) });
     expect(calls[1]?.[1]).toBe("/quota?view=resources&includeApiKeys=true");
   });
 });

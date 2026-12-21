@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { GlobalConfig } from "@claudexor/schema";
 import { parse as yamlParse } from "yaml";
 import {
   ConfigParseError,
@@ -17,53 +18,29 @@ describe("loadConfig", () => {
   function withTempConfig(
     fn: (paths: { dir: string; repo: string; configDir: string }) => void,
   ): void {
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    const prevReviewerTimeout = process.env.CLAUDEXOR_REVIEWER_TIMEOUT_MS;
-    const prevMaxConcurrent = process.env.CLAUDEXOR_MAX_CONCURRENT;
-    const prevMaxParallelCandidates = process.env.CLAUDEXOR_MAX_PARALLEL_CANDIDATES;
-    const prevMaxDeepScanWidth = process.env.CLAUDEXOR_MAX_DEEP_SCAN_WIDTH;
-    const prevMaxCouncilMembers = process.env.CLAUDEXOR_MAX_COUNCIL_MEMBERS;
-    const prevRetryMax = process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX;
-    const prevRetryInitialDelay = process.env.CLAUDEXOR_TRANSIENT_RETRY_INITIAL_DELAY_MS;
-    const prevRetryMaxDelay = process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX_DELAY_MS;
     const dir = mkdtempSync(join(tmpdir(), "claudexor-config-test-"));
     const repo = join(dir, "repo");
     const configDir = join(dir, "home");
-    mkdirSync(join(repo, ".claudexor"), { recursive: true });
-    mkdirSync(configDir, { recursive: true });
-    process.env.CLAUDEXOR_CONFIG_DIR = configDir;
-    delete process.env.CLAUDEXOR_REVIEWER_TIMEOUT_MS;
-    delete process.env.CLAUDEXOR_MAX_CONCURRENT;
-    delete process.env.CLAUDEXOR_MAX_PARALLEL_CANDIDATES;
-    delete process.env.CLAUDEXOR_MAX_DEEP_SCAN_WIDTH;
-    delete process.env.CLAUDEXOR_MAX_COUNCIL_MEMBERS;
-    delete process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX;
-    delete process.env.CLAUDEXOR_TRANSIENT_RETRY_INITIAL_DELAY_MS;
-    delete process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX_DELAY_MS;
     try {
+      mkdirSync(join(repo, ".claudexor"), { recursive: true });
+      mkdirSync(configDir, { recursive: true });
+      vi.stubEnv("CLAUDEXOR_CONFIG_DIR", configDir);
+      for (const name of [
+        "CLAUDEXOR_REVIEWER_TIMEOUT_MS",
+        "CLAUDEXOR_MAX_CONCURRENT",
+        "CLAUDEXOR_MAX_CONCURRENT_NON_MODEL_JOBS",
+        "CLAUDEXOR_MAX_CONCURRENT_MODEL_OPERATIONS",
+        "CLAUDEXOR_MAX_PARALLEL_CANDIDATES",
+        "CLAUDEXOR_MAX_DEEP_SCAN_WIDTH",
+        "CLAUDEXOR_MAX_COUNCIL_MEMBERS",
+        "CLAUDEXOR_TRANSIENT_RETRY_MAX",
+        "CLAUDEXOR_TRANSIENT_RETRY_INITIAL_DELAY_MS",
+        "CLAUDEXOR_TRANSIENT_RETRY_MAX_DELAY_MS",
+      ])
+        vi.stubEnv(name, undefined);
       fn({ dir, repo, configDir });
     } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-      if (prevReviewerTimeout === undefined) delete process.env.CLAUDEXOR_REVIEWER_TIMEOUT_MS;
-      else process.env.CLAUDEXOR_REVIEWER_TIMEOUT_MS = prevReviewerTimeout;
-      if (prevMaxConcurrent === undefined) delete process.env.CLAUDEXOR_MAX_CONCURRENT;
-      else process.env.CLAUDEXOR_MAX_CONCURRENT = prevMaxConcurrent;
-      if (prevMaxParallelCandidates === undefined)
-        delete process.env.CLAUDEXOR_MAX_PARALLEL_CANDIDATES;
-      else process.env.CLAUDEXOR_MAX_PARALLEL_CANDIDATES = prevMaxParallelCandidates;
-      if (prevMaxDeepScanWidth === undefined) delete process.env.CLAUDEXOR_MAX_DEEP_SCAN_WIDTH;
-      else process.env.CLAUDEXOR_MAX_DEEP_SCAN_WIDTH = prevMaxDeepScanWidth;
-      if (prevMaxCouncilMembers === undefined) delete process.env.CLAUDEXOR_MAX_COUNCIL_MEMBERS;
-      else process.env.CLAUDEXOR_MAX_COUNCIL_MEMBERS = prevMaxCouncilMembers;
-      if (prevRetryMax === undefined) delete process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX;
-      else process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX = prevRetryMax;
-      if (prevRetryInitialDelay === undefined)
-        delete process.env.CLAUDEXOR_TRANSIENT_RETRY_INITIAL_DELAY_MS;
-      else process.env.CLAUDEXOR_TRANSIENT_RETRY_INITIAL_DELAY_MS = prevRetryInitialDelay;
-      if (prevRetryMaxDelay === undefined)
-        delete process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX_DELAY_MS;
-      else process.env.CLAUDEXOR_TRANSIENT_RETRY_MAX_DELAY_MS = prevRetryMaxDelay;
+      vi.unstubAllEnvs();
       rmSync(dir, { recursive: true, force: true });
     }
   }
@@ -114,18 +91,40 @@ describe("loadConfig", () => {
     });
   });
 
-  it("fails loudly on malformed project YAML instead of silently defaulting", () => {
-    withTempConfig(({ repo }) => {
-      const configPath = join(repo, ".claudexor", "config.yaml");
-      writeFileSync(configPath, "version: [unterminated\n");
+  it.each([
+    ["project", "version: [unterminated\n"],
+    ["global", "global: [broken\n"],
+    ["trust", "trust: [broken\n"],
+  ] as const)("reports the path and remedy for malformed %s YAML", (source, document) => {
+    withTempConfig(({ repo, configDir }) => {
+      const paths = {
+        project: join(repo, ".claudexor", "config.yaml"),
+        global: join(configDir, "config.yaml"),
+        trust: join(configDir, "trust", `${repoHash(repo)}.yaml`),
+      };
+      if (source === "trust") mkdirSync(join(configDir, "trust"));
+      const path = paths[source];
+      writeFileSync(path, document);
+      let failure: unknown;
       try {
         loadConfig(repo);
-        throw new Error("expected loadConfig to throw");
       } catch (err) {
-        expect(err).toBeInstanceOf(ConfigParseError);
-        expect((err as ConfigParseError).path).toBe(configPath);
-        expect(String((err as Error).message)).toMatch(/invalid Claudexor YAML config/);
+        failure = err;
       }
+      expect(failure).toBeInstanceOf(ConfigParseError);
+      expect(failure).toMatchObject({
+        path,
+        code: "config_invalid",
+        status: 422,
+        retryable: false,
+      });
+      const { message, requiredActions } = failure as ConfigParseError;
+      expect(message).toContain("invalid Claudexor YAML config");
+      expect(message).toContain(path);
+      expect(requiredActions).toContainEqual(expect.stringContaining(`inspect and fix ${path}`));
+      expect(requiredActions.some((action) => action.includes(`${path}.bak-`))).toBe(
+        source !== "trust",
+      );
     });
   });
 
@@ -142,30 +141,12 @@ describe("loadConfig", () => {
     });
   });
 
-  it("fails loudly on malformed global YAML", () => {
-    withTempConfig(({ repo, configDir }) => {
-      const configPath = join(configDir, "config.yaml");
-      writeFileSync(configPath, "global: [broken\n");
-      expect(() => loadConfig(repo)).toThrow(ConfigParseError);
-      expect(() => loadConfig(repo)).toThrow(configPath);
-    });
-  });
-
-  it("fails loudly on malformed trust YAML", () => {
-    withTempConfig(({ repo, configDir }) => {
-      const trustPath = join(configDir, "trust", `${repoHash(repo)}.yaml`);
-      mkdirSync(join(configDir, "trust"), { recursive: true });
-      writeFileSync(trustPath, "trust: [broken\n");
-      expect(() => loadConfig(repo)).toThrow(ConfigParseError);
-      expect(() => loadConfig(repo)).toThrow(trustPath);
-    });
-  });
-
   it("does not rewrite malformed global config during update", () => {
     withTempConfig(({ configDir }) => {
       const configPath = join(configDir, "config.yaml");
       writeFileSync(configPath, "global: [broken\n");
       expect(() => updateGlobalConfig((cfg) => cfg)).toThrow(ConfigParseError);
+      expect(readFileSync(configPath, "utf8")).toBe("global: [broken\n");
     });
   });
 });
@@ -187,28 +168,6 @@ describe("strict config unknown keys", () => {
 });
 
 describe("retired-key sweep (B9)", () => {
-  it("loads a config carrying a retired harnesses.<id>.active_profile_id (stripped in-memory)", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claudexor-retired-cfg-"));
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = dir;
-    try {
-      writeFileSync(
-        join(dir, "config.yaml"),
-        "version: 1\nharnesses:\n  claude:\n    active_profile_id: exp-a\n    default_model: sonnet\n",
-      );
-      // Load must SUCCEED — the retired key is stripped before the strict parse.
-      const cfg = loadConfig(dir);
-      expect(cfg.global.harnesses?.claude?.default_model).toBe("sonnet");
-      expect((cfg.global.harnesses?.claude as Record<string, unknown>)?.active_profile_id).toBe(
-        undefined,
-      );
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("PERSISTS the cleaned file, DISCLOSES the sweep, and leaves a byte-identical backup on this generation's DEFAULT root", () => {
     // The positive gate case needs root == defaultUserConfigDir(): point HOME
     // at a temp dir and drop the vitest-global CLAUDEXOR_CONFIG_DIR override.
@@ -221,7 +180,7 @@ describe("retired-key sweep (B9)", () => {
     mkdirSync(configDir, { recursive: true });
     const configPath = join(configDir, "config.yaml");
     const originalText =
-      "version: 1\nharnesses:\n  claude:\n    active_profile_id: exp-a\n    default_model: sonnet\n";
+      "# preserve the original spelling\nversion: 1\nharnesses:\n  claude:\n    active_profile_id: exp-a\n    default_model: sonnet\n";
     try {
       writeFileSync(configPath, originalText);
       const sweeps = sweepRetiredConfigKeysAtStartup();
@@ -255,6 +214,10 @@ describe("retired-key sweep (B9)", () => {
       "version: 1\nharnesses:\n  claude:\n    active_profile_id: exp-a\n    default_model: sonnet\n";
     try {
       writeFileSync(configPath, originalText);
+      const harness = loadConfig(dir).global.harnesses.claude;
+      expect(harness?.default_model).toBe("sonnet");
+      expect(harness).not.toHaveProperty("active_profile_id");
+      expect(readFileSync(configPath, "utf8")).toBe(originalText);
       const sweeps = sweepRetiredConfigKeysAtStartup();
       // No global sweep on a root this generation does not own by default.
       expect(sweeps.find((s) => s.path === configPath)).toBeUndefined();
@@ -275,7 +238,7 @@ describe("retired-key sweep (B9)", () => {
     const repo = join(dir, "repo");
     mkdirSync(join(repo, ".claudexor"), { recursive: true });
     const projectPath = join(repo, ".claudexor", "config.yaml");
-    const originalText = "version: 1\nreview:\n  attempts: 3\n";
+    const originalText = "# backup with a comment\nversion: 1\nreview:\n  attempts: 3\n";
     try {
       writeFileSync(projectPath, originalText);
       const sweeps = sweepRetiredConfigKeysAtStartup([repo]);
@@ -285,6 +248,7 @@ describe("retired-key sweep (B9)", () => {
       // The pre-sweep backup is byte-identical to the original (parity with the
       // global-root sweep test) — the untouched original bytes are recoverable.
       expect(readFileSync(project!.backupPath!, "utf8")).toBe(originalText);
+      expect(yamlParse(readFileSync(projectPath, "utf8"))).toEqual({ version: 1 });
     } finally {
       if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
       else process.env.CLAUDEXOR_CONFIG_DIR = prev;
@@ -321,15 +285,6 @@ describe("retired-key sweep (B9)", () => {
       else process.env.CLAUDEXOR_CONFIG_DIR = prev;
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("ConfigParseError carries the typed problem projection (status/code/requiredActions)", () => {
-    const err = new ConfigParseError("/tmp/nowhere/config.yaml", new Error("boom"));
-    expect(err.status).toBe(422);
-    expect(err.code).toBe("config_invalid");
-    expect(err.retryable).toBe(false);
-    expect(err.requiredActions.some((a) => a.includes("/tmp/nowhere/config.yaml"))).toBe(true);
-    expect(err.requiredActions.some((a) => a.includes(".bak-"))).toBe(true);
   });
 
   it("still fails LOUD on a genuinely unknown key (not on the retired registry)", () => {
@@ -428,90 +383,28 @@ describe("A6 limit_action serialize rule (never persist auto)", () => {
     });
   });
 
-  it("explicit fail/ask/rotate round-trip untouched and stay base-enum-parseable", () => {
-    withConfigDir((dir) => {
-      const { path } = updateGlobalConfig((cfg) => ({
-        ...cfg,
-        harnesses: {
-          ...cfg.harnesses,
-          claude: {
-            ...(cfg.harnesses["claude"] ?? {
-              enabled: true,
-              native_credentials_enabled: true,
-              default_model: null,
-              effort: null,
-              max_turns: null,
-              max_rounds: null,
-              profile_policy: {
-                limit_action: "auto",
-                rotation_eligible: [],
-                headroom_threshold: 0.9,
+  it.each(["fail", "ask", "rotate"] as const)(
+    "preserves explicit %s for current and previous readers",
+    (limit_action) => {
+      withConfigDir((dir) => {
+        const { path } = updateGlobalConfig((cfg) =>
+          GlobalConfig.parse({
+            ...cfg,
+            harnesses: {
+              ...cfg.harnesses,
+              claude: {
+                profile_policy: { limit_action, rotation_eligible: [], headroom_threshold: 0.9 },
               },
-              tools_allow: [],
-              tools_deny: [],
-              fallback_model: null,
-              web: "auto",
-              auth_preference: "auto",
-            }),
-            profile_policy: {
-              limit_action: "rotate",
-              rotation_eligible: [],
-              headroom_threshold: 0.9,
             },
-          },
-        },
-      }));
-      const written = readFileSync(path, "utf8");
-      expect(written).toContain("limit_action: rotate");
-      baseEnumParses(written);
-      expect(loadConfig(dir).global.harnesses["claude"]?.profile_policy.limit_action).toBe(
-        "rotate",
-      );
-    });
-  });
-});
-
-describe("concurrency default serialization", () => {
-  it("does not materialize new default caps into a durable config", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claudexor-concurrency-defaults-"));
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = dir;
-    try {
-      const { path } = updateGlobalConfig((cfg) => cfg);
-      const written = readFileSync(path, "utf8");
-      expect(written).not.toContain("max_concurrent:");
-      expect(written).not.toContain("max_parallel_candidates:");
-      expect(written).not.toContain("max_deep_scan_width:");
-      expect(written).not.toContain("max_council_members:");
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("persists explicit non-default caps and reloads them", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claudexor-concurrency-explicit-"));
-    const prev = process.env.CLAUDEXOR_CONFIG_DIR;
-    process.env.CLAUDEXOR_CONFIG_DIR = dir;
-    try {
-      const { path } = updateGlobalConfig((cfg) => ({
-        ...cfg,
-        runtime: {
-          ...cfg.runtime,
-          max_concurrent: 30,
-          max_parallel_candidates: 6,
-          max_deep_scan_width: 10,
-          max_council_members: 5,
-        },
-      }));
-      const written = readFileSync(path, "utf8");
-      expect(written).toContain("max_concurrent: 30");
-      expect(loadConfig(dir).global.runtime.max_council_members).toBe(5);
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = prev;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+          }),
+        );
+        const written = readFileSync(path, "utf8");
+        expect(written).toContain(`limit_action: ${limit_action}`);
+        baseEnumParses(written);
+        expect(loadConfig(dir).global.harnesses.claude?.profile_policy.limit_action).toBe(
+          limit_action,
+        );
+      });
+    },
+  );
 });

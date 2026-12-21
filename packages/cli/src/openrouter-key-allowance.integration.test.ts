@@ -320,6 +320,7 @@ describe("OpenRouter key allowance through the real registry, SQL ledger and con
     );
     expect(before?.spending.value?.[0]?.remaining).toBe("37.66");
     for (const store of stores.splice(0)) await store.close();
+    const requests = [...f.requests];
     const second = await f.open();
     const after = keyRow(
       await rows(await second.call("/quota?view=resources&includeApiKeys=true")),
@@ -327,6 +328,7 @@ describe("OpenRouter key allowance through the real registry, SQL ledger and con
     );
     expect(after?.credential_fingerprint).toBe(before?.credential_fingerprint);
     expect(after?.spending.value).toEqual(before?.spending.value);
+    expect(f.requests).toEqual(requests);
     // Changed between runs (e.g. the key variable): the old row is withheld.
     process.env.OPENROUTER_API_KEY = REPLACED_KEY;
     const swapped = keyRow(
@@ -334,5 +336,6 @@ describe("OpenRouter key allowance through the real registry, SQL ledger and con
       null,
     );
     expect(swapped?.spending).toMatchObject({ value: null, freshness: "unknown" });
+    expect(f.requests).toEqual(requests);
   });
 });

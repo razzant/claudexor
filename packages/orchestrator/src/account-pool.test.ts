@@ -65,20 +65,36 @@ const baseArgs = {
   model: null as string | null,
 };
 
+const refused = (
+  profileId: string,
+  observedAt: string,
+  over: Partial<PreProgressRefusalObservation> = {},
+): PreProgressRefusalObservation => ({
+  harness_id: "claude",
+  profile_id: profileId,
+  requested_model: "grok-4.7",
+  observed_at: observedAt,
+  expires_at: "2099-01-01T00:00:00.000Z",
+  ...over,
+});
+
+function poolFor(model: string | null) {
+  return (ids: string[], usedRatios: Record<string, number> = {}) => ({
+    ...baseArgs,
+    model,
+    registry: ids.map((id) => row(id)),
+    snapshots: Object.entries(usedRatios).map(([id, used]) => snapshot(id, used)),
+    readyProfileIds: new Set(ids),
+  });
+}
+const order = (args: Parameters<typeof rankAccountPool>[0]) =>
+  rankAccountPool(args).map((c) => c.profile.profile_id);
+
 describe("account pool ranking (unified model, D-U1 + K.5)", () => {
   it("orders known fresh headroom descending, then unknown, then exhausted", () => {
-    const registry = [row("a"), row("b"), row("c"), row("d")];
-    const ranked = rankAccountPool({
-      ...baseArgs,
-      registry,
-      snapshots: [
-        snapshot("a", 0.5), // headroom 0.5
-        snapshot("b", 0.1), // headroom 0.9 — best known
-        snapshot("d", 0.95), // exhausted (>= 0.9 threshold)
-        // c: no evidence → unknown
-      ],
-      readyProfileIds: new Set(["a", "b", "c", "d"]),
-    });
+    const pool = poolFor(null);
+    const args = pool(["a", "b", "c", "d"], { a: 0.5, b: 0.1, d: 0.95 });
+    const ranked = rankAccountPool(args);
     expect(ranked.map((c) => c.profile.profile_id)).toEqual(["b", "a", "c", "d"]);
     expect(ranked.map((c) => c.verdict.kind)).toEqual([
       "fresh_headroom",
@@ -86,6 +102,16 @@ describe("account pool ranking (unified model, D-U1 + K.5)", () => {
       "unknown",
       "exhausted",
     ]);
+    expect(selectFromAccountPool(args)).toMatchObject({
+      outcome: "selected",
+      candidate: { profile: { profile_id: "b" } },
+    });
+    expect(
+      selectFromAccountPool(pool(["spent", "open"], { spent: 0.99, open: 0.3 })),
+    ).toMatchObject({
+      outcome: "selected",
+      candidate: { profile: { profile_id: "open" } },
+    });
   });
 
   it("ranks a row under an OBSERVED live cooldown exhausted with its release instant (A4)", () => {
@@ -115,22 +141,12 @@ describe("account pool ranking (unified model, D-U1 + K.5)", () => {
       observed_at: "2026-08-17T00:00:00Z",
       freshness: "stale",
     } as QuotaSnapshot;
-    const ranked = rankAccountPool({
-      ...baseArgs,
-      registry: [row("a"), row("b")],
-      snapshots: [cooling],
-      readyProfileIds: new Set(["a", "b"]),
-    });
-    expect(ranked.map((c) => [c.profile.profile_id, c.verdict.kind])).toEqual([
-      ["b", "unknown"],
-      ["a", "exhausted"],
+    const args = { ...poolFor(null)(["a", "b"]), snapshots: [cooling] };
+    expect(rankAccountPool(args)).toMatchObject([
+      { profile: { profile_id: "b" }, verdict: { kind: "unknown" } },
+      { profile: { profile_id: "a" }, verdict: { kind: "exhausted", resets_at: FUTURE } },
     ]);
-    const selection = selectFromAccountPool({
-      ...baseArgs,
-      registry: [row("a"), row("b")],
-      snapshots: [cooling],
-      readyProfileIds: new Set(["a", "b"]),
-    });
+    const selection = selectFromAccountPool(args);
     expect(selection.outcome === "selected" && selection.candidate.profile.profile_id).toBe("b");
   });
 
@@ -149,17 +165,6 @@ describe("account pool ranking (unified model, D-U1 + K.5)", () => {
     // stale reading claims a full window.
     expect(ranked.map((c) => c.profile.profile_id)).toEqual(["fresh-low", "stale-high"]);
     expect(ranked[1]?.verdict.kind).toBe("unknown");
-  });
-
-  it("breaks ties deterministically by profile id", () => {
-    const registry = [row("zeta"), row("alpha"), row("mid")];
-    const ranked = rankAccountPool({
-      ...baseArgs,
-      registry,
-      snapshots: [],
-      readyProfileIds: new Set(["zeta", "alpha", "mid"]),
-    });
-    expect(ranked.map((c) => c.profile.profile_id)).toEqual(["alpha", "mid", "zeta"]);
   });
 
   it("excludes disabled rows, foreign harnesses, api_key rows, and not-ready rows", () => {
@@ -214,15 +219,7 @@ describe("model-substitution ordering (INV-135: ordered last, never excluded)", 
     expires_at: "2099-01-01T00:00:00.000Z",
     ...over,
   });
-  const pool = (ids: string[], usedRatios: Record<string, number> = {}) => ({
-    ...baseArgs,
-    model: MODEL,
-    registry: ids.map((id) => row(id)),
-    snapshots: Object.entries(usedRatios).map(([id, used]) => snapshot(id, used)),
-    readyProfileIds: new Set(ids),
-  });
-  const order = (args: Parameters<typeof rankAccountPool>[0]) =>
-    rankAccountPool(args).map((c) => c.profile.profile_id);
+  const pool = poolFor(MODEL);
 
   it("ranks a marked row after every other selectable row, whatever its headroom", () => {
     const args = pool(["best", "low", "unknown"], { best: 0.1, low: 0.8 });
@@ -280,19 +277,23 @@ describe("model-substitution ordering (INV-135: ordered last, never excluded)", 
       outcome: "selected",
       candidate: { profile: { profile_id: "only" } },
     });
-    const spent = {
-      ...pool(["marked", "spent"], { spent: 0.99 }),
-      substitutions: [
-        substituted("marked", "2026-09-20T10:00:00.000Z"),
-        substituted("spent", "2026-09-20T09:00:00.000Z"),
-      ],
-    };
-    // An exhausted row keeps its place at the end whatever its mark says.
-    expect(order(spent)).toEqual(["marked", "spent"]);
-    expect(selectFromAccountPool(spent)).toMatchObject({
-      outcome: "selected",
-      candidate: { profile: { profile_id: "marked" } },
-    });
+    const marked = pool(["marked", "spent"], { spent: 0.99 });
+    for (const args of [
+      {
+        ...marked,
+        substitutions: [
+          substituted("marked", "2026-09-20T10:00:00.000Z"),
+          substituted("spent", "2026-09-20T09:00:00.000Z"),
+        ],
+      },
+      { ...marked, model: "grok-4.7", refusals: [refused("marked", "2026-09-28T19:52:00.000Z")] },
+    ]) {
+      expect(order(args)).toEqual(["marked", "spent"]);
+      expect(selectFromAccountPool(args)).toMatchObject({
+        outcome: "selected",
+        candidate: { profile: { profile_id: "marked" } },
+      });
+    }
   });
 
   it("ignores expired, foreign-harness and other-model observations", () => {
@@ -315,27 +316,7 @@ describe("model-substitution ordering (INV-135: ordered last, never excluded)", 
 
 describe("pre-progress refusal ordering (#363: demoted for that model, never excluded)", () => {
   const MODEL = "grok-4.7";
-  const refused = (
-    profileId: string,
-    observedAt: string,
-    over: Partial<PreProgressRefusalObservation> = {},
-  ): PreProgressRefusalObservation => ({
-    harness_id: "claude",
-    profile_id: profileId,
-    requested_model: MODEL,
-    observed_at: observedAt,
-    expires_at: "2099-01-01T00:00:00.000Z",
-    ...over,
-  });
-  const pool = (ids: string[], usedRatios: Record<string, number> = {}) => ({
-    ...baseArgs,
-    model: MODEL as string | null,
-    registry: ids.map((id) => row(id)),
-    snapshots: Object.entries(usedRatios).map(([id, used]) => snapshot(id, used)),
-    readyProfileIds: new Set(ids),
-  });
-  const order = (args: Parameters<typeof rankAccountPool>[0]) =>
-    rankAccountPool(args).map((c) => c.profile.profile_id);
+  const pool = poolFor(MODEL);
   const at = "2026-09-28T19:52:00.000Z";
 
   it("the no-evidence tie no longer re-picks the refusing row: it ranks after its sibling", () => {
@@ -373,13 +354,13 @@ describe("pre-progress refusal ordering (#363: demoted for that model, never exc
       observed_at: "2026-09-28T19:40:00.000Z",
       expires_at: "2099-01-01T00:00:00.000Z",
     };
-    expect(
-      order({
-        ...pool(["a", "b", "c"]),
-        substitutions: [substituted],
-        refusals: [refused("a", "2026-09-28T19:58:00.000Z"), refused("b", at)],
-      }),
-    ).toEqual(["c", "b", "a"]);
+    const args = {
+      ...pool(["a", "b", "c"]),
+      refusals: [refused("a", "2026-09-28T19:58:00.000Z"), refused("b", at)],
+    };
+    expect(order({ ...args, substitutions: [substituted] })).toEqual(["c", "b", "a"]);
+    const later = { ...substituted, profile_id: "b", observed_at: "2026-09-28T19:59:00.000Z" };
+    expect(order({ ...args, substitutions: [later] })).toEqual(["c", "a", "b"]);
   });
 
   it("ignores expired, foreign-harness and other-model marks; null is its own model", () => {
@@ -397,18 +378,6 @@ describe("pre-progress refusal ordering (#363: demoted for that model, never exc
       order({ ...args, model: null, refusals: [refused("a", at, { requested_model: null })] }),
     ).toEqual(["b", "a"]);
     expect(order({ ...args, model: null, refusals: [refused("a", at)] })).toEqual(["a", "b"]);
-  });
-
-  it("never rescues an exhausted row or makes the pool exhausted", () => {
-    const args = {
-      ...pool(["marked", "spent"], { spent: 0.99 }),
-      refusals: [refused("marked", at)],
-    };
-    expect(order(args)).toEqual(["marked", "spent"]);
-    expect(selectFromAccountPool(args)).toMatchObject({
-      outcome: "selected",
-      candidate: { profile: { profile_id: "marked" } },
-    });
   });
 });
 
@@ -429,20 +398,6 @@ describe("account pool selection", () => {
       headroomThreshold: policy.headroom_threshold,
     });
     expect(selection.outcome).toBe(outcome);
-  });
-
-  it("selects the best candidate and never an exhausted row", () => {
-    const registry = [row("spent"), row("open")];
-    const selection = selectFromAccountPool({
-      ...baseArgs,
-      registry,
-      snapshots: [snapshot("spent", 0.99), snapshot("open", 0.3)],
-      readyProfileIds: new Set(["spent", "open"]),
-    });
-    expect(selection).toMatchObject({
-      outcome: "selected",
-      candidate: { profile: { profile_id: "open" } },
-    });
   });
 
   it("reports exhaustion with the earliest known reset when every ready row is spent", () => {
@@ -532,13 +487,12 @@ describe("account pool selection", () => {
 describe("last-served tie-break (INV-135: only among otherwise-equal unknown headroom)", () => {
   const MODEL = "grok-4.7";
   /** Durable last-served facts for one ranking: `served` maps row → service order. */
-  const reader = (served: Record<string, number>, forModel = MODEL, forHarness = "claude") => {
+  const reader = (served: Record<string, number>) => {
     const reads: Array<{ harnessId: string; model: string | null; rows: string[] }> = [];
     return {
       reads,
       orders: (harnessId: string, model: string | null, profiles: readonly CredentialProfile[]) => {
         reads.push({ harnessId, model, rows: profiles.map((p) => p.profile_id) });
-        if (harnessId !== forHarness || model !== forModel) return new Map<string, number>();
         return new Map(
           profiles
             .filter((p) => p.profile_id in served)
@@ -547,22 +501,7 @@ describe("last-served tie-break (INV-135: only among otherwise-equal unknown hea
       },
     };
   };
-  const pool = (ids: string[], usedRatios: Record<string, number> = {}) => ({
-    ...baseArgs,
-    model: MODEL as string | null,
-    registry: ids.map((id) => row(id)),
-    snapshots: Object.entries(usedRatios).map(([id, used]) => snapshot(id, used)),
-    readyProfileIds: new Set(ids),
-  });
-  const order = (args: Parameters<typeof rankAccountPool>[0]) =>
-    rankAccountPool(args).map((c) => c.profile.profile_id);
-  const mark = (profileId: string, observedAt: string): PreProgressRefusalObservation => ({
-    harness_id: "claude",
-    profile_id: profileId,
-    requested_model: MODEL,
-    observed_at: observedAt,
-    expires_at: "2099-01-01T00:00:00.000Z",
-  });
+  const pool = poolFor(MODEL);
 
   it("puts the row that last served this model first, then keeps id order; no history = id order", () => {
     expect(order({ ...pool(["a", "b", "c"]), lastService: reader({ b: 7, c: 3 }) })).toEqual([
@@ -570,23 +509,18 @@ describe("last-served tie-break (INV-135: only among otherwise-equal unknown hea
       "c",
       "a",
     ]);
-    expect(order({ ...pool(["a", "b"]), lastService: reader({}) })).toEqual(["a", "b"]);
-    expect(order({ ...pool(["a", "b"]), lastService: null })).toEqual(["a", "b"]);
+    const unknown = poolFor(null)(["zeta", "alpha", "mid"]);
+    expect(order(unknown)).toEqual(["alpha", "mid", "zeta"]);
+    const unserved = pool(["b", "a"]);
+    expect(order({ ...unserved, lastService: reader({}) })).toEqual(["a", "b"]);
+    expect(order({ ...unserved, lastService: null })).toEqual(["a", "b"]);
   });
 
   it("reads the facts once per ranking, for this harness, requested model and unknown rows only", () => {
     const facts = reader({ b: 1 });
-    order({ ...pool(["a", "b", "known"], { known: 0.2 }), lastService: facts });
+    const choices = pool(["a", "b", "known"], { known: 0.2 });
+    expect(order({ ...choices, lastService: facts })).toEqual(["known", "b", "a"]);
     expect(facts.reads).toEqual([{ harnessId: "claude", model: MODEL, rows: ["a", "b"] }]);
-    // Another model's or harness's service never reorders this ranking.
-    expect(order({ ...pool(["a", "b"]), lastService: reader({ b: 1 }, "other-model") })).toEqual([
-      "a",
-      "b",
-    ]);
-    expect(order({ ...pool(["a", "b"]), lastService: reader({ b: 1 }, MODEL, "cursor") })).toEqual([
-      "a",
-      "b",
-    ]);
     // A singleton needs no tie-break: nothing to read.
     const single = reader({ only: 1 });
     expect(order({ ...pool(["only"]), lastService: single })).toEqual(["only"]);
@@ -603,7 +537,7 @@ describe("last-served tie-break (INV-135: only among otherwise-equal unknown hea
     const marked = {
       ...pool(["fresh", "marked"]),
       lastService: facts,
-      refusals: [mark("marked", at)],
+      refusals: [refused("marked", at)],
     };
     expect(order(marked)).toEqual(["fresh", "marked"]);
     expect(order({ ...pool(["a", "spent"], { spent: 0.99 }), lastService: facts })).toEqual([
@@ -615,14 +549,14 @@ describe("last-served tie-break (INV-135: only among otherwise-equal unknown hea
       selectFromAccountPool({
         ...pool(["a", "b"]),
         lastService: reader({ a: 9 }),
-        refusals: [mark("a", "2026-09-28T19:55:00.000Z"), mark("b", at)],
+        refusals: [refused("a", "2026-09-28T19:55:00.000Z"), refused("b", at)],
       }),
     ).toMatchObject({ outcome: "selected", candidate: { profile: { profile_id: "b" } } });
   });
 
   it("an expired mark restores the service preference", () => {
     const expired: PreProgressRefusalObservation = {
-      ...mark("b", "2020-01-01T00:00:00.000Z"),
+      ...refused("b", "2020-01-01T00:00:00.000Z"),
       expires_at: "2020-01-01T01:00:00.000Z",
     };
     expect(

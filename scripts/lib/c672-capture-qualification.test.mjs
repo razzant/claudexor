@@ -45,6 +45,14 @@ test.each([
 ])("%s preserves the captured hide cause", (_, receipt) => {
   expect(receiptCauseIsConversionEperm(receipt, record, packageRoot)).toBe(true);
 });
+function capturedRename(from, to) {
+  const message = `EPERM: operation not permitted, rename '${from}' -> '${to}'`;
+  const error = { code: "EPERM", message };
+  return [
+    { ...direct, problem: error },
+    { from, to, error },
+  ];
+}
 test.each([
   ["non-EPERM", { ...direct, problem: { code: "EACCES", message } }, record],
   ["generic conversion", { ...installer, limitations: ["npm conversion failed"] }, record],
@@ -57,6 +65,11 @@ test.each([
   ["other captured error", direct, { ...record, error: { code: "EACCES", message } }],
   ["wrong source", direct, { ...record, from: `${packageRoot}-other` }],
   ["wrong destination", direct, { ...record, to: `${packageRoot}.bak` }],
+  [
+    "another consistent package",
+    ...capturedRename(`${packageRoot}-other`, `${packageRoot}-other.claudexor-converted`),
+  ],
+  ["another consistent suffix", ...capturedRename(packageRoot, `${packageRoot}.bak`)],
   ["success", { ...direct, ok: true }, record],
 ])("rejects %s", (_, receipt, captured) => {
   expect(receiptCauseIsConversionEperm(receipt, captured, packageRoot)).toBe(false);
@@ -93,18 +106,31 @@ test("healthy retirement accepts residual .ps1 and bare shims outside product ow
     exitCode: 0,
   });
 });
+const noEffect = "healthy conversion did not apply";
+const remains = "still present after conversion";
 test.each([
-  ["package remains", { packagePresent: true }],
-  ["hidden sibling remains", { hiddenPresent: true }],
-  ["owned launcher remains", { remainingLaunchers: ["copilot.cmd"] }],
+  ["package remains", { packagePresent: true }, remains],
+  ["hidden sibling remains", { hiddenPresent: true }, remains],
+  ["owned launcher remains", { remainingLaunchers: ["copilot.cmd"] }, "copilot.cmd not retired"],
   [
     "no actual retirement",
     { run: { ...healthy.run, receipt: { ok: true, outcome: "unchanged", mutation: "none" } } },
+    noEffect,
   ],
-  ["capture on healthy path", { captureCount: 1 }],
-  ["spawn failure", { run: { ...healthy.run, error: { code: "ETIMEDOUT" } } }],
-])("healthy control rejects %s", (_, change) => {
-  expect(controlFailure({ ...healthy, ...change })).not.toBeNull();
+  [
+    "no outcome change",
+    { run: { ...healthy.run, receipt: { ok: true, outcome: "not_changed", mutation: "applied" } } },
+    noEffect,
+  ],
+  [
+    "no applied mutation",
+    { run: { ...healthy.run, receipt: { ok: true, outcome: "changed", mutation: "none" } } },
+    noEffect,
+  ],
+  ["capture on healthy path", { captureCount: 1 }, "wrote 1 capture"],
+  ["spawn failure", { run: { ...healthy.run, error: { code: "ETIMEDOUT" } } }, noEffect],
+])("healthy control rejects %s", (_, change, reason) => {
+  expect(controlFailure({ ...healthy, ...change })).toContain(reason);
 });
 
 test.each(["unknown", "failed", undefined])("cleanup %s cannot qualify held success", (status) => {
@@ -200,13 +226,21 @@ test("non-JSON CLI output and missing process status remain evidence", () => {
     stdout: Buffer.from("partial"),
     stderr: Buffer.from("timeout"),
   };
-  expect(retainCliResult(dir, "cli-1", [], raw)).toMatchObject({
+  const run = retainCliResult(dir, "cli-1", [], raw);
+  const expected = {
     status: null,
     signal: "SIGTERM",
+    pid: 123,
     receipt: null,
     stdout: "partial",
     stderr: "timeout",
-  });
+  };
+  expect(run).toMatchObject(expected);
+  for (const name of ["cli-1.json", "cli-1.stdout.log", "cli-1.stderr.log"])
+    expect(existsSync(join(dir, name)), name).toBe(true);
+  expect(JSON.parse(readFileSync(join(dir, "cli-1.json"), "utf8"))).toMatchObject(expected);
+  expect(readFileSync(join(dir, "cli-1.stdout.log"))).toEqual(raw.stdout);
+  expect(readFileSync(join(dir, "cli-1.stderr.log"))).toEqual(raw.stderr);
 });
 
 test.each(["held-file", "held-cwd", "broken-observer"])(
@@ -221,13 +255,12 @@ test.each(["held-file", "held-cwd", "broken-observer"])(
     expect(
       heldCaptureFailure({ status: "complete", gaps: ["helper unavailable"] }, caseName),
     ).toBeNull();
+    if (caseName === "broken-observer")
+      expect(heldCaptureFailure({ status: "complete", gaps: [] }, caseName)).toContain(
+        "visible gap",
+      );
   },
 );
-test("broken observer requires an explicit gap even in a complete record", () => {
-  expect(heldCaptureFailure({ status: "complete", gaps: [] }, "broken-observer")).toContain(
-    "visible gap",
-  );
-});
 test.each(["direct", "installer"])(
   "older replacement %s is a missed precondition, never success",
   (shape) => {

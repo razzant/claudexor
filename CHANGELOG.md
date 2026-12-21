@@ -4,6 +4,79 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.8.0** (candidate prepared 2026-12-16) — **Codex Persistent, Cursor
+  windows and OpenRouter media.** Codex credits are off by default.
+
+  **Before upgrading:** 6.8 migrates the store from schema 8 to 9. No automatic
+  backup. Finish jobs, stop all writers and back up your full data root, caches
+  and external stores. 6.7.0 cannot serve schema 9. To go back, set the new
+  state aside and restore the backup to its original paths with the old engine.
+
+  This applies to the macOS **Install** button too: the app can offer the
+  update without showing these notes. Stop the daemon before copying data.
+  Keep the new state intact; the backup cannot contain later work. See
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.8.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
+
+  1. **Codex Persistent mode (`#849`):** a strict run can ask for the mode with
+     `reasoningMode: "persistent"`, one explicit harness, a concrete model and
+     `strictModel: true`, and with no `effort` or `efforts`. The app-server that
+     serves the run confirms the mode for that model before any task is sent.
+     Without confirmation the attempt stops before sending the task, with no
+     fallback to Max. The mode requires a subscription and may take more time
+     and quota than an ordinary run. Early native access refusals from an owned
+     turn still reach the existing approval flow, after the turn is confirmed.
+     Exact Retry repeats it; a continuation must state it again. Ordinary
+     `effort` requests retain their existing behavior. A late answer from
+     an earlier turn cannot supply the final answer for a new exact turn.
+     In a direct Plan run with a finite budget, the summary may report
+     `cost_unverifiable` even for a pre-turn refusal. Check the attempt
+     diagnostics for the reason.
+  2. **Purchased credits (`#842`):** eligible Codex text requests can continue
+     on credits after included usage runs out. Permission is off by default,
+     belongs to the requesting app, the sign-in profile and the verified payer,
+     and covers that app's eligible background work until revoked. Claudexor
+     neither buys credits nor changes the provider's auto-reload. A known
+     exhausted budget blocks new paid work, but a run's dollar limit cannot
+     cap unreported credit charges. Admission does not show the amount charged.
+     A printed error such as "HTTP 429" no longer counts as a Codex quota
+     refusal on its own. A typed usage refusal must match the failed turn
+     without a conflicting typed failure.
+     Older Codex versions can still report measured usage for the subscription
+     and its reserve without authorizing credit use.
+     See [Account credit
+     consent](https://github.com/razzant/claudexor/blob/v6.8.0/docs/INTEGRATIONS.md#account-credit-consent).
+  3. **Cursor context window (`#850`):** account catalogs can list Cursor's
+     context options (`includeModelContexts=true`). A `context/` selector with
+     `strictModel: true` requests the window and effort together. Larger
+     windows can cost more.
+  4. **Video, audio and PDF for OpenRouter (`#836`):** an OpenRouter connection
+     chosen explicitly receives these files as native attachments, up to
+     20 MiB per file (2 videos, 4 audio files, 4 PDFs). Other raw-API
+     connections keep images and text only and refuse other files before
+     sending. If a media upload may have been billed and no usable answer
+     arrives, the request is not repeated automatically; check billing before
+     retrying. `claudexor ask --no-project` asks about a file without a
+     project.
+  5. **Windows maintenance (`#844`):** Cursor installed by Cursor's own
+     installer is found and started from its newest build. Claudexor does not
+     run that installer. Vendor install and update commands search the
+     Windows system folders before the inherited `PATH`. When Windows keeps
+     refusing to move an npm copy aside, nothing is removed and the report
+     names the failed move (`#672`).
+  6. **Other fixes:** Antigravity shows a location refusal when Google's
+     response identifies it (`#843`). Clients can use start claims to resolve
+     a lost reply without starting a second run (`#841`). A registration
+     change no longer delays cleanup of unrelated namespaces (`#817`).
+     Grok Build reports an oversized rules or schema argument before
+     launch (`#848`). `claudexor daemon floor` reads the data root's serving
+     floor without a daemon, and project registration can report whether a
+     folder exists (`folderState=include`). An explicitly configured
+     `CODEX_CA_CERTIFICATE` survives native Codex runs and sign-in (`#845`).
+     Browser MCP moves to 0.0.87, which shares a run's browser with other local
+     Playwright clients only when sharing is enabled.
+
+  Control protocol major 3 and the minimum app version (6.2.0) are unchanged.
+
 - **v6.7.0** (2026-12-11) — **Typed model failure facts, Codex SSE retry-after
   parsing, and unified fingerprint-aware account failure observations
   (CONCEPT-CHANGE INV-135).**

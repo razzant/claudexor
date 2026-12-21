@@ -203,13 +203,13 @@
                 "content"
               ],
               "additionalProperties": false,
-              "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten."
+              "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten. Claude refuses historical nativeContinuation as invalid_continuation. Codex requires matching source, account, profile and valid native state. For a different or undisclosed producing model it sends the turn's canonical content and tool calls instead, refusing if neither is available."
             },
             {
               "type": "null"
             }
           ],
-          "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten."
+          "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten. Claude refuses historical nativeContinuation as invalid_continuation. Codex requires matching source, account, profile and valid native state. For a different or undisclosed producing model it sends the turn's canonical content and tool calls instead, refusing if neither is available."
         },
         "route": {
           "$ref": "#/definitions/ModelCallResult/properties/message/anyOf/0/properties/nativeContinuation/properties/route"
@@ -303,7 +303,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Provider-reported counters for one generation; missing counters remain null."
+          "description": "Provider-reported counters for one operation. Claude Code's top-level usage may span several requests and omit auxiliary work listed only in modelUsage. Missing counters remain null."
         },
         "cost": {
           "type": "object",
@@ -468,7 +468,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference, while unsupported other explicit options refuse before inference."
+          "description": "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference. Another explicit option the selected source cannot honor refuses before inference, except cacheKey: Codex submits it as its session and prompt-cache key, while Claude Code accepts it and does not apply it."
         },
         "effortResolution": {
           "type": "object",

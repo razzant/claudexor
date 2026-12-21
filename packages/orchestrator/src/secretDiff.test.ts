@@ -2,10 +2,11 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { writeCandidateAttemptArtifacts } from "./candidateOutputs.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { WorkspaceError } from "@claudexor/core";
 import type { GitObjectResult, WorkspaceEnvelope } from "@claudexor/schema";
-import { projectRuntimeDir, sha256, prunePatchObjects } from "@claudexor/util";
+import { sha256, prunePatchObjects } from "@claudexor/util";
 import {
   createRevertAnchorFromPatchOrNull,
   readRevertAnchor,
@@ -183,19 +184,6 @@ describe("capture refusal is the only capture-time refusal", () => {
 });
 
 describe("credential-shaped content is ordinary exact work (#555)", () => {
-  it("keeps the exact in-place diff, with no saved-copy mask or disclosure", async () => {
-    const secret = fakeKey("r");
-    const patch = textPatch("LEAK.txt", secret);
-    const wsm = fakeManager(async () => ({
-      diff: patch,
-      captureIncomplete: false,
-    }));
-
-    const result = await capture(wsm, true);
-
-    expect(result).toEqual({ diff: patch });
-  });
-
   it("discloses the nested repositories a capture left out, exactly", async () => {
     const patch = textPatch("notes.txt", "plain text");
     const name = `.review-evidence/${fakeKey("n")}`;
@@ -211,10 +199,12 @@ describe("credential-shaped content is ordinary exact work (#555)", () => {
     expect(attemptDisclosure(kept)).toEqual({
       excluded_nested_repositories: [".review-evidence/base-copy", name].sort(),
     });
+    const exact = textPatch("LEAK.txt", fakeKey("r"));
     const plain = await capture(
-      fakeManager(async () => ({ diff: patch, captureIncomplete: false })),
+      fakeManager(async () => ({ diff: exact, captureIncomplete: false })),
       true,
     );
+    expect(plain).toEqual({ diff: exact });
     expect(attemptDisclosure(plain)).not.toHaveProperty("excluded_nested_repositories");
   });
 });
@@ -222,8 +212,8 @@ describe("credential-shaped content is ordinary exact work (#555)", () => {
 describe("persistFinalPatch", () => {
   function storeFor(prefix: string) {
     const repo = tempRoot(prefix);
-    const store = new ArtifactStore(repo, { claudexorDir: join(repo, "runtime") });
-    roots.push(projectRuntimeDir(repo));
+    const store = new ArtifactStore(repo);
+    roots.push(store.claudexorDir);
     return { repo, store, paths: store.createRun("run-v4c") };
   }
 
@@ -233,18 +223,24 @@ describe("persistFinalPatch", () => {
     roots.push(store.claudexorDir);
     const paths = store.createRun("run-shared");
     const diff = textPatch("SAFE.txt", "ordinary output");
-    const attempt = join(paths.attemptsDir, "a01", "patch.diff");
-    store.writePatch(attempt, diff);
+    const attemptDir = join(paths.attemptsDir, "a01");
+    const attempt = join(attemptDir, "patch.diff");
+    await writeCandidateAttemptArtifacts({
+      store,
+      attemptDir,
+      worktreePath: repo,
+      artifactRelativeDir: null,
+      diff,
+      record: { attempt_id: "a01" },
+    });
+    const sync = join(paths.attemptsDir, "sync", "patch.diff");
+    store.writePatch(sync, diff);
     const final = await persistFinalPatch(store, paths.finalDir, { diff });
     const anchor = createRevertAnchorFromPatchOrNull(repo, diff)!;
     const anchorPath = join(store.claudexorDir, "anchors", "objects", `${anchor.slice(7)}.patch`);
-    expect(
-      new Set(
-        [attempt, join(paths.finalDir, "patch.diff"), anchorPath].map(
-          (path) => lstatSync(path).ino,
-        ),
-      ).size,
-    ).toBe(1);
+    const copies = [attempt, sync, join(paths.finalDir, "patch.diff"), anchorPath];
+    for (const path of copies) expect(readFileSync(path, "utf8")).toBe(diff);
+    expect(new Set(copies.map((path) => lstatSync(path).ino)).size).toBe(1);
     expect(readRevertAnchor(repo, anchor)).toBe(diff);
     expect(final.patchSha256).toBe(anchor);
     rmSync(paths.root, { recursive: true });
@@ -262,7 +258,9 @@ describe("persistFinalPatch", () => {
     expect(readFileSync(join(paths.finalDir, "patch.diff"), "utf8")).toBe(diff);
     expect(saved).toEqual({ patchSha256: sha256(diff), meta: {} });
     // No parallel exact-object store is written for the final patch.
-    expect(() => readRevertAnchor(repo, saved.patchSha256!)).toThrow();
+    expect(() => readRevertAnchor(repo, saved.patchSha256!)).toThrowError(
+      expect.objectContaining({ code: "ENOENT" }),
+    );
   });
 
   it("records the nested repositories the patch left out", async () => {

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 import ClaudexorKit
 import Foundation
@@ -23,7 +24,7 @@ import Foundation
     }
 
     @Test func controlFailsClosedForLegacyAndUsesEngineRemediation() {
-        let legacy = DelegationPresentation.control(capability: nil, hasFullAccess: true)
+        let legacy = DelegationPresentation.control(capabilities: [nil], hasFullAccess: true)
         #expect(!legacy.available)
         #expect(legacy.explanation.contains("Update or repair"))
 
@@ -34,7 +35,7 @@ import Foundation
             requiresFullAccess: true
         )
         #expect(DelegationPresentation.control(
-            capability: unavailable, hasFullAccess: true
+            capabilities: [unavailable], hasFullAccess: true
         ) == .init(
             available: false,
             explanation: "Install the current engine runtime, then reconnect."
@@ -45,11 +46,11 @@ import Foundation
         let capable = HarnessDelegationCapability(
             available: true, reason: "ready", requiresFullAccess: true)
         let workspaceWrite = DelegationPresentation.control(
-            capability: capable, hasFullAccess: false)
+            capabilities: [capable], hasFullAccess: false)
         #expect(!workspaceWrite.available)
         #expect(workspaceWrite.explanation.contains("Choose Full access"))
         #expect(DelegationPresentation.control(
-            capability: capable, hasFullAccess: true).available)
+            capabilities: [capable], hasFullAccess: true).available)
     }
 
     @Test func autoPoolNeedsOneCapableAccessCompatibleRoute() {
@@ -144,8 +145,6 @@ import Foundation
             encoding: .utf8)
         let row = try #require(source.components(separatedBy: "struct DelegatedRunRow").last)
         #expect(row.contains("await model.hydrateDelegatedChildInteractions(child)"))
-        #expect(row.contains("ForEach(child.openQuestions)"))
-        #expect(row.contains("InteractionCard(interaction: pending)"))
         #expect(row.contains("Button(\"Retry\")"))
 
         let interactionCard = try String(
@@ -154,6 +153,25 @@ import Foundation
             encoding: .utf8)
         #expect(!interactionCard.contains("let runId: String"))
         #expect(interactionCard.contains("runId: interaction.runId"))
+
+        var child = try task(#"{"runId":"render-run","state":"running","delegatedFromRunId":"parent"}"#)
+        child.waitingOnUser = true
+        let second = PendingInteraction(
+            interactionId: "another", runId: child.id, attemptId: "a02", harnessId: "claude",
+            sourceTool: "AskUserQuestion", questions: [InteractionQuestion(
+                id: "q2", question: "Which region?", header: nil, options: [], multiSelect: false)],
+            requestedAt: "2026-11-01T00:00:01Z", timeoutAt: nil)
+        child.pendingInteractions = [InteractionCardRenderingTests.compact(), second]
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        func questions(_ task: TaskRun) -> [String] {
+            let host = NSHostingView(rootView: DelegatedRunRow(child: task).environment(model).frame(width: 720))
+            host.frame.size = host.fittingSize
+            host.layoutSubtreeIfNeeded()
+            return InteractionCardRenderingTests.texts(host).filter { $0.hasPrefix("Which ") }.sorted()
+        }
+        #expect(questions(child) == ["Which region?", "Which store?"])
+        child.phase = .succeeded
+        #expect(questions(child).isEmpty)
     }
 
     @Test func runDetailsExposeExactDelegateReceiptAndChildLineage() throws {
@@ -170,16 +188,14 @@ import Foundation
             "Delegate · requested=true", "effective=true", "used=true", "reason=used",
         ])
 
-        parent.delegation = RunDelegationInfo(
-            requested: true, effective: false, used: false, reason: "pending")
-        #expect(RunFacts.headerDetails(parent)
-            .filter { $0.id.hasPrefix("delegation_") }
-            .allSatisfy { $0.tone == .neutral })
-        parent.delegation = RunDelegationInfo(
-            requested: true, effective: false, used: false, reason: "runtime_unavailable")
-        #expect(RunFacts.headerDetails(parent)
-            .filter { $0.id.hasPrefix("delegation_") }
-            .allSatisfy { $0.tone == .warning })
+        for (reason, tone) in [("pending", OutcomePresentation.Tone.neutral),
+                               ("runtime_unavailable", .warning)] {
+            parent.delegation = RunDelegationInfo(
+                requested: true, effective: false, used: false, reason: reason)
+            let facts = RunFacts.headerDetails(parent).filter { $0.id.hasPrefix("delegation_") }
+            #expect(facts.map(\.id) == parentFacts.map(\.id))
+            #expect(facts.allSatisfy { $0.tone == tone })
+        }
 
         let child = try task(#"{"runId":"child","state":"succeeded","delegatedFromRunId":"parent-12345678"}"#)
         let lineage = try #require(
@@ -231,22 +247,85 @@ import Foundation
         }
     }
 
-    @Test func delegatedRowPinsFlexibleTitleBetweenFixedTrailingClusters() throws {
-        #expect(DelegatedRunRowLayout.phaseWidth > 0)
-        let appRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: appRoot.appendingPathComponent(
-                "Sources/ClaudexorApp/DelegationRows.swift"),
-            encoding: .utf8)
-        let row = try #require(source.components(separatedBy: "struct DelegatedRunRow").last)
-        let afterTitle = try #require(row.components(separatedBy: "Text(child.title)").last)
-        let titleCell = try #require(afterTitle.components(separatedBy: "Text(receipt.badge)").first)
-        #expect(titleCell.contains(".frame(maxWidth: .infinity, alignment: .leading)"))
-        #expect(row.contains(".frame(width: DelegatedRunRowLayout.phaseWidth, alignment: .trailing)"))
-        #expect(!row.contains("Spacer(minLength: 0)"))
+    private static let rowBounds = NSRect(x: 0, y: 0, width: 720, height: 60)
+
+    /// The row hosted in a window that is never shown, redrawn as sRGB RGBA bytes
+    /// so that every drawing has the same layout.
+    private func hostedPixels(_ child: TaskRun, _ model: AppModel) async throws -> (bytes: [UInt8], width: Int) {
+        let bounds = Self.rowBounds
+        let host = NSHostingView(rootView: DelegatedRunRow(child: child)
+            .frame(width: bounds.width, height: bounds.height)
+            .environment(model).environment(\.colorScheme, .light))
+        let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.frame = bounds
+        host.appearance = NSAppearance(named: .aqua)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(150))
+        host.displayIfNeeded()
+        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let image = try #require(bitmap.cgImage)
+        let context = try #require(CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let data = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+        return (Array(UnsafeBufferPointer(start: data, count: image.width * image.height * 4)), image.width)
+    }
+
+    /// INV-134 on the drawn row: neither the title's length nor the lifecycle
+    /// word's moves the title's leading edge or anything that trails it, and the
+    /// word stays against the trailing edge of its cell.
+    @Test func delegatedRowPinsFlexibleTitleBetweenFixedTrailingClusters() async throws {
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        var short = try task(#"{"runId":"row","state":"failed","delegatedFromRunId":"parent-12345678"}"#)
+        short.title = "Investigate flaky upload"
+        var longTitle = short
+        longTitle.title += String(repeating: " across every remote workspace", count: 6)
+        // The two words end in different letters, so their right edges are repainted.
+        var longWord = try task(#"{"runId":"row","state":"failed","delegatedFromRunId":"parent-12345678","outcomeFacts":{"lifecycle":"failed","checks":"not_configured","review":"not_run","reason":"work_report_contract"}}"#)
+        longWord.title = short.title
+        func textWidth(_ text: String, _ style: NSFont.TextStyle) -> CGFloat {
+            (text as NSString).size(withAttributes: [.font: NSFont.preferredFont(forTextStyle: style)]).width
+        }
+        #expect(textWidth(longWord.terminalWord, .caption2) > textWidth(short.terminalWord, .caption2) + 20)
+        let base = try await hostedPixels(short, model)
+        let titled = try await hostedPixels(longTitle, model)
+        let worded = try await hostedPixels(longWord, model)
+        try #require(base.width == titled.width && base.width == worded.width)
+        try #require(base.bytes.count == titled.bytes.count && base.bytes.count == worded.bytes.count)
+        let width = base.width, height = base.bytes.count / (base.width * 4)
+        let scale = CGFloat(width) / Self.rowBounds.width
+        /// Pixel columns of `a` that visibly differ from `b`'s same column, or
+        /// from its column `against`.
+        func columns(_ a: [UInt8], _ b: [UInt8], _ range: ClosedRange<Int>, against: Int? = nil) -> [Int] {
+            range.filter { x in
+                (0..<height).contains { y in
+                    let p = (y * width + x) * 4, q = (y * width + (against ?? x)) * 4
+                    return (0..<4).contains { abs(Int(a[p + $0]) - Int(b[q + $0])) > 32 }
+                }
+            }
+        }
+        let byTitle = columns(base.bytes, titled.bytes, 0...(width - 1))
+        let byWord = columns(base.bytes, worded.bytes, 0...(width - 1))
+        let titleFirst = try #require(byTitle.first), titleLast = try #require(byTitle.last)
+        let wordFirst = try #require(byWord.first), wordLast = try #require(byWord.last)
+        // A longer word repaints only its own cell.
+        #expect(CGFloat(wordLast - wordFirst) / scale <= textWidth(longWord.terminalWord, .caption2) + 4)
+        // Both words end at the same trailing edge. `blank` is the empty stretch
+        // between the short title and the badge: the card's bare background.
+        let blank = Int(300 * scale)
+        for drawing in [base.bytes, worded.bytes] {
+            let ink = columns(drawing, drawing, wordFirst...wordLast, against: blank)
+            let right = try #require(ink.last)
+            #expect(CGFloat(wordLast - right) / scale <= 3)
+        }
+        // A longer title keeps the shared prefix in place and stops before that cell.
+        #expect(CGFloat(titleFirst) / scale > textWidth(short.title, .caption1) / 2)
+        #expect(CGFloat(titleLast) / scale < CGFloat(wordLast) / scale - DelegatedRunRowLayout.phaseWidth)
     }
 
     @Test func workspaceKeepsDelegatedChildrenFlatAndExcludesOrdinaryLineage() throws {

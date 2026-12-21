@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
 import {
   bindCredentialMutationWindow,
+  credentialProfilePinned,
   credentialProfileUnpinned,
   runCapture,
 } from "@claudexor/core";
@@ -17,7 +18,7 @@ import { Orchestrator, type RunInput } from "@claudexor/orchestrator";
 import { ConformanceReport, HarnessManifest } from "@claudexor/schema";
 import {
   bustCredentialStatusCaches,
-  bustGlobalCredentialStatusCaches,
+  setupLoginObserver,
   bustLoginCredentialState,
 } from "./credential-status-invalidation.js";
 
@@ -67,7 +68,8 @@ function stubAdapter(
   lane: Lane,
   spawns: Array<string | null>,
   behavior: Record<string, Behavior>,
-  unpinned: boolean[] = [],
+  unpinned: boolean[],
+  pinned: boolean[],
   afterStart: AfterStart = {},
 ): HarnessAdapter {
   const id = "stub";
@@ -106,6 +108,7 @@ function stubAdapter(
       const profileId = spec.credential_profile?.profile_id ?? null;
       spawns.push(profileId);
       unpinned.push(credentialProfileUnpinned(spec));
+      pinned.push(credentialProfilePinned(spec));
       const ts = new Date().toISOString();
       const s = spec.session_id;
       const mode = behavior[profileId ?? ""] ?? "serve";
@@ -206,9 +209,15 @@ async function run(
   const repo = await initRepo();
   const spawns: Array<string | null> = [];
   const unpinned: boolean[] = [];
+  const pinned: boolean[] = [];
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  let cancelled = false;
+  const adapter = stubAdapter(lane, spawns, behavior, unpinned, pinned, afterStart);
+  adapter.cancel = async () => {
+    cancelled = true;
+  };
   const res = await new Orchestrator({
-    registry: new Map([["stub", stubAdapter(lane, spawns, behavior, unpinned, afterStart)]]),
+    registry: new Map([["stub", adapter]]),
     reviewers: [],
     preProgressRefusals: {
       live: () => ledger.liveRefusals(),
@@ -233,6 +242,10 @@ async function run(
   return {
     spawns,
     unpinned,
+    pinned,
+    cancelled,
+    spend: events.find((e) => e.type === "budget.observation" && e.payload["kind"] === "spend")
+      ?.payload,
     selected,
     lifecycle: res.lifecycle,
     types: events.map((e) => e.type),
@@ -290,6 +303,9 @@ for (const lane of ["ask", "agent"] as const) {
           // session starts, the structural rotation serves the run on `b`.
           const first = await run(lane, ledger, aRefuses);
           expect(first.spawns).toEqual(["a", "b"]);
+          expect(first.unpinned).toEqual([true, true]);
+          expect(first.pinned).toEqual([false, false]);
+          expect(first.cancelled).toBe(false);
           expect(first.lifecycle).toBe("succeeded");
           expect(first.types).toContain("route.profile.rotated");
           expect(marks(ledger)).toEqual([["stub", "a", null]]);
@@ -304,6 +320,8 @@ for (const lane of ["ask", "agent"] as const) {
           // serves again, its success clears the mark.
           const pinned = await run(lane, ledger, { a: "serve", b: "serve" }, "a");
           expect(pinned.spawns).toEqual(["a"]);
+          expect(pinned.unpinned).toEqual([false]);
+          expect(pinned.pinned).toEqual([true]);
           expect(pinned.lifecycle).toBe("succeeded");
           expect(marks(ledger)).toEqual([]);
           // Run 4: back to the ordinary deterministic order.
@@ -320,7 +338,8 @@ for (const lane of ["ask", "agent"] as const) {
           expect(marks(ledger)).toEqual([]);
           // The adapter's own pre-spawn refusal never started a vendor session:
           // whatever the run does with it, the account is not demoted.
-          await run(lane, ledger, { a: "refuse_before_spawn", b: "serve" });
+          const refused = await run(lane, ledger, { a: "refuse_before_spawn", b: "serve" });
+          expect(refused.spawns[0]).toBe("a");
           expect(marks(ledger)).toEqual([]);
           // A pinned account's refusal fails as-is and demotes nothing.
           const pinned = await run(lane, ledger, { a: "refuse_after_start" }, "a");
@@ -333,7 +352,15 @@ for (const lane of ["ask", "agent"] as const) {
 
       it.each([
         ["a profile mutation", mutateAccountA],
-        ["a login or logout", () => bustGlobalCredentialStatusCaches(noQuota, accounts)],
+        [
+          "another profile's setup login",
+          () =>
+            setupLoginObserver({ quota: noQuota(), accounts }, noReadiness, () => {})(
+              "cursor",
+              "c",
+              true,
+            ),
+        ],
         ["a setup-job login (window entry, proven close)", setupJobLogin],
       ])(
         "a refusal that ends after %s does not recreate the mark it voided",
@@ -431,6 +458,8 @@ for (const lane of ["ask", "agent"] as const) {
           const early = await run(lane, ledger, { a: "overspend" }, "a", undefined, capped);
           expect(early.spawns).toEqual(["a"]);
           expect(early.lifecycle).toBe("failed");
+          expect(early.spend).toMatchObject({ usd: 2, amount_kind: "cash" });
+          expect(early.cancelled).toBe(true);
           expect(marks(ledger)).toEqual([["stub", "a", null]]);
           // Typed progress, then the budget stop: the account served this request.
           const late = await run(
@@ -443,25 +472,12 @@ for (const lane of ["ask", "agent"] as const) {
           );
           expect(late.spawns).toEqual(["a"]);
           expect(late.lifecycle).toBe("failed");
+          expect(late.spend).toMatchObject({ usd: 2, amount_kind: "cash" });
+          expect(late.cancelled).toBe(true);
           expect(late.types).toContain("run.failed");
           expect(marks(ledger)).toEqual([]);
           // The budget stop is not a refusal: the next unpinned run keeps id order.
           expect((await run(lane, ledger, { a: "serve", b: "serve" })).spawns).toEqual(["a"]);
-        });
-      });
-
-      it("every spawn, rotated or not, carries the engine's pin fact to the adapter", async () => {
-        await withTwoAccountPool(async () => {
-          const ledger = new AccountObservationLedger();
-          // The pool's pick and the rotation target are unpinned choices: an
-          // adapter may start either on a bounded last positive status answer.
-          const rotated = await run(lane, ledger, { a: "refuse_after_start", b: "serve" });
-          expect(rotated.spawns).toEqual(["a", "b"]);
-          expect(rotated.unpinned).toEqual([true, true]);
-          // The same account named by the run is a pin: never admitted on it.
-          const pinned = await run(lane, ledger, { a: "serve" }, "a");
-          expect(pinned.spawns).toEqual(["a"]);
-          expect(pinned.unpinned).toEqual([false]);
         });
       });
     },

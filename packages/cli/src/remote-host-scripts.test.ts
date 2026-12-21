@@ -11,18 +11,17 @@ import {
   ROLLBACK_SCRIPT,
   installCommand,
   installPointer,
-  posixQuote,
 } from "./remote-host-scripts.js";
 
 const RECIPIENT = {
   uid: 1000,
   user: "builder",
-  home: "/home/builder",
+  home: "/home/it's",
   hostname: "synthetic-host",
   os: "Linux",
   machine: "x86_64",
 };
-const QUOTED = `'1000' 'builder' '/home/builder' 'synthetic-host' 'Linux' 'x86_64'`;
+const QUOTED = `'1000' 'builder' '/home/it'"'"'s' 'synthetic-host' 'Linux' 'x86_64'`;
 
 const SWIFT = resolve(
   import.meta.dirname,
@@ -58,18 +57,14 @@ describe("the one install transaction shared with the macOS app", () => {
     expect(swiftLiteral(source, "rollbackScript")).toBe(ROLLBACK_SCRIPT);
   });
 
-  it("never asks for elevated rights and keeps every path under the user's home", () => {
+  it("uses a home-relative runtime root without requesting elevated rights", () => {
     for (const script of [INSTALL_SCRIPT, ROLLBACK_SCRIPT]) {
       expect(script).not.toMatch(/\bsudo\b|\bsu\b|\bdoas\b/);
-      expect(script).toContain('root="$HOME/.claudexor/remote"');
+      expect(script).toMatch(/^\w+="\$HOME\/\.claudexor\/remote"$/m);
     }
   });
 
-  it("quotes every remote argument for a POSIX login shell", () => {
-    expect(posixQuote("it's")).toBe(`'it'"'"'s'`);
-  });
-
-  it("gives a controller-side install one writing step, with its own directory and pointer", () => {
+  it("quotes the recipient in one install step with its own directory and pointer", () => {
     const sha = "a".repeat(64);
     const flow = "b".repeat(32);
     const install = installCommand(RECIPIENT, "9.0.1", sha, flow);
@@ -95,14 +90,13 @@ describe("the one install transaction shared with the macOS app", () => {
   });
 
   it("reads an installed runtime's two small files and runs nothing from its directory", () => {
-    expect(PREFLIGHT_SCRIPT).toContain('"$dir/runtime.json"');
-    expect(PREFLIGHT_SCRIPT).toContain('"$dir/.archive-sha256"');
+    const dir = /"(\$\w+)\/runtime\.json"/.exec(PREFLIGHT_SCRIPT)?.[1];
+    expect(dir).toBeDefined();
+    expect(PREFLIGHT_SCRIPT).toContain(`"${dir}/.archive-sha256"`);
     expect(PREFLIGHT_SCRIPT).not.toContain("bin/claudexor");
     expect(PREFLIGHT_SCRIPT).not.toContain("remote probe");
-    // No path in that directory stands where the shell runs a command.
-    expect(PREFLIGHT_SCRIPT).not.toMatch(
-      /(?:^|[;&|({]|\$\(|\bthen|\bdo|\belse)\s*"?\$(?:dir|file|root\/\$target)/m,
-    );
+    // Reading the files needs no shell variable in command position.
+    expect(PREFLIGHT_SCRIPT).not.toMatch(/(?:^|[;&|({]|\$\(|\bthen|\bdo|\belse)\s*"?\$\w+/m);
   });
 
   it.skipIf(process.platform === "win32")(

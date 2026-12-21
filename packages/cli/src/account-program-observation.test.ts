@@ -332,11 +332,14 @@ it("a fresh account read asks again while a passive read shares its pending proc
   await f.catalog();
   f.setVersion("2.0.0");
   const acquire = vi.fn(async () => "fresh");
-  await Promise.all(
+  const fresh = Promise.all(
     Array.from({ length: 18 }, () =>
       accountObservations.read("refresh", f.profile, acquire, true, f.program),
     ),
   );
+  // Join while the version process is pending, with 1.0.0 still cached.
+  const [passive] = await Promise.all([f.catalog(), fresh]);
+  expect(passive[0]!.catalog?.sourceProgram?.version).toBe("2.0.0");
   expect(f.calls()).toBe(2);
   expect(acquire).toHaveBeenCalledOnce();
   expect((await f.catalog())[0]!.catalog?.sourceProgram?.version).toBe("2.0.0");

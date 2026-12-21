@@ -7,8 +7,9 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -71,10 +72,12 @@ describe("util", () => {
   it("hashes JSON stably regardless of key order", () => {
     expect(hashJson({ a: 1, b: 2 })).toBe(hashJson({ b: 2, a: 1 }));
     expect(stableStringify({ b: 2, a: 1 })).toBe('{"a":1,"b":2}');
-  });
-
-  it("sha256 has the expected prefix", () => {
-    expect(sha256("x")).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(sha256("x")).toBe(
+      "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+    );
+    expect(hashJson({ b: 2, a: 1 })).toBe(
+      "sha256:43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777",
+    );
   });
 
   it("newId is unique and prefixed", () => {
@@ -90,8 +93,7 @@ describe("util", () => {
 
   it("redacts obvious secret tokens", () => {
     const redacted = redactSecrets("token ghp_" + "a".repeat(36) + " end");
-    expect(redacted).toContain("[redacted]");
-    expect(redacted).not.toContain("ghp_aaaa");
+    expect(redacted).toBe("token [redacted] end");
     expect(detects("token ghp_" + "a".repeat(36))).toBe(true);
     expect(detects("ordinary prompt")).toBe(false);
   });
@@ -103,7 +105,9 @@ describe("util", () => {
     expect(redactSecrets(cursor)).toBe("[redacted]");
     expect(redactSecrets(openrouter)).toBe("[redacted]");
     expect(redactSecrets(jwt)).toBe("[redacted]");
-    expect(redactSecrets("Authorization: Bearer " + "d".repeat(40))).toContain("[redacted]");
+    expect(redactSecrets("Authorization: Bearer " + "d".repeat(40))).toBe(
+      "Authorization: [redacted]",
+    );
     expect(detects(cursor)).toBe(true);
     expect(detects(jwt)).toBe(true);
     // Length-gated: ordinary prose must not be redacted.
@@ -119,7 +123,7 @@ describe("util", () => {
     expect(redactSecrets(`before ${pem} after`)).toBe("before [redacted] after");
     expect(redactSecrets("ya29." + "e".repeat(30))).toBe("[redacted]");
     expect(redactSecrets("npm_" + "f".repeat(30))).toBe("[redacted]");
-    expect(redactSecrets("xoxe-" + "g1-".repeat(8))).toContain("[redacted]");
+    expect(redactSecrets("xoxe-" + "g1-".repeat(8))).toMatch(/^\[redacted\]-?$/);
     expect(redactSecrets("xoxc-" + "h".repeat(20))).toBe("[redacted]");
     // Prose stays untouched.
     expect(detects("the npm_ prefix and ya29 are token families")).toBe(false);
@@ -139,13 +143,36 @@ describe("util", () => {
   });
 
   it("uses an empty v3 namespace without probing the legacy roots", () => {
-    const config = process.env.CLAUDEXOR_CONFIG_DIR;
+    const home = mkdtempSync(join(tmpdir(), "cx-config-path-"));
+    const legacy = join(home, ".claudexor");
+    const current = join(legacy, "v3");
     try {
-      delete process.env.CLAUDEXOR_CONFIG_DIR;
-      expect(userConfigDir()).toMatch(/\.claudexor\/v3$/);
+      fs.mkdirSync(join(legacy, "v2"), { recursive: true });
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("CLAUDEXOR_CONFIG_DIR", undefined);
+      const operations = [
+        "existsSync",
+        "lstatSync",
+        "statSync",
+        "readdirSync",
+        "openSync",
+        "readFileSync",
+      ] as const;
+      const probes = operations.map((name) => vi.spyOn(fs, name));
+      const config = userConfigDir();
+      const reads = probes.flatMap((spy) => spy.mock.calls.map(([path]) => String(path)));
+      expect(config).toBe(current);
+      expect(
+        reads.filter(
+          (path) =>
+            path === legacy ||
+            (path.startsWith(legacy + sep) && path !== current && !path.startsWith(current + sep)),
+        ),
+      ).toEqual([]);
     } finally {
-      if (config === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
-      else process.env.CLAUDEXOR_CONFIG_DIR = config;
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });
@@ -162,9 +189,27 @@ describe("fsyncDirectory win32 tolerance", () => {
     flush.closed.length = 0;
   }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
+  function checkFlush(path: string, platform: NodeJS.Platform, refuses = false) {
+    const opened = vi.spyOn(fs, "openSync");
+    const synced = vi.spyOn(fs, "fsyncSync");
+    const closed = vi.spyOn(fs, "closeSync");
+    try {
+      const run = () => fsyncDirectory(path, platform);
+      if (refuses) expect(run).toThrow(/EACCES/);
+      else expect(run).not.toThrow();
+      const fd = opened.mock.results[0]?.value;
+      expect(opened.mock.calls.map(([name]) => name)).toEqual([path]);
+      expect(synced.mock.calls).toEqual([[fd]]);
+      expect(closed.mock.calls).toEqual([[fd]]);
+    } finally {
+      opened.mockRestore();
+      synced.mockRestore();
+      closed.mockRestore();
+    }
+  }
   it("tolerates the refused flush on win32 and still closes the handle", () => {
     const dir = refusingDir();
-    expect(() => fsyncDirectory(dir, "win32")).not.toThrow();
+    checkFlush(dir, "win32");
     // The tolerance must not leak the descriptor it swallowed the error on.
     expect(flush.closed).toHaveLength(1);
   });
@@ -172,7 +217,7 @@ describe("fsyncDirectory win32 tolerance", () => {
   it("propagates the refused flush on every platform that has the mechanism", () => {
     for (const platform of ["darwin", "linux", "freebsd"] as const) {
       const dir = refusingDir();
-      expect(() => fsyncDirectory(dir, platform)).toThrow(/EACCES/);
+      checkFlush(dir, platform, true);
     }
     expect(flush.closed).toHaveLength(3);
   });
@@ -180,8 +225,8 @@ describe("fsyncDirectory win32 tolerance", () => {
   it("flushes for real when the platform does not refuse", () => {
     const dir = mkdtempSync(join(tmpdir(), "claudexor-flush-ok-"));
     roots.push(dir);
-    expect(() => fsyncDirectory(dir, "win32")).not.toThrow();
-    expect(() => fsyncDirectory(dir, "linux")).not.toThrow();
+    checkFlush(dir, "win32");
+    checkFlush(dir, "linux");
     expect(flush.closed).toHaveLength(0);
   });
 

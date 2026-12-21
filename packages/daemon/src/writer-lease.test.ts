@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -41,7 +42,7 @@ function known(pid: number, start = `linux:${pid}`): KnownProcessIdentity {
   };
 }
 
-function knownDarwin(pid: number, start = `darwin:${pid}:1`): KnownProcessIdentity {
+function knownDarwin(pid: number, start = `darwin:${pid}:000001`): KnownProcessIdentity {
   return {
     status: "known",
     pid,
@@ -487,6 +488,11 @@ describe("daemon lease-owner capability", () => {
       status: "capable",
       reason: "legacy_process_present",
     });
+    const different = depsFor(observation(known(45), "Z"));
+    expect(classifyDaemonLeaseOwner({ pid: 44, token: "legacy" }, different)).toMatchObject({
+      status: "capable",
+      reason: "legacy_process_present",
+    });
   });
 
   it("fails closed when an identity-bearing owner cannot be observed", () => {
@@ -765,19 +771,32 @@ describe("generation-bound writer-lease recovery", () => {
     expect(() => acquireWithDependencies(socketPath, recoveryDeps())).toThrowError(
       expect.objectContaining({ code: "daemon_writer_busy", status: 409 }),
     );
-  });
-
-  it("fences release to the exact main owner and never removes a successor", () => {
-    const lease = acquireWithDependencies(
-      socketPath,
-      depsFor(observation(known(process.pid, "linux:999"), "S")),
+    expect(readdirSync(leasePath)).toEqual([]);
+    const malformed = '{"pid":';
+    writeFileSync(join(leasePath, "owner.json"), malformed);
+    expect(() => acquireWithDependencies(socketPath, recoveryDeps())).toThrowError(
+      expect.objectContaining({ code: "daemon_writer_busy", status: 409 }),
     );
-    rmSync(leasePath, { recursive: true });
-    const successor = { pid: process.pid + 1, token: "successor" };
-    seedOwner(successor);
-
-    lease.release();
-    expect(JSON.parse(readFileSync(join(leasePath, "owner.json"), "utf8"))).toEqual(successor);
-    expect(lstatSync(leasePath).isDirectory()).toBe(true);
+    expect(readFileSync(join(leasePath, "owner.json"), "utf8")).toBe(malformed);
   });
+
+  it.each(["both", "pid", "token"] as const)(
+    "keeps a successor whose %s changed when the previous writer releases",
+    (changed) => {
+      const lease = acquireWithDependencies(
+        socketPath,
+        depsFor(observation(known(process.pid, "linux:999"), "S")),
+      );
+      rmSync(leasePath, { recursive: true });
+      const successor = {
+        pid: changed === "token" ? lease.owner.pid : process.pid + 1,
+        token: changed === "pid" ? lease.owner.token : "successor",
+      };
+      seedOwner(successor);
+
+      lease.release();
+      expect(lstatSync(leasePath, { throwIfNoEntry: false })?.isDirectory()).toBe(true);
+      expect(JSON.parse(readFileSync(join(leasePath, "owner.json"), "utf8"))).toEqual(successor);
+    },
+  );
 });

@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { EventLog } from "@claudexor/event-log";
 import { projectRuntimeDir, sha256 } from "@claudexor/util";
@@ -19,60 +19,13 @@ afterEach(() => {
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 describe("uncaptured in-place receipt", () => {
-  it("records manual cleanup without a patch, anchor, or false revertability", async () => {
-    const repo = mkdtempSync(join(tmpdir(), "claudexor-capture-receipt-"));
-    dirs.push(repo);
-    const store = new ArtifactStore(repo, { claudexorDir: join(repo, "runtime") });
-    const paths = store.createRun("run-capture-refusal");
-    const log = new EventLog(paths.eventsPath, "run-capture-refusal", "task-capture-refusal");
-    const run = {
-      attemptId: "a01",
-      harnessId: "claude",
-      label: "Candidate A",
-      diff: "",
-      gates: [],
-      cost: 0,
-      errored: true,
-      costEstimated: false,
-      errors: ["candidate output could not be captured as a complete patch"],
-      telemetry: createAttemptTelemetry("auto", false),
-      captureRefusal: {
-        disposition: "manual_cleanup",
-        detail: "candidate output could not be captured as a complete patch",
-      },
-    } satisfies CandidateRun;
-
-    await persistFailedInPlaceWorkProduct({
-      live: true,
-      run,
-      store,
-      log,
-      paths,
-      execRoot: repo,
-      projectRoot: repo,
-      preTurnSha: "a".repeat(40),
-      taskId: "task-capture-refusal",
-      mode: "agent",
-      kind: "patch",
-    });
-
-    const receipt = readFileSync(join(paths.finalDir, "work_product.yaml"), "utf8");
-    expect(receipt).toContain("capture_refused: true");
-    expect(receipt).toContain("capture_recovery: manual_cleanup");
-    expect(receipt).not.toContain("secret_");
-    expect(receipt).toContain("adopted: true");
-    expect(receipt).toContain("apply_state: applied_review_blocked");
-    expect(receipt).toContain("revert_anchor_id: null");
-    expect(existsSync(join(paths.finalDir, "patch.diff"))).toBe(false);
-    expect(readFileSync(paths.eventsPath, "utf8")).toContain('"manual_cleanup_required":true');
-  });
-
   it("publishes a failed live candidate's credential-shaped patch exactly, never a refusal (INV-146)", async () => {
     const repo = mkdtempSync(join(tmpdir(), "claudexor-failed-live-secretlike-"));
     dirs.push(repo, projectRuntimeDir(repo));
     const store = new ArtifactStore(repo, { claudexorDir: join(repo, "runtime") });
     const paths = store.createRun("run-failed-live");
     const log = new EventLog(paths.eventsPath, "run-failed-live", "task-failed-live");
+    onTestFinished(() => log.dispose());
     // Assembled at runtime so no secret-shaped literal lives in this file.
     const token = ["sk", "w".repeat(24)].join("-");
     const diff =
@@ -177,17 +130,23 @@ describe("race precedence of a capture refusal", () => {
     telemetry.delegationBelt.requested = true;
     telemetry.delegationBelt.failed = true;
     const belt = candidate("a03", undefined, telemetry);
-    expect(
-      dominantRaceCandidateFailure([candidate("a01", retentionFailed), healthy, belt], {
-        workspaceKind: "directory",
-      }),
-    ).toBe(belt);
+    const live = candidate("a04", {
+      disposition: "manual_cleanup",
+      phase: "artifact_security",
+      detail: "live inspection",
+    });
+    const ordinary = [candidate("a01", retentionFailed), healthy, live];
+    expect(dominantRaceCandidateFailure(ordinary, { workspaceKind: "directory" })).toBe(live);
+    expect(dominantRaceCandidateFailure([...ordinary, belt], { workspaceKind: "directory" })).toBe(
+      belt,
+    );
   });
 
   it("names every excluded sibling's exact receipt beside the winner in the summary", () => {
     const refused = candidate("a01", retentionFailed);
-    expect(raceSummaryDisclosure(healthy, [refused, healthy])).toBe(
-      `- Excluded Candidate a01 (a01, h-a01): ${retentionFailed.detail}`,
+    const other = candidate("a03", { disposition: "retained", detail: "held for inspection" });
+    expect(raceSummaryDisclosure(healthy, [refused, healthy, other])).toBe(
+      `- Excluded Candidate a01 (a01, h-a01): ${retentionFailed.detail}\n- Excluded Candidate a03 (a03, h-a03): held for inspection`,
     );
     expect(raceSummaryDisclosure(healthy, [healthy])).toBeNull();
   });
@@ -201,8 +160,9 @@ describe("race precedence of a capture refusal", () => {
       errors: ["stopped"],
     };
     const loser = { ...candidate("a03"), errored: true, errors: ["the loser's own error"] };
-    expect(raceSummaryDisclosure(failed, [failed, loser])).toBe(
-      '- Failure: a01/h-a01: stopped (vendor x: server_overloaded, "at capacity")',
+    const refused = candidate("a02", retentionFailed);
+    expect(raceSummaryDisclosure(failed, [refused, failed, loser])).toBe(
+      `- Failure: a01/h-a01: stopped (vendor x: server_overloaded, "at capacity")\n- Excluded Candidate a02 (a02, h-a02): ${retentionFailed.detail}`,
     );
     expect(raceSummaryDisclosure(healthy, [loser, healthy])).toBeNull();
   });

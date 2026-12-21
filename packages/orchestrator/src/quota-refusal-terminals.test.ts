@@ -102,29 +102,14 @@ describe("pinned typed limit terminals carry the quota basis", () => {
             yield* namedLimit(emit, "five_hour");
           },
         });
-        expect(o.result.lifecycle, JSON.stringify(failureOf(o).safeMessage)).toBe("failed");
-        expect(failureOf(o).phase, failureOf(o).safeMessage).not.toBe("routing");
-        // A pin never rotates.
-        expect(o.spawns.every((spawn) => spawn.profile === "a")).toBe(true);
-        expect(failureOf(o)).toMatchObject(providerLimit("five_hour"));
+        const failure = failureOf(o);
+        expect(o.result.lifecycle, failure.safeMessage).toBe("failed");
+        expect(failure.phase, failure.safeMessage).not.toBe("routing");
+        expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
+        expect(failure).toMatchObject(providerLimit("five_hour"));
       });
     }
   }
-
-  it("a pinned Plan that succeeds stays a success", async () => {
-    const o = await run({
-      mode: "plan",
-      profiles: ["a"],
-      pinned: "a",
-      capabilities: planCapable,
-      script: function* ({ emit }) {
-        yield emit({ type: "started", payload: { native_session_id: "sid-plan" } });
-        yield emit({ type: "message", text: "1. Build the dashboard", final: true });
-        yield emit({ type: "completed" });
-      },
-    });
-    expect(o.result.lifecycle).toBe("succeeded");
-  });
 
   it("an unpinned Plan limit keeps its previous harness terminal", async () => {
     const o = await run({
@@ -196,6 +181,7 @@ describe("pinned typed limit terminals carry the quota basis", () => {
           : namedLimit(emit, "weekly", LATER);
       },
     });
+    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "a"]);
     const failure = failureOf(o);
     // The run's reset is the latest; no single candidate's window is paired with it.
     expect(failure).toMatchObject(providerLimit(null, LATER));
@@ -240,6 +226,7 @@ describe("pinned typed limit terminals carry the quota basis", () => {
     expect(o.spawns.map((spawn) => spawn.profile)).toEqual(["a"]);
     const failure = failureOf(o);
     expect(failure.phase).toBe("harness");
+    expect(failure.safeMessage).toContain("connection reset");
     expect(failure.code).not.toBe("subscription_window_exhausted");
     expect(failure.quotaRefusal).toBeUndefined();
     expect(failure.resetsAt).toBeNull();
@@ -273,8 +260,10 @@ describe("pinned typed limit terminals carry the quota basis", () => {
       throw new Error("adapter stream broke");
     });
     expect(o.result.lifecycle).toBe("failed");
-    expect(failureOf(o).quotaRefusal).toBeUndefined();
-    expect(failureOf(o).code).not.toBe("subscription_window_exhausted");
+    const failure = failureOf(o);
+    expect(failure.safeMessage).toContain("adapter stream broke");
+    expect(failure.quotaRefusal).toBeUndefined();
+    expect(failure.code).not.toBe("subscription_window_exhausted");
   });
 
   // The second review's shapes: an overload/429 api_retry frame (mapped to a
@@ -357,23 +346,22 @@ describe("pinned typed limit terminals carry the quota basis", () => {
         yield emit({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } });
       })(),
     );
-  for (const retry of [overload, apiRetry]) {
-    it(`a Plan ${retry === overload ? "overload" : "rate-limit"} retry then Claude's HTTP 401 keeps the authentication terminal`, async () => {
-      const o = await pinnedPlan((emit) => nativeEnd(emit, [retry, apiFailure(401)]));
-      expect(o.spawns.map((spawn) => spawn.profile)).toEqual(["a"]);
-      const failure = failureOf(o);
-      expect(failure.phase).toBe("harness");
-      expect(failure.code).not.toBe("subscription_window_exhausted");
-      expect(failure.quotaRefusal).toBeUndefined();
-      expect(failure.resetsAt).toBeNull();
-      expect(failure.vendorFailure).toMatchObject({ source: "claude_stdout" });
+  it.each([
+    ["no retry", []],
+    ["overload retry", [overload]],
+    ["rate-limit retry", [apiRetry]],
+  ] as const)("preserves Claude HTTP 401 on a pinned Plan with %s", async (_label, prior) => {
+    const o = await pinnedPlan((emit) => nativeEnd(emit, [...prior, apiFailure(401)]));
+    expect(o.spawns.map((spawn) => spawn.profile)).toEqual(["a"]);
+    const failure = failureOf(o);
+    expect(failure.phase).toBe("harness");
+    expect(failure.code).not.toBe("subscription_window_exhausted");
+    expect(failure.quotaRefusal).toBeUndefined();
+    expect(failure.resetsAt).toBeNull();
+    expect(failure.vendorFailure).toMatchObject({
+      source: "claude_stdout",
+      message: expect.stringMatching(/^API Error: 401 /),
     });
-  }
-
-  it("a pinned Plan's Claude HTTP 401 without a retry stays a harness failure", async () => {
-    const o = await pinnedPlan((emit) => nativeEnd(emit, [apiFailure(401)]));
-    expect(failureOf(o).phase).toBe("harness");
-    expect(failureOf(o).quotaRefusal).toBeUndefined();
   });
 
   it("a Plan retry limit ending in Claude's own HTTP 429 stays a typed provider limit", async () => {
@@ -400,12 +388,26 @@ describe("pinned typed limit terminals carry the quota basis", () => {
     expect(failureOf(o)).toMatchObject(providerLimit("five_hour"));
   });
 
-  it("a Plan whose Claude retry recovered and finished stays a success", async () => {
-    const o = await pinnedPlan((emit) => [
-      ...claude(emit, [apiRetry]),
-      emit({ type: "message", text: "1. Build the dashboard", final: true }),
-      emit({ type: "completed" }),
-    ]);
-    expect(o.result.lifecycle).toBe("succeeded");
-  });
+  it.each([false, true])(
+    "a pinned Plan stays successful after a final answer (retry=%s)",
+    async (retry) => {
+      const o = await run({
+        mode: "plan",
+        profiles: retry ? ["a", "b"] : ["a"],
+        pinned: "a",
+        capabilities: planCapable,
+        script: function* ({ emit }) {
+          yield emit({
+            type: "started",
+            payload: { native_session_id: retry ? "sid-claude" : "sid-plan" },
+          });
+          if (retry) yield* claude(emit, [apiRetry]);
+          yield emit({ type: "message", text: "1. Build the dashboard", final: true });
+          yield emit({ type: "completed" });
+        },
+      });
+      expect(o.result.lifecycle).toBe("succeeded");
+      expect(o.spawns.map((s) => s.profile)).toEqual(["a"]);
+    },
+  );
 });

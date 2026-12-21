@@ -32,5 +32,31 @@ describe("image quota on ordinary agent budget rails", () => {
     for (const observation of observations) ledger.observe(observation);
     expect(ledger.cooldownActive("codex", "vendor_native", "work")).toBe(false);
     expect(ledger.bindingPaceSlack("codex", "vendor_native", "work")).toBeNull();
+    const now = Date.parse(event.ts);
+    for (const kind of ["image", "text"] as const) {
+      const snapshots = new BudgetLedger();
+      snapshots.observeQuotaSnapshot({
+        subject: {
+          harness: "codex",
+          credential_route: "vendor_native",
+          plan_label: null,
+          subject_id: "work",
+        },
+        source: "codex_app_server_event",
+        observed_at: event.ts,
+        freshness: "fresh",
+        constraints: [
+          {
+            ...event.quota!.constraints[0]!,
+            applies_to_request_kinds: [kind],
+            cooldown_until: null,
+          },
+        ],
+      });
+      const address = ["codex", "vendor_native", "work", now] as const;
+      expect(snapshots.cooldownActive(...address)).toBe(kind === "text");
+      if (kind === "image") expect(snapshots.bindingPaceSlack(...address)).toBeNull();
+      else expect(snapshots.bindingPaceSlack(...address)).toBe(-1);
+    }
   });
 });

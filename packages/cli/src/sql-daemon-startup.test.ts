@@ -351,6 +351,7 @@ function seedCopiedJournal(f: Fixture, count = 1, promptBytes = 16) {
   );
   return {
     source: join(journalPartitionDirectory(source, "global"), "journal.bin"),
+    working: join(journalPartitionDirectory(journalRoot, "global"), "journal.bin"),
     archived: join(
       journalPartitionDirectory(join(f.daemon, "journal-legacy"), "global"),
       "journal.bin",
@@ -443,9 +444,11 @@ describe.skipIf(!sqlite)("production SQL daemon startup process qualification", 
     );
     expect(later.store?.commit?.failures).toBe(0);
     const health = await f.rpc().health();
-    expect(ControlDaemonStatus.parse(health).store?.commit?.failures).toBe(0);
-    expect(daemonStoreLine(health)).toMatch(
-      /; COMMIT since store open: \d+ call\(s\), 0 failed, last /,
+    const commit = ControlDaemonStatus.parse(health).store?.commit;
+    expect(commit?.failures).toBe(0);
+    expect(commit?.attempts).toBeGreaterThanOrEqual(later.store!.commit!.attempts);
+    expect(daemonStoreLine(health)).toContain(
+      `; COMMIT since store open: ${commit!.attempts} call(s), 0 failed, last `,
     );
     await f.stop();
     expect(existsSync(join(f.daemon, "journal"))).toBe(false);
@@ -609,7 +612,7 @@ describe.skipIf(!sqlite)("production SQL daemon startup process qualification", 
     expect(status.store?.commit).toBeNull();
     await f.stop();
     expect(hash(legacy.source)).toBe(original);
-    expect(existsSync(join(f.daemon, "journal"))).toBe(true);
+    expect(hash(legacy.working)).toBe(original);
     expect(existsSync(f.database)).toBe(false);
   }, 60_000);
 

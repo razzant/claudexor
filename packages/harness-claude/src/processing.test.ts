@@ -35,6 +35,9 @@ describe("Claude processing", () => {
         });
         expect(args[args.indexOf("--model") + 1]).toBe("claude-fable-5-1");
         expect(args[args.indexOf("--effort") + 1]).toBe("high");
+        expect(args.flatMap((arg, i) => (arg === "--resume" ? [args[i + 1]] : []))).toEqual(
+          resume_session_id ? [resume_session_id] : [],
+        );
       }
   });
   it("does not write settings for old callers", () => {
@@ -101,12 +104,23 @@ describe("Claude processing", () => {
     // Listing Ultrafast does not make it a submitted mode.
     expect(prepareClaudeProcessing("ultrafast").submitted).toBe("standard");
   });
-  it("no-paid policy supplies ordinary settings without changing the model", () => {
-    expect(prepareClaudeProcessing("fast", true, false)).toMatchObject({
+  it("no-paid policy supplies ordinary settings without changing the model", async () => {
+    const ordinary = {
       requested: "fast",
       submitted: "standard",
       submittedNative: "fastMode=false",
+    };
+    expect(prepareClaudeProcessing("fast", true, false)).toMatchObject(ordinary);
+    const prepared = await prepareClaudeSessionProcessing({
+      preference: "fast",
+      model: "claude-fable-5-1",
+      effort: null,
+      cwd: "/repo",
+      authPreference: "subscription",
+      allowPaid: false,
     });
+    expect(prepared.model).toBe("claude-fable-5-1");
+    expect(prepared.receipt).toMatchObject(ordinary);
   });
   it("keeps a saved explicit ordinary setting included without rewriting legacy input", () => {
     const ordinary = prepareClaudeProcessing(undefined, false);
@@ -133,7 +147,7 @@ describe("Claude processing", () => {
   it("uses message_delta speed instead of interpreting service_tier as speed", () => {
     const receipt = prepareClaudeProcessing("fast");
     const observe = claudeProcessingObserver(receipt, claudeProcessingCost(receipt, true));
-    observe(
+    const initial = observe(
       {
         type: "stream_event",
         event: {
@@ -141,9 +155,10 @@ describe("Claude processing", () => {
           message: { id: "m", model: "opus", usage: { service_tier: "standard" } },
         },
       },
-      [],
+      [event()],
       "s",
     );
+    expect(initial?.[0].processing).toMatchObject({ observed: "unknown", observedNative: [] });
     expect(
       observe(
         { type: "stream_event", event: { type: "message_delta", usage: { speed: "fast" } } },

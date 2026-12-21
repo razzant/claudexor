@@ -24,6 +24,7 @@ import {
 
 const observed = vi.hoisted(() => ({
   version: "1.1.13",
+  onGate: null as null | ((count: number) => void),
   /** What the next observations answer, one each, before `version` again. */
   sequence: [] as Array<string | null>,
   options: [] as CliRunLoopOptions[],
@@ -56,6 +57,7 @@ vi.mock("@claudexor/core", async (original) => {
       options?: { environment?: NodeJS.ProcessEnv; cwd?: string; windowsConsole?: string },
     ) => {
       observed.gates.push(options);
+      observed.onGate?.(observed.gates.length);
       const version = observed.sequence.length > 0 ? observed.sequence.shift()! : observed.version;
       // The core keys an observation by file identity and version.
       return { selection: { version }, program: null, key: `fixture:${version}` };
@@ -126,6 +128,7 @@ afterEach(() => {
   observed.captures.length = 0;
   observed.gates.length = 0;
   observed.models = null;
+  observed.onGate = null;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 function spec(
@@ -161,6 +164,10 @@ function spec(
     input_file_dir: inputFileDir,
   });
 }
+const fileDigest = (text: string) => ({
+  bytes: Buffer.byteLength(text),
+  hash: createHash("sha256").update(text).digest("hex"),
+});
 const answerOf = (events: HarnessEvent[]) =>
   JSON.parse(events.find((event) => event.type === "message" && event.final)!.text!) as {
     bytes: number;
@@ -180,11 +187,18 @@ async function collect(input: HarnessRunSpec): Promise<HarnessEvent[]> {
 }
 
 describe("AGY Windows console policy", () => {
-  it("keeps the version probe console-less, like the run", async () => {
-    const manifest = await createAgyAdapter({ prepareProfileKeychain: () => undefined }).discover();
-    expect(manifest.version).toBe("1.1.13");
-    expect(observed.captures).toEqual([expect.objectContaining({ windowsConsole: "none" })]);
-  });
+  it.each(["1.1.13", "1.5.8"])(
+    "keeps the %s version probe console-less and the historical model stamp separate",
+    async (version) => {
+      observed.version = version;
+      const manifest = await createAgyAdapter({
+        prepareProfileKeychain: () => undefined,
+      }).discover();
+      expect(manifest.version).toBe(version);
+      expect(manifest.capabilities.known_models_verified_against).toBe("1.1.13");
+      expect(observed.captures).toEqual([expect.objectContaining({ windowsConsole: "none" })]);
+    },
+  );
 });
 
 describe("AGY doctor minimum CLI versions (#653)", () => {
@@ -361,15 +375,34 @@ describe("AGY native raw stdin selection", () => {
     );
     const codes = events.map((event) => event.payload?.["code"]);
     expect(codes).toContain("agy_readonly_access_note");
-    expect(codes).toContain("agy_readonly_session_policy");
+    expect(events.filter((e) => e.payload?.code === "agy_readonly_session_policy")).toMatchObject([
+      {
+        type: "status",
+        session_id: input.session_id,
+        payload: { deny: ["command(*)", "write_file(*)"] },
+      },
+    ]);
     expect(codes).not.toContain("agy_read_grant_unavailable");
   });
 
-  it("refuses a readonly run whose settings cannot be read, before spawning", async () => {
+  it.each([
+    ["{ not json", "settings.json is not valid JSON"],
+    ["{ nope", "settings.json is not valid JSON"],
+    [
+      JSON.stringify({ permissions: { deny: "command(*)" } }),
+      "settings.json permissions.deny is not a list of rules",
+    ],
+    [
+      JSON.stringify({ permissions: { ask: [{ rule: 1 }] } }),
+      "settings.json permissions.ask is not a list of rules",
+    ],
+    [
+      JSON.stringify({ permissions: { allow: [7] } }),
+      "settings.json permissions.allow is not a list of rules",
+    ],
+  ])("refuses readonly before spawning for invalid settings %s", async (saved, reason) => {
     const input = spec("Review.", undefined, "readonly");
-    const settingsPath = agySettingsPath(input.credential_profile!.isolation_locator!);
-    mkdirSync(dirname(settingsPath), { recursive: true });
-    writeFileSync(settingsPath, "{ not json");
+    const settingsPath = saveProfile(input, saved);
     const events = await collect(input);
     // Unknown is not empty: no overlay that could replace rules agy may still
     // read, and no run without the denial the readonly note promises.
@@ -377,9 +410,9 @@ describe("AGY native raw stdin selection", () => {
     expect(events.map((event) => event.type)).toEqual(["error", "completed"]);
     expect(events[0]).toMatchObject({
       payload: { code: "agy_readonly_session_policy_unavailable" },
-      error: expect.stringMatching(/nothing was sent: settings\.json is not valid JSON$/),
+      error: `agy readonly cannot deny commands and writes for this run, so nothing was sent: ${reason}`,
     });
-    expect(readFileSync(settingsPath, "utf8")).toBe("{ not json");
+    expect(readFileSync(settingsPath, "utf8")).toBe(saved);
   });
 
   // Review rl-20261108T203611 (Astra): with valid rules and a grant that
@@ -483,24 +516,30 @@ describe("AGY native raw stdin selection", () => {
     });
     expect(existsSync(settingsFile)).toBe(false);
     const codes = codesOf(events);
-    expect(codes).toContain("agy_workspace_write_session_policy");
+    const policies = events.filter(
+      (event) => event.payload?.code === "agy_workspace_write_session_policy",
+    );
+    expect(policies).toMatchObject([
+      { type: "status", session_id: input.session_id, payload: { requested: TERMINAL } },
+    ]);
+    expect(policies[0]?.text).toContain("request agy's terminal sandbox");
+    expect(policies[0]?.text).toContain("Requested, not observed");
+    expect(policies[0]?.text).toContain("it is no isolation for untrusted code");
+    expect(policies[0]?.text).toContain("on a personal account also outside the sandbox");
     expect(codes).not.toContain("agy_read_grant_unavailable");
     expect(codes).not.toContain("agy_readonly_access_note");
     expect(codes).not.toContain("agy_readonly_session_policy");
-    expect(
-      events.find((event) => event.payload?.["code"] === "agy_workspace_write_session_policy")
-        ?.text,
-    ).toContain("request agy's terminal sandbox");
   });
 
-  it("keeps the read grant of every agy run, also for a profile without settings", async () => {
+  it.each(["missing", "null"])("keeps the read grant with %s permissions", async (state) => {
     observed.version = "1.5.14";
     const input = spec(oversized, undefined, "workspace_write", runDir());
+    if (state === "null") saveProfile(input, { permissions: null });
     const events = await collect(input);
     expect(profileOf(input)).toEqual({ permissions: { allow: [GRANT] } });
     const answer = answerOf(events);
     // The input is read through that grant; the session file names no list.
-    expect(answer.files.task?.bytes).toBe(Buffer.byteLength(oversized));
+    expect(answer.files.task).toEqual(fileDigest(oversized));
     expect(answer.settings).toEqual(TERMINAL);
     expect(codesOf(events)).not.toContain("agy_read_grant_unavailable");
   });
@@ -639,33 +678,59 @@ describe("AGY native raw stdin selection", () => {
     expect(codesOf(refused)).not.toContain("agy_workspace_write_session_policy");
   });
 
-  it("checks all three lists before saving the grant or requesting the terminal mode", async () => {
-    observed.version = "1.5.14";
-    const input = spec("Fix it.", undefined, "workspace_write");
-    const saved = JSON.stringify({
-      permissions: { allow: ["command(git status)"], deny: "command(sudo)" },
-    });
-    const settingsPath = saveProfile(input, saved);
-    const events = await collect(input);
-    // Ordinary inline work still runs, with neither the grant nor the request.
-    expect(observed.options).toHaveLength(1);
-    expect(observed.options[0]!.args).not.toContain("--settings");
-    expect(observed.options[0]!.args).toContain("accept-edits");
-    expect(readFileSync(settingsPath, "utf8")).toBe(saved);
-    const unavailable = events.find(
-      (event) => event.payload?.["code"] === "agy_workspace_write_session_policy_unavailable",
-    );
-    expect(unavailable?.text).toMatch(/: settings\.json permissions\.deny is not a list of rules$/);
-    expect(codesOf(events)).toContain("agy_read_grant_unavailable");
-    expect(codesOf(events)).not.toContain("agy_workspace_write_session_policy");
-  });
+  it.each(["allow", "ask", "deny"])(
+    "checks the %s list before saving the grant or requesting the terminal mode",
+    async (list) => {
+      observed.version = "1.5.14";
+      const input = spec("Fix it.", undefined, "workspace_write");
+      const saved = JSON.stringify({
+        permissions: { allow: ["command(git status)"], [list]: "command(sudo)" },
+      });
+      const settingsPath = saveProfile(input, saved);
+      const events = await collect(input);
+      // Ordinary inline work still runs, with neither the grant nor the request.
+      expect(observed.options).toHaveLength(1);
+      expect(observed.options[0]!.args).not.toContain("--settings");
+      expect(observed.options[0]!.args).toContain("accept-edits");
+      expect(readFileSync(settingsPath, "utf8")).toBe(saved);
+      const unavailable = events.find(
+        (event) => event.payload?.["code"] === "agy_workspace_write_session_policy_unavailable",
+      );
+      expect(
+        unavailable?.text?.endsWith(`: settings.json permissions.${list} is not a list of rules`),
+      ).toBe(true);
+      expect(codesOf(events)).not.toContain("agy_workspace_write_terminal_kept");
+      expect(codesOf(events)).toContain("agy_read_grant_unavailable");
+      expect(codesOf(events)).not.toContain("agy_workspace_write_session_policy");
+    },
+  );
 
+  function expectLimits(status: HarnessEvent | undefined) {
+    expect(status?.text).toContain(
+      "its file edits follow accept-edits within the profile's own settings",
+    );
+    expect(status?.text).toContain("a shell command agy would ask about is denied without asking");
+    expect(status?.text).not.toContain("this run edits files");
+  }
+  function expectAdmission(events: HarnessEvent[]) {
+    expect(codesOf(events)).not.toContain("agy_workspace_write_strict_unverified");
+    expect(codesOf(events)).not.toContain("agy_workspace_write_admin_controls_unverified");
+  }
   it.each([
     [{ toolPermission: "request-review" }, 'toolPermission is "request-review"'],
     [{ toolPermission: "strict" }, 'toolPermission is "strict"'],
     [{ toolPermission: "always-proceed" }, 'toolPermission is "always-proceed"'],
     [{ toolPermission: "ask-twice" }, "toolPermission has a value this engine does not recognize"],
     [{ enableTerminalSandbox: false }, "enableTerminalSandbox is false"],
+    [{ toolPermission: null }, "toolPermission has a value this engine does not recognize"],
+    [
+      { enableTerminalSandbox: "on" },
+      "enableTerminalSandbox has a value this engine does not recognize",
+    ],
+    [
+      { toolPermission: "proceed-in-sandbox", enableTerminalSandbox: false },
+      "enableTerminalSandbox is false",
+    ],
   ])(
     "keeps the profile's own %j and sends a short workspace_write run no settings",
     async (saved, reason) => {
@@ -684,6 +749,8 @@ describe("AGY native raw stdin selection", () => {
         type: "status",
         text: expect.stringContaining("requests no terminal sandbox"),
       });
+      expectLimits(kept);
+      expectAdmission(events);
       expect(kept!.text!.endsWith(`: the profile's ${reason}`)).toBe(true);
       expect(codesOf(events)).not.toContain("agy_workspace_write_session_policy");
       expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
@@ -709,6 +776,9 @@ describe("AGY native raw stdin selection", () => {
       type: "status",
       text: expect.stringMatching(/headless turn: settings\.json is not valid JSON$/),
     });
+    expectAdmission(events);
+    expect(codesOf(events)).not.toContain("agy_workspace_write_terminal_kept");
+    expect(codesOf(events)).not.toContain("agy_workspace_write_session_policy");
     expect(codesOf(events)).toContain("agy_read_grant_unavailable");
     expect(readFileSync(settingsPath, "utf8")).toBe("{ not json");
   });
@@ -723,15 +793,15 @@ describe("AGY native raw stdin selection", () => {
       expect(observed.options[0]!.args).toContain("accept-edits");
       expect(events.some((event) => event.type === "error")).toBe(false);
       expect(events.some((event) => event.type === "message" && event.final)).toBe(true);
-      expect(
-        events.find(
-          (event) => event.payload?.["code"] === "agy_workspace_write_version_unsupported",
-        ),
-      ).toMatchObject({
+      const status = events.find(
+        (event) => event.payload?.code === "agy_workspace_write_version_unsupported",
+      );
+      expect(status).toMatchObject({
         type: "status",
         payload: { installed_version: version, min_version: "1.5.8" },
         text: expect.stringContaining("requests no terminal sandbox"),
       });
+      expectLimits(status);
       expect(codesOf(events)).not.toContain("agy_workspace_write_session_policy");
     },
   );
@@ -773,26 +843,16 @@ describe("AGY native raw stdin selection", () => {
     },
   );
 
-  it.each([
-    ["1.5.7", [{ toolPermission: "strict" }]],
-    ["1.5.14", [{ toolPermission: "strict" }, "{ not json"]],
-  ] as const)(
-    "admits a strict profile on agy %s, where file edits still ask under strict",
-    async (version, profiles) => {
-      observed.version = version;
-      for (const saved of profiles) {
-        observed.options.length = 0;
-        const input = spec("Fix it.", undefined, "workspace_write");
-        saveProfile(input, saved);
-        const events = await collect(input);
-        expect(observed.options).toHaveLength(1);
-        expect(observed.options[0]!.args).toContain("accept-edits");
-        expect(observed.options[0]!.args).not.toContain("--settings");
-        expect(codesOf(events)).not.toContain("agy_workspace_write_strict_unverified");
-        expect(codesOf(events)).not.toContain("agy_workspace_write_admin_controls_unverified");
-      }
-    },
-  );
+  it("admits a strict profile on agy 1.5.7, where file edits still ask under strict", async () => {
+    observed.version = "1.5.7";
+    const input = spec("Fix it.", undefined, "workspace_write");
+    saveProfile(input, { toolPermission: "strict" });
+    const events = await collect(input);
+    expect(observed.options).toHaveLength(1);
+    expect(observed.options[0]!.args).toContain("accept-edits");
+    expect(observed.options[0]!.args).not.toContain("--settings");
+    expectAdmission(events);
+  });
 
   it.each([
     ["1.1.13", { permissions: { allow: ["command(*)"] } }, "the profile's allow rule command(*)"],
@@ -865,16 +925,6 @@ describe("AGY native raw stdin selection", () => {
     expect(codesOf(refused)).toContain("agy_workspace_write_strict_unverified");
   });
 
-  it("reads null permissions as no saved rules", async () => {
-    observed.version = "1.5.14";
-    const input = spec(oversized, undefined, "workspace_write", runDir());
-    saveProfile(input, { permissions: null });
-    const events = await collect(input);
-    expect(profileOf(input)).toEqual({ permissions: { allow: [GRANT] } });
-    expect(answerOf(events).settings).toEqual(TERMINAL);
-    expect(answerOf(events).files.task?.bytes).toBe(Buffer.byteLength(oversized));
-  });
-
   it("starts workspace_write without the terminal request when the agy version is undetermined", async () => {
     observed.version = null as unknown as string;
     const events = await collect(spec("Fix it.", undefined, "workspace_write"));
@@ -882,7 +932,11 @@ describe("AGY native raw stdin selection", () => {
     expect(observed.options[0]!.args).not.toContain("--settings");
     expect(observed.options[0]!.args).toContain("accept-edits");
     const codes = codesOf(events);
-    expect(codes).toContain("agy_workspace_write_version_unknown");
+    const status = events.find(
+      (event) => event.payload?.code === "agy_workspace_write_version_unknown",
+    );
+    expect(status).toMatchObject({ type: "status", payload: { min_version: "1.5.8" } });
+    expectLimits(status);
     expect(codes).not.toContain("agy_workspace_write_version_unsupported");
     expect(codes).not.toContain("agy_workspace_write_session_policy");
   });
@@ -908,9 +962,9 @@ describe("AGY native raw stdin selection", () => {
     expect(observed.options).toHaveLength(1);
     expect(observed.options[0]!.input).not.toContain("TAIL-WORKSPACE-WRITE");
     const answer = answerOf(events);
-    expect(answer.files.task).toEqual({
-      bytes: Buffer.byteLength(oversized),
-      hash: createHash("sha256").update(oversized).digest("hex"),
+    expect(answer.files).toEqual({
+      task: fileDigest(oversized),
+      instructions: fileDigest("caller instructions"),
     });
     expect(readdirSync(dir)).toEqual([expect.stringMatching(/^agy-input-[0-9a-f]{64}$/)]);
     expect(answer.settings).toEqual(TERMINAL);
@@ -930,38 +984,39 @@ describe("AGY native raw stdin selection", () => {
       expect(observed.options[0]!.args).not.toContain("--settings");
       const answer = answerOf(events);
       expect(answer.settings).toBeNull();
-      expect(answer.files.task?.bytes).toBe(Buffer.byteLength(oversized));
+      expect(answer.files.task).toEqual(fileDigest(oversized));
       expect(profileOf(input)).toEqual({ permissions: { allow: [GRANT] } });
     },
   );
 
+  const asks = "asks before every read, which a headless run cannot answer";
   it.each([
-    ["readonly", { toolPermission: "strict" }, 'the profile\'s toolPermission "strict" asks'],
+    ["readonly", { toolPermission: "strict" }, `the profile's toolPermission "strict" ${asks}`],
     [
       "workspace_write",
       { toolPermission: "strict" },
-      'the profile\'s toolPermission "strict" asks',
+      `the profile's toolPermission "strict" ${asks}`,
     ],
     [
       "inherit_native",
       { permissions: { ask: ["read_file(*)"] } },
-      "the profile's ask rule read_file(*) asks",
+      `the profile's ask rule read_file(*) ${asks}`,
     ],
     [
       "readonly",
       { permissions: { deny: ["read_file(*)"] } },
-      "the profile's deny rule read_file(*) refuses",
+      "the profile's deny rule read_file(*) refuses every read",
     ],
     [
       "full",
       { permissions: { deny: ["read_file(*)"] } },
-      "the profile's deny rule read_file(*) refuses",
+      "the profile's deny rule read_file(*) refuses every read",
     ],
     // An unrelated malformed list does not hide the explicit denial.
     [
       "full",
       { permissions: { deny: ["read_file(*)"], ask: "mcp(*)" } },
-      "the profile's deny rule read_file(*) refuses",
+      "the profile's deny rule read_file(*) refuses every read",
     ],
   ] as const)(
     "refuses %s input it must deliver as files when the profile's own settings hold every read (%j)",
@@ -993,7 +1048,7 @@ describe("AGY native raw stdin selection", () => {
     saveProfile(input, { toolPermission: "strict", permissions: { ask: ["read_file(*)"] } });
     const events = await collect(input);
     expect(observed.options).toHaveLength(1);
-    expect(answerOf(events).files.task?.bytes).toBe(Buffer.byteLength(oversized));
+    expect(answerOf(events).files.task).toEqual(fileDigest(oversized));
   });
 
   it("refuses oversized workspace_write input before sending when the settings cannot be read", async () => {
@@ -1013,8 +1068,11 @@ describe("AGY native raw stdin selection", () => {
 
   it("gates on the program this run launches and ends cleanly when aborted meanwhile", async () => {
     observed.version = "1.5.14";
-    const input = spec("Fix it.", undefined, "workspace_write");
+    const cwd = runDir();
+    mkdirSync(cwd);
+    const input = { ...spec("Fix it.", undefined, "workspace_write"), cwd };
     await collect(input);
+    expect(observed.options).toHaveLength(1);
     // The decision and the pre-launch confirmation ask the same observation:
     // the profile's own HOME and the run's directory, as at launch.
     expect(observed.gates).toHaveLength(2);
@@ -1027,13 +1085,20 @@ describe("AGY native raw stdin selection", () => {
       );
     }
 
-    const controller = new AbortController();
-    controller.abort();
-    observed.options.length = 0;
-    const events = await collect({ ...input, extra: { abortSignal: controller.signal } });
-    expect(observed.options).toHaveLength(0);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ type: "completed", aborted: true });
+    // Before observation, after the version read, and during the final check.
+    for (const phase of [0, 1, 2]) {
+      observed.options.length = 0;
+      observed.gates.length = 0;
+      const controller = new AbortController();
+      observed.onGate = (count) => {
+        if (count === phase) controller.abort();
+      };
+      if (phase === 0) controller.abort();
+      const events = await collect({ ...input, extra: { abortSignal: controller.signal } });
+      expect(observed.gates).toHaveLength(phase);
+      expect(observed.options).toHaveLength(0);
+      expect(events).toMatchObject([{ type: "completed", aborted: true }]);
+    }
   });
 
   it("decides workspace_write access from the settings as they are after model selection", async () => {
@@ -1095,10 +1160,15 @@ describe("AGY native raw stdin selection", () => {
     },
   );
 
-  it.each(["full", "inherit_native"] as const)(
-    "keeps %s argv and input free of session settings policy",
-    async (access) => {
+  it.each([
+    { access: "full", unreadable: false },
+    { access: "inherit_native", unreadable: false },
+    { access: "full", unreadable: true },
+  ] as const)(
+    "keeps $access argv and input free of session settings policy (unreadable: $unreadable)",
+    async ({ access, unreadable }) => {
       const input = spec("Fix it.", "caller instructions", access);
+      if (unreadable) saveProfile(input, "{ not json");
       const events = await collect(input);
       expect(observed.options[0]!.input).toBe(
         "[SYSTEM INSTRUCTIONS]\ncaller instructions\n[END SYSTEM INSTRUCTIONS]\n\nFix it.",
@@ -1109,22 +1179,9 @@ describe("AGY native raw stdin selection", () => {
       expect(codes).not.toContain("agy_readonly_access_note");
       expect(codes).not.toContain("agy_readonly_session_policy");
       expect(codes).not.toContain("agy_workspace_write_session_policy");
+      expect(codes).not.toContain("agy_read_grant_unavailable");
     },
   );
-
-  it("keeps full-access input and events free of readonly disclosures", async () => {
-    const input = spec("Fix it.", "caller instructions", "full");
-    const settingsPath = agySettingsPath(input.credential_profile!.isolation_locator!);
-    mkdirSync(dirname(settingsPath), { recursive: true });
-    writeFileSync(settingsPath, "{ not json");
-    const events = await collect(input);
-    expect(observed.options[0]!.input).toBe(
-      "[SYSTEM INSTRUCTIONS]\ncaller instructions\n[END SYSTEM INSTRUCTIONS]\n\nFix it.",
-    );
-    const codes = events.map((event) => event.payload?.["code"]);
-    expect(codes).not.toContain("agy_read_grant_unavailable");
-    expect(codes).not.toContain("agy_readonly_access_note");
-  });
 
   it("refuses only actual empty input before spawn, while instructions alone remain usable", async () => {
     const empty = await collect(spec(""));
@@ -1134,5 +1191,7 @@ describe("AGY native raw stdin selection", () => {
     const instructionsOnly = await collect(spec("", "system input"));
     expect(observed.options).toHaveLength(1);
     expect(instructionsOnly.some((event) => event.type === "message" && event.final)).toBe(true);
+    const stdin = "[SYSTEM INSTRUCTIONS]\nsystem input\n[END SYSTEM INSTRUCTIONS]\n\n";
+    expect(answerOf(instructionsOnly)).toMatchObject(fileDigest(stdin));
   });
 });

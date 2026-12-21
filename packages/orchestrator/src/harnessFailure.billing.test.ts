@@ -26,34 +26,37 @@ const row = (attemptId: string, transientFailures: TransientFailureObservation[]
 const INVOICE = /outstanding invoice/;
 
 describe("failedAttemptsNextActions: an unpaid-invoice refusal leads to the invoice", () => {
-  it("every failed attempt refused for billing: the invoice only, no reinstall", () => {
-    // The exit report the vendor CLI wrote after refusing does not make it a crash.
-    const rows = [row("p01", [billing, seen("process_crash")]), row("p02", [billing])];
-    const actions = failedAttemptsNextActions(rows, rows);
-    expect(actions[0]).toMatch(INVOICE);
-    expect(actions.join(" ")).not.toMatch(/install|crashed/);
-  });
+  it.each([
+    {
+      rows: [row("p01", [billing, seen("process_crash")]), row("p02", [billing])],
+      declared: undefined,
+    },
+    { rows: [row("p01", [billing])], declared: "config_error" as const },
+  ])(
+    "keeps only invoice and diagnostics for billing refusals (declared: $declared)",
+    ({ rows, declared }) => {
+      const actions = failedAttemptsNextActions(rows, rows, declared);
+      expect(actions).toEqual([expect.stringMatching(INVOICE), "Open diagnostics"]);
+      expect(actions.join(" ")).not.toMatch(/install|crashed|retry/i);
+    },
+  );
 
-  it("a declared config_error does not hide the billing refusal", () => {
-    const rows = [row("p01", [billing])];
-    const actions = failedAttemptsNextActions(rows, rows, "config_error");
-    expect(actions).toHaveLength(2);
-    expect(actions[0]).toMatch(INVOICE);
-    expect(actions.join(" ")).not.toMatch(/install/);
-  });
-
-  it("mixed causes keep the other attempt's own guidance after the billing step", () => {
-    const rows = [
-      row("a01", [billing]),
-      row("a02", [seen("auth_failed")]),
-      row("a03", [seen("rate_limited")]),
-    ];
-    const actions = failedAttemptsNextActions(rows, rows);
-    expect(actions[0]).toMatch(INVOICE);
-    expect(actions.some((a) => /rate-limited/.test(a))).toBe(true);
-    expect(actions.some((a) => /Re-authenticate/.test(a))).toBe(true);
-    expect(actions.filter((a) => a === "Open diagnostics")).toHaveLength(1);
-    expect(actions.join(" ")).not.toMatch(/retry/i);
+  it("puts the invoice first even after other failures and preserves their guidance", () => {
+    const auth = row("a01", [seen("auth_failed")]);
+    const limit = row("a02", [seen("rate_limited")]);
+    const invoice = row("a03", [billing]);
+    expect(failedAttemptsNextActions([auth], [auth])[0]).toMatch(/Re-authenticate/);
+    for (const rows of [
+      [auth, limit, invoice],
+      [invoice, auth, limit],
+    ]) {
+      const actions = failedAttemptsNextActions(rows, rows);
+      expect(actions[0]).toMatch(INVOICE);
+      expect(actions.some((a) => /rate-limited/.test(a))).toBe(true);
+      expect(actions.some((a) => /Re-authenticate/.test(a))).toBe(true);
+      expect(actions.filter((a) => a === "Open diagnostics")).toHaveLength(1);
+      expect(actions.join(" ")).not.toMatch(/retry/i);
+    }
   });
 
   it("an unclassified failure beside a billing refusal is not folded into it", () => {
@@ -72,10 +75,5 @@ describe("failedAttemptsNextActions: an unpaid-invoice refusal leads to the invo
       expect.stringMatching(INVOICE),
       "Open diagnostics",
     ]);
-  });
-
-  it("without billing evidence the category guidance is unchanged", () => {
-    const rows = [row("a01", [seen("auth_failed")])];
-    expect(failedAttemptsNextActions(rows, rows)[0]).toMatch(/Re-authenticate/);
   });
 });

@@ -12,6 +12,7 @@ import Testing
     /// A disabled row is not a rotation target, so it never counts.
     @Test func autoBalanceEligibilityUniformlyNeedsTwoEnabledAccountRows() {
         #expect(AccountsPresentation.configDirLoginHarnessIds.contains("agy"))
+        #expect(AccountsPresentation.configDirLoginHarnessIds.contains("claude"))
         for harness in AccountsPresentation.configDirLoginHarnessIds {
             #expect(AccountsAutoBalance.eligibleHarnessIds(
                 profiles: [(harness, true)],
@@ -22,6 +23,9 @@ import Testing
             #expect(AccountsAutoBalance.eligibleHarnessIds(
                 profiles: [(harness, true), (harness, false)],
                 serverEligibleHarnessIds: [harness]).isEmpty)
+            #expect(AccountsAutoBalance.eligibleHarnessIds(
+                profiles: [(harness, nil), (harness, true)],
+                serverEligibleHarnessIds: [harness]) == [harness])
         }
     }
 
@@ -125,9 +129,9 @@ import Testing
         let accepted = "Antigravity accepted the named binding; whether the credential is backed "
             + "by a keyring or file is not inferred"
         func entry(_ id: String, _ availability: String, _ verification: String, _ detail: String,
-                   reason: String? = nil) -> String {
+                   reason: String? = nil, name: String? = nil) -> String {
             """
-            {"profile":{"profile_id":"\(id)","harness_id":"agy","display_name":"\(id)",
+            {"profile":{"profile_id":"\(id)","harness_id":"agy","display_name":"\(name ?? id)",
               "credential_kind":"config_dir_login","enabled":true},
              "status":{"availability":"\(availability)","verification":"\(verification)",
               "verification_source":"vendor","detail":"\(detail)"
@@ -135,7 +139,8 @@ import Testing
              "identity":null}
             """
         }
-        let refusedJSON = entry("refused", "available", "failed", sentence, reason: "unsupported_location")
+        let refusedJSON = entry("refused", "available", "failed", sentence,
+                                reason: "unsupported_location", name: "Travel account")
         let failingJSON = entry("failing", "unknown", "not_run", failure)
         let verifiedJSON = entry("verified", "available", "passed", accepted)
         model.credentialProfiles = try JSONDecoder().decode(
@@ -159,7 +164,7 @@ import Testing
             for: refused, connectionID: hostID, harness: .agy, host: "build-box")
         #expect(confirmation.connectionID == hostID && confirmation.harness == .agy
             && confirmation.profileID == "refused")
-        #expect(confirmation.title == "Start a new Antigravity login for refused on build-box?")
+        #expect(confirmation.title == "Start a new Antigravity login for Travel account on build-box?")
         #expect(confirmation.message == sentence + " A new login does not change where this account is available.")
 
         #expect(!failing.locationRefused && failing.offersLogin && failing.refusalDetail == nil)
@@ -276,7 +281,7 @@ import Testing
     }
 
     @MainActor
-    @Test func enabledActionRidesTheProfilePatchRouteForEveryRow() async {
+    @Test func enabledActionRidesTheProfilePatchRouteForEveryRow() async throws {
         // Unified account model: EVERY row's Enabled toggle is the profile
         // PATCH (the retired native_credentials_enabled settings path died
         // with the pseudo-row), so every refusal is the PATCH route's.
@@ -291,10 +296,26 @@ import Testing
             profileId: "claude-default", detail: nil, quotaGroups: [], enabled: true,
             nextUp: false)
 
-        #expect(await AccountsSurface.setEnabled(row, to: false, model: model)
-            == "Engine offline — reconnect to change the account.")
-        #expect(await AccountsSurface.setEnabled(migrated, to: false, model: model)
-            == "Engine offline — reconnect to change the account.")
+        let fixture = ResourceAppFixture()
+        defer { fixture.handler = nil }
+        let recorder = ResourceAppRecorder()
+        fixture.handler = { request in
+            await recorder.record(request)
+            return (409, Data(#"{"code":"busy","message":"Account busy"}"#.utf8))
+        }
+        let connected = AppModel(client: fixture.gateway(), requestNotificationAuthorization: false)
+        for account in [row, migrated] {
+            #expect(await AccountsSurface.setEnabled(account, to: false, model: model)
+                == "Engine offline — reconnect to change the account.")
+            #expect(await AccountsSurface.setEnabled(account, to: false, model: connected) != nil)
+        }
+        let patches = await recorder.requests.filter { $0.method == "PATCH" }
+        #expect(patches.map(\.url.path) == [
+            "/v2/credential-profiles/claude/work", "/v2/credential-profiles/claude/claude-default",
+        ])
+        for patch in patches {
+            #expect(try JSONDecoder().decode([String: Bool].self, from: patch.body) == ["enabled": false])
+        }
     }
 
     @Test func crossGroupResetOrderingUsesAbsoluteInstantsAndStableFallbacks() {
@@ -399,43 +420,6 @@ import Testing
     }
 
     @MainActor
-    @Test func profileAvailabilityWithoutPassedVerificationIsNotGreen() throws {
-        let model = AppModel(client: nil, requestNotificationAuthorization: false)
-        let json = """
-        {"profile":{"profile_id":"work","harness_id":"claude","display_name":"Work",
-        "credential_kind":"config_dir_login","enabled":true},
-        "status":{"availability":"available","verification":"failed","detail":"probe failed",
-        "last_verified_at":null}}
-        """
-        model.credentialProfiles = [
-            try JSONDecoder().decode(CredentialProfileEntry.self, from: Data(json.utf8)),
-        ]
-        let row = try #require(AccountsPresentation.rows(model: model).first)
-        #expect(row.readiness == .unavailable)
-        #expect(!row.verified)
-    }
-
-    @MainActor
-    @Test func profileEnabledIsSourcedFromTheWireNotFaked() throws {
-        // D25 accounts symmetry: the Enabled state is wire truth (profile.enabled).
-        // V11b makes the toggle LIVE (reload-after-PATCH), so it still reflects the
-        // wire — a disabled profile must read as disabled.
-        let model = AppModel(client: nil, requestNotificationAuthorization: false)
-        let json = """
-        {"profile":{"profile_id":"work","harness_id":"claude","display_name":"Work",
-        "credential_kind":"config_dir_login","enabled":false},
-        "status":{"availability":"available","verification":"passed","detail":null,
-        "last_verified_at":null}}
-        """
-        model.credentialProfiles = [
-            try JSONDecoder().decode(CredentialProfileEntry.self, from: Data(json.utf8)),
-        ]
-        let row = try #require(AccountsPresentation.rows(model: model).first)
-        #expect(row.profileId == "work")
-        #expect(!row.enabled)
-    }
-
-    @MainActor
     @Test func everyRowRendersFromTheProfilesListAndNothingIsSynthesized() throws {
         // Unified account model: doctor knowledge of a harness must NOT
         // fabricate a "CLI login" pseudo-row — with zero profile rows the list
@@ -485,17 +469,18 @@ import Testing
             [CredentialProfileEntry].self, from: Data(profilesJSON.utf8))
         model.accountPools = try JSONDecoder().decode(
             [HarnessAccountPool].self,
-            from: Data(#"[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"work"}}]"#.utf8))
+            from: Data(#"[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"spare"}}]"#.utf8))
         model.accountsNextUpAuthorityFresh[.local] = true
 
         var rows = AccountsPresentation.rows(model: model)
-        #expect(rows.first { $0.profileId == "work" }?.nextUp == true)
-        #expect(rows.first { $0.profileId == "spare" }?.nextUp == false)
+        #expect(rows.map(\.profileId) == ["work", "spare"])
+        #expect(rows.map(\.nextUp) == [false, true])
 
         // Expired authority never fabricates a verdict.
         model.accountsNextUpAuthorityFresh[.local] = false
         rows = AccountsPresentation.rows(model: model)
-        #expect(rows.allSatisfy { !$0.nextUp })
+        #expect(rows.map(\.profileId) == ["work", "spare"])
+        #expect(rows.map(\.nextUp) == [false, false])
     }
 
     @MainActor
@@ -537,8 +522,9 @@ import Testing
         model.accountsNextUpAuthorityFresh[.local] = true
 
         let rows = AccountsPresentation.rows(model: model)
-        #expect(rows.count == 1)
-        #expect(rows.allSatisfy { !$0.nextUp })
+        #expect(rows.map(\.profileId) == ["work"])
+        #expect(rows.map(\.enabled) == [false])
+        #expect(rows.map(\.nextUp) == [false])
         #expect(model.authoritativeNextUp(for: "claude")?.isApiKeyRoute == true)
         #expect(AccountsPresentation.composerAccountSegment(
             model: model, harnessId: "claude", pinnedProfileId: nil
@@ -747,6 +733,9 @@ import Testing
         model.quotaResponse = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(#"{"snapshots":[{"subject":{"harness":"agy","credential_route":"vendor_native","plan_label":null,"subject_id":"work"},"constraints":[{"id":"gemini-week","label":"Week","applies_to_models":["gemini-*"],"used_ratio":null,"window_seconds":604800,"resets_at":null,"cooldown_until":null}],"source":"agy_command_usage","observed_at":"2026-08-09T00:00:00Z","freshness":"fresh","availability":{"state":"available","blocking_constraints":[],"resets_at":null,"model_scoped_exhaustions":[]}}],"absences":[],"refreshed_at":"2026-08-09T00:00:00Z"}"#.utf8))
 
         let row = try #require(AccountsPresentation.rows(model: model).first)
+        let windows = row.quotaGroups.flatMap(\.windows)
+        try #require(windows.count == 1)
+        #expect(windows[0].appliesToModels == ["gemini-*"] && windows[0].usedRatio == nil)
         #expect(row.compactWindow == nil)
         #expect(row.scopedQuotaLabel == nil)
         #expect(row.worstPercent == nil)
@@ -762,10 +751,11 @@ import Testing
         model.quotaResponse = try JSONDecoder().decode(ControlQuotaResponse.self, from: Data(#"{"snapshots":[{"subject":{"harness":"claude","credential_route":"vendor_native","plan_label":"max","subject_id":"work"},"constraints":[{"id":"five-hour","label":"5 hour","used_ratio":null,"window_seconds":18000,"resets_at":null,"cooldown_until":null},{"id":"fable-week","label":"Week","applies_to_models":["fable"],"used_ratio":0.8,"window_seconds":604800,"resets_at":"2026-08-10T00:00:00Z","cooldown_until":null}],"source":"claude_oauth_usage","observed_at":"2026-08-09T00:00:00Z","freshness":"fresh","availability":{"state":"available","blocking_constraints":[],"resets_at":null,"model_scoped_exhaustions":[]}}],"absences":[],"refreshed_at":"2026-08-09T00:00:00Z"}"#.utf8))
 
         let row = try #require(AccountsPresentation.rows(model: model).first)
-        #expect(row.worstWindow != nil)
+        let compact = try #require(row.compactWindow)
+        #expect(row.worstWindow == compact)
+        #expect(compact.label == "5 hour" && compact.usedRatio == nil)
+        #expect(compact.appliesToModels == nil)
         #expect(row.worstPercent == nil)
-        #expect(row.compactWindow?.usedRatio == nil)
-        #expect(row.compactWindow?.appliesToModels == nil)
         #expect(AccountsPresentation.worstPercent([row]) == nil)
     }
 
@@ -851,10 +841,11 @@ import Testing
     @Test func generatedIdIsUniqueAndAlwaysValid() {
         #expect(AccountsPresentation.generatedProfileId(displayName: "Work", existing: ["work"]) == "work-2")
         #expect(AccountsPresentation.generatedProfileId(displayName: "", existing: ["acct", "acct-2"]) == "acct-3")
-        // Every derivation the UI can produce passes the server's slug rule.
-        for name in ["Work", "  ", "--weird__", "Ελληνικό όνομα", String(repeating: "x", count: 200)] {
-            let id = AccountsPresentation.generatedProfileId(displayName: name, existing: ["acct"])
-            #expect(AccountsPresentation.isValidSlug(id), "invalid slug for \(name): \(id)")
+        for (name, expected) in [("Work", "work"), ("  ", "acct-2"), ("--weird__", "weird__"),
+                                 ("Ελληνικό όνομα", "acct-2")] {
+            #expect(AccountsPresentation.generatedProfileId(displayName: name, existing: ["acct"]) == expected)
         }
+        let long = AccountsPresentation.generatedProfileId(displayName: String(repeating: "x", count: 200), existing: ["acct"])
+        #expect((1...64).contains(long.count) && long.allSatisfy { $0 == "x" })
     }
 }

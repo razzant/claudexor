@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BETTERLEAKS_RELEASES } from "@claudexor/delivery";
 import { assertLinkFreeExtractedTree } from "../../../scripts/lib/remote-runtime-archive.mjs";
+import { fakePe } from "./test-support/conpty-pe.js";
 
 const sourceRoot = resolve(import.meta.dirname, "../../..");
 const sourceScript = join(sourceRoot, "scripts", "build-runtime-closure.mjs");
@@ -81,7 +82,6 @@ function fakeAppBundle(
   opts: {
     withNode?: boolean;
     omit?: string;
-    buildSha?: string;
     nativeAddon?: boolean;
     internalLink?: boolean;
     escapingLink?: boolean;
@@ -91,12 +91,11 @@ function fakeAppBundle(
   const resources = join(root, "Claudexor.app", "Contents", "Resources");
   mkdirSync(join(resources, "browser-mcp-runtime", "dist"), { recursive: true });
   mkdirSync(join(resources, "native"), { recursive: true });
-  const sha = opts.buildSha ?? FAKE_BUILD_SHA;
   if (opts.omit !== "claudexord.bundle.cjs")
     // Stamp the sha into the bundle the way the real esbuild --define does.
-    writeFileSync(join(resources, "claudexord.bundle.cjs"), `// daemon sha=${sha}\n`);
+    writeFileSync(join(resources, "claudexord.bundle.cjs"), `// daemon sha=${FAKE_BUILD_SHA}\n`);
   if (opts.omit !== "claudexor.bundle.cjs")
-    writeFileSync(join(resources, "claudexor.bundle.cjs"), `// cli sha=${sha}\n`);
+    writeFileSync(join(resources, "claudexor.bundle.cjs"), `// cli sha=${FAKE_BUILD_SHA}\n`);
   if (opts.omit !== "setup-login-runner.cjs")
     writeFileSync(join(resources, "setup-login-runner.cjs"), "// runner\n");
   writeFileSync(join(resources, "run-deadline-warden.cjs"), "// warden\n");
@@ -134,13 +133,7 @@ function fakeAppBundle(
   return join(root, "Claudexor.app");
 }
 
-function run(
-  app: string,
-  out: string,
-  ver = version,
-  buildSha = FAKE_BUILD_SHA,
-  win32ConptySha256?: string,
-) {
+function run(app: string, out: string, ver = version, win32ConptySha256?: string) {
   return execFileSync(
     "node",
     [
@@ -155,7 +148,7 @@ function run(
     ],
     {
       encoding: "utf8",
-      env: { ...process.env, CLAUDEXOR_BUILD_SHA: buildSha },
+      env: { ...process.env, CLAUDEXOR_BUILD_SHA: FAKE_BUILD_SHA },
     },
   );
 }
@@ -199,9 +192,9 @@ describe("build-runtime-closure", () => {
       execFileSync(
         process.execPath,
         [script, "--resources", resources, "--app-bundle", app, "--version", version, "--out", out],
-        { stdio: "pipe" },
+        { stdio: "pipe", env: { ...process.env, CLAUDEXOR_BUILD_SHA: FAKE_BUILD_SHA } },
       ),
-    ).toThrow();
+    ).toThrow("usage: build-runtime-closure.mjs (--resources DIR | --app-bundle DIR)");
   });
 
   it("emits a tarball plus a manifest whose sha256 matches the tarball", () => {
@@ -220,8 +213,35 @@ describe("build-runtime-closure", () => {
     );
     expect(manifest.buildSha).toBe(FAKE_BUILD_SHA);
     expect(manifest.minAppVersion).toBe(minAppVersion);
-    const tarball = readFileSync(join(out, `claudexor-runtime-${version}.tar.gz`));
-    expect(createHash("sha256").update(tarball).digest("hex")).toBe(manifest.sha256);
+    const archive = join(out, `claudexor-runtime-${version}.tar.gz`);
+    expect(createHash("sha256").update(readFileSync(archive)).digest("hex")).toBe(manifest.sha256);
+    const entries = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).split("\n");
+    for (const entry of [
+      "claudexord.bundle.cjs",
+      "claudexor.bundle.cjs",
+      "browser-mcp-runtime/dist/browser-mcp-launcher.js",
+      "native/claudexor-process-identity",
+    ]) {
+      expect(entries).toContain(entry);
+    }
+    // Node and the app icon stay with the host.
+    expect(entries).not.toContain("node");
+    expect(entries.join("\n")).not.toContain("AppIcon.icns");
+
+    // The real CHANGELOG entry the script read wraps across physical lines.
+    const changelog = readFileSync(join(work, "repo", "CHANGELOG.md"), "utf8").split(/\r?\n/);
+    const headerIdx = changelog.findIndex((l) => l.startsWith(`- **v${version}**`));
+    expect(headerIdx).toBeGreaterThanOrEqual(0);
+    // Check where the entry begins. A word from the header can occur again
+    // further down even if parsing dropped the entire first line.
+    const headerTail = changelog[headerIdx]!.replace(/^- \*\*v[^*]+\*\*\s*\([^)]*\)\s*[—-]\s*/, "");
+    const opening = headerTail.trim().split(/\s+/).slice(0, 3).join(" ");
+    const continuationWord = changelog[headerIdx + 1]!.trim().split(/\s+/)[0]!;
+    expect(manifest.notes.slice(0, opening.length)).toBe(opening);
+    expect(manifest.notes).toContain(continuationWord);
+    // Bounded and whitespace-collapsed — never an unbounded dump.
+    expect(manifest.notes.length).toBeLessThanOrEqual(400);
+    expect(manifest.notes).not.toMatch(/\n/);
   });
 
   it("carries bundled darwin publication scanners only as their pinned, recorded bytes (INV-146)", () => {
@@ -263,6 +283,9 @@ describe("build-runtime-closure", () => {
       /requires the darwin-arm64 and darwin-x64 publication scanners/,
     );
     stage("darwin-arm64");
+    expect(() => release("one")).toThrow(
+      /requires the darwin-arm64 and darwin-x64 publication scanners/,
+    );
     stage("darwin-x64");
     release("out");
     const listing = execFileSync(
@@ -289,52 +312,41 @@ describe("build-runtime-closure", () => {
     expect(() => run(app, out)).toThrow(/native addon/i);
   });
 
-  it("refuses to ship when the bundle is not stamped with the build sha (QA-002)", () => {
-    const app = fakeAppBundle(work, { buildSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
-    const out = join(work, "out");
-    // The bundle is stamped with all-a's but the build passes all-0's.
-    expect(() => run(app, out, version, FAKE_BUILD_SHA)).toThrow(/not stamped/i);
-  });
-
-  it("packs the closure at the archive root without Node or the UI bundle", () => {
-    const app = fakeAppBundle(work, { withNode: true });
-    const out = join(work, "out");
-    run(app, out);
-    const listing = execFileSync(
-      "tar",
-      ["-tzf", join(out, `claudexor-runtime-${version}.tar.gz`)],
-      { encoding: "utf8" },
-    );
-    expect(listing).toContain("claudexord.bundle.cjs");
-    expect(listing).toContain("claudexor.bundle.cjs");
-    expect(listing).toContain("browser-mcp-runtime/dist/browser-mcp-launcher.js");
-    expect(listing).toContain("native/claudexor-process-identity");
-    // Node and AppIcon stay host/app-owned — never in the closure.
-    const entries = listing.split("\n");
-    expect(entries).not.toContain("node");
-    expect(listing).not.toContain("AppIcon.icns");
-  });
+  it.each(["both", "claudexord.bundle.cjs", "claudexor.bundle.cjs"])(
+    "rejects a stale build stamp on %s (QA-002)",
+    (stale) => {
+      const app = fakeAppBundle(work);
+      for (const name of ["claudexord.bundle.cjs", "claudexor.bundle.cjs"]) {
+        if (stale === "both" || name === stale)
+          writeFileSync(join(app, "Contents", "Resources", name), `// sha=${"a".repeat(40)}\n`);
+      }
+      expect(() => run(app, join(work, "out"))).toThrow(
+        stale === "both"
+          ? /not stamped/i
+          : `${stale} is not stamped with build sha ${FAKE_BUILD_SHA}`,
+      );
+    },
+  );
 
   it("binds the staged Windows helper bytes without widening runtime-manifest schema v1", () => {
     const app = fakeAppBundle(work, { win32Conpty: true });
     const helper = join(app, "Contents", "Resources", "native", "claudexor-conpty-helper.exe");
-    const expected = createHash("sha256").update(readFileSync(helper)).digest("hex");
+    const bytes = readFileSync(helper);
+    const expected = createHash("sha256").update(bytes).digest("hex");
     const out = join(work, "out");
-    run(app, out, version, FAKE_BUILD_SHA, expected);
-    const listing = execFileSync(
-      "tar",
-      ["-tzf", join(out, `claudexor-runtime-${version}.tar.gz`)],
-      { encoding: "utf8" },
+    run(app, out, version, expected);
+    const archive = join(out, `claudexor-runtime-${version}.tar.gz`);
+    const name = "native/claudexor-conpty-helper.exe";
+    expect(execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).split("\n")).toContain(
+      name,
     );
-    expect(listing).toContain("native/claudexor-conpty-helper.exe");
+    expect(execFileSync("tar", ["-xOzf", archive, name])).toEqual(bytes);
     const manifest = JSON.parse(readFileSync(join(out, "runtime-manifest.json"), "utf8"));
     expect(manifest.schemaVersion).toBe(1);
     expect(manifest).not.toHaveProperty("files");
     expect(manifest).not.toHaveProperty("win32ConptySha256");
 
-    expect(() => run(app, join(work, "wrong"), version, FAKE_BUILD_SHA, "0".repeat(64))).toThrow(
-      /byte mismatch/,
-    );
+    expect(() => run(app, join(work, "wrong"), version, "0".repeat(64))).toThrow(/byte mismatch/);
   });
 
   it("materializes internal package links into a link-free regular tree", () => {
@@ -358,39 +370,32 @@ describe("build-runtime-closure", () => {
     expect(() => run(app, join(work, "out"))).toThrow(/escapes its package root/);
   });
 
-  it("captures the WHOLE multiline changelog entry as notes, not one physical line (QA-033b)", () => {
+  it("includes every continuation in the current entry and stops at the next release (QA-033b)", () => {
+    writeFileSync(
+      join(work, "repo", "CHANGELOG.md"),
+      [
+        `- **v${version}** (2026-01-02) — One change`,
+        "  with two",
+        "  continuation lines.",
+        "- **v0.0.1** (2026-01-01) — Previous release.",
+      ].join("\n"),
+    );
     const app = fakeAppBundle(work);
     const out = join(work, "out");
     run(app, out);
     const manifest = JSON.parse(readFileSync(join(out, "runtime-manifest.json"), "utf8"));
-    // The real CHANGELOG entry the script read wraps across physical lines.
-    const changelog = readFileSync(join(work, "repo", "CHANGELOG.md"), "utf8").split(/\r?\n/);
-    const headerIdx = changelog.findIndex((l) => l.startsWith(`- **v${version}**`));
-    expect(headerIdx).toBeGreaterThanOrEqual(0);
-    // A token from the HEADER line and from the FIRST continuation line must BOTH
-    // survive: the old one-physical-line regex dropped the header entirely and
-    // truncated the note mid-quote.
-    const headerTail = changelog[headerIdx]!.replace(/^- \*\*v[^*]+\*\*\s*\([^)]*\)\s*[—-]\s*/, "");
-    const headerWord = headerTail.trim().split(/\s+/)[0]!;
-    const continuationWord = changelog[headerIdx + 1]!.trim().split(/\s+/)[0]!;
-    expect(manifest.notes).toContain(headerWord);
-    expect(manifest.notes).toContain(continuationWord);
-    // Bounded and whitespace-collapsed — never an unbounded dump.
-    expect(manifest.notes.length).toBeLessThanOrEqual(400);
-    expect(manifest.notes).not.toMatch(/\n/);
+    expect(manifest.notes).toBe("One change with two continuation lines.");
   });
 
-  it("fails when a closure entry is missing from the app bundle", () => {
-    const app = fakeAppBundle(work, { omit: "setup-login-runner.cjs" });
-    const out = join(work, "out");
-    expect(() => run(app, out)).toThrow(/setup-login-runner\.cjs/);
-  });
-
-  it("fails when the reviewed CLI entry is missing from the app bundle", () => {
-    const app = fakeAppBundle(work, { omit: "claudexor.bundle.cjs" });
-    const out = join(work, "out");
-    expect(() => run(app, out)).toThrow(/claudexor\.bundle\.cjs/);
-  });
+  it.each(["setup-login-runner.cjs", "claudexor.bundle.cjs"])(
+    "refuses a closure missing %s",
+    (omit) => {
+      const app = fakeAppBundle(work, { omit });
+      expect(() => run(app, join(work, "out"))).toThrow(
+        `closure entry missing from the app bundle: Contents/Resources/${omit}`,
+      );
+    },
+  );
 
   it.each([false, true])(
     "refuses a universal closure without its Darwin helper (Windows helper: %s)",
@@ -455,15 +460,3 @@ describe("build-runtime-closure", () => {
     expect(() => run(app, out, "9.9.9")).toThrow(/does not match/);
   });
 });
-
-function fakePe(): Buffer {
-  const bytes = Buffer.alloc(512);
-  bytes.write("MZ", 0, "ascii");
-  bytes.writeUInt32LE(0x80, 0x3c);
-  bytes.write("PE\0\0", 0x80, "ascii");
-  bytes.writeUInt16LE(0x8664, 0x84);
-  bytes.writeUInt16LE(0xf0, 0x94);
-  bytes.writeUInt16LE(0x0002, 0x96);
-  bytes.writeUInt16LE(0x020b, 0x98);
-  return bytes;
-}

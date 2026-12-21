@@ -36,10 +36,11 @@ describe("run-deadline/1: a queued job its deadline holds", () => {
     const slot = slotRunner();
     const d = await legacyDaemon(time, fileRecordIo, slot.runner);
     const update = d.store.update.bind(d.store);
-    let failures = 3;
+    let failures = 0;
+    let allowCommit = false;
     d.store.update = (id: string, patch: Partial<JobRecord>) => {
-      if (patch.errorCode === "run_deadline_expired" && failures > 0) {
-        failures -= 1;
+      if (patch.errorCode === "run_deadline_expired" && (!allowCommit || failures < 3)) {
+        failures++;
         throw Object.assign(new Error("injected cancel write failure"), { code: "EIO" });
       }
       return update(id, patch);
@@ -57,20 +58,37 @@ describe("run-deadline/1: a queued job its deadline holds", () => {
         { label: "job", deadline: { at: time.iso(10_000) } },
         { idempotencyKey: "j", clientId: "t" },
       );
-      await d.client.enqueue({ label: "behind" }, { idempotencyKey: "n", clientId: "t" });
-      time.advance(11_000); // its deadline passes while it is queued
+      const behind = await d.client.enqueue(
+        { label: "behind" },
+        { idempotencyKey: "n", clientId: "t" },
+      );
+      time.advance(11_000);
+      await until(
+        () => Promise.resolve(failures),
+        (count) => count > 0,
+      );
+      slot.release();
+      await until(
+        () => d.client.status(blocker.id),
+        (row) => row.state === "succeeded",
+      );
+      // Only the failed cancellation can still hold the slot.
+      expect((await d.client.status(job.id)).state).toBe("queued");
+      const waiting = d.server.admission(behind.id);
+      expect(waiting?.phase).toBe("queued");
+      expect(waiting?.blockers).toContainEqual({
+        kind: "global_limit",
+        limit: 1,
+      });
+      expect(slot.ran).toEqual(["blocker"]);
+      allowCommit = true;
       const record = await until(
         () => d.client.status(job.id),
         (r) => r.state !== "queued",
         1_000,
       );
       expect(record).toMatchObject({ state: "cancelled", errorCode: "run_deadline_expired" });
-      expect(failures, "every failed cancel was retried until it landed").toBe(0);
-      slot.release();
-      await until(
-        () => d.client.status(blocker.id),
-        (r) => r.state === "succeeded",
-      );
+      expect(failures).toBeGreaterThanOrEqual(3);
       await until(
         () => Promise.resolve(slot.ran),
         (ran) => ran.includes("behind"),
@@ -78,6 +96,7 @@ describe("run-deadline/1: a queued job its deadline holds", () => {
       );
       expect(slot.ran, "the held job never started").toEqual(["blocker", "behind"]);
     } finally {
+      allowCommit = true;
       slot.release();
       await d.close();
     }
@@ -180,12 +199,15 @@ describe("run-deadline/1: a queued job its deadline holds", () => {
     const d = await legacyDaemon(time, io, slot.runner);
     const update = d.store.update.bind(d.store);
     let failures = 2;
+    let ranAtCommit: string[] | undefined;
     d.store.update = (id: string, patch: Partial<JobRecord>) => {
       if (patch.state === "cancelled" && failures > 0) {
         failures -= 1;
         throw Object.assign(new Error("injected cancel write failure"), { code: "EIO" });
       }
-      return update(id, patch);
+      const record = update(id, patch);
+      if (record.state === "cancelled") ranAtCommit = [...slot.ran];
+      return record;
     };
     try {
       const blocker = await d.client.enqueue(
@@ -236,6 +258,7 @@ describe("run-deadline/1: a queued job its deadline holds", () => {
         2_000,
       );
       expect(record).toMatchObject({ state: "cancelled" });
+      expect(ranAtCommit, "durable cancellation before the next start").toEqual(["blocker"]);
       expect(failures, "both failed cancel writes were retried until one landed").toBe(0);
       expect(slot.ran, "the cancelled job never started").toEqual(["blocker", "behind"]);
     } finally {

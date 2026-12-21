@@ -129,15 +129,6 @@ describe("PoolAttemptEvidence (per-try account attribution)", () => {
     expect(evidence.snapshot()).toEqual([]);
   });
 
-  it("a selected successor that never settled has no row", () => {
-    const evidence = new PoolAttemptEvidence("stub", "att-1");
-    dispatched(evidence, spec("a"), 0);
-    evidence.observe(error("refused"));
-    evidence.settle(failed());
-    evidence.begin(spec("b"), 1); // chosen, then the lane stopped before it ran
-    expect(evidence.snapshot().map((row) => row.profileId)).toEqual(["a"]);
-  });
-
   it("only a dispatched try is physical; the gate's own callback fires once and is restored", () => {
     const gate = vi.fn();
     const evidence = new PoolAttemptEvidence("stub", "att-1");
@@ -150,6 +141,7 @@ describe("PoolAttemptEvidence (per-try account attribution)", () => {
     expect(first.extra["markPhysicalDispatchStarted"]).toBe(gate);
     // Its account's model inventory failed before the send was admitted.
     evidence.begin({ ...spec("b", "model-m"), extra: { ...first.extra } }, 1);
+    expect(evidence.snapshot().map((row) => row.profileId)).toEqual(["a"]);
     const early = { markers: marks({ sawSessionStart: false }) };
     evidence.settle(failed({ ...early, originalError: "account model inventory unavailable" }));
     // An adapter that failed on entry after its dispatch did run on that account.
@@ -207,16 +199,22 @@ describe("PoolAttemptEvidence (per-try account attribution)", () => {
     const evidence = new PoolAttemptEvidence("claude", "a01");
     dispatched(evidence, spec("a"), 0);
     evidence.observe(error("an earlier diagnostic"));
-    evidence.observe(error(`API rejected this client.\nUpdate this program. token=${secret}`));
+    evidence.observe(
+      error(
+        `API rejected this client.\nUpdate this program. token=${secret} ${"detail ".repeat(170)}`,
+      ),
+    );
     evidence.settle(failed());
     const terminal = poolFailure("Credential pool exhausted", [
       { poolAttempts: evidence.snapshot() },
     ]);
-    expect(terminal.poolAttempts[0]!.lastVendorError).toContain("Update this program.");
+    const last = terminal.poolAttempts[0]!.lastVendorError!;
+    expect(last).toMatch(/^Update this program\./);
+    expect(last).not.toContain(secret);
+    expect(last).toHaveLength(1000);
     expect(terminal.message).toContain("Update this program.");
     expect(terminal.message).toContain("an earlier diagnostic");
     expect(terminal.message).not.toContain(secret);
-    expect(terminal.poolAttempts[0]!.lastVendorError!.length).toBeLessThanOrEqual(1000);
   });
   it.each(["An unpaid invoice\n  (team account)", "A single refusal."])(
     "keeps the complete original refusal without repeating its final line: %s",
@@ -230,6 +228,8 @@ describe("PoolAttemptEvidence (per-try account attribution)", () => {
       ]);
       expect(terminal.message).toContain(message);
       expect(terminal.message).not.toContain("Last vendor diagnostic:");
+      const tail = message.split("\n").at(-1)!.trim();
+      expect(terminal.message.split(tail)).toHaveLength(2);
     },
   );
   it("takes each try's vendor failure from its own settled terminal, a zero exit included", () => {

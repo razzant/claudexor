@@ -367,33 +367,6 @@ struct LocalDaemonBuildSwitchTests {
         #expect(daemon.starts == 0)
     }
 
-    @MainActor
-    @Test func explicitSwitchUnderCrossCopyContentionKeepsThePairAndItsConnection() async throws {
-        let root = try lifecycleRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let daemon = daemon()
-        let model = connectedModel(daemon, owner: LocalRuntimeLifecycleOwner(serviceRoot: root))
-        let otherCopy = LocalRuntimeLifecycleOwner(serviceRoot: root)
-        let pair = LocalDaemonBuildSwitch(serving: buildA, target: buildB)
-        #expect(await model.pollLocalConnection(generation: 1) == .connected)
-        try #require(model.localDaemonBuildSwitch == pair)
-        let client = try #require(model.client)
-        let held = try #require(otherCopy.claim(.installation).lease)
-        defer { otherCopy.release(held) }
-
-        // Nothing was checked or changed: the exact pair is offered again with
-        // the reason, and the same connection keeps serving. No retry happens.
-        #expect(await model.switchLocalDaemonBuild(pair) == .resume(generation: model.connectionGeneration))
-        #expect(model.localDaemonBuildSwitch == pair)
-        #expect(model.localDaemonReconciliationNotice == contentionNotice)
-        #expect(model.client === client)
-        #expect(model.health == .connected)
-        #expect(model.engineIdentity?.sha == buildA.buildSha)
-        #expect(daemon.busyProbes == 0)
-        #expect(daemon.stops == 0)
-        #expect(daemon.starts == 0)
-    }
-
     /// The switch's generation retires the old polling loop; the production
     /// resume path must hand that generation to a live loop on the same client.
     @MainActor
@@ -406,6 +379,7 @@ struct LocalDaemonBuildSwitchTests {
         let pair = LocalDaemonBuildSwitch(serving: buildA, target: buildB)
         #expect(await model.pollLocalConnection(generation: 1) == .connected)
         try #require(model.localDaemonBuildSwitch == pair)
+        let client = try #require(model.client)
         let held = try #require(otherCopy.claim(.installation).lease)
         defer { otherCopy.release(held) }
         let switched = await model.switchLocalDaemonBuild(pair)
@@ -413,7 +387,15 @@ struct LocalDaemonBuildSwitchTests {
             Issue.record("Contention must resume the kept connection, got \(String(describing: switched))")
             return
         }
-        let client = try #require(model.client)
+        #expect(generation == model.connectionGeneration)
+        #expect(model.localDaemonBuildSwitch == pair)
+        #expect(model.localDaemonReconciliationNotice == contentionNotice)
+        #expect(model.client === client)
+        #expect(model.health == .connected)
+        #expect(model.engineIdentity?.sha == buildA.buildSha)
+        #expect(daemon.busyProbes == 0)
+        #expect(daemon.stops == 0)
+        #expect(daemon.starts == 0)
         let before = BuildAHandshakeURLProtocol.countedHandshakes
 
         let polling = Task { @MainActor in await model.resumeLocalConnection(generation: generation) }
@@ -506,6 +488,7 @@ struct LocalDaemonBuildSwitchTests {
         model.connectionGeneration = 1
         model.localDaemonReconciler = reconciler(daemon(), owner: owner)
         model.localDaemonReconciliationNotice = "Claudexor did not start the engine: fixture."
+        model.localDaemonBuildSwitch = LocalDaemonBuildSwitch(serving: buildA, target: buildB)
         let held = try #require(otherCopy.claim(.reconciliation).lease)
         defer { otherCopy.release(held) }
 
@@ -613,6 +596,7 @@ struct LocalDaemonBuildSwitchTests {
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while model.connectionGeneration == generation, ContinuousClock.now < deadline { await Task.yield() }
+            #expect(model.connectionGeneration == generation + 1)
             #expect(model.localDaemonReconciliationNotice == failure)
             while model.health != .offline, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))

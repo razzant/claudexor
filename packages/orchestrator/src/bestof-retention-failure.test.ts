@@ -266,6 +266,15 @@ describe.skipIf(!posix || asRoot)(
         new ArtifactStore(root).readYaml(join(result.runDir, "final/failure.yaml")),
       );
       const first = attemptRefusal(result, "a01")!;
+      const second = attemptRefusal(result, "a02");
+      expect(first.detail).toContain(STAGE_TEXT.address);
+      expect(second).toMatchObject({
+        disposition: "manual_cleanup",
+        detail: expect.stringContaining(STAGE_TEXT.custody),
+        retentionFailure: { code: "capture_failed" },
+      });
+      expect(second!.sourceRoot).not.toBe(first.sourceRoot);
+      expect(readFileSync(join(second!.sourceRoot!, "out.txt"), "utf8")).toBe("refused-b output\n");
       expect(failure.captureFailure?.message).toBe(first.failure!.message);
       expect(failure.nextActions).toContain(`Inspect the changed files at ${first.sourceRoot}`);
       expect(readFileSync(join(result.runDir, "final/summary.md"), "utf8")).toContain(

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { CaptureOutputExceeded, type HarnessAdapter } from "@claudexor/core";
@@ -16,11 +16,13 @@ import {
   GitOperationError,
   WorkspaceManager,
   envelopeBaseOf,
+  objectStorePath,
+  storeEnv,
   readEnvelopeCustody,
   retainedEnvelopeBase,
   retainedInspectionEnvelopes,
 } from "@claudexor/workspace";
-import { classifyBudgetFailure, type BudgetDenial } from "./budgetFailure.js";
+import { git } from "../../workspace/test-support/git.js";
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { Orchestrator, type OrchestratorDeps, type RunInput } from "./orchestrator.js";
 import { OrchestratorCredentials } from "./orchestrator-credentials.js";
@@ -177,9 +179,9 @@ async function attempt(
   const envelopes: Parameters<typeof actual>[0][] = [];
   const capture = vi
     .spyOn(WorkspaceManager.prototype, "captureDiff")
-    .mockImplementation(async function (this: WorkspaceManager, env) {
+    .mockImplementation(async function (this: WorkspaceManager, env, owner) {
       if (kind === "small" || (options.synthesis === "always" && env.attempt_id !== "synth"))
-        return actual.call(this, env);
+        return actual.call(this, env, owner);
       envelopes.push(env);
       throw cause(kind);
     });
@@ -295,6 +297,13 @@ async function delegateParentAtDrain(
   };
 }
 
+function expectDiagnostic(failure: RunFailure, runDir: string, detail: string) {
+  expect(failure.captureFailure?.message.replace(/\s+/g, " ").trim()).toBe(detail);
+  const summary = readFileSync(join(runDir, "final/summary.md"), "utf8");
+  for (const text of [failure.safeMessage, summary]) expect(text).toContain(`Detail: ${detail}.`);
+  expect(JSON.stringify(failure) + summary).not.toContain(["sk", "x".repeat(24)].join("-"));
+}
+
 it.each([
   {
     kind: "space",
@@ -315,21 +324,24 @@ it.each([
     kind: "read",
     code: "capture_read_failed",
     text: "a changed file could not be read while recording the result",
+    detail: "error: unable to index file 'x'",
   },
   {
     kind: "missing",
     code: "capture_object_missing",
     text: "a Git object the result needs was missing",
+    detail: "fatal: bad object 1234",
   },
 ])(
   "#535: a remaining $kind failure is an honest 'failed' with its exact cause, the answer kept, no retry",
-  async ({ kind, code, text }) => {
+  async ({ kind, code, text, detail }) => {
     for (const options of [{ inPlace: true }, {}] as Partial<RunInput>[]) {
       const f = await attempt(options, kind);
       expect(f.result.lifecycle).toBe("failed");
       expect(f.result.facts).toMatchObject({ reason: "capture_refused", noChanges: null });
       const failure = RunFailure.parse(yaml(join(f.result.runDir, "final/failure.yaml")));
       expect(failure.captureFailure?.code).toBe(code);
+      if (detail) expectDiagnostic(failure, f.result.runDir, detail);
       expect(failure.safeMessage).toContain(text);
       expect(failure.safeMessage).not.toContain("workspace_unavailable");
       expect(failure.nextActions.join("\n")).not.toMatch(/retry/i);
@@ -344,8 +356,6 @@ it.each([
 );
 
 it.each([
-  { kind: "read", detail: "error: unable to index file 'x'" },
-  { kind: "missing", detail: "fatal: bad object 1234" },
   {
     kind: "multiline",
     detail:
@@ -359,14 +369,8 @@ it.each([
     for (const options of [{ inPlace: true }, {}] as Partial<RunInput>[]) {
       const f = await attempt(options, kind);
       const failure = RunFailure.parse(yaml(join(f.result.runDir, "final/failure.yaml")));
-      // The human prose shows the same bounded, redacted diagnostic the
-      // machine record keeps, on one line (CLI and app print safeMessage).
-      expect(failure.captureFailure?.message.replace(/\s+/g, " ").trim()).toBe(detail);
-      const summary = readFileSync(join(f.result.runDir, "final/summary.md"), "utf8");
-      for (const text of [failure.safeMessage, summary])
-        expect(text).toContain(`Detail: ${detail}.`);
+      expectDiagnostic(failure, f.result.runDir, detail);
       expect(failure.safeMessage).toContain("Kept: the final answer, any media the run produced");
-      expect(JSON.stringify(failure) + summary).not.toContain(["sk", "x".repeat(24)].join("-"));
       vi.restoreAllMocks();
     }
   },
@@ -433,11 +437,11 @@ it.each([
     expect(failure.safeMessage).not.toContain("over the limit");
     // Completed work whose only defect is packaging is not resumable work.
     expect(existsSync(join(f.result.runDir, "final/resumable.yaml"))).toBe(false);
-    const terminal = readFileSync(join(f.result.runDir, "events.jsonl"), "utf8")
+    const events = readFileSync(join(f.result.runDir, "events.jsonl"), "utf8")
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> })
-      .findLast((event) => event.type === "run.failed");
+      .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
+    const terminal = events.findLast((event) => event.type === "run.failed");
     expect(terminal?.payload).toMatchObject({ reason: "capture_refused" });
     expect(terminal?.payload).not.toHaveProperty("resumable");
     expect(JSON.stringify(failure)).not.toContain(["sk", "x".repeat(24)].join("-"));
@@ -455,7 +459,11 @@ it.each([
       expect(readFileSync(join(attemptDir, "answer.md"), "utf8").trim()).toBe(answer);
       expect(existsSync(join(attemptDir, "patch.diff"))).toBe(false);
       await new WorkspaceManager(f.root).dispose(env);
-      expect(readFileSync(join(env.worktree_path, "unique.txt"), "utf8")).toMatch(/^unique-/);
+      const index = f.executions.findIndex((call) => call.root === env.worktree_path);
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(readFileSync(join(env.worktree_path, "unique.txt"), "utf8")).toBe(
+        `unique-${index + 1}`,
+      );
       if (!options.inPlace) {
         expect(readEnvelopeCustody(envelopeBaseOf(env))?.state).toBe("retained");
         // Model a dead original owner. The real startup sweeper must retain it.
@@ -471,15 +479,28 @@ it.each([
       }
     }
     if (options.inPlace) {
-      expect(yaml(join(f.result.runDir, "final/work_product.yaml")).meta).toMatchObject({
+      const path = join(f.result.runDir, "final/work_product.yaml");
+      expect(yaml(path).meta).toMatchObject({
+        capture_refused: true,
+        capture_recovery: "manual_cleanup",
         adopted: true,
         apply_state: "applied_review_blocked",
         revert_anchor_id: null,
       });
+      expect(readFileSync(path, "utf8")).not.toContain("secret_");
+      expect(events.filter((event) => event.type === "work_product.emitted")).toMatchObject([
+        { payload: { manual_cleanup_required: true, capture_refused: true } },
+      ]);
     } else {
-      await sweepOrphanWorkspaces({ knownProjectRoots: () => [f.root] });
-      for (const env of f.envelopes)
+      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [f.root] });
+      const purpose = options.continuation ? "for continueFrom" : "for inspection";
+      for (const env of f.envelopes) {
+        const key = `kept retained envelope ${env.task_id}/${env.attempt_id} under `;
+        expect(actions.some((line) => line.startsWith(key) && line.endsWith(" " + purpose))).toBe(
+          true,
+        );
         expect(existsSync(join(env.worktree_path, "unique.txt"))).toBe(true);
+      }
       const record = {
         id: f.result.runId,
         runId: f.result.runId,
@@ -495,7 +516,8 @@ it.each([
           referencedRunIds: () => new Set(),
         },
       );
-      expect(receipt.kept.actionable).toBeGreaterThan(0);
+      expect(receipt.errors).toEqual([]);
+      expect(receipt.kept.actionable).toBe(1);
       if (options.continuation)
         expect(retainedEnvelopeBase(f.result.runDir)).toBe(envelopeBaseOf(f.envelopes[0]!));
       else {
@@ -525,40 +547,35 @@ it("retains a failed synthesis source without replacing good candidate output", 
   expect(existsSync(join(env.worktree_path, "unique.txt"))).toBe(true);
   expect(retainedInspectionEnvelopes(f.result.runDir, f.result.runId)).toHaveLength(1);
   expect(f.result.spendUsd).toBe(0.375);
+  expect(f.result.winner).toMatch(/^a0[12]$/);
+  const product = yaml(join(f.result.runDir, "final/work_product.yaml"));
+  expect(product.producer_attempt_id).toBe(f.result.winner);
+  const i = f.executions.findIndex((call) => basename(dirname(call.root)) === f.result.winner);
+  expect(i).toBeGreaterThanOrEqual(0);
+  const store = objectStorePath(f.root);
+  const bytes = `unique-${i + 1}`;
+  expect(
+    git(store, ["show", `${product.meta.git_result.candidate_tree}:unique.txt`], storeEnv(store)),
+  ).toBe(bytes);
+  expect(readFileSync(join(f.result.runDir, "final/patch.diff"), "utf8").split("\n")).toContain(
+    `+${bytes}`,
+  );
 });
 
-it.each(["refusal", "stop"] as const)(
-  "keeps capture evidence and cost when the native terminal is %s",
-  async (end) => {
-    const f = await attempt({}, "error", end);
-    expect(f.result.lifecycle).not.toBe("succeeded");
-    expect(f.result.spendUsd).toBe(0.125);
-    if (end === "refusal") {
-      // Refusal still settles acted work before stopping; never spawn a retry.
-      expect(f.afterTry).toHaveBeenCalledTimes(1);
-      expect(f.afterTry).toHaveBeenCalledWith(expect.objectContaining({ requestRefused: true }));
-      expect(f.executions).toHaveLength(1);
-      expect(RunFailure.parse(yaml(join(f.result.runDir, "final/failure.yaml")))).toMatchObject({
-        code: "input_too_large",
-        captureFailure: { causeCode: "EIO" },
-        nextActions: expect.arrayContaining([
-          `Inspect the changed files at ${f.envelopes[0]!.worktree_path}`,
-          "Fit the input to the reported transport limit or supply source references",
-        ]),
-      });
-    }
-    expect(f.envelopes).toHaveLength(1);
-    const record = yaml(join(f.result.runDir, "attempts/a01/attempt.yaml"));
-    expect(record).toMatchObject({
-      cost_usd: 0.125,
-      capture_refusal: { failure: { causeCode: "EIO" } },
-    });
-    expect(readFileSync(join(f.result.runDir, "attempts/a01/answer.md"), "utf8").trim()).toBe(
-      answer,
-    );
-    expect(existsSync(f.envelopes[0]!.worktree_path)).toBe(true);
-  },
-);
+it("keeps capture evidence and cost on a native Stop without cleanup errors", async () => {
+  const f = await attempt({}, "error", "stop");
+  expect(f.result.lifecycle).toBe("cancelled");
+  expect(f.result.facts.reason).toBe("user_cancelled");
+  expect(f.result.spendUsd).toBe(0.125);
+  expect(f.envelopes).toHaveLength(1);
+  const record = yaml(join(f.result.runDir, "attempts/a01/attempt.yaml"));
+  expect(record).toMatchObject({
+    cost_usd: 0.125,
+    capture_refusal: { failure: { causeCode: "EIO" } },
+  });
+  expect(readFileSync(join(f.result.runDir, "attempts/a01/answer.md"), "utf8").trim()).toBe(answer);
+  expect(existsSync(f.envelopes[0]!.worktree_path)).toBe(true);
+});
 
 it("keeps the budget terminal and still names the retained source and failed scratch cleanup", async () => {
   // A finite cap below the estimate floor admits the first unknown-cost
@@ -576,14 +593,10 @@ it("keeps the budget terminal and still names the retained source and failed scr
     attemptId: "a02",
     captureFailure: { code: "capture_failed", cleanup: { code: "EACCES" } },
   });
-  const denial: BudgetDenial = {
-    code: "estimate_headroom",
-    reason: "",
-    harnessId: null,
-    attemptId: null,
-  };
   expect(failure.nextActions).toEqual([
-    ...classifyBudgetFailure({ denial, terminal: null }).nextActions,
+    expect.stringContaining("Raise the budget above the quoted estimate"),
+    expect.stringContaining("cheaper model/route or reduce the requested width"),
+    expect.stringContaining("Exact Retry preserves the same cap"),
     `Inspect the changed files at ${f.envelopes[0]!.worktree_path}`,
     "Inspect Claudexor temporary state: private scratch cleanup failed",
   ]);
@@ -652,6 +665,16 @@ it.each(LANES)(
     const env = f.envelopes[0]!;
     expect(f.executions).toHaveLength(1);
     expect(f.result).toMatchObject({ lifecycle: "failed", spendUsd: 0.125 });
+    expect(f.afterTry).toHaveBeenCalledTimes(1);
+    expect(f.afterTry).toHaveBeenCalledWith(expect.objectContaining({ requestRefused: true }));
+    expect(f.envelopes).toHaveLength(1);
+    expect(yaml(join(f.result.runDir, "attempts/a01/attempt.yaml"))).toMatchObject({
+      cost_usd: 0.125,
+      capture_refusal: { failure: { causeCode: "EIO" } },
+    });
+    expect(readFileSync(join(f.result.runDir, "attempts/a01/answer.md"), "utf8").trim()).toBe(
+      answer,
+    );
     expect(f.result.facts.noChanges).toBeNull();
     const failure = RunFailure.parse(yaml(join(f.result.runDir, "final/failure.yaml")));
     expect(failure).toMatchObject({
@@ -808,17 +831,11 @@ it.each(LANES)("$label keeps a budget denial over an incomplete capture", async 
   expect(result).toMatchObject({ lifecycle: "failed", spendUsd: 0 });
   expect(result.facts).toMatchObject({ reason: "budget_exhausted", noChanges: null });
   const env = envelopes[0]!;
-  const denial: BudgetDenial = {
-    code: "finite_zero",
-    reason: "",
-    harnessId: null,
-    attemptId: null,
-  };
-  const failure = expectConvergenceCapture(
-    result.runDir,
-    env.worktree_path,
-    classifyBudgetFailure({ denial, terminal: null }).nextActions,
-  );
+  const failure = expectConvergenceCapture(result.runDir, env.worktree_path, [
+    expect.stringContaining("Raise or remove the per-run budget cap"),
+    expect.stringContaining("preflight-proven zero or subscription-entitled"),
+    expect.stringContaining("Exact Retry unchanged"),
+  ]);
   expect(failure).toMatchObject({ phase: "budget", category: "budget", code: "finite_zero" });
   const product = join(result.runDir, "final/work_product.yaml");
   // Live effects keep their capture-refused receipt with the same budget facts.
@@ -918,11 +935,10 @@ it.each(LANES)(
     expect(f.result).toMatchObject({ lifecycle: "failed", spendUsd: 0.125 });
     expect(f.result.facts).toMatchObject({ reason: "budget_overshoot", noChanges: null });
     // The budget cause and its own remedy lead; the capture facts follow.
-    const failure = expectConvergenceCapture(
-      f.result.runDir,
-      env.worktree_path,
-      classifyBudgetFailure({ denial: null, terminal: "budget_overshoot" }).nextActions,
-    );
+    const failure = expectConvergenceCapture(f.result.runDir, env.worktree_path, [
+      expect.stringContaining("Inspect the settled spend"),
+      expect.stringContaining("Raise the next run's budget cap"),
+    ]);
     expect(failure).toMatchObject({
       phase: "budget",
       category: "budget",
@@ -1100,6 +1116,9 @@ it("a Delegate parent's late cancellation over a captured result keeps no failur
   // Cancellation has no failure payload of its own; the captured patch and its
   // receipt keep their produced-work facts under the cancelled lifecycle.
   expect(f.publicFailure).toBeNull();
+  expect(() => readFileSync(join(f.result.runDir, "final/failure.yaml"))).toThrowError(
+    expect.objectContaining({ code: "ENOENT" }),
+  );
   expect(existsSync(join(f.result.runDir, "final/patch.diff"))).toBe(true);
   const meta = yaml(join(f.result.runDir, "final/work_product.yaml")).meta;
   expect(meta).toMatchObject({
@@ -1122,14 +1141,10 @@ it("persists a small exact patch that applies with CRLF intact", async () => {
 it("clears an incomplete post-try capture when a real native continuation succeeds", async () => {
   const { run, seedSession, crash } = await import("./inrun-continuity.test-support.js");
   const actual = WorkspaceManager.prototype.captureDiff;
-  const capture = vi
-    .spyOn(WorkspaceManager.prototype, "captureDiff")
+  const tries = vi.spyOn(InRunContinuity.prototype, "afterTry");
+  vi.spyOn(WorkspaceManager.prototype, "captureDiff")
+    .mockImplementation(actual)
     .mockRejectedValueOnce(cause("error"));
-  capture.mockImplementation(async function (this: WorkspaceManager, env) {
-    return actual.call(this, env);
-  });
-  // once() takes precedence over the steady implementation: the first try
-  // refuses, the continued try and final capture use the real Git collector.
   const outcome = await run({
     mode: "agent",
     profiles: ["a"],
@@ -1148,13 +1163,32 @@ it("clears an incomplete post-try capture when a real native continuation succee
       }
     },
   });
-  expect(outcome.spawns).toHaveLength(2);
+  expect(outcome.spawns.map((s) => [s.profile, s.resume])).toEqual([
+    ["a", null],
+    ["a", "sid-A"],
+  ]);
+  expect(tries.mock.calls[0]?.[0]).toMatchObject({
+    workspaceDiffNonEmpty: true,
+    workspaceIdentity: null,
+  });
+  expect(tries.mock.calls[0]![0]).not.toHaveProperty("currentDiff");
+  expect(outcome.receipts).toMatchObject([
+    {
+      carrier: "native",
+      tryIndex: 1,
+      workspace: "same_root",
+      from: { profileId: "a" },
+      to: { profileId: "a" },
+    },
+  ]);
   expect(outcome.result.lifecycle).toBe("succeeded");
   const record = yaml(join(outcome.result.runDir, "attempts/a01/attempt.yaml"));
   expect(record.capture_refusal).toBeUndefined();
-  expect(readFileSync(join(outcome.result.runDir, "final/patch.diff"), "utf8")).toContain(
-    "second.txt",
-  );
+  const patch = readFileSync(join(outcome.result.runDir, "final/patch.diff"), "utf8");
+  expect(patch).toContain("first.txt");
+  expect(patch).toContain("second.txt");
+  expect(readFileSync(join(outcome.root, "first.txt"), "utf8")).toBe("partial\n");
+  expect(readFileSync(join(outcome.root, "second.txt"), "utf8")).toBe("continued\n");
 });
 
 it("refuses a clipped legacy plain preview at exact consumers and leaves the live source usable", async () => {
@@ -1214,6 +1248,11 @@ it.each([
   async ({ end, lifecycle, cause: resumableCause }) => {
     const f = await attempt({ inPlace: true, attempts: null }, "overflow", end);
     expect(f.result.lifecycle).toBe(lifecycle);
+    expect(yaml(join(f.result.runDir, "attempts/a01/attempt.yaml")).capture_refusal).toMatchObject({
+      failure: { code: "capture_output_exceeded" },
+    });
+    for (const dir of ["final", "attempts/a01"])
+      expect(existsSync(join(f.result.runDir, dir, "patch.diff"))).toBe(false);
     const terminal = readFileSync(join(f.result.runDir, "events.jsonl"), "utf8")
       .trim()
       .split("\n")

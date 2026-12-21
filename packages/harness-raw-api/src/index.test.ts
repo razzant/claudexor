@@ -11,9 +11,10 @@ import { join } from "node:path";
 vi.mock("@claudexor/secrets", async (importOriginal) => ({
   // The name GRAMMAR stays real (pure, no store); only store reads are stubbed.
   ...(await importOriginal<typeof import("@claudexor/secrets")>()),
-  resolveSecret: () => null,
+  resolveSecret: vi.fn(() => null),
 }));
 
+import { resolveSecret } from "@claudexor/secrets";
 import { appendHarnessEvent } from "@claudexor/core";
 import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { orderedAppender, processTiming, redactSecrets } from "@claudexor/util";
@@ -63,35 +64,39 @@ describe("raw-api models() — enumeration producer", () => {
     process.env = { ...ORIGINAL_ENV };
   });
 
-  it("GETs <baseURL>/models with a Bearer auth header and parses the OpenAI list", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    const fetchMock = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({ object: "list", data: [{ id: "gpt-4o-mini" }, { id: "gpt-4o" }] }),
-          {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          },
-        ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
+  it.each([
+    ["bare ids", [{ id: "gpt-4o-mini" }, { id: "gpt-4o" }]],
+    [
+      "provider metadata",
+      [
+        { id: "gpt-4o-mini", object: "model", created: 1, owned_by: "openai" },
+        { id: "gpt-4o", object: "model", created: 2, owned_by: "openai" },
+      ],
+    ],
+  ] as const)(
+    "GETs <baseURL>/models with Bearer auth and parses the OpenAI list (%s)",
+    async (_, data) => {
+      process.env.OPENAI_API_KEY = "sk-test";
+      const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+        Response.json({ object: "list", data }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const adapter = createRawApiAdapter({ baseUrl: "https://api.openai.com/v1" });
+      const models = await adapter.models!();
 
-    const adapter = createRawApiAdapter({ baseUrl: "https://api.openai.com/v1" });
-    const models = await adapter.models!();
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("https://api.openai.com/v1/models");
-    expect(init.method).toBe("GET");
-    expect((init.headers as Record<string, string>).authorization).toBe("Bearer sk-test");
-    // routes: null = unannotated (a live enumeration reflects the credentials
-    // it ran under; route scoping is a manifest-annotation concept, W11).
-    expect(models).toEqual([
-      { id: "gpt-4o-mini", label: null, context_window: null, routes: null },
-      { id: "gpt-4o", label: null, context_window: null, routes: null },
-    ]);
-  });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe("https://api.openai.com/v1/models");
+      expect(init.method).toBe("GET");
+      expect((init.headers as Record<string, string>).authorization).toBe("Bearer sk-test");
+      // routes: null = unannotated (a live enumeration reflects the credentials
+      // it ran under; route scoping is a manifest-annotation concept, W11).
+      expect(models).toEqual([
+        { id: "gpt-4o-mini", label: null, context_window: null, routes: null },
+        { id: "gpt-4o", label: null, context_window: null, routes: null },
+      ]);
+    },
+  );
 
   it("returns [] (no fetch) when no key is available", async () => {
     const fetchMock = vi.fn();
@@ -101,82 +106,26 @@ describe("raw-api models() — enumeration producer", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("fails soft (returns []) on a non-OK response — never throws into the picker", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("nope", { status: 401 })),
-    );
-    const adapter = createRawApiAdapter();
-    expect(await adapter.models!()).toEqual([]);
-  });
-
-  it("fails soft (returns []) on a network error", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => {
-        throw new Error("ECONNREFUSED");
-      }),
-    );
-    const adapter = createRawApiAdapter();
-    await expect(adapter.models!()).resolves.toEqual([]);
-  });
-
-  it("emits typed transient metadata for retryable raw-api HTTP failures", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("try later", { status: 503 })),
-    );
-    const adapter = createRawApiAdapter();
-    const events = await collect(
-      adapter.run(
-        HarnessRunSpec.parse({
-          session_id: "s1",
-          intent: "review",
-          prompt: "x",
-          cwd: process.cwd(),
-          access: "readonly",
-          external_context_policy: "auto",
-          tool_permission_policy: { web: "auto", allow: [], deny: [] },
+  it.each(["HTTP 401", "ECONNREFUSED"])(
+    "returns an empty picker after a failed catalog request (%s)",
+    async (failure) => {
+      process.env.OPENAI_API_KEY = "sk-test";
+      const fetchMock = vi.fn(async () => {
+        if (failure === "ECONNREFUSED") throw new Error(failure);
+        return new Response("nope", { status: 401 });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(createRawApiAdapter().models!()).resolves.toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://api.openai.com/v1/models",
+        expect.objectContaining({
+          method: "GET",
+          headers: expect.objectContaining({ authorization: "Bearer sk-test" }),
         }),
-      ),
-    );
-    const error = events.find((e) => e.type === "error");
-    expect(events.map((event) => event.type)).toEqual(["started", "error", "completed"]);
-    expect(events.some((event) => event.type === "usage")).toBe(false);
-    expect(error?.transient?.kind).toBe("service_unavailable");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
-
-  it("normalizes a fractional Retry-After delay before emitting typed events", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response("slow down", { status: 429, headers: { "retry-after": "0.572548415" } }),
-      ),
-    );
-    const events = await collect(
-      createRawApiAdapter().run(
-        HarnessRunSpec.parse({
-          session_id: "s-fractional-retry",
-          intent: "review",
-          prompt: "x",
-          cwd: process.cwd(),
-          access: "readonly",
-          external_context_policy: "auto",
-          tool_permission_policy: { web: "auto", allow: [], deny: [] },
-        }),
-      ),
-    );
-    const error = events.find((event) => event.type === "error");
-    expect(error?.rate_limit?.retry_delay_ms).toBe(573);
-    expect(error?.transient?.retry_delay_ms).toBe(573);
-    expect(() => HarnessEvent.parse(error)).not.toThrow();
-  });
+      );
+    },
+  );
 });
 
 describe("raw-api provider cost receipts", () => {
@@ -193,108 +142,77 @@ describe("raw-api provider cost receipts", () => {
     process.env = { ...ORIGINAL_ENV };
   });
 
-  async function runWithProviderCost(
-    cost: unknown,
-    providerUsageCostUnit?: "usd",
-    upstreamInferenceCost?: unknown,
-  ): Promise<HarnessEvent[]> {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({
-              model: "openrouter/model",
-              choices: [{ message: { content: "done" }, finish_reason: "stop" }],
-              usage: {
-                prompt_tokens: 2,
-                completion_tokens: 3,
-                cost,
-                ...(upstreamInferenceCost === undefined
-                  ? {}
-                  : { cost_details: { upstream_inference_cost: upstreamInferenceCost } }),
-              },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          ),
-      ),
-    );
-    const events = await collect(
-      createRawApiAdapter({ providerUsageCostUnit }).run(
-        HarnessRunSpec.parse({
-          session_id: "provider-cost",
-          intent: "review",
-          prompt: "x",
-          cwd: process.cwd(),
-          access: "readonly",
-          external_context_policy: "auto",
-          tool_permission_policy: { web: "auto", allow: [], deny: [] },
-        }),
-      ),
-    );
-    return events;
-  }
-
+  const counts = { prompt_tokens: 2, completion_tokens: 3 };
+  const upstream = { upstream_inference_cost: 99 };
   it.each([
-    ["the account-charge receipt instead of upstream inference cost", 0.01, 99],
-    ["an exact zero receipt", 0, undefined],
-  ])("emits %s as exact USD only for a trusted instance", async (_label, cost, upstreamCost) => {
-    const events = await runWithProviderCost(cost, "usd", upstreamCost);
-    const usageEvent = events.find((event) => event.type === "usage");
-
-    expect(events.map((event) => event.type)).toEqual(["started", "message", "usage", "completed"]);
-    expect(usageEvent).toStrictEqual({
-      type: "usage",
-      session_id: "provider-cost",
-      ts: expect.any(String),
-      usage: { input_tokens: 2, output_tokens: 3, cost_usd: cost },
-      observed_model: "openrouter/model",
-    });
-    expect(usageEvent?.usage).not.toHaveProperty("provider_cost");
-    expect(usageEvent?.usage?.cost_usd).not.toBe(99);
-    expect(usageEvent?.usage).not.toHaveProperty("estimated");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
-
-  it("keeps the same provider extension untrusted on a generic instance", async () => {
-    const count = () =>
-      processTiming
-        .facts()
-        .work.find((row) => row.kind === "run.stream" && row.harness === "raw-api")?.lifetime
-        .count ?? 0;
-    const before = count();
-    const events = await runWithProviderCost(0.25);
-    expect(count() - before).toBe(1);
-    const usageEvent = events.find((event) => event.type === "usage");
-
-    expect(usageEvent).toStrictEqual({
-      type: "usage",
-      session_id: "provider-cost",
-      ts: expect.any(String),
-      usage: { input_tokens: 2, output_tokens: 3 },
-      observed_model: "openrouter/model",
-    });
-    expect(usageEvent?.usage).not.toHaveProperty("cost_usd");
-    expect(usageEvent?.usage).not.toHaveProperty("provider_cost");
-    expect(usageEvent?.usage).not.toHaveProperty("estimated");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
-
-  it("ignores upstream inference cost when the trusted account receipt is absent", async () => {
-    const events = await runWithProviderCost(undefined, "usd", 99);
-    const usageEvent = events.find((event) => event.type === "usage");
-
-    expect(usageEvent).toStrictEqual({
-      type: "usage",
-      session_id: "provider-cost",
-      ts: expect.any(String),
-      usage: { input_tokens: 2, output_tokens: 3 },
-      observed_model: "openrouter/model",
-    });
-    expect(usageEvent?.usage).not.toHaveProperty("cost_usd");
-    expect(usageEvent?.usage).not.toHaveProperty("provider_cost");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
+    [
+      "account charge",
+      "usd",
+      { ...counts, cost: 0.01, cost_details: upstream },
+      { input_tokens: 2, output_tokens: 3, cost_usd: 0.01 },
+    ],
+    [
+      "exact zero",
+      "usd",
+      { ...counts, cost: 0 },
+      { input_tokens: 2, output_tokens: 3, cost_usd: 0 },
+    ],
+    [
+      "upstream only",
+      "usd",
+      { ...counts, cost_details: upstream },
+      { input_tokens: 2, output_tokens: 3 },
+    ],
+    ["charge without tokens", "usd", { cost: 0.75 }, { cost_usd: 0.75 }],
+    [
+      "undeclared unit",
+      undefined,
+      { ...counts, cost: 0.25 },
+      { input_tokens: 2, output_tokens: 3 },
+    ],
+  ] as const)(
+    "reports only trusted USD in a successful response (%s)",
+    async (_, providerUsageCostUnit, usage, expected) => {
+      vi.stubGlobal("fetch", async () =>
+        Response.json({
+          model: "openrouter/model",
+          choices: [{ message: { content: "done" }, finish_reason: "stop" }],
+          usage,
+        }),
+      );
+      const count = () =>
+        processTiming
+          .facts()
+          .work.find((row) => row.kind === "run.stream" && row.harness === "raw-api")?.lifetime
+          .count ?? 0;
+      const tokens = "prompt_tokens" in usage;
+      const session_id = tokens ? "provider-cost" : "provider-cost-only";
+      const adapter = createRawApiAdapter({ providerUsageCostUnit });
+      const spec = HarnessRunSpec.parse({
+        session_id,
+        intent: "review",
+        prompt: "x",
+        cwd: process.cwd(),
+        ...(tokens && { access: "readonly" }),
+      });
+      const before = count();
+      const events = await collect(adapter.run(spec));
+      expect(count() - before).toBe(1);
+      expect(events.map((event) => HarnessEvent.parse(event).type)).toEqual([
+        "started",
+        "message",
+        "usage",
+        "completed",
+      ]);
+      expect(events[2]).toStrictEqual({
+        type: "usage",
+        session_id,
+        ts: expect.any(String),
+        usage: expected,
+        observed_model: "openrouter/model",
+      });
+    },
+  );
 
   it.each([
     ["0", "7", { input_tokens: 0, output_tokens: 7 }],
@@ -345,46 +263,6 @@ describe("raw-api provider cost receipts", () => {
       expect(events[3]?.observed_model).toBe("fixture/model");
     },
   );
-
-  it("emits a cost-only usage receipt even when token counts are absent", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({
-              model: "openrouter/model",
-              choices: [{ message: { content: "done" }, finish_reason: "stop" }],
-              usage: { cost: 0.75 },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          ),
-      ),
-    );
-    const events = await collect(
-      createRawApiAdapter({ providerUsageCostUnit: "usd" }).run(
-        HarnessRunSpec.parse({
-          session_id: "provider-cost-only",
-          intent: "review",
-          prompt: "x",
-          cwd: process.cwd(),
-        }),
-      ),
-    );
-    const usageEvent = events.find((event) => event.type === "usage");
-
-    expect(usageEvent).toStrictEqual({
-      type: "usage",
-      session_id: "provider-cost-only",
-      ts: expect.any(String),
-      usage: { cost_usd: 0.75 },
-      observed_model: "openrouter/model",
-    });
-    expect(usageEvent?.usage).not.toHaveProperty("provider_cost");
-    expect(usageEvent?.usage?.input_tokens).toBeUndefined();
-    expect(usageEvent?.usage?.output_tokens).toBeUndefined();
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
 });
 
 // Release wave round-15 #5: the instance secret fence accepts only NAMESPACED
@@ -421,7 +299,8 @@ describe("raw-api profile instance fence (INV-135)", () => {
       ),
     );
     expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
-    expect((events[0] as { error?: string }).error).toContain("instance fence");
+    expect(events[0]?.error).toContain("instance fence");
+    expect(resolveSecret).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -451,64 +330,37 @@ describe("raw-api immutable attachments", () => {
         ),
     );
     vi.stubGlobal("fetch", fetchMock);
-    const events = await collect(
-      createRawApiAdapter().run(
-        HarnessRunSpec.parse({
-          session_id: "attachment-run",
-          intent: "review",
-          prompt: "read it",
-          cwd: dir,
-          access: "readonly",
-          attachments: [
-            {
-              resource_id: "res-note",
-              kind: "file",
-              mime: "text/plain",
-              name: "note.txt",
-              sha256: `sha256:${createHash("sha256").update(text).digest("hex")}`,
-              size_bytes: Buffer.byteLength(text),
-              path,
-            },
-          ],
-        }),
-      ),
-    );
+    const request = HarnessRunSpec.parse({
+      session_id: "attachment-run",
+      intent: "review",
+      prompt: "read it",
+      cwd: dir,
+      access: "readonly",
+      attachments: [
+        {
+          resource_id: "res-note",
+          kind: "file",
+          mime: "text/plain",
+          name: "note.txt",
+          sha256: `sha256:${createHash("sha256").update(text).digest("hex")}`,
+          size_bytes: Buffer.byteLength(text),
+          path,
+        },
+      ],
+    });
+    const adapter = createRawApiAdapter();
+    const events = await collect(adapter.run(request));
     expect(events.filter((event) => event.type === "error")).toEqual([]);
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(String(init.body)).toContain("generic sentinel");
-  });
-
-  it("does not call the vendor when immutable bytes no longer match the resource digest", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    const dir = reapMk(join(tmpdir(), "claudexor-raw-digest-"));
-    const path = join(dir, "note.txt");
-    writeFileSync(path, "changed");
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-    const events = await collect(
-      createRawApiAdapter().run(
-        HarnessRunSpec.parse({
-          session_id: "digest-run",
-          intent: "review",
-          prompt: "read it",
-          cwd: dir,
-          access: "readonly",
-          attachments: [
-            {
-              resource_id: "res-note",
-              kind: "file",
-              mime: "text/plain",
-              name: "note.txt",
-              sha256: `sha256:${"0".repeat(64)}`,
-              size_bytes: 7,
-              path,
-            },
-          ],
-        }),
-      ),
-    );
+    // Change the bytes under the same name without changing the declared length.
+    writeFileSync(path, "changed sentinel");
+    fetchMock.mockClear();
+    const failed = await collect(adapter.run({ ...request, session_id: "digest-run" }));
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(events.some((event) => event.type === "error")).toBe(true);
+    expect(failed.find((event) => event.type === "error")?.error).toContain(
+      "attachment bytes no longer match",
+    );
   });
 });
 
@@ -601,17 +453,18 @@ describe("named-instance identity in outward diagnostics (QA-058)", () => {
   beforeEach(() => {
     delete process.env.OPENROUTER_API_KEY;
     delete process.env.OPENAI_API_KEY;
+    delete process.env.CLAUDEXOR_RAWAPI_KEY;
   });
   afterEach(() => {
     vi.unstubAllGlobals();
     process.env = { ...ORIGINAL_ENV };
   });
 
-  it("discovery names the instance id, never the raw-api class", async () => {
-    await expect(openrouter().discover()).rejects.toThrow(
-      "openrouter unavailable: set OPENROUTER_API_KEY",
-    );
-    await expect(openrouter().discover()).rejects.not.toThrow(/raw-api/);
+  it.each([
+    ["openrouter", openrouter, "openrouter unavailable: set OPENROUTER_API_KEY"],
+    ["raw-api", () => createRawApiAdapter(), "raw-api unavailable: set OPENAI_API_KEY"],
+  ] as const)("discovery names the %s instance and its key", async (_, create, message) => {
+    await expect(create().discover()).rejects.toMatchObject({ message });
   });
 
   it("doctor missing-key reason and unsupported-source detail speak the instance id", async () => {
@@ -626,6 +479,8 @@ describe("named-instance identity in outward diagnostics (QA-058)", () => {
   });
 
   it("a runtime missing-key error names the instance id", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
     const events = await collect(
       openrouter().run(
         HarnessRunSpec.parse({
@@ -636,17 +491,33 @@ describe("named-instance identity in outward diagnostics (QA-058)", () => {
         }),
       ),
     );
-    const error = events.find((e) => e.type === "error") as { error?: string } | undefined;
-    expect(error?.error).toBe("openrouter: OPENROUTER_API_KEY not set");
-    expect(error?.error).not.toContain("raw-api");
-  });
-
-  it("the DEFAULT instance still identifies itself as raw-api (no over-correction)", async () => {
-    await expect(createRawApiAdapter().discover()).rejects.toThrow(
-      "raw-api unavailable: set OPENAI_API_KEY",
+    expect(events.find((e) => e.type === "error")?.error).toBe(
+      "openrouter: OPENROUTER_API_KEY not set",
     );
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+const patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+const rawContextPacket = {
+  schema_version: 1 as const,
+  packet_hash: "sha256:packet",
+  base_commit_sha: "commit",
+  base_tree_sha: "tree",
+  readable_files: [
+    {
+      path: "a.txt",
+      mode: "100644",
+      blob_oid: "blob",
+      content_hash: "sha256:old",
+      content: "old\n",
+    },
+  ],
+  editable_paths: ["a.txt"],
+  file_manifest: [{ path: "a.txt", disposition: "full" as const }],
+  omissions: [],
+  evidence_refs: ["git:tree:a.txt:blob"],
+};
 
 describe("raw-api typed patch producer", () => {
   const ORIGINAL_ENV = { ...process.env };
@@ -656,77 +527,60 @@ describe("raw-api typed patch producer", () => {
     process.env = { ...ORIGINAL_ENV };
   });
 
-  it("advertises patch transport and emits typed envelopes for implement and synthesize", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    const patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({
-              model: "raw-model",
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({ patch }),
-                  },
-                },
-              ],
-              usage: { prompt_tokens: 1, completion_tokens: 1 },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          ),
-      ),
-    );
-    const adapter = createRawApiAdapter();
-    const manifest = await adapter.discover();
-    expect(manifest.capabilities).toMatchObject({
-      implement: true,
-      implementation_transport: "git_patch_envelope",
-    });
-    for (const intent of ["implement", "synthesize"] as const) {
+  // INV-146: even credential-shaped working text stays exact inside the patch.
+  const tokenLike = `ghp_${"x".repeat(24)}`;
+  it.each([
+    ["implement", "raw-implement", patch],
+    ["synthesize", "raw-synthesize", patch],
+    ["implement", "raw-sensitive", patch.replace("+new", `+${tokenLike}`)],
+  ] as const)(
+    "emits a typed patch with its preimage for %s (%s)",
+    async (intent, session_id, proposal) => {
+      process.env.OPENAI_API_KEY = "sk-test";
+      vi.stubGlobal("fetch", async () =>
+        Response.json({
+          choices: [{ message: { content: JSON.stringify({ patch: proposal }) } }],
+          ...(session_id !== "raw-sensitive" && {
+            model: "raw-model",
+            usage: { prompt_tokens: 1, completion_tokens: 1 },
+          }),
+        }),
+      );
+      const adapter = createRawApiAdapter();
+      const manifest = await adapter.discover();
+      expect(manifest.capabilities).toMatchObject({
+        implement: true,
+        implementation_transport: "git_patch_envelope",
+      });
       const events = await collect(
         adapter.run(
           HarnessRunSpec.parse({
-            session_id: `raw-${intent}`,
+            session_id,
             intent,
             prompt: "edit",
             cwd: process.cwd(),
-            raw_context_packet: {
-              schema_version: 1,
-              packet_hash: "sha256:packet",
-              base_commit_sha: "commit",
-              base_tree_sha: "tree",
-              readable_files: [
-                {
-                  path: "a.txt",
-                  mode: "100644",
-                  blob_oid: "blob",
-                  content_hash: "sha256:old",
-                  content: "old\n",
-                },
-              ],
-              editable_paths: ["a.txt"],
-              file_manifest: [{ path: "a.txt", disposition: "full" }],
-              omissions: [],
-              evidence_refs: ["git:tree:a.txt:blob"],
-            },
+            raw_context_packet: rawContextPacket,
           }),
         ),
       );
-      expect(events.find((event) => event.type === "patch_produced")?.patch_envelope).toMatchObject(
-        {
-          context_packet_hash: "sha256:packet",
-          base_tree_sha: "tree",
-          patch,
-          patch_hash: `sha256:${createHash("sha256").update(patch).digest("hex")}`,
-          touched_paths: [{ path: "a.txt", expected_blob_oid: "blob" }],
-        },
+      const produced = events.filter((event) => event.type === "patch_produced");
+      expect(produced).toHaveLength(1);
+      const envelope = produced[0]?.patch_envelope;
+      expect(envelope).toMatchObject({
+        context_packet_hash: "sha256:packet",
+        base_tree_sha: "tree",
+        patch: proposal,
+        patch_hash: `sha256:${createHash("sha256").update(proposal).digest("hex")}`,
+      });
+      expect(envelope?.touched_paths).toEqual([{ path: "a.txt", expected_blob_oid: "blob" }]);
+      expect(events.some((event) => event.type === "error" || event.type === "message")).toBe(
+        false,
       );
-      expect(events.some((event) => event.type === "message")).toBe(false);
-    }
-  });
+      expect(
+        JSON.stringify(events.filter((event) => event.type !== "patch_produced")),
+      ).not.toContain(tokenLike);
+    },
+  );
 
   it("refuses incomplete JSON with a typed truncation code", async () => {
     process.env.OPENAI_API_KEY = "sk-test";
@@ -762,97 +616,10 @@ describe("raw-api typed patch producer", () => {
       "raw_patch_truncated",
     );
   });
-
-  it("emits a patch event for token-like content: keep-and-mask replaces the early refusal (INV-062)", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    const tokenLike = `ghp_${"x".repeat(24)}`;
-    const patch = [
-      "diff --git a/a.txt b/a.txt",
-      "--- a/a.txt",
-      "+++ b/a.txt",
-      "@@ -1 +1 @@",
-      "-old",
-      `+${tokenLike}`,
-      "",
-    ].join("\n");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({ choices: [{ message: { content: JSON.stringify({ patch }) } }] }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          ),
-      ),
-    );
-    const events = await collect(
-      createRawApiAdapter().run(
-        HarnessRunSpec.parse({
-          session_id: "raw-sensitive",
-          intent: "implement",
-          prompt: "edit",
-          cwd: process.cwd(),
-          raw_context_packet: {
-            schema_version: 1,
-            packet_hash: "sha256:packet",
-            base_commit_sha: "commit",
-            base_tree_sha: "tree",
-            readable_files: [
-              {
-                path: "a.txt",
-                mode: "100644",
-                blob_oid: "blob",
-                content_hash: "sha256:old",
-                content: "old\n",
-              },
-            ],
-            editable_paths: ["a.txt"],
-            file_manifest: [{ path: "a.txt", disposition: "full" }],
-            omissions: [],
-            evidence_refs: ["git:tree:a.txt:blob"],
-          },
-        }),
-      ),
-    );
-    // The proposal is no longer refused for its content. The exact patch rides
-    // the memory-only patch event (the engine never logs it) so the engine can
-    // keep the bytes and mask only its saved copies; scope, preimage and digest
-    // evidence are still enforced when the envelope is consumed.
-    expect(events.some((event) => event.type === "error")).toBe(false);
-    const produced = events.find((event) => event.type === "patch_produced");
-    expect(produced?.patch_envelope?.patch).toBe(patch);
-    expect(produced?.patch_envelope?.touched_paths).toEqual([
-      { path: "a.txt", expected_blob_oid: "blob" },
-    ]);
-    // No other event (message, usage, completed) echoes the token.
-    expect(JSON.stringify(events.filter((event) => event.type !== "patch_produced"))).not.toContain(
-      tokenLike,
-    );
-  });
 });
 
 describe("raw-api terminal provider completions", () => {
   const ORIGINAL_ENV = { ...process.env };
-  const patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
-  const rawContextPacket = {
-    schema_version: 1 as const,
-    packet_hash: "sha256:packet",
-    base_commit_sha: "commit",
-    base_tree_sha: "tree",
-    readable_files: [
-      {
-        path: "a.txt",
-        mode: "100644",
-        blob_oid: "blob",
-        content_hash: "sha256:old",
-        content: "old\n",
-      },
-    ],
-    editable_paths: ["a.txt"],
-    file_manifest: [{ path: "a.txt", disposition: "full" as const }],
-    omissions: [],
-    evidence_refs: ["git:tree:a.txt:blob"],
-  };
 
   beforeEach(() => {
     delete process.env.CLAUDEXOR_RAWAPI_KEY;
@@ -921,14 +688,19 @@ describe("raw-api terminal provider completions", () => {
     });
   }
 
-  it.each(["implement", "synthesize", "explain"] as const)(
-    "keeps a provider refusal as the %s answer, typed terminal only for a patch, with usage",
-    async (intent) => {
+  it.each([
+    ["implement", " "],
+    ["synthesize", " "],
+    ["explain", " "],
+    ["explain", "\n "],
+  ] as const)(
+    "keeps a provider refusal as the %s answer beside %j, terminal only for a patch",
+    async (intent, whitespace) => {
       const words = "I can't help with that file.";
       const fetchMock = vi.fn(async () =>
         responseFor({
           content: [
-            { type: "text", text: " " },
+            { type: "text", text: whitespace },
             { type: "refusal", refusal: words },
           ],
           finishReason: "stop",
@@ -1028,72 +800,48 @@ describe("raw-api terminal provider completions", () => {
   });
 
   it.each([
-    ["a positive receipt with tokens", 0.25, false],
-    ["an exact zero receipt with tokens", 0, false],
-    ["a positive cost-only receipt", 0.5, true],
-  ] as const)("preserves trusted terminal cost for %s", async (_label, cost, omitTokenCounts) => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => responseFor({ finishReason: "error", cost, omitTokenCounts })),
-    );
-
-    const events = await collect(
-      createRawApiAdapter({ providerUsageCostUnit: "usd" }).run(
-        runSpec("review", `trusted-terminal-${cost}-${omitTokenCounts}`),
-      ),
-    );
-    const usage = events.find((event) => event.type === "usage");
-
-    expect(events.map((event) => event.type)).toEqual(["started", "error", "usage", "completed"]);
-    expect(events.some((event) => event.type === "message")).toBe(false);
-    expect(usage).toStrictEqual({
-      type: "usage",
-      session_id: `trusted-terminal-${cost}-${omitTokenCounts}`,
-      ts: expect.any(String),
-      usage: {
-        ...(omitTokenCounts ? {} : { input_tokens: 7, output_tokens: 3 }),
-        cost_usd: cost,
-      },
-      observed_model: "provider-model",
-    });
-    expect(usage?.usage).not.toHaveProperty("provider_cost");
-    expect(usage?.usage).not.toHaveProperty("estimated");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
-
-  it("keeps terminal provider cost untrusted for a generic instance", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => responseFor({ finishReason: "error", cost: 0.25 })),
-    );
-
-    const events = await collect(createRawApiAdapter().run(runSpec("review", "generic-terminal")));
-    const usage = events.find((event) => event.type === "usage");
-
-    expect(events.map((event) => event.type)).toEqual(["started", "error", "usage", "completed"]);
-    expect(usage?.usage).toStrictEqual({ input_tokens: 7, output_tokens: 3 });
-    expect(usage?.usage).not.toHaveProperty("cost_usd");
-    expect(usage?.usage).not.toHaveProperty("provider_cost");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
-
-  it("does not promote an upstream-only terminal cost to an account receipt", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => responseFor({ finishReason: "error", upstreamInferenceCost: 99 })),
-    );
-
-    const events = await collect(
-      createRawApiAdapter({ providerUsageCostUnit: "usd" }).run(
-        runSpec("review", "upstream-only-terminal"),
-      ),
-    );
-    const usage = events.find((event) => event.type === "usage");
-
-    expect(usage?.usage).toStrictEqual({ input_tokens: 7, output_tokens: 3 });
-    expect(usage?.usage).not.toHaveProperty("cost_usd");
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-  });
+    [
+      "trusted-terminal-0.25-false",
+      "usd",
+      { cost: 0.25 },
+      { input_tokens: 7, output_tokens: 3, cost_usd: 0.25 },
+    ],
+    [
+      "trusted-terminal-0-false",
+      "usd",
+      { cost: 0 },
+      { input_tokens: 7, output_tokens: 3, cost_usd: 0 },
+    ],
+    ["trusted-terminal-0.5-true", "usd", { cost: 0.5, omitTokenCounts: true }, { cost_usd: 0.5 }],
+    ["generic-terminal", undefined, { cost: 0.25 }, { input_tokens: 7, output_tokens: 3 }],
+    [
+      "upstream-only-terminal",
+      "usd",
+      { upstreamInferenceCost: 99 },
+      { input_tokens: 7, output_tokens: 3 },
+    ],
+  ] as const)(
+    "reports only trusted USD on a terminal error (%s)",
+    async (session_id, providerUsageCostUnit, options, expected) => {
+      vi.stubGlobal("fetch", async () => responseFor({ finishReason: "error", ...options }));
+      const events = await collect(
+        createRawApiAdapter({ providerUsageCostUnit }).run(runSpec("review", session_id)),
+      );
+      expect(events.map((event) => HarnessEvent.parse(event).type)).toEqual([
+        "started",
+        "error",
+        "usage",
+        "completed",
+      ]);
+      expect(events[2]).toStrictEqual({
+        type: "usage",
+        session_id,
+        ts: expect.any(String),
+        usage: expected,
+        observed_model: "provider-model",
+      });
+    },
+  );
 
   it.each(["implement", "synthesize"] as const)(
     "suppresses a valid partial patch on a terminal %s completion",
@@ -1192,57 +940,58 @@ describe("raw-api terminal provider completions", () => {
     },
   );
 
-  it("redacts full strings before bounding allowlisted diagnostic evidence", async () => {
-    const secret = ["sk", "or", "v1"].join("-") + `-${"s".repeat(48)}`;
-    const providerMessage = `${"m".repeat(700)} ${secret}`;
-    const partialOutput = `${"p".repeat(700)} ${secret}`;
-    const finishReason = `${"f".repeat(700)} ${secret}`;
-    const errorType = `${"e".repeat(700)} ${secret}`;
-    const providerCode = `${"c".repeat(700)} ${secret}`;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        responseFor({
-          content: partialOutput,
-          finishReason,
-          error: {
-            code: 502,
-            message: providerMessage,
-            metadata: {
-              error_type: errorType,
-              provider_code: providerCode,
-              flagged_input: "unknown metadata sentinel",
+  it.each([480, 700])(
+    "redacts diagnostic evidence before bounding it (prefix %i)",
+    async (prefix) => {
+      const secret = ["sk", "or", "v1"].join("-") + `-${"s".repeat(48)}`;
+      const field = (ch: string) => `${ch.repeat(prefix)} ${secret}`;
+      const providerMessage = field("m");
+      const partialOutput = field("p");
+      const finishReason = field("f");
+      const errorType = field("e");
+      const providerCode = field("c");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          responseFor({
+            content: partialOutput,
+            finishReason,
+            error: {
+              code: 502,
+              message: providerMessage,
+              metadata: {
+                error_type: errorType,
+                provider_code: providerCode,
+                flagged_input: "unknown metadata sentinel",
+              },
+              raw: "unknown top-level sentinel",
             },
-            raw: "unknown top-level sentinel",
-          },
-        }),
-      ),
-    );
+          }),
+        ),
+      );
 
-    const events = await collect(createRawApiAdapter().run(runSpec("review", "bounded-error")));
-    const error = events.find((event) => event.type === "error");
-    expect(error?.error).toBe("raw-api provider completion failed");
-    expect(error?.payload).toMatchObject({
-      provider_error: {
-        code: 502,
-      },
-      partial_output_truncated: true,
-    });
-    const payload = error?.payload as {
-      finish_reason?: string;
-      provider_error?: { message?: string; error_type?: string; provider_code?: string };
-      partial_output?: string;
-    };
-    expect(payload.finish_reason?.length).toBeLessThanOrEqual(500);
-    expect(payload.provider_error?.message?.length).toBeLessThanOrEqual(500);
-    expect(payload.provider_error?.error_type?.length).toBeLessThanOrEqual(500);
-    expect(payload.provider_error?.provider_code?.length).toBeLessThanOrEqual(500);
-    expect(payload.partial_output?.length).toBeLessThanOrEqual(500);
-    expect(JSON.stringify(error)).not.toContain(secret);
-    expect(JSON.stringify(error)).not.toContain("flagged_input");
-    expect(JSON.stringify(error)).not.toContain("unknown metadata sentinel");
-    expect(JSON.stringify(error)).not.toContain("unknown top-level sentinel");
-  });
+      const events = await collect(createRawApiAdapter().run(runSpec("review", "bounded-error")));
+      const error = events.find((event) => event.type === "error");
+      expect(error?.error).toBe("raw-api provider completion failed");
+      const masked = (ch: string) =>
+        prefix === 480 ? `${ch.repeat(480)} [redacted]` : ch.repeat(500);
+      expect(error?.payload).toEqual({
+        finish_reason: masked("f"),
+        provider_error: {
+          code: 502,
+          message: masked("m"),
+          error_type: masked("e"),
+          provider_code: masked("c"),
+        },
+        partial_output: partialOutput.slice(0, 500),
+        partial_output_truncated: true,
+      });
+      expect(JSON.stringify(error)).not.toContain(secret);
+      expect(JSON.stringify(error)).not.toContain("flagged_input");
+      expect(JSON.stringify(error)).not.toContain("unknown metadata sentinel");
+      expect(JSON.stringify(error)).not.toContain("unknown top-level sentinel");
+    },
+  );
 
   it("redacts a provider diagnostic that straddles the bound before slicing; partial output stays exact", async () => {
     const secret = ["sk", "or", "v1"].join("-") + `-${"z".repeat(48)}`;
@@ -1359,206 +1108,94 @@ describe("raw-api terminal provider completions", () => {
     },
   );
 
-  it.each(["stop", "length"] as const)(
-    "keeps finish_reason:%s successful for both messages and patch envelopes",
-    async (finishReason) => {
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => responseFor({ content: "done", finishReason })),
-      );
-      const messageEvents = await collect(
-        createRawApiAdapter().run(runSpec("explain", `${finishReason}-message`)),
-      );
-      // A cut answer stays an answer (#144) and says it was cut (#147).
-      expect(messageEvents.map((event) => event.type)).toEqual(
-        finishReason === "length"
-          ? ["started", "message", "status", "usage", "completed"]
-          : ["started", "message", "usage", "completed"],
-      );
-
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => responseFor({ content: JSON.stringify({ patch }), finishReason })),
-      );
-      const patchEvents = await collect(
-        createRawApiAdapter().run(runSpec("implement", `${finishReason}-patch`)),
-      );
-      expect(patchEvents.some((event) => event.type === "patch_produced")).toBe(true);
-      expect(patchEvents.some((event) => event.type === "error")).toBe(false);
-      expect(patchEvents.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
-    },
-  );
-
-  it("keeps finish_reason:length successful while preserving trusted cost", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => responseFor({ content: "done", finishReason: "length", cost: 0 })),
-    );
-
-    const events = await collect(
-      createRawApiAdapter({ providerUsageCostUnit: "usd" }).run(
-        runSpec("explain", "length-with-cost"),
+  it.each([
+    ["stop", undefined],
+    ["length", undefined],
+    ["length", 0],
+  ] as const)("keeps a %s answer successful (trusted cost %s)", async (finishReason, cost) => {
+    vi.stubGlobal("fetch", async () => responseFor({ content: "done", finishReason, cost }));
+    const adapter = createRawApiAdapter(cost === undefined ? {} : { providerUsageCostUnit: "usd" });
+    const messageEvents = await collect(
+      adapter.run(
+        runSpec("explain", cost === undefined ? `${finishReason}-message` : "length-with-cost"),
       ),
     );
+    // A cut answer stays an answer (#144) and says it was cut (#147).
+    expect(messageEvents.map((event) => HarnessEvent.parse(event).type)).toEqual(
+      finishReason === "length"
+        ? ["started", "message", "status", "usage", "completed"]
+        : ["started", "message", "usage", "completed"],
+    );
+    if (finishReason === "length")
+      expect(messageEvents[2]?.payload).toEqual({ finish_reason: "length" });
+    expect(messageEvents.at(-2)?.usage).toStrictEqual(
+      cost === undefined
+        ? { input_tokens: 7, output_tokens: 3 }
+        : { input_tokens: 7, output_tokens: 3, cost_usd: 0 },
+    );
+  });
 
-    expect(events.map((event) => event.type)).toEqual([
-      "started",
-      "message",
-      "status",
-      "usage",
-      "completed",
-    ]);
-    expect(events.find((event) => event.type === "status")?.payload).toEqual({
-      finish_reason: "length",
-    });
-    expect(events.some((event) => event.type === "error")).toBe(false);
-    expect(events.find((event) => event.type === "usage")?.usage).toStrictEqual({
-      input_tokens: 7,
-      output_tokens: 3,
-      cost_usd: 0,
-    });
-    expect(events.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
+  it.each(["stop", "length"] as const)("keeps a %s patch successful", async (finishReason) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => responseFor({ content: JSON.stringify({ patch }), finishReason })),
+    );
+    const patchEvents = await collect(
+      createRawApiAdapter().run(runSpec("implement", `${finishReason}-patch`)),
+    );
+    expect(patchEvents.some((event) => event.type === "patch_produced")).toBe(true);
+    expect(patchEvents.some((event) => event.type === "error")).toBe(false);
+    expect(patchEvents.every((event) => HarnessEvent.safeParse(event).success)).toBe(true);
   });
 
   // Rich content once had no exact text reading, so it was omitted whole. Its text
   // parts are now read exactly and in order (parse.ts), so they are the model's
   // partial output (INV-146); a part that is not text still never is.
   it.each([
-    ["empty", ""],
-    ["non-text rich", [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }]],
-  ] as const)("omits partial-output diagnostics for %s message content", async (label, content) => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        responseFor({
-          content,
-          finishReason: "error",
-        }),
-      ),
-    );
-    const events = await collect(createRawApiAdapter().run(runSpec("review", `${label}-content`)));
-    const error = events.find((event) => event.type === "error");
-    expect(error?.payload).not.toHaveProperty("partial_output");
-    expect(error?.payload).not.toHaveProperty("partial_output_truncated");
-  });
-
-  it("keeps only the text parts of rich message content, in order, as partial output", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        responseFor({
-          content: [
-            { type: "text", text: "rich " },
-            { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
-            { type: "text", text: "content" },
-          ],
-          finishReason: "error",
-        }),
-      ),
-    );
-    const events = await collect(createRawApiAdapter().run(runSpec("review", "rich-content")));
-    const error = events.find((event) => event.type === "error");
-    expect(error?.payload).toMatchObject({
-      partial_output: "rich content",
-      partial_output_truncated: false,
-    });
-    expect(events.some((event) => event.type === "message")).toBe(false);
-  });
-});
-
-/**
- * INV-146: a failed completion's partial text is the model's own output, and
- * the only copy Claudexor keeps of it. Through the real adapter over HTTP and
- * the shared journal writer it stays exact; the provider's error report stays
- * a masked diagnostic, and the completion stays failed (no answer message).
- */
-describe("raw-api failed completion keeps the model's partial output exact", () => {
-  const ORIGINAL_ENV = { ...process.env };
-  let server: Server | undefined;
-  const journalRoots: string[] = [];
-  afterEachClosed(async () => {
-    // This test's folder and server, taken before the close: the file-end reaper and a later
-    // test never reach them.
-    const ownedRoots = journalRoots.splice(0);
-    const ownedServer = server;
-    server = undefined;
-    await new Promise<void>((resolve) =>
-      ownedServer ? ownedServer.close(() => resolve()) : resolve(),
-    );
-    return () => {
-      process.env = { ...ORIGINAL_ENV };
-      for (const root of ownedRoots) __rmSyncReap(root, { recursive: true, force: true });
-    };
-  });
-
-  it("is exact in the live event and the journal, with the provider error masked", async () => {
-    const work = ["sk", "or", "v1"].join("-") + `-${"W0rk".repeat(12)}`;
-    const vendor = ["sk", "or", "v1"].join("-") + `-${"V3nd".repeat(12)}`;
-    const partial = `Partial answer so far: export OPENROUTER_API_KEY=${work}`;
-    server = createServer((req, res) => {
-      res.setHeader("content-type", "application/json");
-      res.end(
-        JSON.stringify({
-          model: "provider-model",
-          choices: [
-            {
-              message: { role: "assistant", content: partial },
-              finish_reason: "error",
-              error: { code: 502, message: `upstream rejected ${vendor}` },
-            },
-          ],
-          usage: { prompt_tokens: 7, completion_tokens: 3 },
-        }),
+    ["empty", "", null],
+    [
+      "non-text rich",
+      [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }],
+      null,
+    ],
+    [
+      "rich",
+      [
+        { type: "text", text: "rich " },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+        { type: "text", text: "content" },
+      ],
+      "rich content",
+    ],
+  ] as const)(
+    "reports only actual text as partial output for %s content",
+    async (label, content, partial) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          responseFor({
+            content,
+            finishReason: "error",
+          }),
+        ),
       );
-    });
-    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("no port");
-    process.env.CLAUDEXOR_TEST_RAWAPI_KEY = "fixture-key";
-    const adapter = createRawApiAdapter({
-      baseUrl: `http://127.0.0.1:${address.port}/v1`,
-      keyEnv: "CLAUDEXOR_TEST_RAWAPI_KEY",
-    });
-    const events: HarnessEvent[] = [];
-    for await (const event of adapter.run(
-      HarnessRunSpec.parse({
-        session_id: "partial-output",
-        intent: "explain",
-        prompt: "x",
-        cwd: process.cwd(),
-        access: "readonly",
-        external_context_policy: "auto",
-        tool_permission_policy: { web: "auto", allow: [], deny: [] },
-      }),
-    ))
-      events.push(event);
-
-    // The completion stays failed and the partial text never becomes the answer.
-    expect(events.map((event) => event.type)).toEqual(["started", "error", "usage", "completed"]);
-    const live = events.find((event) => event.type === "error")!;
-    expect(live.payload?.["partial_output"]).toBe(partial);
-    expect(live.payload?.["partial_output_truncated"]).toBe(false);
-    expect(JSON.stringify(live)).not.toContain(vendor);
-
-    const journalRoot = mkdtempSync(join(tmpdir(), "raw-api-partial-"));
-    journalRoots.push(journalRoot);
-    const journal = join(journalRoot, "events.jsonl");
-    for (const event of events) appendHarnessEvent(journal, event);
-    // The journal's lines are queued on the ordered appender: read them once landed.
-    await orderedAppender.settled(journal);
-    const stored = readFileSync(journal, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as HarnessEvent);
-    const error = stored.find((event) => event.type === "error")!;
-    expect(error.payload?.["partial_output"]).toBe(partial);
-    expect(error.payload?.["provider_error"]).toEqual({
-      code: 502,
-      message: "upstream rejected [redacted]",
-    });
-    expect(stored.some((event) => event.type === "message")).toBe(false);
-    expect(readFileSync(journal, "utf8")).not.toContain(vendor);
-  });
+      const events = await collect(
+        createRawApiAdapter().run(runSpec("review", `${label}-content`)),
+      );
+      const error = events.find((event) => event.type === "error");
+      expect(error).toBeDefined();
+      if (partial === null) {
+        expect(error?.payload).not.toHaveProperty("partial_output");
+        expect(error?.payload).not.toHaveProperty("partial_output_truncated");
+      } else {
+        expect(error?.payload).toMatchObject({
+          partial_output: partial,
+          partial_output_truncated: false,
+        });
+      }
+      expect(events.some((event) => event.type === "message")).toBe(false);
+    },
+  );
 });
 
 /**
@@ -1592,7 +1229,12 @@ describe("raw-api diagnostics are masked whole, then bounded without splitting a
     };
   });
 
-  async function runAgainst(status: number, body: string, headers: Record<string, string> = {}) {
+  async function runAgainst(
+    status: number,
+    body: string,
+    headers: Record<string, string> = {},
+    intent: "explain" | "review" = "review",
+  ) {
     server = createServer((_req, res) => {
       res.writeHead(status, headers);
       res.end(body);
@@ -1608,8 +1250,8 @@ describe("raw-api diagnostics are masked whole, then bounded without splitting a
     const live = await collect(
       adapter.run(
         HarnessRunSpec.parse({
-          session_id: "raw-diagnostic",
-          intent: "review",
+          session_id: intent === "explain" ? "partial-output" : "raw-diagnostic",
+          intent,
           prompt: "x",
           cwd: process.cwd(),
           access: "readonly",
@@ -1630,6 +1272,41 @@ describe("raw-api diagnostics are masked whole, then bounded without splitting a
       .map((line) => JSON.parse(line) as HarnessEvent);
     return { live, stored, text };
   }
+
+  it("keeps a failed answer exact in the live event and journal while masking the provider error", async () => {
+    const work = ["sk", "or", "v1"].join("-") + `-${"W0rk".repeat(12)}`;
+    const vendor = ["sk", "or", "v1"].join("-") + `-${"V3nd".repeat(12)}`;
+    const partial = `Partial answer so far: export OPENROUTER_API_KEY=${work}`;
+    const body = JSON.stringify({
+      model: "provider-model",
+      choices: [
+        {
+          message: { role: "assistant", content: partial },
+          finish_reason: "error",
+          error: { code: 502, message: `upstream rejected ${vendor}` },
+        },
+      ],
+      usage: { prompt_tokens: 7, completion_tokens: 3 },
+    });
+    const { live, stored, text } = await runAgainst(
+      200,
+      body,
+      { "content-type": "application/json" },
+      "explain",
+    );
+    for (const events of [live, stored]) {
+      expect(events.map((event) => event.type)).toEqual(["started", "error", "usage", "completed"]);
+      const error = events[1]!;
+      expect(error.payload?.["partial_output"]).toBe(partial);
+      expect(error.payload?.["partial_output_truncated"]).toBe(false);
+      expect(error.payload?.["provider_error"]).toEqual({
+        code: 502,
+        message: "upstream rejected [redacted]",
+      });
+      expect(JSON.stringify(error)).not.toContain(vendor);
+    }
+    expect(text).not.toContain(vendor);
+  });
 
   it("uses a token the redactor masks whole and no longer recognizes once cut", () => {
     const body = `${x(479)} ${token} after`;
@@ -1673,13 +1350,24 @@ describe("raw-api diagnostics are masked whole, then bounded without splitting a
     { name: "ASCII below the bound", status: 400, body: x(499), expected: x(499) },
     { name: "ASCII at the bound", status: 400, body: x(500), expected: x(500) },
     { name: "ASCII above the bound", status: 400, body: x(501), expected: x(500) },
+    {
+      name: "a brief service failure",
+      status: 503,
+      body: "try later",
+      expected: "try later",
+      transient: { kind: "service_unavailable", retry_delay_ms: null },
+    },
   ];
 
   it.each(httpCases)(
     "keeps an HTTP $status body masked and bounded: $name",
     async ({ status, body, expected, transient }) => {
       const { live, stored, text } = await runAgainst(status, body);
-      expect(live.map((event) => event.type)).toEqual(["started", "error", "completed"]);
+      expect(live.map((event) => HarnessEvent.parse(event).type)).toEqual([
+        "started",
+        "error",
+        "completed",
+      ]);
       for (const events of [live, stored]) {
         const error = events.find((event) => event.type === "error")!;
         expect(error.error).toBe(`raw-api HTTP ${status}`);
@@ -1691,21 +1379,29 @@ describe("raw-api diagnostics are masked whole, then bounded without splitting a
     },
   );
 
-  it("keeps a 429 a typed rate limit whose payload carries no body", async () => {
-    const { live, stored, text } = await runAgainst(429, `${x(479)} ${token} after`, {
-      "retry-after": "7",
-    });
-    expect(live.map((event) => event.type)).toEqual(["started", "error", "completed"]);
-    for (const events of [live, stored]) {
-      const error = events.find((event) => event.type === "error")!;
-      const resetsAt = error.rate_limit?.resets_at;
-      expect(resetsAt).toEqual(expect.any(String));
-      expect(error.payload).toEqual({ resets_at: resetsAt });
-      expect(error.rate_limit).toEqual({ resets_at: resetsAt, retry_delay_ms: 7000 });
-      expect(error.transient).toEqual({ kind: "service_unavailable", retry_delay_ms: 7000 });
-    }
-    expect(text).not.toContain(x(479));
-  });
+  it.each([
+    ["7", 7000, `${x(479)} ${token} after`],
+    ["0.572548415", 573, "slow down"],
+  ] as const)(
+    "keeps a 429 typed and its body private with Retry-After %s",
+    async (header, delay, body) => {
+      const { live, stored, text } = await runAgainst(429, body, { "retry-after": header });
+      expect(live.map((event) => HarnessEvent.parse(event).type)).toEqual([
+        "started",
+        "error",
+        "completed",
+      ]);
+      for (const events of [live, stored]) {
+        const error = events.find((event) => event.type === "error")!;
+        const resetsAt = error.rate_limit?.resets_at;
+        expect(resetsAt).toEqual(expect.any(String));
+        expect(error.payload).toEqual({ resets_at: resetsAt });
+        expect(error.rate_limit).toEqual({ resets_at: resetsAt, retry_delay_ms: delay });
+        expect(error.transient).toEqual({ kind: "service_unavailable", retry_delay_ms: delay });
+      }
+      expect(text).not.toContain(body.slice(0, 479));
+    },
+  );
 
   it("cuts a failed completion's report and partial text before a split character; the partial text stays exact", async () => {
     // 55 units, then 444 more: the astral character starts at unit 499.

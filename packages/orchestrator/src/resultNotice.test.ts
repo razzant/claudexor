@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { redactSecrets } from "@claudexor/util";
 import { unrenderedResultNotice } from "./resultNotice.js";
 import { resultSummaryLines } from "./secretDiff.js";
 
@@ -34,32 +33,5 @@ describe("what a result with no patch view says about why", () => {
     expect(summary).toContain("its patch view could not be rendered");
     expect(summary).not.toContain("too large");
     expect(summary).toContain("It can still be verified, applied and reverted.");
-  });
-});
-
-// #535 round 9: the notice review and synthesis read for an unrendered result is
-// working content (INV-146): every changed path in it is exact.
-describe("the notice of an unrendered result", () => {
-  it("names a credential-shaped changed path exactly", () => {
-    const name = `${"ghp_"}${"a1".repeat(18)}.txt`;
-    // The fixture really is a name the diagnostic mask rewrites.
-    expect(redactSecrets(name)).not.toBe(name);
-
-    const notice = unrenderedResultNotice({
-      patchViewUnavailable: {
-        reason: "exceeds_view_limit",
-        limitBytes: 4096,
-        estimatedBytes: 4097,
-      },
-      inventory: {
-        exact: false,
-        changedFiles: 1,
-        largest: [{ path: name, change: "added", sizeBytes: 4 }],
-      },
-      changedPaths: [name],
-    });
-
-    expect(notice).toContain(`# - added ${name} · `);
-    expect(notice).not.toContain("[redacted]");
   });
 });

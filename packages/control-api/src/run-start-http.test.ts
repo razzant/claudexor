@@ -40,6 +40,7 @@ async function fixture() {
   stores.push(sql);
   const store = sql.graph.commands.current();
   const queries = sql.graph.commands.queries;
+  const sources: Array<{ id: string; params?: unknown }> = [];
   const request = normalizeRunStartRequest({
     mode: "agent",
     prompt: "inspect the project",
@@ -108,7 +109,9 @@ async function fixture() {
       },
       async list(query) {
         if (!("id" in query)) throw new Error("expected an addressed source lookup");
-        return queries.select(query);
+        const matches = queries.select(query);
+        sources.push(...matches);
+        return matches;
       },
       async cancel() {
         throw new Error("lookup cannot cancel an accepted command");
@@ -132,6 +135,7 @@ async function fixture() {
   return {
     store,
     queries,
+    sources,
     request,
     source,
     otherSource,
@@ -146,10 +150,37 @@ async function fixture() {
 describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (route) => {
   it("returns a real CommandStore conflict without losing the earlier accepted body", async () => {
     const f = await fixture();
+    const sourceParams = structuredClone(f.store.get(f.source.id)!.params);
     const first = await f.post(route);
     expect(first.status).toBe(200);
-    const accepted = (await first.json()) as { jobId: string };
+    const accepted = (await first.json()) as { jobId: string; runId: string; retryOf?: string };
     const original = structuredClone(f.store.get(accepted.jobId));
+    expect(accepted.jobId).not.toBe(f.source.id);
+    expect(original).toMatchObject({ state: "running", runId: accepted.runId });
+    expect(accepted.runId).toBeTruthy();
+    const key = { idempotencyKey: "request-key", clientId: "control-api" };
+    const [params, options] = f.enqueue.mock.calls[0]!;
+    expect(options).toMatchObject(key);
+    if (route === "retry") {
+      expect(accepted.retryOf).toBe(f.source.runId);
+      expect(options).toMatchObject({
+        operation: "run.retry",
+        idempotencyRequest: { retryOf: f.source.runId },
+      });
+      expect(params).toMatchObject({
+        prompt: "inspect the project",
+        parentRunId: f.source.runId,
+        retryOf: f.source.runId,
+      });
+      expect(f.sources[0]?.id).toBe(f.source.id);
+      expect(f.sources[0]?.params).toEqual(sourceParams);
+      expect(f.store.get(f.source.id)!.params).toEqual(sourceParams);
+    } else {
+      expect(options?.idempotencyRequest).toEqual(params);
+    }
+    f.preflight.mockRejectedValue(
+      Object.assign(new Error("Git became unavailable"), { status: 503, code: "git_unavailable" }),
+    );
     const conflictingRequest = { ...f.request, prompt: "a different body" };
     const conflictingIdentity =
       route === "create" ? conflictingRequest : { retryOf: f.otherSource.runId };
@@ -178,7 +209,17 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
     expect(f.store.get(accepted.jobId)).toEqual(original);
     const replay = await f.post(route);
     expect(replay.status).toBe(200);
-    expect(await replay.json()).toMatchObject({ jobId: accepted.jobId });
+    expect(await replay.json()).toEqual(accepted);
+    expect(f.findAccepted).toHaveBeenCalledTimes(3);
+    for (const [index, [lookup, identity]] of f.findAccepted.mock.calls.entries()) {
+      expect(identity).toMatchObject(key);
+      if (route === "retry") {
+        const retryOf = index === 1 ? f.otherSource.runId : f.source.runId;
+        expect(identity).toMatchObject({ operation: "run.retry", idempotencyRequest: { retryOf } });
+      } else {
+        expect(identity.idempotencyRequest).toEqual(lookup);
+      }
+    }
     expect(f.preflight).toHaveBeenCalledTimes(1);
     expect(f.enqueue).toHaveBeenCalledTimes(1);
     expect(f.queries.count()).toBe(3);
@@ -216,6 +257,16 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
     ["untyped exception", (): Error => new Error("index unreadable"), undefined, undefined],
     ["untyped value", (): string => "index unreadable", undefined, undefined],
     [
+      "unavailable partition",
+      (): Error =>
+        Object.assign(new Error("journal partition quarantined"), {
+          code: "partition_unavailable",
+          status: 503,
+        }),
+      "partition_unavailable",
+      503,
+    ],
+    [
       "read-side forbidden",
       (): Error =>
         Object.assign(new Error("index forbidden"), {
@@ -241,7 +292,9 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
     "keeps %s unknown with its cause and the operation-specific action",
     async (_name, error, code, status) => {
       const f = await fixture();
-      f.findAccepted.mockRejectedValue(error());
+      const failure = error();
+      const message = typeof failure === "string" ? failure : failure.message;
+      f.findAccepted.mockRejectedValue(failure);
       const response = await f.post(route);
       expect(response.status).toBe(503);
       const problem = ControlProblem.parse(await response.json());
@@ -252,7 +305,7 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
         context: {
           stage: "lookup_before_preflight",
           cause: {
-            message: expect.any(String),
+            message,
             requiredActions: [],
             context: {},
             ...(code ? { code, status } : {}),
@@ -325,46 +378,91 @@ describe.each(["create", "retry"] as const)("%s idempotency HTTP composition", (
     expect(f.queries.count()).toBe(2);
   });
 
-  it("returns the preflight refusal only after two confirmed misses", async () => {
-    const f = await fixture();
-    f.preflight.mockRejectedValue(
+  it.each([
+    [
       Object.assign(new Error("access unavailable"), {
         code: "preflight_unavailable",
         status: 403,
         retryable: false,
       }),
-    );
-    const response = await f.post(route);
-    expect(response.status).toBe(403);
-    expect(ControlProblem.parse(await response.json())).toMatchObject({
-      code: "preflight_unavailable",
-      retryable: false,
-      context: {},
-    });
-    expect(f.findAccepted).toHaveBeenCalledTimes(2);
-    expect(f.enqueue).not.toHaveBeenCalled();
-  });
+      403,
+      "preflight_unavailable",
+    ],
+    [new Error("mutable capability disappeared"), 400, "invalid_request"],
+  ] as const)(
+    "returns the preflight refusal only after two confirmed misses (%s)",
+    async (error, status, code) => {
+      const f = await fixture();
+      const message = error.message;
+      f.preflight.mockRejectedValue(error);
+      const response = await f.post(route);
+      expect(response.status).toBe(status);
+      expect(ControlProblem.parse(await response.json())).toMatchObject({
+        code,
+        message,
+        retryable: false,
+        context: {},
+      });
+      expect(f.preflight).toHaveBeenCalledOnce();
+      expect(f.findAccepted).toHaveBeenCalledTimes(2);
+      expect(f.enqueue).not.toHaveBeenCalled();
+    },
+  );
 
   it("recovers a command accepted during failing preflight without enqueuing again", async () => {
     const f = await fixture();
-    f.preflight.mockImplementation(async (params) => {
-      f.accept(
+    let enter!: (params: ControlRunStartRequest) => void;
+    const entered = new Promise<ControlRunStartRequest>((resolve) => {
+      enter = resolve;
+    });
+    let resume!: () => void;
+    const pendingCheck = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    f.preflight.mockImplementation(async (request) => {
+      enter(request);
+      await pendingCheck;
+      throw Object.assign(new Error("mutable requirements disappeared"), { status: 503 });
+    });
+    const pending = f.post(route);
+    const params = await Promise.race([
+      entered,
+      pending.then(() => {
+        throw new Error("answered before preflight");
+      }),
+    ]);
+    let raced: ReturnType<typeof f.accept>;
+    try {
+      expect(f.findAccepted).toHaveBeenCalledTimes(1);
+      raced = f.accept(
         params,
         "request-key",
         route === "create" ? "run.create" : "run.retry",
         route === "create" ? params : { retryOf: f.source.runId },
       );
-      throw new Error("mutable requirements disappeared");
-    });
-    const response = await f.post(route);
+    } finally {
+      resume();
+    }
+    const response = await pending;
     expect(response.status).toBe(200);
-    const accepted = (await response.json()) as { jobId: string };
+    const accepted = (await response.json()) as { jobId: string; runId: string };
+    expect(accepted).toMatchObject({ jobId: raced.id, runId: raced.runId });
     expect(f.store.get(accepted.jobId)?.state).toBe("running");
     expect(f.findAccepted).toHaveBeenCalledTimes(2);
     expect(f.enqueue).not.toHaveBeenCalled();
     const replay = await f.post(route);
     expect(replay.status).toBe(200);
-    expect(await replay.json()).toMatchObject({ jobId: accepted.jobId });
+    expect(await replay.json()).toEqual(accepted);
+    expect(f.findAccepted).toHaveBeenCalledTimes(3);
+    for (const [lookup, options] of f.findAccepted.mock.calls) {
+      if (route === "create") expect(options.idempotencyRequest).toEqual(lookup);
+      else
+        expect(options).toMatchObject({
+          operation: "run.retry",
+          idempotencyRequest: { retryOf: f.source.runId },
+        });
+    }
+    expect(f.enqueue).not.toHaveBeenCalled();
     expect(f.preflight).toHaveBeenCalledTimes(1);
     expect(f.queries.count()).toBe(3);
   });

@@ -133,6 +133,15 @@ probe timeout may use that store's bounded previous positive for unpinned
 selection, disclosed as stale unknown; it never becomes a fresh authentication
 claim or relaxes an explicit pin. Managed login invalidates the affected
 observations through the existing setup lifecycle.
+
+A caller that manages its own conversation can ask for one model step without
+giving the model a workspace or control of tools. Codex makes one inference
+request. The opt-in Claude Code source starts one local CLI for that step.
+The CLI can request another answer to recover from a failure or correct a
+malformed reply. This can use additional quota even if the caller receives
+only one answer. Claudexor reports the attempts it observes and leaves tool
+execution to the caller ([INV-014](../CLAUDEXOR_BIBLE.md)).
+
 Catalog visibility and execution eligibility are different facts. Discovery can
 show the separate inventories of enabled accounts, including unavailable ones,
 without implying that their combined capabilities belong to any single route.

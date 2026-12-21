@@ -395,12 +395,20 @@ describe("image custody through the SQL owners", () => {
       (image) => image.image_url,
     );
     expect(sent).toEqual([`data:image/png;base64,${original.toString("base64")}`]);
-    expect(Buffer.from(sent[0]!.split(",")[1]!, "base64").equals(original)).toBe(true);
     const result = ImageCallResult.parse(JSON.parse(ops.readResult(created.id).bytes.toString()));
     expect(result).toMatchObject({
       outcome: "completed",
       operation: "edit",
       requestedModel: "gpt-image-2",
+      images: [
+        {
+          mime: "image/png",
+          sha256: sha(PNG),
+          sizeBytes: PNG.length,
+          dataBase64: PNG.toString("base64"),
+          generationId: "edit-1",
+        },
+      ],
       appliedOptions: { quality: "high" },
       route: { model: null },
     });

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bindCredentialMutationWindow, type SpawnOptions } from "@claudexor/core";
+import { probeAuthStatus } from "./index.js";
 import {
   CLAUDE_AUTH_STATUS_CACHE_TTL_MS,
   CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS,
@@ -67,6 +68,102 @@ describe("Claude auth-status resilience", () => {
     expect(calls).toBe(2);
   });
 
+  it.each([
+    { label: "a named provider", value: "bedrock", expected: { apiProvider: "bedrock" } },
+    { label: "Anthropic's own API", value: "firstParty", expected: { apiProvider: "firstParty" } },
+    { label: "a number", value: 42, expected: {} },
+    { label: "an object", value: { name: "vertex" }, expected: {} },
+    { label: "null", value: null, expected: {} },
+    { label: "no field", value: undefined, expected: {} },
+  ])("reports apiProvider only when the verdict names it as text: $label", async (row) => {
+    const verdict = { loggedIn: true, authMethod: "claude.ai", apiProvider: row.value };
+    const probe = await probeClaudeAuthStatus(
+      "/bin/claude",
+      options(async () => result(JSON.stringify(verdict))),
+    );
+    expect(probe).toEqual({
+      loggedIn: true,
+      authed: true,
+      authMethod: "claude.ai",
+      probeError: null,
+      ...row.expected,
+    });
+  });
+
+  it("never lets reads that may select different providers share a child", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const envs: Array<SpawnOptions["env"]> = [];
+    const runCapture = async (_bin: string, _args: string[], opts?: SpawnOptions) => {
+      envs.push(opts?.env);
+      await gate;
+      return result('{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}');
+    };
+    const read = (env: Record<string, string | null>) =>
+      probeClaudeAuthStatus("/bin/claude", { ...options(runCapture), env });
+    // Selector names AND values key the read: two values of one selector read
+    // apart, while equal values, and reads differing only in a variable that
+    // selects no provider, share one child.
+    const reads = [
+      read({ ANTHROPIC_PROFILE: "work" }),
+      read({ ANTHROPIC_PROFILE: "other" }),
+      read({ ANTHROPIC_PROFILE: "work" }),
+      read({ ANTHROPIC_PROFILE: null }),
+      read({ ANTHROPIC_PROFILE: null, DISABLE_AUTOUPDATER: "1" }),
+    ];
+    await vi.waitFor(() => expect(envs).toHaveLength(3));
+    release();
+    await Promise.all(reads);
+    expect(envs).toHaveLength(3);
+    expect(new Set(envs.map((env) => env?.ANTHROPIC_PROFILE))).toEqual(
+      new Set(["work", "other", null]),
+    );
+  });
+
+  it("never lets one selector value's last-known-good verdict grace another value", async () => {
+    let calls = 0;
+    const runCapture = async () => {
+      calls += 1;
+      return calls === 1
+        ? result('{"loggedIn":true,"authMethod":"claude.ai"}')
+        : result("", { code: null, signal: "SIGKILL" });
+    };
+    const read = (value: string) =>
+      probeClaudeAuthStatus("/bin/claude", {
+        ...options(runCapture),
+        env: { ANTHROPIC_PROFILE: value },
+      });
+    expect((await read("work")).authed).toBe(true);
+    const other = await read("other");
+    expect(other.stale).toBeUndefined();
+    expect(other).toMatchObject({ authed: false, probeError: expect.stringContaining("SIGKILL") });
+    expect(await read("work")).toMatchObject({ authed: true, stale: true, probeError: null });
+    expect(calls).toBe(5);
+  });
+
+  it("runs the child in the caller's cwd and shares it only within that cwd", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cwds: Array<string | undefined> = [];
+    const runCapture = async (_bin: string, _args: string[], opts?: SpawnOptions) => {
+      cwds.push(opts?.cwd);
+      await gate;
+      return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+    };
+    const read = (cwd?: string) =>
+      probeAuthStatus("/bin/claude", { ...options(runCapture), ...(cwd ? { cwd } : {}) });
+    const reads = [read("/scratch/one"), read("/scratch/one"), read("/scratch/two"), read()];
+    await vi.waitFor(() => expect(cwds).toHaveLength(3));
+    release();
+    await Promise.all(reads);
+    expect(cwds).toHaveLength(3);
+    expect(new Set(cwds)).toEqual(new Set(["/scratch/one", "/scratch/two", undefined]));
+  });
+
   it("retries once for a transport failure, then accepts a typed verdict", async () => {
     let clock = 1_000;
     vi.spyOn(Date, "now").mockImplementation(() => clock);
@@ -91,23 +188,32 @@ describe("Claude auth-status resilience", () => {
       probeError: null,
     });
     expect(calls).toBe(2);
-    expect(timeouts[0]).toBe(CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS);
-    expect(timeouts[1]).toBeGreaterThan(0);
-    expect(timeouts[1]).toBeLessThan(CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS);
+    expect(CLAUDE_AUTH_STATUS_TOTAL_TIMEOUT_MS).toBe(10_000);
+    expect(timeouts).toEqual([10_000, 9_900]);
   });
 
-  it("does not retry or mask a parseable vendor/config error", async () => {
-    let calls = 0;
-    const runCapture = async () => {
-      calls += 1;
-      return result("", { code: 1, stderr: "Error: authentication rejected (401)" });
-    };
-    const probe = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
-    expect(calls).toBe(1);
-    expect(probe.authed).toBe(false);
-    expect(probe.stale).toBeUndefined();
-    expect(probe.probeError).toContain("authentication rejected (401)");
-  });
+  it.each([false, true])(
+    "does not retry or hide a vendor error (prior success %s)",
+    async (warm) => {
+      if (warm) {
+        const first = await probeClaudeAuthStatus(
+          "/bin/claude",
+          options(async () => result('{"loggedIn":true,"authMethod":"claude.ai"}')),
+        );
+        expect(first.authed).toBe(true);
+      }
+      let calls = 0;
+      const runCapture = async () => {
+        calls += 1;
+        return result("", { code: 1, stderr: "Error: authentication rejected (401)" });
+      };
+      const probe = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
+      expect(calls).toBe(1);
+      expect(probe.authed).toBe(false);
+      expect(probe.stale).toBeUndefined();
+      expect(probe.probeError).toContain("authentication rejected (401)");
+    },
+  );
 
   it.each(["EFTYPE", "ENOEXEC"])(
     "treats a %s launch failure as structural: one attempt and no last-known-good",
@@ -178,24 +284,19 @@ describe("Claude auth-status resilience", () => {
     const stale = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
     expect(calls).toBe(3);
     expect(stale).toMatchObject({ loggedIn: true, authed: true, stale: true, probeError: null });
-    expect(stale.staleAgeMs).toEqual(expect.any(Number));
-  });
-
-  it("expires the last-known-good grace window", async () => {
-    let clock = 1_000;
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    let calls = 0;
-    const runCapture = async () => {
-      calls += 1;
-      return calls === 1
-        ? result('{"loggedIn":true,"authMethod":"claude.ai"}')
-        : result("", { code: null, signal: "SIGKILL" });
-    };
-    await probeClaudeAuthStatus("/bin/claude", options(runCapture));
-    clock += CLAUDE_AUTH_STATUS_CACHE_TTL_MS + 1;
+    expect(stale.staleAgeMs).toBe(0);
+    // Stale observations must not extend the minute from the actual login.
+    expect(CLAUDE_AUTH_STATUS_CACHE_TTL_MS).toBe(60_000);
+    clock += 60_000;
+    const last = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
+    expect(last).toMatchObject({ stale: true, authed: true, staleAgeMs: 60_000 });
+    expect(calls).toBe(5);
+    clock++;
     const expired = await probeClaudeAuthStatus("/bin/claude", options(runCapture));
     expect(expired.stale).toBeUndefined();
-    expect(expired.probeError).toBeTruthy();
+    expect(expired.authed).toBe(false);
+    expect(expired.probeError).toContain("SIGKILL");
+    expect(calls).toBe(7);
   });
 
   it("clears LKG on a clean logout, so a later transport error cannot resurrect it", async () => {
@@ -262,27 +363,80 @@ describe("Claude auth-status resilience", () => {
     await expect(second).resolves.toMatchObject({ authed: true, probeError: null });
   });
 
-  it("does not return stale LKG to a caller that aborts during transport failure", async () => {
-    let clock = 1_000;
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    let calls = 0;
-    const runCapture = async () => {
-      calls += 1;
-      if (calls === 1) return result('{"loggedIn":true,"authMethod":"claude.ai"}');
-      await new Promise<void>((resolve) => setTimeout(resolve, 10));
-      return result("", { code: null, signal: "SIGKILL" });
-    };
-    await probeClaudeAuthStatus("/bin/claude", options(runCapture));
+  it("starts no child for a caller that left while the program was observed", async () => {
     const controller = new AbortController();
-    const aborted = probeClaudeAuthStatus("/bin/claude", {
-      ...options(runCapture),
+    const capture = vi.fn(async () => result('{"loggedIn":true,"authMethod":"claude.ai"}'));
+    const pending = probeClaudeAuthStatus("/bin/claude", {
+      ...options(capture),
       abortSignal: controller.signal,
     });
     controller.abort();
-    const probe = await aborted;
-    expect(probe.stale).toBeUndefined();
-    expect(probe.probeError).toBe("claude auth status probe aborted");
+    await expect(pending).resolves.toMatchObject({
+      probeError: "claude auth status probe aborted",
+    });
+    expect(capture).not.toHaveBeenCalled();
   });
+
+  it("stops the child when its last waiter leaves and keeps nothing from it", async () => {
+    let childSignal: AbortSignal | undefined;
+    let calls = 0;
+    const runCapture = async (_bin: string, _args: string[], opts?: SpawnOptions) => {
+      calls += 1;
+      childSignal = opts?.abortSignal;
+      await new Promise<void>((resolve) =>
+        opts?.abortSignal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      // A verdict that lands after the stop must not count.
+      return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+    };
+    const first = new AbortController();
+    const second = new AbortController();
+    const reads = [first, second].map((controller) =>
+      probeClaudeAuthStatus("/bin/claude", {
+        ...options(runCapture),
+        abortSignal: controller.signal,
+      }),
+    );
+    const aborted = { probeError: "claude auth status probe aborted" };
+    await vi.waitFor(() => expect(childSignal).toBeDefined());
+    first.abort();
+    await expect(reads[0]).resolves.toMatchObject(aborted);
+    expect(childSignal!.aborted).toBe(false); // another reader still waits
+    second.abort();
+    await expect(reads[1]).resolves.toMatchObject(aborted);
+    expect(childSignal!.aborted).toBe(true);
+    expect(calls).toBe(1);
+    const failed = vi.fn(async () => result("", { code: null, signal: "SIGKILL" }));
+    const next = await probeClaudeAuthStatus("/bin/claude", options(failed));
+    expect(next.stale).toBeUndefined();
+    expect(next.authed).toBe(false);
+  });
+
+  it.each(["immediately", "during the retry"])(
+    "withholds stale login from a caller cancelling %s",
+    async (when) => {
+      let calls = 0;
+      const controller = new AbortController();
+      const runCapture = async () => {
+        calls++;
+        if (calls === 1) return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+        if (calls === 3 && when === "during the retry") controller.abort();
+        return result("", { code: null, signal: "SIGKILL" });
+      };
+      await probeClaudeAuthStatus("/bin/claude", options(runCapture));
+      const aborted = probeClaudeAuthStatus("/bin/claude", {
+        ...options(runCapture),
+        abortSignal: controller.signal,
+      });
+      const waiting = probeClaudeAuthStatus("/bin/claude", options(runCapture));
+      if (when === "immediately") controller.abort();
+      const [cancelled, other] = await Promise.all([aborted, waiting]);
+      expect(calls).toBe(3);
+      expect(cancelled.stale).toBeUndefined();
+      expect(cancelled.probeError).toBe("claude auth status probe aborted");
+      expect(other).toMatchObject({ stale: true, authed: true, probeError: null });
+    },
+  );
 
   it("does not resurrect LKG after an explicit cache invalidation", async () => {
     let calls = 0;
@@ -299,22 +453,74 @@ describe("Claude auth-status resilience", () => {
     expect(probe.probeError).toBeTruthy();
   });
 
-  it("does not let an invalidated in-flight probe repopulate the LKG", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const runCapture = async () => {
-      await gate;
-      return result('{"loggedIn":true,"authMethod":"claude.ai"}');
-    };
-    const pending = probeClaudeAuthStatus("/bin/claude", options(runCapture));
-    clearClaudeAuthStatusCache();
-    release();
-    const invalidated = await pending;
-    expect(invalidated.stale).toBeUndefined();
-    expect(invalidated.probeError).toBeTruthy();
-  });
+  it.each(["resolving", "capturing"])(
+    "cannot repopulate the last login after invalidation while %s",
+    async (phase) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const capture = vi.fn(async () => {
+        await gate;
+        return result('{"loggedIn":true,"authMethod":"claude.ai"}');
+      });
+      const pending = probeClaudeAuthStatus("/bin/claude", options(capture));
+      try {
+        if (phase === "capturing") await vi.waitFor(() => expect(capture).toHaveBeenCalledOnce());
+        clearClaudeAuthStatusCache();
+      } finally {
+        release();
+      }
+      const invalidated = await pending;
+      expect(invalidated.stale).toBeUndefined();
+      expect(invalidated.probeError).toBe("claude auth status probe aborted");
+      expect(capture).toHaveBeenCalledTimes(phase === "capturing" ? 1 : 0);
+      const failed = vi.fn(async () => result("", { code: null, signal: "SIGKILL" }));
+      const next = await probeClaudeAuthStatus("/bin/claude", options(failed));
+      expect(next.stale).toBeUndefined();
+      expect(next.probeError).toContain("SIGKILL");
+      expect(failed).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["resolving", "capturing"])(
+    "ends only the changed store's probe and grace while %s",
+    async (phase) => {
+      const authed = async () => result('{"loggedIn":true,"authMethod":"claude.ai"}');
+      const other = { ...options(authed), configDir: "/owned/profiles/other" };
+      // Both stores hold the positive verdict a transport failure may lean on.
+      await probeClaudeAuthStatus("/bin/claude", options(authed));
+      await probeClaudeAuthStatus("/bin/claude", other);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const capture = vi.fn(async () => {
+        await gate;
+        return authed();
+      });
+      const changed = probeClaudeAuthStatus("/bin/claude", { ...other, runCapture: capture });
+      const kept = probeClaudeAuthStatus("/bin/claude", options(capture));
+      try {
+        if (phase === "capturing") await vi.waitFor(() => expect(capture).toHaveBeenCalledTimes(2));
+        clearClaudeAuthStatusCache("/owned/profiles/other/");
+      } finally {
+        release();
+      }
+      expect((await changed).probeError).toBe("claude auth status probe aborted");
+      expect(await kept).toEqual({
+        loggedIn: true,
+        authed: true,
+        authMethod: "claude.ai",
+        probeError: null,
+      });
+      const failed = vi.fn(async () => result("", { code: null, signal: "SIGKILL" }));
+      const lost = await probeClaudeAuthStatus("/bin/claude", { ...other, runCapture: failed });
+      expect(lost.stale).toBeUndefined();
+      expect(await probeClaudeAuthStatus("/bin/claude", options(failed))).toMatchObject({
+        stale: true,
+        authed: true,
+      });
+    },
+  );
 
   it("neither seeds nor serves the LKG while a Claude login window is open (#363)", async () => {
     let open = false;

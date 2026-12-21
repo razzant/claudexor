@@ -61,53 +61,33 @@ describe("AnswerAssembly (F2.5 W-C1 typed finality)", () => {
     expect(a.text()).toBe("real answer");
   });
 
-  it("QA-009: machineText() yields the raw envelope while text() stays the unwrapped display", () => {
-    // codex constrained route: the final message DISPLAY text is the unwrapped
-    // output; the raw `{work_report, output}` envelope rides a typed payload
-    // field. text() is display truth (answer bubble / twin-removal); machineText()
-    // is the envelope the orchestrator un-nests.
-    const raw = JSON.stringify({
-      work_report: { state: "completed", required_inputs: [] },
-      output: "the unwrapped answer",
-    });
-    const a = new AnswerAssembly();
-    a.observe({
-      type: "message",
-      text: "the unwrapped answer",
-      final: true,
-      payload: { final_source: "last_agent_message", work_report_envelope: raw },
-    });
-    expect(a.text()).toBe("the unwrapped answer");
-    expect(a.machineText()).toBe(raw);
-  });
+  it.each(["the unwrapped answer", ""])(
+    "QA-009: keeps the machine envelope separate from display %j",
+    (output) => {
+      const raw = JSON.stringify({
+        work_report: { state: "completed", required_inputs: [] },
+        output,
+      });
+      const answer = new AnswerAssembly();
+      // Work entirely in the report is still final. Never fall back to narration.
+      if (!output) answer.observe({ type: "message", text: "some narration" });
+      answer.observe({
+        type: "message",
+        text: output,
+        final: true,
+        payload: { final_source: "last_agent_message", work_report_envelope: raw },
+      });
+      expect(answer.hasFinal()).toBe(true);
+      expect(answer.text()).toBe(output);
+      expect(answer.machineText()).toBe(raw);
+    },
+  );
 
   it("machineText() falls back to text() when no raw envelope is attached (claude/plain finals)", () => {
     const a = new AnswerAssembly();
     a.observe({ type: "message", text: "plain final", final: true });
     expect(a.machineText()).toBe("plain final");
     expect(a.machineText()).toBe(a.text());
-  });
-
-  it("an empty-output constrained final keeps the machine envelope with an EMPTY display (not the raw JSON, not the narration)", () => {
-    // codex `--output-schema` route whose work lived entirely in the work_report:
-    // the final envelope's `output` is "". The empty display must NOT fall back to
-    // the leftover narration or leak the raw envelope, yet the orchestrator still
-    // has to un-nest work_state/outcome via machineText().
-    const raw = JSON.stringify({
-      work_report: { state: "completed", required_inputs: [] },
-      output: "",
-    });
-    const a = new AnswerAssembly();
-    a.observe({ type: "message", text: "some narration" });
-    a.observe({
-      type: "message",
-      text: "",
-      final: true,
-      payload: { final_source: "last_agent_message", work_report_envelope: raw },
-    });
-    expect(a.hasFinal()).toBe(true);
-    expect(a.text()).toBe("");
-    expect(a.machineText()).toBe(raw);
   });
 
   it("#628: an async-delivered message is visible evidence, never answer material", () => {

@@ -92,19 +92,26 @@ describe("Cursor status coordinator (#363)", () => {
   });
 
   it("reuses a positive answer for the bounded window with its original instant", async () => {
-    const h = harness([{ kind: "authenticated" }, { kind: "authenticated" }]);
-    const fresh = await h.coordinator.status(rowA());
+    const h = harness([
+      { kind: "authenticated" },
+      TIMED_OUT,
+      { kind: "authenticated" },
+      { kind: "loggedOut" },
+    ]);
+    const fresh = await h.coordinator.status(rowB());
     expect(fresh).toEqual({ kind: "authenticated", observedAt: new Date(T0).toISOString() });
-    h.clock.now = T0 + CURSOR_STATUS_REUSE_MS - 1;
-    expect(await h.coordinator.status(rowA())).toEqual(fresh);
-    expect(h.calls).toHaveLength(1);
-    // Another row's store is never served from this row's answer.
-    await h.coordinator.status(rowB());
+    // A neighbouring store cannot borrow even a 1 ms old answer.
+    h.clock.now = T0 + 1;
+    expect(await h.coordinator.status(rowA())).toEqual(TIMED_OUT);
     expect(h.calls).toHaveLength(2);
-    // Past the window the store is asked again.
-    h.clock.now = T0 + CURSOR_STATUS_REUSE_MS;
-    await h.coordinator.status(rowA());
+    h.clock.now = T0 + CURSOR_STATUS_REUSE_MS - 1;
+    expect(await h.coordinator.status(rowB())).toEqual(fresh);
+    expect(h.calls).toHaveLength(2);
+    expect(await h.coordinator.status(rowA())).toMatchObject({ kind: "authenticated" });
     expect(h.calls).toHaveLength(3);
+    h.clock.now = T0 + CURSOR_STATUS_REUSE_MS;
+    expect(await h.coordinator.status(rowB())).toEqual({ kind: "loggedOut" });
+    expect(h.calls).toHaveLength(4);
   });
 
   it("expires a fractional upper age at reuse and last-positive boundaries", async () => {
@@ -181,18 +188,19 @@ describe("Cursor status coordinator (#363)", () => {
   });
 
   it("a credential mutation revokes every last positive", async () => {
-    const h = harness([{ kind: "authenticated" }, TIMED_OUT]);
-    await h.coordinator.status(rowA());
+    const h = harness([
+      { kind: "authenticated", email: "a@example.com" },
+      { kind: "authenticated", email: "b@example.com" },
+      TIMED_OUT,
+      TIMED_OUT,
+    ]);
+    expect(await h.coordinator.status(rowA())).toMatchObject({ email: "a@example.com" });
+    expect(await h.coordinator.status(rowB())).toMatchObject({ email: "b@example.com" });
     h.coordinator.clear();
     h.clock.now = T0 + 1;
     expect(await h.coordinator.status(rowA())).toEqual(TIMED_OUT);
-  });
-
-  it("another row's positive never stands in for this row", async () => {
-    const h = harness([{ kind: "authenticated" }, TIMED_OUT]);
-    await h.coordinator.status(rowB());
-    h.clock.now = T0 + 1;
-    expect(await h.coordinator.status(rowA())).toEqual(TIMED_OUT);
+    expect(await h.coordinator.status(rowB())).toEqual(TIMED_OUT);
+    expect(h.calls).toHaveLength(4);
   });
 
   it("a logged-out answer is returned as such and is not remembered", async () => {
@@ -212,6 +220,8 @@ describe("Cursor status coordinator (#363)", () => {
     h.coordinator.clear();
     inFlight.resolve({ kind: "authenticated" });
     expect(await racing).toEqual(SUPERSEDED);
+    expect(h.signals[1]?.aborted).toBe(true);
+    await new Promise((resolve) => setImmediate(resolve));
     // The pre-mutation answer was not cached: the next call asks the store.
     expect(await h.coordinator.status(rowA())).toEqual({ kind: "loggedOut" });
     expect(h.calls).toHaveLength(3);
@@ -234,6 +244,7 @@ describe("Cursor status coordinator (#363)", () => {
     old.resolve({ kind: "authenticated", email: "a@example.com" });
     expect(await oldWaiter).toEqual(SUPERSEDED);
     expect(await oldJoiner).toEqual(SUPERSEDED);
+    await new Promise((resolve) => setImmediate(resolve));
     // Nor did the old positive become reuse: the next caller asks the store.
     expect(await h.coordinator.status(rowA())).toEqual({ kind: "loggedOut" });
     expect(h.calls).toHaveLength(3);
@@ -258,6 +269,7 @@ describe("Cursor status coordinator (#363)", () => {
     const patient = h.coordinator.status(rowA());
     controller.abort();
     expect(await aborted).toEqual({ kind: "unknown", error: "cursor-agent status probe aborted" });
+    expect(h.signals[0]?.aborted).toBe(false);
     pending.resolve({ kind: "authenticated" });
     expect(await patient).toMatchObject({ kind: "authenticated" });
     expect(h.calls).toHaveLength(1);
@@ -337,14 +349,6 @@ describe("Cursor status coordinator (#363)", () => {
     h.clock.now = T0 + 1;
     expect(await h.coordinator.status(rowA())).toEqual(TIMED_OUT);
     expect(h.calls).toHaveLength(3);
-  });
-
-  it("never shares an env that is not a scrubbed row file store", async () => {
-    const h = harness([{ kind: "authenticated" }, { kind: "authenticated" }]);
-    const hostLike = { HOME: "/Users/someone", AGENT_CLI_CREDENTIAL_STORE: "file" };
-    await h.coordinator.status(hostLike);
-    await h.coordinator.status(hostLike);
-    expect(h.calls).toHaveLength(2);
   });
 });
 
@@ -492,14 +496,24 @@ describe("each caller waits on its own budget; the child lives while one still w
     expect(h.calls).toHaveLength(1);
   });
 
-  it("an unshared env gives a pin the pinned budget on its own child", async () => {
-    const h = harness([{ kind: "authenticated" }, { kind: "authenticated" }]);
-    const hostLike = { HOME: "/Users/someone", AGENT_CLI_CREDENTIAL_STORE: "file" };
+  it("an unscrubbed store gives each child its caller's budget and signal", async () => {
+    const h = harness(Array.from({ length: 4 }, () => ({ kind: "authenticated" as const })));
+    const hostLike = { HOME: "/offline/user", AGENT_CLI_CREDENTIAL_STORE: "file" };
     const controller = new AbortController();
     await h.coordinator.status(hostLike, controller.signal, PINNED);
     await h.coordinator.status(hostLike, controller.signal);
-    expect(h.budgets).toEqual([CURSOR_PINNED_STATUS_WAIT_MS, CURSOR_STATUS_TIMEOUT_MS]);
-    expect(h.signals).toEqual([controller.signal, controller.signal]);
+    await h.coordinator.status(hostLike);
+    await h.coordinator.status(hostLike);
+    expect(h.calls).toHaveLength(4);
+    expect(h.budgets).toEqual([
+      CURSOR_PINNED_STATUS_WAIT_MS,
+      CURSOR_STATUS_TIMEOUT_MS,
+      CURSOR_STATUS_TIMEOUT_MS,
+      CURSOR_STATUS_TIMEOUT_MS,
+    ]);
+    expect(h.signals[0]).toBe(controller.signal);
+    expect(h.signals[1]).toBe(controller.signal);
+    expect(h.signals.slice(2)).toEqual([undefined, undefined]);
   });
 });
 
@@ -514,25 +528,6 @@ describe("a read no caller waits for any more never repopulates the cache (#532)
     kind: "unknown",
     error: "cursor-agent status probe aborted",
   };
-
-  it("a positive that lands after its only waiter cancelled leaves a newer logged-out answer in force", async () => {
-    const old = deferred();
-    const h = harness([old, { kind: "loggedOut" }, { kind: "authenticated" }]);
-    const cancel = new AbortController();
-    const first = h.coordinator.status(rowA(), cancel.signal);
-    cancel.abort();
-    expect(await first).toEqual(ABORTED);
-    expect(h.signals[0]?.aborted).toBe(true);
-    expect(await h.coordinator.status(rowA())).toEqual({ kind: "loggedOut" });
-    old.resolve({ kind: "authenticated", email: "old@example.com" });
-    await vi.advanceTimersByTimeAsync(0);
-    // Nothing was kept from the abandoned read: the store is asked again.
-    expect(await h.coordinator.status(rowA())).toEqual({
-      kind: "authenticated",
-      observedAt: new Date(T0).toISOString(),
-    });
-    expect(h.calls).toHaveLength(3);
-  });
 
   it.each([
     { label: "logged out", newer: { kind: "loggedOut" } as CursorStatusObservation },
@@ -581,15 +576,18 @@ describe("a read no caller waits for any more never repopulates the cache (#532)
 
   it("through the real status probe, a vendor answer that finishes despite its cancel is not kept", async () => {
     vi.useRealTimers();
-    let calls = 0;
+    const signals: (AbortSignal | undefined)[] = [];
     let release!: () => void;
     const released = new Promise<void>((resolve) => (release = resolve));
     const capture: typeof runCapture = async (_bin, _args, opts) => {
-      const call = ++calls;
+      const call = signals.push(opts?.abortSignal);
       // The first read completes its answer after the coordinator stopped it.
       if (call === 1) await released;
       opts?.onExit?.(0, null);
-      const verdict = call === 2 ? { authenticated: false } : { authenticated: true };
+      const verdict =
+        call === 1
+          ? { authenticated: true, email: "old@example.com" }
+          : { authenticated: call !== 2 };
       return { code: 0, signal: null, stdout: JSON.stringify(verdict), stderr: "" };
     };
     const coordinator = createCursorStatusCoordinator({
@@ -600,14 +598,19 @@ describe("a read no caller waits for any more never repopulates the cache (#532)
     });
     const cancel = new AbortController();
     const first = coordinator.status(rowA(), cancel.signal);
+    expect(signals[0]?.aborted).toBe(false);
     cancel.abort();
     expect(await first).toEqual(ABORTED);
+    expect(signals[0]?.aborted).toBe(true);
     expect(await coordinator.status(rowA())).toEqual({ kind: "loggedOut" });
     release();
     // A macrotask boundary: the late answer's whole promise chain has settled.
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(calls).toBe(2);
-    expect(await coordinator.status(rowA())).toMatchObject({ kind: "authenticated" });
-    expect(calls).toBe(3);
+    expect(signals).toHaveLength(2);
+    expect(await coordinator.status(rowA())).toEqual({
+      kind: "authenticated",
+      observedAt: new Date(T0).toISOString(),
+    });
+    expect(signals).toHaveLength(3);
   });
 });

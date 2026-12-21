@@ -11,16 +11,10 @@ import {
   validateRemoteRuntimeManifestShape,
   verifyRemoteRuntimeManifest,
 } from "../../../scripts/lib/remote-runtime-manifest-contract.mjs";
+import { runtimeSigningKey } from "./test-support/runtime-signing.js";
 
-const PEM_LABEL = "PRIVATE KEY";
-const TEST_PRIVATE_KEY_PEM = `-----BEGIN ${PEM_LABEL}-----\nMC4CAQAwBQYDK2VwBCIEIJcml9Acg6+XssPo8BxmJyg1dTrW8oxBc7FgWTVsxOji\n-----END ${PEM_LABEL}-----\n`;
-const TEST_AUTHORITY = {
-  schemaVersion: 1,
-  keyId: "claudexor-runtime-update-TESTVECTOR-ed25519",
-  algorithm: "Ed25519",
-  publicKeyPem:
-    "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAPQA1OS9cjhmVsQC2T34MbYHoY7UeKyS3B6zoNy79Sm0=\n-----END PUBLIC KEY-----\n",
-};
+const key = runtimeSigningKey("claudexor-runtime-update-TESTVECTOR-ed25519");
+const TEST_AUTHORITY = { schemaVersion: 1, ...key.authority };
 
 function unsignedManifest() {
   const version = "3.2.0";
@@ -44,23 +38,38 @@ function unsignedManifest() {
   };
 }
 
+const vectorDir = resolve(
+  import.meta.dirname,
+  "../../../apps/macos/ClaudexorKit/Tests/ClaudexorKitTests/Fixtures/remote-runtime-update",
+);
+const vector = JSON.parse(
+  readFileSync(resolve(vectorDir, "canonical-signing-manifest.json"), "utf8"),
+);
+
+function sign(input = unsignedManifest()) {
+  return signRemoteRuntimeManifest(input, key.privateKeyPem, TEST_AUTHORITY);
+}
+
 describe("remote runtime manifest", () => {
-  it("signs and verifies all four ordered platform assets", () => {
-    const signed = signRemoteRuntimeManifest(
-      unsignedManifest(),
-      TEST_PRIVATE_KEY_PEM,
-      TEST_AUTHORITY,
-    );
-    expect(signed.kind).toBe(REMOTE_RUNTIME_MANIFEST_KIND);
-    expect(signed.assets.map((asset: { target: string }) => asset.target)).toEqual(
-      REMOTE_RUNTIME_TARGETS,
-    );
-    expect(verifyRemoteRuntimeManifest(signed, TEST_AUTHORITY)).toEqual({
-      ok: true,
-      reasons: [],
-    });
-    expect(remoteRuntimeManifestSigningBytes(signed).length).toBeGreaterThan(100);
-  });
+  it.each(["forward", "reversed"])(
+    "signs and verifies all four targets in canonical order from %s input",
+    (order) => {
+      const input = unsignedManifest();
+      if (order === "reversed") input.assets.reverse();
+      const signed = sign(input);
+      expect(signed.kind).toBe(vector.kind);
+      expect(signed.assets.map((asset) => asset.target)).toEqual(
+        vector.assets.map((asset: { target: string }) => asset.target),
+      );
+      expect(verifyRemoteRuntimeManifest(signed, TEST_AUTHORITY)).toEqual({
+        ok: true,
+        reasons: [],
+      });
+      expect(JSON.parse(remoteRuntimeManifestSigningBytes(signed).toString("utf8")).assets).toEqual(
+        signed.assets,
+      );
+    },
+  );
 
   it("refuses missing targets, redirected assets and tampering", () => {
     const missing = unsignedManifest();
@@ -72,71 +81,45 @@ describe("remote runtime manifest", () => {
         kind: REMOTE_RUNTIME_MANIFEST_KIND,
         keyId: TEST_AUTHORITY.keyId,
         algorithm: "Ed25519",
-      }).ok,
-    ).toBe(false);
+      }),
+    ).toEqual({ ok: false, reasons: ["missing asset target darwin-arm64"] });
 
-    const signed = signRemoteRuntimeManifest(
-      unsignedManifest(),
-      TEST_PRIVATE_KEY_PEM,
-      TEST_AUTHORITY,
-    );
+    const signed = sign();
     const redirected = structuredClone(signed);
     redirected.assets[0].archiveUrl = "https://evil.example/runtime.tar.gz";
-    expect(verifyRemoteRuntimeManifest(redirected, TEST_AUTHORITY).ok).toBe(false);
-    expect(verifyRemoteRuntimeManifest({ ...signed, protocolMajor: 4 }, TEST_AUTHORITY).ok).toBe(
-      false,
-    );
+    for (const [invalid, reason] of [
+      [redirected, "linux-x64 archiveUrl must be"],
+      [{ ...signed, protocolMajor: 4 }, "protocolMajor must be 3"],
+      [{ ...signed, notes: "changed after signing" }, "signature is invalid for the pinned key"],
+    ] as const) {
+      expect(verifyRemoteRuntimeManifest(invalid, TEST_AUTHORITY)).toEqual({
+        ok: false,
+        reasons: [expect.stringContaining(reason)],
+      });
+    }
   });
 
   // The Swift verifier signs a hard-coded seven-field asset projection; the
   // JS side signs the same explicit projection and REFUSES unknown asset
   // fields, so a new field can never be signed here and dropped there.
-  it("refuses an asset with an unknown field instead of silently signing it", () => {
-    const widenedInput = unsignedManifest();
-    (widenedInput.assets[0] as unknown as Record<string, unknown>).mirrorUrl =
-      "https://evil.example/alt.tar.gz";
-    expect(() =>
-      signRemoteRuntimeManifest(widenedInput, TEST_PRIVATE_KEY_PEM, TEST_AUTHORITY),
-    ).toThrow(/unknown field/);
-
-    const signed = signRemoteRuntimeManifest(
-      unsignedManifest(),
-      TEST_PRIVATE_KEY_PEM,
-      TEST_AUTHORITY,
-    );
-    const widened = structuredClone(signed);
-    (widened.assets[0] as unknown as Record<string, unknown>).mirrorUrl =
-      "https://evil.example/alt.tar.gz";
-    const verdict = verifyRemoteRuntimeManifest(widened, TEST_AUTHORITY);
-    expect(verdict.ok).toBe(false);
-    expect(verdict.reasons.join("; ")).toMatch(/unknown field/);
-  });
-
-  it("refuses an unknown top-level field that the signing projection would omit", () => {
-    const widenedInput = { ...unsignedManifest(), mirrorUrl: "https://evil.example/manifest.json" };
-    expect(() =>
-      signRemoteRuntimeManifest(widenedInput, TEST_PRIVATE_KEY_PEM, TEST_AUTHORITY),
-    ).toThrow(/unknown field/);
-
-    const signed = signRemoteRuntimeManifest(
-      unsignedManifest(),
-      TEST_PRIVATE_KEY_PEM,
-      TEST_AUTHORITY,
-    );
-    const widened = { ...signed, mirrorUrl: "https://evil.example/manifest.json" };
-    const verdict = verifyRemoteRuntimeManifest(widened, TEST_AUTHORITY);
-    expect(verdict.ok).toBe(false);
-    expect(verdict.reasons.join("; ")).toMatch(/unknown field/);
-  });
-
-  it("canonicalizes caller-provided asset order before signing", () => {
-    const input = unsignedManifest();
-    input.assets.reverse();
-    const signed = signRemoteRuntimeManifest(input, TEST_PRIVATE_KEY_PEM, TEST_AUTHORITY);
-    expect(signed.assets.map((asset: { target: string }) => asset.target)).toEqual(
-      REMOTE_RUNTIME_TARGETS,
-    );
-  });
+  it.each(["asset", "manifest"])(
+    "refuses an unknown %s field on signing and verification",
+    (level) => {
+      const widen = (input: ReturnType<typeof unsignedManifest>) => {
+        if (level === "asset")
+          Object.assign(input.assets[0], { mirrorUrl: "https://evil.example/alt.tar.gz" });
+        else Object.assign(input, { mirrorUrl: "https://evil.example/manifest.json" });
+      };
+      const input = unsignedManifest();
+      widen(input);
+      expect(() => sign(input)).toThrow(/unknown field.*mirrorUrl/);
+      const signed = sign();
+      widen(signed);
+      const verdict = verifyRemoteRuntimeManifest(signed, TEST_AUTHORITY);
+      expect(verdict.ok).toBe(false);
+      expect(verdict.reasons.join("; ")).toMatch(/unknown field.*mirrorUrl/);
+    },
+  );
 
   // Byte-for-byte lock against the Swift mirror (RemoteRuntime.signingBytes).
   // The shared fixture scrambles key order and stresses raw multibyte UTF-8, a
@@ -146,15 +129,8 @@ describe("remote runtime manifest", () => {
   // canonicalSigningBytesMatchTheRecordedCrossLanguageVector, so either
   // canonicalizer drifting breaks its suite.
   it("produces the recorded cross-language canonical signing bytes", () => {
-    const vectorDir = resolve(
-      import.meta.dirname,
-      "../../../apps/macos/ClaudexorKit/Tests/ClaudexorKitTests/Fixtures/remote-runtime-update",
-    );
-    const manifest = JSON.parse(
-      readFileSync(resolve(vectorDir, "canonical-signing-manifest.json"), "utf8"),
-    );
     const expected = readFileSync(resolve(vectorDir, "canonical-signing-bytes.bin"));
-    const produced = remoteRuntimeManifestSigningBytes(manifest);
+    const produced = remoteRuntimeManifestSigningBytes(vector);
     expect(produced.toString("utf8")).toBe(expected.toString("utf8"));
     expect(produced.equals(expected)).toBe(true);
   });

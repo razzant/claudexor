@@ -4,20 +4,20 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { fsyncDirectoryAsync } from "./index.js";
 
-const flush = vi.hoisted(() => ({ refuse: false, closed: 0 }));
+const flush = vi.hoisted(() => ({
+  refuse: false,
+  handles: [] as import("node:fs/promises").FileHandle[],
+}));
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
     ...actual,
     open: async (...args: Parameters<typeof actual.open>) => {
       const handle = await actual.open(...args);
-      if (flush.refuse)
-        vi.spyOn(handle, "sync").mockRejectedValue(new Error("fixture flush refused"));
-      const close = handle.close.bind(handle);
-      vi.spyOn(handle, "close").mockImplementation(async () => {
-        flush.closed++;
-        await close();
-      });
+      flush.handles.push(handle);
+      const sync = vi.spyOn(handle, "sync");
+      if (flush.refuse) sync.mockRejectedValue(new Error("fixture flush refused"));
+      vi.spyOn(handle, "close");
       return handle;
     },
   };
@@ -25,7 +25,8 @@ vi.mock("node:fs/promises", async (original) => {
 const roots: string[] = [];
 afterEach(() => {
   flush.refuse = false;
-  flush.closed = 0;
+  flush.handles.length = 0;
+  vi.restoreAllMocks();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 it.each(["linux", "darwin", "win32"] as const)(
@@ -38,6 +39,11 @@ it.each(["linux", "darwin", "win32"] as const)(
     if (platform === "win32")
       await expect(fsyncDirectoryAsync(root, platform)).resolves.toBeUndefined();
     else await expect(fsyncDirectoryAsync(root, platform)).rejects.toThrow("fixture flush refused");
-    expect(flush.closed).toBe(2);
+    expect(flush.handles).toHaveLength(2);
+    for (const handle of flush.handles) {
+      expect(handle.sync).toHaveBeenCalledTimes(1);
+      expect(handle.close).toHaveBeenCalledTimes(1);
+      expect(handle.fd).toBe(-1);
+    }
   },
 );

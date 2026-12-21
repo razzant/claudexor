@@ -95,7 +95,7 @@ describe("standard Windows npm launch preparation", () => {
         "tool",
         ["--version"],
         {
-          PATH: [fixture.prefix, fallback].join(delimiter),
+          PATH: [fallback, fixture.prefix].join(delimiter),
           HOME: "scoped",
           MARKER: "profile",
           PATHEXT: ".COM;.JS;.EXE;",
@@ -154,7 +154,10 @@ describe("standard Windows npm launch preparation", () => {
     expect(first?.path).toBe(fixture.script);
     expect(first?.interpreter?.path).toBe(fixture.node);
     writeFileSync(fixture.script, readFileSync(fixture.script, "utf8") + "// changed\n");
-    expect(harnessBinaryIdentityOnPath("tool", path, "win32")).not.toEqual(first);
+    const edited = harnessBinaryIdentityOnPath("tool", path, "win32");
+    expect(edited?.path).toBe(fixture.script);
+    expect(edited!.size).toBeGreaterThan(first!.size);
+    expect(edited?.interpreter).toEqual(first?.interpreter);
     const runtimeDir = join(root, "runtime");
     mkdirSync(runtimeDir);
     const otherNode = join(runtimeDir, "node.exe");
@@ -162,6 +165,12 @@ describe("standard Windows npm launch preparation", () => {
     rmSync(fixture.node);
     const resolved = prepareHarnessCommand(fixture.shim, [], { PATH: runtimeDir }, "win32");
     expect(resolved.binary).toBe(otherNode);
+    const moved = harnessBinaryIdentityOnPath("tool", [path, runtimeDir].join(delimiter), "win32");
+    expect(moved).toMatchObject({
+      path: fixture.script,
+      size: edited!.size,
+      interpreter: { path: otherNode },
+    });
   });
 
   it("honors an explicitly selected extensionless Node entrypoint", () => {

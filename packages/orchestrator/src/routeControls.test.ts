@@ -136,7 +136,11 @@ describe("a prepared receipt stays distinct from a native session that ran", () 
           yield { type: "completed", session_id: s.session_id, ts: "t" };
         })() as AsyncIterable<HarnessEvent>,
     });
-    const record = fold(await events(route, spec("readonly")));
+    const evs = await events(route, spec("readonly"));
+    expect(evs.filter((e) => e.type === "error")).toMatchObject([
+      { error: "not logged in", session_id: "ses-route-controls" },
+    ]);
+    const record = fold(evs);
     expect(record.route_controls).toMatchObject({
       access: "readonly",
       native_access: "--force --sandbox enabled --trust --mode ask",

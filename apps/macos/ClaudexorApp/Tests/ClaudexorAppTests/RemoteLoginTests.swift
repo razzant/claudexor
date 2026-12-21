@@ -95,8 +95,9 @@ import Testing
 
     /// Opt-in render of the production content, with no AppModel/daemon/auth.
     /// Run with CLAUDEXOR_LOGIN_SCREENSHOTS=/absolute/output and this test filter.
-    @Test func renderCredentialFreeRemoteLoginFixtures() async throws {
-        guard let directory = ProcessInfo.processInfo.environment["CLAUDEXOR_LOGIN_SCREENSHOTS"] else { return }
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CLAUDEXOR_LOGIN_SCREENSHOTS"] != nil))
+    func renderCredentialFreeRemoteLoginFixtures() async throws {
+        let directory = try #require(ProcessInfo.processInfo.environment["CLAUDEXOR_LOGIN_SCREENSHOTS"])
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         _ = NSApplication.shared
         for harness in [SetupHarness.claude, .agy, .cursor, .codex] {
