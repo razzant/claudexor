@@ -1,0 +1,101 @@
+# One-use template. The maintainer fills the reviewed identities and installs it
+# as .github/workflows/qa-cx-860.yml on exactly one new QA branch.
+name: 'QA #860 — exact staged tree'
+'on':
+  push:
+    branches: ['qa/media-860-b2-e939001b17']
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.event.created && !github.event.deleted && github.repository == 'razzant/claudexor'
+    name: Claudexor (${{ matrix.gate }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            gate: node
+          - os: macos-26
+            gate: swift
+    env:
+      CX_BASE: '2aecfedd83ecc422d68056636032de374f8f73f1'
+      CX_TREE: 'e939001b17208c45b7f3d3c5caad13d72e032f6f'
+      CX_PATCH_SHA256: '49accd32ddc885739e39f6c1d7ab9fe35b2affeb7d99d3279217e427de7b8581'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0 # concept-gate --since-last-tag needs tags and ancestry
+          persist-credentials: false
+
+      - name: Verify the carrier and reconstruct the staged tree
+        id: subject
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$1"; exit 1; }
+          [[ "$CX_BASE" =~ ^[0-9a-f]{40}$ && "$CX_TREE" =~ ^[0-9a-f]{40}$ && "$CX_PATCH_SHA256" =~ ^[0-9a-f]{64}$ ]] || die 'Fill all reviewed source identities.'
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $CX_BASE" || die 'Carrier must be exactly one commit after the reviewed parent.'
+          delta=$(git diff-tree --no-commit-id --no-renames -r --name-status "$CX_BASE" "$GITHUB_SHA")
+          test "$delta" = "$(printf 'A\t.github/workflows/qa-cx-860.yml\nA\tqa-cx-860.patch')" || die 'Unexpected carrier paths or statuses.'
+          for path in .github/workflows/qa-cx-860.yml qa-cx-860.patch; do
+            entry=$(git ls-tree "$GITHUB_SHA" -- "$path")
+            [[ "$entry" == '100644 blob '* ]] || die 'Carrier files must be ordinary non-executable blobs.'
+          done
+          patch="$RUNNER_TEMP/qa-cx-860.patch"
+          git show "$GITHUB_SHA:qa-cx-860.patch" > "$patch"
+          read -r actual _ < <(shasum -a 256 "$patch")
+          test "$actual" = "$CX_PATCH_SHA256" || die 'Patch bytes differ from the reviewed export.'
+          git checkout --detach "$CX_BASE"
+          git apply --index "$patch"
+          test "$(git write-tree)" = "$CX_TREE" || die 'Applied index is not the reviewed tree.'
+          git diff --quiet -- || die 'Candidate checkout differs from its index.'
+          test -z "$(git ls-files --others --exclude-standard)" || die 'Unexpected untracked paths.'
+          test ! -e qa-cx-860.patch && test ! -e .github/workflows/qa-cx-860.yml || die 'Carrier files leaked into the subject.'
+          printf 'Carrier `%s`, candidate parent `%s`, tested index tree `%s`\n' "$GITHUB_SHA" "$CX_BASE" "$CX_TREE" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Scan the carrier range and complete staged tree before dependency install
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          scanner="$RUNNER_TEMP/betterleaks/betterleaks"
+          node scripts/provision-betterleaks.mjs --dest "$scanner"
+          export CLAUDEXOR_BETTERLEAKS_PATH="$scanner"
+          node scripts/publication-scan.mjs --repo . --range "$CX_BASE..$GITHUB_SHA" --tree "$CX_TREE"
+          printf 'CLAUDEXOR_BETTERLEAKS_PATH=%s\n' "$scanner" >> "$GITHUB_ENV"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false # packageManager is the reviewed version; do not add a second version pin
+      - name: Install from the candidate lockfile
+        timeout-minutes: 12
+        run: pnpm install --frozen-lockfile --reporter=append-only
+
+      - name: Verify the release Node gate (including keyless canaries and freshness)
+        if: matrix.gate == 'node'
+        run: pnpm release:verify:node
+
+      - name: Verify ClaudexorKit and ClaudexorApp (Swift tests, app build)
+        if: matrix.gate == 'swift'
+        run: |
+          swift --version
+          pnpm release:verify:swift
+
+      - name: Confirm checks kept the reviewed subject
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CX_BASE"
+          test "$(git write-tree)" = "$CX_TREE"
+          git diff --exit-code --quiet --
