@@ -37,6 +37,7 @@ import {
   tailBytes,
   type ContinuityTurn,
 } from "./continuity.js";
+import { launchAdmitted } from "./auth-route-classification.js";
 import { admitCurrentProfileDispatch, type ModelGovernedRoute } from "./modelGovernance.js";
 import {
   armNativeQuotaAssertion,
@@ -316,7 +317,7 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
     for await (const raw of observeCredentialExecution(
       params.adapter.id,
       spec,
-      params.adapter.run(spec),
+      launchAdmitted(params.adapter, params.quotaAdmission, spec),
       params.credentialObserverFactory,
     )) {
       if (abort.signal.aborted) return null;

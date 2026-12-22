@@ -8,7 +8,9 @@ import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
 import { readTextSafe } from "@claudexor/util";
 import {
   carryingAttempt,
+  recordedCredential,
   recordedSessionMemory,
+  resumedFrom,
   runExecutionFacts,
   uncoveredAttempts,
   type RunExecutionFacts,
@@ -293,6 +295,14 @@ export function readContinuationEvidence(runDir: string) {
     resumable,
     held,
     sessionMemory,
+    // Null profile ids alone do not name the account that started the session.
+    credential: held
+      ? recordedCredential(facts, { attemptId: held.attemptId, ...held.capsule })
+      : null,
+    // A session this run resumed but never started: the exact run and attempt it came from.
+    resumedFrom: held
+      ? resumedFrom(events, facts, { attemptId: held.attemptId, ...held.capsule })
+      : null,
     attemptId,
     // Every attempt with recorded events, each its own attributed evidence.
     attempts: facts.attempts.length > 0 ? facts.attempts : [attemptId],

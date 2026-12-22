@@ -64,8 +64,9 @@ export interface CarrierFacts {
   preference: CarrierPreference;
   adapter: Pick<HarnessAdapter, "id" | "continuity">;
   /** A TYPED fact already proved the native carrier unusable on this session
-   * (identity mismatch at the handshake, or the adapter's typed rejection of
-   * carried state): the native rungs are skipped. */
+   * (identity mismatch at the handshake, the adapter's typed rejection of carried
+   * state, or a recorded start on another credential without a row): the native
+   * rungs are skipped. */
   nativeRejected: boolean;
 }
 

@@ -25,7 +25,7 @@ export const HarnessMaintenanceTarget = z
     },
   )
   .describe(
-    "latest runs the selected program's updater, or installs when missing; version uses the adapter's exact-version command. Retired previous/baseline targets must be sent as version with an explicit version.",
+    "latest updates the selected program or installs when missing. On POSIX, OpenCode uses its pinned 1.x installer for eligible native selections and managed npm conversions. version uses the adapter's exact-version command; send retired previous/baseline targets as explicit versions.",
   );
 export type HarnessMaintenanceTarget = z.infer<typeof HarnessMaintenanceTarget>;
 const Target = z.discriminatedUnion("kind", [

@@ -15,12 +15,16 @@ import {
 } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
+  type AuthSourceKind,
+  type HarnessEvent,
   type HarnessRunSpec,
   type ResumableCause,
   type RunContinuityReceipt,
   type RunResumable,
   type SessionCapsule,
 } from "@claudexor/schema";
+import type { RecordedCredential } from "@claudexor/workspace";
+import { laneStorePreference, type LaneStorePreference } from "./auth-route-classification.js";
 import { decideCarrier, prepareCarrier, type CarrierFacts } from "./carrier-planner.js";
 import {
   claudeMovePreference,
@@ -140,17 +144,72 @@ export interface ComposedContinuedTry {
   stopBeforeMove?: "writer_unconfirmed" | "source_unverified";
 }
 
-function profileRef(
+/** An account as the adapter looks up its store. One without a row takes its
+ * route from `spec` and its admission, but only where that spec runs on it too (a
+ * predecessor's holder has to prove it, `predecessorHolder`), and never for a
+ * predecessor's session with no recorded file (`heldFile: null`): a native login,
+ * an env OAuth token and an API key all leave the same null holder. */
+export function profileRef(
   deps: InRunContinuityDeps,
   spec: HarnessRunSpec,
   profileId: string | null,
   heldFile?: string | null,
+  ownCredential = true,
 ) {
   const row = registryProfile(deps.registry, profileId, deps.adapter.id);
+  const ownRoute =
+    ownCredential && profileId === null && !spec.credential_profile && heldFile !== null;
+  const route = ownRoute ? laneStorePreference(deps.route?.quotaAdmission, spec) : undefined;
   return {
     profileId,
-    env: storeEnvFor(spec.env, row, heldFile),
+    env: storeEnvFor(spec.env, row, heldFile, route),
     storeLocator: row?.isolation_locator ?? null,
+  };
+}
+
+/** The credential behind each store preference of a run without a row. */
+const STORE_SOURCE: Record<LaneStorePreference, AuthSourceKind> = {
+  auto: "native_session",
+  subscription: "native_session",
+  oauth_token: "oauth_token_env",
+  api_key: "api_key_env",
+};
+
+/** A predecessor's holder, as this run may use it. Two null profiles are not one account:
+ * Claude's login, setup token and API key all run without a row, and a kept envelope gives the
+ * last two one store. The credential the session's own start recorded decides: any other one
+ * refuses the native resume. That start is the selected predecessor's or the one its exact
+ * native links lead back to, never a run found by session id. A legacy file can still prove the
+ * default login's store: the adapter checks the recorded path before looking up the id there. */
+export function predecessorHolder(
+  deps: InRunContinuityDeps,
+  spec: HarnessRunSpec,
+  capsule: SessionCapsule | null,
+  recorded: RecordedCredential | null,
+) {
+  const targetId = spec.credential_profile?.profile_id ?? null;
+  const holderId = capsule ? capsule.holderProfileId : targetId;
+  // An older start's paid route names its key; its `vendor_native` alone proves neither kind.
+  const source =
+    recorded?.source ?? (recorded?.route === "managed_api_key" ? "api_key_env" : undefined);
+  // Auto is on the login only where admission found it usable; without a route it is unknown.
+  const admission = deps.route?.quotaAdmission;
+  const store = laneStorePreference(admission, spec);
+  const own =
+    store === "auto" && admission?.route !== "vendor_native" ? undefined : STORE_SOURCE[store];
+  const unnamed = deps.adapter.id === "claude" && capsule !== null && holderId === null;
+  const proven = targetId === null && source !== undefined && source === own;
+  const checkLogin =
+    (source === "native_session" || (source === undefined && !!capsule?.file)) &&
+    (targetId !== null || own === "native_session");
+  const scoped = proven && !!capsule?.file;
+  return {
+    profile: profileRef(deps, spec, holderId, capsule?.file, !unnamed || scoped),
+    route: recorded?.route,
+    refused:
+      unnamed && !scoped && !checkLogin
+        ? `Could not verify the same Claude credential and store for the saved session (${source ?? "unknown source"}); continuing from saved evidence`
+        : undefined,
   };
 }
 
@@ -386,6 +445,8 @@ export function resumableBlock(input: {
   deps: InRunContinuityDeps;
   cause: ResumableCause;
   capsule: SessionCapsule | null;
+  /** The route the capsule's holder ran on, when this attempt or its predecessors saw it start. */
+  holderRoute?: HarnessEvent["credential_route"];
   nativeRejected: boolean;
   holderOnly?: boolean;
   acted: boolean;
@@ -398,10 +459,18 @@ export function resumableBlock(input: {
   const limitCause = ["vendor_limit", "pinned_limit", "pool_exhausted"].includes(input.cause);
   const limit = input.holderLimit ?? (limitCause ? input.limit : null);
   const session = input.capsule && !input.nativeRejected ? input.capsule : null;
+  // A known Claude API-key holder offers no `native_moved`. A row names its kind; an
+  // account without a row (explicit key, or auto's paid fallback) shows it only in
+  // the route its session started on.
+  const row = registryProfile(deps.registry, session?.holderProfileId ?? null, "claude");
+  const claudeApiKeyHolder =
+    deps.adapter.id === "claude" &&
+    (row ? row.credential_kind === "api_key" : input.holderRoute === "managed_api_key");
   const carriers: RunResumable["carriers"] = [];
   if (session) {
     carriers.push("native");
-    if (deps.adapter.continuity && !input.holderOnly) carriers.push("native_moved");
+    if (deps.adapter.continuity && !input.holderOnly && !claudeApiKeyHolder)
+      carriers.push("native_moved");
   }
   if (input.acted) carriers.push("packet");
   return {
@@ -428,11 +497,12 @@ export async function relocateCapsule(
   capsule: SessionCapsule,
   runSpec: HarnessRunSpec,
 ): Promise<SessionCapsule> {
-  const holder = registryProfile(deps.registry, capsule.holderProfileId, deps.adapter.id);
   const located = await relocateSessionCapsule(
     capsule,
     deps.adapter.continuity,
-    storeEnvFor(runSpec.env, holder, capsule.file),
+    // `runSpec` names the route even before a file is recorded: the session is this attempt's
+    // own, or one inherited only after `predecessorHolder` found no other credential behind it.
+    profileRef(deps, runSpec, capsule.holderProfileId, capsule.file ?? undefined).env,
   );
   if (located.located !== true) return capsule;
   writeSessionCapsule(deps.attemptDir, located.capsule);

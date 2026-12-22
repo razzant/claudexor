@@ -1,16 +1,27 @@
 import { existsSync } from "node:fs";
-import { DelegatedEvidenceIncompleteError, DelegatedHomeUnavailableError } from "@claudexor/core";
+import {
+  CONTINUITY_PROFILE_KIND_ENV,
+  DelegatedEvidenceIncompleteError,
+  DelegatedHomeUnavailableError,
+} from "@claudexor/core";
 import type {
   AccessProfile,
+  CredentialProfile,
+  HarnessRunSpec,
   RecordedAppliedAttemptFacts as HistoricalAppliedAttemptFacts,
   WorkspaceEnvelope,
 } from "@claudexor/schema";
 import { confinementBoundaryProven, DELIBERATE_NO_OUTER_BOUNDARY_REASON } from "@claudexor/schema";
-import type { WorkspaceManager } from "@claudexor/workspace";
+import { WorkspaceManager } from "@claudexor/workspace";
+import type { LaneStorePreference } from "./auth-route-classification.js";
+import type { ResumeScope } from "./credential-profiles.js";
+import type { RunInput } from "./orchestrator.js";
+import { registryProfile, storeEnvFor } from "./session-capsule.js";
 
 /** What one attempt's harness HOME actually resolved to, and whether it is scoped. */
 export interface ScopedHarnessHome {
-  /** Env patch to spread onto the harness spec; absent when the attempt inherits the operator's env. */
+  /** Env patch to spread onto the harness spec; absent when the attempt inherits the operator's
+   * HOME (its spec may still take `laneConfigEnv`). */
   env?: Record<string, string>;
   /** Applied fact, recorded on the attempt so the caller can verify rather than trust. */
   isolated: boolean;
@@ -23,7 +34,10 @@ export interface ScopedHarnessHome {
    * the home is re-keyed to `(thread, harness, resolved profile)` once the
    * account is known, and follows an in-run account hop.
    */
-  laneHomeFor?: (resolvedProfileId: string | null) => Record<string, string> | null;
+  laneHomeFor?: (
+    resolvedProfileId: string | null,
+    storePreference?: LaneStorePreference,
+  ) => Record<string, string> | null;
   /** The account the live spec actually ran under, once resolved. */
   profileApplied?: string | null;
   /** The Claudexor-owned HOME the adapter actually gave its child when it
@@ -102,8 +116,12 @@ export function scopedHarnessHome(
  * turn of that lane uses — so vendor-written state survives across turns and
  * modes. Mutates `home` in place: the caller's catch records what ran.
  */
-export function selectLaneHome(home: ScopedHarnessHome, resolvedProfileId: string | null): void {
-  const env = home.laneHomeFor?.(resolvedProfileId);
+export function selectLaneHome(
+  home: ScopedHarnessHome,
+  resolvedProfileId: string | null,
+  storePreference?: LaneStorePreference,
+): void {
+  const env = home.laneHomeFor?.(resolvedProfileId, storePreference);
   if (!env) return;
   const homeDir = env["HOME"];
   if (!homeDir || !existsSync(homeDir)) {
@@ -136,6 +154,96 @@ export function followSpecHome<
   }
   home.childHome = adapter?.childHome?.(spec) ?? null;
   return home;
+}
+
+type LaneInput = Pick<RunInput, "repoRoot" | "threadId" | "deepScan"> | undefined;
+
+/** The account one attempt sends on, and the session it resumes. */
+export type LaneSession = Pick<
+  HarnessRunSpec,
+  "auth_preference" | "resume_session_id" | "credential_profile"
+> & {
+  /** Names this attempt's lane and session store (`laneStorePreference`); never sent. */
+  storePreference: LaneStorePreference;
+};
+
+/**
+ * The durable lane HOME env of a thread turn. It lives under the project partition, not
+ * the turn's worktree, and is keyed by the RESOLVED account (INV-135/137): the same key
+ * the recorded native session carries, so record and resume share one home. The lane without
+ * a row is the default login's, renamed and purged with it. A Claude turn on a key or token keeps
+ * its session in the lane's config dir, so without a row it takes a lane of its own.
+ * A Deep Scan scout runs in a disposable home and has no lane.
+ */
+export function threadLaneEnv(
+  input: LaneInput,
+  harnessId: string,
+  resolvedProfileId: string | null,
+  storePreference?: LaneStorePreference,
+): Record<string, string> | null {
+  if (!input?.threadId || input.deepScan) return null;
+  return new WorkspaceManager(input.repoRoot).laneHomeEnv(
+    input.threadId,
+    harnessId,
+    resolvedProfileId,
+    harnessId === "claude" && (storePreference === "api_key" || storePreference === "oauth_token")
+      ? storePreference
+      : undefined,
+  ).env;
+}
+
+/**
+ * What an ordinary in-place Agent turn takes from its lane. It keeps the operator's HOME,
+ * but a Claude child on a token or key (with or without a registry row) stores its
+ * session in the CLAUDE_CONFIG_DIR it is given. That must be the directory this lane's Ask
+ * and Plan turns use, or neither mode can resume the other. A login child always runs on
+ * its account's own store, and no other harness takes anything.
+ */
+export function laneConfigEnv(
+  input: LaneInput,
+  harnessId: string,
+  account?: Partial<Pick<LaneSession, "credential_profile" | "storePreference">>,
+): Record<string, string> {
+  const row = account?.credential_profile ?? null;
+  // The kind is named only for a route without a store of its own: exactly those above.
+  const store = storeEnvFor(undefined, row, null, account?.storePreference);
+  if (harnessId !== "claude" || !store[CONTINUITY_PROFILE_KIND_ENV]) return {};
+  const lane = threadLaneEnv(input, harnessId, row?.profile_id ?? null, account?.storePreference);
+  const dir = lane?.["CLAUDE_CONFIG_DIR"];
+  return dir ? { CLAUDE_CONFIG_DIR: dir } : {};
+}
+
+/** Check only this launch's store. Without a row, the login, setup token and key share a
+ * single recorded binding; the id alone cannot tell us which store holds the transcript. */
+export function claudeResumeScope(
+  input: RunInput,
+  account: Pick<LaneSession, "credential_profile" | "storePreference">,
+): ResumeScope | null {
+  const { credential_profile: row, storePreference } = account;
+  const cwd = input.executionRoot ?? input.repoRoot;
+  const lane = threadLaneEnv(input, "claude", row?.profile_id ?? null, storePreference);
+  const env = storeEnvFor(lane ?? undefined, row, null, storePreference);
+  if (!lane && env[CONTINUITY_PROFILE_KIND_ENV]) return null;
+  return { cwd, env, requireTranscript: !row };
+}
+
+/**
+ * The lane env an in-run account hop moves the spec to: the next account's lane HOME, or
+ * for an ordinary in-place turn only its `laneConfigEnv`. An account that takes nothing
+ * answers `{}`, not null, so a hop from it into a token row still gets that row's config.
+ * No hop leaves or reaches a key without a row, so that key's lane is never asked for here.
+ */
+export function hopLaneEnv(
+  input: LaneInput,
+  harnessId: string,
+  home: ScopedHarnessHome | null,
+  registry: readonly CredentialProfile[],
+): (resolvedProfileId: string | null) => Record<string, string> | null {
+  if (home?.isolated !== false) return (id) => threadLaneEnv(input, harnessId, id);
+  return (id) =>
+    laneConfigEnv(input, harnessId, {
+      credential_profile: registryProfile(registry, id, harnessId),
+    });
 }
 
 /**

@@ -1,4 +1,4 @@
-import type { HarnessRunSpec } from "@claudexor/schema";
+import type { AuthSourceKind, HarnessRunSpec } from "@claudexor/schema";
 
 /** `spec.extra` keys of the engine's choice stamp (INV-135 #363, #532). */
 const UNPINNED_PROFILE_KEY = "unpinnedCredentialProfileId";
@@ -41,6 +41,15 @@ export function credentialProfilePinned(
 ): boolean {
   const profileId = spec.credential_profile?.profile_id;
   return profileId !== undefined && spec.extra?.[PINNED_PROFILE_KEY] === profileId;
+}
+
+/** What the engine's admission settled for one launch it sends. */
+export interface AdmittedLaunch {
+  /** The one source an Auto launch without an account row may use: the engine
+   * already chose this credential's session store and resume. An adapter that
+   * cannot use it refuses before its child starts and never elects another.
+   * Absent, the adapter keeps its own order. */
+  admittedAuthSource?: AuthSourceKind;
 }
 
 /** A local-only check of the exact observed profile/program and dated fact.

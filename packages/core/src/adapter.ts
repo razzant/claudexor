@@ -1,5 +1,5 @@
 import type { NativeHomeLifetime } from "./native-home-lifetime.js";
-import type { CredentialProfileProbeOptions } from "./credential-selection.js";
+import type { AdmittedLaunch, CredentialProfileProbeOptions } from "./credential-selection.js";
 import type {
   MovedSubscription,
   MoveLimit,
@@ -249,7 +249,7 @@ export interface HarnessAdapter {
 
   /** Run a task, streaming normalized events. */
   run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent>;
-  /** Opt-in invocation-only context for an adapter that owns a reversible move. */
+  /** Opt-in invocation-only context: the admitted source, and custody of a reversible move. */
   runWithContext?(spec: HarnessRunSpec, context: HarnessRunContext): AsyncIterable<HarnessEvent>;
 
   /** Optional dedicated review path (defaults to run with intent=review). */
@@ -449,7 +449,7 @@ export interface LocatedNativeSession {
 export type ContinuityLocateResult = LocatedNativeSession | { found: false };
 
 /** Invocation-only facts supplied by the engine, never deserialized from a run spec. */
-export interface HarnessRunContext {
+export interface HarnessRunContext extends AdmittedLaunch {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
   /** Repeated consent on an accepted holder also needs each earlier writer's exit. */
@@ -517,7 +517,7 @@ export interface HarnessContinuityCapability {
    * Returns a diagnostic when native resume must give way to the thread packet. */
   resumeBlocked?(
     nativeSessionId: string,
-    scope?: { cwd: string; env: EnvMap },
+    scope?: { cwd: string; env: EnvMap; requireTranscript?: boolean },
   ): Promise<string | null>;
   acceptedSubscription?(nativeSessionId: string): MovedSubscription | null;
   settledMove?(ref: {

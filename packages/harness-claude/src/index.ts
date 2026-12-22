@@ -63,6 +63,7 @@ import { withClaudeApiFailureParser, withClaudeVendorFailure } from "./vendor-fa
 import { probeClaudeCredentialProfile, resolveClaudeProfileRoute } from "./profile.js";
 export { canonicalProfileConfigDir } from "./profile.js";
 import {
+  claudeAuthRefusal,
   probeClaudeAuthStatus,
   redactClaudeDoctorDetail,
   staleClaudeAuthStatusEvent,
@@ -476,8 +477,12 @@ async function* runClaude(
     route = resolved.route;
     if (resolved.authStatusStale) staleAuthStatus = { ageMs: resolved.authStatusStaleAgeMs };
   } else {
+    // An engine launch names the source its admission chose: the lane's store and session are that
+    // credential's, so Auto may elect no other. A direct call names none and keeps Auto's order.
+    const admitted = context?.admittedAuthSource;
+    const admits = (source: typeof admitted) => admitted === undefined || admitted === source;
     const native: ClaudeAuthStatusProbe =
-      authPreference === "api_key"
+      authPreference === "api_key" || !admits("native_session")
         ? { loggedIn: false, authed: false, authMethod: null, probeError: null }
         : await runtime.probeAuthStatus(resolveClaudeBin(), {
             env: nativeEnv,
@@ -495,7 +500,8 @@ async function* runClaude(
         subscriptionSource = "native_session";
         return true;
       }
-      if (authPreference === "auto") oauthToken ??= runtime.claudeOAuthToken();
+      if (authPreference === "auto" && admits("oauth_token_env"))
+        oauthToken ??= runtime.claudeOAuthToken();
       if (authPreference === "auto" && oauthToken !== null) {
         subscriptionSource = "oauth_token_env";
         return true;
@@ -503,7 +509,7 @@ async function* runClaude(
       return false;
     };
     route = selectClaudeRunAuthRoute(authPreference, trySub, () => {
-      key ??= runtime.anthropicApiKey();
+      if (admits("api_key_env")) key ??= runtime.anthropicApiKey();
       return key !== null;
     });
 
@@ -532,16 +538,13 @@ async function* runClaude(
     }
 
     if (route === null) {
+      // No child was started, so none can hold the session this turn was to resume.
+      context?.movedResumeWriterGone?.();
       yield {
         type: "error",
         session_id: spec.session_id,
         ts: nowIso(),
-        error:
-          authPreference === "subscription"
-            ? "Claude subscription auth was explicitly requested but a verified claude.ai native session is not ready"
-            : authPreference === "api_key"
-              ? "Claude API-key auth was explicitly requested but no Anthropic API key route is ready"
-              : "no usable Claude auth: native/setup-token subscription routes and API-key fallback are unavailable",
+        ...claudeAuthRefusal(authPreference, admitted, native.probeError),
       };
       yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
       return;
@@ -614,9 +617,8 @@ async function* runClaude(
           effort.resolution.submitted,
           instructionsPath,
         ),
-        subscriptionSource === "oauth_token_env"
-          ? claudeOAuthConfigDir(env)
-          : (env.CLAUDE_CONFIG_DIR ?? undefined),
+        // The store this child runs with, paid route included; it grants no move into it.
+        claudeOAuthConfigDir(env),
       ),
       spec,
       env,

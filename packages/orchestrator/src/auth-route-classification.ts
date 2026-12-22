@@ -1,11 +1,13 @@
 import type { RouteAuthEvidence } from "@claudexor/budget";
-import type { DiagnosticGeneration } from "@claudexor/core";
+import type { DiagnosticGeneration, HarnessAdapter, HarnessRunContext } from "@claudexor/core";
 import type {
   AuthPreference,
+  AuthSourceKind,
   AuthSourceReadiness,
   AuthVerification,
   CredentialProfile,
   CredentialProfileStatus,
+  HarnessEvent,
   HarnessRunSpec,
   ProcessingCostBasis,
 } from "@claudexor/schema";
@@ -51,6 +53,10 @@ export function profileBillingVerification(status: CredentialProfileStatus): Aut
     : "not_run";
 }
 
+/** A source the doctor found and did not see fail: the bar an adapter elects it by. */
+const usable = (source: AuthSourceReadiness): boolean =>
+  source.availability === "available" && source.verification !== "failed";
+
 /**
  * Typed auth-route evidence for one candidate (QA-034): the concrete
  * credential route the resolved auth mode maps to, plus the verification for
@@ -71,8 +77,6 @@ export function authRouteEvidenceFor(
   if (authMode === "unknown") return undefined;
   const route = authMode === "api_key" ? "managed_api_key" : "vendor_native";
   if (profileVerification !== null) return { route, verification: profileVerification };
-  const usable = (s: AuthSourceReadiness): boolean =>
-    s.availability === "available" && s.verification !== "failed";
   const source = sources.find(
     (s) =>
       usable(s) &&
@@ -122,6 +126,78 @@ export function pinnedNativeSpawn(
     !spec.credential_profile &&
     spec.auth_preference === "subscription"
   );
+}
+
+/**
+ * Marks a lane without a row that was admitted on the stored Claude setup token: the default
+ * login is elected first and was not usable. Both are the `vendor_native` route, but each keeps
+ * its sessions in a store of its own (`claudeResumeScope`).
+ */
+export function setupTokenAdmission(
+  profile: CredentialProfile | null,
+  route: "vendor_native" | "managed_api_key" | null,
+  sources: readonly AuthSourceReadiness[],
+): { setupToken?: true } {
+  const ready = (name: AuthSourceReadiness["source"]) =>
+    sources.some((s) => s.source === name && usable(s));
+  const onToken = ready("oauth_token_env") && !ready("native_session");
+  return profile === null && route === "vendor_native" && onToken ? { setupToken: true } : {};
+}
+
+/** What a lane's admission settled about the credential of a send without an account row. */
+type LaneAdmission =
+  | {
+      profile: CredentialProfile | null;
+      route?: "vendor_native" | "managed_api_key" | null;
+      setupToken?: true;
+    }
+  | undefined;
+
+/**
+ * The credential source admission chose for an Auto send without an account row. The send stays
+ * Auto, even on a model override (fallback or budget downgrade), but the lane's store and session
+ * belong to this source, so its launch may use no other. Undefined where nothing is left to elect
+ * (an explicit preference, a row) or admission proved no route. Read from the send itself: a hop
+ * that moved it onto a row leaves nothing stale.
+ */
+function admittedAuthSource(
+  admission: LaneAdmission,
+  send: Pick<HarnessRunSpec, "auth_preference" | "credential_profile">,
+): AuthSourceKind | undefined {
+  if (send.auth_preference !== "auto" || send.credential_profile) return undefined;
+  if (admission?.profile !== null) return undefined;
+  if (admission.route === "managed_api_key") return "api_key_env";
+  if (admission.setupToken) return "oauth_token_env";
+  return admission.route ? "native_session" : undefined;
+}
+
+/**
+ * Identify the store independently of the preference forwarded to the adapter: Auto uses the
+ * store of its admitted source.
+ */
+export type LaneStorePreference = AuthPreference | "oauth_token";
+export function laneStorePreference(
+  admission: LaneAdmission,
+  send: Pick<HarnessRunSpec, "auth_preference" | "credential_profile">,
+): LaneStorePreference {
+  const source = admittedAuthSource(admission, send);
+  if (source === "api_key_env") return "api_key";
+  if (source === "oauth_token_env") return "oauth_token";
+  return send.auth_preference;
+}
+
+/** Start one engine send, holding an adapter that elects its own credential to the admitted one. */
+export function launchAdmitted(
+  adapter: HarnessAdapter,
+  admission: LaneAdmission,
+  send: HarnessRunSpec,
+  context?: HarnessRunContext,
+): AsyncIterable<HarnessEvent> {
+  const source = admittedAuthSource(admission, send);
+  const launch = source ? { ...context, admittedAuthSource: source } : context;
+  return launch && adapter.runWithContext
+    ? adapter.runWithContext(send, launch)
+    : adapter.run(send);
 }
 
 /**

@@ -66,10 +66,9 @@ public struct ThreadSessionInfo: Codable, Sendable, Identifiable, Equatable {
     public let harnessId: String
     public let nativeSessionId: String?
     public let observedModel: String?
-    /// Credential profile the vendor session was created under (INV-135); resume
-    /// never crosses profiles, so the footer discloses which account owns each
-    /// resumable session (QA-065). nil = engine-default credentials. Optional so
-    /// an older daemon that omits the key decodes to nil.
+    /// Current holder of the native session (INV-135). A verified transfer
+    /// can change the holder; the footer shows that account (QA-065).
+    /// nil = no recorded profile ID, including older daemons omitting the key.
     public let profileId: String?
     public let state: String?
 }

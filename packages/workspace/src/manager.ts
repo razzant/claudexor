@@ -12,7 +12,7 @@ import { captureObjectFacts as objectFacts } from "./git-transient-capture.js";
 import { WorkspaceEnvelope as WorkspaceEnvelopeSchema } from "@claudexor/schema";
 import { WorkspaceError } from "@claudexor/core";
 import { newId, nowIso, projectRuntimeDir, removeTree, withPoolWriteSlot } from "@claudexor/util";
-import { ensureLaneHomeEnv, type LaneHomeEnv } from "./lanes.js";
+import { ensureLaneHomeEnv, type LaneHomeEnv, type UnnamedCredential } from "./lanes.js";
 import { ensureHarnessHome, harnessHomeEnv } from "./harness-home.js";
 import { ArtifactOwnership } from "./artifact-ownership.js";
 import { captureDirectoryWorkspace, type CapturedWorkspaceFiles } from "./directory-workspace.js";
@@ -168,8 +168,13 @@ export class WorkspaceManager {
    * reachable for `codex exec resume` / `claude --resume`. Never disposed with
    * the run — the thread-purge / profile-deletion / retention owners remove it.
    */
-  laneHomeEnv(threadId: string, harnessId: string, profileId: string | null): LaneHomeEnv {
-    return ensureLaneHomeEnv(this.runtimeRoot, threadId, harnessId, profileId);
+  laneHomeEnv(
+    threadId: string,
+    harnessId: string,
+    profileId: string | null,
+    unnamed?: UnnamedCredential,
+  ): LaneHomeEnv {
+    return ensureLaneHomeEnv(this.runtimeRoot, threadId, harnessId, profileId, unnamed);
   }
 
   /** `owner`: the path (run directory) whose existence keeps the result's objects. */

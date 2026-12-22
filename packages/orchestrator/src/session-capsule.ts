@@ -21,6 +21,7 @@ import {
   type EnvMap,
   type HarnessContinuityCapability,
 } from "@claudexor/core";
+import type { LaneStorePreference } from "./auth-route-classification.js";
 
 export const SESSION_CAPSULE_FILE = "session-capsule.json";
 
@@ -72,7 +73,9 @@ export function startedCapsule(
  * spec env plus the registry locator of the profile that holds the session.
  * The engine names the row's `isolation_locator` under ONE neutral key; the
  * adapter maps it onto its vendor variable (INV-135, no vendor paths here).
- * A locator-less OAuth row needs its kind to resolve the actual scoped store.
+ * A locator-less secret-backed row needs its kind to avoid the native default;
+ * an account without a row gets it from the admitted token or key route. A login's
+ * kind is never named, because a named kind means a store scoped to the lane.
  */
 export function storeEnvFor(
   specEnv: Record<string, string> | undefined,
@@ -82,14 +85,15 @@ export function storeEnvFor(
     | null
     | undefined,
   heldFile?: string | null,
+  storePreference?: LaneStorePreference,
 ): EnvMap {
   const locator = profile?.isolation_locator ?? null;
+  const kind = profile ? profile.credential_kind : storePreference;
+  const secretBacked = kind === "oauth_token" || kind === "api_key";
   return {
     ...(specEnv ?? {}),
     ...(locator ? { [CONTINUITY_PROFILE_LOCATOR_ENV]: locator } : {}),
-    ...(!locator && profile?.credential_kind === "oauth_token"
-      ? { [CONTINUITY_PROFILE_KIND_ENV]: profile.credential_kind }
-      : {}),
+    ...(!locator && secretBacked ? { [CONTINUITY_PROFILE_KIND_ENV]: kind } : {}),
     ...(heldFile ? { [CONTINUITY_HELD_FILE_ENV]: heldFile } : {}),
   };
 }

@@ -8,13 +8,29 @@
  * native id alone or on a later start. Directory names and capsule mtimes
  * are not execution facts.
  */
-import { RunContinuityReceipt, type RunEvent } from "@claudexor/schema";
+import {
+  AuthSourceKind,
+  CredentialRoute,
+  RunContinuityReceipt,
+  type RunEvent,
+  type SessionCapsule,
+} from "@claudexor/schema";
+
+/** The credential a start itself recorded. An older Claude journal holds the route alone,
+ * whose `vendor_native` is the login or the setup token. */
+export interface RecordedCredential {
+  route?: CredentialRoute;
+  source?: AuthSourceKind;
+}
 
 export interface RecordedStart {
   index: number;
   attemptId: string;
   sessionId: string | null;
   nativeSessionId: string | null;
+  /** The registry row it recorded; null names no credential. */
+  profileId: string | null;
+  credential: RecordedCredential;
 }
 
 export interface RecordedReceipt {
@@ -146,11 +162,17 @@ export function addExecutionEvent(
   if (type !== "started") return;
   const nested = payload["payload"] as Record<string, unknown> | null | undefined;
   const native = nested?.["native_session_id"];
+  const profile = payload["credential_profile_id"];
   fold.starts.push({
     index,
     attemptId,
     sessionId,
     nativeSessionId: typeof native === "string" && native ? native : null,
+    profileId: typeof profile === "string" && profile ? profile : null,
+    credential: {
+      route: CredentialRoute.safeParse(payload["credential_route"]).data,
+      source: AuthSourceKind.safeParse(payload["credential_source"]).data,
+    },
   });
 }
 
@@ -239,4 +261,87 @@ export function recordedSessionMemory(
       )?.receipt;
   if (receipt) return receipt.carrier === "packet" ? "partial" : receipt.memory;
   return born && !continuesEarlierRun && born.attemptId === facts.attempts[0] ? "full" : "unknown";
+}
+
+/**
+ * The credential the held session was last accepted on: the newest accepted
+ * start of exactly this attempt, native session and holder row. Null when this
+ * run recorded no such start (a native first try stopped before its own), so
+ * only a run that did start the session answers for it.
+ */
+export function recordedCredential(
+  facts: RunExecutionFacts,
+  held: { attemptId: string; nativeSessionId: string; holderProfileId: string | null },
+): RecordedCredential | null {
+  const start = facts.accepted.findLast(
+    ({ attemptId, nativeSessionId, profileId }) =>
+      attemptId === held.attemptId &&
+      nativeSessionId === held.nativeSessionId &&
+      profileId === held.holderProfileId,
+  );
+  return start?.credential ?? null;
+}
+
+/**
+ * The run and attempt the held session was resumed from, when this attempt never started it: the
+ * exact `from` of its one first-try receipt. Every line and receipt must have been read, with no
+ * accepted start and only native tries on this holder that saw no handshake. Anything else (a
+ * missing, malformed, repeated or packet receipt) names no source.
+ */
+export function resumedFrom(
+  log: { events: readonly RunEvent[]; malformed: number },
+  facts: RunExecutionFacts,
+  held: { attemptId: string; holderProfileId: string | null },
+): RunContinuityReceipt["from"] | null {
+  const own = facts.receipts.filter(({ attemptId }) => attemptId === held.attemptId);
+  const first = own.filter(({ receipt }) => receipt.tryIndex === 0);
+  const unstarted =
+    log.malformed === 0 &&
+    log.events.filter(({ type }) => type === "run.continuity").length === facts.receipts.length &&
+    facts.accepted.every(({ attemptId }) => attemptId !== held.attemptId) &&
+    own.every(
+      ({ receipt, moveUnaccepted }) =>
+        !moveUnaccepted &&
+        receipt.attemptId === held.attemptId &&
+        receipt.carrier === "native" &&
+        receipt.identityCheck === "not_applicable" &&
+        receipt.from.profileId === held.holderProfileId &&
+        receipt.to.profileId === held.holderProfileId,
+    );
+  return unstarted && first.length === 1 ? first[0]!.receipt.from : null;
+}
+
+/** What one run of a `continueFrom` chain recorded about the session it holds. */
+interface ChainSession {
+  runId: string;
+  attemptId: string;
+  capsule: SessionCapsule | null;
+  credential: RecordedCredential | null;
+  resumedFrom: RunContinuityReceipt["from"] | null;
+}
+
+/**
+ * The credential the held session started on. `chain` is already read, newest first from the run
+ * that holds the session: its own start answers, else the start its exact links lead back to.
+ * Each link has to reach an older run whose selected attempt holds the same session, holder and
+ * file; a matching session id alone proves nothing.
+ */
+export function credentialInChain(chain: readonly ChainSession[]): RecordedCredential | null {
+  let at = chain[0];
+  if (!at) return null;
+  for (const older of chain.slice(1)) {
+    const { credential, resumedFrom: link, capsule } = at;
+    if (credential || !link || !capsule?.file) break;
+    if (older.runId !== link.runId) continue; // a refused run in between left no carrier
+    if (
+      older.attemptId !== link.attemptId ||
+      older.capsule?.harness !== capsule.harness ||
+      older.capsule?.nativeSessionId !== capsule.nativeSessionId ||
+      older.capsule?.holderProfileId !== capsule.holderProfileId ||
+      older.capsule?.file !== capsule.file
+    )
+      return null;
+    at = older;
+  }
+  return at.credential;
 }

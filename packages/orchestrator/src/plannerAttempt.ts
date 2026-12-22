@@ -311,13 +311,15 @@ export async function runPlannerAttempt(
     });
     if (!input.signal?.aborted) {
       const pacing = { waiting: false, version: 0 };
+      // A fresh launch too: a Stop can end it by signal, with no exit code. Only
+      // its recorded reap or observed exit then lets another account resume it.
       const context =
-        adapter.id === "claude" && spec.resume_session_id
+        adapter.id === "claude"
           ? claudeWriterHooks(
               (type, data, publish) => log.emit(type, data, publish),
               attemptId,
               spec.session_id,
-              spec.resume_session_id,
+              spec.resume_session_id ?? null,
               spec.credential_profile?.profile_id ?? null,
               bindWriterOpening(log, paths.eventsPath),
               pacing,

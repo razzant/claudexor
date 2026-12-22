@@ -82,9 +82,8 @@ export interface CredentialResolutionHost {
  * rotated row — the next turn then provisions a fresh lane for that row and
  * its `--resume` silently starts over. Only a spec that actually RUNS in a
  * lane home is re-keyed: an isolated envelope keeps its disposable scoped
- * home (sessions are never retained there), and an in-place agent turn keeps
- * the native environment (adapters derive per-row state homes from the
- * resolved profile itself).
+ * home. An ordinary in-place Agent keeps its native HOME; for a secret-backed
+ * Claude lane the resolver supplies only that account's config directory.
  */
 export function rotatedSpecInLaneHome(
   previous: HarnessRunSpec,

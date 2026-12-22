@@ -1985,8 +1985,8 @@ key; opencode, copilot, raw-api: secret-ref keys only). Adapters stamp
 `credential_profile_id` beside `credential_route` on stream events so quota and
 retry evidence stays profile-attributable; the run's `auth_route` receipt carries
 `profile_id`, projected by the Control API as `authRoute.profileId` without
-re-derivation. Vendor sessions record the profile they were created under (the
-attempt's `session-capsule.json`), one holder row at a time. History lookup uses
+re-derivation. A vendor session has one current holder row, recorded in the
+attempt's `session-capsule.json`; a verified transfer can change it. History lookup uses
 the full `(harness_id, profile_id)` identity for source, target and capsule
 relocation, and a disabled holder stays readable for transfer independently of
 dispatch admission. The engine boundary re-verifies every cached session against
@@ -3405,14 +3405,21 @@ replay the unchanged target and options after Git becomes available.
 
 Read-only turns provision a scoped harness HOME (and no new worktree) so native state —
 plan files, session rollouts, transcripts — never lands in the operator's real
-home. Claude and Codex transcripts are the exception by construction: their
-adapters point `CLAUDE_CONFIG_DIR` / `CODEX_HOME` at the resolved account's
-registry store (or the default native store), so those sessions live in the
-profile store and survive the home — which is what lets a later try of the
-same attempt resume them even from an isolated envelope. A one-shot ask/plan
+home. Codex and Claude config-directory logins keep transcripts in the
+resolved account's registry store (or the default native store), so those
+sessions survive the scoped home. Claude API keys and OAuth tokens instead
+use the supplied `CLAUDE_CONFIG_DIR`: its lifetime matters. A one-shot ask/plan
 gets a DISPOSABLE throwaway home deleted after the run. A read-only turn of a THREAD instead gets a DURABLE per-lane home under
 `projects/<project-sha256>/lanes/<threadId>/<harness>-<profileOrDefault>/home`
-(a lane = thread + harness + credential profile), a sibling of `workspaces/`
+(a lane = thread + harness + credential profile). Without a profile, Claude's
+API key and setup token use separate subdirectories, `claude.unnamed.key/home`
+and `claude.unnamed.token/home`, so retiring `claude-default` cannot delete
+those new sessions. Auto launches use the source selected at admission, including
+on model fallback. If the source becomes unavailable, the adapter refuses before
+launch rather than use another credential with that session. Preflight may leave
+an empty default directory. These directory names do not create account IDs.
+Older mixed directories stay in place; back up
+those lanes before removing a migrated login. `lanes/` is a sibling of `workspaces/`
 and outside every worktree (INV-063). The lane home persists across turns so
 the harness's recorded native session is reachable for Codex app-server
 `thread/resume` / `claude --resume` on the next lane turn (INV-034); it is
@@ -3422,11 +3429,14 @@ and only unlinks one in its place. The in-place candidate of a delegated thread'
 Agent included) runs in the same lane home, re-keyed to the account the
 attempt actually resolved, so Ask, Plan, and Agent turns of one lane share it;
 an in-run account hop moves the spec and the recorded home and account
-together, on success and failure paths alike. Best-of and other disposable
-candidates keep their per-attempt envelope homes. Which vendor state actually
-lives in that home is per route: Claude and Codex keep transcripts in the
-account store as above, while state a route writes under the generic `HOME`
-persists across the lane's turns.
+together, on success and failure paths alike. Ordinary in-place Agent turns keep
+the operator's HOME. For a Claude key or token, with or without a profile,
+they use the lane's `CLAUDE_CONFIG_DIR` so Ask and Plan can resume
+that session. Missing transcripts on those routes cause thread hydration instead
+of a dead `--resume`. Best-of and other disposable candidates keep their
+per-attempt envelope homes. Read-only Deep Scan scouts also use temporary homes
+and do not take a scoped key or token session from the lane. A missing profile
+ID by itself identifies neither the store nor the credential.
 
 Convergence modes also default to isolated envelopes. The CLI-only `--in-place`
 is reserved for explicit stateful external adapters, such as Terminal-Bench
@@ -3826,8 +3836,11 @@ profile, endpoint, cloud route or model override can stand in for that sign-in.
 The daemon's Claude quota refresher is a separate reader and still reads each
 config dir's OAuth token transiently (see Design constraints). Right before the
 launch `claude auth status` runs again with the same launcher, working directory
-and environment as inference. An observed program change invalidates that
-proof through the dispatch write. A logout or
+and environment as inference. `harness-claude/src/model-launch.ts` owns passive
+executable identity and raw inference capture. The adapter compares that identity
+across discovery, login and the dispatch write; a change invalidates the proof.
+Use an absolute path for overrides: a relative path may resolve differently in
+the daemon and the launch directory. A logout or
 a login other than claude.ai stops it as `auth_required`, an unreadable or only
 cached verdict as retryable `credential_probe_failed`, and an `apiProvider`
 other than `firstParty` as `credential_source_unconfirmed`, all before dispatch.
@@ -5035,9 +5048,11 @@ not retry automatically.
   row refer to it. Purge commits the `purged` state first, which takes the
   thread out of every listing, then deletes the thread's own directories: the
   isolated worktree, with any changes never applied to the project, and its
-  `claudexor/thread-*` branch, and every lane home (the per-thread HOME of its
-  Ask/Plan turns, of a delegated thread's turns, and its cached continuation
-  summaries). Git drops the worktree's registration and then the branch before
+  `claudexor/thread-*` branch, and every lane home. This includes Ask/Plan and
+  delegated thread homes, cached continuation summaries, and Claude config
+  directories in those lanes. This includes in-place Agent transcripts for
+  keys and tokens with or without a profile. Git drops the worktree's
+  registration and then the branch before
   the thread's directory goes, in the repository the worktree's own `.git`
   file names or, without that file, in the project folder's repository.
   Because Git deletes that file with the worktree and a project folder can be
@@ -5080,10 +5095,10 @@ not retry automatically.
   not erase the
   conversation: thread, turn, session and checkpoint rows and original prompt
   bodies stay in the engine store, run trees
-  follow the run retention below, native sessions that a route keeps outside
-  the lane home stay in the agent's own storage (Agent turns, and Codex
-  config-dir login profiles, Antigravity and Grok Build, which keep sessions
-  in the account's directory), and project files are untouched. (ACP's view of
+  follow the run retention below, and native sessions outside the lane home
+  stay in the agent's own storage. These include Claude and Codex config-dir
+  logins, Antigravity and Grok Build sessions in the account directory. Purge
+  leaves the project's files untouched. (ACP's view of
   trashed threads is in INTEGRATIONS.)
 - A turn refused before run start retains a sanitized `ThreadTurn.enqueue_error`
   (API `enqueueError`) with its message, machine code, retryability, failure
@@ -6333,9 +6348,12 @@ start; the removal of an in-place envelope's artifact directory on dispose
 (`persistCandidateOutputs`); a reviewer's `metadata.json` rewritten per usage event,
 whose totals change each time (labeled `file.write_text`); the run's directory
 stubs (`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty
-files (`createReviewerArtifactContext`, its writes labeled `file.write_text`); and
-the retention of a capture-refused source (`preserveCaptureSource`), whose callers
-are synchronous.
+files (`createReviewerArtifactContext`, its writes labeled `file.write_text`);
+and retention of a capture-refused source (`preserveCaptureSource`). Also, on
+any harness, `threadReversalCorrections` reads each briefed turn's whole event
+log even when `answer.md` supplies the text. Claude's writer proof separately
+reads the run's journals, continuation sources and prior thread turns. Repeated
+checks over growing histories can read a quadratic total number of bytes.
 
 **Trade-offs.** On a saturated disk a lane slows to the disk's pace instead of the
 whole daemon stopping. A process crash can lose progress lines that had not landed
@@ -9588,7 +9606,10 @@ source remains the capsule's holder until a matching init followed by positive
 progress (or a successful clean result) and exact staged-prefix growth. Later
 errors or stops do not undo verified progress. Reversal keeps A's independent
 backup through B's cleanup and gates each transcript discard on A's restored
-bytes. Unaccepted moves keep A's quota evidence and unique B bytes. Only a
+bytes. An interruption can leave a private restoration file without a recorded
+identity. Recovery preserves it and stages a new copy from the verified backup
+under a fresh name. Unaccepted moves keep A's quota evidence and unique B bytes.
+Only a
 definite target HTTP 429 before work can hop again: the before/after writable
 trees must match, and the restored transcript is rechecked after account
 readiness reads when acquiring the next move.
@@ -9610,8 +9631,9 @@ from the new SID without skipping any readable writer evidence.
 An accepted handover proves only its named launch. A later transfer verifies
 the accepted transcript prefix and rechecks the measured file at acquisition;
 later appends can carry forward. If proof is missing or the history has changed,
-Agent and Ask stop the in-run transfer with the holder preserved; a separate
-Continue across profiles uses a fresh session and an evidence packet. If the
+Agent and Ask stop the in-run transfer with the holder preserved. A separate
+Continue on another eligible profile checks again and, if verification still
+fails, uses a fresh session and an evidence packet. If the
 in-run transfer stopped on writer proof before moving any files, the holder's
 saved native session and limit remain available for Continue on that account.
 Eligible same-account retries still reopen the same SID. Local resume can choose the
@@ -9624,16 +9646,33 @@ unaccepted try travels as a reference for reconciliation, never as a resent
 live command. Claude never moves into a disposable envelope's store.
 Stop or restart never removes a copy while a writer may remain. The
 per-session record lets the original thread publish an accepted transfer again
-before selecting its next carrier. Unresolved custody uses a packet: on macOS
+before selecting its next carrier. This recovery cannot establish which model
+answered. The lane keeps its own observation only for the same native session;
+otherwise the model is unknown. Unresolved custody uses a packet: on macOS
 and Windows an empty process census after an interrupted launch cannot settle
 the move, so native recovery can remain unavailable indefinitely. Named private
-backups, stages and quarantine files can contain full conversation copies and
-sidecars; retained names are for recovery and their cleanup is not inferred
-from the run terminal.
+backups, restorations, stages and quarantine files can contain full conversations
+and sidecars. An interruption before journaling file identity can leave private
+`.claudexor-moved-` files not listed in any recovery note. Do not infer cleanup
+from a terminal result or remove files on a name match alone.
 The strict receipt is unchanged: `move_outcome`, recovery notes and
 `account_switch_consent` live on the surrounding `run.continuity` payload.
 Codex keeps eager source retirement after capsule write.
-When moving is unavailable, the carrier is `packet` (a fresh session whose
+Claude can resume within an API-key thread lane using its own scoped store.
+It does not transfer transcripts across profiles on a known API-key route,
+including an explicit key selection without a registry row. The default login
+cannot stand in for a holder whose recorded transcript is outside its store.
+For an unnamed Claude holder, Continue compares the accepted start's credential
+source at the selected attempt, session and profile with the new admission.
+Key and setup-token attempts can share a retained envelope, so a matching path
+alone cannot authorize a resume between them. A legacy paid route identifies a
+key; a legacy login needs a recorded path verified in the login store. Missing
+or inconsistent evidence takes the packet. If a native Continue stops before
+its own start, follow its recorded run and attempt back to the accepted start
+only while the harness, session, holder and file all match. An inherited key
+holder still reports that it cannot move across accounts.
+When the hop is allowed but the native carrier is unavailable, the carrier is
+`packet` (a fresh session whose
 prompt is the original prompt plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not
 aborted, not a typed refusal, not context exhaustion — no proof that a process
@@ -9733,7 +9772,9 @@ whose work is unfinished — non-success lifecycles and succeeded runs whose
 work state is `needs_input`/`incomplete` — carries `resumable` on its
 terminal event and in `final/resumable.yaml` (cause, `resetsAt`, window and
 evidence, the carriers still usable, the native session and the workspace),
-decided by the work outcome, never by the lifecycle word. Completed harness tries
+decided by the work outcome, never by the lifecycle word. A known Claude API-key
+holder does not offer `native_moved`. Where there is no profile row, the actual
+credential route on the session's start event supplies that fact. Completed harness tries
 also retain continuation facts when gates, review or arbitration leave acted work
 unfinished (`cause: other`). Cancellation includes these facts for Ask as well as
 Agent. An in-place or read-only execution root is `workspace: in_place`; an
@@ -10427,8 +10468,10 @@ check. `{localAppData}` reads `LOCALAPPDATA` under any capitalization, as
 Windows does.
 
 `claudexor harness install <id> --yes --json` installs a missing program at the
-vendor's current version. `harness update <id> --yes --json` runs the selected
-program's updater, or installs when missing. Without `--json`, text output
+current version of its supported line. `harness update <id> --yes --json` usually
+runs the selected program's updater, or installs when missing. OpenCode on
+POSIX uses its pinned 1.x installer for eligible native selections and managed
+npm conversions, as described under `nativeInstall` below. Without `--json`, text output
 lists the commands, vendor lines and limitations, then the problem or outcome.
 `--vendor-version <exact>` uses
 only an adapter-declared exact-version command. `harness inspect --latest --json`

@@ -102,6 +102,19 @@ function parity(id: string): void {
   expect(sql.revision(id)).toBe(heads.revision(id));
 }
 
+async function reopen(): Promise<void> {
+  const generation = sql.generation;
+  obligations.close();
+  await store.close();
+  store = await EngineStore.open({
+    daemonDir: join(root, "daemon"),
+    workerEntry: resolve(import.meta.dirname, "../../dist/store/flusher-worker.js"),
+    flusherHooks: { manualTick: true },
+  });
+  obligations = new Obligations(store);
+  sql = new SqlThreadStore(store, new BlobFiles(store), generation, obligations);
+}
+
 describe("SQL conversation parity with frozen 820e849cd", () => {
   it("preserves complete turns, initial ordinals, bind conflict and sanitized refusals", () => {
     const thread = both((s) =>
@@ -301,16 +314,7 @@ describe("SQL conversation parity with frozen 820e849cd", () => {
     const turn = both((s) => s.createTurn(thread.id, "retained prompt"));
     both((s) => s.recordSession(thread.id, "codex", "native"));
     both((s) => s.recordLaneCheckpoint(thread.id, "codex", null, turn.id));
-    const generation = sql.generation;
-    obligations.close();
-    await store.close();
-    store = await EngineStore.open({
-      daemonDir: join(root, "daemon"),
-      workerEntry: resolve(import.meta.dirname, "../../dist/store/flusher-worker.js"),
-      flusherHooks: { manualTick: true },
-    });
-    obligations = new Obligations(store);
-    sql = new SqlThreadStore(store, new BlobFiles(store), generation, obligations);
+    await reopen();
     parity(thread.id);
     expect(sql.findThreadCreation({ key: "thread", client: "test", request: {} })).toEqual(
       legacy.getThread(thread.id),
@@ -417,6 +421,20 @@ describe("SQL thread prompts are working content (INV-146)", () => {
     expect(sql.getTurn(turn.id)?.prompt).toBe(prompt);
     expect(sql.turnsFor(thread.id).map((row) => row.prompt)).toEqual([prompt]);
   });
+});
+
+// SQL only: the frozen reference still carries an observed model into a new session.
+it("keeps a lane's observed model across reopen only for the same native session", async () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  sql.recordSession(t.id, "claude", "kept", "observed-a", "a");
+  sql.recordSession(t.id, "claude", "replaced", "observed-b", "b");
+  sql.recordSession(t.id, "claude", "kept", null, "a");
+  sql.recordSession(t.id, "claude", "replacement", null, "b");
+  await reopen();
+  expect(sql.sessionsForThread(t.id)).toMatchObject([
+    { profile_id: "a", native_session_id: "kept", last_observed_model: "observed-a" },
+    { profile_id: "b", native_session_id: "replacement", last_observed_model: null },
+  ]);
 });
 
 it("atomically transfers a Claude native binding with its checkpoint and only stales the matching source", () => {

@@ -41,8 +41,11 @@ export function runFactsForReader<T extends RunFactHolder>(
   run: T,
   readsDeadline: boolean,
   routeReceipt = false,
-  failureCodes?: FailureCodesVersion,
+  failureCodes?: FailureCodesVersion | boolean,
 ): T {
+  // The original boolean opt-in knows vocabulary 1, not later additions.
+  const version =
+    typeof failureCodes === "boolean" ? (failureCodes ? "1" : undefined) : failureCodes;
   let readable = run;
   if (!routeReceipt && run.route) {
     const { requestedModel, observedModel, harnessId, verified } = run.route;
@@ -52,8 +55,8 @@ export function runFactsForReader<T extends RunFactHolder>(
     const { credentialReadiness: _enriched, attemptIsAuthor: _author, ...failure } = run.failure;
     readable = { ...readable, failure };
   }
-  if (failureCodes !== CONTROL_FAILURE_CODES_VERSION && readable.failure) {
-    const failure = releasedFailure(readable.failure, failureCodes);
+  if (version !== CONTROL_FAILURE_CODES_VERSION && readable.failure) {
+    const failure = releasedFailure(readable.failure, version);
     if (failure !== readable.failure) readable = { ...readable, failure };
   }
   if (readsDeadline) return readable;
@@ -96,14 +99,18 @@ export function threadHistoryForReader(
     routeReceipt,
     readsDeadline,
     readsClaudeReplies,
-    failureCodes,
+    failureCodes: version,
+    readsFailureCodes,
   }: {
     routeReceipt: boolean;
     readsDeadline?: boolean;
     readsClaudeReplies?: boolean;
     failureCodes?: FailureCodesVersion | undefined;
+    /** Legacy vocabulary-1 opt-in; an explicit failureCodes version takes precedence. */
+    readsFailureCodes?: boolean;
   },
 ): ThreadHistoryPage {
+  const failureCodes = version ?? readsFailureCodes;
   const project = <T extends RunFactHolder>(run: T, route: ControlRouteInfo | null): T =>
     runFactsForReader(
       run.route ? { ...run, route } : run,

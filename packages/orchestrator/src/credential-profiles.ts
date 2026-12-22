@@ -13,10 +13,9 @@ import {
   quotaSourceTraits,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
-import type { CredentialHonoredObservation, HarnessAdapter } from "@claudexor/core";
+import type { CredentialHonoredObservation, EnvMap, HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
-import { storeEnvFor } from "./session-capsule.js";
 import {
   applicableCredentialUnusable,
   composeCredentialProfileEvidence,
@@ -409,27 +408,37 @@ export function resumeSessionForProfile(
   return (cached.profileId ?? null) === (profile?.profile_id ?? null) ? cached.sessionId : null;
 }
 
+/** Where one send's child looks for its thread's session (`claudeResumeScope`). */
+export interface ResumeScope {
+  cwd: string;
+  /** Names the store to the adapter (`storeEnvFor`). */
+  env: EnvMap;
+  /** Different stores share the same thread binding when there is no account row. */
+  requireTranscript: boolean;
+}
+
 /** The cached binding is a candidate, not permission to open pending custody.
- * Deciding before the thread packet is built keeps its prior turns available. */
+ * Deciding before the thread packet is built keeps its prior turns available.
+ * A null scope is a home that keeps no session (a Deep Scan scout on a token or
+ * key): it starts fresh, which is no custody problem to report. */
 export async function resumeReadySessionForProfile(
   cached: Parameters<typeof resumeSessionForProfile>[0],
   profile: CredentialProfile | null,
   adapter: HarnessAdapter | undefined,
   log: Pick<EventLog, "emit"> | undefined,
-  scope?: { cwd: string; env: Record<string, string> | null },
+  scope?: ResumeScope | null,
 ): Promise<string | null> {
   const id = resumeSessionForProfile(cached, profile);
   if (!id || !adapter?.continuity?.resumeBlocked) return id;
+  if (scope === null) return null;
   let invalidStore = false;
-  const reason = await adapter.continuity
-    .resumeBlocked(
-      id,
-      scope ? { cwd: scope.cwd, env: storeEnvFor(scope.env ?? undefined, profile) } : undefined,
-    )
-    .catch((error: unknown) => {
-      invalidStore = true;
-      return error instanceof Error ? error.message : String(error);
-    });
+  let reason: string | null;
+  try {
+    reason = await adapter.continuity.resumeBlocked(id, scope);
+  } catch (error) {
+    invalidStore = true;
+    reason = error instanceof Error ? error.message : String(error);
+  }
   if (!reason) return id;
   if (log)
     emitMoveCustodyStatus((type, data) => log.emit(type, data), adapter.id, reason, {

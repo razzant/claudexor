@@ -89,6 +89,7 @@ async function planned(paths: ReturnType<typeof chain>) {
       prompt: "Continue",
       cwd: root,
       access: "readonly",
+      auth_preference: "subscription",
     }),
     continuation: {
       retain: true,
@@ -162,8 +163,26 @@ describe("the status projection and the planner name one continuation source", (
     expect(continuationSummary(record(paths.b)).resumable?.session?.nativeSessionId).toBe("sid-A");
   });
 
+  it("does not resume an ancestor's unnamed Claude session without a start or a file", async () => {
+    const paths = chain([event(1, "run.created", { prompt: "Investigate further" })]);
+    expect((await planned(paths)).resume_session_id).toBeNull();
+  });
+
   it("a head with no session and no recorded work still defers to its ancestor, as the planner does", async () => {
     const paths = chain([event(1, "run.created", { prompt: "Investigate further" })]);
+    // A's own accepted start identifies the same login source as the successor.
+    const start = event(1, "harness.event", {
+      attempt_id: "a01",
+      session_id: "process-A",
+      type: "started",
+      credential_route: "vendor_native",
+      credential_source: "native_session",
+      payload: { native_session_id: "sid-A" },
+    });
+    writeFileSync(
+      join(paths.a, "events.jsonl"),
+      JSON.stringify({ ...start, run_id: "A", task_id: "task-A" }) + "\n",
+    );
     const spec = await planned(paths);
     expect(spec.resume_session_id).toBe("sid-A");
     for (const projected of [

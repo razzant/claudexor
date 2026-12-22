@@ -4,6 +4,79 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.9.0** (candidate prepared 2026-12-22) — Stop writers; back up the full
+  data root, caches and external stores. No auto-backup. To roll back, set new
+  data aside and restore to original paths with the old engine. A Claude session
+  move gives another profile its history. Claude source defaults off: for
+  personal use, check Anthropic's terms,
+  use a managed claude.ai login, set `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on` on a
+  private daemon and restart.
+
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.9.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore)
+  also applies to macOS **Install**. Stop the daemon before copying data; keep
+  the newer state intact because the backup cannot contain later work. This
+  release keeps store schema 9; upgrading from 6.7.0 still crosses the 6.8.0
+  migration.
+
+  1. **Claude Code model source (`#859`):** A local client can use its own
+     history and tools with a managed claude.ai sign-in through Claudexor. The
+     opt-in applies to every authenticated client of that daemon, including
+     through tunnels. Keep the daemon and its token private and do not offer
+     access to others. Each model step starts the stock CLI once for inference;
+     the CLI can make extra requests inside that launch, which may consume
+     more quota. The client resends the conversation at each step. Billing
+     remains unknown; live subscription usage and cache hits have not been
+     measured. Inline images are supported; PDFs, other files and remote URLs
+     are refused.
+     Interrupted text that the CLI attempts to resume is returned as incomplete
+     without a message. Function calls use fixed-shape structured output;
+     strict function definitions are refused. See the
+     [opt-in, terms and supported inputs](https://github.com/razzant/claudexor/blob/v6.9.0/docs/INTEGRATIONS.md#claude-code-model-source).
+  2. **Claude session continuity (`#856`):** Recover interrupted transfers
+     between subscription profiles, keeping transcripts and sidecars while
+     custody is unresolved. If Claudexor cannot confirm that earlier writers
+     exited, Agent and Ask stop before moving files. The session stays with
+     its holder for a later native Continue. A separate Continue on another
+     eligible profile uses an evidence packet if verification still fails.
+     A recovered session may show its model as unknown. When supported by the
+     installed CLI, Claudexor passes account-switch consent by default on an
+     eligible engine-selected move. To omit the flag, set
+     `harnesses.claude.allow_account_switch: false`; this does not disable
+     moves. Keep accounts that must not share history out of the same rotation
+     set. Remove the setting before downgrading. See the
+     [custody and recovery rules](https://github.com/razzant/claudexor/blob/v6.9.0/docs/ARCHITECTURE.md#claude-moved-session-custody)
+     and [consent limits](https://github.com/razzant/claudexor/blob/v6.9.0/docs/INTEGRATIONS.md#harness-stream-reference).
+     **Claude API keys and OAuth tokens:** Ask, Plan and in-place
+     Agent turns now share a config directory for that thread and account.
+     Check any user settings and permissions you rely on in Agent mode:
+     the CLI now gets the lane's config directory instead of the operator's
+     usual one. Purging the thread removes transcripts in its lanes.
+     If the credential source chosen by Auto becomes unavailable before
+     launch, Claudexor refuses the launch instead of silently using another
+     source with that session. This also applies to model fallbacks.
+     New transcripts for an unnamed key and setup token live
+     separately from each other and the legacy login. If an older transcript is missing
+     there, the thread resumes from a packet. Back up pre-6.9 thread lanes
+     before removing a migrated default login: its old folder can also hold
+     transcripts written with an unnamed key or setup token. This change
+     leaves those older transcripts in place.
+  3. **OpenCode 1.x maintenance (`#858`):** Install, Update at the native
+     installer path and conversion from a Claudexor-managed npm copy on macOS
+     and Linux use the pinned 1.x installer. If the old installer left 2.x at
+     that native path, request an exact 1.x to replace it. Other copies in
+     `.opencode/bin` or `.local/bin` get no Update or exact version. If Update
+     is unavailable after an interrupted conversion, run
+     `claudexor harness install opencode --yes` to attempt recovery. OpenCode
+     2.x and unattended OpenCode installation on Windows remain unsupported.
+  4. **Browser MCP (`#857`):** Bundled Playwright MCP 0.0.88 checks the target
+     of an output symlink before saving even when the file does not yet exist.
+     Network history lists up to 1,000 requests per tab and up to 200 earlier
+     entries after navigation when requested.
+  5. **Test consolidation (`#851`):** Consolidated overlapping tests and kept
+     checks for observable outcomes such as CLI exit status, run receipts and
+     Windows worktree identity. The canary stories and product behavior are
+     unchanged by this PR.
+
 - **v6.8.0** (candidate prepared 2026-12-16) — **Codex Persistent, Cursor
   windows and OpenRouter media.** Codex credits are off by default.
 

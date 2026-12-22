@@ -1,5 +1,21 @@
 # @claudexor/review
 
+## 6.9.0
+
+### Patch Changes
+
+- Updated dependencies [3dcc31c]
+- Updated dependencies
+- Updated dependencies [905cdd8]
+- Updated dependencies [4b540c4]
+  - @claudexor/core@6.9.0
+  - @claudexor/schema@6.9.0
+  - @claudexor/workspace@6.9.0
+  - @claudexor/context@6.9.0
+  - @claudexor/budget@6.9.0
+  - @claudexor/config@6.9.0
+  - @claudexor/util@6.9.0
+
 ## 6.8.0
 
 ### Patch Changes

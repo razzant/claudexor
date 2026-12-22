@@ -28,6 +28,7 @@ import { RunOutcomeFacts } from "./decision.js";
 import { EffortHint, InputTokenUsage } from "./harness.js";
 import {
   ContinuityKind,
+  Session,
   ThreadFolderName,
   ThreadState,
   ThreadTurnKind,
@@ -1142,14 +1143,7 @@ export const ControlSession = z
       .nullable()
       .default(null)
       .describe("Model last observed on the session's stream."),
-    /** Credential profile the vendor session was created under (INV-135):
-     * resume never crosses profiles, so clients must be able to SEE the
-     * binding they are subject to (round-15 #3). */
-    profileId: Id.nullable()
-      .default(null)
-      .describe(
-        "Credential profile the vendor session was created under; resume never crosses profiles (null = engine-default credentials).",
-      ),
+    profileId: Session.shape.profile_id,
     state: z
       .enum(["live", "stale", "rebound"])
       .default("live")

@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { isAbsolute, resolve as resolvePath } from "node:path";
 import type {
   CaptureResult,
   CaptureTermination,
@@ -11,7 +10,6 @@ import {
   modelFailureErrors,
   observeHarnessProgram,
   onProgramObservationChange,
-  runCaptureRaw,
   SharedRead,
 } from "@claudexor/core";
 import type {
@@ -45,7 +43,12 @@ import {
 } from "./model-prompt.js";
 import { captureClaudeModelObservation } from "./model-probe.js";
 import { problem } from "./model-failure.js";
-import { rateLimitReceipts } from "./model-frames.js";
+import {
+  launcherIdentity,
+  launcherIn,
+  spawnClaude,
+  type ClaudeModelSpawnRequest,
+} from "./model-launch.js";
 import { claudeModelScratchRoot, openCallDir, releaseCallDir } from "./model-scratch.js";
 import { emptyResult, mapClaudeRun, type ClaudeModelSpawnResult } from "./model-stream.js";
 import { resolvedSelector } from "./model-verdict.js";
@@ -53,22 +56,8 @@ import { CLAUDE_PROGRAM } from "./program.js";
 
 export { claudeModelScratchRoot, reclaimClaudeModelScratch } from "./model-scratch.js";
 
-type Env = Record<string, string | null | undefined>;
-
 /** One model turn plus the StructuredOutput tool turn (live-verified 2.1.340). */
 const TOOL_REPLY_MAX_TURNS = "2";
-
-/** What one `claude -p` child needs; the seam tests replace. */
-interface ClaudeModelSpawnRequest {
-  bin: string;
-  args: string[];
-  cwd: string;
-  env: Env;
-  /** One stream-json user frame on stdin (never argv: Windows' 8,191-char
-   * command line and `.cmd` shim quoting cannot carry arbitrary text). */
-  input: string;
-  abortSignal: AbortSignal;
-}
 
 interface ClaudeModelAdapterDeps {
   spawn?: (request: ClaudeModelSpawnRequest) => Promise<ClaudeModelSpawnResult>;
@@ -88,36 +77,6 @@ interface ClaudeModelAdapterDeps {
   now?: () => number;
 }
 
-/** Default spawn: the shared byte-exact process owner, under its combined
- * buffer budget. An abort stops the whole tree; the capture says whether the
- * read reached EOF, what became of the child and when each rate-limit frame
- * arrived. */
-async function spawnClaude(request: ClaudeModelSpawnRequest): Promise<ClaudeModelSpawnResult> {
-  const receipts = rateLimitReceipts(Date.now);
-  const exit = await runCaptureRaw(request.bin, request.args, {
-    cwd: request.cwd,
-    env: request.env,
-    input: request.input,
-    abortSignal: request.abortSignal,
-    cancelSignal: "SIGTERM",
-    cancelKillDelayMs: 2000,
-    stdoutBytes: true,
-    onOutput: (stream, chunk) => {
-      if (stream === "stdout") receipts.write(chunk);
-    },
-  });
-  return {
-    code: exit.code,
-    signal: exit.signal,
-    stdout: exit.stdoutBytes ?? Buffer.alloc(0),
-    stderr: exit.stderr,
-    stdoutEnded: exit.stdoutEnded === true,
-    ...(exit.drain ? { drain: exit.drain } : {}),
-    ...(exit.termination ? { termination: exit.termination } : {}),
-    rateLimitReceivedAt: receipts.times,
-  };
-}
-
 /** Survivors a stop could not rule out, in the process owners' disclosure shape. */
 function terminationDisclosure(termination: CaptureTermination | undefined) {
   if (termination?.status !== "unconfirmed") return null;
@@ -134,12 +93,6 @@ function terminationDisclosure(termination: CaptureTermination | undefined) {
 function neverStarted(error: unknown): boolean {
   const syscall = (error as { syscall?: unknown } | null)?.syscall;
   return typeof syscall === "string" && syscall.startsWith("spawn");
-}
-
-/** The launcher as the child in `cwd` would find it: an explicitly relative
- * path resolves from there, as the spawn layer does; a bare name stays a PATH search. */
-function launcherIn(bin: string, cwd: string): string {
-  return isAbsolute(bin) || !/[\\/]/.test(bin) ? bin : resolvePath(cwd, bin);
 }
 
 /** The picker's selector resolutions as part of the catalog's identity: a
@@ -231,11 +184,14 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
   /** The read behind each object `catalog()` returned, with the revision it
    * began at: an operation compares the answer with the read it selected,
    * never with another operation's, and refuses one a program change outlived. */
-  const selected = new WeakMap<object, ClaudeCatalogRead & { revision: number }>();
-  const resolutionsFor = (context: ModelAdapterContext) => {
+  const selected = new WeakMap<
+    object,
+    ClaudeCatalogRead & { revision: number; identity: string | null }
+  >();
+  const resolutionsFor = (context: ModelAdapterContext, identity: string | null) => {
     const read = context.catalogRead ?? context.catalog;
     const known = read && selected.get(read);
-    if (known && known.revision !== revision)
+    if (known && (known.revision !== revision || known.identity !== identity))
       throw programChanged("after catalog discovery; nothing was sent");
     if (known?.catalog.credentialProfileId !== context.profile.profile_id) return undefined;
     // The host's validated copy, when given, is of that same read.
@@ -313,24 +269,29 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
     close: stopWatching,
     async catalog(context): Promise<ControlModelCatalogResponse> {
       const { profile, signal } = context;
-      const begun = revision;
       refuseUnadmitted(profile);
       // No dated reuse (INV-135): no owned file version proves a remembered
       // answer of this login current. Identical reads in flight (profile,
       // known credential generation, observed program) share one physical
       // read; each caller still selects on its own copy.
-      const program = await observeProgram(CLAUDE_PROGRAM, modelStepEnv(profile), resolveBin(), {
-        probe: false,
-      });
+      const env = modelStepEnv(profile);
+      const bin = resolveBin();
+      const identity = launcherIdentity(bin, env);
+      const program = await observeProgram(CLAUDE_PROGRAM, env, bin, { probe: false });
+      // The observer may itself report an already completed update. Its new
+      // epoch can start a fresh read; a change across that read cannot publish.
+      const begun = revision;
       const key =
         Number.isFinite(context.credentialGeneration) && program.program?.version
-          ? JSON.stringify(["claude", profile, context.credentialGeneration, program.key])
+          ? JSON.stringify(["claude", profile, context.credentialGeneration, program.key, identity])
           : null;
       const read = await reads.read(profile.profile_id, key, signal, (owned) =>
         readCatalog(profile, owned, program.program),
       );
+      if (begun !== revision || launcherIdentity(resolveBin(), env) !== identity)
+        throw programChanged("during catalog discovery");
       const catalog = structuredClone(read.catalog);
-      selected.set(catalog, { ...read, revision: begun });
+      selected.set(catalog, { ...read, revision: begun, identity });
       return catalog;
     },
     async invoke(
@@ -411,6 +372,14 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           );
         validateOptions(request.options);
         validateClaudeToolChoice(request);
+        // `--model` carries the id as given; Node refuses an argument with a NUL
+        // only at spawn, after the dispatch mark.
+        if (request.model.includes("\0"))
+          throw new ClaudeModelError(
+            "invalid_request",
+            "The Claude model id contains a NUL character, which a command line cannot carry.",
+            { parameter: "model" },
+          );
         // cacheKey is accepted and not applied: no Claude Code flag carries it,
         // and the prompt cache keys on the stable prompt prefix itself.
         // The installed binary's own ladder decides `--effort` (INV-105).
@@ -477,7 +446,9 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
         // The catalog read proved the login for selection, on the program then
         // installed (a change since voids it); the launch needs the vendor's verdict
         // again, just before it, with that launcher there. A change meanwhile voids it.
-        const resolutions = resolutionsFor(context);
+        const launchIdentity = launcherIdentity(bin, env);
+        const launchChanged = () => launcherIdentity(bin, env) !== launchIdentity;
+        const resolutions = resolutionsFor(context, launchIdentity);
         const proof = new AbortController();
         proofs.add(proof);
         try {
@@ -490,6 +461,8 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           );
           proof.signal.throwIfAborted();
           context.signal.throwIfAborted();
+          if (launchChanged())
+            throw programChanged("during the launch login check; nothing was sent");
           await context.onDispatch(route);
           dispatched = true;
         } finally {
@@ -521,6 +494,8 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           return notLaunched("Claude Code changed before launch; nothing was sent.");
         if (context.signal.aborted)
           return notLaunched("The operation ended before launch; nothing was sent.", false);
+        if (launchChanged())
+          return notLaunched("Claude Code changed before launch; nothing was sent.");
         let exit: ClaudeModelSpawnResult;
         try {
           exit = await spawn({ bin, args, cwd, env, input, abortSignal: context.signal });
