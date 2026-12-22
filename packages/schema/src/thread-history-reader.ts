@@ -23,8 +23,13 @@ const engineStop = (facts: RunOutcomeFacts): RunOutcomeFacts =>
 /** Keep category, message and next actions when dropping vocabulary the reader cannot decode. */
 function releasedFailure(failure: RunFailure, version?: FailureCodesVersion): RunFailure {
   const newCode = failure.code !== null && !knowsFailureCode(failure.code, version);
+  const refusal = failure.requestRefusal;
   const newRefusal =
-    failure.requestRefusal !== undefined && !knowsFailureCode(failure.requestRefusal.kind, version);
+    refusal !== undefined &&
+    (!knowsFailureCode(refusal.kind, version) ||
+      (refusal.kind === "delivery_unknown" &&
+        refusal.source !== "raw_api_post" &&
+        version !== CONTROL_FAILURE_CODES_VERSION));
   if (!newCode && !newRefusal) return failure;
   const { requestRefusal, ...readable } = failure;
   return {
@@ -96,11 +101,13 @@ export function threadHistoryForReader(
     routeReceipt,
     readsDeadline,
     readsClaudeReplies,
+    readsAttachments,
     failureCodes,
   }: {
     routeReceipt: boolean;
     readsDeadline?: boolean;
     readsClaudeReplies?: boolean;
+    readsAttachments?: boolean;
     failureCodes?: FailureCodesVersion | undefined;
   },
 ): ThreadHistoryPage {
@@ -130,15 +137,36 @@ export function threadHistoryForReader(
           },
         }
       : page.header,
-    turns: page.turns.map((turn) => {
+    turns: page.turns.map((row) => {
+      const turn =
+        !readsAttachments && row.attachments !== undefined ? withoutAttachments(row) : row;
       if (!turn.run) return turn;
-      const { claudeTurnReplies: _previews, ...released } = turn.run;
-      const route = readTurnRoute(turn.run.route, turn.run.mode);
-      return { ...turn, run: project(readsClaudeReplies ? turn.run : released, route) };
+      const { claudeTurnReplies, agyUnconfirmedAttachmentReadCount, ...released } = turn.run;
+      const route = readTurnRoute(released.route, released.mode);
+      return {
+        ...turn,
+        run: project(
+          {
+            ...released,
+            ...(readsClaudeReplies && claudeTurnReplies !== undefined ? { claudeTurnReplies } : {}),
+            ...(readsAttachments && agyUnconfirmedAttachmentReadCount !== undefined
+              ? { agyUnconfirmedAttachmentReadCount }
+              : {}),
+          },
+          route,
+        ),
+      };
     }),
   };
 }
 
 function withoutHeadRoute<T extends RunFactHolder>({ route: _route, ...run }: T) {
   return run;
+}
+
+function withoutAttachments({
+  attachments: _attachments,
+  ...turn
+}: ThreadHistoryPage["turns"][number]) {
+  return turn;
 }

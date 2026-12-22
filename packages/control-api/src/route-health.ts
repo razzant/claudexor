@@ -41,17 +41,20 @@ export function routeHealthForReader(
   failureCodes?: FailureCodesVersion,
 ): ControlRouteHealth {
   if (failureCodes === CONTROL_FAILURE_CODES_VERSION) return health;
-  const released = (group: ControlRouteHealthFailure) =>
-    group.code !== null && !knowsFailureCode(group.code, failureCodes)
-      ? { ...group, code: null }
-      : group;
-  return {
-    ...health,
-    routes: health.routes.map((route) => ({
+  const unreadable = (group: ControlRouteHealthFailure) =>
+    group.code !== null && !knowsFailureCode(group.code, failureCodes);
+  let routes: ControlRouteHealthRoute[] | undefined;
+  for (const [index, route] of health.routes.entries()) {
+    if (!route.topFailures.some(unreadable)) continue;
+    routes ??= [...health.routes];
+    routes[index] = {
       ...route,
-      topFailures: route.topFailures.map(released),
-    })),
-  };
+      topFailures: route.topFailures.map((group) =>
+        unreadable(group) ? { ...group, code: null } : group,
+      ),
+    };
+  }
+  return routes ? { ...health, routes } : health;
 }
 
 /** Records read per daemon page while scanning (the run list's own default page). */

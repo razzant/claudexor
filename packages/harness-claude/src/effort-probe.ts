@@ -3,8 +3,9 @@ import { CLAUDE_PROGRAM } from "./program.js";
 import {
   selectProgramLauncher,
   resolveSelectedProgramAsync,
-  composeBaseEnv,
+  composeSpawnEnv,
 } from "@claudexor/core";
+import { selectorFreeEnv } from "./native-home.js";
 /**
  * Effort discovery for the INSTALLED claude CLI.
  *
@@ -195,11 +196,15 @@ export async function detectClaudeVersion(
   abortSignal?: AbortSignal,
   patchPath?: string,
 ): Promise<string | null> {
-  const environment = composeBaseEnv("mirror_native");
-  if (patchPath !== undefined) environment.PATH = patchPath;
+  const environment = composeSpawnEnv("mirror_native", probeEnv(patchPath));
   return (await resolveSelectedProgramAsync(CLAUDE_PROGRAM, { environment, abortSignal }))
     .versionOutput;
 }
+
+/** The env patch of the `--help` and `--version` children: the run's PATH when it
+ * carries one, and no provider credential or selector (those questions need none). */
+const probeEnv = (patchPath?: string) =>
+  selectorFreeEnv(patchPath === undefined ? {} : { PATH: patchPath });
 
 /**
  * How many lines of a wrapped `--effort` block the parse will read. Generous
@@ -331,10 +336,7 @@ async function helpProbeIdentity(
     patchPath === undefined
       ? harnessBinaryIdentity(resolveClaudeBin())
       : harnessBinaryIdentityOnPath(resolveClaudeBin(), patchPath);
-  const program = await observeHarnessProgram(
-    CLAUDE_PROGRAM,
-    patchPath === undefined ? undefined : { PATH: patchPath },
-  );
+  const program = await observeHarnessProgram(CLAUDE_PROGRAM, probeEnv(patchPath));
   return {
     cacheable: program.selection?.path != null,
     key: JSON.stringify([
@@ -383,7 +385,7 @@ async function sharedHelpCapture(patchPath?: string): Promise<ClaudeHelpProbe> {
   const pending = sharedLaunch("claude-help-probe", async (): Promise<ClaudeHelpProbe> => {
     try {
       const result = await runCapture(spawn, ["--help"], {
-        ...(patchPath !== undefined ? { env: { PATH: patchPath } } : {}),
+        env: probeEnv(patchPath),
         timeoutMs: HELP_PROBE_TIMEOUT_MS,
         cancelSignal: "SIGTERM",
         cancelKillDelayMs: 0,

@@ -11,6 +11,43 @@ import Testing
         id: "a1", kind: "file", mime: "text/plain", name: "notes.txt", sizeBytes: 12
     )
 
+    @Test func aggregateClassAndTurnLimitsKeepTheirSeparateScopes() {
+        var pdf = HarnessAttachmentInput(kind: "file", mimeTypes: ["application/pdf"],
+                                         maxBytes: 16, maxCount: 4, transport: "base64_inline",
+                                         maxTotalBytes: 20, maxTurnBytes: 24)
+        var text = textInput
+        text.maxCount = 4
+        let first = ComposerAttachmentDescriptor(id: "f1", kind: "file", mime: "application/pdf",
+                                                name: "a.pdf", sizeBytes: 12)
+        var second = first
+        second.id = "f2"
+        second.sizeBytes = 8
+        var note = attachment
+        note.sizeBytes = 4
+        var lane = ComposerAttachmentLane(id: "limited", inputs: [pdf, text])
+        func result(_ files: [ComposerAttachmentDescriptor]) -> ComposerAttachmentLaneAdmission {
+            ComposerAttachmentAdmission.resolveLane(lane: lane, attachments: files)
+        }
+        #expect(result([first, second, note]).admitted) // equals both limits
+        second.sizeBytes += 1
+        #expect(result([first, second]).message == "limited limits matching attachments to 20 bytes combined.")
+        second.sizeBytes -= 1
+        note.sizeBytes += 1
+        #expect(result([note, first, second]).message == "limited limits all attachments on this turn to 24 bytes combined.")
+        #expect(result([attachment, note]).admitted) // PDF class not active
+        pdf.maxTurnBytes = nil
+        pdf.maxTotalBytes = nil
+        let legacy = ComposerAttachmentLane(id: "legacy", inputs: [pdf, text])
+        let auto = ComposerAttachmentAdmission.resolve(poolMode: .auto, attachments: [first, second, note],
+                                                        lanes: [lane, legacy])
+        #expect(auto.outcome == .degraded && auto.admittedLaneIDs == ["legacy"])
+        let explicit = ComposerAttachmentAdmission.resolve(poolMode: .explicit, attachments: [first, second, note],
+                                                            lanes: [lane, legacy])
+        #expect(explicit.outcome == .refused && explicit.rejected.map(\.reason) == [.maxAggregateBytesExceeded])
+        lane.inputs = [pdf, text]
+        #expect(result([first, second, note]).admitted) // old engine omits aggregate metadata
+    }
+
     @Test func explicitUnavailableLaneWithoutManifestTruthStaysInPoolAndFailsClosed() {
         let lanes = [
             ComposerAttachmentAdmission.projectLane(

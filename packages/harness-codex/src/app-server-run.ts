@@ -1,21 +1,14 @@
-import {
-  prepareNativeProgram,
-  spawnProcess,
-  type ChildStdin,
-  type SpawnOptions,
-} from "@claudexor/core";
+import { prepareNativeProgram, type ChildStdin } from "@claudexor/core";
 import { CODEX_PROGRAM } from "./program.js";
-import { verifyCodexAttachments } from "./attachments.js";
+import { CodexAudioRefusal, hasCodexAudio, verifyCodexAttachments } from "./attachments.js";
 import type { HarnessEvent } from "@claudexor/schema";
-import { measureWork, redactSecrets } from "@claudexor/util";
+import { redactSecrets } from "@claudexor/util";
 import {
   asObject,
-  CodexServerRequestRefusal,
   codexAppServerEvents,
   codexAppServerQuota,
   codexAppServerReply,
   createCodexSteer,
-  errorText,
   readCodexLifecycle,
   rpcProvenance,
   type CodexAppServerRunInput,
@@ -40,6 +33,7 @@ import { codexRootParseState, codexTurnSandboxPolicy } from "./app-server-sessio
 import {
   CodexRunCleanup,
   CodexSubagentThreads,
+  codexAudioDeliveryUnknown,
   codexCompletedEvent,
   codexFailedTerminal,
   codexHasCompletedAnswer,
@@ -49,6 +43,8 @@ import {
   ownsNotification,
 } from "./app-server-threads.js";
 import { CodexRpcRequests } from "./app-server-rpc.js";
+import { streamCodexAppServer } from "./app-server-process.js";
+import { CodexAudioDelivery } from "./app-server-audio.js";
 import { CodexCompactionObserver } from "./app-server-compaction.js";
 import { CodexReasoningModeRefusal, codexReasoningModeRefusalEvent } from "./reasoning-mode.js";
 import { codexResumeIdentityMismatch } from "./resume-identity.js";
@@ -59,8 +55,8 @@ export async function* runCodexAppServer(
 ): AsyncGenerator<HarnessEvent> {
   const program = await prepareNativeProgram(CODEX_PROGRAM, input.bin, input.spec, input.env, true);
   input = { ...input, bin: program.bin };
-  verifyCodexAttachments(input.spec.attachments);
-  const run = input.spawn ?? spawnProcess;
+  const audio = hasCodexAudio(input.spec.attachments);
+  if (!audio) verifyCodexAttachments(input.spec.attachments);
   const abort = new AbortController();
   const exact = !!input.spec.reasoning_mode;
   const sessionId = input.spec.session_id;
@@ -69,6 +65,7 @@ export async function* runCodexAppServer(
   );
   const quota = codexAppServerQuota(input);
   const notifications: JsonObject[] = [];
+  const media = new CodexAudioDelivery(audio);
   const notificationWaiter: { wake?: () => void } = {};
   let io: ChildStdin | null = null;
   let resolveSpawn!: () => void;
@@ -110,6 +107,8 @@ export async function* runCodexAppServer(
   let requiredMcpFailed = false;
   const cleanup = new CodexRunCleanup();
   let outputDrainTruncated = false;
+  const audioUncertain = () =>
+    media.uncertain(turnStartBoundary, notifications, nativeThreadId, outputDrainTruncated);
   let nativeSystemError = false;
   const requiredMcpStatuses = codexRequiredMcpStatuses(input.spec);
   const browserStartup = new CodexBrowserStartup(input.spec);
@@ -199,46 +198,30 @@ export async function* runCodexAppServer(
   };
   const process = (async (): Promise<void> => {
     try {
-      const options: SpawnOptions = {
-        stdoutFraming: "lf",
-        cwd: input.spec.cwd,
-        env: input.env,
-        inheritEnv: input.spec.env_inheritance,
-        keepStdinOpen: true,
-        abortSignal: abort.signal,
-        onTerminationUnconfirmed: cleanup.recordServerAfterReadFailure,
+      await streamCodexAppServer(input, abort.signal, onMessage, {
         onSpawn(childIo) {
           io = childIo;
-          void childIo.closed.then(() => closeOwners());
+          void childIo.closed.then(closeOwners);
           resolveSpawn();
         },
-      };
-      for await (const event of run(input.bin, [...input.args, "app-server", "--stdio"], options)) {
-        if (event.type === "stdout") {
-          try {
-            measureWork("run.stream", () => onMessage(JSON.parse(event.line)), "codex");
-          } catch (error) {
-            if (error instanceof CodexServerRequestRefusal) throw error;
-            throw new Error(`Invalid Codex app-server frame: ${errorText(error)}`);
-          }
-        } else if (event.type === "launch_advisory") {
-          launchAdvisory = event.detail;
-        } else if (event.type === "stderr") {
-          stderrRing.push(event.line);
-          if (stderrRing.length > 40) stderrRing.shift();
-        } else if (event.type === "termination_unconfirmed") {
+        onTerminationUnconfirmed: cleanup.recordServerAfterReadFailure,
+        launchAdvisory: (detail) => {
+          launchAdvisory = detail;
+        },
+        stderr: stderrRing,
+        termination(event) {
           cleanup.recordServer(event);
-          const settled = completedAnswer || firstTurnRefused;
-          if (!settled || cancellation.requested || !cleanup.proofLimited)
+          if (
+            !(completedAnswer || firstTurnRefused) ||
+            cancellation.requested ||
+            !cleanup.proofLimited
+          )
             throw new Error("Codex app-server process termination could not be confirmed");
-        } else if (event.type === "exit") {
-          outputDrainTruncated = event.drain === "truncated";
-          if (!abort.signal.aborted)
-            throw new Error(
-              `Codex app-server exited before the run completed (code ${event.code ?? "null"})`,
-            );
-        }
-      }
+        },
+        drainTruncated: (truncated) => {
+          outputDrainTruncated = truncated;
+        },
+      });
     } catch (error) {
       processFailure = error instanceof Error ? error : new Error(String(error));
       rpc.rejectAll(processFailure);
@@ -273,7 +256,8 @@ export async function* runCodexAppServer(
     }
     const sent = threadRequest ? contextWindow.requestSentHandler(params) : undefined;
     if (threadRequest) threadDispatched = true;
-    const reply = rpc.request(io!, method, params, taint, sent);
+    const onRefusal = method === "turn/start" && !handback ? media.observeStartRefusal : undefined;
+    const reply = rpc.request(io!, method, params, taint, sent, onRefusal);
     return handback ? reply.then(observeHandbackReply) : reply;
   };
   const observeHandbackReply = (result: JsonObject) =>
@@ -355,7 +339,7 @@ export async function* runCodexAppServer(
     else externalAbort.addEventListener("abort", onAbort, { once: true });
   }
   try {
-    const { threadResult, threadId } = await startCodexThread(
+    const { threadResult, threadId, originalImageDetail } = await startCodexThread(
       input,
       request,
       notify,
@@ -394,6 +378,7 @@ export async function* runCodexAppServer(
       request,
       firstSendBoundary: () => turnStartBoundary ?? 0,
       admittedStart: (frame) => compaction.acceptsBoundary(frame),
+      originalImageDetail,
       nextNotification,
       preTurnReadError: rpc.optionalThreadReadError,
     });
@@ -489,9 +474,12 @@ export async function* runCodexAppServer(
           cancelled: () => cancellation.requested,
           cancel,
         };
-        if (handback && (yield* autoReview.handback(handbackInput))) {
-          pendingTerminal = undefined;
-          break;
+        if (handback) {
+          media.settled ||= codexHasCompletedAnswer(status, current, terminal.events);
+          if (yield* autoReview.handback(handbackInput)) {
+            pendingTerminal = undefined;
+            break;
+          }
         }
         harnessReportedError = terminal.reportedError ?? harnessReportedError;
         completedAnswer =
@@ -529,9 +517,16 @@ export async function* runCodexAppServer(
         const owns = settledTurn?.["status"] === "failed" && settledTurn["id"] === failedTurn;
         const same = failedTurn === observedTurn && current.threadSettled;
         const blocked = requiredMcpFailed || input.spec.extra["beforeAccountCreditSend"];
-        const retry = !exact && !compaction.handedBack && drained && owns && same && !blocked;
+        const retry =
+          !audio && !exact && !compaction.handedBack && drained && owns && same && !blocked;
+        media.settled ||= codexHasCompletedAnswer(settledTurn?.["status"], current, settled.events);
         if (!handback || settled !== terminal)
-          yield* codexSettledTerminal(settled.events, failure, retry);
+          yield* codexSettledTerminal(
+            settled.events,
+            failure,
+            retry,
+            audioUncertain() ? { sessionId, aborted } : undefined,
+          );
         const ids = compaction.identity(settledTurn, harnessReportedError, failedTurn, legacyTurn);
         const payload: JsonObject = { native_session_id: threadId, ...ids };
         if (subagents.count) payload["subagent_threads"] = subagents.count;
@@ -540,21 +535,24 @@ export async function* runCodexAppServer(
       }
     }
   } catch (error) {
-    firstTurnRefused = turnStartBoundary === undefined && error instanceof CodexDispatchRefusal;
     const modeRefusal = error instanceof CodexReasoningModeRefusal ? error : null;
+    firstTurnRefused =
+      turnStartBoundary === undefined &&
+      (!!modeRefusal ||
+        error instanceof CodexDispatchRefusal ||
+        error instanceof CodexAudioRefusal);
     const stopping = cancellation.requested ? cancel() : stopProcess();
     if (modeRefusal)
       yield program.event(
         codexReasoningModeRefusalEvent(sessionId, modeRefusal.receipt, modeRefusal.code),
       );
     await stopping;
-    if (cancellation.requested) await cancel();
+    const uncertain = audioUncertain();
     yield* drainLate();
-    if (firstTurnRefused && !cancellation.requested && !processFailure && cleanup.proofLimited) {
+    const proofLimited = firstTurnRefused && !processFailure && cleanup.proofLimited;
+    if (proofLimited && !cancellation.requested)
       yield program.event(cleanup.unsentDisclosure(sessionId));
-      if (!cancellation.requested && error instanceof CodexDispatchRefusal) throw error.cause;
-      await cancel();
-    }
+    if (cancellation.requested) await cancel();
     if (processFailure && cancellation.requested) cancellation.failure ??= processFailure;
     if (
       cancellation.requested &&
@@ -563,6 +561,7 @@ export async function* runCodexAppServer(
       !processFailure &&
       !cleanup.unconfirmed
     ) {
+      if (uncertain) yield program.event(codexAudioDeliveryUnknown(sessionId, "aborted"));
       yield completed(
         terminalPayload({ code: "user_cancelled", native_session_id: nativeThreadId }),
         true,
@@ -570,7 +569,7 @@ export async function* runCodexAppServer(
       return;
     }
     const aborted = cancellation.requested;
-    if (!aborted && !cleanup.unconfirmed && error instanceof CodexDispatchRefusal)
+    if (!aborted && (!cleanup.unconfirmed || proofLimited) && error instanceof CodexDispatchRefusal)
       throw error.cause;
     const refusal = aborted ? null : modeRefusal;
     const failure = refusal ?? processFailure ?? cancellation.failure ?? error;
@@ -584,6 +583,7 @@ export async function* runCodexAppServer(
       cleanup: cleanup.payload(),
       effort: refusal?.receipt,
       exact: (exact || compaction.handedBack) && !aborted && !!failedTurn,
+      audio: uncertain ? (aborted ? "stopped" : "unconfirmed") : undefined,
     });
     harnessReportedError ||= reportedError;
     yield program.event(event);

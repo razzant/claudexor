@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { ChildStdin, ChildStdinSend, InteractionChannel } from "@claudexor/core";
-import { readVerifiedAttachmentBytes } from "@claudexor/core";
 import type {
   HarnessEvent,
-  HarnessRunSpec,
   InteractionAnswerSet,
   InteractionQuestion,
   InteractionRequest,
 } from "@claudexor/schema";
+import type { ClaudeAttachmentBlock } from "./attachments.js";
 import { interactionAnswerContent, interactionAnswerSetViolation } from "@claudexor/schema";
 import { displayPreview, nowIso } from "@claudexor/util";
 import {
@@ -56,41 +55,6 @@ export function isResultFrame(obj: Json): boolean {
  * not `is_error` (a `prompt_too_long` error result is still labelled success). */
 export function isSuccessResultFrame(obj: Json): boolean {
   return isResultFrame(obj) && (!obj.subtype || obj.subtype === "success") && obj.is_error !== true;
-}
-
-/** A Claude stream-json image content block (base64 source). Claude carries
- *  images ONLY on the stdin stream-json transport — a one-shot `-p` argv run
- *  cannot, so a turn with attachments must use the interactive path. */
-export interface ClaudeImageBlock {
-  type: "image";
-  source: { type: "base64"; media_type: string; data: string };
-}
-export interface ClaudeTextBlock {
-  type: "text";
-  text: string;
-}
-export type ClaudeAttachmentBlock = ClaudeImageBlock | ClaudeTextBlock;
-
-/** Bind finalized bytes once, then build Claude stream-json content blocks. */
-export function claudeAttachmentBlocks(
-  attachments: HarnessRunSpec["attachments"] | undefined,
-): ClaudeAttachmentBlock[] {
-  return (attachments ?? []).map((attachment) => {
-    const bytes = readVerifiedAttachmentBytes(attachment);
-    return attachment.kind === "image"
-      ? {
-          type: "image" as const,
-          source: {
-            type: "base64" as const,
-            media_type: attachment.mime,
-            data: bytes.toString("base64"),
-          },
-        }
-      : {
-          type: "text" as const,
-          text: `Attached file ${attachment.name || attachment.resource_id} (${attachment.mime}, ${attachment.sha256}):\n${bytes.toString("utf8")}`,
-        };
-  });
 }
 
 /**

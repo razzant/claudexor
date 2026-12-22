@@ -18,11 +18,10 @@ import { trackRequest } from "./request-timing.js";
 import { runDetailReadOptions, serveRunDetail } from "./run-detail-route.js";
 import { handleDeferredMessageRoute } from "./deferred-message-routes.js";
 import {
-  forCredentialProfilesQuotaReader,
+  credentialProfilesReadView,
   handleAccountResourceRoute,
   type AccountCreditRouteServices,
   profileReasonsView,
-  wantsQuotaSources,
   type AccountRoutingEvidenceInclude,
   type ResourceRead,
 } from "./account-resource-routes.js";
@@ -117,11 +116,7 @@ import { runExecutionWorkspaceRoot } from "./run-execution-root.js";
 import { bearerCredential } from "./authorization.js";
 import { assertOnlyQueryParams, singleQuery } from "./query.js";
 import { serveHarnessModels, type HarnessModelsInput } from "./harness-models-route.js";
-import {
-  parseCredentialProfilesSnapshotQuery,
-  parseHarnessListQuery,
-  parseRunApplicabilityQuery,
-} from "./catalog-query.js";
+import { parseHarnessListQuery, parseRunApplicabilityQuery } from "./catalog-query.js";
 import { lruGet, lruSet, serveRunList } from "./run-list.js";
 import { type RunListFingerprint } from "./run-list-fingerprint.js";
 import {
@@ -131,14 +126,13 @@ import {
   thrownProblemCode,
 } from "./problem-response.js";
 import { handleSecurityRoute } from "./security-routes.js";
+import { attachmentInputSchemas } from "./attachment-input-projection.js";
 import {
   ControlAuthReadinessRefreshRequest,
   ControlAuthReadinessRefreshResponse,
   ControlProblem,
   ResourceAttachmentRef,
   ControlApplyRequest,
-  AgentCapabilityCatalog,
-  ControlHarnessListResponse,
   ControlSetupJob,
   ControlSetupJobCreateRequest,
   ControlSetupJobInputRequest,
@@ -174,11 +168,13 @@ import {
   ControlThreadTurnRequest,
   ControlThreadUpdateRequest,
   ControlThreadDetail,
+  CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_FAILURE_CODES_VERSION,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   DecisionRecord,
   needsDecision,
   needsOperatorAttention,
   CONTROL_CAPABILITIES_HEADER,
-  CONTROL_QUOTA_SOURCES_HEADER,
   type ControlCapability,
 } from "@claudexor/schema";
 import { resolveControlProtocol, type ControlServingMode } from "./control-protocol.js";
@@ -758,6 +754,11 @@ export class DaemonControlApiServer {
       return this.requestError(res, error);
     }
     if (protocol.kind === "response") {
+      // Advertise the latest response vocabulary without changing the strict
+      // handshake JSON. Sending this request value to an old server loses its
+      // understood failure codes, so the CLI learns it on this connection.
+      if (protocol.status === 200 && method === "POST" && requestPath === "/v2/handshake")
+        res.setHeader(CONTROL_FAILURE_CODES_HEADER, CONTROL_FAILURE_CODES_VERSION);
       return this.json(res, protocol.status, protocol.body, protocol.contentType);
     }
     const path = protocol.path;
@@ -1025,6 +1026,7 @@ export class DaemonControlApiServer {
 
     const threadDetailMatch = /^\/threads\/([^/]+)$/.exec(path);
     if (method === "GET" && threadDetailMatch) {
+      const includeAttachments = req.headers[CONTROL_THREAD_ATTACHMENTS_HEADER] === "1";
       const svc = this.opts.services?.threadDetail;
       if (!svc)
         return this.json(res, 501, { error: "threads are not supported by this engine build" });
@@ -1051,7 +1053,7 @@ export class DaemonControlApiServer {
           ControlThreadDetail.parse({
             thread: projectThread(detail.thread, headNeedsHuman),
             sessions: detail.sessions.map(projectSession),
-            turns: detail.turns.map((t) => projectTurn(t, cards)),
+            turns: detail.turns.map((t) => projectTurn(t, cards, includeAttachments)),
           }),
         );
       } catch (err) {
@@ -1392,18 +1394,19 @@ export class DaemonControlApiServer {
 
     if (method === "GET" && path === "/harnesses") {
       try {
-        return this.service(
-          res,
-          "harnesses",
-          parseHarnessListQuery(url),
-          ControlHarnessListResponse,
-        );
+        const query = parseHarnessListQuery(url);
+        return this.service(res, "harnesses", query, attachmentInputSchemas(req, res).status);
       } catch (err) {
         return this.requestError(res, err);
       }
     }
     if (method === "GET" && path === "/agent-capabilities")
-      return this.service(res, "agentCapabilities", undefined, AgentCapabilityCatalog);
+      return this.service(
+        res,
+        "agentCapabilities",
+        undefined,
+        attachmentInputSchemas(req, res).catalog,
+      );
     if (method === "GET" && path === "/run-applicability") {
       try {
         return this.service(
@@ -1619,12 +1622,8 @@ export class DaemonControlApiServer {
       return this.service(res, "accountPools", undefined, ControlAccountPoolsResponse);
     if (method === "GET" && path === "/credential-profiles") {
       try {
-        const query = parseCredentialProfilesSnapshotQuery(url);
-        const reasons = profileReasonsView(req, res, CONTROL_QUOTA_SOURCES_HEADER);
-        const optIn = wantsQuotaSources(req);
-        return this.service(res, "credentialProfiles", query.input, query.schema, (parsed) =>
-          reasons(forCredentialProfilesQuotaReader(parsed, optIn)),
-        );
+        const { input, schema, transform } = credentialProfilesReadView(req, res, url);
+        return this.service(res, "credentialProfiles", input, schema, transform);
       } catch (error) {
         return this.requestError(res, error);
       }

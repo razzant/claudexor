@@ -1,4 +1,4 @@
-import { basename, resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import {
   ControlUploadImport,
   type ControlUploadImportContent,
@@ -8,7 +8,7 @@ import {
 import { sensitiveResourcePolicy } from "@claudexor/util";
 import { CliError } from "./cli-error.js";
 import type { ControlApiAddress } from "./live.js";
-import { attachmentTypeFor, resolveLocalAttachment } from "./local-attachment.js";
+import { attachmentTypeFor } from "./local-attachment.js";
 import { openDocumentSource } from "./local-document-source.js";
 import { putDocumentSource, responseValue, uploadJson } from "./upload-http.js";
 
@@ -88,11 +88,11 @@ async function readContent(
   signal?: AbortSignal,
 ): Promise<ControlUploadImportContent> {
   try {
-    const { sizeBytes } = resolveLocalAttachment(path, false);
-    const source = await openDocumentSource(path, sizeBytes);
+    signal?.throwIfAborted();
+    const source = await openDocumentSource(path);
     try {
       for await (const _chunk of source.chunks()) signal?.throwIfAborted();
-      return { sizeBytes, sha256: source.expectedSha256! };
+      return { sizeBytes: source.sizeBytes, sha256: source.expectedSha256! };
     } finally {
       await source.close();
     }
@@ -153,12 +153,16 @@ export async function importLocalDocument(
     name: input.name ?? basename(path),
     source: path,
   };
-  const post = async (content?: ControlUploadImportContent, known?: ControlUploadImport) => {
+  const post = async (
+    content?: ControlUploadImportContent,
+    known?: ControlUploadImport,
+    binding: ControlUploadImportRequest = request,
+  ) => {
     try {
       const body = await uploadJson(addr, "/uploads/imports", {
         method: "POST",
         headers: { "content-type": "application/json", "Idempotency-Key": input.idempotencyKey },
-        body: JSON.stringify(content ? { ...request, content } : request),
+        body: JSON.stringify(content ? { ...binding, content } : binding),
         signal,
       });
       return responseValue(ControlUploadImport, body);
@@ -166,10 +170,29 @@ export async function importLocalDocument(
       throw callFailure(error, known);
     }
   };
-  let state = await post().catch((error: unknown) => {
-    if ((error as { code?: unknown }).code === "upload_import_not_found") return undefined;
-    throw error;
-  });
+  let state: ControlUploadImport | undefined;
+  let binding = request;
+  try {
+    state = await post();
+  } catch (error) {
+    if (!(error instanceof CliError)) throw error;
+    if (
+      error.code === "idempotency_conflict" &&
+      input.mime === undefined &&
+      extname(path).toLowerCase() === ".weba"
+    ) {
+      // Before .weba had its own type, omission bound this exact tuple to
+      // octet-stream. Probe only the existing key, never create on this path.
+      binding = { ...request, mime: "application/octet-stream" };
+      state = await post(undefined, undefined, binding).catch((legacyError: unknown) => {
+        if (legacyError instanceof CliError && legacyError.code === "upload_import_not_found")
+          throw error;
+        throw legacyError;
+      });
+    } else if (error.code !== "upload_import_not_found") {
+      throw error;
+    }
+  }
   if (state && state.state !== "open") return settled(state);
   const content = await readContent(path, state, signal);
   if (
@@ -184,7 +207,7 @@ export async function importLocalDocument(
   state ??= await post(content);
   if (state.state === "open") {
     await sendBytes(addr, state, path, signal);
-    state = await post(content, state);
+    state = await post(content, state, binding);
   }
   return settled(state);
 }

@@ -4,6 +4,8 @@ import {
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_FAILURE_CODES_VERSION,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
+  readFailureCodesVersion,
   PlanQuestionsArtifact,
   derivePlanReadiness,
   RunFailure,
@@ -103,7 +105,8 @@ export function varyRunFacts(res: ServerResponse, method: string, path: string):
       "Vary",
       `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}, ${CONTROL_FAILURE_CODES_HEADER}, ${ACCOUNT_CREDITS_HEADER}`,
     );
-  else if (/^\/threads\/[^/]+$/.test(path)) res.setHeader("Vary", CONTROL_CAPABILITIES_HEADER);
+  else if (/^\/threads\/[^/]+$/.test(path))
+    res.setHeader("Vary", `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_THREAD_ATTACHMENTS_HEADER}`);
 }
 
 export function readsRouteReceipt(req: IncomingMessage): boolean {
@@ -112,8 +115,7 @@ export function readsRouteReceipt(req: IncomingMessage): boolean {
 
 /** Omission and unfamiliar values retain the original failure vocabulary. */
 export function readsFailureCodes(req: IncomingMessage): FailureCodesVersion | undefined {
-  const version = req.headers[CONTROL_FAILURE_CODES_HEADER];
-  return version === "1" || version === CONTROL_FAILURE_CODES_VERSION ? version : undefined;
+  return readFailureCodesVersion(req.headers[CONTROL_FAILURE_CODES_HEADER]);
 }
 
 /** A run detail with its summary and children, as its reader reads them (`runFactsForReader`). */

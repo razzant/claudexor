@@ -31,10 +31,35 @@ export const Attachment = z
   .describe("Daemon-resolved immutable resource supplied to a harness adapter.");
 export type Attachment = z.infer<typeof Attachment>;
 
+export const CONTROL_THREAD_ATTACHMENTS_HEADER = "x-claudexor-thread-attachments";
+export const ControlThreadAttachments = z
+  .array(
+    z
+      .object({
+        kind: AttachmentKind,
+        mime: z.string().regex(/^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+(?![\s\S])/),
+        // One display name, never a path, control sequence or bidi override.
+        name: z
+          .string()
+          .regex(
+            /^(?!\.{1,2}$)[^\\/:\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]*(?![\s\S])/,
+          ),
+        sizeBytes: z.number().int().nonnegative().safe(),
+      })
+      .strict(),
+  )
+  .describe(
+    "Recorded attachments in request order; not proof of delivery or model access. A blank name is unavailable. Omitted without opt-in or when metadata is unavailable or does not fit.",
+  );
+export type ControlThreadAttachments = z.infer<typeof ControlThreadAttachments>;
+
 export const AttachmentTransport = z
   .enum(["file_path", "base64_stream", "base64_inline", "text_inline"])
   .describe("Native adapter transport used for one supported attachment class.");
 export type AttachmentTransport = z.infer<typeof AttachmentTransport>;
+
+/** Opt-in for richer attachment classes on status/catalog HTTP reads. */
+export const CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER = "x-claudexor-attachment-input-limits";
 
 /** Finite declaration: absent/unknown MIME is unsupported, never assumed. */
 export const AttachmentInputClass = z
@@ -44,10 +69,31 @@ export const AttachmentInputClass = z
     max_bytes: z.number().int().positive().finite(),
     max_count: z.number().int().positive().finite(),
     transport: AttachmentTransport,
+    max_total_bytes: z
+      .number()
+      .int()
+      .positive()
+      .safe()
+      .optional()
+      .describe("Combined bytes of attachments matching this kind and MIME class."),
+    max_turn_bytes: z
+      .number()
+      .int()
+      .positive()
+      .safe()
+      .optional()
+      .describe("Combined bytes of all attachments whenever this class is used in the turn."),
   })
   .strict()
   .describe("Finite MIME, size, count and transport limits declared by one adapter.");
 export type AttachmentInputClass = z.infer<typeof AttachmentInputClass>;
+
+/** Older clients validate the class strictly. Select the released keys, rather
+ * than spreading newer metadata into their responses. */
+export function releasedAttachmentInputClass(input: AttachmentInputClass): AttachmentInputClass {
+  const { kind, mime_types, max_bytes, max_count, transport } = input;
+  return { kind, mime_types, max_bytes, max_count, transport };
+}
 
 export const ControlUploadCreateRequest = z
   .object({

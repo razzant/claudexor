@@ -566,6 +566,8 @@ describe("image account resolution through the composed model service", () => {
         {
           imageGeneration: f.adapter.image!.capability,
           processingPreferences: ["standard", "fast", "ultrafast", "economy"],
+          // An adapter that declares no inline input lists none.
+          inputClasses: [],
         },
       ],
     });

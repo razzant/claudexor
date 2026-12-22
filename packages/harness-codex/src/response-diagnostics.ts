@@ -14,8 +14,11 @@ import { redactSecrets, sensitiveResourcePolicy } from "@claudexor/util";
 
 /** Codes the classifiers and consumers read, or the adapter's tests record;
  * `invalid_encrypted_content` is the vendor's own rejection of carried
- * reasoning (continuity.ts). */
+ * reasoning (continuity.ts), `audio_too_large` Responses' refusal of one
+ * recording or of a request's combined audio (openai/codex rust-v0.179.0,
+ * codex-rs/codex-api/src/error.rs). */
 const vendorCodes = new Set([
+  "audio_too_large",
   "context_length_exceeded",
   "cyber_policy",
   "insufficient_quota",
@@ -86,6 +89,7 @@ const parameters = new Set([
   "input[0].output[0].type",
   "input[0].output[0].text",
   "input[0].output[0].image_url",
+  "input[0].output[0].audio_url",
   "input[0].output[0].detail",
   "input[0].id",
   "input[0].encrypted_content",

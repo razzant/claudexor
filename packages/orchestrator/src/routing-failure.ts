@@ -179,5 +179,11 @@ export function familySelectionRefused(
 export function dispatchFallbackStopped(
   ...args: Parameters<typeof familySelectionRefused>
 ): boolean {
-  return args[0]?.code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE || familySelectionRefused(...args);
+  const code = args[0]?.code;
+  return (
+    code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE ||
+    code === "native_attachment_unavailable" ||
+    code === "delivery_unknown" ||
+    familySelectionRefused(...args)
+  );
 }

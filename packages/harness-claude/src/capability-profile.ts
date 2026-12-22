@@ -43,6 +43,15 @@ export const CLAUDE_KNOWN_MODELS: readonly string[] = [
  */
 export const CLAUDE_KNOWN_MODELS_VERIFIED_AGAINST: string = "2.1.261";
 
+export const CLAUDE_PDF_INPUT = {
+  kind: "file",
+  mime_types: ["application/pdf"],
+  max_bytes: 20 * 1024 * 1024,
+  max_count: 10,
+  max_turn_bytes: 20 * 1024 * 1024,
+  transport: "base64_stream",
+} as const;
+
 export const CLAUDE_CAPABILITY_PROFILE: HarnessCapabilityProfile =
   HarnessCapabilityProfileSchema.parse({
     auth: {
@@ -92,5 +101,6 @@ export const CLAUDE_CAPABILITY_PROFILE: HarnessCapabilityProfile =
         max_count: 10,
         transport: "text_inline",
       },
+      CLAUDE_PDF_INPUT,
     ],
   });

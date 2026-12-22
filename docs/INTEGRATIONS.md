@@ -28,33 +28,68 @@ Browser navigation or rendered app behavior.
 ## Caller-Owned Model Operations
 
 Callers that own their conversation and tools use the authenticated model
-operation API. Codex supplies raw-model inference. Other harnesses expose Agent
-capabilities. The catalog and generated schemas define upload purpose, account
-metadata, request and result shapes, status, cancellation and ACK. Discover
-`typedRefusals` on the create operation before requesting
-[typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals).
+operation API. Codex supplies raw-model inference. Claude Code is an optional
+second source that an operator turns on explicitly (see
+[Claude Code model source](#claude-code-model-source)); other harnesses expose
+Agent capabilities. The catalog and generated schemas define upload purpose,
+account metadata, request and result shapes, status, cancellation and ACK.
+Discover `typedRefusals` on the create operation before requesting
+[typed content refusals](MODEL_CAPABILITY_ROUTING.md#content-refusals). Only the
+caller executes proposed functions.
 
-For **Codex audio input**, check that `GET /v2/operations` lists the
-`includeAudioInput` query parameter on `GET /v2/model-sources`. Only then
-request that endpoint with `view=accounts` and `includeAudioInput=true`. Inspect
-`sources[].audioInput` on the `codex` row. Without this opt-in the source
-responses keep their previous shapes. A missing declaration means the caller
-cannot assume audio transport. A declaration says nothing about a particular
-model, subscription or account accepting the data.
+For **inline input such as audio**, check that `GET /v2/operations` lists the
+`includeInputClasses` query parameter on `GET /v2/model-sources`. Only then
+request `view=accounts&includeInputClasses=true` and read
+`sources[].inputClasses`; every source carries the list, empty when it declares
+none. Without this opt-in the source responses keep their previous shapes. Each
+class gives `mime_types`, `max_bytes` (decoded bytes per block), `max_count`
+(blocks in the whole request, history included), `transport` and the message
+`roles` that may carry it. It describes what the adapter verifies and forwards,
+not whether a model, subscription or account accepts the data.
 
-Send a user `content` part of the form
-`{"type":"input_audio","input_audio":{"format":"wav","data":"<base64>"}}`
-in the existing `ModelCallRequest` resource, alongside text and `image_url`
-parts in the desired order. Use standard padded base64 without a URL prefix.
-The Codex adapter declares `encoding: pcm_s16le`, `sampleRateHz: 16000`,
-`channels: 1`, `maxSeconds: 600` and `maxBlocks: 1`. Use a finalized RIFF/WAVE
-file with a 16-byte PCM `fmt ` chunk followed by a nonempty `data` chunk,
-accurate lengths and no extra chunks. The limit covers the entire request,
-including history. Assistant continuations cannot carry input audio. A caller
-supplying a new clip after tool results must omit
-earlier audio blocks from that request. Invalid input fails before inference
-dispatch. A provider refusal is returned without a text-only retry. The caller
-owns any frame selection or transcoding; this does not add video transport.
+Codex declares WAV, MP3, M4A, WebM audio and Ogg audio, up to 52,428,800 decoded
+bytes (50 MiB) per block and 128 blocks across the request, in `user` and `tool`
+messages. Send each clip as
+`{"type":"input_audio","input_audio":{"format":"wav","data":"<base64>"}}`, with
+`format` set to `wav`, `mp3`, `m4a`, `webm` or `ogg`, in the same resource as
+text and `image_url`. The parts keep their order, including in a tool call's
+`function_call_output`. Use standard padded base64, without a URL prefix or
+whitespace. WAV must be complete 16-bit integer PCM at its own rate and channel
+count: one `fmt ` chunk before a nonempty `data` chunk of whole frames; extra
+chunks and streamed writer's unknown sizes are accepted. WAV longer than 20
+minutes fails locally with the clip's duration. For the other formats the
+adapter checks the leading container signature and forwards the unchanged
+recording; the provider validates decodability and duration.
+Responses also limits the combined audio of a request by its own measure (the
+upstream Codex client budgets about 23 minutes in total). That refusal arrives
+as `invalid_request` with `vendorCode` `audio_too_large`; which history audio to
+drop is the caller's choice. Assistant messages and native replay cannot carry
+input audio. Invalid input fails before dispatch, naming the message and part
+but never the data. A provider refusal is returned without a text-only retry.
+The caller owns frame selection and transcoding; this does not add video
+transport.
+
+To refuse a request before generation unless the account declares its input,
+add `inputRequirements` to the `ModelCallRequest` resource. An engine listing
+`includeInputClasses` accepts the field; an older one rejects the resource as
+`model_request_invalid`. `modalities` names each required kind exactly as
+catalog `inputModalities` spell it (Codex catalogs use `text`, `image` and `audio`).
+With `account.mode: "pin"` also send `accountFingerprint`, as
+`GET /v2/model-sources/:id/models` returns it with `credentialProfileId` set to
+that profile; with Auto omit it. The engine then requires a live provider read of
+the selected account's catalog, never a remembered one, to list the requested
+model once and declare every named kind. Auto passes over accounts that cannot
+prove it in its usual order; Pin never moves. Nothing is sent on failure:
+`input_requirements_unmet` (not retryable) names the reason in its context's
+`inputRequirement` (`model_unlisted`, `model_ambiguous`,
+`modalities_unknown`, `modalities_missing` with `declaredModalities` and
+`missingModalities`, `catalog_unverified` or `account_unknown`), and when no
+Auto account proves it, `unmetAccounts` gives each account's reason.
+`auth_changed` means the pinned profile now answers for another account:
+discover its fingerprint again. Quota, sign-in and unreachable catalogs keep
+their own refusals, a requirement that breaks the pin and Auto rule fails
+creation as `model_request_invalid`, and a correlated retry must repeat it.
+Without the field a catalog miss stays advisory and no extra read is made.
 
 Keep the operation id to recover an unacknowledged reply within 30 days of
 readiness, or a settled receipt within 24 hours of acknowledgement or expiry.
@@ -98,9 +133,9 @@ generate and edit on one managed account, made before the SQL store; the
 
 Selected-account discovery can negotiate `includeAdmission=true` with an exact
 `requestedModel`. Its `admission` reports the source's inventory-absence policy
-after account admission: Codex permits an explicit model absent from a successful
-catalog. Keep unknown model metadata unknown, and keep acquisition failures
-distinct. The response adds declared client-version facts; without the opt-in,
+after account admission: Codex and Claude Code permit an explicit model absent
+from a successful catalog. Keep unknown model metadata unknown, and keep
+acquisition failures distinct. The response adds declared client-version facts; without the opt-in,
 the legacy envelope remains unchanged. This is permission to attempt, not evidence
 that a generation completed or that an older uncertain request can be replayed.
 For credit-aware catalog selection, negotiate the optional `creditClient`
@@ -205,6 +240,101 @@ For an unlisted raw model, ordinary explicit effort is forwarded exactly with
 adapter-sourced submission evidence and unconfirmed model support. Ultra cannot
 be mapped without a known generation ladder and returns an unsupported-option
 refusal; an account's unrelated model ladder is not a substitute.
+
+### Claude Code model source
+
+For your own local use, set `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on` in your daemon's
+environment and restart it. This enables `claude` for **all authenticated clients
+of that daemon**, including any connected through a tunnel. Keep the daemon and
+its token private. Without this opt-in `GET /v2/model-sources` omits `claude`
+and requests for it return `model_source_unavailable`.
+
+Check that your account and deployment are authorized before enabling this.
+Anthropic's
+[credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+distinguish individual use from routing requests for other users, and its
+[Agent SDK terms](https://code.claude.com/docs/en/agent-sdk/overview#get-started)
+require prior approval to offer claude.ai login or rate limits in another
+product. Claudexor provides no such approval. Do not offer access to others.
+
+The source admits only a managed claude.ai sign-in held by a Claudexor profile.
+Create it in a terminal with `claudexor auth login claude` for the default
+profile, or with `claudexor profiles add claude <profile-id>` followed by
+`claudexor profiles login claude <profile-id>` for another account. The CLI's
+ordinary home login and API-key or OAuth-token profiles are not eligible.
+Each step launches the user's unmodified `claude` once for inference, without
+its tools, settings sources or session persistence. Only that CLI may
+retry, continue an interrupted reply or correct structured output inside the
+launch ([INV-014](../CLAUDEXOR_BIBLE.md)); the
+[mechanism](ARCHITECTURE.md#caller-owned-model-operations) is in the
+architecture reference. For a caller this means:
+
+- Allow for startup latency. A healthy step can first run three `auth status`
+  checks (account admission, catalog and dispatch) and a prompt-free picker
+  read. Cold preparation may also query `--help` and `--version` with provider
+  keys and selectors removed. Only the inference launch receives the conversation.
+- Repeated requests can consume extra quota. `usage` gives the CLI's top-level
+  counters. They can omit auxiliary calls that contribute to `total_cost_usd`.
+  A helper in `modelUsage` does not identify the answering model. On a visible
+  repeat, `cost.provenance` describes the
+  reported responses, retries and continuations and, when known, the last
+  response's input. Billing stays `unknown`; `valuationUsd` is an estimate only
+  when every reported model gives a list-price basis, otherwise null.
+- A text reply that the CLI cut and then resumed returns `incomplete` with no
+  message, because the stream does not show whether the next response continued
+  or restarted it, and the quota may already be spent. Any other doubtful stream
+  is withheld the same way. Creating another operation to try again is your
+  decision.
+- Functions travel as text. A structured reply is accepted only from the CLI's
+  native structured-output carrier, which enforces one fixed top-level shape.
+  The engine also checks declared function names, object arguments and required
+  properties, so validate arguments against your own schema before executing a
+  call. A function with `strict: true` is refused as `unsupported_parameter`
+  while functions are offered (`toolChoice: "none"` omits them).
+- The raw source advertises a `user`/`tool` image class. Send base64 data URLs
+  (PNG, JPEG, GIF or WebP, at most 5 MiB each and 20 per request including
+  history, `detail` omitted or `auto`). PDFs, other files
+  and remote URLs are refused as `unsupported_input` before dispatch and never
+  stripped. `maxOutputTokens`, `temperature`, `serviceTier` and
+  `processingPreference` are refused as `unsupported_parameter`; `cacheKey` is
+  accepted and not applied (Codex submits it). `reasoningEffort` resolves against
+  the installed CLI's `--effort` list.
+- A historical `messages[].nativeContinuation`, such as a Codex turn's, is refused
+  as `invalid_continuation` before dispatch: this source cannot replay it, and
+  sending only the turn's text would change the input. Resend the turn without the
+  field for stateless replay. The request's own `nativeContinuation` is accepted
+  and ignored; the result carries null when the request carried the field.
+- The CLI places the prompt-cache breakpoints. On stock CLI 2.1.353 against a
+  loopback provider the two system-prompt breakpoints stayed stable across
+  launches and the history breakpoint moved as the conversation grew, so budget
+  for resending the whole history at every step. Real cache hits and
+  subscription usage have not been measured.
+- Three views list Claude models and answer different questions. A selected-account
+  read of the `claude` source catalog captures the CLI picker afresh (identical
+  reads in flight share one capture) and shows its live rows only, with
+  `provenance: "claude_cli_initialize"` and `observedAt` set to the capture's
+  start. The source's `view=accounts` instead shows each account's retained display
+  observation, failures included: the first read acquires it and later reads reuse
+  it with its original `observedAt` until an observed credential change, an
+  explicit Accounts refresh or a restart discards it. Check `observedAt`; only the
+  selected-account read is current, and it is the one a model operation selects
+  on. A row shows that the picker lists the model for that login, not
+  entitlement; context window, output limit and input modalities stay unknown, and
+  an explicit model the picker omits can still be attempted without
+  `inputRequirements`. The picker cannot prove that field: it is not a provider
+  catalog and has `accountFingerprint: null`. The Agent catalog
+  (`GET /v2/harnesses/:id/models`, id `claude`) adds frozen hint rows and caches
+  for an hour, and its account view keeps retained observations. Use the Agent
+  views to choose Agent models and the source views to decide what a model
+  operation can run.
+- A rejected window can return `subscription_window_exhausted`, with `resetsAt`
+  when reported and `quotaScope` for a model-specific window. An Opus window
+  also applies to `default` when the picker resolves it to Opus. A refusal of
+  the whole subscription, including an organization disabling access, applies
+  to every model on that login.
+- With `captureFailureEvidence`, a failed or incomplete step returns the
+  launch's stdout (stream-json frames, including a reply the engine withheld)
+  as private `failureEvidence`. Treat it as conversation data.
 
 ## Embedded Engine Runtime
 
@@ -407,19 +537,18 @@ never proves that no process ran. The run summary projects them as `routeControl
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
 The default wire shape remains readable by 6.2.0 clients.
-`X-Claudexor-Failure-Codes: 1` retains the earlier opt-in vocabulary
-(`delivery_unknown`, `provider_refused`, and `process_argument_too_large`).
-`X-Claudexor-Failure-Codes: 2` adds `claude_native_resume_journal_unavailable`.
-With version `1` or no header, this new failure keeps its category, message,
-and next actions, with `failure.code: null`. Likewise, `topFailures[].code`
-in route health is `null` for codes outside the reader's vocabulary. With no
-header, the three earlier opt-in codes also become `null` and their
-`failure.requestRefusal` values are omitted. Update the daemon alongside the CLI:
-an older daemon treats the CLI's version `2` header as absent and returns
-`code: null` for the three earlier opt-in codes. External MCP clients can request
-the enriched structured result with `includeRouteReceipt: true` on
-`claudexor_run_result`; the ordinary tools can display it as text. MCP keeps
-this legacy failure projection independently of the route opt-in.
+`X-Claudexor-Failure-Codes: 3` adds `native_attachment_unavailable` and the
+transport behind possible native-media delivery. Version `2` adds
+`claude_native_resume_journal_unavailable` to version `1` (`delivery_unknown`,
+`provider_refused`, and `process_argument_too_large`). Unreadable codes become
+`null`; unfamiliar refusal details are omitted, while category, message and
+next actions stay readable. This applies to run reads, history and route health.
+Current handshakes advertise the preferred version in the response header of the
+same name. The CLI uses it on that connection and otherwise keeps version `2`.
+The Mac app negotiates on connect, starting at `1` without that header.
+External clients can also discover the advertised versions in the operation
+catalog. MCP retains its earlier failure vocabulary even when its
+`claudexor_run_result` opts in to enriched route facts with `includeRouteReceipt`.
 
 `claudexor inspect <run_id> --json`
 projects the run artifacts: output-ready state, the task contract, the
@@ -1569,8 +1698,17 @@ that bytes no longer exist on disk. Oversized apply evidence sets
 recorded decision is disclosed in `unverifiedOperatorDecision` with
 `operatorDecisionCoverage: "unavailable"`; it never grants authority. Failure
 messages have an 8 KiB preview, honest `failureMessageInfo`, and their original
-`rawDetailRef`. Read errors still fail typed; unavailable facts never become a
-zero receipt count. These reads
+`rawDetailRef`. `X-Claudexor-Thread-Attachments: 1` on thread detail and history
+adds the saved attachment list (kind, MIME, display name and byte size). On the
+CLI use `thread history --include-attachments`. An empty list is known empty.
+An absent list means unrequested or unavailable, including omission to fit the
+row budget. Names unfit for display are blank. The projection reveals no
+storage paths, attachment bytes or claim of model delivery. With the same opt-in,
+history can also show `run.agyUnconfirmedAttachmentReadCount`: the largest number
+of offered files without observed read output in any one retained Antigravity
+status. macOS shows the warning on the turn. No warning means that no such
+positive count was observed in the available events. Read errors still
+fail typed; unavailable facts never become a zero receipt count. These reads
 never start a daemon or submit model work. The full cursor, revision and client
 reconciliation contract is in [Architecture](ARCHITECTURE.md#bounded-thread-history).
 
@@ -1584,25 +1722,49 @@ IDs returned by a keyed import or by finalize are accepted; local paths, base64
 and internal resolved Attachment objects are invalid run references. Omission
 keeps the existing run behavior. The ordinary daemon admission, model-purpose
 resource rejection, and selected lanes' finite
-MIME/size/count limits still apply. A ready resource is reusable by any later
-run, turn or task of the same store. Video, audio and PDF reach a model natively
-only through the `openrouter` lane (`--harness openrouter`, or OpenRouter alone in
-the app's pool). That lane reads no project files, so it answers an Ask without a
-project: in the app with no project selected, or `claudexor ask --no-project "What
-plays when the cut happens?" --harness openrouter --model google/<gemini-model>
---attach clip.mp4`; the same Ask with a project refuses before any request (#137). No
-other lane declares video or audio, so such a request is never rerouted to
-another payer. Codex also accepts a PDF, as a file its own tools read, so name
-`--harness openrouter` when the model itself must read the pages. An Ask is
+MIME/size/count limits still apply. A ready resource can be selected explicitly by
+any later run, turn or task of the same store. `GET /v2/agent-capabilities` names
+each lane's supported forms and bounds; a manifest is not a model or account
+entitlement. Send `X-Claudexor-Attachment-Input-Limits: 1` on that GET,
+`GET /v2/harnesses`, or `GET /v2/credential-profiles` with `snapshot=true`
+(including `view=resources`) for optional `max_total_bytes` (sum of the files
+matching the class) and `max_turn_bytes` (all attachments when the class applies).
+These responses vary on that header; absent or unrecognized values keep the
+released per-file and count bounds. The plain credential-profile listing has no
+harness manifests. The other Accounts opt-ins are independent. The daemon
+enforces the entire set before dispatch. Auto drops incompatible lanes; an
+explicit pool must admit every mandatory file on every selected lane.
+
+| Run route | Form sent to the harness |
+| --- | --- |
+| OpenRouter | Chat Completions video, audio, images and PDF; the PDF requests OpenRouter's `native` engine, not paid OCR. |
+| OpenAI's official Chat Completions endpoint | Inline WAV/MP3 and PDF on that wire; custom compatible servers do not inherit this capability. The combined PDF limit is 50 MB. |
+| Codex app-server | Native WAV, MP3, M4A, WebM audio and Ogg from stable 0.145.0, with proof from the selected thread's model catalog. Up to 20 clips and 20 MiB combined audio; WAV is PCM16, up to 20 minutes. Auto authentication does not fall back to API-key billing for audio. Select the key explicitly to use it. Images request original detail from 0.155.0. Legacy `exec` refuses audio. Codex document references give file access, not native PDF. |
+| Claude Code | Inline PDF documents and images in the same stream-JSON user prompt, with Claude Code 2.1.353 or newer for PDF. Up to 10 PDF files and 20 MiB total across attachments in a PDF turn. |
+| Antigravity CLI print | Gives the model paths to exact copies of PNG, MP4 and PDF for `read_file` on 1.6.1 or newer, with unchanged access rules. It records observed exact-path reads and reported outputs, not model ingestion. Standalone audio is not declared on this route. |
+
+The CLI keeps local and uploaded attachments in flag order. When a local path
+contains a comma, an existing regular file wins over splitting it into a list.
+The CLI and Mac app treat `.webm` as video. For a WebM audio recording use a
+copy named `voice.weba`, for example `--attach voice.weba`. An older keyed
+import with no explicit MIME keeps its original binding on replay.
+
+The HTTP/OpenRouter routes read no project files. For example choose OpenRouter
+alone with no project in the app, or run `claudexor ask --no-project "What plays
+when the cut happens?" --harness openrouter --model google/<gemini-model>
+--attach clip.mp4`; a project-aware Ask on that lane refuses before any request.
+Native attachments do not give the engine permission to change the payer. An Ask is
 one-shot; `--new-thread` starts a conversation with Ask as its default mode,
 keeping the scope and any explicit harness pool, primary and account. It prints
 the command to continue from any folder, carrying explicit per-turn harness,
 primary, profile and model choices. If the first turn is refused, reuse the
 reported thread ID instead of creating another thread. `--new-thread` cannot join a task group.
-A later turn of the same thread on this lane gets the earlier turns as a
-size-bounded text record before its question, never their files again. The
-request has 180 s from its POST to the whole answer, upload included. The media
-POST does not follow redirects or repeat a 421. If its delivery outcome is
+A later turn on the stateless HTTP route gets the earlier turns as a size-bounded
+text record before its question. A native resumed session may retain whatever
+the vendor carries; Claudexor never reattaches the file implicitly on a new turn.
+Supply the same resource explicitly to send it again. The HTTP request has 180 s
+from its POST to the whole answer, upload included. The media POST does not
+follow redirects or repeat a 421. If a media request's delivery outcome is
 unknown, Claudexor warns that it may have been billed and does not re-send it:
 HTTP readers may opt into the `delivery_unknown` code, while MCP keeps the
 warning and next actions in the released failure shape. Stop or a run deadline
@@ -1804,8 +1966,13 @@ claudexor upload-finalize "$UPLOAD_ID" --request-json '{"expectedSha256":"sha256
 ```
 
 Ordinary CLI `--attach`/`--image` retain their existing local-file convenience
-flow, including best-effort cancellation on failure. That uploader does not
-provide caller-owned recovery identities; `upload-import` followed by
+flow, including best-effort cancellation on failure. A trimmed argument that
+names an existing regular, non-symlink file takes precedence over splitting it
+at commas. For example, `--attach 'room,take/clip.mp4'` selects that file;
+if `a.mp4,b.mp4` is both a file and a list, repeat `--attach a.mp4 --attach b.mp4`
+to select the two separate files. Otherwise commas separate trimmed entries, and
+empty entries are rejected. The uploader does not provide caller-owned recovery
+identities; `upload-import` followed by
 `--attach-resource` is the recoverable CLI path.
 
 Codex accepts file references for plain text, Markdown, JSON, PDF and DOCX
@@ -3061,8 +3228,12 @@ thread id. `session/list`, `session/load`, `session/resume`, `session/close`,
 authority; no second in-memory session catalog exists. `session/list` omits
 trashed threads: a deleted conversation waiting for its purge is not a session. A prompt may pin its
 turn to one account with `_meta.claudexor.credentialProfileId`, the same strict
-pin MCP run tools accept. Images and embedded resources are uploaded/finalized
-into immutable daemon resource IDs before the turn enqueues. Blocked/failed
+pin MCP run tools accept. Images, audio and embedded resources are finalized as
+immutable daemon resource IDs before the turn enqueues. One turn preserves
+attachment order and labels their positions in the prompt; the selected lane
+owns whether and how the bytes reach its model. Resource links remain references.
+Bad base64 refuses before uploading, while a daemon format/admission refusal
+comes back with its code and next actions. Blocked/failed
 daemon outcomes return ACP `refusal` plus typed `_meta.claudexor`
 run/status/apply evidence rather than a false `end_turn`.
 Terminal turns also carry the exact validated RunFacts receipt at
@@ -4336,6 +4507,7 @@ subscription sessions are always preferred.
 | `CLAUDEXOR_CODEX_API_KEY` / `CLAUDEXOR_ANTHROPIC_API_KEY` / `CLAUDEXOR_CURSOR_API_KEY` | adapters | Claudexor-scoped API-key overrides (take precedence over provider env names). |
 | `CLAUDEXOR_CODEX_MODEL` | codex adapter | Default model override for the codex route. |
 | `CLAUDEXOR_CODEX_REQUEST_COMPRESSION` | codex model adapter | `off` (also `0`, `false`, `no`; any case) sends the caller-owned model request body as plain JSON; unset or any other value keeps it zstd-compressed (`Content-Encoding: zstd`). An operator's switch for a provider or an intermediary that stops accepting compressed requests. The daemon reads its own environment at each model call, so set it where the daemon is launched: it takes effect when the daemon is restarted with it. |
+| `CLAUDEXOR_CLAUDE_MODEL_SOURCE` | CLI model services | `on` (also `1`, `true`, `yes`; any case) adds Claude Code to the caller-owned model sources; unset or any other value keeps Codex as the only one. Read when the daemon composes its services, so set it where the daemon is launched and restart it. Behavior, limits and sign-in commands: [Claude Code model source](#claude-code-model-source). |
 | `CLAUDEXOR_CODEX_NATIVE_HOME` / `CLAUDEXOR_CLAUDE_NATIVE_DIR` | adapters | Explicit Claudexor-owned Codex profile or Claude native config directory overrides. |
 | `CLAUDEXOR_FAKE_NATIVE_STORE` | fake harness | Test fixture store where `fake-session` writes its own session files; absent means none are written. |
 | `CLAUDEXOR_PROFILE_LOCATOR` | engine → adapter `continuity` (internal, never a child env) | The registry `isolation_locator` of the credential profile whose store holds (or will hold) a native session, named by the engine on the EnvMap it hands to the adapter's `continuity.locate` / `continuity.move`; the adapter maps it onto its own vendor store variable. Users never set it. |

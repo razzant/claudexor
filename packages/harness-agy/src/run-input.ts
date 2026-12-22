@@ -1,6 +1,7 @@
 import { promptWithInstructions } from "@claudexor/core";
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
+import { offerAgyAttachments, type AgyOfferedAttachment } from "./attachments.js";
 import { agyInputDelivery } from "./input-file.js";
 import {
   agyReadsHeldBySettings,
@@ -38,6 +39,8 @@ export type AgyPreparedInput = {
   input: string;
   /** Stdin and workspace_write access note matched to whether `--settings` was actually written. */
   forLaunch: (settingsWritten: boolean) => { input: string; accessNote: HarnessEvent | null };
+  /** The attachment copies this run offers (attachments.ts); empty without attachments. */
+  attachments: AgyOfferedAttachment[];
 };
 
 /**
@@ -58,12 +61,13 @@ export type AgyPreparedInput = {
  * must be read as files is refused when no grant reaches the run or the
  * snapshot declares an ask or denial of every read (only the declarations
  * `agyReadsHeldBySettings` knows): a check of known declarations, not a
- * guarantee that agy will read every file.
+ * guarantee that agy will read every file. Attachments are offered on the same
+ * conditions as copies with an engine note (`offerAgyAttachments`), or refused.
  */
 export function* prepareAgyRunInput(
   spec: HarnessRunSpec,
   profileHome: string,
-  /** What the agy a workspace_write run launches supports (workspace-write-cli.ts). */
+  /** What the agy this run launches supports (workspace-write-cli.ts). */
   workspaceWriteCli: AgyWorkspaceWriteCli = agyWorkspaceWriteCliFacts(null),
 ): Generator<HarnessEvent, AgyPreparedInput | null> {
   const status = (text: string, payload: Record<string, unknown>): HarnessEvent => ({
@@ -163,10 +167,27 @@ export function* prepareAgyRunInput(
   const unreadable =
     agyReadsHeldBySettings(profile, spec.access === "full") ??
     (granted ? null : "the profile read grant is unavailable");
+  const offer = offerAgyAttachments({
+    attachments: spec.attachments ?? [],
+    dir: spec.input_file_dir,
+    installed: workspaceWriteCli.installed,
+    unreadable,
+    sessionId: spec.session_id,
+  });
+  if (offer.kind === "refused") {
+    yield offer.error;
+    yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+    return null;
+  }
+  // Inline beside the access note, also when the input itself goes to files.
+  const attachmentNotes = offer.kind === "offered" ? [offer.note] : [];
   const delivery = agyInputDelivery({
     prompt: spec.prompt,
     instructions: spec.instructions,
-    notes: sessionPolicy ? [AGY_READONLY_NOTE] : writeNote ? [writeNote] : [],
+    notes: [
+      ...(sessionPolicy ? [AGY_READONLY_NOTE] : writeNote ? [writeNote] : []),
+      ...attachmentNotes,
+    ],
     dir: spec.input_file_dir,
     // A grant does not make files readable where the snapshot itself declares
     // an ask or denial of every read; full access approves the asking itself.
@@ -177,6 +198,7 @@ export function* prepareAgyRunInput(
   if (delivery.kind === "refused")
     return yield* refuse(delivery.error, { code: "agy_input_file_delivery_unavailable" });
   if (delivery.kind === "files") yield delivery.status;
+  if (offer.kind === "offered") yield offer.status;
   const callerInstructions = spec.instructions?.trim() ?? "";
   const forLaunch = (
     settingsWritten: boolean,
@@ -191,22 +213,28 @@ export function* prepareAgyRunInput(
       return {
         input: promptWithInstructions({
           prompt: spec.prompt,
-          instructions: [callerInstructions, fallbackNote].filter(Boolean).join("\n\n"),
+          instructions: [callerInstructions, fallbackNote, ...attachmentNotes]
+            .filter(Boolean)
+            .join("\n\n"),
         }),
         accessNote: writeNoteEvent(fallbackNote),
       };
     }
-    const rebuilt = delivery.withNotes([fallbackNote]);
+    const rebuilt = delivery.withNotes([fallbackNote, ...attachmentNotes]);
     return rebuilt !== null
       ? { input: rebuilt, accessNote: writeNoteEvent(fallbackNote) }
       : { input: delivery.input, accessNote: writeNote ? writeNoteEvent(writeNote) : null };
   };
   return {
     settings: sessionPolicy ?? agyWorkspaceWriteSessionSettings(carried, terminalRequested),
-    settingsRequired: sessionPolicy !== null || (carried !== null && delivery.kind === "files"),
+    // Files the carried grant alone lets agy read need their session file.
+    settingsRequired:
+      sessionPolicy !== null ||
+      (carried !== null && (delivery.kind === "files" || offer.kind === "offered")),
     terminalRequested,
     policyRevision,
     input: delivery.input,
     forLaunch,
+    attachments: offer.kind === "offered" ? offer.offered : [],
   };
 }

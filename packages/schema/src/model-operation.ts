@@ -1,6 +1,8 @@
 import { HarnessProgramIdentity } from "./harness-program.js";
 import { EffortResolution } from "./effort.js";
 import { HarnessCapabilities } from "./harness.js";
+import { AttachmentInputClass } from "./attachment.js";
+import { AudioFormat } from "./audio-media.js";
 import { z } from "zod/v3";
 import { CostEvidence } from "./budget.js";
 import { CostKnowledge } from "./auth.js";
@@ -38,28 +40,21 @@ export const ImageGenerationCapability = z
   );
 export type ImageGenerationCapability = z.infer<typeof ImageGenerationCapability>;
 
-/** An optional user content block on the existing ModelCallRequest wire. */
+/** An optional user or tool content block on the existing ModelCallRequest wire;
+ * `format` names the recording's container (audio-media.ts). */
 export const ModelAudioInput = z
   .object({
     type: z.literal("input_audio"),
-    input_audio: z.object({ format: z.literal("wav"), data: z.string().min(1) }).strict(),
+    input_audio: z.object({ format: AudioFormat, data: z.string().min(1) }).strict(),
   })
   .strict();
 
-export const AudioInputCapability = z
-  .object({
-    format: ModelAudioInput.shape.input_audio.shape.format,
-    encoding: z.literal("pcm_s16le"),
-    sampleRateHz: z.number().int().positive(),
-    channels: z.number().int().positive(),
-    maxSeconds: z.number().int().positive(),
-    maxBlocks: z.number().int().positive(),
-  })
-  .strict()
-  .describe(
-    "User input_audio blocks with input_audio: { format, data } (canonical base64 WAV). Limits apply per model request. Transport only, not a model or account entitlement.",
-  );
-export type AudioInputCapability = z.infer<typeof AudioInputCapability>;
+export const ModelInputClass = AttachmentInputClass.extend({
+  roles: z.array(z.enum(["user", "tool"])).min(1),
+}).describe(
+  "Inline content a raw model adapter verifies and forwards: decoded bytes per block (max_bytes), blocks of the class in the whole request including history (max_count), and the message roles that may carry them. Transport only, not a model or account entitlement.",
+);
+export type ModelInputClass = z.infer<typeof ModelInputClass>;
 
 /** The query value that selects the image schema on the existing model-operation POST. */
 export const MODEL_OPERATION_IMAGE_KIND = "image" as const;
@@ -129,7 +124,7 @@ export const ModelMessage = z
   })
   .strict()
   .describe(
-    "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten.",
+    "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten. Claude refuses historical nativeContinuation as invalid_continuation. Codex requires matching source, account, profile and valid native state. For a different or undisclosed producing model it sends the turn's canonical content and tool calls instead, refusing if neither is available.",
   );
 export type ModelMessage = z.infer<typeof ModelMessage>;
 
@@ -171,15 +166,36 @@ export const ModelCallOptions = z
   })
   .strict()
   .describe(
-    "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference, while unsupported other explicit options refuse before inference.",
+    "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference. Another explicit option the selected source cannot honor refuses before inference, except cacheKey: Codex submits it as its session and prompt-cache key, while Claude Code accepts it and does not apply it.",
   );
 export type ModelCallOptions = z.infer<typeof ModelCallOptions>;
 
-export const ModelCallRequest = z
+export const ModelInputRequirements = z
+  .object({
+    modalities: z
+      .array(NonBlankString)
+      .min(1)
+      .describe(
+        "Input kinds the requested model must declare in the selected account's catalog, each compared verbatim with its inputModalities.",
+      ),
+    accountFingerprint: NonBlankString.optional().describe(
+      "Required with a pinned account and absent with Auto: the accountFingerprint the caller discovered for that profile. A different account answering for it fails auth_changed.",
+    ),
+  })
+  .strict()
+  .describe(
+    "Client-requested proof before generation: a provider_http catalog read for this operation on the account actually selected must list the requested model once and declare every modality. Otherwise input_requirements_unmet with nothing sent; Auto passes over such accounts in its usual order. Absent keeps catalog absence advisory.",
+  );
+export type ModelInputRequirements = z.infer<typeof ModelInputRequirements>;
+
+const FINGERPRINT_REQUIRED_MODE = "pin";
+
+const ModelCallRequestObject = z
   .object({
     source: Id,
     model: NonBlankString,
     account: ModelAccountChoice,
+    inputRequirements: ModelInputRequirements.optional(),
     retryOfOperationId: Id.optional().describe(
       "One host-owned capability retry of a failed auto operation with otherwise identical generation input. No engine re-dispatch; unavailable after daemon restart or four hours.",
     ),
@@ -195,14 +211,54 @@ export const ModelCallRequest = z
   })
   .strict()
   .describe(
-    "One model generation request, stored only in a model-purpose payload outside the command journal.",
+    "Request for one model generation, or for one Claude Code launch when the opt-in claude source serves it, stored only in a model-purpose payload outside the command journal.",
   );
+
+/** Every parse keeps the cross-field account rule. A refinement wraps the object, so
+ * its unchanged `shape` stays readable for TypeScript consumers of the earlier plain
+ * object schema (`ModelCallRequest.shape.model`); it validates nothing by itself. */
+export const ModelCallRequest = Object.assign(
+  ModelCallRequestObject.superRefine((request, ctx) => {
+    const fingerprint = request.inputRequirements?.accountFingerprint;
+    if (
+      request.inputRequirements &&
+      (request.account.mode === FINGERPRINT_REQUIRED_MODE) !== (fingerprint !== undefined)
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["inputRequirements", "accountFingerprint"],
+        message:
+          request.account.mode === FINGERPRINT_REQUIRED_MODE
+            ? "Required with a pinned account."
+            : "Absent with Auto: the selected account is not known in advance.",
+      });
+  }),
+  { shape: ModelCallRequestObject.shape },
+);
 export type ModelCallRequest = z.infer<typeof ModelCallRequest>;
+
+/** Draft-07 projection of the refinement, which Zod's JSON generator omits. */
+export const ModelCallRequestFingerprintCondition = {
+  if: {
+    required: ["inputRequirements"],
+    properties: {
+      account: { type: "object", properties: { mode: { const: FINGERPRINT_REQUIRED_MODE } } },
+    },
+  },
+  then: { properties: { inputRequirements: { type: "object", required: ["accountFingerprint"] } } },
+  else: {
+    properties: {
+      inputRequirements: { type: "object", not: { required: ["accountFingerprint"] } },
+    },
+  },
+} as const;
 
 export const ModelUsage = TokenUsage.extend({
   cache_write_tokens: z.number().int().nonnegative().nullable().default(null),
   reasoning_tokens: z.number().int().nonnegative().nullable().default(null),
-}).describe("Provider-reported counters for one generation; missing counters remain null.");
+}).describe(
+  "Provider-reported counters for one operation. Claude Code's top-level usage may span several requests and omit auxiliary work listed only in modelUsage. Missing counters remain null.",
+);
 export type ModelUsage = z.infer<typeof ModelUsage>;
 
 export const ModelCostEvidence = CostEvidence.extend({
@@ -309,7 +365,7 @@ export const ModelCatalogEntry = z
     inputModalities: z
       .array(z.string())
       .describe(
-        "Input kinds the provider declared, verbatim and open-vocabulary. Empty means unknown, never none: a missing, empty or partly invalid provider list is not a negative claim. Declared metadata only; it neither gates a request nor proves a model understood content.",
+        "Input kinds the provider declared, verbatim and open-vocabulary. A missing, empty or partly invalid list is unknown, not none. Used for admission only when the caller explicitly requires proof with inputRequirements. It does not prove the model understood content.",
       ),
     reasoningEfforts: z.array(z.string()),
     reasoningEffortPreferenceOrder: z
@@ -356,9 +412,12 @@ export const ControlModelSourcesAccountsResponse = z
       ControlModelSourcesResponse.shape.sources.element.extend({
         processingPreferences: z.array(ProcessingPreference),
         accountCatalog: z.literal(true),
-        audioInput: AudioInputCapability.optional().describe(
-          "Only with includeAudioInput=true and a source that declares audio input.",
-        ),
+        inputClasses: z
+          .array(ModelInputClass)
+          .optional()
+          .describe(
+            "Only with includeInputClasses=true, on every source: the inline input classes its raw model adapter declares, empty when it declares none.",
+          ),
         imageGeneration: ImageGenerationCapability.optional().describe(
           "Add-only: present when this source declares image generation/edit operations.",
         ),
@@ -395,18 +454,19 @@ export const ControlModelCatalogResponse = z
     ),
     /** The backend may vary discovery by this declared client version;
      * absence is not proof of a minimum-version or entitlement refusal.
-     * Null only for catalogs handed over by an older engine. */
+     * Null when the source declares none (a CLI-served source such as
+     * Claude Code) and for catalogs handed over by an older engine. */
     clientVersion: NonBlankString.nullable()
       .default(null)
       .describe(
-        "Client version the transport declared when it read this catalog; server discovery may vary with it. Null for catalogs from an older engine.",
+        "Client version the transport declared when it read this catalog; server discovery may vary with it. Null is valid when the source declares none, as for a CLI-served source such as Claude Code, and for catalogs from an older engine.",
       ),
     clientVersionSource: z
       .enum(["verified_transport", "installed_cli"])
       .nullable()
       .default(null)
       .describe(
-        "Where the declared client version came from: verified_transport (the version this Claudexor release verified its HTTP transport against) or installed_cli (a newer installed Codex CLI raised it). Null for catalogs from an older engine.",
+        "Where the declared client version came from: verified_transport (the version this Claudexor release verified its HTTP transport against) or installed_cli (a newer installed Codex CLI raised it). Null when no version was declared.",
       ),
     admission: z
       .object({

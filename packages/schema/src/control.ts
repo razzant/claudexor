@@ -33,7 +33,7 @@ import {
   ThreadTurnKind,
   WorkspaceMode,
 } from "./thread.js";
-import { ResourceAttachmentRef } from "./attachment.js";
+import { ControlThreadAttachments, ResourceAttachmentRef } from "./attachment.js";
 import { RequestRequirementResolution } from "./request-requirements.js";
 import { ProtectedPathApproval, TestCommandInvocation } from "./task.js";
 import { RunScope } from "./control-run-scope.js";
@@ -1241,7 +1241,7 @@ export const ControlThreadTurn = z
       ),
     kind: ThreadTurnKind.default("followup"),
     prompt: z.string().default("").describe("The user's message for this turn."),
-    /** Embedded run card (outcome/state) so the chat renders without N+1 fetches. */
+    attachments: ControlThreadAttachments.optional(),
     run: ControlTurnRunCard.nullable()
       .default(null)
       .describe("Embedded run card (outcome/state); null while no run is bound."),

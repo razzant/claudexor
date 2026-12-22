@@ -42,7 +42,9 @@ import { CLAUDE_PROGRAM } from "./program.js";
  * callers share one child, a caller's abort never reaches it, answers live for
  * an hour, failures for a minute, a binary that changes on disk is re-probed on
  * the next call without a daemon restart, and an observed credential change
- * drops every answer (`clearClaudeModelProbeCache`).
+ * drops every answer (`clearClaudeModelProbeCache`). A raw-model catalog never
+ * uses that cache or flight: it owns its capture
+ * (`captureClaudeModelObservation`).
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -51,7 +53,6 @@ import {
   composeBaseEnv,
   harnessBinaryIdentity,
   harnessBinaryIdentityOnPath,
-  providerScrubEnv,
   runCapture,
   type HarnessBinaryIdentity,
 } from "@claudexor/core";
@@ -62,6 +63,7 @@ import { CLAUDE_KNOWN_MODELS } from "./capability-profile.js";
 import { resolveClaudeBin } from "./effort-probe.js";
 import { claudeNativeEnv } from "./index.js";
 import { CLAUDE_INIT_REQUEST_ID } from "./interactive.js";
+import { selectorFreeEnv } from "./native-home.js";
 import { canonicalProfileConfigDir } from "./profile.js";
 
 type Env = Record<string, string | null | undefined>;
@@ -252,21 +254,12 @@ export function claudeModelProbeScope(spec?: HarnessModelSpec): ClaudeModelProbe
 }
 
 /**
- * Env keys whose value the picker echoes as a fabricated row (`ANTHROPIC_MODEL`)
- * or folds into `resolvedModel` (`ANTHROPIC_DEFAULT_<FAMILY>_MODEL`,
- * live-measured). Matched on the KEY NAME so any future family is covered.
- */
-function isModelOverrideEnvKey(key: string): boolean {
-  return key === "ANTHROPIC_MODEL" || /^ANTHROPIC_DEFAULT_[A-Z0-9_]*MODEL$/.test(key);
-}
-
-/**
  * The env PATCH the probe child spawns under (applied by `runCapture` over the
  * normalized host env; `null` deletes). Provider secrets are scrubbed on every
  * scope; the profile scope re-adds nothing (the keychain bridge IS the
  * credential transport), the credential scope re-adds exactly the profile's
  * own variable, and both credential-free scopes point HOME/config at the
- * scratch dir. Every model-override key present anywhere in the effective env
+ * scratch dir. Every provider selector present anywhere in the effective env
  * is deleted explicitly so the answer describes the binary, not this host.
  */
 export function claudeModelProbeEnv(
@@ -275,23 +268,21 @@ export function claudeModelProbeEnv(
   scratchDir: string,
   secret: string | null = null,
 ): Env {
-  const patch: Env =
+  const patch = selectorFreeEnv(
     scope.kind === "profile"
-      ? { ...claudeNativeEnv(base, scope.configDir) }
+      ? claudeNativeEnv(base, scope.configDir)
       : {
           ...(base ?? {}),
-          ...providerScrubEnv(),
           HOME: scratchDir,
           USERPROFILE: scratchDir,
           CLAUDE_CONFIG_DIR: scratchDir,
-          // A credential scope needs the bootstrap (its rows come from the
-          // account); the binary scope must not talk to anyone.
-          ...(scope.kind === "credential"
-            ? { [scope.envKey]: secret }
-            : { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }),
-        };
-  for (const key of [...Object.keys(composeBaseEnv("mirror_native")), ...Object.keys(patch)]) {
-    if (isModelOverrideEnvKey(key)) patch[key] = null;
+          ...(scope.kind === "credential" ? {} : { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }),
+        },
+  );
+  if (scope.kind === "credential") {
+    // Reinsert last, after all case variants have been removed on Windows.
+    delete patch[scope.envKey];
+    patch[scope.envKey] = secret;
   }
   return patch;
 }
@@ -332,13 +323,20 @@ export interface ClaudeModelProbeDeps {
   nowMs?: () => number;
 }
 
-interface CacheEntry {
+/** One answer and when the capture that produced it started: the physical
+ * observation a catalog may claim. Null when no capture answered (hint rows
+ * only). A cached or shared reuse keeps it, never advancing it. */
+export interface ClaudeModelObservation {
   rows: HarnessModel[];
+  observedAtMs: number | null;
+}
+
+interface CacheEntry extends ClaudeModelObservation {
   expiresAtMs: number;
 }
 let generation = 0;
 const cache = new Map<string, CacheEntry>();
-const pending = new Map<string, Promise<HarnessModel[]>>();
+const pending = new Map<string, Promise<ClaudeModelObservation>>();
 
 /** Drop every cached answer and forget in-flight probes. A login, logout or
  * credential change keeps a profile's scope key while changing its account,
@@ -394,6 +392,8 @@ async function captureOnce(
   identity: HarnessBinaryIdentity,
   capture: typeof runCapture,
   secret: string | null,
+  /** Only a capture with one owner may be stopped by that owner. */
+  abortSignal?: AbortSignal,
 ): Promise<ClaudeInitializeAnswer | null> {
   const root = join(nativeHarnessStateRoot(), "claude", "model-probe");
   ensureDir(root);
@@ -406,6 +406,7 @@ async function captureOnce(
       timeoutMs: CLAUDE_MODEL_PROBE_TIMEOUT_MS,
       cancelSignal: "SIGTERM",
       cancelKillDelayMs: 0,
+      ...(abortSignal ? { abortSignal } : {}),
     });
     // A killed or timed-out child may have flushed a complete-looking line
     // before the signal landed; those bytes are not a fresh vendor answer.
@@ -427,12 +428,44 @@ export async function probeClaudeModels(
   spec?: HarnessModelSpec,
   deps: ClaudeModelProbeDeps = {},
 ): Promise<HarnessModel[]> {
-  const fallback = (): HarnessModel[] => claudeModelRows(null);
+  return (await probeClaudeModelObservation(spec, deps)).rows;
+}
+
+/** `probeClaudeModels` with the start of the capture its rows came from. */
+export function probeClaudeModelObservation(
+  spec?: HarnessModelSpec,
+  deps: ClaudeModelProbeDeps = {},
+): Promise<ClaudeModelObservation> {
+  return observeModels(spec, deps, false);
+}
+
+/**
+ * One capture its caller owns: it reads and writes no cached answer, joins and
+ * offers no flight, and the caller's abort stops the child. The raw-model
+ * catalog reads only this way (INV-135): a cached or shared Agent answer is
+ * not admission-grade and is bound to no credential generation.
+ */
+export function captureClaudeModelObservation(
+  spec?: HarnessModelSpec,
+  deps: ClaudeModelProbeDeps = {},
+): Promise<ClaudeModelObservation> {
+  return observeModels(spec, deps, true);
+}
+
+async function observeModels(
+  spec: HarnessModelSpec | undefined,
+  deps: ClaudeModelProbeDeps,
+  owned: boolean,
+): Promise<ClaudeModelObservation> {
+  const fallback = (): ClaudeModelObservation => ({
+    rows: claudeModelRows(null),
+    observedAtMs: null,
+  });
   if (spec?.abortSignal?.aborted) return fallback();
   const startedGeneration = generation;
   const nowMs = deps.nowMs ?? Date.now;
   let key: string;
-  let flight: Promise<HarnessModel[]>;
+  let flight: Promise<ClaudeModelObservation>;
   try {
     const scope = claudeModelProbeScope(spec);
     // A credential profile whose secret is not stored cannot be probed as that
@@ -444,9 +477,27 @@ export async function probeClaudeModels(
     if (scope.kind === "credential" && !secret) return fallback();
     const identity = probeBinaryIdentity(spec?.env, deps);
     if (identity === null) return fallback();
+    const capture = deps.runCapture ?? runCapture;
+    if (owned) {
+      // Keyed by nothing, so it observes no program: its one picker child is
+      // the only child it starts (no `--version` child in an inherited env).
+      const started = nowMs();
+      const answer = await captureOnce(
+        scope,
+        spec?.env,
+        identity,
+        capture,
+        secret,
+        spec?.abortSignal,
+      ).catch((): ClaudeInitializeAnswer | null => null);
+      if (spec?.abortSignal?.aborted) return fallback();
+      return { rows: claudeModelRows(answer), observedAtMs: answer === null ? null : started };
+    }
+    // The `--version` child needs no credential: PATH and the config dir stay,
+    // every provider credential goes. The picker child below keeps its scope's own.
     const program = await observeHarnessProgram(
       CLAUDE_PROGRAM,
-      spec?.env,
+      selectorFreeEnv(spec?.env),
       identity.launcher ?? identity.path,
       { fresh: spec?.fresh },
     );
@@ -454,7 +505,8 @@ export async function probeClaudeModels(
     key = JSON.stringify([cacheKey(scope, identity), program.key]);
     if (!spec?.fresh) {
       const hit = cache.get(key);
-      if (hit && hit.expiresAtMs > nowMs()) return [...hit.rows];
+      if (hit && hit.expiresAtMs > nowMs())
+        return { rows: [...hit.rows], observedAtMs: hit.observedAtMs };
     }
     const inFlight = pending.get(key);
     if (inFlight !== undefined) return await awaitProbe(inFlight, spec?.abortSignal, fallback);
@@ -463,19 +515,22 @@ export async function probeClaudeModels(
     const started = nowMs();
     // Shared by every caller of this scope: no caller's run marker either.
     flight = sharedLaunch("claude-model-probe", () =>
-      captureOnce(scope, spec?.env, identity, deps.runCapture ?? runCapture, secret),
+      captureOnce(scope, spec?.env, identity, capture, secret),
     )
       .catch((): ClaudeInitializeAnswer | null => null)
       .then((answer) => {
-        const rows = claudeModelRows(answer);
+        const observation: ClaudeModelObservation = {
+          rows: claudeModelRows(answer),
+          observedAtMs: answer === null ? null : started,
+        };
         // A probe superseded by a cache clear is not stored: its scope may no
         // longer describe the store (login/logout changed it).
         if (pending.get(key) === flight) {
           const ttl =
             answer === null ? CLAUDE_MODEL_PROBE_FAILURE_TTL_MS : CLAUDE_MODEL_PROBE_TTL_MS;
-          store(key, { rows, expiresAtMs: started + ttl }, nowMs());
+          store(key, { ...observation, expiresAtMs: started + ttl }, nowMs());
         }
-        return rows;
+        return observation;
       })
       .finally(() => {
         if (pending.get(key) === flight) pending.delete(key);
@@ -490,22 +545,22 @@ export async function probeClaudeModels(
 /** Bound only the CALLER's wait: an aborted caller reads the hint rows while
  * the shared capture keeps running for everybody else. */
 function awaitProbe(
-  flight: Promise<HarnessModel[]>,
+  flight: Promise<ClaudeModelObservation>,
   signal: AbortSignal | undefined,
-  fallback: () => HarnessModel[],
-): Promise<HarnessModel[]> {
+  fallback: () => ClaudeModelObservation,
+): Promise<ClaudeModelObservation> {
   const settle = flight.then(
-    (rows) => [...rows],
+    (observation) => ({ ...observation, rows: [...observation.rows] }),
     () => fallback(),
   );
   if (!signal) return settle;
   if (signal.aborted) return Promise.resolve(fallback());
-  return new Promise<HarnessModel[]>((resolve) => {
+  return new Promise<ClaudeModelObservation>((resolve) => {
     const onAbort = (): void => resolve(fallback());
     signal.addEventListener("abort", onAbort, { once: true });
-    void settle.then((rows) => {
+    void settle.then((observation) => {
       signal.removeEventListener("abort", onAbort);
-      resolve(signal.aborted ? fallback() : rows);
+      resolve(signal.aborted ? fallback() : observation);
     });
   });
 }

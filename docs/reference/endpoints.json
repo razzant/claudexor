@@ -185,7 +185,19 @@
       "summary": "List the agent capability catalog this engine advertises.",
       "auth": "loopback_bearer",
       "request_schema": null,
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-attachment-input-limits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` for optional aggregate byte bounds on declared attachment input classes. Omission keeps the released class shape."
+        }
+      ],
       "response_schema": "AgentCapabilityCatalog",
       "error_schema": "ControlProblem"
     },
@@ -254,6 +266,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode."
+        },
+        {
+          "name": "x-claudexor-attachment-input-limits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` for optional aggregate byte bounds on declared attachment input classes. Omission keeps the released class shape."
         }
       ],
       "response_schema": "ControlCredentialProfilesQueryResponse",
@@ -335,10 +358,11 @@
           "repeatable": false,
           "enum": [
             "1",
-            "2"
+            "2",
+            "3"
           ],
           "schema_ref": null,
-          "description": "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`. `1` keeps the earlier opt-in vocabulary (`delivery_unknown`, `provider_refused` and `process_argument_too_large`). An unreadable `failure.code` or route `topFailures[].code` becomes `null`; unfamiliar `failure.requestRefusal` kinds are omitted. Other failure facts remain available."
+          "description": "Send `3` for native attachment refusal and the transport behind an attempted media delivery. `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available."
         }
       ],
       "response_schema": "ControlRouteHealth",
@@ -444,6 +468,17 @@
       "auth": "loopback_bearer",
       "request_schema": null,
       "parameters": [
+        {
+          "name": "x-claudexor-attachment-input-limits",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` for optional aggregate byte bounds on declared attachment input classes. Omission keeps the released class shape."
+        },
         {
           "name": "fresh",
           "in": "query",
@@ -710,7 +745,7 @@
       "path": "/v2/model-operations",
       "mutating": true,
       "applicability": "global",
-      "summary": "Accept one idempotent model generation without an agent run.",
+      "summary": "Accept one idempotent model generation or Claude Code launch without an agent run.",
       "auth": "loopback_bearer",
       "request_schema": "ControlModelOperationCreateRequest",
       "parameters": [
@@ -988,7 +1023,7 @@
           "description": "Opt in to account catalog and processing transport capabilities; omitted preserves the legacy source shape."
         },
         {
-          "name": "includeAudioInput",
+          "name": "includeInputClasses",
           "in": "query",
           "required": false,
           "repeatable": false,
@@ -997,7 +1032,7 @@
             "false"
           ],
           "schema_ref": null,
-          "description": "With view=accounts, include declared user audio input transport limits. Not model or account entitlement. Omitted or false preserves the existing source shape."
+          "description": "With view=accounts, include on every source the inline input classes (MIME, decoded bytes per block, blocks per request including history, roles) its raw model adapter verifies and forwards. Transport only, not model or account entitlement. Omitted or false preserves the existing source shape. An engine listing this parameter also accepts ModelCallRequest.inputRequirements, which must be proved on the selected account's fresh catalog before generation."
         }
       ],
       "response_schema": "ControlModelSourcesQueryResponse",
@@ -1561,10 +1596,11 @@
           "repeatable": false,
           "enum": [
             "1",
-            "2"
+            "2",
+            "3"
           ],
           "schema_ref": null,
-          "description": "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`. `1` keeps the earlier opt-in vocabulary (`delivery_unknown`, `provider_refused` and `process_argument_too_large`). An unreadable `failure.code` or route `topFailures[].code` becomes `null`; unfamiliar `failure.requestRefusal` kinds are omitted. Other failure facts remain available."
+          "description": "Send `3` for native attachment refusal and the transport behind an attempted media delivery. `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available."
         }
       ],
       "response_schema": "ControlRunListResponse",
@@ -1679,10 +1715,11 @@
           "repeatable": false,
           "enum": [
             "1",
-            "2"
+            "2",
+            "3"
           ],
           "schema_ref": null,
-          "description": "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`. `1` keeps the earlier opt-in vocabulary (`delivery_unknown`, `provider_refused` and `process_argument_too_large`). An unreadable `failure.code` or route `topFailures[].code` becomes `null`; unfamiliar `failure.requestRefusal` kinds are omitted. Other failure facts remain available."
+          "description": "Send `3` for native attachment refusal and the transport behind an attempted media delivery. `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available."
         },
         {
           "name": "x-claudexor-account-credits",
@@ -2503,6 +2540,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        },
+        {
+          "name": "x-claudexor-thread-attachments",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send 1 for recorded turn attachment metadata, without paths or delivery claims."
         }
       ],
       "response_schema": "ControlThreadDetail",
@@ -2669,10 +2717,22 @@
           "repeatable": false,
           "enum": [
             "1",
-            "2"
+            "2",
+            "3"
           ],
           "schema_ref": null,
-          "description": "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`. `1` keeps the earlier opt-in vocabulary (`delivery_unknown`, `provider_refused` and `process_argument_too_large`). An unreadable `failure.code` or route `topFailures[].code` becomes `null`; unfamiliar `failure.requestRefusal` kinds are omitted. Other failure facts remain available."
+          "description": "Send `3` for native attachment refusal and the transport behind an attempted media delivery. `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available."
+        },
+        {
+          "name": "x-claudexor-thread-attachments",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send 1 for recorded turn attachment metadata, without paths or delivery claims."
         }
       ],
       "response_schema": "ThreadHistoryPage",

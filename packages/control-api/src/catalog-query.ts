@@ -1,10 +1,5 @@
 import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./query.js";
-import {
-  ControlCredentialProfilesResponse,
-  ControlCredentialProfilesSnapshotResponse,
-  ControlCredentialProfilesResourcesResponse,
-  type ControlQuotaReadRequest,
-} from "@claudexor/schema";
+import type { ControlQuotaReadRequest } from "@claudexor/schema";
 
 export interface HarnessListQuery {
   fresh?: boolean;
@@ -35,14 +30,7 @@ export function parseCredentialProfilesSnapshotQuery(url: URL) {
   const includeApiKeys = optionalBooleanQuery(url, "includeApiKeys") === true;
   if (view && !snapshot) throw new Error("view=resources requires snapshot=true");
   if (includeApiKeys && !view) throw new Error("includeApiKeys requires view=resources");
-  return {
-    input: { snapshot, ...(view ? { view } : {}), ...(includeApiKeys ? { includeApiKeys } : {}) },
-    schema: view
-      ? ControlCredentialProfilesResourcesResponse
-      : snapshot
-        ? ControlCredentialProfilesSnapshotResponse
-        : ControlCredentialProfilesResponse,
-  };
+  return { snapshot, ...(view ? { view } : {}), ...(includeApiKeys ? { includeApiKeys } : {}) };
 }
 
 export function parseRunApplicabilityQuery(url: URL): { repoRoot: string } {

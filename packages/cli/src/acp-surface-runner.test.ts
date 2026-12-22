@@ -101,6 +101,113 @@ afterEach(() => {
 
 const addr = { baseUrl: "http://127.0.0.1:1", token: "t" } as never;
 
+describe("ACP mandatory attachments before a turn", () => {
+  it.each(["before", "create", "bytes", "put-error", "finalize", "failed", "invalid", "ok"])(
+    "stops or submits the exact attachment list: %s",
+    async (when) => {
+      const daemon = await import("./daemon-run.js");
+      const live = await import("./live.js");
+      const abort = new AbortController();
+      const status = vi.fn().mockResolvedValue({ state: "cancelled" });
+      const ensure = vi
+        .spyOn(daemon, "ensureDaemon")
+        .mockResolvedValue({ client: { status }, addr } as never);
+      const upload = { uploadId: "up", state: "open", receivedBytes: 0, expectedBytes: 1 };
+      const file = { kind: "file", mime: "audio/wav", name: "acp-audio-1" };
+      const http = vi.spyOn(live, "controlApiFetch").mockImplementation(async (_, path, init) => {
+        switch (path) {
+          case "/threads/t":
+            return Response.json({ thread: { id: "t", repoRoot: "/repo" } });
+          case "/uploads":
+            if (when === "create") abort.abort();
+            return Response.json(upload);
+          case "/uploads/up/bytes":
+            expect(init?.body).toEqual(Buffer.from("a"));
+            expect(init?.signal).toBe(abort.signal);
+            if (when === "bytes") {
+              return new Promise<Response>((_resolve, reject) => {
+                abort.signal.addEventListener("abort", () => reject(abort.signal.reason), {
+                  once: true,
+                });
+                queueMicrotask(() => abort.abort("user_cancelled"));
+              });
+            }
+            if (when === "put-error")
+              return Response.json(
+                { code: "upload_size_mismatch", message: "Too short" },
+                { status: 400 },
+              );
+            return Response.json({ ...upload, state: "uploaded", receivedBytes: 1 });
+          case "/uploads/up/finalize":
+            if (when === "failed")
+              return Response.json(
+                { code: "upload_incomplete", message: "Too short" },
+                { status: 400 },
+              );
+            if (when === "finalize") abort.abort();
+            return Response.json({
+              ...file,
+              sizeBytes: 1,
+              resourceId: "res",
+              createdAt: "now",
+              deduplicated: false,
+              sha256: "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+            });
+          case "/uploads/up":
+            expect(init?.method).toBe("DELETE");
+            expect(init?.signal?.aborted).toBe(false);
+            if (when === "put-error") return Response.json({}, { status: 503 });
+            return Response.json({ ...upload, state: "cancelled" });
+          case "/threads/t/turns":
+            expect(JSON.parse(String(init?.body)).attachments).toEqual([{ resourceId: "res" }]);
+            return Response.json({ jobId: "job" });
+          default:
+            throw new Error(`Unexpected path ${path}`);
+        }
+      });
+      try {
+        if (when === "before") abort.abort();
+        const turn = acpSessionQuery(
+          {
+            mode: "__acp_session_prompt",
+            sessionId: "t",
+            prompt: "describe",
+            attachments: when === "invalid" ? [null] : [{ ...file, data: "YQ==" }],
+          },
+          { signal: abort.signal },
+          { cancel: () => async () => {} } as never,
+        );
+        if (when === "failed")
+          await expect(turn).rejects.toMatchObject({ code: "upload_incomplete" });
+        else if (when === "put-error")
+          await expect(turn).rejects.toMatchObject({ code: "upload_size_mismatch" });
+        else if (when === "invalid") await expect(turn).rejects.toThrow("attachment 1");
+        else if (when === "ok") await turn;
+        else
+          await expect(turn).resolves.toMatchObject({
+            status: "cancelled",
+            summary: "Cancelled before the turn was sent.",
+          });
+        const paths = http.mock.calls.map(([, path]) => path);
+        expect(paths.includes("/threads/t/turns")).toBe(when === "ok");
+        expect(paths.includes("/uploads/up")).toBe(
+          ["create", "bytes", "put-error", "failed"].includes(when),
+        );
+        expect(paths.includes("/uploads/up/finalize")).toBe(
+          ["failed", "finalize", "ok"].includes(when),
+        );
+        expect(paths.includes("/uploads/up/bytes")).toBe(
+          ["bytes", "put-error", "failed", "finalize", "ok"].includes(when),
+        );
+        expect(status.mock.calls).toHaveLength(when === "ok" ? 1 : 0);
+      } finally {
+        ensure.mockRestore();
+        http.mockRestore();
+      }
+    },
+  );
+});
+
 const typedFailure = {
   phase: "execute",
   category: "auth",
@@ -677,9 +784,11 @@ describe("ACP load-replay bounding (W5)", () => {
     async ({ count, omitted }) => {
       const daemon = await import("./daemon-run.js");
       const live = await import("./live.js");
+      const attachments = [{ kind: "file", mime: "audio/wav", name: "speech.wav", sizeBytes: 11 }];
       const turns = Array.from({ length: count }, (_, index) => ({
         prompt: `prompt ${index}`,
         runId: `run-${index}`,
+        ...(index === count - 1 ? { attachments } : {}),
       }));
       const ensure = vi
         .spyOn(daemon, "ensureDaemon")
@@ -691,7 +800,12 @@ describe("ACP load-replay bounding (W5)", () => {
           if (path === "/operations") return new Response(null, { status: 404 });
           paths.push(`${init?.method ?? "GET"} ${path}`);
           if (path === "/threads/thread-1")
-            return Response.json({ thread: { id: "thread-1", repoRoot: "/repo" }, turns });
+            return Response.json({
+              thread: { id: "thread-1", repoRoot: "/repo" },
+              ...(new Headers(init?.headers).get("x-claudexor-thread-attachments") === "1"
+                ? { turns }
+                : {}),
+            });
           return Response.json({
             primaryOutput: { kind: "answer", path: "final/answer.md", text: path },
           });
@@ -720,11 +834,24 @@ describe("ACP load-replay bounding (W5)", () => {
                 },
               ]
             : []),
-          ...recent.map(({ runId, prompt }) => ({
+          ...recent.map(({ runId, prompt, attachments }) => ({
             prompt,
+            ...(attachments === undefined ? {} : { attachments }),
             output: { kind: "answer", text: `/runs/${runId}`, truncated: false },
           })),
         ]);
+        paths.length = 0;
+        await expect(
+          acpSessionQuery(
+            { mode: "__acp_session_resume", sessionId: "thread-1" },
+            undefined,
+            {} as never,
+          ),
+        ).resolves.not.toHaveProperty("turns");
+        expect(paths).toEqual(["GET /threads/thread-1"]);
+        expect(
+          new Headers(http.mock.calls.at(-1)?.[2]?.headers).has("x-claudexor-thread-attachments"),
+        ).toBe(false);
       } finally {
         http.mockRestore();
         ensure.mockRestore();

@@ -4,6 +4,7 @@ import {
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   ThreadHistoryInput,
   ThreadHistoryPage,
   ThreadPromptPartInput,
@@ -18,13 +19,18 @@ import {
   REPLY_PROJECTION_HEADER,
   RUN_DEADLINE_FACTS_HEADER,
   ROUTE_RECEIPT_HEADER,
+  THREAD_ATTACHMENTS_HEADER,
 } from "./operation-parameters.js";
 import { requestGone } from "./request-liveness.js";
 import { readsFailureCodes, readsRouteReceipt } from "./run-card-facts.js";
 import { readsRunDeadline } from "./run-start-receipt.js";
 
 export interface ThreadHistoryServices {
-  threadHistory(input: ThreadHistoryInput, includeClaudeReplies?: boolean): ThreadHistoryPage;
+  threadHistory(
+    input: ThreadHistoryInput,
+    includeClaudeReplies?: boolean,
+    includeAttachments?: boolean,
+  ): ThreadHistoryPage;
   threadPromptPart(input: ThreadPromptPartInput): ThreadPromptPart;
 }
 interface Context {
@@ -42,8 +48,7 @@ export async function handleThreadHistoryRoute(
   const historyMatch = /^\/threads\/([^/]+)\/history$/.exec(path);
   const promptMatch = /^\/threads\/([^/]+)\/turns\/([^/]+)\/prompt$/.exec(path);
   if (!((method === "GET" && historyMatch) || (method === "GET" && promptMatch))) return false;
-  // History negotiates reply previews, exact deadline facts, route receipts and failure
-  // codes independently.
+  // Strict readers opt into each projection independently.
   if (historyMatch)
     res.setHeader(
       "Vary",
@@ -52,6 +57,7 @@ export async function handleThreadHistoryRoute(
         CONTROL_CAPABILITIES_HEADER,
         CONTROL_ROUTE_RECEIPT_HEADER,
         CONTROL_FAILURE_CODES_HEADER,
+        CONTROL_THREAD_ATTACHMENTS_HEADER,
       ].join(", "),
     );
   try {
@@ -103,13 +109,19 @@ export async function handleThreadHistoryRoute(
       );
     if (!requestGone(req, res)) {
       const readsClaudeReplies = req.headers[CLAUDE_TURN_REPLIES_HEADER] === "1";
+      const readsAttachments = req.headers[CONTROL_THREAD_ATTACHMENTS_HEADER] === "1";
       const result = historyMatch
         ? threadHistoryForReader(
-            ctx.threadHistoryReads.threadHistory(input as ThreadHistoryInput, readsClaudeReplies),
+            ctx.threadHistoryReads.threadHistory(
+              input as ThreadHistoryInput,
+              readsClaudeReplies,
+              readsAttachments,
+            ),
             {
               readsDeadline: readsRunDeadline(req),
               routeReceipt: readsRouteReceipt(req),
               readsClaudeReplies,
+              readsAttachments,
               failureCodes: readsFailureCodes(req),
             },
           )
@@ -148,6 +160,7 @@ export const THREAD_HISTORY_OPERATION_DRAFTS: OperationDraft[] = [
       RUN_DEADLINE_FACTS_HEADER,
       ROUTE_RECEIPT_HEADER,
       FAILURE_CODES_HEADER,
+      THREAD_ATTACHMENTS_HEADER,
     ],
   },
   {

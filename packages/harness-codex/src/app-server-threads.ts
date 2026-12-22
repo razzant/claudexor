@@ -1,4 +1,4 @@
-import type { EffortResolution, HarnessEvent } from "@claudexor/schema";
+import type { EffortResolution, HarnessEvent, HarnessRequestRefusal } from "@claudexor/schema";
 import { WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE, type ProcEvent } from "@claudexor/core";
 import { nowIso, redactSecrets } from "@claudexor/util";
 import {
@@ -14,6 +14,7 @@ import { codexNativeWarningEvents, isCodexNativeWarningMethod } from "./app-serv
 import { CODEX_INVALID_REQUEST } from "./missing-capability.js";
 import { parseCodexEvent, parseCodexStderrFailure, type CodexParseState } from "./parse.js";
 import { classifyCodexTransient, codexErrorCode, codexUsageRefusal } from "./retry-signals.js";
+import { CodexAudioRefusal } from "./attachments.js";
 
 /** The shared completed-event shape for normal, cancelled and failed teardown. */
 export function codexCompletedEvent(
@@ -403,7 +404,15 @@ export function codexSettledTerminal(
   events: HarnessEvent[],
   failure: CodexParseState["rootFailure"],
   retry: boolean,
+  possibleAudioDelivery?: { sessionId: string; aborted: boolean },
 ): HarnessEvent[] {
+  if (possibleAudioDelivery) {
+    const { sessionId, aborted } = possibleAudioDelivery;
+    const unknown = codexAudioDeliveryUnknown(sessionId, aborted ? "aborted" : "provider_error");
+    const error = events.find((event) => event.type === "error");
+    if (error) error.request_refusal = unknown.request_refusal;
+    else events = [...events, unknown];
+  }
   if (retry && failure?.transient) {
     const error = events.find(
       (ev) => ev.type === "error" && ev.payload?.["code"] !== "required_mcp_startup_failed",
@@ -419,7 +428,21 @@ export function codexSettledTerminal(
   );
 }
 
-/** A failed teardown keeps native refusal and process custody as separate facts. */
+export function codexAudioDeliveryUnknown(
+  sessionId: string,
+  reason: Extract<HarnessRequestRefusal, { kind: "delivery_unknown" }>["reason"],
+): HarnessEvent & { request_refusal: HarnessRequestRefusal } {
+  return {
+    type: "error",
+    session_id: sessionId,
+    ts: nowIso(),
+    error:
+      "The Codex audio turn was attempted without a usable answer; Claudexor will not resend it automatically",
+    request_refusal: { kind: "delivery_unknown", source: "codex_app_server", reason },
+  };
+}
+
+/** A proved pre-turn mode refusal stays on the error; completion reports lost process custody. */
 export function codexFailedTerminal(input: {
   failure: unknown;
   sessionId: string;
@@ -429,22 +452,28 @@ export function codexFailedTerminal(input: {
   cleanup: JsonObject;
   effort?: EffortResolution;
   exact?: boolean;
+  audio?: "stopped" | "unconfirmed";
 }): { event: HarnessEvent; code: string; reportedError: boolean; ownsFailure: boolean } {
   const { failure, sessionId } = input;
   const serverRefusal = failure instanceof CodexServerRequestRefusal ? failure : null;
-  const requestRefusal = codexRequestRefusal(failure);
+  const unsentRefusal =
+    codexRequestRefusal(failure) ?? (failure instanceof CodexAudioRefusal ? failure.refusal : null);
+  const unknown =
+    input.audio &&
+    codexAudioDeliveryUnknown(sessionId, input.audio === "stopped" ? "aborted" : "network");
   const code = input.controlLost
     ? "codex_control_loss"
     : (serverRefusal?.code ?? "codex_app_server_failure");
   // A protocol error can list method names (including account/rateLimits/read), not quotas.
   const invalidRequest = failure instanceof CodexRpcError && failure.code === CODEX_INVALID_REQUEST;
   const nativeError =
-    input.mayReadNativeError && !invalidRequest && !serverRefusal && !requestRefusal
+    input.mayReadNativeError && !invalidRequest && !serverRefusal && !unsentRefusal
       ? parseCodexStderrFailure(errorText(failure), sessionId, input.parseState)
       : null;
-  // Do not turn a request refusal or a lost process into a retryable quota outcome.
+  // A native quota observation still belongs to the failed turn. Uncertain
+  // media delivery stops replay independently of that observation.
   const owned =
-    input.exact && !input.controlLost && !invalidRequest && !serverRefusal && !requestRefusal;
+    input.exact && !input.controlLost && !invalidRequest && !serverRefusal && !unsentRefusal;
   const vendor = input.parseState.rootFailure?.vendor;
   const ownsFailure = !!(owned && !nativeError && vendor);
   const refusal = ownsFailure ? codexUsageRefusal(vendor?.code) : null;
@@ -453,17 +482,21 @@ export function codexFailedTerminal(input: {
     session_id: sessionId,
     ts: nowIso(),
     error: redactSecrets(errorText(failure)),
-    ...(requestRefusal ? { request_refusal: requestRefusal } : {}),
+    ...(unsentRefusal ? { request_refusal: unsentRefusal } : {}),
     ...(input.effort ? { effort_resolution: input.effort } : {}),
     payload: {
-      code: requestRefusal?.kind ?? (input.effort ? serverRefusal?.code : undefined) ?? code,
+      code: unsentRefusal?.kind ?? (input.effort ? serverRefusal?.code : undefined) ?? code,
       ...input.cleanup,
     },
   };
   return {
     code,
-    reportedError: !!(serverRefusal || nativeError || ownsFailure),
+    reportedError: !!(serverRefusal || nativeError || ownsFailure || unsentRefusal || unknown),
     ownsFailure,
-    event: refusal ? { ...event, rate_limit: refusal } : event,
+    event: {
+      ...event,
+      ...(unknown ? { request_refusal: unknown.request_refusal } : {}),
+      ...(refusal ? { rate_limit: refusal } : {}),
+    },
   };
 }

@@ -82,6 +82,8 @@ public struct ThreadHistoryRun: Codable, Sendable, Equatable {
     public let outcomeBanner: String?
     public let operatorDecision: ThreadHistoryOperatorDecision?
     public let claudeTurnReplies: ClaudeTurnReplies?
+    /// Largest single retained warning count; missing is no positive observation in the page.
+    public let agyUnconfirmedAttachmentReadCount: Int?
     public let toolCount: ThreadHistoryCount
     public let fileCount: ThreadHistoryCount
 
@@ -122,6 +124,7 @@ public struct ThreadHistoryRun: Codable, Sendable, Equatable {
         outcomeBanner = try c.decodeIfPresent(String.self, forKey: .outcomeBanner)
         operatorDecision = try c.decodeIfPresent(ThreadHistoryOperatorDecision.self, forKey: .operatorDecision)
         claudeTurnReplies = try c.decodeIfPresent(ClaudeTurnReplies.self, forKey: .claudeTurnReplies)
+        agyUnconfirmedAttachmentReadCount = try c.decodeIfPresent(Int.self, forKey: .agyUnconfirmedAttachmentReadCount)
         toolCount = try c.decode(ThreadHistoryCount.self, forKey: .toolCount)
         fileCount = try c.decode(ThreadHistoryCount.self, forKey: .fileCount)
     }
@@ -143,6 +146,7 @@ public struct ThreadHistoryTurn: Codable, Sendable, Equatable, Identifiable {
     public let planReadinessOverridden: Bool
     public let kind: String
     public let prompt: String
+    public let attachments: [ThreadAttachmentInfo]?
     public let enqueueError: TurnEnqueueErrorInfo?
     public let continuity: ThreadTurnContinuity?
     public let createdAt: String

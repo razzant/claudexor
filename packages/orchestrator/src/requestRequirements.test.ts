@@ -160,6 +160,49 @@ describe("RequestRequirementsResolver browser preflight", () => {
     ).toMatchObject({ admitted: false, reason: "max_count_exceeded" });
   });
 
+  it("counts MIME aliases in one class while the turn bound also counts other classes", () => {
+    const wav = { ...attachment, mime: "audio/wav", size_bytes: 12 };
+    const ogg = { ...wav, resource_id: "res-ogg", mime: "audio/ogg", size_bytes: 8 };
+    const audio = {
+      ...declaration,
+      mime_types: [wav.mime, ogg.mime],
+      max_count: 2,
+      max_total_bytes: 20,
+    };
+    const admitted = [audio, declaration];
+    expect(
+      resolver.resolveAttachmentLane("sample", [wav, ogg, attachment], admitted).admitted,
+    ).toBe(true);
+    expect(
+      resolver.resolveAttachmentLane(
+        "sample",
+        [wav, { ...ogg, size_bytes: 9 }, attachment],
+        admitted,
+      ).reason,
+    ).toBe("max_total_bytes_exceeded");
+    expect(
+      resolver.resolveAttachmentLane(
+        "sample",
+        [wav, ogg, attachment],
+        [{ ...audio, max_turn_bytes: 32 }, declaration],
+      ).admitted,
+    ).toBe(true);
+    expect(
+      resolver.resolveAttachmentLane(
+        "sample",
+        [wav, ogg, attachment],
+        [{ ...audio, max_turn_bytes: 31 }, declaration],
+      ).reason,
+    ).toBe("max_turn_bytes_exceeded");
+    expect(
+      resolver.resolveAttachmentLane(
+        "sample",
+        [attachment],
+        [{ ...audio, max_turn_bytes: 1 }, declaration],
+      ).admitted,
+    ).toBe(true);
+  });
+
   it("owns exact explicit and auto attachment-pool aggregation", () => {
     const lanes = [
       { harnessId: "capable", declarations: [declaration], available: true },

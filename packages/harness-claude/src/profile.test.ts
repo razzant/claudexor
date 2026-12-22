@@ -6,7 +6,11 @@ import type { CredentialProfile, HarnessEvent, HarnessRunSpec } from "@claudexor
 import type { CliRunLoopOptions } from "@claudexor/core";
 import { createClaudeAdapter, probeAuthStatus } from "./index.js";
 import { defaultNativeClaudeConfigDir } from "./native-home.js";
-import { canonicalProfileConfigDir } from "./profile.js";
+import {
+  canonicalProfileConfigDir,
+  probeClaudeCredentialProfile,
+  resolveClaudeProfileRoute,
+} from "./profile.js";
 
 const readonlySupported = async () => ({
   supported: true,
@@ -429,6 +433,38 @@ describe("Claude credential-profile doctor probe (INV-135)", () => {
       detail: "auth-status probe is stale; using last-known-good claude.ai login (17ms old)",
     });
     expect(status.last_verified_at).toBeNull();
+  });
+
+  it("reads the profile's own login without inherited selectors, and an Agent route keeps its own", async () => {
+    const dir = mkdtempSync(join(ownedTmp, "claudexor-profile-"));
+    dirs.push(dir);
+    vi.stubEnv("ANTHROPIC_PROFILE", "other");
+    vi.stubEnv("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: k");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh");
+    const seen: Array<Record<string, string | null | undefined> | undefined> = [];
+    const runtime = {
+      probeAuthStatus: async (_bin?: string, options?: { env?: (typeof seen)[number] }) => {
+        seen.push(options?.env);
+        return { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
+      },
+      resolveProfileSecret: () => null,
+    };
+    const row = profile({ isolation_locator: dir });
+    await probeClaudeCredentialProfile(row, runtime);
+    // The Agent route carries what its spec explicitly gives it.
+    await resolveClaudeProfileRoute(row, { ANTHROPIC_PROFILE: "agent" }, runtime);
+    const [doctor, agent] = seen;
+    expect(doctor).toMatchObject({
+      ANTHROPIC_PROFILE: null,
+      ANTHROPIC_CUSTOM_HEADERS: null,
+      CLAUDE_CODE_OAUTH_REFRESH_TOKEN: null,
+      CLAUDE_CONFIG_DIR: realpathSync(dir),
+    });
+    expect(doctor?.PATH).not.toBeNull();
+    expect(agent).toMatchObject({
+      ANTHROPIC_PROFILE: "agent",
+      CLAUDE_CONFIG_DIR: realpathSync(dir),
+    });
   });
 
   it("maps the config-dir readiness edges to the documented contract (round-20)", async () => {

@@ -9,7 +9,8 @@ import { newId } from "@claudexor/util";
 import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { EventLog } from "@claudexor/event-log";
 import type { BudgetLedger } from "@claudexor/budget";
-import type { AttemptTelemetry } from "./attemptTelemetry.js";
+import type { TelemetryAttempt } from "./runTelemetryWriter.js";
+import { cancelledResult } from "./runTerminalResults.js";
 import type { OrchestratorResult, RunInput } from "./orchestrator.js";
 import type { plannerAttemptSummary } from "./plannerAttempt.js";
 import type { PlanRunDeps } from "./planRun.js";
@@ -35,7 +36,7 @@ export function finalizePlanRun(
     ledger: BudgetLedger;
     plans: { id: string; text: string }[];
     planAttempts: PlanAttemptSummary[];
-    attemptTelemetries: { attemptId: string; harnessId: string; telemetry: AttemptTelemetry }[];
+    attemptTelemetries: TelemetryAttempt[];
     winnerAttemptId?: string | null;
     council: CouncilProjection | null;
     councilUnverifiedInputs?: number;
@@ -54,6 +55,7 @@ export function finalizePlanRun(
     planAttempts,
     council,
   } = args;
+  if (input.signal?.aborted) return cancelPlanRun(deps, args);
   const failedPlanners = planAttempts.filter((p) => p.status !== "success");
   const winner = plans[0];
   const winnerHarness = winner?.id ?? "(none)";
@@ -159,4 +161,60 @@ export function finalizePlanRun(
       status: p.status,
     })),
   };
+}
+
+/** All Plan Stop paths project the same settled attempt evidence as Ask. */
+export function cancelPlanRun(
+  deps: PlanRunDeps,
+  args: Pick<
+    Parameters<typeof finalizePlanRun>[1],
+    | "input"
+    | "contract"
+    | "taskId"
+    | "runId"
+    | "store"
+    | "paths"
+    | "log"
+    | "ledger"
+    | "planAttempts"
+    | "attemptTelemetries"
+  >,
+): OrchestratorResult {
+  const {
+    input,
+    contract,
+    taskId,
+    runId,
+    store,
+    paths,
+    log,
+    ledger,
+    planAttempts,
+    attemptTelemetries,
+  } = args;
+  return cancelledResult(
+    log,
+    runId,
+    taskId,
+    "plan",
+    paths.root,
+    planAttempts.map(({ attemptId, harnessId, status }) => ({ attemptId, harnessId, status })),
+    () =>
+      deps.writeRunTelemetry(
+        store,
+        paths,
+        contract,
+        runId,
+        taskId,
+        "plan",
+        attemptTelemetries,
+        null,
+      ),
+    ledger.spend(),
+    input.signal,
+    store,
+    undefined,
+    undefined,
+    attemptTelemetries,
+  );
 }

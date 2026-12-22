@@ -223,6 +223,27 @@ describe("indexed off-page plan answers", () => {
     f.store.transaction(() =>
       f.store
         .prepare(
+          `UPDATE turn SET body=CAST(json_set(CAST(body AS TEXT),'$.attachments',json(?)) AS BLOB) WHERE id=?`,
+        )
+        .run(
+          JSON.stringify([
+            {
+              kind: "file",
+              mime: "audio/wav",
+              name: "n".repeat(THREAD_HISTORY_METADATA_BYTES),
+              size_bytes: 44,
+            },
+          ]),
+          answer.id,
+        ),
+    );
+    expect(f.page().turns[0]?.answeredByPrompt).toEqual(row.answeredByPrompt);
+    f.store.transaction(() =>
+      f.store.prepare("UPDATE turn SET body=? WHERE id=?").run(original.body, answer.id),
+    );
+    f.store.transaction(() =>
+      f.store
+        .prepare(
           "UPDATE turn SET body=CAST(json_set(CAST(body AS TEXT),'$.padding',?) AS BLOB) WHERE id=?",
         )
         .run("x".repeat(THREAD_HISTORY_METADATA_BYTES), answer.id),

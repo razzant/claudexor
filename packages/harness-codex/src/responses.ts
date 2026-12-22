@@ -142,7 +142,7 @@ export function buildResponsesRequest(
   validateCodexModelOptions(request.options);
   const content = createContentProjection(invalid);
   const input: unknown[] = [];
-  for (const message of request.messages) {
+  for (const [index, message] of request.messages.entries()) {
     if (message.tool_calls?.length && message.role !== "assistant")
       invalid("Only assistant messages can contain tool calls.");
     if (message.name !== undefined && message.role !== "tool")
@@ -159,13 +159,12 @@ export function buildResponsesRequest(
       input.push({
         type: "function_call_output",
         call_id: message.tool_call_id,
-        output:
-          typeof message.content === "string" ? message.content : content(message.content, "tool"),
+        output: typeof message.content === "string" ? message.content : content(message, index),
         ...(message.name !== undefined ? { name: message.name } : {}),
       });
       continue;
     }
-    const parts = content(message.content, message.role);
+    const parts = content(message, index);
     if (parts.length > 0) {
       // The Codex subscription backend rejects `system` roles in `input`.
       // Keep the caller's canonical role untouched and project only this

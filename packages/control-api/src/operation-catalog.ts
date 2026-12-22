@@ -21,6 +21,8 @@ import {
   CAPTURE_PROVENANCE_HEADER,
   RUN_APPLICABILITY_REPO_ROOT,
   RUN_DEADLINE_FACTS_HEADER,
+  THREAD_ATTACHMENTS_HEADER,
+  ATTACHMENT_INPUT_LIMITS_HEADER,
 } from "./operation-parameters.js";
 import { REMOTE_OPERATION_DRAFTS } from "./remote-operation-descriptors.js";
 import { MODEL_OPERATION_DRAFTS } from "./model-routes.js";
@@ -95,7 +97,9 @@ const operations: ControlOperationDescriptor[] = [
   j("GET", "/v2/daemon/status", "read_only", null, "ControlDaemonStatus"),
   j("GET", "/v2/operations", "read_only", null, "ControlOperationCatalog"),
   ...MAINTENANCE_OPERATION_DRAFTS.map(descriptor),
-  j("GET", "/v2/agent-capabilities", "read_only", null, "AgentCapabilityCatalog"),
+  j("GET", "/v2/agent-capabilities", "read_only", null, "AgentCapabilityCatalog", {
+    parameters: [ATTACHMENT_INPUT_LIMITS_HEADER],
+  }),
   j("GET", "/v2/run-applicability", "read_only", null, "ControlRunApplicabilityResponse", {
     applicability: "project",
     parameters: [RUN_APPLICABILITY_REPO_ROOT],
@@ -150,6 +154,7 @@ const operations: ControlOperationDescriptor[] = [
   ),
   j("GET", "/v2/harnesses", "read_only", null, "ControlHarnessListResponse", {
     parameters: [
+      ATTACHMENT_INPUT_LIMITS_HEADER,
       queryParam({
         name: "fresh",
         enum: ["true", "false"],
@@ -318,7 +323,7 @@ const operations: ControlOperationDescriptor[] = [
     idempotency: "key_required",
   }),
   j("GET", "/v2/threads/:id", "read_only", null, "ControlThreadDetail", {
-    parameters: [RUN_DEADLINE_FACTS_HEADER],
+    parameters: [RUN_DEADLINE_FACTS_HEADER, THREAD_ATTACHMENTS_HEADER],
   }),
   j("PATCH", "/v2/threads/:id", "mutating", "ControlThreadUpdateRequest", "ControlThread", {
     idempotency: "natural",

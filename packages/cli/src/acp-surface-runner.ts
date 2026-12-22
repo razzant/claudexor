@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { noProjectRepoRoot } from "@claudexor/util";
 import {
+  ControlResource,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
+  ControlThreadAttachments,
+  ControlUploadStatus,
   TERMINAL_LIFECYCLES,
   type ControlPrimaryOutput,
   type FinalMessagesOutcome,
@@ -286,7 +290,11 @@ export async function acpSessionQuery(
       }),
     );
   }
-  const detail = await request(`/threads/${encodeURIComponent(sessionId)}`);
+  const detail = await request(`/threads/${encodeURIComponent(sessionId)}`, {
+    ...(p.mode === "__acp_session_load"
+      ? { headers: { [CONTROL_THREAD_ATTACHMENTS_HEADER]: "1" } }
+      : {}),
+  });
   const session = sessionRecord((detail["thread"] ?? {}) as Record<string, unknown>);
   if (p.repoPath && session.cwd !== p.repoPath) {
     throw new Error(`ACP session ${sessionId} belongs to a different cwd`);
@@ -315,6 +323,7 @@ export async function acpSessionQuery(
     const { replayTurns, omittedTurnCount } = selectReplayTurns(rawTurns);
     const turns: Array<{
       prompt: string;
+      attachments?: ControlThreadAttachments;
       output: { kind: string; text: string; truncated: boolean } | null;
       /** #307: a run-backed turn's outcome, shown only to a client that asked. */
       run?: { runId: string; finalMessages: FinalMessagesOutcome | null };
@@ -334,6 +343,7 @@ export async function acpSessionQuery(
     for (const turn of replayTurns) {
       const value = turn as Record<string, unknown>;
       const prompt = typeof value["prompt"] === "string" ? value["prompt"] : "";
+      const attachments = ControlThreadAttachments.safeParse(value["attachments"]);
       const runId = typeof value["runId"] === "string" ? value["runId"] : "";
       let output: { kind: string; text: string; truncated: boolean } | null = null;
       let finalMessages: FinalMessagesOutcome | null = null;
@@ -378,6 +388,7 @@ export async function acpSessionQuery(
       }
       turns.push({
         prompt,
+        ...(attachments.success ? { attachments: attachments.data } : {}),
         output,
         ...(includeFinalMessages && runId ? { run: { runId, finalMessages } } : {}),
       });
@@ -386,8 +397,12 @@ export async function acpSessionQuery(
   }
   if (p.mode !== "__acp_session_prompt") throw new Error(`unknown ACP action ${p.mode}`);
 
-  const attachments = await uploadAttachments(addr, p.attachments);
   const controls = projectAcpRunControls(p);
+  const attachments = await uploadAttachments(request, p.attachments, hooks?.signal);
+  // Once the POST has started, cancellation belongs to the normal run bridge:
+  // losing the POST response would lose the run ID needed for that cancellation.
+  if (hooks?.signal?.aborted)
+    return { status: "cancelled", summary: "Cancelled before the turn was sent." };
   const started = await request(`/threads/${encodeURIComponent(sessionId)}/turns`, {
     method: "POST",
     headers: { "content-type": "application/json", "Idempotency-Key": randomUUID() },
@@ -474,48 +489,75 @@ function sessionRecord(thread: Record<string, unknown>): {
 }
 
 async function uploadAttachments(
-  addr: ControlApiAddress,
+  request: (path: string, init: RequestInit) => Promise<Record<string, unknown>>,
   input: unknown,
+  signal?: AbortSignal,
 ): Promise<Array<{ resourceId: string }>> {
-  if (!Array.isArray(input) || input.length === 0) return [];
+  if (input === undefined) return [];
+  if (!Array.isArray(input)) throw new Error("Invalid ACP attachments");
   const refs: Array<{ resourceId: string }> = [];
-  for (const item of input) {
-    if (!item || typeof item !== "object") continue;
-    const value = item as Record<string, unknown>;
-    const bytes = Buffer.from(String(value["data"] ?? ""), "base64");
-    const create = await controlApiFetch(addr, "/uploads", {
+  const post = (path: string, body: object) =>
+    request(path, {
       method: "POST",
       headers: { "content-type": "application/json", "Idempotency-Key": randomUUID() },
-      body: JSON.stringify({
-        kind: value["kind"] === "image" ? "image" : "file",
-        mime: String(value["mime"] ?? "application/octet-stream"),
-        name: String(value["name"] ?? "acp-resource"),
-        sizeBytes: bytes.byteLength,
-      }),
+      body: JSON.stringify(body),
     });
-    const upload = (await create.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!create.ok) throw new Error(`ACP attachment create failed (HTTP ${create.status})`);
-    const uploadId = String(upload["uploadId"] ?? "");
-    const put = await controlApiFetch(addr, `/uploads/${encodeURIComponent(uploadId)}/bytes`, {
-      method: "PUT",
-      headers: { "content-type": "application/octet-stream" },
-      body: bytes,
-    });
-    if (!put.ok) throw new Error(`ACP attachment upload failed (HTTP ${put.status})`);
-    const finalize = await controlApiFetch(
-      addr,
-      `/uploads/${encodeURIComponent(uploadId)}/finalize`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json", "Idempotency-Key": randomUUID() },
-        body: JSON.stringify({
-          expectedSha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
-        }),
-      },
+  for (const [index, item] of input.entries()) {
+    if (signal?.aborted) break;
+    const { kind, mime, name, data } = item ?? {};
+    if (
+      (kind !== "image" && kind !== "file") ||
+      typeof mime !== "string" ||
+      !mime ||
+      typeof name !== "string" ||
+      typeof data !== "string"
+    )
+      throw new Error(`Invalid ACP attachment ${index + 1}`);
+    // projectPrompt has already validated the encoding of each ACP block.
+    const bytes = Buffer.from(data, "base64");
+    const sizeBytes = bytes.byteLength;
+    const expectedSha256 = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    const created = ControlUploadStatus.parse(
+      await post("/uploads", { kind, mime, name, sizeBytes }),
     );
-    const resource = (await finalize.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!finalize.ok) throw new Error(`ACP attachment finalize failed (HTTP ${finalize.status})`);
-    refs.push({ resourceId: String(resource["resourceId"] ?? "") });
+    const path = `/uploads/${encodeURIComponent(created.uploadId)}`;
+    let finalized = false;
+    try {
+      signal?.throwIfAborted();
+      await request(`${path}/bytes`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: bytes,
+        signal,
+      });
+      signal?.throwIfAborted();
+      // Keep the finalize receipt if Stop races this acknowledged operation.
+      const resource = ControlResource.parse(await post(`${path}/finalize`, { expectedSha256 }));
+      finalized = true;
+      if (
+        resource.sha256 !== expectedSha256 ||
+        resource.sizeBytes !== sizeBytes ||
+        resource.kind !== kind ||
+        resource.mime !== mime ||
+        resource.purpose
+      )
+        throw new Error(`ACP attachment ${index + 1} did not match the finalized resource`);
+      refs.push({ resourceId: resource.resourceId });
+    } catch (error) {
+      if (
+        signal?.aborted &&
+        (error === signal.reason || (error instanceof Error && error.name === "AbortError"))
+      )
+        break;
+      throw error;
+    } finally {
+      // Use an independent signal: the upload's signal may already be aborted.
+      // The store refuses cancellation after finalization starts.
+      if (!finalized)
+        await request(path, { method: "DELETE", signal: AbortSignal.timeout(2_000) }).catch(
+          () => {},
+        );
+    }
   }
   return refs;
 }

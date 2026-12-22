@@ -17,7 +17,12 @@ import {
 } from "@claudexor/schema";
 import { withDispatchModelCatalog, type HarnessAdapter } from "@claudexor/core";
 import { createRawApiAdapter } from "./index.js";
-import { estimateFramingTokens, estimateMessageTokens, rawApiMessages } from "./request.js";
+import {
+  estimateFramingTokens,
+  estimateMessageTokens,
+  rawApiMessages,
+  unsupportedRawApiAttachment,
+} from "./request.js";
 
 const ORIGINAL_ENV = { ...process.env };
 const ROUTER = {
@@ -537,6 +542,170 @@ const MP4 = Buffer.from([
 const OGG = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0, 2, 0xff, 0x80, 0x9c, 0x01]);
 const PDF = Buffer.from("%PDF-1.7\n\xff\xfe binary page\n%%EOF", "latin1");
 const MEDIA_ROUTER = { ...ROUTER, mediaWire: "openrouter" as const };
+
+describe("native media at OpenAI's Chat Completions endpoint", () => {
+  it.each([
+    [undefined, null],
+    [["text"], null],
+    [["image"], null],
+    [["file"], true],
+  ] as const)(
+    "sends the unchanged inline PDF and PNG with catalog input %j",
+    async (input, listed) => {
+      vi.stubEnv("CLAUDEXOR_RAWAPI_BASE_URL", undefined);
+      vi.stubEnv("CLAUDEXOR_RAWAPI_KEY", undefined);
+      vi.stubEnv("OPENAI_API_KEY", "openai-synthetic");
+      const adapter = createRawApiAdapter();
+      const router = fakeRouter({
+        data: [{ id: "vision-fixture", architecture: { input_modalities: input } }],
+      });
+      const classes = (await adapter.discover()).capability_profile?.attachment_inputs ?? [];
+      expect(classes.slice(2).map((c) => c.mime_types)).toEqual([
+        ["audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave", "audio/mpeg", "audio/mp3"],
+        ["application/pdf"],
+      ]);
+      expect(classes[3]).toMatchObject({ max_total_bytes: 50_000_000 });
+      expect(classes[2]).not.toHaveProperty("max_total_bytes");
+      const events = await collect(
+        adapter.run(
+          spec({
+            model_hint: "vision-fixture",
+            attachments: [image(), media("scan.pdf", "application/pdf", PDF)],
+          }),
+        ),
+      );
+      expect(events.filter((event) => event.type === "error")).toEqual([]);
+      expect(router.posts).toEqual([
+        {
+          model: "vision-fixture",
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "describe it" },
+                {
+                  type: "image_url",
+                  image_url: { url: `data:image/png;base64,${png.toString("base64")}` },
+                },
+                {
+                  type: "file",
+                  file: {
+                    filename: "scan.pdf",
+                    file_data: `data:application/pdf;base64,${PDF.toString("base64")}`,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+      expect(
+        router.fetchMock.mock.calls.map(([url, init]) => [
+          url,
+          init?.method,
+          new Headers(init?.headers).get("authorization"),
+        ]),
+      ).toEqual([
+        ["https://api.openai.com/v1/models", "GET", "Bearer openai-synthetic"],
+        ["https://api.openai.com/v1/chat/completions", "POST", "Bearer openai-synthetic"],
+      ]);
+      expect(router.fetchMock.mock.calls[1]?.[1]?.redirect).toBe("manual");
+      const prepared = events.find((e) => e.payload?.["native_media_prepared"]);
+      expect(prepared?.payload?.["native_media_prepared"]).toMatchObject([
+        { media_class: "pdf", catalog_lists_modality: listed },
+      ]);
+      expect(prepared?.text).not.toContain("lists no image input");
+    },
+  );
+
+  it.each([
+    ["audio/vnd.wave", "wav"],
+    ["audio/mpeg", "mp3"],
+  ])(
+    "sends %s as %s with the Chat input_audio form and ordinary text output",
+    async (mime, format) => {
+      const router = fakeRouter({ data: [{ id: "gpt-audio-1.5" }] });
+      const events = await collect(
+        createRawApiAdapter({
+          baseUrl: "https://api.openai.com/v1/",
+          keyEnv: "ROUTER_KEY",
+        }).run(
+          spec({ model_hint: "gpt-audio-1.5", attachments: [media(`tone.${format}`, mime, OGG)] }),
+        ),
+      );
+      expect(events.filter((e) => e.type === "error")).toEqual([]);
+      expect(router.posts).toEqual([
+        {
+          model: "gpt-audio-1.5",
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "describe it" },
+                { type: "input_audio", input_audio: { data: OGG.toString("base64"), format } },
+              ],
+            },
+          ],
+        },
+      ]);
+    },
+  );
+
+  it("refuses unsupported formats and excess combined PDF bytes before reading or sending", async () => {
+    const router = fakeRouter({ data: [] });
+    // Only metadata is consulted: none of these declared sizes match the fixture's bytes.
+    const pdf = { ...media("scan.pdf", "application/pdf", PDF), size_bytes: 20_000_000 };
+    const pdfs = [pdf, pdf, { ...pdf, size_bytes: 10_000_000 }];
+    expect(unsupportedRawApiAttachment({ attachments: pdfs }, "openai", "raw-api")).toBeNull();
+    const oversized = [pdf, pdf, { ...pdf, size_bytes: 10_000_001 }];
+    expect(
+      unsupportedRawApiAttachment({ attachments: oversized }, "openrouter", "openrouter"),
+    ).toBeNull();
+    const unsupported = [
+      [media("voice.ogg", "audio/ogg", OGG)],
+      [media("clip.mp4", "video/mp4", MP4)],
+      oversized,
+    ];
+    const adapter = createRawApiAdapter({
+      baseUrl: "https://api.openai.com/v1",
+      keyEnv: "ROUTER_KEY",
+    });
+    for (const attachments of unsupported) {
+      const events = await collect(adapter.run(spec({ model_hint: "fixture", attachments })));
+      expect(events.map((e) => e.type)).toEqual(["error", "completed"]);
+      expect(HarnessEvent.parse(events[0]).request_refusal).toEqual({
+        kind: "native_attachment_unavailable",
+        source: "raw_api",
+        reason: "invalid_input",
+      });
+      expect(events[0]?.error).toContain(
+        attachments === oversized
+          ? "50000001 bytes of PDFs together (50 MB limit)"
+          : "nothing was sent",
+      );
+    }
+    expect(router.fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not infer a media wire for a configured relay from its model's catalog", async () => {
+    const router = fakeRouter({
+      data: [{ id: "fixture", input_modalities: ["image", "audio", "file"] }],
+    });
+    vi.stubEnv("CLAUDEXOR_RAWAPI_BASE_URL", "https://api.openai.com.relay.test/v1");
+    const adapter = createRawApiAdapter({ keyEnv: "ROUTER_KEY" });
+    expect((await adapter.discover()).capability_profile?.attachment_inputs).toHaveLength(2);
+    const events = await collect(
+      adapter.run(
+        spec({
+          model_hint: "fixture",
+          attachments: [media("scan.pdf", "application/pdf", PDF)],
+        }),
+      ),
+    );
+    expect(events.find((e) => e.type === "error")?.error).toContain("nothing was sent");
+    expect(router.fetchMock).not.toHaveBeenCalled();
+  });
+});
 
 describe("native media on the OpenRouter wire", () => {
   const statuses = (events: HarnessEvent[]) => events.filter((event) => event.type === "status");

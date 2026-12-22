@@ -2,7 +2,10 @@
 
 An account that cannot serve a requested Codex model is demoted for that model.
 Other models, account enablement, quota and authentication retain their existing
-rules. Each model operation still sends inference at most once.
+rules. An operation still dispatches inference at most once: one provider
+generation or, for the opt-in Claude Code source, one launch of the user's
+unmodified CLI. Only that CLI may retry, continue an interrupted reply or
+correct structured output inside the launch (INV-014).
 
 Selection's raw login readiness, shared with run start, may reuse a dated
 positive on the same exact profile, adapter-reported store versions, credential
@@ -40,8 +43,10 @@ catalog acquisition each require a physical catalog read. They may join identica
 in-flight I/O and report that read's completion time as `observedAt`. The GET may
 reuse a dated positive login probe. Accounts Refresh checks the login physically.
 
-Auto selection uses each account’s physical or dated catalog. It prefers a listed model,
-then an advisory miss, then an account with a soft observation for the model (a
+Auto selection uses each account’s physical or dated catalog. Explicit
+[`inputRequirements`](INTEGRATIONS.md#caller-owned-model-operations) require
+fresh provider proof before a candidate joins the order. Auto prefers a listed
+model, then an advisory miss, then an account with a soft observation for the model (a
 live refusal, a live overload or server-error observation, or a served-model
 substitution unless it is the preferred account),
 then a capability-marked one: a soft observation may belong to one request, a
@@ -129,7 +134,8 @@ in `AccountObservationLedger` (TTL = clamped vendor `retry-after` up to 15
 minutes, or 15 minutes when undated; cleared immediately on matching service),
 attach `problem.context.failure` (`cause`, `scope`, `generation`, optional
 `retryAfterMs` parsed from HTTP and nested SSE `error.headers`, and
-`otherCleanAccountsAvailable`), and never create a `QuotaRegistry` cooldown.
+`otherCleanAccountsAvailable` only for a known pre-generation failure with no
+`inputRequirements`), and never create a `QuotaRegistry` cooldown.
 Stream errors carrying a typed rate-limit or quota cause keep their own quota
 channel. Uncertain delivery, failures after generation started (for capability
 marks) and pinned operations record no soft mark; a pinned recognized
@@ -162,8 +168,9 @@ starts a new one. A host can therefore tell one ongoing case from a new one.
 When `modelMarks` also holds the refusing account, `alternativeRemains=false`
 means every eligible account carries a capability mark for the model. For this
 retry signal an eligible alternative is an ordinary candidate: enabled, signed
-in, within quota and with a readable catalog. A credit grant does not turn a
-spent window into ordinary quota.
+in, within quota and with a readable catalog that also proves the request's
+`inputRequirements`, if any. A credit grant does not turn a spent window into
+ordinary quota.
 The rule never fires while the last unmarked account keeps refusing in words no
 rule recognizes: nothing can confirm such an account.
 
@@ -179,7 +186,7 @@ signal, and model-operation observations affect Agent selection and `next_up`.
 
 On that signal, upload the same `ModelCallRequest` with `account.mode=auto`
 and `retryOfOperationId` set to the first operation's id. Messages, tools,
-options and native continuation must match. The engine excludes the original
+options, native continuation and input requirements must match. The engine excludes the original
 profile and its known fingerprint. Use a fresh idempotency key and keep it for
 transport resends. An unchanged replay returns its original receipt. Changing
 the body or negotiated flags under the same key returns `409 idempotency_conflict`.

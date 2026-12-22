@@ -7,6 +7,7 @@ import {
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   RunFailure,
   RunFailureCode,
   ThreadHistoryPage,
@@ -20,6 +21,7 @@ const HISTORY_VARY = [
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
 ].join(", ");
 
 /** A valid empty history page: no turns, no head run. */
@@ -153,7 +155,29 @@ describe("history HTTP boundary", () => {
       expect(f.services.threadHistory).toHaveBeenCalledExactlyOnceWith(
         { threadId: "t", limit: 20 },
         value === "1",
+        false,
       );
+    }
+  });
+
+  it("enriches only readers that explicitly request attachment metadata", async () => {
+    const f = fixture();
+    const page = withTurn(emptyPage("t"), null);
+    const attachments = [{ kind: "file", mime: "audio/wav", name: "one.wav", sizeBytes: 44 }];
+    f.services.threadHistory.mockReturnValue(
+      ThreadHistoryPage.parse({ ...page, turns: [{ ...page.turns[0], attachments }] }),
+    );
+    for (const value of [undefined, "0", "true", "1, 1", "1"]) {
+      const headers: Record<string, string> = {};
+      if (value !== undefined) headers[CONTROL_THREAD_ATTACHMENTS_HEADER] = value;
+      const reply = await f.history(headers);
+      expect(f.services.threadHistory).toHaveBeenLastCalledWith(
+        { threadId: "t", limit: 20 },
+        false,
+        value === "1",
+      );
+      if (value === "1") expect(reply.turns[0]!.attachments).toEqual(attachments);
+      else expect(reply.turns[0]).not.toHaveProperty("attachments");
     }
   });
 
@@ -280,6 +304,7 @@ describe("history HTTP boundary", () => {
     expect(await f.history({}, "?limit=1&beforeTurnId=mounted")).toEqual(emptyPage("t"));
     expect(f.services.threadHistory).toHaveBeenCalledExactlyOnceWith(
       { threadId: "t", limit: 1, beforeTurnId: "mounted" },
+      false,
       false,
     );
     const part = {

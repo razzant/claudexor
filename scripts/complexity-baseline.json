@@ -24,7 +24,7 @@
   "packages/harness-claude/src/index.ts": 671,
   "packages/harness-codex/src/app-server-run.ts": 600,
   "packages/harness-codex/src/index.ts": 850,
-  "packages/harness-codex/src/responses.ts": 568,
+  "packages/harness-codex/src/responses.ts": 567,
   "packages/harness-cursor/src/index.ts": 486,
   "packages/mcp-server/src/index.ts": 531,
   "packages/orchestrator/src/attemptTelemetry.ts": 745,

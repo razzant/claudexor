@@ -75,6 +75,15 @@ extension AppModel {
                                    intent: intent, info: info)
     }
 
+    /// Entries in the composer's More options, including explicit-only choices.
+    func composerPoolEntries(mode: RunMode, projectScoped: Bool) -> [HarnessPoolSection.Entry] {
+        // Unlike the primary/Auto choices this includes enabled manual-only
+        // lanes, e.g. raw-api. Their Auto eligibility still comes from Doctor.
+        selectableHarnesses.map {
+            .init(family: $0, lane: poolLane(for: $0, mode: mode, projectScoped: projectScoped))
+        }
+    }
+
     /// The composer pool lane for one harness (#133). `availability(for:mode:)`
     /// stays the Auto truth; this adds explicit eligibility from the doctor's
     /// enabled intents. Blocks that bind every selection — no doctor row, stale

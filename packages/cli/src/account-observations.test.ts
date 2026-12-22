@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { composeSpawnEnv, defineHarnessProgram } from "@claudexor/core";
 import { createFakeHarness } from "@claudexor/harness-fake";
 import { CredentialProfile, type CredentialProfileStatus } from "@claudexor/schema";
 import {
@@ -6,6 +7,19 @@ import {
   displayAccountObservation,
   retainAccountProbeObservations,
 } from "./account-observations.js";
+
+/** The environment patch each program observation was asked with. */
+const observedPatches = vi.hoisted(() => [] as Array<{ id?: string; patch: unknown }>);
+vi.mock("@claudexor/core", async (load) => {
+  const core = await load<typeof import("@claudexor/core")>();
+  return {
+    ...core,
+    observeHarnessProgram: (...args: Parameters<typeof core.observeHarnessProgram>) => {
+      observedPatches.push({ id: args[0]?.id, patch: args[1] });
+      return core.observeHarnessProgram(...args);
+    },
+  };
+});
 
 beforeEach(() => accountObservations.invalidate());
 
@@ -103,4 +117,39 @@ describe.each(["profile", "account"] as const)("retained %s probes", (kind) => {
       expect(f.probe).toHaveBeenCalledTimes(2);
     }
   });
+});
+
+it("keeps provider selectors out of Claude's version reads only", async () => {
+  vi.stubEnv("ANTHROPIC_BASE_URL", "https://selector.invalid");
+  vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+  try {
+    for (const harness of ["claude", "other-harness"]) {
+      const f = fixture("profile", harness);
+      const program = defineHarnessProgram({
+        id: harness,
+        overrideEnv: "ACCOUNT_OBSERVATION_TEST_BIN",
+        launchers: [{ name: "account-observation-missing" }],
+        installationEnv: [],
+        platforms: {},
+      });
+      const adapter = retainAccountProbeObservations({
+        ...createFakeHarness("fake-success"),
+        program,
+        probeCredentialProfile: f.probe,
+      });
+      observedPatches.length = 0;
+      await adapter.probeCredentialProfile!(f.profile);
+      const asked = observedPatches.filter((call) => call.id === harness);
+      expect(asked.length).toBeGreaterThan(0);
+      for (const { patch } of asked) {
+        const env = composeSpawnEnv("mirror_native", patch as Record<string, string | null>);
+        const kept = harness !== "claude";
+        expect(env.ANTHROPIC_BASE_URL).toBe(kept ? "https://selector.invalid" : undefined);
+        expect(env.CLAUDE_CODE_USE_BEDROCK).toBe(kept ? "1" : undefined);
+        expect(env.PATH).toBe(composeSpawnEnv("mirror_native").PATH);
+      }
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

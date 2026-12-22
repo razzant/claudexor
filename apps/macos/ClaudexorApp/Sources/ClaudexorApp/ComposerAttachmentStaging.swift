@@ -11,8 +11,18 @@ struct ComposerAttachmentSource: Equatable, Sendable {
     var mime: String
 
     static func pickedFile(_ url: URL) -> ComposerAttachmentSource {
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-            ?? "application/octet-stream"
+        // Use the same labels as CLI ingress where CoreTypes prefers aliases.
+        // A MIME label neither converts bytes nor makes a lane capable.
+        let ext = url.pathExtension.lowercased()
+        let mime = switch ext {
+        case "wav": "audio/wav"
+        case "m4a": "audio/mp4"
+        case "mp3": "audio/mpeg"
+        case "ogg", "oga", "opus": "audio/ogg"
+        case "weba": "audio/webm"
+        case "webm": "video/webm"
+        default: UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+        }
         return .init(
             url: url,
             name: url.lastPathComponent,
@@ -178,9 +188,20 @@ enum ComposerAttachmentStager {
                 lanes: lanes
             )
             guard admission.canSend else {
-                result.notices.append(
-                    "Skipped \(source.name): \(refusalMessage(admission))"
-                )
+                let remedy = refusalMessage(admission)
+                var hint = ""
+                if source.url.pathExtension.lowercased() == "webm", source.mime == "video/webm" {
+                    // Local inputs label .webm as video. Offer the explicit audio
+                    // extension only when the same selection would admit that file.
+                    var audio = descriptor
+                    audio.mime = "audio/webm"
+                    if ComposerAttachmentAdmission.resolve(
+                        poolMode: poolMode, attachments: prospective + [audio], lanes: lanes
+                    ).canSend {
+                        hint = " If it contains only audio, save a copy with the .weba extension and attach that copy. Renaming does not convert the recording."
+                    }
+                }
+                result.notices.append("Skipped \(source.name): \(remedy)\(hint)")
                 continue
             }
 
@@ -348,8 +369,8 @@ enum ComposerAttachmentStager {
             again = "It was not attached: pick a smaller file after changing the pool."
         case .fewerFilesAndPool(let smaller):
             again = smaller
-                ? "It was not attached: pick a smaller file after changing the pool and removing attachments to fit its count."
-                : "It was not attached: pick it again after changing the pool and removing attachments to fit its count."
+                ? "It was not attached: pick a smaller file after changing the pool and removing attachments to fit its limits."
+                : "It was not attached: pick it again after changing the pool and removing attachments to fit its limits."
         case .fewerFiles, .remove, nil: again = "It was not attached."
         }
         return [exact, pool, again].filter { !$0.isEmpty }.joined(separator: " ")

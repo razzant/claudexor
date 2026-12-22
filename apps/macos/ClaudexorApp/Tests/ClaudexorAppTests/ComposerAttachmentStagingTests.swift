@@ -45,7 +45,7 @@ import Testing
         // macOS 26 CoreTypes names an Opus voice note `audio/ogg` and declares WebM too.
         let expected = [
             "clip.mp4": "video/mp4", "clip.webm": "video/webm", "voice.ogg": "audio/ogg",
-            "note.opus": "audio/ogg", "tone.wav": "audio/vnd.wave", "memo.m4a": "audio/x-m4a",
+            "note.opus": "audio/ogg", "tone.wav": "audio/wav", "memo.m4a": "audio/mp4",
             "scan.pdf": "application/pdf",
         ]
         var sources: [ComposerAttachmentSource] = []
@@ -68,6 +68,64 @@ import Testing
             sources: sources, existing: [], poolMode: .explicit, lanes: [textLane])
         #expect(refused.attachments.isEmpty)
         #expect(refused.notices.count == sources.count)
+    }
+
+    @Test func ordinaryAudiosUseCanonicalMIMEsAndDoNotChangeThePool() {
+        let mimeTypes = ["audio/wav", "audio/mp4", "audio/mpeg", "audio/ogg", "audio/webm"]
+        let names = ["Tone.WAV", "Voice.M4A", "Track.mp3", "Note.ogg", "Clip.WEBA"]
+        let sources = names.map { ComposerAttachmentSource.pickedFile(URL(fileURLWithPath: "/synthetic/\($0)")) }
+        let bytes = Data([0x52, 0x49, 0x46, 0x46])
+        let audio = ComposerAttachmentLane(id: "audio", inputs: [
+            .init(kind: "file", mimeTypes: mimeTypes, maxBytes: 8, maxCount: 5, transport: "base64_inline")
+        ])
+        let legacy = ComposerAttachmentLane(id: "older", inputs: textLane.inputs)
+        let manual = ComposerAttachmentLane(id: "paid-manual", inputs: audio.inputs, manualOnly: true)
+
+        func stage(_ mode: ComposerAttachmentPoolMode) -> ComposerAttachmentStagingResult {
+            ComposerAttachmentStager.stage(sources: sources, existing: [], poolMode: mode,
+                lanes: [audio, legacy, manual], metadata: { _ in .init(sizeBytes: bytes.count) },
+                load: { _, _ in bytes })
+        }
+        let auto = stage(.auto)
+        #expect(auto.notices.isEmpty)
+        #expect(auto.attachments.map(\.mime) == mimeTypes)
+        #expect(auto.attachments.map(\.name) == names)
+        #expect(auto.attachments.allSatisfy { $0.kind == "file" && $0.data == bytes })
+        let descriptors = auto.attachments.map {
+            ComposerAttachmentDescriptor(id: $0.id.uuidString, kind: $0.kind, mime: $0.mime,
+                                         name: $0.name, sizeBytes: $0.data.count)
+        }
+        let decision = ComposerAttachmentAdmission.resolve(poolMode: .auto, attachments: descriptors,
+                                                          lanes: [audio, legacy, manual])
+        #expect(decision.admittedLaneIDs == ["audio"])
+        #expect(stage(.explicit).attachments.isEmpty)
+        #expect(ComposerAttachmentDisclosure.preview(descriptors, lanes: [audio, legacy, manual],
+            admittedIDs: decision.admittedLaneIDs) ==
+            "Attachment routes: audio: inline attachment. The engine resolves the actual recipient when you send.")
+    }
+
+    @Test func ambiguousWebMOffersTheExplicitAudioExtensionOnlyWhenItFits() {
+        let lane = ComposerAttachmentLane(id: "codex", inputs: [
+            .init(kind: "file", mimeTypes: ["audio/webm"], maxBytes: 8,
+                  maxCount: 1, transport: "base64_inline")
+        ])
+        var reads = 0
+        func stage(_ name: String, size: Int) -> ComposerAttachmentStagingResult {
+            let source = ComposerAttachmentSource.pickedFile(URL(fileURLWithPath: "/synthetic/\(name)"))
+            return ComposerAttachmentStager.stage(sources: [source], existing: [],
+                poolMode: .explicit, lanes: [lane], metadata: { _ in .init(sizeBytes: size) },
+                load: { _, _ in reads += 1; return Data(repeating: 7, count: size) })
+        }
+        let ambiguous = stage("clip.WEBM", size: 4)
+        #expect(ambiguous.attachments.isEmpty)
+        #expect(ambiguous.notice?.contains("If it contains only audio, save a copy with the .weba extension") == true)
+        #expect(stage("clip.webm", size: 9).notice?.contains(".weba extension") == false)
+        #expect(reads == 0)
+        let audio = stage("clip.weba", size: 4)
+        #expect(audio.notices.isEmpty)
+        #expect(audio.attachments.map(\.mime) == ["audio/webm"])
+        #expect(audio.attachments.map(\.data) == [Data(repeating: 7, count: 4)])
+        #expect(reads == 1)
     }
 
     /// A mixed selection skips the video and says how to send it: keep only the
@@ -145,7 +203,7 @@ import Testing
         #expect(loadCount == 0)
         #expect(result.attachments.isEmpty)
         #expect(result.notices == [
-            "Skipped third.mp4: codex does not accept file video/mp4. openrouter accepts at most 2 matching attachment(s). Attachments are incompatible with codex, openrouter. Only openrouter accepts this type, within its limits (openrouter limits video/mp4 to 20971520 bytes. openrouter accepts at most 2 matching attachment(s).): keep only openrouter in the explicit pool, remove matching attachments to fit the count and choose a smaller file, or remove them. It was not attached: pick a smaller file after changing the pool and removing attachments to fit its count.",
+            "Skipped third.mp4: codex does not accept file video/mp4. openrouter accepts at most 2 matching attachment(s). Attachments are incompatible with codex, openrouter. Only openrouter accepts this type, within its limits (openrouter limits video/mp4 to 20971520 bytes. openrouter accepts at most 2 matching attachment(s).): keep only openrouter in the explicit pool, remove attachments to fit the limits and choose a smaller file, or remove them. It was not attached: pick a smaller file after changing the pool and removing attachments to fit its limits.",
         ])
     }
 

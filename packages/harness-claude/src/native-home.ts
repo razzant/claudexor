@@ -2,6 +2,7 @@ import { CLAUDE_CAPABILITY_PROFILE } from "./capability-profile.js";
 import { existsSync, lstatSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import {
+  composeBaseEnv,
   normalizeThroughExistingAncestor,
   providerScrubEnv,
   needsScopedHomeKeychainBridge,
@@ -16,6 +17,34 @@ import {
 
 export const CLAUDE_KEYCHAIN_BRIDGE_ENV = "CLAUDEXOR_CLAUDE_KEYCHAIN_BRIDGE";
 export const CLAUDE_NATIVE_DIR_ENV = "CLAUDEXOR_CLAUDE_NATIVE_DIR";
+
+/**
+ * Inherited settings that could replace a managed login or the requested
+ * model: any Anthropic variable (key, token, profile, header, endpoint,
+ * federation, model override), a cloud route selector or another OAuth token.
+ * Windows names are case-insensitive, so the match is too.
+ */
+export const CLAUDE_PROVIDER_SELECTOR = /^(?:ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_)/i;
+
+/**
+ * `env` with every provider credential (the shared provider scrub, any vendor's
+ * key or token) and every Claude selector, its own and the daemon's inherited
+ * ones, set to null (an env patch deletes it). Preparation reads (login status,
+ * `--help`, `--version`) use this: they need no credential, and no inherited
+ * setting may pick another credential, route or model. PATH, the config dir and
+ * the rest stay as given; an Agent run keeps the credentials it was explicitly
+ * given and never calls this.
+ */
+export function selectorFreeEnv(
+  env: Record<string, string | null | undefined> = {},
+): Record<string, string | null | undefined> {
+  const scrub = providerScrubEnv();
+  const out = { ...env, ...scrub };
+  for (const key of [...Object.keys(composeBaseEnv("mirror_native")), ...Object.keys(out)])
+    if (CLAUDE_PROVIDER_SELECTOR.test(key) || Object.hasOwn(scrub, key.toUpperCase()))
+      out[key] = null;
+  return out;
+}
 
 export interface ClaudeNativeHomeOptions {
   platform?: NodeJS.Platform;

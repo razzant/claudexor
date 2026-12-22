@@ -73,6 +73,15 @@ function modelRetryDigest(request: ModelCallRequest): string {
   const { account: _account, retryOfOperationId: _retry, ...generation } = request;
   return hash(generation);
 }
+function catalogSignature(catalog: ControlModelCatalogResponse): string {
+  return hash([
+    catalog.accountFingerprint,
+    catalog.capabilityFingerprint,
+    catalog.clientVersion,
+    catalog.clientVersionSource,
+    [...catalog.models].sort((a, b) => a.id.localeCompare(b.id)),
+  ]);
+}
 
 /** Catalog fingerprints are invalidation tokens, NEVER cached admission. Every
  * selection still reads a fresh per-account catalog. Producer-bound contributions
@@ -98,13 +107,7 @@ export class ModelCapabilityLedger {
     const id = subject(harnessId, catalog.credentialProfileId);
     const old = this.catalogs.get(id);
     if (old && old.generation === generation && old.observedAt > catalog.observedAt) return false;
-    const signature = hash([
-      catalog.accountFingerprint,
-      catalog.capabilityFingerprint,
-      catalog.clientVersion,
-      catalog.clientVersionSource,
-      [...catalog.models].sort((a, b) => a.id.localeCompare(b.id)),
-    ]);
+    const signature = catalogSignature(catalog);
     if (old?.signature === signature && old.generation === generation) {
       old.observedAt = catalog.observedAt;
       return true;
@@ -132,6 +135,33 @@ export class ModelCapabilityLedger {
       revision: this.catalogs.get(subject(harnessId, catalog.credentialProfileId))?.revision ?? -1,
       order: ++this.sequence,
     };
+  }
+
+  /**
+   * A read observeCatalog refused because a newer read of the same known
+   * generation was recorded first. Identical content binds to the recorded
+   * revision; different content is bound already changed (revision -1 is never
+   * current), since that newer read proves this one stale. Undefined while the
+   * generation is unknown or has moved: the generation fence decides those.
+   */
+  bindSuperseded(
+    harnessId: string,
+    catalog: ControlModelCatalogResponse,
+    generation: number,
+    model: string,
+  ): CapabilityBinding | undefined {
+    const recorded = this.catalogs.get(subject(harnessId, catalog.credentialProfileId));
+    if (
+      !recorded ||
+      !Number.isFinite(generation) ||
+      recorded.generation !== generation ||
+      this.credentials.generation(harnessId, catalog.credentialProfileId) !== generation
+    )
+      return undefined;
+    const binding = this.bind(harnessId, catalog, model);
+    return recorded.signature === catalogSignature(catalog)
+      ? binding
+      : { ...binding, revision: -1 };
   }
 
   current(binding: CapabilityBinding): boolean {

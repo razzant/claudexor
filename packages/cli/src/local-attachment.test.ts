@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { openLocalAttachment, resolveLocalAttachment } from "./local-attachment.js";
+import { webm } from "../../harness-codex/src/test-support/audio.js";
+import {
+  attachmentTypeFor,
+  openLocalAttachment,
+  resolveLocalAttachment,
+} from "./local-attachment.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
 
@@ -31,6 +36,7 @@ describe("resolveLocalAttachment", () => {
     ["clip.mp4", "video/mp4"],
     ["clip.MOV", "video/quicktime"],
     ["clip.webm", "video/webm"],
+    ["voice.weba", "audio/webm"],
     ["voice.ogg", "audio/ogg"],
     ["voice.oga", "audio/ogg"],
     ["voice.opus", "audio/ogg"],
@@ -49,6 +55,29 @@ describe("resolveLocalAttachment", () => {
       path,
       sizeBytes: 11,
     });
+  });
+
+  it("keeps WebM routing stable across local attachment selection and keyed import", () => {
+    const root = reapMk(join(tmpdir(), "claudexor-local-webm-"));
+    const audioOnly = webm(1, [2]);
+    for (const [name, bytes, mime] of [
+      ["voice.webm", audioOnly, "video/webm"],
+      ["VOICE.WEBM", webm(2, [2, 2]), "video/webm"],
+      ["call.webm", webm(3, [1, 2]), "video/webm"],
+      ["screen.webm", webm(4, [1]), "video/webm"],
+      ["subtitles.webm", webm(5, [17]), "video/webm"],
+      ["cut.webm", webm(6, [2]).subarray(0, 40), "video/webm"],
+      ["empty.webm", Buffer.alloc(0), "video/webm"],
+      ["voice.weba", audioOnly, "audio/webm"],
+    ] as const) {
+      const path = join(root, name);
+      expect(attachmentTypeFor(path).mime).toBe(mime); // valid without a source
+      writeFileSync(path, bytes);
+      expect([name, resolveLocalAttachment(path, false)]).toMatchObject([
+        name,
+        { kind: "file", mime, sizeBytes: bytes.length },
+      ]);
+    }
   });
 
   it("rejects symlinks and non-regular sources before upload", () => {

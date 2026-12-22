@@ -51,6 +51,7 @@ import { listAgyModels } from "./models.js";
 import { AGY_KNOWN_MODELS } from "./known-models.js";
 import { applyAgyRunProcessing, prepareAgyProcessing } from "./processing.js";
 import { prepareAgyRunInput } from "./run-input.js";
+import { agyAttachmentInputs, watchAgyAttachments } from "./attachments.js";
 import { withAgyTurnSessionPolicy, type AgyTurnSessionPolicyHandle } from "./session-policy.js";
 import {
   confirmAgyWorkspaceWriteProgram,
@@ -234,7 +235,10 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
           known_models: [...AGY_KNOWN_MODELS],
           known_models_verified_against: AGY_VENDOR_CLI_VERSION,
         },
-        capability_profile: AGY_CAPABILITY_PROFILE,
+        capability_profile: {
+          ...AGY_CAPABILITY_PROFILE,
+          attachment_inputs: agyAttachmentInputs(version),
+        },
         auth_modes: ["local_session"],
         access_profiles_supported: ["readonly", "workspace_write", "full", "inherit_native"],
       });
@@ -472,11 +476,10 @@ async function* runAgy(
     return ev;
   };
 
-  const cli =
-    spec.access === "workspace_write"
-      ? yield* observeAgyWorkspaceWriteCli(spec, route.env, call.cancel)
-      : null;
-  if (spec.access === "workspace_write" && !cli) return;
+  // Write access and attachments depend on the version of the agy this run launches.
+  const versioned = spec.access === "workspace_write" || (spec.attachments?.length ?? 0) > 0;
+  const cli = versioned ? yield* observeAgyWorkspaceWriteCli(spec, route.env, call.cancel) : null;
+  if (versioned && !cli) return;
 
   // Read grant, session policy (readonly or workspace_write), and inline or file input (#653).
   const access = yield* prepareAgyRunInput(spec, route.home, cli?.facts);
@@ -500,6 +503,8 @@ async function* runAgy(
   // parent snapshot (Turn 0's file is removed on exit; continuations verify the
   // profile settings revision before spawning, #818).
   const resumeId = spec.resume_session_id?.trim() || null;
+  // What the launched agy did with offered copies, read from its own frames.
+  const watch = watchAgyAttachments(access.attachments);
   const run = async function* (policy: AgyTurnSessionPolicyHandle) {
     const launch = access.forLaunch(policy.settingsWritten);
     if (launch.accessNote) yield launch.accessNote;
@@ -512,6 +517,8 @@ async function* runAgy(
       initialUsageBaseline: resumeId ? call.usageStore.get(profile.profile_id, resumeId) : null,
       onConfirmedUsage: (id, usage) => call.usageStore.set(profile.profile_id, id, usage),
       confirmPolicy: () => policy.confirmContinuationPolicy(),
+      // A copy that may have been read leaves this call one native dispatch.
+      singleNativeDispatch: watch.exposed,
       ...(cli
         ? {
             confirmProgram: (signal) =>
@@ -521,28 +528,31 @@ async function* runAgy(
       launch: (vendor) =>
         (async function* () {
           try {
-            yield* runCliHarness({
-              program: AGY_PROGRAM,
-              bin: AGY_BIN(),
-              args: vendor.args,
-              input: vendor.input,
-              spec: vendor.spec,
-              env: route.env,
-              windowsConsole: AGY_WINDOWS_CONSOLE,
-              label: "agy",
-              redact: redactSecrets,
-              observeStderr: vendor.observeStderr,
-              parseStderrFailure: vendor.parseStderrFailure,
-              parseEvent: vendor.parseEvent,
-              ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
-            });
+            yield* watch.launch(
+              runCliHarness({
+                program: AGY_PROGRAM,
+                bin: AGY_BIN(),
+                args: vendor.args,
+                input: vendor.input,
+                spec: vendor.spec,
+                env: route.env,
+                windowsConsole: AGY_WINDOWS_CONSOLE,
+                label: "agy",
+                redact: redactSecrets,
+                observeStderr: vendor.observeStderr,
+                parseStderrFailure: vendor.parseStderrFailure,
+                parseEvent: watch.parser(vendor.parseEvent),
+                ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
+                onLaunched: watch.started,
+              }),
+            );
           } finally {
             policy.disposeInitial();
           }
         })(),
     });
   };
-  for await (const ev of withAgyTurnSessionPolicy(
+  const events = withAgyTurnSessionPolicy(
     {
       settings,
       sessionId: spec.session_id,
@@ -553,7 +563,6 @@ async function* runAgy(
       policyRevision: access.policyRevision,
     },
     run,
-  )) {
-    yield stampProfile(ev);
-  }
+  );
+  for await (const ev of watch.delivery(events)) yield stampProfile(ev);
 }

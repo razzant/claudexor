@@ -565,14 +565,16 @@ describe("raw model operation HTTP surface", () => {
       maxInputImagesProvenance: "fixture",
       supportedOptions: ["size", "quality", "background", "n"],
     };
-    const audioInput = {
-      format: "wav",
-      encoding: "pcm_s16le",
-      sampleRateHz: 16000,
-      channels: 1,
-      maxSeconds: 600,
-      maxBlocks: 1,
-    };
+    const inputClasses = [
+      {
+        kind: "file",
+        mime_types: ["audio/wav"],
+        max_bytes: 52_428_800,
+        max_count: 128,
+        transport: "base64_inline",
+        roles: ["user", "tool"],
+      },
+    ];
     const modelSources = vi.fn(async (view?: "accounts") => ({
       sources: [
         view
@@ -580,7 +582,7 @@ describe("raw model operation HTTP surface", () => {
               ...source,
               processingPreferences: ["standard", "fast", "economy"],
               accountCatalog: true,
-              audioInput,
+              inputClasses: structuredClone(inputClasses),
               imageGeneration: structuredClone(imageGeneration),
             }
           : source,
@@ -600,16 +602,16 @@ describe("raw model operation HTTP surface", () => {
       },
     ]);
     expect(
-      await (await f.request("/model-sources?view=accounts&includeAudioInput=false")).json(),
+      await (await f.request("/model-sources?view=accounts&includeInputClasses=false")).json(),
     ).toEqual(accounts);
     expect(
-      await (await f.request("/model-sources?view=accounts&includeAudioInput=true")).json(),
+      await (await f.request("/model-sources?view=accounts&includeInputClasses=true")).json(),
     ).toEqual({
-      sources: [{ ...accounts.sources[0], audioInput }],
+      sources: [{ ...accounts.sources[0], inputClasses }],
     });
     const sources = OPERATION_CATALOG.operations.find((op) => op.path === "/v2/model-sources");
     expect(sources?.parameters).toContainEqual(
-      expect.objectContaining({ name: "includeAudioInput", enum: ["true", "false"] }),
+      expect.objectContaining({ name: "includeInputClasses", enum: ["true", "false"] }),
     );
     const legacy = (await (await f.request("/model-sources/codex/models")).json()) as {
       models: Array<Record<string, unknown>>;
@@ -644,9 +646,10 @@ describe("raw model operation HTTP surface", () => {
       "view=unknown",
       "view=accounts&view=accounts",
       "extra=true",
-      "includeAudioInput=true",
-      "view=accounts&includeAudioInput=yes",
-      "view=accounts&includeAudioInput=true&includeAudioInput=false",
+      "includeInputClasses=true",
+      "view=accounts&includeInputClasses=yes",
+      "view=accounts&includeInputClasses=true&includeInputClasses=false",
+      "view=accounts&includeAudioInput=true",
     ]) {
       expect((await f.request(`/model-sources?${query}`)).status).toBe(400);
     }

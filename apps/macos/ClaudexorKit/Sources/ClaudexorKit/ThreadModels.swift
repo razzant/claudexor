@@ -170,6 +170,15 @@ public struct ThreadTurnContinuity: Codable, Sendable, Equatable {
     }
 }
 
+/// The engine's record of what was attached to a turn, without resource bytes,
+/// paths or a claim that a harness or model received them.
+public struct ThreadAttachmentInfo: Codable, Sendable, Equatable {
+    public let kind: String
+    public let mime: String
+    public let name: String
+    public let sizeBytes: Int
+}
+
 public struct ThreadTurnInfo: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let threadId: String
@@ -189,6 +198,7 @@ public struct ThreadTurnInfo: Codable, Sendable, Identifiable, Equatable {
     public let planReadinessOverridden: Bool
     public let kind: String?
     public let prompt: String
+    public let attachments: [ThreadAttachmentInfo]?
     /// Embedded run card (state + honest outcome) so the chat renders without N+1.
     public let run: TurnRunCard?
     /// Present when the turn's run could not be enqueued (refusal reason);
@@ -200,7 +210,7 @@ public struct ThreadTurnInfo: Codable, Sendable, Identifiable, Equatable {
 
     public init(id: String, threadId: String, runId: String?, parentRunId: String?,
                 answersPlanRunId: String? = nil, planRunId: String?, kind: String?, prompt: String,
-                run: TurnRunCard?,
+                run: TurnRunCard?, attachments: [ThreadAttachmentInfo]? = nil,
                 planHash: String? = nil, planReadinessOverridden: Bool = false,
                 enqueueError: TurnEnqueueErrorInfo? = nil,
                 continuity: ThreadTurnContinuity? = nil, createdAt: String) {
@@ -215,6 +225,7 @@ public struct ThreadTurnInfo: Codable, Sendable, Identifiable, Equatable {
         self.kind = kind
         self.prompt = prompt
         self.run = run
+        self.attachments = attachments
         self.enqueueError = enqueueError
         self.continuity = continuity
         self.createdAt = createdAt
@@ -222,7 +233,7 @@ public struct ThreadTurnInfo: Codable, Sendable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, threadId, runId, parentRunId, answersPlanRunId, planRunId, planHash,
-             planReadinessOverridden, kind, prompt, run, enqueueError, continuity, createdAt
+             planReadinessOverridden, kind, prompt, run, attachments, enqueueError, continuity, createdAt
     }
 
     // Custom decode so the Ф2 plan-provenance fields default honestly when a
@@ -242,6 +253,7 @@ public struct ThreadTurnInfo: Codable, Sendable, Identifiable, Equatable {
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? nil
         prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
         run = try c.decodeIfPresent(TurnRunCard.self, forKey: .run) ?? nil
+        attachments = try c.decodeIfPresent([ThreadAttachmentInfo].self, forKey: .attachments)
         enqueueError = try c.decodeIfPresent(TurnEnqueueErrorInfo.self, forKey: .enqueueError) ?? nil
         continuity = try c.decodeIfPresent(ThreadTurnContinuity.self, forKey: .continuity) ?? nil
         createdAt = try c.decode(String.self, forKey: .createdAt)

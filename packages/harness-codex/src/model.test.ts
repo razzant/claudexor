@@ -13,6 +13,7 @@ import {
   ModelCatalogEntry,
 } from "@claudexor/schema";
 import { createCodexModelAdapter, parseCodexModelCatalog } from "./model.js";
+import { computeCodexAccountFingerprint } from "./model-auth.js";
 import { CODEX_REQUEST_COMPRESSION_ENV } from "./request-compression.js";
 import {
   CODEX_HTTP_CLIENT_VERSION,
@@ -204,6 +205,99 @@ describe("audio on the physical Codex model request", () => {
     expect(result).toMatchObject({
       outcome: "failed",
       problem: { code: "unsupported_parameter", context: { parameter: param } },
+    });
+    expect(JSON.stringify(result)).not.toContain(data);
+    expect(singlePost(f).input).toContainEqual({
+      type: "message",
+      role: "user",
+      content: [{ type: "input_audio", audio_url: `data:audio/wav;base64,${data}` }],
+    });
+  });
+
+  it("sends audio in a tool output and keeps a refusal that names it", async () => {
+    const data = wav(96_000, { rate: 48_000 }).toString("base64");
+    const param = "input[3].output[1].audio_url";
+    const f = setup(() =>
+      Response.json(
+        { error: { code: "unsupported_parameter", param, message: data } },
+        { status: 400 },
+      ),
+    );
+    f.request.messages.push(
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "call_clip", type: "function", function: { name: "probe", arguments: "{}" } },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_clip",
+        content: [
+          { type: "text", text: "recorded" },
+          { type: "input_audio", input_audio: { format: "wav", data } },
+        ],
+      },
+    );
+    const result = await f.adapter.invoke(f.request, f.context);
+    expect(result).toMatchObject({
+      outcome: "failed",
+      problem: { code: "unsupported_parameter", context: { parameter: param } },
+    });
+    expect(JSON.stringify(result)).not.toContain(data);
+    expect(singlePost(f).input).toContainEqual({
+      type: "function_call_output",
+      call_id: "call_clip",
+      output: [
+        { type: "input_text", text: "recorded" },
+        { type: "input_audio", audio_url: `data:audio/wav;base64,${data}` },
+      ],
+    });
+  });
+
+  it("refuses a recording over 20 minutes before dispatch and names its duration", async () => {
+    const f = setup();
+    const data = wav(1200 * 100 + 1, { rate: 100 }).toString("base64");
+    f.request.messages.push({
+      role: "user",
+      content: [{ type: "input_audio", input_audio: { format: "wav", data } }],
+    });
+    const result = await f.adapter.invoke(f.request, f.context);
+    expect(result).toMatchObject({
+      outcome: "failed",
+      problem: {
+        code: "invalid_request",
+        message:
+          "Audio at messages[2].content[0] lasts 1200.01 seconds; Codex accepts at most 1200 seconds (20 minutes) per recording.",
+      },
+    });
+    expect(f.onDispatch).not.toHaveBeenCalled();
+  });
+
+  it("names Responses' audio refusal for the request without blaming the account", async () => {
+    const data = wav(96_000, { rate: 48_000 }).toString("base64");
+    const f = setup(() =>
+      Response.json(
+        { error: { code: "audio_too_large", message: "The combined audio input is too large." } },
+        { status: 400 },
+      ),
+    );
+    f.request.messages.push({
+      role: "user",
+      content: [{ type: "input_audio", input_audio: { format: "wav", data } }],
+    });
+    const result = await f.adapter.invoke(f.request, f.context);
+    expect(result).toMatchObject({
+      outcome: "failed",
+      problem: {
+        code: "invalid_request",
+        context: {
+          httpStatus: 400,
+          vendorCode: "audio_too_large",
+          failure: { cause: "bad_request", scope: "request" },
+        },
+      },
     });
     expect(JSON.stringify(result)).not.toContain(data);
     expect(singlePost(f).input).toContainEqual({
@@ -2495,5 +2589,119 @@ describe("a catalog read that never reached the provider", () => {
       expect(refusal).toMatchObject({ problem: { code: "catalog_unavailable" } });
       expect(refusal).toHaveProperty("problem.context", {});
     }
+  });
+});
+
+describe("explicit input requirements on a direct Codex invoke", () => {
+  const own = computeCodexAccountFingerprint("account-one", "user-one");
+  const gets = (f: ReturnType<typeof setup>) =>
+    f.fetcher.mock.calls.filter(([, init]) => init?.method !== "POST").length;
+  const posts = (f: ReturnType<typeof setup>) =>
+    f.fetcher.mock.calls.filter(([, init]) => init?.method === "POST").length;
+  const { input_modalities: _declared, ...entry } = catalog.models[0]!;
+  const declaring = (modalities?: string[]) => ({
+    models: [{ ...entry, ...(modalities ? { input_modalities: modalities } : {}) }],
+  });
+  const listing = (f: ReturnType<typeof setup>, body: unknown) =>
+    f.fetcher.mockImplementation(async (_url, init) =>
+      init?.method === "POST" ? terminal() : Response.json(body),
+    );
+  const requiring = (
+    f: ReturnType<typeof setup>,
+    account: ModelCallRequest["account"] = f.request.account,
+    requirements: Record<string, unknown> = {
+      modalities: ["audio"],
+      ...(account.mode === "pin" ? { accountFingerprint: own } : {}),
+    },
+  ) => ModelCallRequest.parse({ ...f.request, account, inputRequirements: requirements });
+
+  it.each([
+    ["pin", { mode: "pin", profileId: "work" }],
+    ["auto", { mode: "auto" }],
+  ] as const)(
+    "a %s request sends once after its fresh catalog proves the input",
+    async (_mode, account) => {
+      const f = setup();
+      listing(f, declaring(["text", "image", "audio"]));
+      const result = await f.adapter.invoke(requiring(f, account), f.context);
+      expect(result).toMatchObject({ outcome: "completed", problem: null });
+      expect(gets(f)).toBe(1);
+      expect(posts(f)).toBe(1);
+      expect(f.onDispatch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["modalities_missing", declaring(["text", "image"])],
+    ["modalities_unknown", declaring()],
+    ["model_unlisted", { models: [{ ...entry, slug: "model-two" }] }],
+    ["model_ambiguous", { models: [entry, entry] }],
+  ])("refuses as %s before any send", async (reason, body) => {
+    const f = setup();
+    listing(f, body);
+    const result = await f.adapter.invoke(requiring(f), f.context);
+    expect(result).toMatchObject({
+      outcome: "failed",
+      message: null,
+      problem: { code: "input_requirements_unmet", context: { inputRequirement: reason } },
+    });
+    expect(result.problem!.message).toContain("Nothing was sent.");
+    expect(posts(f)).toBe(0);
+    expect(f.onDispatch).not.toHaveBeenCalled();
+  });
+
+  it("another account answering for the pin fails auth_changed; an unknown identity proves nothing", async () => {
+    const f = setup();
+    listing(f, declaring(["audio"]));
+    const foreign = await f.adapter.invoke(
+      requiring(f, f.request.account, { modalities: ["audio"], accountFingerprint: "another" }),
+      f.context,
+    );
+    expect(foreign.problem).toMatchObject({
+      code: "auth_changed",
+      context: { inputRequirement: "account_changed" },
+    });
+    const auth = JSON.parse(await f.readAuthFile());
+    auth.tokens.id_token = `fixture.${Buffer.from("{}").toString("base64url")}.signature`;
+    f.readAuthFile.mockResolvedValue(JSON.stringify(auth));
+    const unknown = await f.adapter.invoke(requiring(f), f.context);
+    expect(unknown.problem).toMatchObject({
+      code: "input_requirements_unmet",
+      context: { inputRequirement: "account_unknown" },
+    });
+    expect(posts(f)).toBe(0);
+    expect(f.onDispatch).not.toHaveBeenCalled();
+  });
+
+  it("never proves a requirement from a remembered catalog; an ordinary request still reuses it", async () => {
+    const f = setup(undefined, undefined, {
+      ...VERIFIED_CLIENT,
+      program: { path: "/fixture/codex", version: "0.156.1" },
+      programKey: "program-1",
+    });
+    listing(f, declaring(["text", "image", "audio"]));
+    const context = { ...f.context, reuseCatalog: true, credentialGeneration: 1 };
+    await f.adapter.catalog(context);
+    expect((await f.adapter.invoke(f.request, context)).outcome).toBe("completed");
+    expect(gets(f)).toBe(1);
+    expect((await f.adapter.invoke(requiring(f), context)).outcome).toBe("completed");
+    expect(gets(f)).toBe(2);
+    expect(posts(f)).toBe(2);
+  });
+
+  it("a catalog handed over for this operation decides without another read", async () => {
+    const f = setup();
+    const handed = await f.adapter.catalog(f.context);
+    const result = await f.adapter.invoke(requiring(f), { ...f.context, catalog: handed });
+    expect(result.problem).toMatchObject({
+      code: "input_requirements_unmet",
+      context: {
+        inputRequirement: "modalities_missing",
+        missingModalities: ["audio"],
+        declaredModalities: ["text", "image"],
+      },
+    });
+    expect(gets(f)).toBe(1);
+    expect(posts(f)).toBe(0);
   });
 });

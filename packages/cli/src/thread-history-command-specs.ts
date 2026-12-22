@@ -9,7 +9,7 @@ export const THREAD_HISTORY_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { prefix: ["retirement"], min: 2, max: 2 },
     ],
     usageArgs:
-      "history <id> [--limit N] [--cursor C | --before ID | --after ID | --around ID] [--include-route-receipt] [--json]",
+      "history <id> [--limit N] [--cursor C | --before ID | --after ID | --around ID] [--include-route-receipt] [--include-attachments] [--json]",
     summary:
       "Read bounded thread history, one complete-prompt part, the thread's exact export, or its retirement state; never starts a daemon",
     flags: [
@@ -22,6 +22,7 @@ export const THREAD_HISTORY_COMMAND_SPECS: readonly CliCommandSpec[] = [
       "max-bytes",
       "expected-store-id",
       "include-route-receipt",
+      "include-attachments",
       "out",
       "operation-id",
       "json",
@@ -35,6 +36,7 @@ export const THREAD_HISTORY_COMMAND_SPECS: readonly CliCommandSpec[] = [
         "around",
         "expected-store-id",
         "include-route-receipt",
+        "include-attachments",
         "json",
       ],
       prompt: ["offset", "max-bytes", "expected-store-id", "json"],

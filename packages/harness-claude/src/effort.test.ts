@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { HarnessEvent } from "@claudexor/schema";
 import { HarnessRunSpec } from "@claudexor/schema";
 import { EffortPreferenceRejectedError, normalizeEffort, resolveEffort } from "@claudexor/core";
@@ -16,6 +18,7 @@ import {
   parseClaudeEffortHelp,
 } from "./effort-probe.js";
 import { createClaudeAdapter } from "./index.js";
+import { shellQuote } from "../../core/src/test-support/process-fixtures.js";
 
 /** The run's receipt for a live-probed ladder, as the disclosure seams read it. */
 const receipt = (hint: string | null, advertised: readonly string[]) =>
@@ -487,4 +490,51 @@ describe("the RUN adapts shared-order words onto the installed ladder and refuse
       "outside the shared preference order",
     );
   });
+});
+
+describe("the --help and --version children carry no provider credential or selector", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
+
+  it.skipIf(process.platform === "win32")(
+    "spawns both without the daemon's provider credentials or selectors, PATH and config kept",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "claudexor-effort-env-"));
+      dirs.push(dir);
+      const bin = join(dir, "claude-stub");
+      // Record presence only, never the child's environment or any value.
+      writeFileSync(
+        bin,
+        "#!/bin/sh\n" +
+          'printf "%s\\n" "${ANTHROPIC_PROFILE+set}" "${ANTHROPIC_CUSTOM_HEADERS+set}" ' +
+          '"${CLAUDE_CODE_OAUTH_REFRESH_TOKEN+set}" "${CLAUDE_CODE_USE_BEDROCK+set}" ' +
+          '"${OPENAI_API_KEY+set}" "${CODEX_ACCESS_TOKEN+set}" ' +
+          '"${PATH:+present}" "${CLAUDE_CONFIG_DIR:+present}" > ' +
+          shellQuote(dir) +
+          '/"$1".env\n' +
+          'if [ "$1" = "--version" ]; then echo 2.1.89; else echo "  --effort <level> (low, high)"; fi\n',
+      );
+      chmodSync(bin, 0o755);
+      vi.resetModules();
+      vi.stubEnv("CLAUDEXOR_CLAUDE_BIN", bin);
+      vi.stubEnv("ANTHROPIC_PROFILE", "work");
+      vi.stubEnv("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: k");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh");
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      // Synthetic placeholders: another vendor's credential reaches neither child.
+      vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-key");
+      vi.stubEnv("CODEX_ACCESS_TOKEN", "synthetic-codex-token");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", join(dir, "config"));
+      const { detectClaudeVersion, probeClaudeEffortLevels } = await import("./effort-probe.js");
+      expect(await detectClaudeVersion()).toBe("2.1.89");
+      expect(await probeClaudeEffortLevels()).toEqual({ levels: ["low", "high"], live: true });
+      for (const question of ["--version", "--help"]) {
+        const env = readFileSync(join(dir, `${question}.env`), "utf8");
+        expect(env).toBe("\n\n\n\n\n\npresent\npresent\n");
+      }
+    },
+  );
 });

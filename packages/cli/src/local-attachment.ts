@@ -44,8 +44,12 @@ export function attachmentTypeFor(path: string): { mime: string; image: boolean 
     case ".mpeg":
     case ".mpg":
       return { mime: "video/mpeg", image: false };
+    // Match the app and keyed imports: .webm is video and .weba explicitly
+    // selects WebM audio. Selection never opens a file to infer its route.
     case ".webm":
       return { mime: "video/webm", image: false };
+    case ".weba":
+      return { mime: "audio/webm", image: false };
     case ".mov":
       return { mime: "video/quicktime", image: false };
     case ".wav":

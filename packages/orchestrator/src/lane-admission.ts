@@ -7,21 +7,24 @@ import {
   type RouterCandidate,
 } from "@claudexor/budget";
 import type { EventLog } from "@claudexor/event-log";
-import type {
-  AuthSourceReadiness,
-  CredentialProfile,
-  CredentialUnusableObservation,
-  CreditAdmission,
-  GlobalConfig,
-  HarnessRunSpec,
-  PaidBudget,
-  PaidFallback,
-  QuotaSnapshot,
+import {
+  AUDIO_MIME_TYPES,
+  type AuthPreference,
+  type AuthSourceReadiness,
+  type CredentialProfile,
+  type CredentialUnusableObservation,
+  type CreditAdmission,
+  type GlobalConfig,
+  type HarnessRunSpec,
+  type PaidBudget,
+  type PaidFallback,
+  type QuotaSnapshot,
 } from "@claudexor/schema";
 import { AdmissionProfileProbes } from "./account-admission-probes.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
 import { pinnedNativeAdmission } from "./auth-route-classification.js";
+import { effectiveAuthPreference } from "./credential-profiles.js";
 import { profileQuotaBlock } from "./credential-cooldown.js";
 import { pollerCredentialRejections } from "./credential-differential.js";
 import { profileHeadroomBreach } from "./credential-profile-rotation.js";
@@ -53,6 +56,7 @@ export interface LaneAdmissionContext {
   probes: AdmissionProfileProbes;
   diagnosticGeneration: DiagnosticGeneration;
   authSources: (harnessId: string) => readonly AuthSourceReadiness[];
+  authPreference: (harnessId: string) => AuthPreference;
   paidFallback: PaidFallback;
   migrationGate?: (harnessId: string) => { reason: string } | null;
   readAccountCredits?: RunCreditReader;
@@ -286,6 +290,12 @@ export async function readmitNamedNativeLane(args: NativeLaneReadmission): Promi
       probes,
       diagnosticGeneration,
       authSources: () => [], // the required named account cannot use default-store evidence
+      authPreference: (id) =>
+        effectiveAuthPreference(
+          input.authPreference,
+          config.harnesses[id]?.auth_preference,
+          config.routing.auth_preference,
+        ),
       paidFallback: config.routing.paid_fallback,
       readAccountCredits: routed.readAccountCredits,
       migrationGate,
@@ -350,6 +360,26 @@ export async function admitLaneAccount(
         : routed.authRouteEstimate === "local_session"
           ? ("vendor_native" as const)
           : null;
+  // The app-server's audio transport allows an explicitly selected API key,
+  // including a bound key profile. A doctor estimate cannot make that choice.
+  if (
+    harnessId === "codex" &&
+    profile === null &&
+    route === "managed_api_key" &&
+    ctx.authPreference(harnessId) === "auto" &&
+    ctx.input.attachments?.some((a) => a.kind === "file" && AUDIO_MIME_TYPES.includes(a.mime))
+  ) {
+    throw Object.assign(
+      new HarnessUnavailableError(
+        "Codex audio cannot switch from Auto to an OpenAI API key. Choose the key explicitly or restore native ChatGPT sign-in; nothing was sent.",
+      ),
+      {
+        category: "harness_unavailable",
+        code: "native_attachment_unavailable",
+        nextActions: ["Choose OpenAI API-key auth explicitly or restore native Codex sign-in."],
+      },
+    );
+  }
   const profileVerification = profile
     ? await ctx.credentials.selectedProfileBillingVerification(profile, ctx.probes)
     : null;

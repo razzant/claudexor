@@ -55,7 +55,11 @@ import { reasoningModeTerminal } from "./continuity-terminal.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
 import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
 import type { BudgetDenial } from "./budgetFailure.js";
-import { declaredFailure, type DeclaredFailure } from "./runTerminalResults.js";
+import {
+  declaredFailure,
+  requestRefusalFailure,
+  type DeclaredFailure,
+} from "./runTerminalResults.js";
 import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
 import { marksAgentProgress } from "./attemptOutputMarkers.js";
 import { runModelGovernedRoute } from "./modelGovernance.js";
@@ -173,6 +177,7 @@ export async function runPlannerAttempt(
     telemetry: null,
     budgetDenied: false,
   });
+  if (input.signal?.aborted) return failedPreparation("planner cancelled before dispatch");
   if (args.readmit) {
     try {
       const routed = await args.readmit();
@@ -266,9 +271,10 @@ export async function runPlannerAttempt(
         costEstimated: false,
         preStreamFailureSource: "planner-pre-stream",
       });
-    return failedPreparation(
-      `planner attempt setup failed: ${safeErrorMessage(preparation.error)}`,
-    );
+    return {
+      ...failedPreparation(`planner attempt setup failed: ${safeErrorMessage(preparation.error)}`),
+      declaredFailure: declaredFailure(preparation.error),
+    };
   }
 
   const {
@@ -427,6 +433,12 @@ export async function runPlannerAttempt(
       });
   }
 
+  // Use the settled stream's typed refusal for dispatch policy as well as the
+  // eventual report. An error event is evidence even when a reader then throws.
+  if (telemetry.requestRefusal) {
+    declared = requestRefusalFailure(telemetry.requestRefusal);
+    harnessError ??= telemetry.requestRefusal.kind;
+  }
   const modeRefusal =
     input.signal?.aborted ||
     processingDenial ||

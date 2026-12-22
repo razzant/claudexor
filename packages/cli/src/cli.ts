@@ -37,7 +37,6 @@ import {
   StructuredOutputConformance,
   TaskContract,
   type TestCommandInvocation,
-  type ResourceAttachmentRef,
   CaptureChangeInventory,
   captureInventoryLines,
   runOutcomeLabel,
@@ -91,7 +90,7 @@ import { retryCommand, runAgainCommand } from "./retry-command.js";
 import { dispatchRetainedCommand } from "./retained-command-dispatch.js";
 import { uploadCommand } from "./upload-command.js";
 import { UPLOAD_COMMAND_SPECS } from "./upload-command-specs.js";
-import { resolveLocalAttachment, type LocalAttachment } from "./local-attachment.js";
+import { cliRunAttachments, materializeCliRunAttachments } from "./run-attachments.js";
 import { uploadLocalAttachment } from "./attachment-upload.js";
 import {
   daemonOutcomeSummary,
@@ -229,29 +228,6 @@ function webPolicy(args: ParsedArgs): "off" | "auto" | "cached" | "live" | undef
   return parsed.data;
 }
 
-function attachmentPaths(args: ParsedArgs): { path: string; forceImage: boolean }[] {
-  const values: { path: string; forceImage: boolean }[] = [];
-  for (const [key, forceImage] of [
-    ["attach", false],
-    ["image", true],
-  ] as const) {
-    for (const path of flagStringList(args, key)) values.push({ path, forceImage });
-  }
-  return values;
-}
-
-function attachmentInputs(args: ParsedArgs): LocalAttachment[] | undefined {
-  const out = attachmentPaths(args).map(({ path, forceImage }) =>
-    resolveLocalAttachment(path, forceImage),
-  );
-  return out.length > 0 ? out : undefined;
-}
-
-/** Ready refs are sent as-is; the daemon admits them like every other resource ref. */
-function attachmentResources(args: ParsedArgs): ResourceAttachmentRef[] {
-  return flagStringList(args, "attach-resource").map((resourceId) => ({ resourceId }));
-}
-
 /** Per-family reviewer model map from `--reviewer-model "openai=gpt-4o-mini,anthropic=claude-haiku"`. Fails loudly on malformed input. */
 function reviewerModels(args: ParsedArgs): Partial<Record<ProviderFamily, string>> | undefined {
   return parseReviewerModelFlags(flagValues(args, "reviewer-model"));
@@ -341,8 +317,7 @@ async function orchestrate(
   let resolvedHarnesses: string[] | undefined;
   let resolvedPrimaryHarness: string | undefined;
   let resolvedModel: string | undefined;
-  let attachmentRequest: ReturnType<typeof attachmentInputs> | undefined;
-  let attachmentRefs: ResourceAttachmentRef[] = [];
+  let attachments: ReturnType<typeof cliRunAttachments>;
   let resolvedProtectedPathApprovals: ProtectedPathApproval[] | undefined;
   let resolvedInstructions: string | undefined;
   let groupMetadata: ReturnType<typeof taskGroupOptions>;
@@ -395,8 +370,7 @@ async function orchestrate(
     delegate = flagBool(args, "delegate") ? true : undefined;
     council = flagBool(args, "council") ? true : undefined;
     resolvedSynthesis = synthesisMode(args);
-    attachmentRequest = attachmentInputs(args);
-    attachmentRefs = attachmentResources(args);
+    attachments = cliRunAttachments(args);
     resolvedProtectedPathApprovals = protectedPathApprovals(args);
     resolvedInstructions = resolveInstructions(args);
     resolvedMaxSeconds = intFlag(args, "max-seconds");
@@ -490,8 +464,7 @@ async function orchestrate(
     resolvedModel,
     nFlag,
     attemptsFlag,
-    attachmentRequest,
-    attachmentRefs,
+    attachments,
     forced,
     scope,
   });
@@ -530,8 +503,7 @@ interface DaemonRunParams {
   resolvedModel: string | undefined;
   nFlag: number | undefined;
   attemptsFlag: number | undefined;
-  attachmentRequest: ReturnType<typeof attachmentInputs> | undefined;
-  attachmentRefs: ResourceAttachmentRef[];
+  attachments: ReturnType<typeof cliRunAttachments>;
   forced: { deepScan?: boolean; create?: boolean; race?: boolean };
   scope: CliRunScope;
 }
@@ -579,16 +551,11 @@ async function daemonRun(
       stream: jsonStream,
     });
   }
-  let attachmentRefs = p.attachmentRefs;
+  let attachmentRefs: Awaited<ReturnType<typeof materializeCliRunAttachments>>;
   try {
-    // Local files are uploaded first, then ready refs follow in their flag order.
-    if (p.attachmentRequest)
-      attachmentRefs = [
-        ...(await Promise.all(
-          p.attachmentRequest.map((attachment) => uploadLocalAttachment(addr, attachment)),
-        )),
-        ...attachmentRefs,
-      ];
+    attachmentRefs = await materializeCliRunAttachments(p.attachments, (file) =>
+      uploadLocalAttachment(addr, file),
+    );
   } catch (err) {
     // D-7 projector: message/code envelope, NDJSON-safe. (Previously this branch
     // ignored --json-stream and fell through to a stderr line.)

@@ -27,7 +27,7 @@ import { terminalOutcomeFacts } from "./terminalOutcome.js";
 import { captureInventorySummary } from "./captureRefusal.js";
 
 export const MEDIA_DELIVERY_WARNING =
-  "The POST with native media was attempted and may have reached the provider, but no usable answer came back; it may have been processed and billed, so it was not re-sent automatically or on another account";
+  "The request with native media was attempted and may have reached the provider, but no usable answer came back; it may have been processed and billed, so it was not re-sent automatically or on another account";
 
 /** A cancelled attempt may only have drained this into telemetry, not its error result. */
 export function lastUnknownMediaDelivery(
@@ -150,7 +150,7 @@ export function writeFailure(
                 : failure.requestRefusal?.kind === "delivery_unknown"
                   ? [
                       MEDIA_DELIVERY_WARNING,
-                      "Check the provider's activity log before running it again; a retry is a new paid request",
+                      "Check the provider's activity log before running it again; a retry is a new request and may consume quota or credits",
                     ]
                   : failure.requestRefusal?.kind === "provider_refused"
                     ? [

@@ -102,7 +102,11 @@ export function createThreadHistoryRead(source: () => ThreadHistorySource) {
     return host.storeId;
   };
   return {
-    threadHistory(raw: ThreadHistoryInput, includeClaudeReplies = false): ThreadHistoryPage {
+    threadHistory(
+      raw: ThreadHistoryInput,
+      includeClaudeReplies = false,
+      includeAttachments = false,
+    ): ThreadHistoryPage {
       const input = ThreadHistoryInput.parse(raw);
       const host = source();
       const revision = begin(host);
@@ -150,7 +154,15 @@ export function createThreadHistoryRead(source: () => ThreadHistorySource) {
         // receipt. The turn/prompt survive; absence is not a failed store read.
         if (!record) return null;
         if (!runCache.has(id))
-          runCache.set(id, projectHistoryRun(record, host.runInput(record), includeClaudeReplies));
+          runCache.set(
+            id,
+            projectHistoryRun(
+              record,
+              host.runInput(record),
+              includeClaudeReplies,
+              includeAttachments,
+            ),
+          );
         return runCache.get(id)!;
       };
       const head = run(headId);
@@ -231,7 +243,7 @@ export function createThreadHistoryRead(source: () => ThreadHistorySource) {
         }
         const item = host.turn(input.threadId, key);
         const projection = run(key.runId);
-        const base = projectTurn(item.raw, new Map());
+        const base = projectTurn(item.raw, new Map(), includeAttachments);
         const relation =
           key.runId && (!projection || projection.run.mode === "plan")
             ? host.planAnswer(input.threadId, key.runId)
@@ -253,6 +265,10 @@ export function createThreadHistoryRead(source: () => ThreadHistorySource) {
           ...relation,
         });
         let rowBytes = bytes(row);
+        if (rowBytes > THREAD_HISTORY_ROW_BYTES && row.attachments !== undefined) {
+          delete row.attachments;
+          rowBytes = bytes(row);
+        }
         // Preview text yields to the existing receipt and its hard row budget.
         if (rowBytes > THREAD_HISTORY_ROW_BYTES && row.run?.claudeTurnReplies?.rows.length) {
           row.run.claudeTurnReplies = { rows: [], partial: true };

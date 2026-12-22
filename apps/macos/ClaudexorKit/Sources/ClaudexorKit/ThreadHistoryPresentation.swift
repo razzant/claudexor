@@ -35,6 +35,8 @@ extension ThreadHistoryTurn {
                     asyncQuestionsOnly: value.asyncQuestionsOnly,
                     finishedAt: value.finishedAt, delegation: value.delegation,
                     delegatedChildRunIds: value.delegatedChildRunIds)
-            }, planHash: planHash, planReadinessOverridden: planReadinessOverridden, enqueueError: enqueueError, continuity: continuity, createdAt: createdAt)
+            }, attachments: attachments, planHash: planHash,
+            planReadinessOverridden: planReadinessOverridden, enqueueError: enqueueError,
+            continuity: continuity, createdAt: createdAt)
     }
 }

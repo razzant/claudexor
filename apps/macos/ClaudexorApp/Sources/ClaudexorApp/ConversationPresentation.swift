@@ -32,6 +32,7 @@ struct PromptBubble: View {
     let prompt: String
     let turnID: String
     var promptInfo: ThreadHistoryTextFacts? = nil
+    var attachments: [ThreadAttachmentInfo] = []
     var fullPrompt: (() async throws -> String)? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(ConversationPresentation.self) private var store: ConversationPresentation?
@@ -48,6 +49,7 @@ struct PromptBubble: View {
         let bounded = Self.preview(prompt)
         let text = collapsed ? ConversationPreviewText.prefix(bounded) : bounded
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            if !attachments.isEmpty { ThreadAttachmentLabels(attachments: attachments) }
             ProseText(document: ProseBuilder.plain(text, style: .make(body: true, size: dynamicTypeSize)),
                 hugs: !long, heightLimit: collapsed ? 260 : nil, accessibilityName: "User message",
                 onSelectionChange: { selected in

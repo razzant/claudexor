@@ -1,9 +1,10 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { loopFacts } from "@claudexor/daemon";
+import { claudeModelScratchRoot } from "@claudexor/harness-claude";
 import { armDaemonLifecycle, runStartupCrashGc } from "./daemon-lifecycle.js";
 import { rmSync as __rmSyncReap } from "node:fs";
 import { afterAll as __afterAllReap } from "vitest";
@@ -223,5 +224,37 @@ describe("armDaemonLifecycle", () => {
     expect(entered).toBe(true);
     await expect(lifecycle.finalize()).resolves.toBeUndefined();
     expect(snapshot).toHaveBeenCalledExactlyOnceWith(join(root, "pids.json"));
+  });
+});
+
+describe("runStartupCrashGc", () => {
+  it("reclaims a crashed life's Claude prompt directory, never this life's own", async () => {
+    const scratch = claudeModelScratchRoot();
+    // Synthetic residue: an owner pid no process holds, and this process's own.
+    const crashed = join(scratch, "call-999999990-aB3dE9");
+    const own = join(scratch, `call-${process.pid}-aB3dE9`);
+    for (const dir of [crashed, own]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "system-prompt.txt"), "synthetic prompt");
+    }
+    const records: string[] = [];
+    try {
+      await runStartupCrashGc({
+        daemonDir: reapMk(join(tmpdir(), "claudexor-lifecycle-")),
+        diagnostics: {
+          record: (record) => {
+            records.push(`${record.stage}:${record.message}`);
+            return true;
+          },
+        },
+        knownProjectRoots: () => [],
+      });
+      expect(existsSync(crashed)).toBe(false);
+      expect(existsSync(join(own, "system-prompt.txt"))).toBe(true);
+      expect(records).toContain("crash_gc_claude_scratch:claude: call-999999990-aB3dE9: removed");
+    } finally {
+      rmSync(own, { recursive: true, force: true });
+      rmSync(crashed, { recursive: true, force: true });
+    }
   });
 });

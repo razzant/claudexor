@@ -6,6 +6,13 @@ export function modelError(code: string, message: string, status = 409): Error {
   return Object.assign(new Error(message), { code, status, retryable: false });
 }
 
+/** A selected read the account's newer catalog or credential proved stale. */
+export const catalogChanged = () =>
+  modelError(
+    "auth_changed",
+    "The selected account changed after catalog discovery; try a new operation.",
+  );
+
 /** A refusal's own typed problem, or one stating its code and message. */
 export const refusalProblem = (error: Error & { code?: string; problem?: unknown }) =>
   ControlProblem.safeParse(error.problem).data ??
@@ -19,8 +26,9 @@ export function modelRefusal(
   return Object.assign(new Error(problem.message), problem, { status: 409, problem });
 }
 
+// An unavailable account or unproved input must not mask an actionable sibling cause.
 const accountCause = (refusal: ControlProblem) =>
-  refusal.code === "model_account_unavailable"
+  refusal.code === "input_requirements_unmet" || refusal.code === "model_account_unavailable"
     ? null
     : refusal.code === "auth_required"
       ? "auth"
@@ -57,12 +65,19 @@ export const poolExhausted = (
     error && typeof error === "object" && "problem" in error ? error.problem : null,
   ).data?.context;
   const poolCauses = Array.isArray(context?.poolCauses) ? context.poolCauses : [];
-  const tried = [...catalogRefusals.values()];
+  const unmet = [...catalogRefusals.values()].filter(
+    (refusal) => refusal.code === "input_requirements_unmet",
+  );
+  const unmetAccounts = unmet.map((refusal) => ({
+    credentialProfileId: refusal.context.credentialProfileId,
+    inputRequirement: refusal.context.inputRequirement,
+  }));
+  const tried = [...catalogRefusals.values()].filter((refusal) => !unmet.includes(refusal));
   if (tried.length && tried.every((refusal) => refusal.context.cause === "network")) {
     const errorCode = tried[0]!.context.errorCode;
     return modelRefusal({
       code: "catalog_unavailable",
-      message: `The model provider could not be reached from this machine (${String(errorCode)}); every account it read failed to connect`,
+      message: `The model provider could not be reached from this machine (${String(errorCode)}); every account it read failed to connect${unmet.length ? ", except accounts whose catalogs do not prove the requested input" : ""}`,
       retryable: true,
       context: { source: sourceId, poolCause: "network", cause: "network", errorCode, poolCauses },
     });
@@ -77,6 +92,21 @@ export const poolExhausted = (
     if (cause === "quota")
       resets.push(typeof refusal.context.resetsAt === "string" ? refusal.context.resetsAt : null);
   }
+  const unavailableAccounts = [...catalogRefusals]
+    .filter(([, refusal]) => refusal.code === "model_account_unavailable")
+    .map(([id]) => id);
+  if (causes.size === 0 && unmet.length > 0 && unavailableAccounts.length === 0)
+    return modelRefusal({
+      code: "input_requirements_unmet",
+      message: "No managed account proves the requested input for this model. Nothing was sent.",
+      retryable: false,
+      context: {
+        source: sourceId,
+        poolCause: "unavailable",
+        resetsAt: null,
+        unmetAccounts,
+      },
+    });
   const poolCause =
     causes.size === 1 && causes.has("quota")
       ? "quota"
@@ -109,6 +139,12 @@ export const poolExhausted = (
     code,
     message,
     retryable: false,
-    context: { source: sourceId, poolCause, resetsAt },
+    context: {
+      source: sourceId,
+      poolCause,
+      resetsAt,
+      ...(unmetAccounts.length > 0 ? { unmetAccounts } : {}),
+      ...(unavailableAccounts.length > 0 ? { unavailableAccounts } : {}),
+    },
   });
 };

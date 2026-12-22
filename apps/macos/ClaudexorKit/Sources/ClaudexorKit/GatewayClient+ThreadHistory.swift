@@ -34,8 +34,12 @@ extension GatewayClient {
     }
 
     func historyRead<T: Decodable>(_ path: String, query: [URLQueryItem], replyProjection: Bool = false, as type: T.Type) async throws -> T {
-        var req = request(path, method: "GET", queryItems: query)
-        if replyProjection { req.setValue("1", forHTTPHeaderField: "X-Claudexor-Claude-Turn-Replies") }
+        var req = replyProjection ? await receiptRequest(path, queryItems: query)
+            : request(path, method: "GET", queryItems: query)
+        if replyProjection {
+            req.setValue("1", forHTTPHeaderField: "X-Claudexor-Claude-Turn-Replies")
+            req.setValue("1", forHTTPHeaderField: "X-Claudexor-Thread-Attachments")
+        }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw GatewayError.http(status: (response as? HTTPURLResponse)?.statusCode ?? -1,

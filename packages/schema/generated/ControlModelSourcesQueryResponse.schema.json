@@ -75,44 +75,83 @@
                     "type": "boolean",
                     "const": true
                   },
-                  "audioInput": {
-                    "type": "object",
-                    "properties": {
-                      "format": {
-                        "type": "string",
-                        "const": "wav"
+                  "inputClasses": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "image",
+                            "file"
+                          ],
+                          "description": "Kind of attached resource: image input or generic file bytes."
+                        },
+                        "mime_types": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "minItems": 1
+                        },
+                        "max_bytes": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0
+                        },
+                        "max_count": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0
+                        },
+                        "transport": {
+                          "type": "string",
+                          "enum": [
+                            "file_path",
+                            "base64_stream",
+                            "base64_inline",
+                            "text_inline"
+                          ],
+                          "description": "Native adapter transport used for one supported attachment class."
+                        },
+                        "max_total_bytes": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991,
+                          "description": "Combined bytes of attachments matching this kind and MIME class."
+                        },
+                        "max_turn_bytes": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991,
+                          "description": "Combined bytes of all attachments whenever this class is used in the turn."
+                        },
+                        "roles": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "enum": [
+                              "user",
+                              "tool"
+                            ]
+                          },
+                          "minItems": 1
+                        }
                       },
-                      "encoding": {
-                        "type": "string",
-                        "const": "pcm_s16le"
-                      },
-                      "sampleRateHz": {
-                        "type": "integer",
-                        "exclusiveMinimum": 0
-                      },
-                      "channels": {
-                        "type": "integer",
-                        "exclusiveMinimum": 0
-                      },
-                      "maxSeconds": {
-                        "type": "integer",
-                        "exclusiveMinimum": 0
-                      },
-                      "maxBlocks": {
-                        "type": "integer",
-                        "exclusiveMinimum": 0
-                      }
+                      "required": [
+                        "kind",
+                        "mime_types",
+                        "max_bytes",
+                        "max_count",
+                        "transport",
+                        "roles"
+                      ],
+                      "additionalProperties": false,
+                      "description": "Inline content a raw model adapter verifies and forwards: decoded bytes per block (max_bytes), blocks of the class in the whole request including history (max_count), and the message roles that may carry them. Transport only, not a model or account entitlement."
                     },
-                    "required": [
-                      "format",
-                      "encoding",
-                      "sampleRateHz",
-                      "channels",
-                      "maxSeconds",
-                      "maxBlocks"
-                    ],
-                    "additionalProperties": false,
-                    "description": "Only with includeAudioInput=true and a source that declares audio input."
+                    "description": "Only with includeInputClasses=true, on every source: the inline input classes its raw model adapter declares, empty when it declares none."
                   },
                   "imageGeneration": {
                     "type": "object",

@@ -518,6 +518,7 @@ struct TaskRun: Identifiable, Hashable {
     var valuationUsd: Double?
     var routeProof: RouteProof
     var attentionNote: String?
+    var agyUnconfirmedAttachmentReadCount: Int?
     var plan: [PlanItem]
     var activity: [ActivityEvent]
     var candidates: [Candidate]

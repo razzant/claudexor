@@ -205,7 +205,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Provider-reported counters for one generation; missing counters remain null."
+          "description": "Provider-reported counters for one operation. Claude Code's top-level usage may span several requests and omit auxiliary work listed only in modelUsage. Missing counters remain null."
         },
         "cost": {
           "type": "object",

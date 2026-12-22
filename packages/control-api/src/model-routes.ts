@@ -79,11 +79,12 @@ export async function handleModelRoute(
     if (!services?.modelSources) return false;
     const input = await routeValue(ctx, res, 400, () => {
       const query = new URL(req.url ?? "/", "http://localhost");
-      assertOnlyQueryParams(query, ["view", "includeAudioInput"]);
+      assertOnlyQueryParams(query, ["view", "includeInputClasses"]);
       const view = catalogView(query);
-      const audio = optionalBooleanQuery(query, "includeAudioInput") === true;
-      if (audio && view !== "accounts") throw new Error("includeAudioInput requires view=accounts");
-      return { view, audio };
+      const inputClasses = optionalBooleanQuery(query, "includeInputClasses") === true;
+      if (inputClasses && view !== "accounts")
+        throw new Error("includeInputClasses requires view=accounts");
+      return { view, inputClasses };
     });
     if (!input.ok) return true;
     const value = await routeValue(ctx, res, 500, () =>
@@ -97,7 +98,9 @@ export async function handleModelRoute(
         return ctx.json(res, 200, ControlModelSourcesResponse.parse(value.value));
       const { sources } = ControlModelSourcesAccountsResponse.parse(value.value);
       return ctx.json(res, 200, {
-        sources: input.value.audio ? sources : sources.map(({ audioInput: _, ...row }) => row),
+        sources: input.value.inputClasses
+          ? sources
+          : sources.map(({ inputClasses: _, ...row }) => row),
       });
     });
   }
@@ -437,10 +440,10 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
           "Opt in to account catalog and processing transport capabilities; omitted preserves the legacy source shape.",
       }),
       queryParam({
-        name: "includeAudioInput",
+        name: "includeInputClasses",
         enum: ["true", "false"],
         description:
-          "With view=accounts, include declared user audio input transport limits. Not model or account entitlement. Omitted or false preserves the existing source shape.",
+          "With view=accounts, include on every source the inline input classes (MIME, decoded bytes per block, blocks per request including history, roles) its raw model adapter verifies and forwards. Transport only, not model or account entitlement. Omitted or false preserves the existing source shape. An engine listing this parameter also accepts ModelCallRequest.inputRequirements, which must be proved on the selected account's fresh catalog before generation.",
       }),
     ],
   },
@@ -487,7 +490,7 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
     ...MODEL_OPERATION_POST,
     path: "/v2/model-operations",
     mutability: "mutating",
-    summary: "Accept one idempotent model generation without an agent run.",
+    summary: "Accept one idempotent model generation or Claude Code launch without an agent run.",
     completion: "durable_handle",
   },
   {

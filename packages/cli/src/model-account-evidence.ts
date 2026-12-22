@@ -16,6 +16,9 @@ import {
 } from "@claudexor/schema";
 import type { Dependencies } from "./model-service-dependencies.js";
 
+/** The credential observer's categories for an account-wide subscription denial. */
+const ENTITLEMENT_DENIALS = new Set(["oauth_org_not_allowed", "verification_required"]);
+
 /** Bind at the real catalog/inference boundary, before any provider work.
  * Raw models translate their typed result into the same observation owner
  * as native sessions; the original result and dispatch custody are unchanged. */
@@ -35,15 +38,63 @@ export function bindModelAccountEvidence(args: {
     requestedModel: args.model,
   });
   const observer = createCredentialExecutionObserver(args.unusable, binding);
+  // A native refusal the adapter reported paces this login on its own scope and
+  // time; the unscoped fallback below never stands in for it.
+  let nativePacing = false;
+  // Native observations the quota owner refused once: one more attempt at finish.
+  const unrecorded: HarnessEvent[] = [];
+  // When the requested selector itself provably answered (see `observe`).
+  let answeredAt: string | null = null;
+  /** Each observation independently; the first failure is rethrown after all. */
+  const ingestNative = (events: readonly HarnessEvent[], failed: HarnessEvent[] | null) => {
+    let failure: { error: unknown } | undefined;
+    for (const event of events) {
+      try {
+        args.quota().ingest(args.harnessId, {
+          ...event,
+          credential_route: "vendor_native",
+          credential_profile_id: args.profileId,
+        });
+      } catch (error) {
+        failed?.push(event);
+        failure ??= { error };
+      }
+    }
+    if (failure) throw failure.error;
+  };
   return {
     current: () => args.unusable.current(binding),
     honorCatalog: (observedAt: string) => args.unusable.honorBound(binding, null, observedAt),
-    finish: () => observer.finish(),
+    finish: () => {
+      const retry = unrecorded.splice(0);
+      try {
+        observer.finish();
+        // The same dispatch and time that heal the exact id that answered.
+        if (answeredAt !== null && args.model !== null)
+          args.unusable.honorBound(binding, args.model, answeredAt);
+      } finally {
+        if (retry.length > 0 && args.unusable.current(binding)) ingestNative(retry, null);
+      }
+    },
+    /** The adapter's native rate-limit observations of this login (measured
+     * windows and refusals), recorded under this binding exactly as the native
+     * session route records them: each keeps its own reset, scope or none, and
+     * one the quota owner refused is tried once more, unchanged, at finish. */
+    rateLimits: (events: readonly HarnessEvent[]) => {
+      if (args.authenticationOnly || !args.unusable.current(binding)) return;
+      if (events.some((event) => event.rate_limit)) nativePacing = true;
+      ingestNative(events, unrecorded);
+    },
+    /** `dispatched`: a generation that provably never started (a failed
+     * outcome); `sent`: the request reached the provider, whatever followed;
+     * `asRequested`: the adapter stated that the requested selector answered. */
     observe: (
       problem: ControlProblem | null,
       usage?: ModelUsage,
       model?: string | null,
       dispatched = false,
+      sent = dispatched,
+      asRequested = false,
     ) => {
       if (args.authenticationOnly) {
         if (problem?.code !== "auth_required") return;
@@ -66,6 +117,15 @@ export function bindModelAccountEvidence(args: {
             }
           : {}),
       };
+      // A served reply of the requested selector, as stated by the adapter,
+      // heals that selector's refusal too (INV-135); a hint heals nothing.
+      if (
+        asRequested &&
+        sent &&
+        problem === null &&
+        ((usage?.input_tokens ?? 0) > 0 || (usage?.output_tokens ?? 0) > 0)
+      )
+        answeredAt = event.ts;
       const context = args.authenticationOnly ? {} : (problem?.context ?? {});
       const parsedFailure = ModelFailureFact.safeParse(context.failure);
       const failureCause = parsedFailure.success ? parsedFailure.data.cause : null;
@@ -87,7 +147,7 @@ export function bindModelAccountEvidence(args: {
       // balance. Feed it to the existing bounded recheck, not a quota reset.
       const undatedUsageRefusal =
         dispatched && args.harnessId === "codex" && failureCause === "quota" && !dated;
-      if (!isServerFailure && allowsPacing && (dated || undatedUsageRefusal)) {
+      if (!nativePacing && !isServerFailure && allowsPacing && (dated || undatedUsageRefusal)) {
         event.rate_limit = {
           applies_to_request_kinds: ["text"],
           resets_at: typeof context.resetsAt === "string" ? context.resetsAt : null,
@@ -96,6 +156,25 @@ export function bindModelAccountEvidence(args: {
         };
       }
       observer.observe(event);
+      // A sent request's typed subscription denial refuses this login for
+      // every model, after a partial reply too; the credential observer owns it.
+      const entitlement =
+        sent &&
+        problem?.code === "provider_refused" &&
+        typeof context.entitlementDenial === "string" &&
+        ENTITLEMENT_DENIALS.has(context.entitlementDenial)
+          ? (context.entitlementDenial as "oauth_org_not_allowed" | "verification_required")
+          : null;
+      if (entitlement) {
+        observer.observe({
+          ...event,
+          type: "status",
+          usage: undefined,
+          rate_limit: undefined,
+          status: { kind: "api_retry", error_category: entitlement },
+          payload: { entitlement_denied: true },
+        });
+      }
       // model_unavailable also names local preparation/catalog failures.
       // Only a dispatched generation's typed refusal can condemn that model.
       const category =

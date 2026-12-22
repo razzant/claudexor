@@ -54,6 +54,7 @@ export type AgyContinuationOptions = {
   onConfirmedUsage?: (conversationId: string, cumulativeUsage: AgyUsage) => void;
   cancelled?: AbortSignal;
   speechKeys?: boolean;
+  singleNativeDispatch?: () => boolean;
 };
 
 type PendingCut = { cut: HarnessEvent; completed: HarnessEvent | null; continuations: number };
@@ -569,7 +570,7 @@ export async function* runAgyWithPermissionContinuation(
         turn,
         denied,
         previousDenied,
-        forbidden,
+        forbidden: forbidden || options.singleNativeDispatch?.() === true,
         conversation,
         confirmedModel,
         stopped,

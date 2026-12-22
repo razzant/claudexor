@@ -15,15 +15,21 @@ public struct GatewayHandshakeOutcome: Sendable, Equatable {
     /// Serving/admission fact from the handshake (issue #165 D5). Decoded
     /// leniently: absent (older daemons) means normal product admission.
     public let servingMode: String?
+    let failureCodesVersion: String?
 
     /// True when the daemon serves ONLY the recovery plane: transport is up
     /// but product routes are typed-refused until journal recovery completes.
     public var recoveryOnly: Bool { servingMode == "recovery_only" }
 
     public init(ok: Bool, engine: EngineBuildIdentity?, servingMode: String? = nil) {
+        self.init(ok: ok, engine: engine, servingMode: servingMode, failureCodesVersion: nil)
+    }
+
+    init(ok: Bool, engine: EngineBuildIdentity?, servingMode: String?, failureCodesVersion: String?) {
         self.ok = ok
         self.engine = engine
         self.servingMode = servingMode
+        self.failureCodesVersion = failureCodesVersion
     }
 }
 
@@ -55,8 +61,13 @@ func gatewayHandshake(baseURL: URL, token: String, session: URLSession) async th
     // Retain the typed build identity for the About panel. Decoded leniently so a
     // missing/older `engine` object never demotes a healthy connection.
     let engine = (try? JSONDecoder().decode(ControlHandshakeResponse.self, from: data))?.engine
+    let advertised = http.value(forHTTPHeaderField: "X-Claudexor-Failure-Codes")
+    let failureCodesVersion: String? = advertised.flatMap { version in
+        ["3", "2", "1"].contains(version) ? version : nil
+    }
     return GatewayHandshakeOutcome(
-        ok: true, engine: engine, servingMode: json["servingMode"] as? String)
+        ok: true, engine: engine, servingMode: json["servingMode"] as? String,
+        failureCodesVersion: failureCodesVersion)
 }
 
 func gatewayHealth(baseURL: URL, token: String, session: URLSession) async throws -> Bool {

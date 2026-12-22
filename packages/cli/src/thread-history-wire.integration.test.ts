@@ -11,6 +11,7 @@ import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   ThreadHistoryPage,
   ThreadPromptPart,
   encodeThreadHistoryCursor,
@@ -322,6 +323,7 @@ it("CLI history keeps the released route fields by default and opts into head an
   expect(f.reads).toHaveBeenLastCalledWith(
     { threadId, limit: 2, cursor, expectedStoreId: storeId },
     false,
+    false,
   );
   expect(new Headers(f.fetch.mock.calls[1]![1].headers).get(CONTROL_ROUTE_RECEIPT_HEADER)).toBe(
     "1",
@@ -334,6 +336,48 @@ it("CLI history keeps the released route fields by default and opts into head an
   expect(validate(legacyHttp), JSON.stringify(validate.errors)).toBe(true);
   expect(legacyHttp).toHaveProperty("header.headRun.run.state", "cancelled");
   expect(legacyHttp).not.toHaveProperty("header.headRun.run.route");
+});
+
+it("keeps released CLI and MCP wire shapes unless CLI explicitly requests attachments", async () => {
+  const validate = releasedPageReader();
+  const legacy = page();
+  const attachments = [
+    { kind: "file" as const, mime: "audio/wav", name: "clip.wav", sizeBytes: 4 },
+  ];
+  const enriched = {
+    ...legacy,
+    turns: legacy.turns.map((turn) => ({
+      ...turn,
+      attachments,
+      run: turn.run ? { ...turn.run, agyUnconfirmedAttachmentReadCount: 2 } : null,
+    })),
+  };
+  const f = stubDaemon(true, (_input, _replies, include) => (include ? enriched : legacy));
+  const bare = await cli("history", threadId, "--limit=2");
+  expect(bare.code).toBe(0);
+  expect(validate(bare.data), JSON.stringify(validate.errors)).toBe(true);
+  const explicit = await cli("history", threadId, "--limit=2", "--include-attachments");
+  expect(explicit.code).toBe(0);
+  expect(
+    explicit.data.turns.map((turn: ThreadHistoryPage["turns"][number]) => turn.attachments),
+  ).toEqual([attachments, attachments]);
+  expect(explicit.data.turns[0].run.agyUnconfirmedAttachmentReadCount).toBe(2);
+  expect(explicit.data.header.headRun.run).not.toHaveProperty("agyUnconfirmedAttachmentReadCount");
+  expect(explicit.data.olderCursor).toBe(bare.data.olderCursor);
+  expect(
+    new Headers(f.fetch.mock.calls[1]![1].headers).get(CONTROL_THREAD_ATTACHMENTS_HEADER),
+  ).toBe("1");
+  for (const runner of [mcpSurfaceRunner(), async () => enriched]) {
+    const result = mcpPage(await mcp(runner, { threadId, limit: 2 }));
+    expect(validate(result), JSON.stringify(validate.errors)).toBe(true);
+    expect(result.turns.every((turn) => !Object.hasOwn(turn, "attachments"))).toBe(true);
+    expect(result.turns[0]!.run).not.toHaveProperty("agyUnconfirmedAttachmentReadCount");
+  }
+  stubDaemon(false);
+  const old = await cli("history", threadId, "--limit=2", "--include-attachments");
+  expect(old.code).toBe(0);
+  expect(old.data.turns[0]).not.toHaveProperty("attachments");
+  expect(old.data.turns[0].run).not.toHaveProperty("agyUnconfirmedAttachmentReadCount");
 });
 
 it("MCP wire enforces route opt-in for both packaged and injected runners, in text and structuredContent", async () => {

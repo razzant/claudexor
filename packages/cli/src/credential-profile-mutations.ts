@@ -50,6 +50,7 @@ export interface CredentialProfileMutationDeps {
     harnessId: string;
     profileId: string;
     keepsBinding?: boolean;
+    removedRow?: CredentialProfile;
   }) => void;
   activeLoginJob: (harnessId: string, profileId: string) => ControlSetupJob | undefined;
   /** The receipt's refusal retires a dated sign-in confirmation (#793). */
@@ -276,7 +277,8 @@ export function credentialProfileMutations(deps: CredentialProfileMutationDeps) 
         // later start detects no legacy login and fabricates nothing.
         removeAccountsMigrationRecord(harnessId);
       }
-      deps.bustStatusCaches({ harnessId, profileId });
+      // The row is gone from the registry: name its store to the bust.
+      deps.bustStatusCaches({ harnessId, profileId, removedRow: registryEntry });
       return {
         profile: entry,
         removed: true,

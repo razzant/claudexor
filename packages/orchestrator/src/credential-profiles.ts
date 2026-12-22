@@ -349,11 +349,9 @@ export function effectiveAuthPreference(
   );
 }
 
-/** The auth preference a lane's send carries, the one rule for the send and
- * for every read made for it (its catalog, its family member's quota): a
- * profileless lane its admission put on the pool API key sends `api_key`, one
- * pinned to its verified native session `subscription`; else the run's, the
- * harness's, then the routing preference (`effectiveAuthPreference`). */
+/** The preference for a lane's send and the reads it uses. A verified native
+ * pin selects `subscription`; a paid admission implements an explicit election.
+ * Absent either, keep the effective preference even with an API-key estimate. */
 export function laneSendAuthPreference(
   lane: { forcedApiKeyRoute: boolean; pinnedNative: boolean },
   run: AuthPreference | undefined,
@@ -365,12 +363,15 @@ export function laneSendAuthPreference(
     | undefined,
   harnessId: string,
 ): AuthPreference {
-  if (lane.forcedApiKeyRoute) return "api_key";
-  return effectiveAuthPreference(
-    lane.pinnedNative ? "subscription" : run,
+  const requested = effectiveAuthPreference(
+    run,
     config?.harnesses?.[harnessId]?.auth_preference,
     config?.routing?.auth_preference,
   );
+  if (lane.pinnedNative) return "subscription";
+  // An estimated paid route is not an explicit election. Keep Auto on the wire
+  // so the adapter can prove the source and disclose any permitted switch.
+  return lane.forcedApiKeyRoute && requested !== "auto" ? "api_key" : requested;
 }
 
 /** `laneSendAuthPreference` for a lane whose send names its admitted model. */

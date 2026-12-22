@@ -198,6 +198,10 @@ const BOOLEAN_FLAG_MAP = {
     subcommand: "history",
     alsoTools: ["claudexor_run_result"],
   },
+  "include-attachments": {
+    mcp: null,
+    reason: "CLI history output projection; MCP history retains its released response shape",
+  },
   json: { mcp: null, reason: "CLI output shaping, not a run control" },
   "json-stream": {
     mcp: null,

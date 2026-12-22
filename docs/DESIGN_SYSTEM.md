@@ -1226,7 +1226,10 @@ views in the shared design-system files; screens compose them.
   Upload progress/cancel happens before Send; if any selected lane lacks the
   MIME/size/count transport, Send is blocked with the engine's typed reason — an
   attachment the model never saw must never look delivered. Plan keeps its
-  read-only access contract while receiving those finalized resource bytes.
+  read-only access contract while receiving those finalized resource bytes. A
+  composer preview names candidate transport forms, not final routing or receipt.
+  Recorded file labels in reopened turns say “Attached to this turn”; their
+  presence does not prove dispatch, a tool read, or model ingestion.
 - **Agent-driven browser toggle.** A per-turn `Browser` toggle in the "⋯"
   popover, offered ONLY when a pooled harness reports the `browser_tool`
   capability (hidden otherwise — never a dead switch). It is live egress and is

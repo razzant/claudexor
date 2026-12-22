@@ -558,6 +558,9 @@ export interface CaptureResult {
   drain?: "truncated";
   /** `runCaptureRaw` only, present iff a stop was requested: what became of the child. */
   termination?: CaptureTermination;
+  /** `runCaptureRaw` byte mode: exact bytes and whether stdout reached EOF; `stdout` is empty. */
+  stdoutBytes?: Buffer;
+  stdoutEnded?: boolean;
 }
 
 export { labelStreams } from "./process-output.js";
@@ -575,8 +578,7 @@ export async function runCapture(
     if (ev.type === "stdout") stdout += ev.line + "\n";
     else if (ev.type === "stderr") stderr += ev.line + "\n";
     else if (ev.type === "exit") exit = ev;
-    // termination_unconfirmed is a disclosure-only event; runCapture callers do
-    // not carry cancellation death-proof state (they run to completion).
+    // runCapture callers run to completion, so termination_unconfirmed is informational.
   }
   const { code, signal, drain } = exit;
   return { code, signal, stdout, stderr, ...(drain ? { drain } : {}) };
@@ -593,5 +595,4 @@ export {
   CAPTURE_BUFFER_BUDGET_BYTES,
   assertCaptureComplete,
 } from "./capture-buffer.js";
-
 export { armOrphanExit } from "./process-lifeline.js";

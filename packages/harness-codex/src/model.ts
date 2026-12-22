@@ -12,7 +12,7 @@ import {
   codexProcessingCost,
 } from "./processing.js";
 import type { ProcessingReceipt, EffortResolution } from "@claudexor/schema";
-import type { ModelAdapter } from "@claudexor/core";
+import { inputRequirementsShortfall, type ModelAdapter } from "@claudexor/core";
 import type {
   CredentialProfile,
   ModelCallResult,
@@ -42,7 +42,7 @@ import { boundReached, CODEX_RESPONSE_BOUNDS } from "./response-bounds.js";
 import { textAccountDenialProblem } from "./response-failure.js";
 import { codexModelEffortResolution } from "./model-effort.js";
 import { createCodexImageFacet } from "./images.js";
-import { CODEX_AUDIO_INPUT } from "./response-content.js";
+import { CODEX_INPUT_CLASSES } from "./response-content.js";
 import { codexCreditsDepleted } from "./quota.js";
 
 const ENDPOINT = "https://chatgpt.com/backend-api/codex";
@@ -118,7 +118,7 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
   const requestCompression = deps.requestCompression ?? codexRequestCompression;
   return {
     id: "codex",
-    audioInput: CODEX_AUDIO_INPUT,
+    inputClasses: CODEX_INPUT_CLASSES,
     // Same managed account, auth and delivery owners; a different wire.
     image: createCodexImageFacet(deps, authorize, catalogFor.forget),
     close: catalogFor.close,
@@ -232,9 +232,20 @@ export function createCodexModelAdapter(deps: CodexModelAdapterDeps = {}): Model
         // The caller may hand off this operation's exact-account catalog.
         // Unknown identity cannot authorize reuse, but remains a usable route:
         // obtain fresh metadata rather than inventing a fingerprint or a limit.
+        // An explicit input requirement is never proved by a remembered read.
         const catalog = discovered?.accountFingerprint
           ? discovered
-          : await catalogFor(auth, context);
+          : await catalogFor(
+              auth,
+              request.inputRequirements ? { ...context, reuseCatalog: false } : context,
+            );
+        const shortfall = inputRequirementsShortfall(
+          request.inputRequirements,
+          request.model,
+          catalog,
+        );
+        if (shortfall)
+          throw new CodexModelError(shortfall.code, shortfall.message, shortfall.context);
         // The raw source declares what a valid catalog miss proves (INV-104).
         // Missing metadata never becomes a fabricated model row or sibling limits.
         const model = catalog.models.find((entry) => entry.id === request.model);

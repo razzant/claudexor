@@ -1951,7 +1951,18 @@ struct AppModelRefreshTests {
             switch (request.httpMethod, request.url?.path, request.url?.query) {
             case ("GET", "/v2/credential-profiles", "snapshot=true"):
                 calls.increment()
-                return (appResponse(for: request), Data(#"{"profiles":[],"harnessAccounts":[],"accountPools":[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"work"}}],"git":{"status":"available","version":"git version test","detail":null,"remediation":null},"harnesses":[{"id":"claude","status":"ok","manifest":null,"routableIntents":["implement"],"authSources":[{"source":"native_session","availability":"available","verification":"passed"}]}],"quotaEventCursor":"quota:1","quota":{"snapshots":[],"absences":[],"refreshed_at":"2026-07-28T00:00:00Z"}}"#.utf8))
+                #expect(request.value(forHTTPHeaderField: "X-Claudexor-Attachment-Input-Limits") == "1")
+                return (appResponse(for: request), Data(#"""
+                {"profiles":[],"harnessAccounts":[],"accountPools":[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"work"}}],
+                 "git":{"status":"available","version":"git version test","detail":null,"remediation":null},
+                 "harnesses":[{"id":"claude","status":"ok","routableIntents":["implement"],
+                   "authSources":[{"source":"native_session","availability":"available","verification":"passed"}],
+                   "manifest":{"capability_profile":{"attachment_inputs":[
+                     {"kind":"file","mime_types":["application/pdf"],"max_bytes":4096,"max_count":4,
+                      "transport":"base64_stream","max_total_bytes":8192,"max_turn_bytes":16384}
+                   ]}}}],"quotaEventCursor":"quota:1",
+                 "quota":{"snapshots":[],"absences":[],"refreshed_at":"2026-07-28T00:00:00Z"}}
+                """#.utf8))
             default:
                 throw AppRefreshTestError.badRequest
             }
@@ -1960,6 +1971,9 @@ struct AppModelRefreshTests {
         #expect(await model.refreshAccounts() == nil)
         #expect(calls.count == 1)
         #expect(model.liveHarnesses.first?.routableIntents == ["implement"])
+        let attachment = try #require(model.harnessInfo(for: .claude)?.attachmentInputs.first)
+        #expect(attachment.maxTotalBytes == 8_192)
+        #expect(attachment.maxTurnBytes == 16_384)
         #expect(model.harnessReadinessFresh == true)
         #expect(model.accountPools.first?.nextUp.isProfile("work") == true)
         #expect(model.quotaResponse != nil)
@@ -1982,6 +1996,7 @@ struct AppModelRefreshTests {
             switch (request.httpMethod, request.url?.path, request.url?.query) {
             case ("GET", "/v2/credential-profiles", nil):
                 calls.increment()
+                #expect(request.value(forHTTPHeaderField: "X-Claudexor-Attachment-Input-Limits") == nil)
                 return (appResponse(for: request), Data(#"{"profiles":[],"harnessAccounts":[],"accountPools":[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"work"}}]}"#.utf8))
             default:
                 throw AppRefreshTestError.badRequest
@@ -2505,6 +2520,7 @@ struct AppModelRefreshTests {
         let model = AppModel(client: appTestGateway(port: 1234), requestNotificationAuthorization: false)
         AppRequestStubURLProtocol.handler = { request in
             guard request.url?.path == "/v2/harnesses" else { throw AppRefreshTestError.badRequest }
+            #expect(request.value(forHTTPHeaderField: "X-Claudexor-Attachment-Input-Limits") == "1")
             return (appResponse(for: request), Data(#"""
             {"harnesses":[
               {"id":"claude","status":"ok","manifest":{"capability_profile":{"attachment_inputs":[
@@ -2512,11 +2528,17 @@ struct AppModelRefreshTests {
               ]}}},
               {"id":"codex","status":"ok","manifest":{"capability_profile":{"attachment_inputs":[
                 {"kind":"image","mime_types":["image/png","image/jpeg"],"max_bytes":1048576,"max_count":2,"transport":"file_path"},
-                {"kind":"file","mime_types":["text/plain"],"max_bytes":4096,"max_count":4,"transport":"text_inline"}
+                {"kind":"file","mime_types":["text/plain"],"max_bytes":4096,"max_count":4,"transport":"text_inline",
+                 "max_total_bytes":8192,"max_turn_bytes":16384}
               ]}}},
               {"id":"cursor","status":"ok","manifest":{"capability_profile":{"attachment_inputs":[
                 {"kind":"image","mime_types":["image/png"],"max_bytes":12.5,"max_count":1,"transport":"file_path"},
-                {"kind":"audio","mime_types":["audio/mpeg"],"max_bytes":100,"max_count":1,"transport":"file_path"}
+                {"kind":"audio","mime_types":["audio/mpeg"],"max_bytes":100,"max_count":1,"transport":"file_path"},
+                {"kind":"file","mime_types":["audio/wav"],"max_bytes":9223372036854775808,"max_count":1,"transport":"file_path"},
+                {"kind":"file","mime_types":["video/mp4"],"max_bytes":100,"max_count":1,"transport":"undeclared"},
+                {"kind":"file","mime_types":["application/pdf",null],"max_bytes":100,"max_count":1,"transport":"file_path"},
+                {"kind":"file","mime_types":["application/pdf"],"max_bytes":100,"max_count":1,"transport":"file_path","max_total_bytes":0},
+                {"kind":"file","mime_types":["application/pdf"],"max_bytes":100,"max_count":1,"transport":"file_path","max_turn_bytes":"100"}
               ]}}}
             ]}
             """#.utf8))
@@ -2528,7 +2550,8 @@ struct AppModelRefreshTests {
             HarnessAttachmentInput(kind: "image", mimeTypes: ["image/png", "image/jpeg"],
                                    maxBytes: 1_048_576, maxCount: 2, transport: "file_path"),
             HarnessAttachmentInput(kind: "file", mimeTypes: ["text/plain"],
-                                   maxBytes: 4_096, maxCount: 4, transport: "text_inline"),
+                                   maxBytes: 4_096, maxCount: 4, transport: "text_inline",
+                                   maxTotalBytes: 8_192, maxTurnBytes: 16_384),
         ])
         let malformed = try #require(model.harnessInfo(for: .cursor))
         #expect(malformed.attachmentInputs.isEmpty)

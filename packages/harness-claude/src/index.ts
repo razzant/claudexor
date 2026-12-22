@@ -50,6 +50,7 @@ export {
   claudeAccountIdentity,
   defaultNativeClaudeConfigDir,
   claudeNativeEnv,
+  selectorFreeEnv,
 } from "./native-home.js";
 import {
   claudeNativeAccess,
@@ -98,16 +99,22 @@ export {
   refreshClaudeNativeAuth,
 } from "./auth-refresh.js";
 import {
-  claudeAttachmentBlocks,
   handleControlRequestFrame,
   initialSessionFrames,
   isControlRequestFrame,
 } from "./interactive.js";
+import { claudeAttachmentInputs, prepareClaudeAttachmentTransport } from "./attachments.js";
 import { createClaudeLiveInput, type ClaudeLiveInput } from "./live-input.js";
 import { withClaudeInstructionsFile } from "./instructions-file.js";
 import { CLAUDE_MODEL_INVENTORY, probeClaudeModels } from "./model-probe.js";
 export { clearClaudeModelProbeCache } from "./model-probe.js";
+export {
+  claudeModelScratchRoot,
+  createClaudeModelAdapter,
+  reclaimClaudeModelScratch,
+} from "./model.js";
 import { claudePersistence } from "./continuity.js";
+import { claudeStartupVersion } from "./vendor-cli-version.js";
 
 export const CLAUDE_PROVIDER_ENV_DENYLIST = PROVIDER_SECRET_ENV.filter(
   (k) => k !== "ANTHROPIC_API_KEY",
@@ -119,6 +126,8 @@ export const selectClaudeRunAuthRoute = selectStrictAuthRoute;
 /** Options for probing the default or explicitly selected native Claude store. */
 export interface ClaudeAuthStatusProbeOptions {
   env?: Record<string, string | null | undefined>;
+  /** Use the launch's directory for both program observation and auth status. */
+  cwd?: string;
   /** Explicit CLAUDE_CONFIG_DIR for the probe (INV-135): a credential-profile
    * probe must inspect its own store, never the default's. */
   configDir?: string;
@@ -136,6 +145,7 @@ export async function probeAuthStatus(
     return await probeClaudeAuthStatus(bin, {
       env,
       configDir,
+      cwd: options.cwd,
       abortSignal: options.abortSignal,
       runCapture: options.runCapture,
     });
@@ -236,8 +246,7 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
       }
       const apiKey = runtime.anthropicApiKey() !== null;
       const readonlyProfile = await runtime.probeReadonlyProfile();
-      // The ladder belongs to the INSTALLED CLI, so read it from that binary
-      // rather than declaring one version's list for every version.
+      // The ladder belongs to the INSTALLED CLI: read it there, not from one version's list.
       const efforts = await runtime.probeEffortLevels();
       const native = await runtime.probeAuthStatus(resolveClaudeBin(), { env: claudeNativeEnv() });
       // A stale result is only bounded last-known-good evidence for an
@@ -293,6 +302,7 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
         },
         capability_profile: {
           ...CLAUDE_CAPABILITY_PROFILE,
+          attachment_inputs: claudeAttachmentInputs(version),
           access_control: {
             ...CLAUDE_CAPABILITY_PROFILE.access_control,
             readonly_mechanism: readonlyProfile.supported ? "tool_allowlist" : "none",
@@ -319,16 +329,8 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
     ...claudePersistence,
 
     run: (spec) => runClaude(spec, runtime, live),
-    runWithContext(
-      spec: HarnessRunSpec,
-      context?: import("@claudexor/core").HarnessRunContext,
-    ): AsyncIterable<HarnessEvent> {
-      return runClaude(spec, runtime, live, context);
-    },
-
-    review(spec: HarnessRunSpec): AsyncIterable<HarnessEvent> {
-      return runClaude(spec, runtime, live);
-    },
+    runWithContext: (spec, context) => runClaude(spec, runtime, live, context),
+    review: (spec) => runClaude(spec, runtime, live),
 
     models(spec) {
       return runtime.probeModels(spec, { resolveProfileSecret: runtime.resolveProfileSecret });
@@ -416,6 +418,20 @@ async function* runClaude(
 ): AsyncIterable<HarnessEvent> {
   spec = withClaudePromptCacheTtl(spec);
   const abortSignal = abortSignalFromSpec(spec);
+  const input = abortSignal?.aborted
+    ? null
+    : await prepareClaudeAttachmentTransport(spec, () =>
+        runtime.detectVersion(abortSignal, claudeRunPatchPath(spec)),
+      );
+  if (!input || abortSignal?.aborted) {
+    yield { type: "completed", session_id: spec.session_id, ts: nowIso(), aborted: true };
+    return;
+  }
+  if ("refusal" in input) {
+    yield input.refusal;
+    yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+    return;
+  }
   if (spec.access === "readonly") {
     const readonlyProfile = await runtime.probeReadonlyProfile(
       abortSignal,
@@ -437,16 +453,10 @@ async function* runClaude(
     }
   }
   const channel: InteractionChannel | undefined = interactionChannelFromSpec(spec);
-  const attachmentBlocks = claudeAttachmentBlocks(spec.attachments);
-  // Images ride ONLY the stdin stream-json transport, so an attachment forces
-  // the interactive path even with no interaction channel (control frames then
-  // auto-decline). claudeArgsForSpec(interactive) selects --input-format stream-json.
-  // A moved resume also sends a prompt UUID, so an earlier turn's result
-  // cannot certify acceptance of the new holder.
+  // Attachments require stream-json even without an interaction channel.
   const interactive =
-    channel !== undefined || attachmentBlocks.length > 0 || Boolean(context?.beforeMovedResume);
-  // The prompt frame's uuid: live input tells this prompt's own result from
-  // a resumed session's earlier one by it (#536).
+    channel !== undefined || input.blocks.length > 0 || Boolean(context?.beforeMovedResume);
+  // The prompt UUID distinguishes this result from a resumed session's previous result (#536).
   const promptUuid = randomUUID();
   const profile = spec.credential_profile;
   const authPreference = spec.auth_preference ?? "auto";
@@ -588,28 +598,25 @@ async function* runClaude(
       composeSpawnEnv(spec.env_inheritance, env).PATH ?? "",
     ).command?.entrypoint ?? null,
   );
-  const events = withClaudeInstructionsFile(spec.instructions, (instructionsPath) =>
-    runtime.runCliHarness({
-      program: CLAUDE_PROGRAM,
-      programVersion: (raw) => {
-        const frame = raw as { type?: string; subtype?: string; claude_code_version?: unknown };
-        return frame?.type === "system" && frame.subtype === "init"
-          ? frame.claude_code_version
-          : null;
-      },
-      bin: resolveClaudeBin(),
-      ...moved.launch(
-        claudeArgsForSpec(
-          spec,
-          interactive,
-          useSubscription,
-          effort.resolution.submitted,
-          instructionsPath,
-        ),
-        subscriptionSource === "oauth_token_env"
-          ? claudeOAuthConfigDir(env)
-          : (env.CLAUDE_CONFIG_DIR ?? undefined),
+  const events = withClaudeInstructionsFile(spec.instructions, (instructionsPath) => {
+    const launch = moved.launch(
+      claudeArgsForSpec(
+        spec,
+        interactive,
+        useSubscription,
+        effort.resolution.submitted,
+        instructionsPath,
       ),
+      subscriptionSource === "oauth_token_env"
+        ? claudeOAuthConfigDir(env)
+        : (env.CLAUDE_CONFIG_DIR ?? undefined),
+    );
+    return runtime.runCliHarness({
+      program: CLAUDE_PROGRAM,
+      programVersion: claudeStartupVersion,
+      bin: resolveClaudeBin(),
+      ...launch,
+      onLaunched: input.launchHook(launch.onLaunched),
       spec,
       env,
       label: "claude",
@@ -617,22 +624,20 @@ async function* runClaude(
       parseEvent: (obj, sessionId) => {
         const parsed = baseParser(obj, sessionId);
         const processed = observeProcessing ? observeProcessing(obj, parsed, sessionId) : parsed;
-        const out = moved.observe(
+        const owned = moved.observe(
           obj,
           live.observe(
             obj,
             observePromptCache(obj, processed, sessionId),
             sessionId,
-            Boolean(context?.beforeMovedResume),
+            input.correlate || Boolean(context?.beforeMovedResume),
           ),
         );
-        if (out) {
-          for (const ev of out) {
-            // Keep every event attributable to its fixed auth route.
-            ev.credential_route = credentialRoute;
-            ev.credential_source = credentialSource;
-            if (profile) ev.credential_profile_id = profile.profile_id;
-          }
+        const out = input.observe(obj, owned, promptUuid);
+        for (const ev of out ?? []) {
+          ev.credential_route = credentialRoute;
+          ev.credential_source = credentialSource;
+          if (profile) ev.credential_profile_id = profile.profile_id;
         }
         return out;
       },
@@ -640,21 +645,24 @@ async function* runClaude(
       ...(interactive
         ? {
             session: {
-              initialStdin: initialSessionFrames(spec.prompt, attachmentBlocks, promptUuid),
+              initialStdin: initialSessionFrames(spec.prompt, input.blocks, promptUuid),
               matches: isControlRequestFrame,
               handle: (obj, io) => handleControlRequestFrame(obj, io, spec.session_id, channel),
               // Hold stdin for live messages and background work, never past a quota refusal.
               closeStdinOn: (obj) => live.closeStdinOn(spec.session_id, obj),
               onIo: (io, sessionId, closeStdinIf) => {
                 inputOpen = io !== null;
+                if (inputOpen) input.markAttempt();
                 live.onIo(io, sessionId, promptUuid, closeStdinIf);
               },
             },
           }
         : { input: spec.prompt }),
-    }),
+    });
+  });
+  yield* input.settle(
+    moved.disclose(live.stream(spec.session_id, promptUuid, withClaudeVendorFailure(events))),
   );
-  yield* moved.disclose(live.stream(spec.session_id, promptUuid, withClaudeVendorFailure(events)));
 }
 export { claudeResourceReason, claudeResetDescription } from "./account-resources.js";
 export { reconcileClaudeMove } from "./session-move.js";

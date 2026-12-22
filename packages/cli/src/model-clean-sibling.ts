@@ -38,18 +38,35 @@ export function recordModelAttemptEvidence(args: {
   result: ModelCallResult;
   observations: AccountObservationLedger;
   obsBinding: AccountObservationBinding;
+  /** `ModelAdapter.statesModelMismatch`: only then does a null verdict prove a match. */
+  statedModelMismatch?: boolean;
   evidence: {
     current: () => boolean;
     observe: (
       problem: ModelCallResult["problem"],
-      usage: ModelCallResult["usage"],
+      usage: ModelCallResult["usage"] | undefined,
       model: string | null,
       dispatchedFailure: boolean,
+      dispatched?: boolean,
+      asRequested?: boolean,
     ) => void;
   };
   warn?: (message: string) => void;
 }): void {
   const { result, evidence } = args;
+  // The credential ledger hears the id that answered: an alias served on an
+  // exact id is service of that id. The requested selector was served too only
+  // when the adapter stated the match; a shared name or an unknown verdict
+  // proves nothing. Soft ordering and capability evidence keep the selector
+  // (model-capability-outcome.ts).
+  const servedModel = result.route.model;
+  const asRequested =
+    args.statedModelMismatch === true &&
+    result.modelMismatch === null &&
+    result.outcome === "completed" &&
+    result.problem === null;
+  // Usage from a credential other than the managed login is no service of it.
+  const usage = result.problem?.code === "credential_source_unconfirmed" ? undefined : result.usage;
   try {
     if (result.modelMismatch && evidence.current())
       args.observations.recordSubstitution(
@@ -67,9 +84,11 @@ export function recordModelAttemptEvidence(args: {
     )
       evidence.observe(
         result.problem,
-        result.usage,
-        result.route.model,
+        usage,
+        servedModel,
         args.dispatched && result.outcome === "failed",
+        args.dispatched,
+        asRequested,
       );
   } catch (error) {
     args.warn?.(`Model account evidence was not recorded: ${redactSecrets(String(error))}`);

@@ -4,9 +4,16 @@ import FoundationNetworking
 #endif
 
 extension GatewayClient {
+    func receiptRequest(_ path: String, queryItems: [URLQueryItem] = []) async -> URLRequest {
+        var req = request(path, method: "GET", queryItems: queryItems)
+        req.setValue(await accountResourceCapabilityCache.failureCodesVersion,
+                     forHTTPHeaderField: "X-Claudexor-Failure-Codes")
+        return req
+    }
+
     public func runDetail(runId: String, includeEarlierAssistantOutput: Bool = false,
                           includeCreditAdmissions: Bool = false) async throws -> RunDetail {
-        var req = request("runs/\(runId)", method: "GET", queryItems: includeEarlierAssistantOutput ? [
+        var req = await receiptRequest("runs/\(runId)", queryItems: includeEarlierAssistantOutput ? [
             URLQueryItem(name: "includeEarlierAssistantOutput", value: "true")
         ] : [])
         // Negotiate on the addressed read itself. Older engines ignore this

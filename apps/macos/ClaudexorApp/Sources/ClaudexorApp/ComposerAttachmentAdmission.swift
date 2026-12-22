@@ -6,6 +6,12 @@ struct HarnessAttachmentInput: Hashable, Sendable {
     var maxBytes: Int
     var maxCount: Int
     var transport: String
+    var maxTotalBytes: Int? = nil
+    var maxTurnBytes: Int? = nil
+
+    func matches(_ attachment: ComposerAttachmentDescriptor) -> Bool {
+        kind == attachment.kind && mimeTypes.contains(attachment.mime)
+    }
 }
 
 struct ComposerAttachmentDescriptor: Hashable, Sendable {
@@ -32,6 +38,7 @@ enum ComposerAttachmentRefusalReason: String, Equatable {
     case unsupportedInput = "unsupported_input"
     case maxBytesExceeded = "max_bytes_exceeded"
     case maxCountExceeded = "max_count_exceeded"
+    case maxAggregateBytesExceeded = "max_aggregate_bytes_exceeded"
 }
 
 struct ComposerAttachmentLaneAdmission: Equatable {
@@ -82,9 +89,7 @@ enum ComposerAttachmentAdmission {
         attachments: [ComposerAttachmentDescriptor]
     ) -> ComposerAttachmentLaneAdmission {
         for attachment in attachments {
-            let matching = lane.inputs.filter {
-                $0.kind == attachment.kind && $0.mimeTypes.contains(attachment.mime)
-            }
+            let matching = matchingInputs(lane, attachment)
             guard !matching.isEmpty else {
                 return .init(
                     laneID: lane.id,
@@ -103,12 +108,8 @@ enum ComposerAttachmentAdmission {
                     message: "\(lane.id) limits \(attachment.mime) to \(limit) bytes."
                 )
             }
-            let countCompatible = sizeCompatible.contains { input in
-                attachments.filter {
-                    $0.kind == input.kind && input.mimeTypes.contains($0.mime)
-                }.count <= input.maxCount
-            }
-            guard countCompatible else {
+            let countCompatible = sizeCompatible.filter { fitsCount($0, attachments) }
+            guard !countCompatible.isEmpty else {
                 let limit = sizeCompatible.map(\.maxCount).max() ?? 0
                 return .init(
                     laneID: lane.id,
@@ -117,8 +118,39 @@ enum ComposerAttachmentAdmission {
                     message: "\(lane.id) accepts at most \(limit) matching attachment(s)."
                 )
             }
+            let excess = countCompatible.compactMap { aggregateRefusal($0, attachments) }
+            if excess.count == countCompatible.count, let first = excess.first {
+                return .init(laneID: lane.id, admitted: false, reason: .maxAggregateBytesExceeded,
+                             message: "\(lane.id) \(first)")
+            }
         }
         return .init(laneID: lane.id, admitted: true, reason: .admitted, message: nil)
+    }
+
+    static func matchingInputs(_ lane: ComposerAttachmentLane, _ attachment: ComposerAttachmentDescriptor) -> [HarnessAttachmentInput] {
+        lane.inputs.filter { $0.matches(attachment) }
+    }
+
+    static func fitsCount(_ input: HarnessAttachmentInput, _ attachments: [ComposerAttachmentDescriptor]) -> Bool {
+        attachments.filter(input.matches).count <= input.maxCount
+    }
+
+    static func aggregateRefusal(_ input: HarnessAttachmentInput, _ attachments: [ComposerAttachmentDescriptor]) -> String? {
+        func exceeds(_ limit: Int, _ files: some Sequence<ComposerAttachmentDescriptor>) -> Bool {
+            var remaining = limit
+            for file in files {
+                guard file.sizeBytes >= 0, file.sizeBytes <= remaining else { return true }
+                remaining -= file.sizeBytes
+            }
+            return false
+        }
+        if let limit = input.maxTotalBytes, exceeds(limit, attachments.lazy.filter(input.matches)) {
+            return "limits matching attachments to \(limit) bytes combined."
+        }
+        if let limit = input.maxTurnBytes, exceeds(limit, attachments) {
+            return "limits all attachments on this turn to \(limit) bytes combined."
+        }
+        return nil
     }
 
     static func resolve(
@@ -242,16 +274,16 @@ enum ComposerAttachmentAdmission {
                 .smallerFileAndPool
             )
         }
-        // A count limit hides a size limit the same lane also has: both are
+        // A count or aggregate limit can hide a single-file limit: both are
         // named, with the pool that would take the files.
-        let counted = limited.filter { $0.refusals.contains { $0.reason == .maxCountExceeded } }
+        let counted = limited.filter { $0.refusals.contains { $0.reason == .maxCountExceeded || $0.reason == .maxAggregateBytesExceeded } }
         if !counted.isEmpty, poolMode == .explicit,
            rejected.contains(where: { refused in !limited.contains { $0.laneID == refused.laneID } }) {
             let names = counted.map(\.laneID).joined(separator: ", ")
             let stated = counted.flatMap(\.refusals).compactMap(\.message).joined(separator: " ")
             let smaller = counted.contains { $0.refusals.contains { $0.reason == .maxBytesExceeded } }
             return (
-                "Only \(names) \(counted.count == 1 ? "accepts" : "accept") this type, within \(counted.count == 1 ? "its" : "their") limits (\(stated)): keep only \(counted.count == 1 ? names : "those") in the explicit pool, remove matching attachments to fit the count\(smaller ? " and choose a smaller file" : ""), or remove them.",
+                "Only \(names) \(counted.count == 1 ? "accepts" : "accept") this type, within \(counted.count == 1 ? "its" : "their") limits (\(stated)): keep only \(counted.count == 1 ? names : "those") in the explicit pool, remove attachments to fit the limits\(smaller ? " and choose a smaller file" : ""), or remove them.",
                 .fewerFilesAndPool(smaller: smaller)
             )
         }
@@ -265,6 +297,9 @@ enum ComposerAttachmentAdmission {
                 "\(names) \(manualSized.count == 1 ? "accepts" : "accept") this type within a size limit (\(limits)): choose a smaller file, choose \(manualSized.count == 1 ? "it" : "one") as the pool and pick its model in More options, or remove the oversized attachment.",
                 .smallerFileAndPool
             )
+        }
+        if rejected.contains(where: { $0.reason == .maxAggregateBytesExceeded }) {
+            return ("Remove attachments or choose smaller files to fit the combined byte limit.", .fewerFiles)
         }
         if rejected.contains(where: { $0.reason == .maxCountExceeded }) {
             return ("Remove one or more matching attachments to fit the selected lane's limit.", .fewerFiles)

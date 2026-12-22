@@ -29,14 +29,11 @@ const RAW_API_IMAGE_MIMES: readonly string[] = [
 const RAW_API_TEXT_MIMES: readonly string[] = ["text/plain", "text/markdown", "application/json"];
 
 /**
- * Native media wire an instance opts into. `openrouter` is OpenRouter's
- * chat-completions dialect: `video_url` with a base64 data URL, `input_audio`
- * with base64 data and a format name, and `file` for a PDF, with the request
- * asking the `file-parser` plugin for its `native` engine (the model's own
- * reading) rather than a parser or OCR. Media bytes are always sent unchanged:
- * never transcribed, framed or decoded.
+ * Native input dialect at the effective Chat Completions endpoint. The
+ * inline audio/PDF parts are shared; video and the PDF engine selector are
+ * specific to OpenRouter.
  */
-export type RawApiMediaWire = "openrouter";
+export type RawApiMediaWire = "openrouter" | "openai";
 
 // MIME tables are Maps: a caller's MIME string is only ever a key of its own
 // entries, never an inherited object property such as `constructor`.
@@ -70,6 +67,12 @@ const OPENROUTER_AUDIO: ReadonlyMap<string, string> = new Map([
   ["audio/x-m4a", "m4a"],
 ]);
 const PDF_MIME = "application/pdf";
+const OPENAI_PDF_MAX_TOTAL_BYTES = 50_000_000;
+const OPENAI_AUDIO = new Map(
+  [...OPENROUTER_AUDIO].filter(([, format]) => format === "wav" || format === "mp3"),
+);
+const audioWire = (wire: RawApiMediaWire | undefined) =>
+  wire === "openrouter" ? OPENROUTER_AUDIO : wire === "openai" ? OPENAI_AUDIO : undefined;
 
 /** Claudexor's declared per-file ceiling for inline media: a finite admission
  * limit (INV-065), not a provider fact. Base64 grows the request by about 4/3;
@@ -79,7 +82,7 @@ const RAW_API_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
 
 type RawApiMediaClass = "video" | "audio" | "pdf";
 
-/** The catalog modality OpenRouter lists for each media class. */
+/** Exact catalog label for each media class when the provider declares it. */
 const MEDIA_MODALITY: Readonly<Record<RawApiMediaClass, string>> = {
   video: "video",
   audio: "audio",
@@ -102,7 +105,9 @@ function attachmentWire(
 ): RawApiAttachmentWire | null {
   if (a.kind === "image") return RAW_API_IMAGE_MIMES.includes(a.mime) ? "image" : null;
   if (RAW_API_TEXT_MIMES.includes(a.mime)) return "text";
-  return mediaWire ? rawApiMediaClass(a.mime) : null;
+  if (audioWire(mediaWire)?.has(a.mime)) return "audio";
+  if (mediaWire === "openrouter" && OPENROUTER_VIDEO.has(a.mime)) return "video";
+  return mediaWire && a.mime === PDF_MIME ? "pdf" : null;
 }
 
 const isMediaClass = (wire: RawApiAttachmentWire | null): wire is RawApiMediaClass =>
@@ -111,6 +116,7 @@ const isMediaClass = (wire: RawApiAttachmentWire | null): wire is RawApiMediaCla
 /** The finite attachment classes an instance declares (INV-065). Media is
  * declared only by an instance whose wire carries it natively. */
 export function rawApiAttachmentInputs(mediaWire: RawApiMediaWire | undefined) {
+  const audio = audioWire(mediaWire);
   return [
     {
       kind: "image" as const,
@@ -126,32 +132,27 @@ export function rawApiAttachmentInputs(mediaWire: RawApiMediaWire | undefined) {
       max_count: 10,
       transport: "text_inline" as const,
     },
-    ...(mediaWire === "openrouter"
+    ...(mediaWire === "openrouter" ? [mediaInput(OPENROUTER_VIDEO.keys(), 2)] : []),
+    ...(audio
       ? [
+          mediaInput(audio.keys(), 4),
           {
-            kind: "file" as const,
-            mime_types: [...OPENROUTER_VIDEO.keys()],
-            max_bytes: RAW_API_MEDIA_MAX_BYTES,
-            max_count: 2,
-            transport: "base64_inline" as const,
-          },
-          {
-            kind: "file" as const,
-            mime_types: [...OPENROUTER_AUDIO.keys()],
-            max_bytes: RAW_API_MEDIA_MAX_BYTES,
-            max_count: 4,
-            transport: "base64_inline" as const,
-          },
-          {
-            kind: "file" as const,
-            mime_types: [PDF_MIME],
-            max_bytes: RAW_API_MEDIA_MAX_BYTES,
-            max_count: 4,
-            transport: "base64_inline" as const,
+            ...mediaInput([PDF_MIME], 4),
+            ...(mediaWire === "openai" ? { max_total_bytes: OPENAI_PDF_MAX_TOTAL_BYTES } : {}),
           },
         ]
       : []),
   ];
+}
+
+function mediaInput(mimes: Iterable<string>, max_count: number) {
+  return {
+    kind: "file" as const,
+    mime_types: [...mimes],
+    max_bytes: RAW_API_MEDIA_MAX_BYTES,
+    max_count,
+    transport: "base64_inline" as const,
+  };
 }
 
 /**
@@ -165,15 +166,23 @@ export function unsupportedRawApiAttachment(
   mediaWire: RawApiMediaWire | undefined,
   instanceId: string,
 ): string | null {
-  const a = (spec.attachments ?? []).find((x) => attachmentWire(x, mediaWire) === null);
-  if (!a) return null;
+  const attachments = spec.attachments ?? [];
+  const a = attachments.find((x) => attachmentWire(x, mediaWire) === null);
+  if (!a) {
+    if (mediaWire !== "openai") return null;
+    // Keep the adapter's backstop aligned with the manifest's decoded-size cap.
+    const pdfBytes = attachments.reduce((n, x) => n + (x.mime === PDF_MIME ? x.size_bytes : 0), 0);
+    return pdfBytes > OPENAI_PDF_MAX_TOTAL_BYTES
+      ? `${instanceId} cannot send ${pdfBytes} bytes of PDFs together (50 MB limit); nothing was sent`
+      : null;
+  }
   const name = a.name || a.resource_id;
   if (a.kind === "image")
     return `${instanceId} cannot send ${name} as an image: ${a.mime} is not an image type it accepts; nothing was sent`;
   const media = rawApiMediaClass(a.mime);
   return media
-    ? `${instanceId} cannot send ${name} (${a.mime}) natively: this connection declares no ${media} input; nothing was sent and no text or frame substitute is made`
-    : `${instanceId} cannot send ${name} (${a.mime}): only images, ${RAW_API_TEXT_MIMES.join(", ")}${mediaWire ? ", video, audio and PDF" : ""} are accepted; nothing was sent`;
+    ? `${instanceId} cannot send ${name} (${a.mime}) natively: this connection does not declare this ${media} format; nothing was sent and no text or frame substitute is made`
+    : `${instanceId} cannot send ${name} (${a.mime}): only images, ${RAW_API_TEXT_MIMES.join(", ")}${mediaWire === "openrouter" ? ", supported video/audio and PDF" : mediaWire === "openai" ? ", WAV/MP3 and PDF" : ""} are accepted; nothing was sent`;
 }
 
 /** The content part one attachment becomes on its wire. */
@@ -181,6 +190,7 @@ function attachmentPart(
   a: RawAttachment,
   wire: RawApiAttachmentWire,
   bytes: Buffer,
+  mediaWire: RawApiMediaWire | undefined,
 ): Record<string, unknown> {
   const data = () => bytes.toString("base64");
   switch (wire) {
@@ -196,7 +206,7 @@ function attachmentPart(
     case "audio":
       return {
         type: "input_audio",
-        input_audio: { data: data(), format: OPENROUTER_AUDIO.get(a.mime) },
+        input_audio: { data: data(), format: audioWire(mediaWire)?.get(a.mime) },
       };
     case "pdf":
       return {
@@ -222,6 +232,7 @@ export function rawApiRequestExtras(
   spec: Pick<HarnessRunSpec, "attachments">,
   mediaWire: RawApiMediaWire | undefined,
 ): Record<string, unknown> {
+  if (mediaWire !== "openrouter") return {};
   const pdf = (spec.attachments ?? []).some((a) => attachmentWire(a, mediaWire) === "pdf");
   // OpenRouter documents that without an engine a model lacking native file
   // input may get its paid OCR parser; the request asks for `native`, the
@@ -266,7 +277,7 @@ function rawApiUserContent(spec: HarnessRunSpec, mediaWire: RawApiMediaWire | un
   for (const a of attachments) {
     const wire = attachmentWire(a, mediaWire);
     if (!wire) throw new Error(`raw-api has no wire for ${a.mime}; nothing was sent`);
-    parts.push(attachmentPart(a, wire, readVerifiedAttachmentBytes(a)));
+    parts.push(attachmentPart(a, wire, readVerifiedAttachmentBytes(a), mediaWire));
   }
   return parts;
 }
@@ -341,16 +352,21 @@ function rawApiMediaDisclosure(
     return isMediaClass(kind) ? [{ a, kind }] : [];
   });
   if (media.length === 0) return null;
-  const listed = row?.input_modalities ?? null;
+  const listed = row?.input_modalities;
+  const catalogLists = (kind: RawApiMediaClass) => {
+    const matches = listed?.includes(MEDIA_MODALITY[kind]);
+    // OpenAI's model listing may say nothing about PDF; image input cannot prove it.
+    return kind === "pdf" && mediaWire === "openai" ? matches || null : (matches ?? null);
+  };
   const unlisted = [...new Set(media.map((m) => m.kind))].filter(
-    (kind) => listed && !listed.includes(MEDIA_MODALITY[kind]),
+    (kind) => catalogLists(kind) === false,
   );
   const items = media.map(
     ({ a, kind }) => `${a.name || a.resource_id} (${a.mime}, ${a.size_bytes} bytes, ${kind})`,
   );
   const hint =
     unlisted.length > 0 && listed
-      ? `; the model catalog lists no ${unlisted.map((k) => MEDIA_MODALITY[k]).join("/")} input for "${model}" (input modalities: ${listed.join(", ")}), the provider decides`
+      ? `; the model catalog lists no ${unlisted.map((kind) => MEDIA_MODALITY[kind]).join("/")} input for "${model}" (input modalities: ${listed.join(", ")}), the provider decides`
       : "";
   return {
     text: `native media prepared for this request before sending (digest-verified, base64, unchanged): ${items.join(", ")}; their tokens depend on duration or pages, are priced by the provider and are excluded from the chars/4 estimate${hint}`,
@@ -360,7 +376,7 @@ function rawApiMediaDisclosure(
       size_bytes: a.size_bytes,
       sha256: a.sha256,
       media_class: kind,
-      catalog_lists_modality: listed ? listed.includes(MEDIA_MODALITY[kind]) : null,
+      catalog_lists_modality: catalogLists(kind),
     })),
   };
 }

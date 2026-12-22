@@ -5,6 +5,8 @@ import {
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_FAILURE_CODES_VERSION,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
+  CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER,
   CONTROL_CAPTURE_PROVENANCE_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
@@ -117,15 +119,28 @@ export const PROFILE_REASONS_HEADER = headerParam({
 
 export const FAILURE_CODES_HEADER = headerParam({
   name: CONTROL_FAILURE_CODES_HEADER,
-  enum: ["1", CONTROL_FAILURE_CODES_VERSION],
+  enum: ["1", "2", CONTROL_FAILURE_CODES_VERSION],
   description:
-    "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`. `1` keeps the earlier opt-in vocabulary (`delivery_unknown`, `provider_refused` and `process_argument_too_large`). An unreadable `failure.code` or route `topFailures[].code` becomes `null`; unfamiliar `failure.requestRefusal` kinds are omitted. Other failure facts remain available.",
+    "Send `3` for native attachment refusal and the transport behind an attempted media delivery. `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available.",
 });
 
 export const REPLY_PROJECTION_HEADER = headerParam({
   name: CLAUDE_TURN_REPLIES_HEADER,
   enum: ["1"],
   description: "Send 1 for Claude reply previews in history and reply text in event parts.",
+});
+
+export const ATTACHMENT_INPUT_LIMITS_HEADER = headerParam({
+  name: CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` for optional aggregate byte bounds on declared attachment input classes. Omission keeps the released class shape.",
+});
+
+export const THREAD_ATTACHMENTS_HEADER = headerParam({
+  name: CONTROL_THREAD_ATTACHMENTS_HEADER,
+  enum: ["1"],
+  description: "Send 1 for recorded turn attachment metadata, without paths or delivery claims.",
 });
 
 /**

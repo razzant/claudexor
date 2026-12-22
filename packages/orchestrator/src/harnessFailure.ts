@@ -20,6 +20,15 @@ export function inputFailureActions(
   failure: Partial<Pick<RunFailure, "code" | "requestRefusal">>,
 ): string[] | undefined {
   const refusal = failure.requestRefusal;
+  if (refusal?.kind === "native_attachment_unavailable") {
+    if (refusal.reason === "invalid_input" || refusal.reason === "integrity")
+      return [
+        "Review the file format and attachment limits, or select the original file again before retrying",
+      ];
+    return [
+      "Check the selected harness version and model for this attachment type, or explicitly choose a compatible route",
+    ];
+  }
   if (refusal?.kind === "process_argument_too_large") {
     return [
       refusal.argument === "--rules"

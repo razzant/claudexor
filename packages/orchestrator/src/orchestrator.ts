@@ -197,6 +197,7 @@ import type {
 } from "@claudexor/schema";
 import {
   type PlanRunDeps,
+  cancelPlanRun,
   finalizePlanRun,
   runCouncilPlan,
   writePlanHarnessFailure,
@@ -1108,10 +1109,8 @@ export class Orchestrator {
       quotaAdmission?.model === model
         ? quotaAdmission.profile
         : await this.credentials.preflightProfile(input, harnessId, model, log, defaultRoute, mode);
-    // Q3=A: the PAID api_key route serves ONLY the EXPLICIT api_key
-    // preference (the user's paid election, or the sole permitted service of
-    // an empty/exhausted pool) — never silently under auto, which terminalizes
-    // typed instead; quotaAdmission.route carries the admission verdict.
+    // The admitted route can be an estimate from readiness, rather than
+    // an election. laneSendAuthPreference keeps that distinction on the wire.
     const forcedApiKeyRoute =
       profile === null &&
       (quotaAdmission?.model === model
@@ -1562,6 +1561,8 @@ export class Orchestrator {
       probes: admissionProbes,
       diagnosticGeneration,
       authSources: (id) => statusById.get(id)?.authSources ?? [],
+      authPreference: (id) =>
+        this.authPreferenceForHarness(input.repoRoot, id, input.authPreference),
       paidFallback: this.config(input.repoRoot).global.routing.paid_fallback,
       readAccountCredits: runCreditReader(
         this.deps,
@@ -5670,6 +5671,23 @@ export class Orchestrator {
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
     log.emit("task.contract.created", { task_contract_hash: hashJson(contract) });
 
+    const planAttempts: ReturnType<typeof plannerAttemptSummary>[] = [];
+    const attemptTelemetries: TelemetryAttempt[] = [];
+    const cancelPlan = () =>
+      cancelPlanRun(this.planRunDeps(), {
+        input,
+        contract,
+        taskId,
+        runId,
+        store,
+        paths,
+        log,
+        ledger,
+        planAttempts,
+        attemptTelemetries,
+      });
+    if (input.signal?.aborted) return cancelPlan();
+
     // W3.3: ONE resolved read-only context — the routing point-probe and every
     // planner spawn consume the SAME scoped env (see routeContext.ts).
     // A thread PLAN turn is a chat turn (INV-034): plan candidates are distinct
@@ -5697,6 +5715,7 @@ export class Orchestrator {
       );
     } catch (err) {
       await roHome.dispose();
+      if (input.signal?.aborted) return cancelPlan();
       const message = safeErrorMessage(err);
       writeRoutingFailureTerminal(store, paths, log, {
         runId,
@@ -5723,6 +5742,7 @@ export class Orchestrator {
       contextSection = await this.lazyContextSection(input, contract, store, paths, log);
     } catch (err) {
       await roHome.dispose();
+      if (input.signal?.aborted) return cancelPlan();
       const message = safeErrorMessage(err);
       await store.writeTextAsync(
         join(paths.contextDir, "context_error.md"),
@@ -5761,6 +5781,10 @@ export class Orchestrator {
       };
     }
 
+    if (input.signal?.aborted) {
+      await roHome.dispose();
+      return cancelPlan();
+    }
     const readmit = (routed: RoutedAdapter, alternatives: RoutedAdapter[]) =>
       this.readmitCreditLane(input, routed, ledger, log, alternatives, roHome);
     // Council owns parallel drafts, synthesis and roHome disposal (INV-031).
@@ -5785,8 +5809,6 @@ export class Orchestrator {
 
     const plans: { id: string; text: string }[] = [];
     let fallbackFrom: string | null = null;
-    const planAttempts: ReturnType<typeof plannerAttemptSummary>[] = [];
-    const attemptTelemetries: TelemetryAttempt[] = [];
     // QA-050: the ledger's typed denial when a planner slot was refused
     // pre-spawn, so the terminal is a budget failure (not "all planners failed").
     let planBudgetDenial: BudgetDenial | null = null;
@@ -5886,34 +5908,7 @@ export class Orchestrator {
       await roHome.dispose();
     }
 
-    if (input.signal?.aborted) {
-      return cancelledResult(
-        log,
-        runId,
-        taskId,
-        "plan",
-        paths.root,
-        planAttempts.map((p) => ({
-          attemptId: p.attemptId,
-          harnessId: p.harnessId,
-          status: p.status,
-        })),
-        () =>
-          this.writeRunTelemetry(
-            store,
-            paths,
-            contract,
-            runId,
-            taskId,
-            "plan",
-            attemptTelemetries,
-            null,
-          ),
-        ledger.spend(),
-        input.signal,
-        store,
-      );
-    }
+    if (input.signal?.aborted) return cancelPlan();
 
     if (plans.length === 0) {
       return writePlanHarnessFailure(
@@ -5931,35 +5926,6 @@ export class Orchestrator {
           budgetDenial: planBudgetDenial,
         },
         "all planners failed",
-      );
-    }
-
-    if (input.signal?.aborted) {
-      return cancelledResult(
-        log,
-        runId,
-        taskId,
-        "plan",
-        paths.root,
-        planAttempts.map((p) => ({
-          attemptId: p.attemptId,
-          harnessId: p.harnessId,
-          status: p.status,
-        })),
-        () =>
-          this.writeRunTelemetry(
-            store,
-            paths,
-            contract,
-            runId,
-            taskId,
-            "plan",
-            attemptTelemetries,
-            null,
-          ),
-        ledger.spend(),
-        input.signal,
-        store,
       );
     }
 

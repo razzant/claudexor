@@ -45,6 +45,14 @@ const rawThreadFields = [
   "updated_at",
 ];
 
+// Keep the durable turn exact. At the SQL read boundary, an oversized optional
+// attachment list must not consume the metadata budget of the conversation.
+// Small rows retain their old shape; a reduced row still faces the same cap.
+const historyTurnBody = `CASE WHEN length(body)<=${THREAD_HISTORY_METADATA_BYTES} THEN body
+  WHEN json_valid(CAST(body AS TEXT))
+  THEN CAST(json_remove(CAST(body AS TEXT),'$.attachments') AS BLOB) END`;
+const historyTurnBytes = `COALESCE(length(${historyTurnBody}), ${THREAD_HISTORY_METADATA_BYTES + 1})`;
+
 /** Address first, project second. No full thread/turn array or command bodies. */
 export class SqlThreadHistoryRead {
   constructor(
@@ -91,8 +99,8 @@ export class SqlThreadHistoryRead {
     const latest = this.store
       .prepare(
         `SELECT id,ordinal,run_id AS runId,
-      CASE WHEN length(body)<=? THEN json_extract(CAST(body AS TEXT),'$.enqueue_error') END AS refusal,
-      length(body)>? AS oversized FROM turn INDEXED BY turn_thread WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1`,
+      CASE WHEN ${historyTurnBytes}<=? THEN json_extract(CAST(body AS TEXT),'$.enqueue_error') END AS refusal,
+      ${historyTurnBytes}>? AS oversized FROM turn INDEXED BY turn_thread WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1`,
       )
       .get(THREAD_HISTORY_METADATA_BYTES, THREAD_HISTORY_METADATA_BYTES, id) as
       | {
@@ -214,7 +222,8 @@ export class SqlThreadHistoryRead {
   turn(threadId: string, key: HistoryTurnKey) {
     const row = this.store
       .prepare(
-        "SELECT CASE WHEN length(body)<=? THEN body END AS body FROM turn WHERE id=? AND thread_id=?",
+        `SELECT CASE WHEN ${historyTurnBytes}<=? THEN ${historyTurnBody} END AS body
+        FROM turn WHERE id=? AND thread_id=?`,
       )
       .get(THREAD_HISTORY_METADATA_BYTES, key.id, threadId) as
       { body: Uint8Array | null } | undefined;
@@ -254,9 +263,9 @@ export class SqlThreadHistoryRead {
   planAnswer(threadId: string, planRunId: string) {
     const row = this.store
       .prepare(
-        `SELECT id,length(body) AS metadataBytes FROM turn INDEXED BY turn_plan_answer
+        `SELECT id,${historyTurnBytes} AS metadataBytes FROM turn INDEXED BY turn_plan_answer
       WHERE thread_id=? AND ${PLAN_ANSWER_PRESENT_SQL} AND ${PLAN_ANSWER_RUN_SQL}=?
-        AND CASE WHEN length(body)>? THEN 1 WHEN run_id IS NOT NULL THEN 1
+        AND CASE WHEN ${historyTurnBytes}>? THEN 1 WHEN run_id IS NOT NULL THEN 1
           ELSE json_type(CAST(body AS TEXT),'$.enqueue_error.retryable') IS NOT 'false' END
       ORDER BY ordinal LIMIT 1`,
       )

@@ -163,5 +163,25 @@ export const AGY_CAPABILITY_PROFILE: HarnessCapabilityProfile =
     isolation: {
       supported_containment: ["env_or_file_injection", "private_per_profile_keychain"],
     },
-    attachment_inputs: [],
+    // Offered as exact private copies the model reaches through its own tools
+    // (attachments.ts): print mode has no native media input. Only the types
+    // its read_file tool read live on agy 1.6.1 are declared (audio ended the
+    // turn there). Engine admission bounds, not vendor guarantees: agy's own
+    // per-request media budget may leave media out, and no run used the maxima.
+    attachment_inputs: [
+      {
+        kind: "image",
+        mime_types: ["image/png"],
+        max_bytes: 20 * 1024 * 1024,
+        max_count: 4,
+        transport: "file_path",
+      },
+      {
+        kind: "file",
+        mime_types: ["application/pdf", "video/mp4"],
+        max_bytes: 20 * 1024 * 1024,
+        max_count: 4,
+        transport: "file_path",
+      },
+    ],
   });

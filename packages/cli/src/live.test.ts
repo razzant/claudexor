@@ -140,6 +140,22 @@ describe("claudexor follow", () => {
     );
   });
 
+  it("warns about missing attachment reads without revealing file paths", () => {
+    const observation = (count: number) => ({
+      type: "harness.event",
+      payload: {
+        harness_id: "agy",
+        type: "status",
+        title: "read_file on /private/file.mp4",
+        payload: { code: "agy_attachment_read_observation", unconfirmed_read_count: count },
+      },
+    });
+    expect(formatRunEventLine(observation(1))).toBe(
+      "[agy] WARNING: no read output observed for 1 attachment(s); the answer may omit them.",
+    );
+    expect(formatRunEventLine(observation(0))).toBeNull();
+  });
+
   it("renders the release-started engine status as a dated fact about the released slot (#794)", () => {
     const frame = (releasedAttemptId: string) => ({
       type: "harness.event",
@@ -906,20 +922,33 @@ describe("controlApiFetch create idempotency", () => {
   });
 });
 
-it("fix10 the CLI advertises failure-code version 2 for run and history reads", async () => {
-  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("{}"));
-  vi.stubGlobal("fetch", fetch);
-  try {
-    const addr = { baseUrl: "http://fixture.invalid", token: "fixture-token" };
-    await controlApiFetch(addr, "/runs/fixture-run");
-    await controlApiFetch(addr, "/threads/fixture-thread/history");
-    expect(fetch).toHaveBeenCalledTimes(2);
-    for (const [, init] of fetch.mock.calls)
-      expect(new Headers(init?.headers).get("x-claudexor-failure-codes")).toBe("2");
-  } finally {
-    vi.unstubAllGlobals();
-  }
-});
+it.each([undefined, "1", "2", "3", "4"])(
+  "selects a readable run-failure vocabulary for handshake advertisement %s",
+  async (advertisement) => {
+    const header = "x-claudexor-failure-codes";
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("{}"));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const addr = { baseUrl: "http://fixture.invalid", token: "fixture-token" };
+      fetch.mockResolvedValueOnce(
+        new Response(handshakeBody(CLAUDEXOR_VERSION), {
+          headers: advertisement ? { [header]: advertisement } : {},
+        }),
+      );
+      await handshakeControlApi(addr);
+      await controlApiFetch(addr, "/runs/fixture-run");
+      await controlApiFetch(addr, "/threads/fixture-thread/history");
+      // An unobserved connection keeps the prior CLI's v2 request.
+      await controlApiFetch({ ...addr }, "/runs/fixture-run");
+      expect(fetch).toHaveBeenCalledTimes(4);
+      const sent = fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get(header));
+      const expected = advertisement === "1" || advertisement === "3" ? advertisement : "2";
+      expect(sent).toEqual(["2", expected, expected, "2"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 /** Canonical ControlHandshakeResponse body for a serving engine identity. */
 function handshakeBody(version: string, sha = "unknown"): string {

@@ -6,6 +6,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { zodToJsonSchema } from "zod-to-json-schema";
+import { ModelCallRequestFingerprintCondition } from "../src/model-operation.js";
 import {
   CreditApproval,
   CreditAdmission,
@@ -577,6 +578,10 @@ for (const [name, schema] of Object.entries(schemas)) {
   // CI compiles every generated file with ajv (validate-generated-schemas.mjs).
   const json = zodToJsonSchema(schema, { name, target: "jsonSchema7" }) as Record<string, unknown>;
   assertRenderedNotSilentlyEmpty(name, json);
+  if (schema === ModelCallRequest) {
+    const definitions = json.definitions as Record<string, object>;
+    Object.assign(definitions[name]!, ModelCallRequestFingerprintCondition);
+  }
   json.$schema = "http://json-schema.org/draft-07/schema#";
   writeFileSync(join(outDir, `${name}.schema.json`), JSON.stringify(json, null, 2) + "\n");
 }

@@ -61,7 +61,11 @@ public final class GatewayClient: Sendable {
     /// the daemon omits it). Use this on connect so the About panel can show the
     /// real engine version/sha instead of dropping it on the floor.
     public func handshake() async throws -> GatewayHandshakeOutcome {
-        try await gatewayHandshake(baseURL: baseURL, token: token, session: session)
+        let outcome = try await gatewayHandshake(baseURL: baseURL, token: token, session: session)
+        if outcome.ok {
+            await accountResourceCapabilityCache.updateHandshake(outcome)
+        }
+        return outcome
     }
 
     public func startRun(_ body: StartRunRequest) async throws -> RunStartResult {
@@ -95,7 +99,7 @@ public final class GatewayClient: Sendable {
     }
 
     public func listRuns() async throws -> [RunSummary] {
-        let req = request("runs", method: "GET")
+        let req = await receiptRequest("runs")
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
@@ -285,7 +289,8 @@ public final class GatewayClient: Sendable {
     }
 
     public func threadDetail(id: String) async throws -> ThreadDetailResponse {
-        let req = request("threads/\(id)", method: "GET")
+        var req = await receiptRequest("threads/\(id)")
+        req.setValue("1", forHTTPHeaderField: "X-Claudexor-Thread-Attachments")
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1

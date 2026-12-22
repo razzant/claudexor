@@ -105,6 +105,7 @@ extension AppModel {
                 detail: detail, error: task.engineError)
             reconcileHistoryInteractions(&task, lastSeq: detail.lastSeq, at: locationID)
             foldTimelineNotices(id, detail.timeline, at: locationID)
+            task.agyUnconfirmedAttachmentReadCount = remoteTasks[locationID]?[index].agyUnconfirmedAttachmentReadCount
             remoteTasks[locationID]?[index] = task
             remoteTasks[locationID] = Self.mergingDelegatedChildren(
                 detail.children, parentRunId: detail.summary.runId, into: remoteTasks[locationID] ?? [])

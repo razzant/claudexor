@@ -331,7 +331,11 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
     "<file>",
     "Read instructions from a file; Grok still receives them as a command-line argument",
   ),
-  valueFlag("attach", "<path[,path...]>", "Attach file(s) to ask/agent/best-of/plan"),
+  valueFlag(
+    "attach",
+    "<path[,path...]>",
+    "Attach file(s) to ask/agent/best-of/plan; for audio-only WebM, use a .weba copy (e.g. --attach voice.weba)",
+  ),
   valueFlag(
     "attach-resource",
     "<resourceId[,resourceId...]>",
@@ -412,6 +416,7 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
     "inspect: include the recorded final-messages document reference",
   ),
   booleanFlag("include-route-receipt", "thread history: include the deciding route receipt"),
+  booleanFlag("include-attachments", "thread history: include recorded attachment metadata"),
   booleanFlag(
     "purge-trashed-threads",
     "project remove: also purge the project's threads already in the trash",

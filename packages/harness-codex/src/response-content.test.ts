@@ -1,10 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { ModelCallRequest } from "@claudexor/schema";
+import { decodeStrictBase64 } from "./response-content.js";
 import { buildResponsesRequest, CODEX_CONTINUATION_FORMAT } from "./responses.js";
-import { wav } from "./test-support/wav.js";
+import { m4a, mp3, ogg, webm } from "./test-support/audio.js";
+import { chunk, fmt, riff, wav } from "./test-support/wav.js";
 
 const block = (data: unknown) => ({ type: "input_audio", input_audio: { format: "wav", data } });
+const compressed = (format: string, data: string) => ({
+  type: "input_audio",
+  input_audio: { format, data },
+});
 const user = (...content: unknown[]) => ({ role: "user", content });
+const tool = (...content: unknown[]) => ({ role: "tool", tool_call_id: "call", content });
+const audioUrl = (data: string) => `data:audio/wav;base64,${data}`;
 const valid = wav(1).toString("base64");
 const route = {
   source: "codex",
@@ -25,28 +33,80 @@ function project(...messages: unknown[]) {
   );
 }
 
-describe("Codex caller-supplied audio", () => {
-  it("preserves a single sample and resets the block budget for each request", () => {
-    const message = user(block(valid));
-    for (let i = 0; i < 2; i++) {
-      expect(project(message).input).toEqual([
-        {
-          type: "message",
-          role: "user",
-          content: [{ type: "input_audio", audio_url: `data:audio/wav;base64,${valid}` }],
-        },
-      ]);
+/** The refusal message, which never repeats the caller's media. */
+function refusal(media: string, ...messages: unknown[]): string {
+  let message = "";
+  expect(() => {
+    try {
+      project(...messages);
+    } catch (error) {
+      message = (error as Error).message;
+      throw error;
     }
+  }).toThrow();
+  if (media.length >= 8) expect(message).not.toContain(media);
+  return message;
+}
+
+describe("Codex caller-supplied audio", () => {
+  it("forwards WAV unchanged in user content and tool outputs, in order beside images", () => {
+    const voice = wav(96_000, { rate: 48_000 }).toString("base64");
+    const stereo = wav(4, { rate: 44_100, channels: 2 }).toString("base64");
+    const tagged = riff([
+      chunk("fmt ", fmt()),
+      chunk("LIST", Buffer.from("INFOISFT\x05\x00\x00\x00Lavf\x00\x00", "latin1")),
+      chunk("data", Buffer.alloc(4, 1)),
+    ]).toString("base64");
+    const png = "data:image/png;base64,iVBORw0KGgo=";
+    const remote = "https://example.test/a.png";
+    const call = { id: "call", type: "function", function: { name: "record", arguments: "{}" } };
+    expect(
+      project(
+        user(
+          { type: "input_image", image_url: png },
+          block(voice),
+          { type: "image_url", image_url: { url: remote, detail: "low" } },
+          block(stereo),
+        ),
+        { role: "assistant", content: null, tool_calls: [call] },
+        tool({ type: "text", text: "clip" }, block(tagged), { type: "image_url", image_url: png }),
+      ).input,
+    ).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_image", image_url: png },
+          { type: "input_audio", audio_url: audioUrl(voice) },
+          { type: "input_image", image_url: remote, detail: "low" },
+          { type: "input_audio", audio_url: audioUrl(stereo) },
+        ],
+      },
+      { type: "function_call", call_id: "call", name: "record", arguments: "{}" },
+      {
+        type: "function_call_output",
+        call_id: "call",
+        output: [
+          { type: "input_text", text: "clip" },
+          { type: "input_audio", audio_url: audioUrl(tagged) },
+          { type: "input_image", image_url: png },
+        ],
+      },
+    ]);
   });
 
-  it.each(["assistant", "system", "developer", "tool"])("does not translate %s audio", (role) => {
-    expect(() =>
-      project({
-        role,
-        content: [block(valid)],
-        ...(role === "tool" ? { tool_call_id: "call" } : {}),
-      }),
-    ).toThrow(/only in user/);
+  it("counts 128 blocks across the whole request, history included, afresh for each request", () => {
+    const history = Array.from({ length: 64 }, () => user(block(valid), block(valid)));
+    for (let i = 0; i < 2; i++) expect(project(...history).input).toHaveLength(64);
+    expect(refusal(valid, ...history, tool(block(valid)))).toMatch(
+      /^Audio at messages\[64\]\.content\[0\] is block 129; Codex accepts at most 128 audio blocks per request, history included\.$/,
+    );
+  });
+
+  it.each(["assistant", "system", "developer"])("does not translate %s audio", (role) => {
+    expect(refusal(valid, { role, content: [block(valid)] })).toBe(
+      "Audio at messages[0].content[0] is supported only in user and tool messages.",
+    );
   });
 
   it("refuses request audio in matched native replay or the canonical assistant content it replaces", () => {
@@ -55,7 +115,7 @@ describe("Codex caller-supplied audio", () => {
       content,
       nativeContinuation: { format: CODEX_CONTINUATION_FORMAT, route, payload: [item] },
     });
-    const audio = { type: "input_audio", audio_url: `data:audio/wav;base64,${valid}` };
+    const audio = { type: "input_audio", audio_url: audioUrl(valid) };
     const call = {
       type: "function_call",
       call_id: "c1",
@@ -73,42 +133,159 @@ describe("Codex caller-supplied audio", () => {
     expect(project(replay(call)).input).toEqual([call]);
   });
 
-  it("bounds the entire request, not just individual messages", () => {
-    const audio = block(valid);
-    expect(() => project(user(audio, audio))).toThrow(/only one audio/);
-    expect(() => project(user(audio), user(audio))).toThrow(/only one audio/);
-    expect(() => project(user(block(wav(16000 * 600 + 1).toString("base64"))))).toThrow(
-      /600 seconds/,
-    );
-  });
-
-  it("refuses noncanonical spelling, extra fields, alternate formats and remote references", () => {
+  it("accepts only the Chat input_audio block naming one of the five containers", () => {
     for (const bad of [
       block(""),
       block(1),
-      block("AA=="),
-      block(valid.slice(0, -1)),
-      block(` ${valid}`),
-      block(`data:audio/wav;base64,${valid}`),
-      block("https://example.test/clip.wav"),
-      { type: "input_audio", audio_url: `data:audio/wav;base64,${valid}` },
-      { type: "input_audio", input_audio: { data: valid, format: "mp3" } },
+      { type: "input_audio", audio_url: audioUrl(valid) },
+      ...["flac", "aac", "WAV", "audio/wav", "pcm16"].map((format) => ({
+        type: "input_audio",
+        input_audio: { data: valid, format },
+      })),
       { type: "input_audio", input_audio: { data: valid, format: "wav", url: "extra" } },
       { ...block(valid), detail: "extra" },
     ])
-      expect(() => project(user(bad))).toThrow(/canonical base64/);
+      expect(refusal(valid, user(bad))).toBe(
+        'Audio at messages[0].content[0] must be { type: "input_audio", input_audio: { format: "wav" | "mp3" | "m4a" | "webm" | "ogg", data } }.',
+      );
   });
 
-  it("checks every PCM and RIFF field and requires whole samples", () => {
+  it("forwards M4A, Ogg, WebM and MP3 unchanged under their canonical types, in user and tool content", () => {
+    const [aac, opus, webmOpus, mpeg, tagged] = [
+      m4a(1),
+      ogg(2),
+      webm(3),
+      mp3(4),
+      mp3(5, { id3: true }),
+    ].map((bytes) => bytes.toString("base64"));
+    const call = { id: "call", type: "function", function: { name: "record", arguments: "{}" } };
+    expect(
+      project(
+        user(
+          { type: "text", text: "Count the tones in each clip." },
+          compressed("m4a", aac!),
+          compressed("ogg", opus!),
+          compressed("webm", webmOpus!),
+          compressed("mp3", mpeg!),
+        ),
+        { role: "assistant", content: null, tool_calls: [call] },
+        tool(compressed("mp3", tagged!), block(valid)),
+      ).input,
+    ).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_text", text: "Count the tones in each clip." },
+          { type: "input_audio", audio_url: `data:audio/mp4;base64,${aac}` },
+          { type: "input_audio", audio_url: `data:audio/ogg;base64,${opus}` },
+          { type: "input_audio", audio_url: `data:audio/webm;base64,${webmOpus}` },
+          { type: "input_audio", audio_url: `data:audio/mpeg;base64,${mpeg}` },
+        ],
+      },
+      { type: "function_call", call_id: "call", name: "record", arguments: "{}" },
+      {
+        type: "function_call_output",
+        call_id: "call",
+        output: [
+          { type: "input_audio", audio_url: `data:audio/mpeg;base64,${tagged}` },
+          { type: "input_audio", audio_url: audioUrl(valid) },
+        ],
+      },
+    ]);
+  });
+
+  it("refuses bytes that do not begin with the named container, without repeating them", () => {
+    const mismatches: Array<[string, Buffer]> = [
+      ["mp3", wav(400)],
+      ["m4a", mp3(6)],
+      ["ogg", webm(7)],
+      ["webm", ogg(8)],
+      ["mp3", Buffer.from([0xff, 0xf1, 0x50, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])], // ADTS AAC
+      ["m4a", Buffer.from("exact text bytes")],
+    ];
+    for (const [format, bytes] of mismatches) {
+      const data = bytes.toString("base64");
+      expect(refusal(data, user(block(valid)), user(compressed(format, data)))).toBe(
+        `Audio at messages[1].content[0] does not begin with a valid ${format} container.`,
+      );
+    }
+    // WAV keeps its stricter PCM16 proof whatever the bytes are.
+    expect(refusal("", user(block(mp3(9).toString("base64"))))).toBe(
+      "Audio at messages[0].content[0] is not a complete 16-bit PCM WAV.",
+    );
+  });
+
+  it("applies one decoded-size and block budget to every container", () => {
+    const history = Array.from({ length: 64 }, (_, index) =>
+      user(compressed("ogg", ogg(index).toString("base64")), block(valid)),
+    );
+    expect(project(...history).input).toHaveLength(64);
+    expect(refusal("", ...history, user(compressed("m4a", m4a(1).toString("base64"))))).toBe(
+      "Audio at messages[64].content[0] is block 129; Codex accepts at most 128 audio blocks per request, history included.",
+    );
+    expect(refusal("", user(compressed("webm", "A".repeat(69_905_072))))).toBe(
+      "Audio at messages[0].content[0] has 69905072 base64 characters; 52428800 decoded bytes allow at most 69905068.",
+    );
+  });
+
+  it("requires canonical standard base64 within the declared decoded size", () => {
+    // 110 bytes encode with one padding character, so its two unused bits exist.
+    const padded = wav(33).toString("base64");
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unusedBits = `${padded.slice(0, -2)}${alphabet[alphabet.indexOf(padded.at(-2)!) ^ 1]}=`;
+    expect(Buffer.from(unusedBits, "base64").equals(wav(33))).toBe(true);
+    expect(project(user(block(padded))).input).toHaveLength(1);
+    for (const bad of [
+      padded.slice(0, -1),
+      ` ${padded}`,
+      `${padded.slice(0, 40)}\n${padded.slice(40)}`,
+      unusedBits,
+      wav(1).toString("base64url"),
+      audioUrl(valid),
+      "https://example.test/clip.wav",
+    ])
+      expect(refusal(bad, user(block(bad)))).toBe(
+        "Audio at messages[0].content[0] is not canonical standard base64 of at most 52428800 decoded bytes.",
+      );
+    // The character bound refuses before any decoding.
+    expect(refusal("", user(block("A".repeat(69_905_072))))).toBe(
+      "Audio at messages[0].content[0] has 69905072 base64 characters; 52428800 decoded bytes allow at most 69905068.",
+    );
+  });
+
+  it("bounds decoded bytes, not only characters", () => {
+    expect(decodeStrictBase64("AAA=", 2)).toEqual(Buffer.alloc(2));
+    for (const over of ["AAAA", "AAAAAAAA", ""]) expect(decodeStrictBase64(over, 2)).toBe(null);
+  });
+
+  it("requires one complete 16-bit PCM WAV and checks every header field", () => {
     for (const offset of [0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 36, 40]) {
       const damaged = wav();
       damaged[offset] = damaged[offset]! ^ 1;
-      expect(() => project(user(block(damaged.toString("base64"))))).toThrow(/canonical base64/);
+      expect(refusal("", user(block(damaged.toString("base64"))))).toBe(
+        "Audio at messages[0].content[0] is not a complete 16-bit PCM WAV.",
+      );
     }
-    const odd = wav().subarray(0, -1);
-    odd.writeUInt32LE(odd.length - 8, 4);
-    odd.writeUInt32LE(odd.length - 44, 40);
-    for (const bad of [odd, wav(0)])
-      expect(() => project(user(block(bad.toString("base64"))))).toThrow(/canonical base64/);
+    const float = riff([chunk("fmt ", fmt({ bits: 32, tag: 3 })), chunk("data", Buffer.alloc(8))]);
+    for (const bad of [wav().subarray(0, -1), wav(0), Buffer.alloc(1), float])
+      expect(refusal("", user(block(bad.toString("base64"))))).toBe(
+        "Audio at messages[0].content[0] is not a complete 16-bit PCM WAV.",
+      );
+  });
+
+  it("forwards a 20-minute recording and refuses a longer one by its duration", () => {
+    const limit = wav(1200 * 100, { rate: 100 }).toString("base64");
+    expect(project(user(block(limit))).input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_audio", audio_url: audioUrl(limit) }],
+      },
+    ]);
+    const longer = wav(1200 * 100 + 1, { rate: 100 }).toString("base64");
+    expect(refusal(longer, user(block(valid)), user(block(longer)))).toBe(
+      "Audio at messages[1].content[0] lasts 1200.01 seconds; Codex accepts at most 1200 seconds (20 minutes) per recording.",
+    );
   });
 });

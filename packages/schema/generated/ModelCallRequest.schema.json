@@ -54,6 +54,28 @@
           ],
           "description": "Auto text operations prefer preferredProfileId among unmarked accounts of the same catalog tier (listed before unlisted); a listed alternative, a mark or a recent refusal outranks it. History bound to that account keeps it first over a catalog miss only while it has neither a mark nor a recent refusal. Image operations order accounts by the pool alone. Pin never selects another account."
         },
+        "inputRequirements": {
+          "type": "object",
+          "properties": {
+            "modalities": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ModelCallRequest/properties/model"
+              },
+              "minItems": 1,
+              "description": "Input kinds the requested model must declare in the selected account's catalog, each compared verbatim with its inputModalities."
+            },
+            "accountFingerprint": {
+              "$ref": "#/definitions/ModelCallRequest/properties/model",
+              "description": "Required with a pinned account and absent with Auto: the accountFingerprint the caller discovered for that profile. A different account answering for it fails auth_changed."
+            }
+          },
+          "required": [
+            "modalities"
+          ],
+          "additionalProperties": false,
+          "description": "Client-requested proof before generation: a provider_http catalog read for this operation on the account actually selected must list the requested model once and declare every modality. Otherwise input_requirements_unmet with nothing sent; Auto passes over such accounts in its usual order. Absent keeps catalog absence advisory."
+        },
         "retryOfOperationId": {
           "$ref": "#/definitions/ModelCallRequest/properties/source",
           "description": "One host-owned capability retry of a failed auto operation with otherwise identical generation input. No engine re-dispatch; unavailable after daemon restart or four hours."
@@ -190,7 +212,7 @@
               "content"
             ],
             "additionalProperties": false,
-            "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten."
+            "description": "Caller-owned conversation message. Text, content blocks, and tool arguments are not redacted or rewritten. Claude refuses historical nativeContinuation as invalid_continuation. Codex requires matching source, account, profile and valid native state. For a different or undisclosed producing model it sends the turn's canonical content and tool calls instead, refusing if neither is available."
           },
           "minItems": 1
         },
@@ -312,7 +334,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference, while unsupported other explicit options refuse before inference.",
+          "description": "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference. Another explicit option the selected source cannot honor refuses before inference, except cacheKey: Codex submits it as its session and prompt-cache key, while Claude Code accepts it and does not apply it.",
           "default": {}
         },
         "nativeContinuation": {
@@ -334,7 +356,44 @@
         "messages"
       ],
       "additionalProperties": false,
-      "description": "One model generation request, stored only in a model-purpose payload outside the command journal."
+      "description": "Request for one model generation, or for one Claude Code launch when the opt-in claude source serves it, stored only in a model-purpose payload outside the command journal.",
+      "if": {
+        "required": [
+          "inputRequirements"
+        ],
+        "properties": {
+          "account": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "const": "pin"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "inputRequirements": {
+            "type": "object",
+            "required": [
+              "accountFingerprint"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "inputRequirements": {
+            "type": "object",
+            "not": {
+              "required": [
+                "accountFingerprint"
+              ]
+            }
+          }
+        }
+      }
     }
   },
   "$schema": "http://json-schema.org/draft-07/schema#"

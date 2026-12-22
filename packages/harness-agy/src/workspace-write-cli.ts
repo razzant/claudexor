@@ -9,6 +9,7 @@ import {
 import { nowIso } from "@claudexor/util";
 import { AGY_BIN } from "./profile.js";
 import { AGY_PROGRAM, AGY_WINDOWS_CONSOLE } from "./program.js";
+import { AGY_PRINT_ATTACHMENT_SOURCE } from "./attachments.js";
 import { agyWorkspaceWriteCliFacts, type AgyWorkspaceWriteCli } from "./vendor-cli-version.js";
 
 /** The CLI facts a workspace_write run decides on, and the observation they come from. */
@@ -33,10 +34,11 @@ function observeLaunchProgram(
 }
 
 /**
- * The CLI facts of a workspace_write run (vendor-cli-version.ts), judged on
- * the version of the program this run launches. Only an abort while observing
- * ends the run here (`completed`, null); what the facts allow is decided when
- * the run's input is prepared (run-input.ts).
+ * The CLI facts of a workspace_write run or a run with attachments
+ * (vendor-cli-version.ts), judged on the version of the program this run
+ * launches. Only an abort while observing ends the run here (`completed`,
+ * null); what the facts allow is decided when the run's input is prepared
+ * (run-input.ts).
  */
 export async function* observeAgyWorkspaceWriteCli(
   spec: HarnessRunSpec,
@@ -77,12 +79,21 @@ export async function* confirmAgyWorkspaceWriteProgram(
     return true;
   } catch {
     const now = launch.selection?.version ?? null;
+    const writing = spec.access === "workspace_write";
+    const media = (spec.attachments?.length ?? 0) > 0;
     yield {
       type: "error",
       ...event,
-      error: `agy changed after this run read its version (${decided.facts.installed ?? "unknown"}; now ${now ?? "unknown"}), so nothing was sent: the run's access decisions depend on that version; start it again`,
+      error: `agy changed after this run read its version (${decided.facts.installed ?? "unknown"}; now ${now ?? "unknown"}), so nothing was sent: the run's ${writing ? "access" : "attachment"} decisions depend on that version; start it again`,
+      ...(media && {
+        request_refusal: {
+          kind: "native_attachment_unavailable",
+          source: AGY_PRINT_ATTACHMENT_SOURCE,
+          reason: "version",
+        },
+      }),
       payload: {
-        code: "agy_workspace_write_program_changed",
+        code: writing ? "agy_workspace_write_program_changed" : "agy_attachment_program_changed",
         installed_version: decided.facts.installed,
         launch_version: now,
       },

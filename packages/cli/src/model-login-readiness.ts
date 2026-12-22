@@ -189,11 +189,12 @@ export class ModelLoginReadiness {
     signal.throwIfAborted();
     const finish = startModelPreparation();
     const scope = scopeOf(profile.harness_id, profile.profile_id);
-    const identity = async (current = observeHarnessProgram(adapter.program)) => {
+    const identity = async (current?: Promise<ProgramObservation>) => {
+      if (!adapter.credentialProfileIdentity) return null;
       const generation = this.credentials.generation(profile.harness_id, profile.profile_id);
       const [files, program] = await Promise.all([
-        adapter.credentialProfileIdentity?.(profile) ?? null,
-        current,
+        adapter.credentialProfileIdentity(profile),
+        current ?? observeHarnessProgram(adapter.program),
       ]);
       return Number.isFinite(generation) &&
         generation === this.credentials.generation(profile.harness_id, profile.profile_id) &&

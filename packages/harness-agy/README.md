@@ -64,6 +64,25 @@ reaches the run or the profile's own `strict` or a `read_file(*)` ask or deny
 rule holds every read. Only those known declarations are checked, so delivery
 is no guarantee that agy reads every file. Shorter input runs as before.
 
+Print mode has no native media input (its `--input-format stream-json` carries
+text only), so a PNG, PDF or MP4 attachment is offered as an exact private copy,
+checked against its resource digest, in the run's `context/` directory and named
+by an engine note for the model's own tools (`src/attachments.ts`). Reading is
+not promised. A run with attachments needs agy 1.6.1 or newer, its own
+directory and a profile that lets agy read without asking, or it refuses typed
+(`native_attachment_unavailable`) before anything is sent. Audio is not
+offered: on 1.6.1 a WAV or OGG read through `read_file` ended the turn with an
+ERROR result. From the vendor's raw frames, before conversation filtering, the
+run counts each copy's exact-path `read_file` calls, DONE results with and
+without reported output, and errors; a reported output is not proof that the
+model received the file. Delivery can be uncertain after a tool step or when a
+launched process ended without a readable vendor terminal. The adapter's own
+permission continuation does not start in those cases, and a run without a usable answer fails
+`delivery_unknown`, so it is not replayed or moved to another account. The
+declared counts and sizes are admission bounds: agy's own per-request media
+budget (its 1.5.32 notes name 24 MiB) can leave media out, and no run was
+qualified at those maxima.
+
 Fixtures under `fixtures/` pin the recorded 1.1.13 stream shapes, plus one
 1.5.0 readonly denial recording; see `fixtures/manifest.yaml` for provenance
 and stream-semantics expectations.

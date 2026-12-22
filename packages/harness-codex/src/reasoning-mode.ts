@@ -32,10 +32,10 @@ import {
   type CodexAppServerRunInput,
   type JsonObject,
 } from "./app-server-protocol.js";
+import { codexAppServerModelEntry } from "./app-server-model-entry.js";
 
 /** Typed refusal code of a mode this run could not place; no task was sent. */
 export const CODEX_REASONING_MODE_REFUSAL = "codex_reasoning_mode_unconfirmed";
-const MODEL_LIST_PAGES = 50;
 const PARAMETER = "model_reasoning_effort";
 /** The served code of a method the serving app-server lacks (codexAppServerReply). */
 const CAPABILITY_UNSUPPORTED = "codex_capability_unsupported";
@@ -177,9 +177,9 @@ async function served(
 export async function admitCodexReasoningMode(
   input: Pick<CodexAppServerRunInput, "spec" | "managedSubscription" | "effort">,
   request: (method: string, params: JsonObject) => Promise<JsonObject>,
-): Promise<void> {
+): Promise<JsonObject | null> {
   const mode = input.spec.reasoning_mode;
-  if (!mode) return;
+  if (!mode) return null;
   const model = input.spec.model_hint;
   const refuse = (detail: string, source?: EffortResolution["source"]) =>
     new CodexReasoningModeRefusal(mode, detail, source);
@@ -193,34 +193,16 @@ export async function admitCodexReasoningMode(
       `reasoning mode ${mode} must be submitted itself, on an explicit model`,
       "adapter",
     );
-  const matches: unknown[] = [];
-  const cursors = new Set<string>();
-  let cursor: string | null = null;
-  for (let page = 0; ; page += 1) {
-    if (page === MODEL_LIST_PAGES)
-      throw refuse(`the serving codex model/list did not end within ${MODEL_LIST_PAGES} pages`);
-    const result = await served(
-      mode,
-      "the serving codex app-server refused to list its models",
-      request("model/list", cursor === null ? {} : { cursor }),
-    );
-    const data = result["data"];
-    const next = result["nextCursor"];
-    if (!Array.isArray(data) || (next !== null && (typeof next !== "string" || !next)))
-      throw refuse("the serving codex app-server returned a malformed model/list page");
-    for (const entry of data) if (asObject(entry)?.["model"] === model) matches.push(entry);
-    if (next === null) break;
-    if (cursors.has(next)) throw refuse("the serving codex model/list repeated a page cursor");
-    cursors.add(next);
-    cursor = next;
-  }
-  if (matches.length !== 1)
-    throw refuse(
-      matches.length === 0
-        ? `the serving codex app-server does not serve model ${model}`
-        : `the serving codex app-server lists ${matches.length} entries serving model ${model}`,
-    );
-  const entry = asObject(matches[0]);
+  const entry = await codexAppServerModelEntry(
+    model,
+    (params) =>
+      served(
+        mode,
+        "the serving codex app-server refused to list its models",
+        request("model/list", params),
+      ),
+    refuse,
+  );
   const ladder = entry?.["supportedReasoningEfforts"];
   const levels = Array.isArray(ladder)
     ? ladder.map((option) => asObject(option)?.["reasoningEffort"])
@@ -233,6 +215,7 @@ export async function admitCodexReasoningMode(
     throw refuse(`the serving codex app-server listed model ${model} without a readable ladder`);
   if (!levels.includes(mode))
     throw refuse(`the serving codex app-server does not list ${mode} for model ${model}`);
+  return entry;
 }
 
 /**

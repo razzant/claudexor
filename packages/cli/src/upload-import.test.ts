@@ -40,7 +40,7 @@ vi.mock("./local-document-source.js", async (importOriginal) => {
   return {
     ...actual,
     // Every source read is observable: replays must not appear here.
-    openDocumentSource: (path: string, size: number) => {
+    openDocumentSource: (path: string, size?: number) => {
       mocks.opened.push(path);
       return actual.openDocumentSource(path, size);
     },
@@ -121,6 +121,68 @@ const resources = (d: Daemon) =>
   Number((d.f.store.prepare("SELECT count(*) AS n FROM resource").get() as { n: number }).n);
 
 describe("one-call keyed local import", () => {
+  it("recovers a .weba keyed import from before automatic audio MIME labeling", async () => {
+    const dir = workspace();
+    const d = await daemon(join(dir, "store"));
+    const path = join(dir, "voice.WEBA");
+    const bytes = Buffer.from("synthetic audio bytes");
+    writeFileSync(path, bytes);
+    const args = { expectedStoreId: d.storeId, path, idempotencyKey: "historic" };
+    // The original CLI's extension default was octet-stream; the binding has
+    // no record of whether that default was originally spelled explicitly.
+    const legacy = await uploadQuery("import", { ...args, mime: "application/octet-stream" });
+    expect(legacy).toMatchObject({
+      state: "ready",
+      resource: { mime: "application/octet-stream" },
+    });
+    const fresh = await uploadQuery("import", { ...args, idempotencyKey: "fresh" });
+    expect(fresh).toMatchObject({ state: "ready", resource: { mime: "audio/webm" } });
+    expect(resources(d)).toBe(2);
+    rmSync(path);
+    mocks.opened.length = 0;
+    expect(await uploadQuery("import", args)).toEqual(legacy);
+    expect(await uploadQuery("import", { ...args, idempotencyKey: "fresh" })).toEqual(fresh);
+    for (const changed of [{ mime: "audio/webm" }, { kind: "image" }, { name: "other.weba" }]) {
+      expect(await failure(uploadQuery("import", { ...args, ...changed }))).toMatchObject({
+        code: "idempotency_conflict",
+      });
+    }
+    expect(mocks.opened).toEqual([]);
+    expect(resources(d)).toBe(2);
+  });
+
+  it("finishes an already bound .weba upload under its legacy MIME and digest", async () => {
+    const dir = workspace();
+    const d = await daemon(join(dir, "store"));
+    const path = join(dir, "interrupted.weba");
+    const bytes = Buffer.from("test bytes");
+    writeFileSync(path, bytes);
+    const begun = await http(d, "/uploads/imports", {
+      method: "POST",
+      key: "open",
+      body: JSON.stringify({
+        expectedStoreId: d.storeId,
+        kind: "file",
+        mime: "application/octet-stream",
+        name: "interrupted.weba",
+        source: path,
+        content: { sizeBytes: bytes.length, sha256: digest(bytes) },
+      }),
+    });
+    expect(begun).toMatchObject({ status: 200, body: { state: "open" } });
+    const completed = await uploadQuery("import", {
+      expectedStoreId: d.storeId,
+      path,
+      idempotencyKey: "open",
+    });
+    expect(completed).toMatchObject({
+      uploadId: begun.body.uploadId,
+      state: "ready",
+      resource: { mime: "application/octet-stream", sha256: digest(bytes) },
+    });
+    expect(resources(d)).toBe(1);
+  });
+
   it("returns the original resource after the source changed or vanished, before any source read", async () => {
     const dir = workspace();
     const d = await daemon(join(dir, "store"));

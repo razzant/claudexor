@@ -120,6 +120,8 @@ enum RunFacts {
             named = ("the API key is missing or was rejected", "API key missing or rejected")
         case "model_selection_required":
             named = ("no model is selected for this harness", "no model selected")
+        case "native_attachment_unavailable":
+            named = ("the selected route could not send the required attachments", "required attachments unavailable")
         default:
             return nil
         }

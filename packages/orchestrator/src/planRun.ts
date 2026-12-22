@@ -1,6 +1,6 @@
 import { join } from "node:path";
-import { finalizePlanRun } from "./planFinalize.js";
-export { finalizePlanRun } from "./planFinalize.js";
+import { cancelPlanRun, finalizePlanRun } from "./planFinalize.js";
+export { cancelPlanRun, finalizePlanRun } from "./planFinalize.js";
 import {
   MAX_COUNCIL_MEMBERS_DEFAULT,
   type ActiveTaskContract,
@@ -13,8 +13,7 @@ import { EventLog } from "@claudexor/event-log";
 import { BudgetLedger } from "@claudexor/budget";
 import type { TelemetryAttempt } from "./runTelemetryWriter.js";
 import { readOnlyNoSuccessTerminal } from "./attemptFinalize.js";
-import { cancelledResult, writeFailure } from "./runTerminals.js";
-import { requestRefusalFailure } from "./runTerminalResults.js";
+import { writeFailure } from "./runTerminals.js";
 import { unanimousDeclaredFailure } from "./candidateEvidence.js";
 import { type BudgetDenial, budgetFailureRecord, classifyBudgetFailure } from "./budgetFailure.js";
 import { attemptCauseLines, failedAttemptsNextActions } from "./harnessFailure.js";
@@ -81,6 +80,19 @@ export async function runCouncilPlan(
   const { input, contract, taskId, runId, store, paths, log, ledger, adapters, roHome } = args;
   const planAttempts: PlanAttemptSummary[] = [];
   const attemptTelemetries: TelemetryAttempt[] = [];
+  const cancelled = () =>
+    cancelPlanRun(deps, {
+      input,
+      contract,
+      taskId,
+      runId,
+      store,
+      paths,
+      log,
+      ledger,
+      planAttempts,
+      attemptTelemetries,
+    });
   // Distinct pool members, primary first (adapters are already ordered +
   // deduped by resolveCandidateAdapters with n=undefined). Council never
   // duplicates a harness into two members.
@@ -168,33 +180,6 @@ export async function runCouncilPlan(
     throw err;
   }
 
-  const cancelled = () =>
-    cancelledResult(
-      log,
-      runId,
-      taskId,
-      "plan",
-      paths.root,
-      planAttempts.map((p) => ({
-        attemptId: p.attemptId,
-        harnessId: p.harnessId,
-        status: p.status,
-      })),
-      () =>
-        deps.writeRunTelemetry(
-          store,
-          paths,
-          contract,
-          runId,
-          taskId,
-          "plan",
-          attemptTelemetries,
-          null,
-        ),
-      ledger.spend(),
-      input.signal,
-      store,
-    );
   if (input.signal?.aborted) {
     await roHome.dispose();
     return cancelled();
@@ -202,6 +187,7 @@ export async function runCouncilPlan(
 
   if (mergeInputs.length === 0) {
     await roHome.dispose();
+    if (input.signal?.aborted) return cancelled();
     return writePlanHarnessFailure(
       deps,
       {
@@ -293,6 +279,7 @@ export async function runCouncilPlan(
     // The merge itself failed despite surviving drafts — no unified plan
     // exists. Fail typed; the drafts remain as disclosed artifacts.
     await store.writeYamlAsync(join(paths.root, "council", "membership.yaml"), councilProjection);
+    if (input.signal?.aborted) return cancelled();
     return writePlanHarnessFailure(
       deps,
       {
@@ -391,22 +378,11 @@ export function writePlanHarnessFailure(
     );
   } else {
     const producer = ctx.aggregateFailure ? undefined : planAttempts.at(-1);
-    const refusals = (ctx.aggregateFailure ? planAttempts : planAttempts.slice(-1)).map(
-      (p) =>
-        p.declaredFailure ??
-        (() => {
-          const refusal = ctx.attemptTelemetries.find((a) => a.attemptId === p.attemptId)?.telemetry
-            .requestRefusal;
-          return refusal && requestRefusalFailure(refusal);
-        })(),
-    );
     const declared = blocked
       ? null
-      : unanimousDeclaredFailure(
-          refusals.map((refusal) => ({
-            declaredFailure: refusal,
-          })),
-        );
+      : ctx.aggregateFailure
+        ? unanimousDeclaredFailure(planAttempts)
+        : producer?.declaredFailure;
     // Only failed planners explain the failure; a billing refusal leads to its
     // invoice. An exact reasoning mode keeps the planner's own refusal advice.
     const declaredCategory = declared?.category === "config_error" ? "config_error" : null;

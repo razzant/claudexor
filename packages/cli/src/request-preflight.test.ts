@@ -113,6 +113,56 @@ describe("run request requirements preflight", () => {
     });
   });
 
+  it.each(["max_total_bytes", "max_turn_bytes"] as const)(
+    "honors %s before enqueue, without substituting in an explicit pool",
+    async (scope) => {
+      const input = { ...textInput, max_count: 2 };
+      const bounded = adapter("bounded", { attachments: [{ ...input, [scope]: 23 }] });
+      const sibling = adapter("sibling", { attachments: [input] });
+      const second = { ...attachment, resource_id: "res-2" };
+      const preflight = createRunRequirementsPreflight(
+        {
+          resolve: (refs) => (refs?.length === 2 ? [attachment, second] : [attachment]),
+        },
+        "/no-project",
+        {
+          registry: registry(bounded, sibling),
+          statusAll: async () => Promise.all([ready(bounded), ready(sibling)]),
+          gitCapability: gitAvailable,
+        },
+      );
+      const request = {
+        prompt: "read attachments",
+        mode: "agent",
+        scope: { kind: "project", root: "/project" },
+        attachments: [{ resourceId: attachment.resource_id }, { resourceId: second.resource_id }],
+      };
+      await expect(preflight(ControlRunStartRequest.parse(request))).resolves.toBeUndefined();
+      await expect(
+        preflight(
+          ControlRunStartRequest.parse({
+            ...request,
+            harnesses: [bounded.id, sibling.id],
+            primaryHarness: bounded.id,
+          }),
+        ),
+      ).rejects.toMatchObject({
+        code: "attachment_pool_unsupported",
+        message: expect.stringMatching(/bounded.*24 bytes combined.*max 23/),
+      });
+      await expect(
+        preflight(
+          ControlRunStartRequest.parse({
+            ...request,
+            attachments: request.attachments.slice(0, 1),
+            harnesses: [bounded.id, sibling.id],
+            primaryHarness: bounded.id,
+          }),
+        ),
+      ).resolves.toBeUndefined();
+    },
+  );
+
   it("uses the project trust default when Browser access is omitted", async () => {
     const browser = adapter("browser", { browser: true, needsFullAccess: true });
     const resolvedRoots: string[] = [];
