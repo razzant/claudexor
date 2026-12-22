@@ -19,8 +19,8 @@ export interface ThreadContinuitySource {
  * Native resume inputs for one thread run (unified account model): a PINNED
  * turn resumes only the pin's own sessions; an UNPINNED turn gets the latest
  * session per harness plus the thread's durable account bindings — the engine
- * boundary re-verifies every cached session against the RESOLVED account, so
- * resume never crosses profiles (INV-135, D-U1 order pin → binding → pool).
+ * boundary re-verifies each session against the RESOLVED holder. A verified
+ * transfer may change the holder (INV-135, D-U1 order pin → binding → pool).
  */
 export function threadRunResumeInputs(
   threads: {
@@ -94,7 +94,7 @@ export async function reconcileClaudeThread(
         const last = turns.findIndex((row) => row.id === checkpoint?.turn_id);
         if (last < 0 || last >= index) return false;
       }
-      threads.recordSession(threadId, "claude", sid, move.target.requestedModel, to, from, turn.id);
+      threads.recordSession(threadId, "claude", sid, null, to, from, turn.id);
       return true;
     });
 }

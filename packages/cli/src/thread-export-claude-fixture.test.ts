@@ -30,6 +30,7 @@ import {
 import { threadExportDigest } from "@claudexor/schema";
 import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
 import { applyCommandInTx, prepareCommandRow } from "../../daemon/src/store/command-rows.js";
+import { threadLaneEnv } from "../../orchestrator/src/delegatedHome.js";
 import { registerConfigDirProfile } from "./profile-registration.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 import { laneCredentialStores, threadExportService } from "./thread-export-services.js";
@@ -520,6 +521,71 @@ describe("what that recording does not prove stays a named gap", () => {
     f.seed(id);
     expect(await gaps(f)).toContain("lane home");
   });
+
+  // Its lane name has no hyphen. The one gap is the lane copy's qualification, never
+  // that the lane belongs to no harness and was not read.
+  it.each([
+    ["api_key", "key"],
+    ["oauth_token", "token"],
+  ] as const)(
+    "a session on %s without a row, in the lane that turn creates",
+    async (route, suffix) => {
+      const f = await fixture();
+      const id = SID();
+      const env = threadLaneEnv(
+        { repoRoot: noProjectRepoRoot(), threadId: f.thread.id },
+        "claude",
+        null,
+        route,
+      )!;
+      const config = env["CLAUDE_CONFIG_DIR"]!;
+      put(join(config, "projects", "-w", `${id}.jsonl`), transcript(id));
+      const stores = [
+        join(config, ".credentials.json"),
+        join(config, ".claude.json"),
+        join(env["HOME"]!, ".claude.json"),
+      ];
+      for (const path of stores) put(path, "CREDENTIAL-SENTINEL");
+      put(join(config, "settings.json"), "{}\n");
+      f.seed(id);
+
+      const manifest = await f.service.threadExportManifest(f.thread.id);
+      expect(manifest.gaps).toEqual([
+        expect.objectContaining({
+          code: "native_format_unqualified",
+          subject: id,
+          message: expect.stringContaining("lane home"),
+        }),
+      ]);
+      expect(manifest.retirable).toBe(false);
+      expect(manifest.sessions).toEqual([
+        expect.objectContaining({
+          status: "unqualified",
+          copies: [{ storeKey: "lane", profileId: null }],
+        }),
+      ]);
+
+      const home = `lanes/${f.thread.id}/claude.unnamed.${suffix}/home`;
+      const lane = manifest.items.filter((item) => item.plane === "lane");
+      expect(Object.fromEntries(lane.map((item) => [item.path, item.kind]))).toEqual({
+        [`${home}/.claude.json`]: "credential_store",
+        [`${home}/.claude/.claude.json`]: "credential_store",
+        [`${home}/.claude/.credentials.json`]: "credential_store",
+        [`${home}/.claude/projects/-w/${id}.jsonl`]: "file",
+        [`${home}/.claude/settings.json`]: "file",
+      });
+      for (const item of lane.filter((entry) => entry.kind === "credential_store"))
+        expect(item).toMatchObject({ sizeBytes: null, sha256: null });
+      const carried = lane.find((item) => item.path.endsWith(`${id}.jsonl`))!;
+      const { bytes } = await receiveThreadItem(
+        f.service,
+        f.thread.id,
+        manifest.exportId,
+        carried.itemId,
+      );
+      expect(bytes.equals(Buffer.from(transcript(id)))).toBe(true);
+    },
+  );
 
   it("a lane copy beside a qualified store copy", async () => {
     const f = await fixture();

@@ -7,7 +7,9 @@ import { orderedAppender } from "@claudexor/util";
 import { prepareMovedInvocation } from "../../harness-claude/src/account-switch.js";
 import { formatRunEventLine } from "../../cli/src/live.js";
 import { claudeWriterHooks, recordedClaudeWritersGone } from "./claude-writer-proof.js";
+import { run } from "./inrun-continuity.test-support.js";
 import { createRunEventLog } from "./runEventLog.js";
+import { failedScopeOutcome, inProcessRunScopeCustodian } from "./runScope.js";
 
 const rows = (path: string) =>
   readFileSync(path, "utf8")
@@ -277,3 +279,61 @@ it("fix9 Stop ends a resume while the opening sink is pending, without a spawn",
   }
   expect(launches).toBe(0);
 });
+
+it.each([true, false])(
+  "a fresh Plan stopped by signal proves its writer gone only by its own reap (reaped=%s)",
+  async (reaped) => {
+    const stop = new AbortController();
+    const survivor = { survivors: [1], unresolved: [] };
+    const { result } = await run({
+      mode: "plan",
+      harnessId: "claude",
+      profiles: ["a"],
+      capabilities: { plan: true },
+      input: { signal: stop.signal },
+      // As on macOS and Windows, no census can settle this run's scope.
+      deps: {
+        runScopes: {
+          ...inProcessRunScopeCustodian,
+          settle: async () => failedScopeOutcome("fixture without a census"),
+        },
+      },
+      scriptedLaunch: true,
+      script: async function* ({ spec, emit, hooks }) {
+        const invocation = await prepareMovedInvocation(
+          spec,
+          hooks,
+          false,
+          async () => "omitted",
+          "fixture-prompt",
+        );
+        yield* runCliHarness({
+          ...invocation.launch([]),
+          spec,
+          bin: "fake-claude",
+          parseEvent: () => [emit({ type: "started", payload: { native_session_id: "sid" } })],
+          spawn: async function* (_bin, _args, opts) {
+            opts?.onLaunched?.();
+            yield { type: "stdout", line: "{}" };
+            stop.abort();
+            if (reaped) opts?.onTerminationConfirmed?.();
+            else yield { type: "termination_unconfirmed", rootPid: 1, ...survivor };
+            yield { type: "exit", code: null, signal: "SIGKILL" };
+          },
+        });
+      },
+    });
+    // Writer rows carry a code. The effort receipt, a status row too, does not.
+    const evidence = rows(join(result.runDir, "events.jsonl"))
+      .map(({ payload }) => payload["payload"] as Record<string, unknown> | undefined)
+      .filter((frame) => frame?.["code"] || frame?.["aborted"]);
+    const exit = { aborted: true, process_exit_observed: true };
+    expect(evidence).toEqual(
+      reaped
+        ? [{ code: "claude_native_writer_reaped", native_session_id: null }, exit]
+        : [{ ...exit, termination_unconfirmed: survivor }],
+    );
+    const check = { runDirs: [result.runDir], nativeSessionId: "sid", holderProfileId: "a" };
+    expect(recordedClaudeWritersGone(check)).toBe(reaped);
+  },
+);

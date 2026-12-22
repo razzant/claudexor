@@ -106,6 +106,8 @@ export interface InRunContinuityDeps {
     acted: boolean;
     completed?: boolean;
     continued: ContinuedTry;
+    /** The route the inherited session started on; this attempt's own start replaces it. */
+    holderRoute?: HarnessEvent["credential_route"];
     evidenceSources?: readonly PredecessorEvidenceSource[];
   } | null;
   /** Thread facts for the moved-session disclosure (INV-137); null outside a thread. */

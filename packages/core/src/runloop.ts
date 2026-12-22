@@ -211,6 +211,13 @@ async function* runCliHarnessObserved(
     yield preSpawnAbortedCompleted(spec.session_id);
     return;
   }
+  const closeUnlaunchedOpening = (): void => {
+    try {
+      opts.onTerminationConfirmed?.();
+    } catch {
+      /* Retain the opening if its closure also fails. */
+    }
+  };
   if (opts.persistBeforeSpawn) {
     let landed = false;
     try {
@@ -218,13 +225,7 @@ async function* runCliHarnessObserved(
       landed = true;
     } finally {
       // The opening can have reached the file; no child was spawned on these paths.
-      if (!landed || abortSignal?.aborted) {
-        try {
-          opts.onTerminationConfirmed?.();
-        } catch {
-          /* Retain the opening if its closure also fails. */
-        }
-      }
+      if (!landed || abortSignal?.aborted) closeUnlaunchedOpening();
     }
     if (abortSignal?.aborted) {
       yield preSpawnAbortedCompleted(spec.session_id);
@@ -234,7 +235,7 @@ async function* runCliHarnessObserved(
   try {
     opts.beforeSpawn?.();
   } catch (error) {
-    if (opts.persistBeforeSpawn) opts.onTerminationConfirmed?.();
+    if (opts.persistBeforeSpawn) closeUnlaunchedOpening();
     throw error;
   }
 

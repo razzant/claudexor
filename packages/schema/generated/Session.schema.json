@@ -47,7 +47,7 @@
               "type": "null"
             }
           ],
-          "description": "Credential profile the vendor session was created under; resume never crosses profiles (null = engine-default credentials).",
+          "description": "Current credential-profile holder of the vendor session (null = no recorded profile ID). Resume verifies that holder; continuing under another profile requires a verified transfer or a fresh session.",
           "default": null
         },
         "last_observed_model": {

@@ -833,6 +833,36 @@ it.skipIf(process.platform === "win32")(
   },
 );
 
+it.each([false, true])(
+  "preserves a pre-spawn refusal (opening cleanup throws: %s)",
+  async (cleanupThrows) => {
+    const refusal = new Error("resume store refused");
+    const facts: string[] = [];
+    const run = runCliHarness({
+      bin: "fixture-never-spawned",
+      args: [],
+      spec: spec(),
+      parseEvent: () => null,
+      spawn: async function* () {
+        facts.push("spawned");
+      },
+      persistBeforeSpawn: async () => {
+        facts.push("opened");
+      },
+      beforeSpawn: () => {
+        facts.push("refused");
+        throw refusal;
+      },
+      onTerminationConfirmed: () => {
+        facts.push("closure attempted");
+        if (cleanupThrows) throw new Error("journal unavailable");
+      },
+    });
+    await expect(run.next()).rejects.toBe(refusal);
+    expect(facts).toEqual(["opened", "refused", "closure attempted"]);
+  },
+);
+
 it("checks Stop right before spawn (including after async prepareNativeProgram) without spawning", async () => {
   const preAborted = new AbortController();
   preAborted.abort();

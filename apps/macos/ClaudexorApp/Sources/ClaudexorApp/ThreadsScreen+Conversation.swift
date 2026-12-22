@@ -84,14 +84,14 @@ extension ThreadsScreen {
             ForEach(sessions) { session in
                 // QA-065: the ACCOUNT owns the pill (harness · account) so two
                 // same-harness sessions on different profiles are distinguishable;
-                // the native session id moves to help. Resume never crosses
-                // profiles, so the account is the user-facing continuity identity.
-                Text("\(session.harnessId) · \(model.sessionAccountLabel(harnessId: session.harnessId, profileId: session.profileId))\(session.nativeSessionId != nil ? " · live session" : "")")
+                // the native session id moves to help. Show the current holder,
+                // which may differ from the creator after a verified transfer.
+                Text("\(session.harnessId) · \(model.sessionAccountLabel(harnessId: session.harnessId, profileId: session.profileId))\(session.nativeSessionId != nil ? " · recorded" : "")")
                     .font(.caption)
                     .padding(.horizontal, Theme.Spacing.sm)
                     .padding(.vertical, Theme.Spacing.xxs)
                     .background(Capsule().fill(.quaternary))
-                    .help(session.nativeSessionId.map { "Native session \($0) resumes on the next turn" } ?? "No native session yet")
+                    .help(session.nativeSessionId.map { "Native session \($0) can resume if its account and transcript are available" } ?? "No native session yet")
             }
             Spacer()
         }

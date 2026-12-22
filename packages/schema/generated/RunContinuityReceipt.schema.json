@@ -165,7 +165,7 @@
             "retired",
             "not_confirmed"
           ],
-          "description": "After a native_moved carrier published the new holder: retired (the adapter removed the source copy) or not_confirmed (removal failed, possibly part-way). Absent = no move retired a source for this try."
+          "description": "Source-copy retirement evidence after a native move: retired (the adapter removed the source copy) or not_confirmed (retirement was not established). Absent = no retirement evidence for this try."
         }
       },
       "required": [

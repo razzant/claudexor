@@ -160,10 +160,8 @@ struct PacketVUiTruthsTests {
     @MainActor
     @Test func sessionAccountLabelResolvesProfileNameWithFallbacks() throws {
         let model = AppModel(client: nil, requestNotificationAuthorization: false)
-        // nil profile = the harness's default vendor login.
-        // Unified account model: new sessions always carry their resolved row
-        // id; a nil profileId is a legacy pre-migration (or old-engine) session.
-        #expect(model.sessionAccountLabel(harnessId: "claude", profileId: nil) == "Legacy default login")
+        // A missing row ID alone says nothing about which credential was used.
+        #expect(model.sessionAccountLabel(harnessId: "claude", profileId: nil) == "No profile ID")
         // Unknown profile (registry not loaded) falls back to the raw id, visibly.
         #expect(model.sessionAccountLabel(harnessId: "claude", profileId: "work") == "work")
         model.credentialProfiles = try AccountsRoutingEvidenceTests.profiles()

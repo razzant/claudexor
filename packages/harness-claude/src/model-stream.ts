@@ -350,8 +350,19 @@ export function mapClaudeRun(args: {
       stream.results.length > 1 ? "several_results" : "unreadable_stream",
       "Claude Code's stream does not show one complete reply; the reply is withheld.",
     );
+  const violation = unexpectedToolUse(stream, toolReply);
+  /** A turn that broke the tool lockdown returns no text, a refusal included. */
+  const lockdownBroken = (extra?: Record<string, unknown>): ModelCallResult =>
+    withhold(
+      "unexpected_tool_use",
+      `The reply broke the transport's tool lockdown: ${violation}.`,
+      undefined,
+      extra,
+    );
   if (frame.stop_reason === "refusal") {
+    // The host keeps a refusal out of account evidence even when its text is withheld.
     context.onContentRefusal?.();
+    if (violation) return lockdownBroken({ stopReason: "refusal" });
     const text = nonBlank(frame.result);
     if (context.typedRefusals && text)
       result.message = { role: "assistant", content: [{ type: "refusal", refusal: text }] };
@@ -410,12 +421,7 @@ export function mapClaudeRun(args: {
       ),
     );
   }
-  const violation = unexpectedToolUse(stream, toolReply);
-  if (violation)
-    return withhold(
-      "unexpected_tool_use",
-      `The reply broke the transport's tool lockdown: ${violation}.`,
-    );
+  if (violation) return lockdownBroken();
   const truncated = frame.stop_reason === "max_tokens";
   const stopReason = typeof frame.stop_reason === "string" ? frame.stop_reason : null;
   if (!toolReply) {

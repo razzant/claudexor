@@ -63,6 +63,7 @@ export class InRunContinuity {
   private acted = false;
   private nativeRejected = false;
   private holderOnly = false;
+  private holderRoute: HarnessEvent["credential_route"]; // as the capsule's `started` was stamped
   private holderLimit: LimitEvidenceState | null = null;
   private readonly triedProfiles = new Set<string>();
   private sameAccountTries = 0;
@@ -97,6 +98,7 @@ export class InRunContinuity {
       deps.poolEvidence ?? new PoolAttemptEvidence(deps.adapter.id, deps.attemptId);
     this.retainedOutput = new RetainedAttemptOutput(deps.runDir, deps.attemptId);
     this.capsule = readSessionCapsule(deps.attemptDir);
+    this.holderRoute = deps.seed?.holderRoute;
     this.acted = deps.seed?.acted === true;
     this.pending = deps.seed?.continued ?? null;
     this.sessionMemory =
@@ -179,6 +181,7 @@ export class InRunContinuity {
     if (this.capsule?.holderProfileId !== holder || this.capsule?.nativeSessionId !== nid)
       this.holderLimit = null;
     this.capsule = startedCapsule(this.capsule, nid, holder, this.deps.adapter.id, runSpec);
+    this.holderRoute = ev.credential_route;
     writeSessionCapsule(this.deps.attemptDir, this.capsule);
     if (this.sessionMemory === "full" && !this.nativeTry.identity.startsWith("mismatch"))
       this.deps.publishThreadSession?.(ev);
@@ -388,6 +391,7 @@ export class InRunContinuity {
       deps: this.deps,
       cause,
       capsule: this.capsule,
+      holderRoute: this.holderRoute,
       nativeRejected: this.nativeRejected,
       holderOnly: this.holderOnly,
       acted: this.acted,

@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -74,6 +75,24 @@ const installed = (version: string | null = "2.1.340") => ({
   key: JSON.stringify(["/opt/claude/bin/claude", version]),
   versionSource: version === null ? ("unknown" as const) : ("remembered" as const),
 });
+
+/** The auth and inference seams never execute this selectable file. Vary its
+ * size to make replacement visible even on a volume with coarse times/inodes. */
+function replaceableLauncher(root: string) {
+  const bin = join(root, process.platform === "win32" ? "claude.exe" : "claude");
+  const replace = (revision: number) => {
+    const next = `${bin}.next`;
+    const bytes = Buffer.alloc(512 + revision);
+    bytes.write("MZ", 0, "latin1");
+    bytes.writeUInt32LE(0x80, 0x3c);
+    bytes.write("PE\0\0", 0x80, "latin1");
+    bytes.writeUInt16LE(process.arch === "arm64" ? 0xaa64 : 0x8664, 0x84);
+    writeFileSync(next, bytes, { mode: 0o700 });
+    renameSync(next, bin);
+  };
+  replace(0);
+  return { bin, replace };
+}
 
 const roots: string[] = [];
 /** Adapters subscribe to program observations; each is closed with its test. */
@@ -1762,6 +1781,58 @@ describe("createClaudeModelAdapter", () => {
     expect(executed.problem?.context).toMatchObject({ reason: "unexpected_tool_use" });
   });
 
+  it.each([true, false])(
+    "withholds a refusal that follows a native tool call only if the tool ran (ran=%s)",
+    async (ran) => {
+      const content = ran
+        ? "a.txt"
+        : "<tool_use_error>Error: No such tool available: Bash</tool_use_error>";
+      const stdout = frames(
+        init(),
+        assistant([{ type: "tool_use", id: "tu_1", name: "Bash", input: { command: "ls" } }]),
+        {
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu_1", is_error: !ran, content }],
+          },
+        },
+        success({ stop_reason: "refusal", result: "I can't help with that." }),
+      );
+      const h = harness(() => ok(stdout));
+      const onContentRefusal = vi.fn();
+      const result = ModelCallResult.parse(
+        await h.adapter.invoke(
+          request(),
+          context(h, { typedRefusals: true, onContentRefusal, captureFailureEvidence: true }),
+        ),
+      );
+      if (ran) {
+        expect(result.outcome).toBe("incomplete");
+        expect(result.message).toBeNull();
+        expect(result.problem).toMatchObject({
+          code: "malformed_output",
+          retryable: false,
+          context: {
+            reason: "unexpected_tool_use",
+            stopReason: "refusal",
+            failure: { generation: "started" },
+          },
+        });
+      } else {
+        expect(result.outcome).toBe("failed");
+        expect(result.problem?.code).toBe("provider_content_refused");
+        expect(result.message?.content).toEqual([
+          { type: "refusal", refusal: "I can't help with that." },
+        ]);
+      }
+      // Withheld or not, the refusal, the spend and the raw stream stay on record.
+      expect(onContentRefusal).toHaveBeenCalledTimes(1);
+      expect(result.usage).toMatchObject({ input_tokens: 142, output_tokens: 7 });
+      expect(result.cost.valuationUsd).toBe(0.0123);
+      expect(Buffer.from(result.failureEvidence!.bodyBase64, "base64").toString()).toBe(stdout);
+    },
+  );
+
   it("tolerates a native imitation of a caller function that the CLI refused", async () => {
     const reply = {
       content: "Looking it up.",
@@ -2359,6 +2430,23 @@ describe("createClaudeModelAdapter", () => {
     expect(h.calls).toHaveLength(1);
   });
 
+  it("refuses a model id with a NUL before it checks the login or dispatches", async () => {
+    const h = harness(hello);
+    const refused = ModelCallResult.parse(
+      await h.adapter.invoke(request({ model: "claude-haiku-5-5\0" }), context(h)),
+    );
+    expect(refused).toMatchObject({
+      outcome: "failed",
+      problem: { code: "invalid_request", retryable: false, context: { parameter: "model" } },
+    });
+    expect(h.order).toEqual([]);
+    // The same id without it is sent, and exactly as given.
+    await h.adapter.invoke(request({ model: "claude-haiku-5-5" }), context(h));
+    expect(h.order).toEqual(["auth", "dispatch", "spawn"]);
+    const { args } = h.calls[0]!;
+    expect(args[args.indexOf("--model") + 1]).toBe("claude-haiku-5-5");
+  });
+
   it("carries a supported reasoningEffort as --effort", async () => {
     const h = harness(hello);
     const result = await h.adapter.invoke(
@@ -2587,6 +2675,90 @@ describe("createClaudeModelAdapter", () => {
     });
     expect(h.calls).toHaveLength(0);
   });
+
+  it.each(["known version", "unknown version"] as const)(
+    "refuses a filesystem replacement after the catalog (%s) without a change event",
+    async (version) => {
+      const root = mkdtempSync(join(ownedTmp, "launcher-"));
+      roots.push(root);
+      const { bin, replace } = replaceableLauncher(root);
+      const h = harness(hello, {
+        resolveBin: () => bin,
+        observeProgram: async () => installed(version === "known version" ? "2.1.340" : null),
+      });
+      const selecting = (catalog: ControlModelCatalogResponse) =>
+        context(h, { catalog, catalogRead: catalog });
+      const read = () => h.adapter.catalog({ profile, signal: new AbortController().signal });
+      const held = await read();
+      expect((await h.adapter.invoke(request(), selecting(held))).outcome).toBe("completed");
+      replace(1);
+      const stale = selecting(held);
+      const authCount = h.probeAuthStatus.mock.calls.length;
+      expect(ModelCallResult.parse(await h.adapter.invoke(request(), stale))).toMatchObject({
+        outcome: "failed",
+        problem: { code: "auth_changed" },
+      });
+      expect(stale.onDispatch).not.toHaveBeenCalled();
+      expect(h.probeAuthStatus).toHaveBeenCalledTimes(authCount);
+      expect(h.calls).toHaveLength(1);
+      expect((await h.adapter.invoke(request(), selecting(await read()))).outcome).toBe(
+        "completed",
+      );
+      expect(h.calls).toHaveLength(2);
+    },
+  );
+
+  it("does not publish picker rows while their launcher is being replaced", async () => {
+    const root = mkdtempSync(join(ownedTmp, "launcher-"));
+    roots.push(root);
+    const { bin, replace } = replaceableLauncher(root);
+    const probeModels = vi
+      .fn(async () => picker())
+      .mockImplementationOnce(async () => {
+        replace(1);
+        return picker();
+      });
+    const h = harness(hello, { resolveBin: () => bin, probeModels });
+    const signal = new AbortController().signal;
+    const read = () => h.adapter.catalog({ profile, signal });
+    await expect(read()).rejects.toMatchObject({ problem: { code: "auth_changed" } });
+    await expect(read()).resolves.toMatchObject({ provenance: "claude_cli_initialize" });
+    expect(probeModels).toHaveBeenCalledTimes(2);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it.each(["login", "dispatch"] as const)(
+    "checks physical launcher identity across %s even with no catalog",
+    async (at) => {
+      const root = mkdtempSync(join(ownedTmp, "launcher-"));
+      roots.push(root);
+      const { bin, replace } = replaceableLauncher(root);
+      const h = harness(hello, { resolveBin: () => bin });
+      const ctx = context(h);
+      if (at === "login") {
+        h.probeAuthStatus.mockImplementationOnce(async () => {
+          replace(1);
+          return { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
+        });
+      } else {
+        ctx.onDispatch.mockImplementationOnce(async () => replace(1));
+      }
+      const result = ModelCallResult.parse(await h.adapter.invoke(request(), ctx));
+      expect(result).toMatchObject({
+        outcome: "failed",
+        route: { model: null },
+        problem:
+          at === "login"
+            ? { code: "auth_changed" }
+            : { code: "transport_not_delivered", context: { generationStarted: false } },
+      });
+      expect(ctx.onDispatch).toHaveBeenCalledTimes(at === "login" ? 0 : 1);
+      expect(h.probeAuthStatus).toHaveBeenCalledTimes(1);
+      expect(h.calls).toHaveLength(0);
+      expect((await h.adapter.invoke(request(), context(h))).outcome).toBe("completed");
+      expect(h.calls).toHaveLength(1);
+    },
+  );
 
   it("refuses a catalog read a Claude program change outlived, before the launch's proof", async () => {
     const h = harness(hello);

@@ -277,7 +277,9 @@ export function makeSessionRecord(
     }),
     profile_id: profileId,
     native_session_id: nativeSessionId,
-    last_observed_model: observedModel || existing?.last_observed_model || null,
+    last_observed_model:
+      observedModel ||
+      (existing?.native_session_id === nativeSessionId ? existing.last_observed_model : null),
     resume_kind: "resume_by_id",
     state: "live",
     updated_at: now,

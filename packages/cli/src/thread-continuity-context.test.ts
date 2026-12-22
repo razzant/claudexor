@@ -125,7 +125,7 @@ it.each(["older", "newer", "unknown"])(
     const capsule = {
       harness: "claude",
       nativeSessionId: sid,
-      requestedModel: "m",
+      requestedModel: "requested-not-observed",
       file,
       mtimeMs: 1,
       sidecars: [],
@@ -181,7 +181,7 @@ it.each(["older", "newer", "unknown"])(
         "th-1",
         "claude",
         sid,
-        "m",
+        null,
         "b",
         "a",
         "t3",

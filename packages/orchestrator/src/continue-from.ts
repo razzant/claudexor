@@ -39,9 +39,11 @@ import {
 } from "@claudexor/schema";
 import { orderedAppender, readTextSafe } from "@claudexor/util";
 import {
+  credentialInChain,
   ownsContinuationSource,
   readContinuationEvidence,
   retainedEnvelopeInChain,
+  type RecordedCredential,
 } from "@claudexor/workspace";
 import {
   decideCarrier,
@@ -68,6 +70,8 @@ import { InRunContinuity } from "./inrun-continuity.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
 import {
+  predecessorHolder,
+  profileRef,
   retireMovedSource,
   uncertainInputFor,
   type ContinuedTry,
@@ -82,12 +86,7 @@ import { claudeSourceWritersGone } from "./claude-writer-proof.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { openLaterAttempt } from "./continuation-later.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
-import {
-  readSessionCapsule,
-  registryProfile,
-  storeEnvFor,
-  writeSessionCapsule,
-} from "./session-capsule.js";
+import { readSessionCapsule, writeSessionCapsule } from "./session-capsule.js";
 
 /** The predecessor a successor continues, resolved by the daemon from its own records. */
 export interface ContinueFromSource {
@@ -130,6 +129,10 @@ interface PredecessorFacts {
   capsule: SessionCapsule | null;
   /** Recorded history quality of the capsule's session (null without a capsule). */
   sessionMemory: RunContinuityReceipt["memory"] | null;
+  /** The credential that session started on, when this very run recorded its start. */
+  credential: RecordedCredential | null;
+  /** The run and attempt that session was resumed from, when this run never started it. */
+  resumedFrom: RunContinuityReceipt["from"] | null;
   resumable: RunResumable | null;
   cause: ResumableCause;
   acted: boolean;
@@ -151,6 +154,8 @@ function readSource(from: ContinueFromSource): PredecessorFacts {
     resumable,
     held,
     sessionMemory,
+    credential,
+    resumedFrom,
     attemptId,
     attempts,
     uncovered,
@@ -175,6 +180,8 @@ function readSource(from: ContinueFromSource): PredecessorFacts {
     runDir: from.runDir,
     capsule: held?.capsule ?? null,
     sessionMemory,
+    credential,
+    resumedFrom,
     resumable: resumable ?? null,
     cause,
     // Sticky `acted` of the predecessor: its terminal block lists `packet`
@@ -194,34 +201,17 @@ function readSource(from: ContinueFromSource): PredecessorFacts {
   };
 }
 
-function readPredecessor(from: ContinueFromSource): PredecessorFacts {
-  const own = readSource(from);
-  for (const source of [from, ...(from.ancestors ?? [])]) {
-    const facts =
-      source === from ? own : readSource({ ...from, ...source, scopeRoot: source.scopeRoot });
-    if (facts.ownsSource) return { ...facts, workOrder: own.workOrder };
-  }
-  return own;
+/** Every readable run of the chain, newest first, each read once. */
+function readChain(from: ContinueFromSource): PredecessorFacts[] {
+  return [from, ...(from.ancestors ?? [])].map((source) =>
+    readSource({ ...from, ...source, scopeRoot: source.scopeRoot }),
+  );
 }
 
 function samePath(a: string | null, b: string): boolean {
   if (a === null) return false;
   const canonical = (path: string) => (existsSync(path) ? realpathSync(path) : resolve(path));
   return canonical(a) === canonical(b);
-}
-
-function profileRef(
-  deps: InRunContinuityDeps,
-  spec: HarnessRunSpec,
-  profileId: string | null,
-  heldFile?: string | null,
-) {
-  const row = registryProfile(deps.registry, profileId, deps.adapter.id);
-  return {
-    profileId,
-    env: storeEnvFor(spec.env, row, heldFile),
-    storeLocator: row?.isolation_locator ?? null,
-  };
 }
 
 /**
@@ -250,22 +240,20 @@ export async function openContinuity(
   }
   if (!continuation || !from) return { continuity: new InRunContinuity(deps), spec };
   continuation.from = null;
-  const pred = readPredecessor(from);
+  const chain = readChain(from);
+  // A head that left no source of its own defers to its nearest ancestor that did.
+  const owner = chain.find((facts) => facts.ownsSource) ?? chain[0]!;
+  const pred: PredecessorFacts = { ...owner, workOrder: chain[0]!.workOrder };
   const completed = pred.resumable === null && from.state === "succeeded";
-  const evidenceSources: PredecessorEvidenceSource[] = [from, ...(from.ancestors ?? [])]
-    .reverse()
-    .map((source) => {
-      const facts = readSource({ ...from, ...source });
-      return {
-        runDir: facts.runDir,
-        attemptId: facts.attemptId,
-        attemptIds: facts.attempts,
-        workOrder: facts.workOrder,
-        steering: [],
-        retainedOutput: facts.output,
-        diffStat: facts.diffStat,
-      };
-    });
+  const evidenceSources: PredecessorEvidenceSource[] = chain.toReversed().map((facts) => ({
+    runDir: facts.runDir,
+    attemptId: facts.attemptId,
+    attemptIds: facts.attempts,
+    workOrder: facts.workOrder,
+    steering: [],
+    retainedOutput: facts.output,
+    diffStat: facts.diffStat,
+  }));
   const route = deps.route;
   const model = await continuationModel({
     explicitModel: Boolean(deps.explicitModel),
@@ -325,12 +313,17 @@ export async function openContinuity(
       { code: "claude_custody_reconciled" },
       deps.attemptId,
     );
-  const sourceId = capsule ? capsule.holderProfileId : targetId;
+  const holder = predecessorHolder(
+    deps,
+    spec,
+    capsule,
+    capsule === priorCapsule ? credentialInChain(chain.slice(chain.indexOf(owner))) : null,
+  );
   const facts: CarrierFacts = {
     capsule,
     acted: pred.acted || unverified,
     cause: pred.cause,
-    sourceProfile: profileRef(deps, spec, sourceId, capsule?.file),
+    sourceProfile: holder.profile,
     targetProfile: profileRef(deps, spec, targetId),
     effectiveModel: pred.observedModel ?? spec.model_hint ?? null,
     preference:
@@ -338,7 +331,7 @@ export async function openContinuity(
         ? "packet"
         : claudeMovePreference(deps, capsule, targetId, "auto"),
     adapter: deps.adapter,
-    nativeRejected: unverified,
+    nativeRejected: unverified || holder.refused !== undefined,
   };
   // A route that cannot read files gets the complete work order the index cuts inline.
   const wholeWorkOrder = readlessWorkOrder(deps.route, pred.workOrder, spec.prompt);
@@ -536,9 +529,11 @@ export async function openContinuity(
         ? { moveNote: UNCONFIRMED_WRITER_NOTE }
         : unverified
           ? { moveNote: settled.note, moveCode: settled.code }
-          : "moveNote" in prepared
-            ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
-            : {}),
+          : decision.reason === "native_rejected"
+            ? { moveNote: holder.refused }
+            : "moveNote" in prepared
+              ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
+              : {}),
       ...(move ? { pendingMove: move } : {}),
       ...(prepared.carrier === "fresh" &&
       (handover || (decision.ladder[0] === "native_moved" && prepared.moveNote))
@@ -565,6 +560,7 @@ export async function openContinuity(
           acted: pred.acted,
           completed,
           continued,
+          holderRoute: holder.route,
           evidenceSources,
         },
       }),

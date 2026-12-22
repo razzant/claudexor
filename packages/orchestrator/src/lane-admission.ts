@@ -21,7 +21,7 @@ import type {
 import { AdmissionProfileProbes } from "./account-admission-probes.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
-import { pinnedNativeAdmission } from "./auth-route-classification.js";
+import { pinnedNativeAdmission, setupTokenAdmission } from "./auth-route-classification.js";
 import { profileQuotaBlock } from "./credential-cooldown.js";
 import { pollerCredentialRejections } from "./credential-differential.js";
 import { profileHeadroomBreach } from "./credential-profile-rotation.js";
@@ -353,12 +353,8 @@ export async function admitLaneAccount(
   const profileVerification = profile
     ? await ctx.credentials.selectedProfileBillingVerification(profile, ctx.probes)
     : null;
-  const pin = pinnedNativeAdmission(
-    ctx.diagnosticGeneration,
-    profile,
-    route,
-    ctx.authSources(harnessId),
-  );
+  const sources = ctx.authSources(harnessId);
+  const pin = pinnedNativeAdmission(ctx.diagnosticGeneration, profile, route, sources);
   const recent = ctx.probes.recentSelection(profile);
   return {
     quotaAdmission: {
@@ -368,6 +364,7 @@ export async function admitLaneAccount(
       profileVerification,
       ...(credit ? { credit } : {}),
       ...pin,
+      ...setupTokenAdmission(profile, route, sources),
       ...(recent ? { recentTimeout: true as const } : {}),
     },
     paidFallback: ctx.paidFallback,

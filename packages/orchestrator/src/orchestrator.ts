@@ -114,11 +114,16 @@ import {
 import {
   appliedAttemptFacts,
   assertDelegatedEvidence,
+  hopLaneEnv,
   isMutatingAccess,
+  laneConfigEnv,
   outerBoundaryNotice,
   scopedHarnessHome,
   selectLaneHome,
   followSpecHome,
+  threadLaneEnv,
+  claudeResumeScope,
+  type LaneSession,
   type ScopedHarnessHome,
 } from "./delegatedHome.js";
 import * as AC from "./attemptUsageCost.js";
@@ -261,7 +266,7 @@ import {
   type DispatchRefusal,
 } from "./modelGovernance.js";
 import * as familyAccount from "./family-account-admission.js";
-import { authModeForPreference } from "./auth-route-classification.js";
+import { authModeForPreference, laneStorePreference } from "./auth-route-classification.js";
 import {
   admitLaneAccount,
   canReadmitCreditLane,
@@ -637,9 +642,8 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    * conversation (`codex exec resume` / `claude --resume`) instead of starting fresh.
    */
   resumeSessions?: Record<string, { sessionId: string; profileId: string | null }>;
-  /** Called when a harness emits its native session id (recorded for future resume). */
-  /** profileId = the EFFECTIVE profile the session was created under
-   * (adapter-stamped; rotation makes it differ from the requested id). */
+  /** Records a native session for later resume. profileId = the row holding it now: rotation or an
+   * accepted move makes it differ from the requested one; movedFrom = holder before that move. */
   onSessionObserved?: (
     harnessId: string,
     nativeSessionId: string,
@@ -821,6 +825,8 @@ export interface RoutedAdapter {
     /** Set when a withheld $0 mode admitted this profileless read-only lane on its
      * vendor-verified native session: its spawn is pinned to that same route. */
     pinnedNative?: true;
+    /** This profileless lane was admitted on the stored setup token, not on a login. */
+    setupToken?: true;
     /** The first native attempt was chosen on a dated login after a local timeout. */
     recentTimeout?: true;
     credit?: CreditAdmission;
@@ -1101,8 +1107,7 @@ export class Orchestrator {
     log?: EventLog,
     defaultRoute: "local_session" | "api_key" | null = null,
     quotaAdmission?: RoutedAdapter["quotaAdmission"] & Pick<RoutedAdapter, "diagnosticGeneration">,
-  ): Promise<Pick<HarnessRunSpec, "auth_preference" | "resume_session_id" | "credential_profile">> {
-    const cfg = this.config(input.repoRoot)?.global;
+  ): Promise<LaneSession> {
     const mode = quotaAdmission?.diagnosticGeneration;
     const profile =
       quotaAdmission?.model === model
@@ -1118,43 +1123,30 @@ export class Orchestrator {
         ? quotaAdmission.route === "managed_api_key"
         : this.credentials.poolApiKeyRoute(input, harnessId));
     const pinned = profile === null && quotaAdmission?.pinnedNative === true;
+    const auth_preference = laneSendAuthPreference(
+      { forcedApiKeyRoute, pinnedNative: pinned },
+      input.authPreference,
+      this.config(input.repoRoot)?.global,
+      harnessId,
+    );
+    const send = { auth_preference, credential_profile: profile };
+    const account = { ...send, storePreference: laneStorePreference(quotaAdmission, send) };
     return {
-      auth_preference: laneSendAuthPreference(
-        { forcedApiKeyRoute, pinnedNative: pinned },
-        input.authPreference,
-        cfg,
-        harnessId,
-      ),
+      ...account,
       resume_session_id: await resumeReadySessionForProfile(
         input.resumeSessions?.[harnessId],
         profile,
         this.deps.registry.get(harnessId),
         log,
-        harnessId === "claude"
-          ? {
-              cwd: input.executionRoot ?? input.repoRoot,
-              env: this.laneHomeEnvFor(input, harnessId, profile?.profile_id ?? null),
-            }
-          : undefined,
+        harnessId === "claude" ? claudeResumeScope(input, account) : undefined,
       ),
-      credential_profile: profile,
     };
   }
 
-  /** Durable thread HOME lives under the project partition, not the turn's worktree. */
-  private laneHomeEnvFor(
-    input: RunInput,
-    harnessId: string,
-    // Keyed by the RESOLVED account (INV-135/137): the same key the recorded
-    // native session carries, so record and resume share one home.
-    resolvedProfileId: string | null,
-  ): Record<string, string> | null {
-    if (!input.threadId) return null;
-    return new WorkspaceManager(input.repoRoot).laneHomeEnv(
-      input.threadId,
-      harnessId,
-      resolvedProfileId,
-    ).env;
+  /** The lane an Ask or Plan probes in before its account is chosen. */
+  private preflightLaneEnv(input: RunInput, id: string) {
+    const preference = this.authPreferenceForHarness(input.repoRoot, id, input.authPreference);
+    return threadLaneEnv(input, id, input.credentialProfileId ?? null, preference);
   }
 
   /** Credential-resolution cluster (INV-135), split to orchestrator-credentials.ts. */
@@ -1978,10 +1970,7 @@ export class Orchestrator {
     harnessId: string,
     resolvedProfileId: string | null,
     nativeResumeAvailable: boolean,
-    sessionFields: Pick<
-      HarnessRunSpec,
-      "auth_preference" | "resume_session_id" | "credential_profile"
-    >,
+    sessionFields: LaneSession,
     store: ArtifactStore,
     paths: RunPaths,
     repoRoot: string,
@@ -2035,7 +2024,7 @@ export class Orchestrator {
         laneEnv:
           scopedSpecEnv(
             runInput.runScopeMarker,
-            this.laneHomeEnvFor(runInput, harnessId, profileId) ?? {},
+            threadLaneEnv(runInput, harnessId, profileId, sessionFields.storePreference) ?? {},
           ) ?? {},
         envInheritance: envInheritance(this.config(runInput.repoRoot)),
         signal: runInput.signal,
@@ -2113,7 +2102,9 @@ export class Orchestrator {
       envelope.worktree_path === envelope.repo_root,
       runInput?.delegated === true,
       routed.adapterAccess,
-      runInput?.threadId ? (id) => this.laneHomeEnvFor(runInput, routed.adapter.id, id) : null,
+      runInput?.threadId
+        ? (id, preference) => threadLaneEnv(runInput, routed.adapter.id, id, preference)
+        : null,
     );
   }
 
@@ -2188,6 +2179,7 @@ export class Orchestrator {
     selectLaneHome(
       harnessHome,
       sessionFields?.credential_profile?.profile_id ?? runInput?.credentialProfileId ?? null,
+      sessionFields?.storePreference,
     );
     const processingAdmission = processingAdmissionForLease(
       ledger,
@@ -2230,7 +2222,11 @@ export class Orchestrator {
     }
     // The run's scope marker rides every spec env (plus the host facts when the
     // HOME is scoped), added AFTER the lane/profile home so that patch is kept.
-    const scopedEnv = scopedSpecEnv(runInput?.runScopeMarker, harnessHome.env);
+    // An ordinary in-place turn has no scoped home, at most its lane's config.
+    const scopedEnv = scopedSpecEnv(
+      runInput?.runScopeMarker,
+      harnessHome.env ?? laneConfigEnv(runInput, adapter.id, sessionFields),
+    );
     let spec = HarnessRunSpec.parse({
       session_id: newId("ses"),
       intent,
@@ -2821,6 +2817,7 @@ export class Orchestrator {
     const repoRoot = contract.repo.root;
     const cwd = lane.envelope?.worktree_path ?? (runInput ? this.execRootOf(runInput) : repoRoot);
     const liveConfig = () => this.config(repoRoot)?.global;
+    const registry = liveConfig()?.credential_profiles ?? [];
     return {
       adapter,
       runId: paths.runId,
@@ -2833,7 +2830,7 @@ export class Orchestrator {
       firstPrompt: lane.firstPrompt,
       later: lane.later,
       explicitModel: contract.strict_model === true || lane.explicitModel,
-      registry: this.config(repoRoot)?.global.credential_profiles ?? [],
+      registry,
       policy: this.credentials.profilePolicy(repoRoot, adapter.id),
       quotaSnapshots: () => this.deps.quotaSnapshots?.() ?? [],
       retryPolicy: transientRetryPolicy(this.config(repoRoot)),
@@ -2841,7 +2838,7 @@ export class Orchestrator {
       defaultRouteWasVendorNative: routed.authRouteEstimate === "local_session",
       requestedProfileId: runInput?.credentialProfileId ?? null,
       rotationEnabled: runInput !== undefined,
-      laneEnvFor: (id) => (runInput ? this.laneHomeEnvFor(runInput, adapter.id, id) : null),
+      laneEnvFor: hopLaneEnv(runInput, adapter.id, lane.harnessHome, registry),
       probeReadyProfiles: (spec, tried) =>
         runInput
           ? this.credentials.readyProfileIdsForRotation(
@@ -5593,16 +5590,19 @@ export class Orchestrator {
           input_file_dir: paths.contextDir,
           access: "readonly",
           attachments: input.attachments ?? [],
-          ...sessionFields,
+          auth_preference: sessionFields.auth_preference,
+          credential_profile: sessionFields.credential_profile,
+          resume_session_id: sessionFields.resume_session_id,
           ...this.harnessSpecKnobs(contract, knobs, args.intent),
           env_inheritance: envInheritance(this.config(input.repoRoot)),
           env: scopedSpecEnv(
             input.runScopeMarker,
             (args.laneRun
-              ? this.laneHomeEnvFor(
+              ? threadLaneEnv(
                   input,
                   adapter.id,
                   sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
+                  sessionFields.storePreference,
                 )
               : null) ?? args.fallbackHome,
           ),
@@ -5679,9 +5679,7 @@ export class Orchestrator {
     const roHome = scopedRouteContext(
       resolveReadOnlyRouteContext(
         this.execRootOf(input),
-        laneRun
-          ? (id) => this.laneHomeEnvFor(input, id, input.credentialProfileId ?? null)
-          : undefined,
+        laneRun ? (id) => this.preflightLaneEnv(input, id) : undefined,
       ),
       input.runScopeMarker,
     );
@@ -6020,7 +6018,7 @@ export class Orchestrator {
       envForProfile:
         context &&
         ((profile) =>
-          (context.envForHarness && this.laneHomeEnvFor(input, id, profile?.profile_id ?? null)) ??
+          (context.envForHarness && threadLaneEnv(input, id, profile?.profile_id ?? null)) ??
           context.env),
     });
   }
@@ -6245,9 +6243,7 @@ export class Orchestrator {
     const roHome = scopedRouteContext(
       resolveReadOnlyRouteContext(
         this.execRootOf(input),
-        laneRun
-          ? (id) => this.laneHomeEnvFor(input, id, input.credentialProfileId ?? null)
-          : undefined,
+        laneRun ? (id) => this.preflightLaneEnv(input, id) : undefined,
       ),
       input.runScopeMarker,
     );
@@ -6496,10 +6492,11 @@ export class Orchestrator {
           env: scopedSpecEnv(
             input.runScopeMarker,
             (laneRun
-              ? this.laneHomeEnvFor(
+              ? threadLaneEnv(
                   input,
                   adapter.id,
                   sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
+                  sessionFields.storePreference,
                 )
               : null) ?? roHome.env,
           ),

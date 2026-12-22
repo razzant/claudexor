@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   renameSync,
   unlinkSync,
@@ -389,6 +390,128 @@ describe("Claude move custody", () => {
     expect(await reconcileClaudeMove(f.sid)).toBeNull();
     expect(existsSync(f.source)).toBe(true);
   });
+
+  it.each(["fixed name", "occupied name"])(
+    "reconciles an interrupted restoration with %s",
+    async (kind) => {
+      const f = await setup(kind === "fixed name" ? "restore-fixed" : "restore-occupied");
+      const backup = f.recoveryPaths.sourceBackup;
+      const original = readFileSync(backup);
+      const originalInode = lstatSync(backup).ino;
+      const fixed = `${backup}.restore`;
+      const capsule = {
+        harness: "claude",
+        nativeSessionId: f.sid,
+        requestedModel: null,
+        file: f.source,
+        mtimeMs: null,
+        sidecars: [],
+        cwd: "/w",
+        holderProfileId: "a",
+      };
+      f.bind?.({
+        attemptId: "a01",
+        source: capsule,
+        target: { ...capsule, file: f.target.file, holderProfileId: "b" },
+        sourceLimit: null,
+      });
+
+      const collision = kind === "occupied name";
+      if (collision) {
+        fault.beforeRename = (from, to) => {
+          if (to.endsWith(`${f.sid}.json`) && JSON.parse(readFileSync(from, "utf8")).restored) {
+            expect(readFileSync(fixed)).toEqual(original);
+            throw new Error("fixture interruption before recording the restoration proof");
+          }
+        };
+        try {
+          expect(await f.reverse()).toMatchObject({ restored: false });
+        } finally {
+          fault.beforeRename = undefined;
+        }
+        expect(readMove(f.sid)?.restored).toBeUndefined();
+        expect(existsSync(f.source)).toBe(false);
+      }
+      const orphanInode = collision ? lstatSync(fixed).ino : undefined;
+
+      // Interrupt again, this time after recording the name and proof.
+      let staged: string | undefined;
+      fault.beforeLink = (from, to) => {
+        if (to === f.source) {
+          staged = from;
+          throw new Error("fixture interruption before publishing A's name");
+        }
+      };
+      try {
+        if (collision)
+          expect(await reconcileClaudeMove(f.sid)).toContain("before publishing A's name");
+        else expect(await f.reverse()).toMatchObject({ restored: false });
+      } finally {
+        fault.beforeLink = undefined;
+      }
+      const journal = readMove(f.sid)!;
+      expect(staged).toBe(collision ? `${fixed}-${journal.restorationNonce}` : fixed);
+      expect(journal.restored?.ino).toBe(lstatSync(staged!).ino);
+      expect(journal.restored?.ino).not.toBe(originalInode);
+      expect(journal.restored?.ino).not.toBe(orphanInode);
+
+      expect(await reconcileClaudeMove(f.sid)).toBeNull();
+      expect(await reconcileClaudeMove(f.sid)).toBeNull();
+      expect(readMove(f.sid)).toMatchObject({ state: "settled", outcome: "reversed" });
+      expect(readFileSync(f.source)).toEqual(original);
+      expect(lstatSync(f.source).ino).toBe(journal.restored?.ino);
+      expect(existsSync(backup)).toBe(false);
+      expect(existsSync(f.target.file)).toBe(false);
+      expect(existsSync(staged!)).toBe(false);
+      if (collision) {
+        expect(readMove(f.sid)?.note).toContain(fixed);
+        expect(readFileSync(fixed)).toEqual(original);
+        expect(lstatSync(fixed).ino).toBe(orphanInode);
+      }
+    },
+  );
+
+  it.each(["transcript", "sidecar"])(
+    "keeps an unjournaled target %s stage despite matching source bytes",
+    async (kind) => {
+      const { a, b, envA, envB } = pair(`unproven-stage-${kind}`);
+      const sid = `unproven-stage-${kind}`;
+      const source = seed(a, "/w", sid, true);
+      const target = join(b, "projects", claudeProjectDirName("/target"), `${sid}.jsonl`);
+      let stage: string | undefined;
+      let inode: number | undefined;
+      fault.beforeRename = (from, to) => {
+        if (!to.endsWith(`${sid}.json`)) return;
+        const next = JSON.parse(readFileSync(from, "utf8"));
+        if (!(kind === "transcript" ? next.staged : next.stagedSidecars)) return;
+        const suffix = `.claudexor-moved-${next.nonce}.stage`;
+        stage = kind === "transcript" ? target + suffix : join(dirname(target), sid + suffix);
+        if (kind === "sidecar") stage = join(stage, "tool-results", "big.txt");
+        inode = lstatSync(stage).ino;
+        throw new Error("fixture interruption before recording the target stage proof");
+      };
+      try {
+        expect(
+          await claudeContinuity.move(
+            { file: source, sidecars: [], nativeSessionId: sid },
+            envA,
+            envB,
+            "/target",
+          ),
+        ).toMatchObject({ ok: false });
+      } finally {
+        fault.beforeRename = undefined;
+      }
+      expect(existsSync(target)).toBe(false);
+      expect(readMove(sid)).toBeNull();
+      expect(lstatSync(stage!).ino).toBe(inode);
+      expect(readFileSync(stage!)).toEqual(
+        readFileSync(
+          kind === "transcript" ? source : join(dirname(source), sid, "tool-results", "big.txt"),
+        ),
+      );
+    },
+  );
 
   it("refuses to move an empty history before putting either store in custody", async () => {
     const { a, envA, envB } = pair("empty-history");

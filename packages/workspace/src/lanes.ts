@@ -36,6 +36,22 @@ function laneProfileSegment(profileId: string | null): string {
   return profileId ?? "default";
 }
 
+/**
+ * The default lane is renamed and purged with the login's row. Keep an unnamed key and
+ * setup token separate from it and each other. Neither suffix contains a hyphen, so a
+ * Claude lane with one of these suffixes cannot equal any `<harness>-<profile>` lane.
+ */
+const UNNAMED_SUFFIX = { api_key: ".unnamed.key", oauth_token: ".unnamed.token" } as const;
+export type UnnamedCredential = keyof typeof UNNAMED_SUFFIX;
+
+/** Whether a lane dir name is one of this harness's. */
+export function isHarnessLane(name: string, harnessId: string): boolean {
+  return (
+    name.startsWith(`${harnessId}-`) ||
+    Object.values(UNNAMED_SUFFIX).some((suffix) => name === harnessId + suffix)
+  );
+}
+
 /** `<runtimeRoot>/lanes` — the per-project lanes root (sibling of `workspaces`). */
 function lanesRootDir(runtimeRoot: string): string {
   return join(runtimeRoot, "lanes");
@@ -43,7 +59,8 @@ function lanesRootDir(runtimeRoot: string): string {
 
 /**
  * The durable home dir for one lane: `<runtimeRoot>/lanes/<threadId>/
- * <harness>-<profileOrDefault>/home`. The ids MUST be path-safe segments and
+ * <harness>-<profileOrDefault>/home`, with a distinct suffix for each kind of
+ * unnamed credential. The ids MUST be path-safe segments and
  * the resolved dir MUST stay inside the lanes root (a crafted `../` id could
  * otherwise redirect a lifecycle rmSync outside the owned tree).
  */
@@ -52,9 +69,13 @@ export function laneHomeDir(
   threadId: string,
   harnessId: string,
   profileId: string | null,
+  unnamed?: UnnamedCredential,
 ): string {
   assertSafeSegment("threadId", threadId);
-  const laneSeg = `${harnessId}-${laneProfileSegment(profileId)}`;
+  const laneSeg =
+    unnamed && profileId === null
+      ? `${harnessId}${UNNAMED_SUFFIX[unnamed]}`
+      : `${harnessId}-${laneProfileSegment(profileId)}`;
   assertSafeSegment("lane", laneSeg);
   const root = lanesRootDir(runtimeRoot);
   const home = join(root, threadId, laneSeg, "home");
@@ -82,8 +103,9 @@ export function ensureLaneHomeEnv(
   threadId: string,
   harnessId: string,
   profileId: string | null,
+  unnamed?: UnnamedCredential,
 ): LaneHomeEnv {
-  const homeDir = laneHomeDir(runtimeRoot, threadId, harnessId, profileId);
+  const homeDir = laneHomeDir(runtimeRoot, threadId, harnessId, profileId, unnamed);
   return {
     homeDir,
     env: harnessHomeEnv(homeDir, ensureHarnessHome(homeDir)),

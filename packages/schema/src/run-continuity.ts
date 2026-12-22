@@ -89,7 +89,7 @@ export const SessionCapsule = z
     harness: Id.describe("Harness that owns the session."),
     nativeSessionId: z.string().min(1).describe("The vendor's own session/thread id."),
     holderProfileId: Id.nullable().describe(
-      "Credential profile whose store currently holds the session; null = the harness default store.",
+      "Current holder's credential profile ID. Null means no profile ID was recorded; it does not identify the store or payment route.",
     ),
     file: z
       .string()
@@ -216,7 +216,7 @@ export const RunContinuityReceipt = z
       .enum(["retired", "not_confirmed"])
       .optional()
       .describe(
-        "After a native_moved carrier published the new holder: retired (the adapter removed the source copy) or not_confirmed (removal failed, possibly part-way). Absent = no move retired a source for this try.",
+        "Source-copy retirement evidence after a native move: retired (the adapter removed the source copy) or not_confirmed (retirement was not established). Absent = no retirement evidence for this try.",
       ),
   })
   .strict()

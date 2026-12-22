@@ -44,20 +44,31 @@ export function claudeProjectDirName(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, "-");
 }
 
-/** The store the engine named (profile locator) or the default native store. */
+function secretBackedRoute(env: EnvMap): boolean {
+  const kind = env[CONTINUITY_PROFILE_KIND_ENV];
+  return kind === "oauth_token" || kind === "api_key";
+}
+
+/** Resolve only a store whose ownership can be established for this profile. A
+ * secret-backed route (OAuth token, API key) keeps its sessions in the scoped
+ * directory its process runs with, never in the default login's store. */
 export function claudeStoreDir(env: EnvMap): string {
   const locator = env[CONTINUITY_PROFILE_LOCATOR_ENV];
   if (typeof locator === "string" && locator.trim()) return canonicalProfileConfigDir(locator);
-  if (env[CONTINUITY_PROFILE_KIND_ENV] === "oauth_token") {
-    const held = env[CONTINUITY_HELD_FILE_ENV];
+  const held = env[CONTINUITY_HELD_FILE_ENV];
+  if (secretBackedRoute(env)) {
     const projects = held ? dirname(dirname(held)) : null;
     const dir =
       projects && basename(projects) === "projects" ? dirname(projects) : claudeOAuthConfigDir(env);
     if (!dir)
-      throw new Error("Claude OAuth session store is unproven without a scoped CLAUDE_CONFIG_DIR");
+      throw new Error("Claude session store is unproven without a scoped CLAUDE_CONFIG_DIR");
     return canonicalProfileConfigDir(dir);
   }
-  return String(claudeNativeEnv(env).CLAUDE_CONFIG_DIR);
+  const store = String(claudeNativeEnv(env).CLAUDE_CONFIG_DIR);
+  // The route of a holder without a row may be unknown. Its recorded file must be in the
+  // default login's store: a namesake there never stands in for a session kept elsewhere.
+  if (held) sessionPathInStore(store, held);
+  return store;
 }
 
 function transcriptCandidates(store: string, sid: string, cwd: string): string[] {
@@ -113,8 +124,16 @@ export function claudeResumeFile(sid: string, cwd: string, store: string, moved:
 
 export const claudeContinuity: HarnessContinuityCapability = {
   async resumeBlocked(id, scope) {
+    const store = scope ? claudeStoreDir(scope.env) : null;
     const note = await reconcileClaudeMove(id);
-    if (!note && scope) locateTranscript(id, scope.cwd, claudeStoreDir(scope.env));
+    if (!note && scope && store) {
+      const found = locateTranscript(id, scope.cwd, store);
+      // A token or key session can predate its lane's store (an Agent turn once kept it in
+      // the operator's directory). The vendor refuses such an id before any work, so it is
+      // withheld here, while the thread packet can still carry the turn.
+      if (!found && (secretBackedRoute(scope.env) || scope.requireTranscript))
+        throw new Error(`Claude session ${id} has no transcript in ${store}`);
+    }
     return note;
   },
   acceptedSubscription(id) {
@@ -127,19 +146,29 @@ export const claudeContinuity: HarnessContinuityCapability = {
   settledMove: settledClaudeMove,
   async locate(ref, env) {
     if (!/^[A-Za-z0-9_-]+$/.test(ref.nativeSessionId)) return { found: false };
+    const store = claudeStoreDir(env);
     const note = await reconcileClaudeMove(ref.nativeSessionId);
     if (note) throw new Error(note);
-    const found = locateTranscript(ref.nativeSessionId, ref.cwd, claudeStoreDir(env));
+    const found = locateTranscript(ref.nativeSessionId, ref.cwd, store);
     return found ? { found: true, ...found } : { found: false };
   },
 
   async move(located, fromEnv, toEnv, targetCwd, runId, disposableRoot) {
     const sid = located.nativeSessionId ?? basename(located.file, ".jsonl");
     if (!/^[A-Za-z0-9_-]+$/.test(sid)) return { ok: false, reason: "invalid native session id" };
-    const note = await reconcileClaudeMove(sid);
-    if (note) return { ok: false, reason: note };
+    // Account-switch consent exists only between two subscription rows, so a session with
+    // an API key on either side is refused here, before anything is staged for its target.
+    if ([fromEnv, toEnv].some((env) => env[CONTINUITY_PROFILE_KIND_ENV] === "api_key"))
+      return {
+        ok: false,
+        reason:
+          "Claude API-key profile has no verified native session store for an account switch; retained the source",
+      };
     try {
       const storePath = claudeStoreDir(toEnv);
+      const sourcePath = claudeStoreDir(fromEnv);
+      const note = await reconcileClaudeMove(sid);
+      if (note) return { ok: false, reason: note };
       if (
         [targetCwd, disposableRoot].some((dir) => {
           if (!dir) return false;
@@ -154,7 +183,7 @@ export const claudeContinuity: HarnessContinuityCapability = {
             "Claude target transcript store is inside the execution tree or a disposable envelope; retained the source",
         };
       const store = storeIdentity(storePath);
-      const from = storeIdentity(claudeStoreDir(fromEnv));
+      const from = storeIdentity(sourcePath);
       const shared = sameStore(from, store);
       // The explicit profile root may have a second spelling; entries below it may not.
       const locator = fromEnv[CONTINUITY_PROFILE_LOCATOR_ENV];

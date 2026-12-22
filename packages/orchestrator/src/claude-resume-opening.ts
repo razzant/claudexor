@@ -6,7 +6,8 @@ import {
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 
-/** A matching init without a requested SID identifies a new conversation. */
+/** A matching init without a requested SID identifies a new conversation. A start also
+ * keeps its credential source: without a row, the login and the setup token share one route. */
 export function claudeWriterEventFields(
   event: HarnessEvent,
   spec: Pick<HarnessRunSpec, "resume_session_id" | "credential_profile"> | undefined,
@@ -17,7 +18,10 @@ export function claudeWriterEventFields(
         ? spec?.credential_profile?.profile_id
         : event.credential_profile_id,
     ...(spec && event.type === "started"
-      ? { resume_session_id: spec.resume_session_id ?? null }
+      ? {
+          resume_session_id: spec.resume_session_id ?? null,
+          credential_source: event.credential_source,
+        }
       : {}),
   };
 }

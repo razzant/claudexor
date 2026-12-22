@@ -1052,8 +1052,10 @@ function checkBatteryJournal(...events) {
   });
 }
 
-function deepScanEvidence({ budgetDenied = false, claudeScouts = [] } = {}) {
+function deepScanEvidence({ budgetDenied = false, claudeScouts = [], emptyScouts = [] } = {}) {
   const harnessOf = (id) => (claudeScouts.includes(id) ? "claude" : "codex");
+  const hasReport = (id, status) =>
+    (status === "success" || status === "interrupted") && !emptyScouts.includes(id);
   const rows = [
     ["a01", "success", "success", null],
     ["a02", "success", "success_with_warnings", null],
@@ -1070,7 +1072,7 @@ function deepScanEvidence({ budgetDenied = false, claudeScouts = [] } = {}) {
       attempt_id,
       harness_id: harnessOf(attempt_id),
       role: attempt_id === "synth" ? "reducer" : "scout",
-      deliverable_present: terminal === "success" || terminal === "interrupted",
+      deliverable_present: hasReport(attempt_id, terminal),
       status,
     }),
   );
@@ -1100,7 +1102,7 @@ function deepScanEvidence({ budgetDenied = false, claudeScouts = [] } = {}) {
             ...(error ? { error } : {}),
             outcome: {
               status: telemetryStatus,
-              deliverablePresent: status === "success" || status === "interrupted",
+              deliverablePresent: hasReport(attempt_id, status),
             },
           },
         },
@@ -1135,7 +1137,12 @@ function deepScanEvidence({ budgetDenied = false, claudeScouts = [] } = {}) {
     events,
     participants,
     bundle: { width: attempts.length, attempts, omissions: omitted },
-    readFinding: (stem) => (findings.has(stem) ? Buffer.from(findings.get(stem)) : null),
+    readFinding: (stem) =>
+      emptyScouts.includes(stem)
+        ? Buffer.from(`# Explorer ${stem} (${harnessOf(stem)})\n\n(no output)\n`)
+        : findings.has(stem)
+          ? Buffer.from(findings.get(stem))
+          : null,
     omissions: [
       "# Omissions\n",
       ...omitted.map(
@@ -1180,6 +1187,18 @@ test("deep scan accepts partial scout delivery with interruption, blocking, deni
   focused.bundle = { width: 1, attempts: focused.bundle.attempts.slice(0, 1), omissions: [] };
   focused.omissions = "# Omissions\n\n- None recorded by the runner.";
   expect(checkDeepScan(focused)).toMatchObject({ valid: true, successfulScouts: ["a01"] });
+});
+
+test("deep scan counts reports without treating an empty successful scout as failed or positive evidence", () => {
+  expect(checkDeepScan(deepScanEvidence({ emptyScouts: ["a01"] }))).toMatchObject({
+    valid: true,
+    successfulScouts: ["a02"],
+    omittedScouts: ["a03", "a04", "a05", "a06"],
+  });
+  expect(checkDeepScan(deepScanEvidence({ emptyScouts: ["a01", "a02"] }))).toEqual({
+    valid: false,
+    reason: "no_scout_deliverables",
+  });
 });
 
 test.each([
