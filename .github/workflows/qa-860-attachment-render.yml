@@ -1,0 +1,43 @@
+# TEMPORARY: .github/workflows/qa-860-attachment-render.yml on a new QA branch, never merged.
+name: 'QA #860: attachment renders'
+'on':
+  push:
+    branches: ['qa/media-860-b2-e939001b17-render']
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    if: github.event.created && !github.event.deleted && github.repository == 'razzant/claudexor'
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the qualified product and the only additions
+        run: |
+          set -euo pipefail
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA e61bee409495d2920d844fd4dc8ee8c0e5315e62"
+          test "$(git rev-parse 'HEAD^1^{tree}')" = "e939001b17208c45b7f3d3c5caad13d72e032f6f"
+          delta=$(git diff-tree --no-commit-id --no-renames -r --name-status HEAD^1 HEAD)
+          test "$delta" = "$(printf 'A\t.github/workflows/qa-860-attachment-render.yml\nA\tapps/macos/ClaudexorApp/Tests/ClaudexorAppTests/AttachmentRenderProbe.swift')"
+          shasum -a 256 apps/macos/ClaudexorApp/Tests/ClaudexorAppTests/AttachmentRenderProbe.swift | grep -q '^a7ced6b0601cf494958bbb47928d6749650e04178766562168ee10c22e3bb26c '
+      - name: Draw
+        working-directory: apps/macos/ClaudexorApp
+        env:
+          CX_ATTACHMENT_RENDER_OUT: ${{ runner.temp }}/attachment-render
+        run: swift test --filter AttachmentRenderProbe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: attachment-render-860
+          path: ${{ runner.temp }}/attachment-render
+          if-no-files-found: error
+          retention-days: 5
