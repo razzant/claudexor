@@ -18,10 +18,11 @@ on GitHub Releases.
   [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.10.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
 
   1. **Hourly cleanup:** the files of kept runs are read on a worker thread. On an
-     install with 41,000 kept runs a pass took 4 to 19 minutes, and the request
-     thread was busy about 90% of that time against 35% outside it. The rules for
-     what is kept and what is deleted do not change: the request thread still
-     decides, and checks a run's files again immediately before it deletes them.
+     install with 41,000 kept runs a recorded pass took 19 minutes, and the request
+     thread was busy 90% of that time against 26% just before and after it. The
+     rules for what is kept and what is deleted do not change: the request thread
+     still decides, and checks a run's files again immediately before it deletes
+     them.
   2. **Uploads and results:** their files are opened, written and linked off the
      request thread, so one such call on a stalled disk no longer holds every
      other request. Creating an upload writes no file: the PUT opens it, so a full

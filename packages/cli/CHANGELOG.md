@@ -5,7 +5,7 @@
 ### Patch Changes
 
 - d014b6c: A delayed event-loop window now names its own three longest labeled sections and the time of its largest classes of work. The lifetime list of the 32 longest sections had stopped taking one-second sections after the first bad hour, so most long holds were logged without a cause. The sweeps of a retention pass that had no label are now counted as `retention.inventory`.
-- 5514062: The hourly retention pass reads the files of kept runs on the store's maintenance worker instead of the request thread. On an install with 41,000 kept runs the pass held that thread for most of 4 to 19 minutes an hour to delete tens of runs. The request thread still decides, and it still reads a run again, completely, in the turn that deletes it.
+- 5514062: The hourly retention pass reads the files of kept runs on the store's maintenance worker instead of the request thread. On an install with 41,000 kept runs a recorded pass took 19 minutes and held that thread for most of them, to delete tens of runs. The request thread still decides, and it still reads a run again, completely, in the turn that deletes it.
 - fc34d50: Accepting a model request and storing its answer no longer create, write, link or remove upload files on the request thread. One such call on a stalled disk used to hold every request. (A finished blob is still removed there, in one step with the check that nothing owns it.) An upload has no file until its PUT, finalize links on the thread pool and answers only a completed publication, and the daemon's own result is written before any row names it, with two commits fewer. `ResourceStorePort.finalize`, `importUpload` and `publishModel` now return promises.
 - Updated dependencies [d014b6c]
 - Updated dependencies [f77c08a]
