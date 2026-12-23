@@ -7502,7 +7502,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   publication, archive/purge/quarantine steps). The row stays `pending` until
   the owner has performed every effect and materializes it, recording the
   generation of the last registration in `materialized_g`; only a barrier
-  covering that generation deletes it. Startup replays every open row through
+  covering that generation deletes it, one turn after that barrier's waiters
+  resumed: a model request waiting to be sent never waits for row clearing or file
+  collection. Startup replays every open row through
   an idempotent per-kind handler, so their count is unfinished work, never
   history.
 - Blob files are collected through that same rule: only after the barrier of

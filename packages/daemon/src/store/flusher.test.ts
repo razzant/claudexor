@@ -7,9 +7,11 @@ import {
   openSync,
   renameSync,
   rmSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { MessageChannel } from "node:worker_threads";
 import { join, resolve } from "node:path";
 import { ControlAccountResetResponse, ModelDispatch } from "@claudexor/schema";
@@ -154,6 +156,28 @@ describeStore("flusher protocol", () => {
     expect(Atomics.load(wal, 0)).toBe(3);
   });
 
+  it("resumes a proof's waiters before its listeners and its file collection", async () => {
+    const store = await openStore({ manualTick: true });
+    const order: string[] = [];
+    store.onSynced(() => order.push("listener"));
+    // The collection waits for the same barrier and asked for it first.
+    const path = join(root, "orphan");
+    writeFileSync(path, "x");
+    const collected = store.owners.unlinkWhenUnowned("blob:orphan", {
+      path,
+      owners: () => {
+        order.push("collection");
+        return false;
+      },
+    });
+    const waiter = store.flushed().then(() => order.push("waiter"));
+    store.flusherControl.tick();
+    await Promise.all([waiter, collected]);
+    expect(order[0]).toBe("waiter");
+    expect(order).toHaveLength(3);
+    expect(existsSync(path)).toBe(false);
+  });
+
   it("T-BAR-2: synced(g_target) covers only generations received before the pass started", async () => {
     const store = await openStore({ manualTick: true });
     const seen = reports(store);
@@ -175,6 +199,7 @@ describeStore("flusher protocol", () => {
       p4Settled = true;
     });
     await p2;
+    await nextTurn(); // listeners hear of a pass one turn after its waiters
     expect(p2Settled).toBe(true);
     expect(p4Settled).toBe(false);
     const report = seen[seen.length - 1]!;
@@ -356,6 +381,7 @@ describeStore("a waiting flushed() wakes the flusher", () => {
     await store.flushed();
     expect(performance.now() - started).toBeLessThan(10_000);
     expect(store.acknowledgedGeneration).toBeGreaterThan(marked);
+    await nextTurn();
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({ dirty: true, barrier: true });
   });
@@ -383,6 +409,7 @@ describeStore("a waiting flushed() wakes the flusher", () => {
       await Promise.allSettled(waits);
     }
     expect(await Promise.all(waits)).toEqual([g, g + 3, g + 3, g + 3]);
+    await nextTurn();
     expect(seen).toMatchObject([
       { g, dirty: true, barrier: true, checkpoint: null },
       {
@@ -410,12 +437,14 @@ describeStore("a waiting flushed() wakes the flusher", () => {
     commitRows(store, 1);
     const second = store.flushed();
     await Promise.all([first, second]);
+    await nextTurn();
     expect(seen.map((r) => [r.g, r.barrier, r.checkpoint !== null])).toEqual([
       [afterEarly, true, false],
       [afterEarly + 2, true, true],
     ]);
     commitRows(store, 1);
     await store.flushed();
+    await nextTurn();
     expect(seen.at(-1)?.checkpoint).not.toBeNull();
     // Once a periodic pass has no waiters, the next burst can get an early barrier.
     await new Promise<void>((resolve) => {
@@ -426,6 +455,7 @@ describeStore("a waiting flushed() wakes the flusher", () => {
     });
     commitRows(store, 1);
     await store.flushed();
+    await nextTurn();
     expect(seen.at(-1)).toMatchObject({ barrier: true, checkpoint: null });
   });
 });

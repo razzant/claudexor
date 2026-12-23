@@ -1,3 +1,4 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { createAccountEvidence } from "../account-evidence.js";
 import { InteractionRegistry } from "../interactions.js";
 import { LiveInputRegistry } from "../live-input.js";
@@ -157,6 +158,8 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
       await maintenance.stop();
       try {
         await store.flushed();
+        // That proof clears its obligations one turn later, and they hand files to the drain.
+        await nextTurn();
       } finally {
         try {
           await resources.drainCleanup();

@@ -1,4 +1,5 @@
 import { unlinkSync } from "node:fs";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { EngineStore } from "./store.js";
 
 /** `blob:<sha256>` or `upload:<uploadId>`: the file families the sweep/GC may unlink by "no owner". */
@@ -55,6 +56,8 @@ export class OwnerGenerations {
     for (;;) {
       const gWait = this.generations.get(key) ?? this.store.mark();
       await this.store.synced(gWait);
+      // The other waiters of that barrier, a model request among them, resume first.
+      await nextTurn();
       // One synchronous section: no await below this line.
       if ((this.generations.get(key) ?? gWait) > gWait) continue;
       if (request.owners()) {
