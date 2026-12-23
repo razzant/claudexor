@@ -3,7 +3,15 @@
  * The vendor frames are a synthetic reconstruction, not the historical recording
  * (whose normalized seq 20-23 are retained under harness-agy/src/test-support/normalized). */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -345,9 +353,9 @@ describe("AGY native permission at the actual consumer boundary", () => {
     expect(out.result.lifecycle).toBe("succeeded");
     const childHome = launched(0).home;
     expect(childHome).toBe(fixture.spawns[0]!.env?.["HOME"]);
-    expect(
-      ["a", "b"].map((id) => join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles", `agy-${id}`)),
-    ).toContain(childHome);
+    // The adapter resolves the locator: `os.tmpdir()` is a symlink on macOS.
+    const profilesDir = realpathSync(join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles"));
+    expect(["a", "b"].map((id) => join(profilesDir, `agy-${id}`))).toContain(childHome);
     const attempt = new ArtifactStore(out.result.runDir).readYaml<Record<string, unknown>>(
       join(out.result.runDir, "attempts", "a01", "attempt.yaml"),
     );

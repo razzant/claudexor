@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -37,6 +38,8 @@ type SpawnRequest = Parameters<NonNullable<Deps["spawn"]>>[0];
 const ownedTmp = join(process.env.CLAUDEXOR_CONFIG_DIR as string, "claude-model-test");
 const locator = join(ownedTmp, "profiles", "a");
 mkdirSync(locator, { recursive: true });
+/** The locator as the adapter resolves it: `os.tmpdir()` is a symlink on macOS. */
+const configDir = realpathSync(locator);
 
 const profile = CredentialProfile.parse({
   profile_id: "claude-a",
@@ -404,7 +407,7 @@ describe("createClaudeModelAdapter", () => {
     expect(existsSync(dirname(promptFile))).toBe(false);
     expect(readdirSync(h.scratchRoot)).toEqual(["cwd"]);
     // The vendor CLI keeps custody of the profile's own login.
-    expect(call.env.CLAUDE_CONFIG_DIR).toBe(locator);
+    expect(call.env.CLAUDE_CONFIG_DIR).toBe(configDir);
     expect(call.env.ANTHROPIC_API_KEY).toBeNull();
     expect(call.env.CLAUDE_CODE_OAUTH_TOKEN).toBeNull();
     expect(call.env.ANTHROPIC_BASE_URL).toBeNull();
@@ -416,8 +419,8 @@ describe("createClaudeModelAdapter", () => {
     // in its own environment, before the one launch.
     expect(h.order).toEqual(["auth", "auth", "dispatch", "spawn"]);
     expect(h.probeAuthStatus.mock.calls[1]![1]).toMatchObject({
-      configDir: locator,
-      env: { CLAUDE_CONFIG_DIR: locator, ANTHROPIC_API_KEY: null },
+      configDir,
+      env: { CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: null },
     });
   });
 
@@ -442,7 +445,7 @@ describe("createClaudeModelAdapter", () => {
         anthropic_model: null,
         CLAUDE_CODE_USE_BEDROCK: null,
         CLAUDE_CODE_OAUTH_REFRESH_TOKEN: null,
-        CLAUDE_CONFIG_DIR: locator,
+        CLAUDE_CONFIG_DIR: configDir,
       });
   });
 
