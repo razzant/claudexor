@@ -252,7 +252,7 @@ export async function executeModelOperation(
     if ("effortResolution" in result && params.captureEffortEvidence !== true)
       delete result.effortResolution;
     if ("routing" in result && params.captureRoutingEvidence !== true) delete result.routing;
-    const ref = deps.resources().publishModel(Buffer.from(JSON.stringify(result), "utf8"));
+    const ref = await deps.resources().publishModel(Buffer.from(JSON.stringify(result), "utf8"));
     const ready = now();
     evidence.response = {
       state: "ready",

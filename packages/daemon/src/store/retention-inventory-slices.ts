@@ -29,7 +29,8 @@ export {
 } from "./retention-inventory-commands.js";
 
 const RetainedTurn = ThreadTurn.omit({ prompt: true });
-const SLICE_BUDGET_MS = 50;
+/** One worker step for retention: a thread purge or an export waits behind at most this. */
+export const SLICE_BUDGET_MS = 50;
 const INTERACTION_PAGE_LIMIT = 250;
 const THREAD_PAGE_LIMIT = 100;
 const SESSION_PAGE_LIMIT = 250;

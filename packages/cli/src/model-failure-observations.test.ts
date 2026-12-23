@@ -190,7 +190,7 @@ async function setup(args: {
     account: ModelCallRequest["account"] = { mode: "auto" },
     extra: Partial<ModelCallRequest> = {},
   ) => {
-    const ref = sql.graph.resources.publishModel(
+    const ref = await sql.graph.resources.publishModel(
       Buffer.from(
         JSON.stringify(
           ModelCallRequest.parse({

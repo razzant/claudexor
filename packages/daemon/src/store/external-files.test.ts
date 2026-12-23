@@ -144,7 +144,7 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
     expect(readdirSync(dir)).toEqual(["abc"]);
   });
 
-  it("links a source into place once and reports an existing target", () => {
+  it("links a source into place once and reports an existing target", async () => {
     const parts = join(root, "uploads");
     const blobs = join(root, "blobs");
     const part = writeExternalFile(registry, {
@@ -153,17 +153,17 @@ describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
       bytes: Buffer.from("bytes"),
       purpose: "blob_body",
     });
-    const linked = linkExternalFile(registry, { source: part.path, dir: blobs, name: "sha" });
+    const linked = await linkExternalFile(registry, { source: part.path, dir: blobs, name: "sha" });
     expect(linked.written).toBe(true);
     expect(statSync(linked.path).nlink).toBe(2);
-    const again = linkExternalFile(registry, { source: part.path, dir: blobs, name: "sha" });
+    const again = await linkExternalFile(registry, { source: part.path, dir: blobs, name: "sha" });
     expect(again.written).toBe(false);
     expect(again.generation).toBe(linked.generation + 1);
     expect(registered[again.generation - 1]).toBe(blobs);
-    const g = unlinkExternalFile(registry, part.path);
+    const g = await unlinkExternalFile(registry, part.path);
     expect(existsSync(part.path)).toBe(false);
     expect(registered[g - 1]).toBe(parts);
-    expect(unlinkExternalFile(registry, part.path)).toBe(g + 1);
+    expect(await unlinkExternalFile(registry, part.path)).toBe(g + 1);
   });
 
   it("names the purpose, size and phase split of a write that enters the worst sections", () => {

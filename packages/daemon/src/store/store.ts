@@ -115,9 +115,12 @@ export class EngineStore {
       ...(options.flusherHooks ? { hooks: options.flusherHooks } : {}),
       ...(options.log ? { log: options.log } : {}),
       onError: (error) => void this.failure(error, "flusher worker"),
-      onSynced: (generation, report) => {
-        for (const listener of this.syncedListeners) listener(generation, report);
-      },
+      // The proof's waiters go first: a model request waits for this very pass, and
+      // what the listeners do with it (row clearing, file collection) can wait a turn.
+      onSynced: (generation, report) =>
+        void setImmediate(() => {
+          for (const listener of this.syncedListeners) listener(generation, report);
+        }),
     });
   }
 
@@ -300,7 +303,8 @@ export class EngineStore {
     return this.flusher.facts().acknowledged_generation;
   }
 
-  /** Observe `synced(G)` (obligations clear themselves through this). */
+  /** Observe `synced(G)` one turn after its waiters resumed (obligations clear themselves
+   * through this). */
   onSynced(listener: SyncedListener): () => void {
     this.syncedListeners.add(listener);
     return () => void this.syncedListeners.delete(listener);

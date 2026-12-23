@@ -478,7 +478,7 @@ describe("SQL reserved deferred message", () => {
       "upload",
     );
     await f.resources.write(upload.uploadId, chunks("test"));
-    const resource = f.resources.finalize(upload.uploadId, undefined, "finalize");
+    const resource = await f.resources.finalize(upload.uploadId, undefined, "finalize");
     const edit = {
       action: "replace" as const,
       draftId: draft.draftId,
@@ -490,7 +490,7 @@ describe("SQL reserved deferred message", () => {
     expect(f.drafts.get(draft.draftId)?.attachments).toEqual(edit.attachments);
     f.drafts.mutate({ ...edit, expectedRevision: 2, attachments: [] }, "remove");
     expect(f.drafts.get(draft.draftId)?.attachments).toEqual([]);
-    const model = f.resources.publishModel(Buffer.from("{}"));
+    const model = await f.resources.publishModel(Buffer.from("{}"));
     expect(() =>
       f.drafts.mutate(
         { ...edit, expectedRevision: 3, attachments: [{ resourceId: model.resourceId }] },

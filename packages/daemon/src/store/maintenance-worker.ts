@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { isMainThread, parentPort, workerData, type MessagePort } from "node:worker_threads";
+import { readRunFilesPage } from "@claudexor/workspace";
 import { BLOB_OWNER_PREDICATE } from "./blob-files.js";
 import { mapStoreError, sqlitePrimaryCode, StoreCorruptError } from "./errors.js";
 import { STORE_WORKER_DATA_KEY } from "./flusher-protocol.js";
@@ -13,6 +14,7 @@ import { readThreadClosure, type ThreadClosure } from "./thread-closure.js";
 import {
   createRetentionInventoryMemo,
   runRetentionInventorySlice,
+  SLICE_BUDGET_MS,
 } from "./retention-inventory-slices.js";
 import type {
   ExportReport,
@@ -197,6 +199,13 @@ export async function runMaintenanceWorker(
             id: request.id,
             ok: true,
             result: runRetentionInventorySlice({ prepare }, request.input, inventoryMemo),
+          };
+          break;
+        case "run_files_step":
+          response = {
+            id: request.id,
+            ok: true,
+            result: readRunFilesPage(request.read, request.runs, SLICE_BUDGET_MS),
           };
           break;
       }

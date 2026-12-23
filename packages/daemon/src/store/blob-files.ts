@@ -156,16 +156,17 @@ export class BlobFiles {
     return join(this.dir, sha256);
   }
 
-  /** Finalize publication (SYNTHESIS_R5 §6.4): hard-link the part into the blob store (EEXIST = present). */
-  publishLink(
+  /** Finalize publication (SYNTHESIS_R5 §6.4): hard-link the part into the blob store on the
+   * libuv pool (EEXIST = present). The caller's committed rows own the digest meanwhile. */
+  async publishLink(
     sourcePath: string,
     sha256: string,
-  ): { path: string; generation: number; linked: boolean } {
+  ): Promise<{ path: string; generation: number; linked: boolean }> {
     const path = this.filePath(sha256);
     // Restart may find the published blob after its redundant part was removed.
     if (existsSync(path))
       return { path, generation: this.store.registerExternal(this.dir), linked: false };
-    const receipt = linkExternalFile(this.store, {
+    const receipt = await linkExternalFile(this.store, {
       source: sourcePath,
       dir: this.dir,
       name: path.slice(this.dir.length + 1),

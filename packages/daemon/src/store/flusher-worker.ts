@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, fsyncSync, openSync, statSync } from "node:fs";
 import { isMainThread, parentPort, workerData, type MessagePort } from "node:worker_threads";
 import { fsyncDirectory } from "@claudexor/util";
-import { applyPragmas, FLUSHER_CONNECTION_PRAGMAS } from "./pragmas.js";
+import { applyPragmas, FLUSHER_CHECKPOINT_FRAMES, FLUSHER_CONNECTION_PRAGMAS } from "./pragmas.js";
 import { loadEngineRuntime } from "./runtime.js";
 import {
   FLUSH_INTERVAL_MS,
@@ -20,16 +20,21 @@ import {
  *   2. one F_FULLFSYNC per directory touched by a covered registration;
  *   3. `PRAGMA data_version` → dirty := anything committed since the last
  *      PROVEN barrier (the first pass of a worker life is always dirty);
- *   4. `PRAGMA wal_checkpoint(PASSIVE)` — space reclamation only; its result
- *      is reported as a fact and NEVER decides whether to sync. Only a periodic
- *      pass attempts the checkpoint. The pass following a wake runs on the timer.
+ *   4. a periodic pass reads the log's length (`wal_checkpoint(NOOP)`). It is
+ *      reported as a fact and NEVER decides whether to sync. The pass following
+ *      a wake runs on the timer.
  *   5. if dirty: the explicit `fsyncSync(walFd)` — the barrier: it fixes the
  *      WAL frames and, as a device-wide barrier on macOS, the O_DSYNC file
  *      data already handed to the drive. Database pages become durable
  *      through the ff-checkpoint (`checkpoint_fullfsync=1` on every
  *      checkpointing connection) before the WAL is reused, not through this
  *      fsync (R5_AMENDMENTS B5);
- *   6. `synced(g_target)` with the pass facts.
+ *   6. `synced(g_target)` with the pass facts;
+ *   7. `wal_checkpoint(PASSIVE)` — space reclamation only, once the log holds
+ *      `FLUSHER_CHECKPOINT_FRAMES`. Every checkpoint that empties the log makes the
+ *      writer's next COMMIT restart it and sync its new header on the request
+ *      thread, so checkpointing a short log costs that thread and frees nothing.
+ *      It comes after `synced`: no waiter of this pass waits for page copies.
  * The worker never writes a row and never waits for a lock. `node:sqlite` is
  * imported lazily so the daemon package loads on a Node without it and the
  * typed `engine_runtime_unsupported` stays reachable.
@@ -42,6 +47,7 @@ export async function runFlusherWorker(port: MessagePort, data: FlusherWorkerDat
   const db = new sqlite.DatabaseSync(data.dbPath, { timeout: 0 });
   applyPragmas(db, FLUSHER_CONNECTION_PRAGMAS);
   const dataVersion = db.prepare("PRAGMA data_version");
+  const logLength = db.prepare("PRAGMA wal_checkpoint(NOOP)");
   const passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
   const counters: FlusherCounters = {
     passes: 0,
@@ -66,6 +72,15 @@ export async function runFlusherWorker(port: MessagePort, data: FlusherWorkerDat
     if (walFd === null) return;
     closeSync(walFd);
     walFd = null;
+  };
+
+  const checkpointRow = (statement: typeof passive) => {
+    const row = statement.get() as Record<"busy" | "log" | "checkpointed", number | bigint>;
+    return {
+      busy: Number(row.busy),
+      log: Number(row.log),
+      checkpointed: Number(row.checkpointed),
+    };
   };
 
   /** `r+` on the WAL file, never written through; reopened when the inode moved. */
@@ -103,16 +118,7 @@ export async function runFlusherWorker(port: MessagePort, data: FlusherWorkerDat
     counters.dirSyncs += dirsSynced.length;
     const observed = Number((dataVersion.get() as { data_version: number | bigint }).data_version);
     const dirty = lastProvenDataVersion === null || observed !== lastProvenDataVersion;
-    const checkpointRow = (reclaim ? passive.get() : undefined) as
-      { busy: number | bigint; log: number | bigint; checkpointed: number | bigint } | undefined;
-    const checkpoint = checkpointRow
-      ? {
-          busy: Number(checkpointRow.busy),
-          log: Number(checkpointRow.log),
-          checkpointed: Number(checkpointRow.checkpointed),
-        }
-      : null;
-    if (checkpoint?.busy) counters.busyPassive += 1;
+    const checkpoint = reclaim ? checkpointRow(logLength) : null;
     if (hooks.passDelayMs) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, hooks.passDelayMs);
     }
@@ -145,6 +151,11 @@ export async function runFlusherWorker(port: MessagePort, data: FlusherWorkerDat
         at: Date.now(),
       },
     });
+    const due =
+      checkpoint !== null &&
+      checkpoint.log >= FLUSHER_CHECKPOINT_FRAMES &&
+      checkpoint.checkpointed < checkpoint.log;
+    if (due && checkpointRow(passive).busy) counters.busyPassive += 1;
   };
 
   const stop = (): void => {

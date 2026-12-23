@@ -23,6 +23,17 @@ vi.mock("node:fs", async (importOriginal) => {
     },
   };
 });
+// Publication verifies on the pool; the first finalize after a restart and a result read do not.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    readFile: (...args: Parameters<typeof actual.readFile>) => {
+      reads.paths.push(String(args[0]));
+      return actual.readFile(...args);
+    },
+  };
+});
 
 const roots: string[] = [];
 const fixtures: ResourceFixture[] = [];
@@ -62,17 +73,17 @@ describe("finalize uses the write-time digest", () => {
     const initial = f.resources.create({ ...uploadRequest, sizeBytes: body.length }, "hot");
     await f.resources.write(initial.uploadId, chunks(body));
     reads.paths.length = 0;
-    expect(() =>
+    await expect(
       f.resources.finalize(initial.uploadId, `sha256:${"ab".repeat(32)}`, "bad-sha"),
-    ).toThrow(expect.objectContaining({ code: "digest_mismatch" }));
+    ).rejects.toThrow(expect.objectContaining({ code: "digest_mismatch" }));
     expect(partReads(f.store.paths.uploads)).toEqual([]);
     expect([...heldDigests(f).keys()]).toEqual([initial.uploadId]);
     reads.paths.length = 0;
-    const receipt = f.resources.finalize(initial.uploadId, undefined, "hot-final");
+    const receipt = await f.resources.finalize(initial.uploadId, undefined, "hot-final");
     expect(partReads(f.store.paths.uploads)).toEqual([]);
     expect(heldDigests(f).size).toBe(0);
     expect(f.resources.readModel(payloadRef(receipt))).toEqual(body);
-    const result = f.resources.publishModel(Buffer.from('{"answer":1}'));
+    const result = await f.resources.publishModel(Buffer.from('{"answer":1}'));
     expect(f.resources.readModel(result).toString()).toBe('{"answer":1}');
     expect(heldDigests(f).size).toBe(0);
   });
@@ -90,17 +101,17 @@ describe("finalize uses the write-time digest", () => {
       lifetime: "managed",
     };
     const content = { sizeBytes: body.length, sha256 };
-    const begun = f.resources.importUpload({ ...request, content }, "import");
+    const begun = await f.resources.importUpload({ ...request, content }, "import");
     await f.resources.write(begun.uploadId, chunks(body));
     expect([...heldDigests(f).keys()]).toEqual([begun.uploadId]);
     reads.paths.length = 0;
-    const ready = f.resources.importUpload(request, "import");
+    const ready = await f.resources.importUpload(request, "import");
     expect(ready).toMatchObject({ state: "ready", resource: { lifetime: "managed", sha256 } });
     expect(partReads(f.store.paths.uploads)).toEqual([]);
     expect(heldDigests(f).size).toBe(0);
     const release = { expectedStoreId: f.store.storeId, sha256 };
     expect(f.resources.releaseResource(ready.resource!.resourceId, release).state).toBe("released");
-    expect(f.resources.importUpload(request, "import").state).toBe("released");
+    expect((await f.resources.importUpload(request, "import")).state).toBe("released");
     expect(partReads(f.store.paths.uploads)).toEqual([]);
     expect(reads.paths).not.toContain(f.blobs.filePath(sha256.slice(7)));
   });
@@ -115,10 +126,12 @@ describe("finalize uses the write-time digest", () => {
     const link = vi.spyOn(first.blobs, "publishLink").mockImplementation(() => {
       throw Object.assign(new Error("injected link EIO"), { code: "EIO" });
     });
-    expect(() => first.resources.finalize(initial.uploadId, undefined, "replay")).toThrow(/EIO/);
+    await expect(first.resources.finalize(initial.uploadId, undefined, "replay")).rejects.toThrow(
+      /EIO/,
+    );
     link.mockRestore();
     reads.paths.length = 0;
-    const replayed = first.resources.finalize(initial.uploadId, undefined, "replay");
+    const replayed = await first.resources.finalize(initial.uploadId, undefined, "replay");
     expect(partReads(first.store.paths.uploads)).toContain(
       join(first.store.paths.uploads, `${initial.uploadId}.part`),
     );
@@ -127,7 +140,7 @@ describe("finalize uses the write-time digest", () => {
     const duplicate = first.resources.create(request, "dedup");
     await first.resources.write(duplicate.uploadId, chunks(body));
     reads.paths.length = 0;
-    const again = first.resources.finalize(duplicate.uploadId, undefined, "dedup");
+    const again = await first.resources.finalize(duplicate.uploadId, undefined, "dedup");
     expect(again.deduplicated).toBe(true);
     expect(reads.paths).toContain(first.blobs.filePath(again.sha256.slice(7)));
 
@@ -136,9 +149,9 @@ describe("finalize uses the write-time digest", () => {
     vi.spyOn(first.blobs, "publishLink").mockImplementation(() => {
       throw Object.assign(new Error("injected link EIO"), { code: "EIO" });
     });
-    expect(() => first.resources.finalize(interrupted.uploadId, undefined, "recover")).toThrow(
-      /EIO/,
-    );
+    await expect(
+      first.resources.finalize(interrupted.uploadId, undefined, "recover"),
+    ).rejects.toThrow(/EIO/);
     const pending = readUploadRow(first.store, interrupted.uploadId)!.finalization!.result;
     const cold = first.resources.create(uploadRequest, "cold");
     await first.resources.write(cold.uploadId, chunks("test"));
@@ -156,7 +169,7 @@ describe("finalize uses the write-time digest", () => {
 
     // This upload had no publication to recover. Its first finalize needs the part.
     reads.paths.length = 0;
-    const receipt = second.resources.finalize(cold.uploadId, undefined, "cold");
+    const receipt = await second.resources.finalize(cold.uploadId, undefined, "cold");
     expect(partReads(second.store.paths.uploads)).toContain(
       join(second.store.paths.uploads, `${cold.uploadId}.part`),
     );

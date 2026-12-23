@@ -312,9 +312,9 @@ describe("daemon log writer and rare history (#688, #707)", () => {
       arrayBuffers: 0,
     });
     const sample = { operation: "daemon.log_line", durationMs: 4_321 } as const;
-    const inside = { ...sample, at: "2026-08-13T12:34:55.000Z" };
-    const earlier = { ...sample, durationMs: 6_000, at: "2026-08-13T12:34:40.000Z" };
-    vi.spyOn(processTiming, "worstSync").mockReturnValue([earlier, inside]);
+    const longest = [{ ...sample, at: "2026-08-13T12:34:55.000Z" }];
+    const work = { "retention.inventory": { count: 9, totalMs: 5_000, maxMs: 4_321 } };
+    vi.spyOn(processTiming, "windowSections").mockReturnValue({ longest, work });
     const message = loopStallMessage(
       {
         windowMs: 12_000,
@@ -339,6 +339,7 @@ describe("daemon log writer and rare history (#688, #707)", () => {
       memory: { rssBytes: 456_789, heapUsedBytes: 123_456 },
     });
     expect(facts.utilization).toBeNull();
-    expect(facts.worstSyncInWindow).toEqual([inside]);
+    expect(facts.worstSyncInWindow).toEqual(longest);
+    expect(facts.work).toEqual(work);
   });
 });

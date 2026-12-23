@@ -2,8 +2,12 @@ import { existsSync } from "node:fs";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import type { ControlGcReceipt, GcRunDeletion } from "@claudexor/schema";
-import { prunePatchObjects, redactSecrets } from "@claudexor/util";
-import { pruneProjectObjectStore, type PreparationQuietRead } from "@claudexor/workspace";
+import { measureSection, prunePatchObjects, redactSecrets } from "@claudexor/util";
+import {
+  pruneProjectObjectStore,
+  type PreparationQuietRead,
+  type RunFilesReader,
+} from "@claudexor/workspace";
 import { hasDueRunAnchors, pruneRunAnchors, survivingAnchorIds } from "./retention-anchors.js";
 import { pruneEmptyRuntimeDirectories } from "./retention-directories.js";
 import type { RetentionProject } from "./retention.js";
@@ -22,6 +26,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
   anchorsHeld: boolean;
   maxColdGitStoreSweepsPerPass?: number;
   preparationQuiet?: PreparationQuietRead;
+  readRunFiles?: RunFilesReader;
   signal?: AbortSignal;
   deferredRuntimes?: () => ReadonlySet<string>;
   heldRuntimes?: () => ReadonlySet<string>;
@@ -58,6 +63,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
             ),
           ),
           input.signal,
+          input.readRunFiles,
         );
       }
     } catch (error) {
@@ -152,9 +158,11 @@ export async function sweepProjectRuntimeArtifacts(input: {
         ).freedBytes;
       }
       if (!input.dryRun && input.proofCurrent()) {
-        pruneEmptyRuntimeDirectories(runtime, Date.parse(input.startedAt), (path, error) =>
-          input.errors.push(
-            `runtime cleanup ${path}: ${error instanceof Error ? error.message : String(error)}`,
+        measureSection("retention.inventory", () =>
+          pruneEmptyRuntimeDirectories(runtime, Date.parse(input.startedAt), (path, error) =>
+            input.errors.push(
+              `runtime cleanup ${path}: ${error instanceof Error ? error.message : String(error)}`,
+            ),
           ),
         );
       }

@@ -630,7 +630,9 @@ Tests and local smokes must never touch real user state:
   compares isolated source bundles with model-shaped writes and real run-detail
   reads; it preserves raw status windows and stops only its own daemon PIDs.
   Base and candidate must share the installed lockfile. See the
-  [2026-10-20 comparison](benchmarks/daemon-sync-20261020.md).
+  [2026-10-20 comparison](benchmarks/daemon-sync-20261020.md). It commits 200 times a
+  second; the [2026-12-23 comparison](benchmarks/store-log-20261223.md) holds a small
+  trial for the 5 to 12 a second of a busy install.
   `node scripts/benchmark-files-artifacts.mjs <base-build> <candidate-build>`
   compares artifact lookups on synthetic directory results. See the
   [2026-12-08 comparison](benchmarks/files-artifacts-20261208.md).

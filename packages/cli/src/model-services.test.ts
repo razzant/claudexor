@@ -324,7 +324,7 @@ async function fixture(
     captureRoutingEvidence = true,
     typedRefusals?: boolean,
   ) => {
-    const ref = resources().publishModel(
+    const ref = await resources().publishModel(
       Buffer.from(
         JSON.stringify(
           ModelCallRequest.parse({
@@ -645,7 +645,7 @@ describe("production model service composition", () => {
       messages: [{ role: "user", content: "test" }],
       options: { reasoningEffort: "ultra" },
     });
-    const ref = f.resources().publishModel(Buffer.from(JSON.stringify(request)));
+    const ref = await f.resources().publishModel(Buffer.from(JSON.stringify(request)));
     const started = await f.services.routes.createModelOperation(
       ref,
       randomUUID(),
@@ -4415,7 +4415,7 @@ describe("account/model capability routing", () => {
         messages: [{ role: "user", content: "hello" }],
         ...(retryOfOperationId ? { retryOfOperationId } : {}),
       });
-      const request = f.resources().publishModel(Buffer.from(JSON.stringify(input)));
+      const request = await f.resources().publishModel(Buffer.from(JSON.stringify(input)));
       const response = await fetch(`${endpoint}/model-operations?captureRoutingEvidence=true`, {
         method: "POST",
         headers: { ...headers, "Idempotency-Key": randomUUID() },

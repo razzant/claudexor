@@ -122,9 +122,9 @@ export interface ResourceStorePort {
     uploadId: string,
     expectedSha256: string | undefined,
     idempotencyKey: string,
-  ): ControlResource;
+  ): Promise<ControlResource>;
   /** Keyed import: begin, read or replay, publishing verified bytes under the same key. */
-  importUpload(raw: unknown, idempotencyKey: string): ControlUploadImport;
+  importUpload(raw: unknown, idempotencyKey: string): Promise<ControlUploadImport>;
   /** Release a managed ordinary ID: no new reference afterwards; accepted holders keep bytes. */
   releaseResource(resourceId: string, raw: unknown): ControlResourceRelease;
   /** `heldBy`: an accepted owner reading its own refs (a released ID it holds still resolves). */
@@ -132,7 +132,7 @@ export interface ResourceStorePort {
   readModel(raw: ModelPayloadRef): Buffer;
   /** Off the request thread. Result GET stays on `readModel` so ACK cannot race it. */
   readModelAsync(raw: ModelPayloadRef): Promise<Buffer>;
-  publishModel(bytes: Uint8Array): ModelPayloadRef;
+  publishModel(bytes: Uint8Array): Promise<ModelPayloadRef>;
   releaseModel(raw: ModelPayloadRef): void;
   expireModel(raw: ModelPayloadRef, expiredAt: string): void;
   listModelResources(): Array<

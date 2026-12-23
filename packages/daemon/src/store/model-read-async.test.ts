@@ -53,7 +53,7 @@ describe("model request bytes leave the request thread", () => {
   it("answers while readModelAsync is still in the pool, and still checks the bytes", async () => {
     const f = await open();
     const body = Buffer.from('{"source":"codex","model":"m","messages":[]}');
-    const ref = f.resources.publishModel(body);
+    const ref = await f.resources.publishModel(body);
     hold.path = f.blobs.filePath(ref.sha256.slice(7));
     let settled = false;
     const entered = new Promise<void>((resolve) => {
@@ -99,7 +99,7 @@ describe("model request bytes leave the request thread", () => {
       account: { mode: "pin", profileId: "fixture" },
       messages: [{ role: "system", content: "own conversation" }],
     };
-    const ref = f.resources.publishModel(Buffer.from(JSON.stringify(body)));
+    const ref = await f.resources.publishModel(Buffer.from(JSON.stringify(body)));
     const asyncRead = vi.spyOn(f.resources, "readModelAsync");
     expect(readModelPayload(f.resources, ref, ModelCallRequest, "ModelCallRequest")).toEqual({
       ...body,

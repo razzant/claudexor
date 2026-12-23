@@ -4501,8 +4501,11 @@ null) with p50/p99/max delay (`monitorEventLoopDelay`, 10 ms sampling, idle
 p50 near 10 ms), `eventLoopUtilization` busy share and GC pauses (count, total,
 longest). A late timer extends the ten-second `windowMs`. A blocked timer leaves
 it stale. Maximum delay or late close ≥1 s records `loop_stall` with current
-RSS and heap used in bytes. `worstSyncInWindow` filters the lifetime top 32 by
-end time. Timing alone cannot identify the cause.
+RSS and heap used in bytes. `worstSyncInWindow` names the three longest labeled
+sections of that same window (the lifetime top 32 of `worstSync` stops taking
+one-second sections after the first bad hour) and `work` the time of its eight
+largest classes of work. The two overlap and neither is complete, so the rest of the
+busy share is not a measured remainder. Timing alone cannot identify a cause.
 
 The root owner writes JSON stages and `[time] message` lines to `claudexord.log`
 (16 KiB per record, 256 KiB per generation). Opens check parent privacy, owner,
@@ -4551,7 +4554,8 @@ lands and its persistence and live-reader callbacks run. `store.commit` measures
 measures catalog parsing, `process.launch` measures child launch and identity
 capture (plus parsing the output of a Codex login probe), and `retention.inventory`,
 `retention.candidate`, and `prune.terminal` measure main-thread retention
-reconciliation, candidate checks, and command pruning. Each section subtracts
+reconciliation (with the lane and empty-directory sweeps, anchor objects and the
+recheck before a native session file goes), candidate checks, and command pruning. Each section subtracts
 the time spent in nested sections. Work resuming after an `await` counts only
 when another measured section starts. Work outside the sections is unattributed.
 The counters live in memory.
@@ -6333,8 +6337,10 @@ read-modify-write of `harness-metrics.json`), `file.write_text` (a remaining
 synchronous text or JSON write, which creates its directory only when the write
 proves it missing), `file.capture_write` (a chunk of a Git child's output streamed
 to its capture file: the capture projection is synchronous and the child's output
-has no other backpressure) and `daemon.log_line` (a daemon log line through the
-bounded writer, which rotates with synchronous calls).
+has no other backpressure), `daemon.log_line` (a daemon log line through the
+bounded writer, which rotates with synchronous calls) and, for the parts of a
+retention pass whose check and removal are one step (lanes, empty directories, anchor
+objects, the final recheck of a run), `retention.inventory` and `retention.candidate`.
 
 **Not covered yet.** These synchronous sites run on paths whose count grows with
 work and are not converted or labeled: resolving and inspecting each spawned
@@ -6349,7 +6355,9 @@ start; the removal of an in-place envelope's artifact directory on dispose
 whose totals change each time (labeled `file.write_text`); the run's directory
 stubs (`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty
 files (`createReviewerArtifactContext`, its writes labeled `file.write_text`);
-and retention of a capture-refused source (`preserveCaptureSource`). Also, on
+retention of a capture-refused source (`preserveCaptureSource`); the unlink of a
+content-named blob, which stays in its owner check's section; and the first finalize of
+an upload after a restart, which reads the whole part to hash it. Also, on
 any harness, `threadReversalCorrections` reads each briefed turn's whole event
 log even when `answer.md` supplies the text. Claude's writer proof separately
 reads the run's journals, continuation sources and prior thread turns. Repeated
@@ -6636,8 +6644,23 @@ checking `tombstone.yaml` before reusing non-empty ancestor links and hydrating
 parsed params back to main-thread refreshes). Deletion-capped passes (`onBatchTruncated`
 or native-home `budgetExhausted`) schedule a 1-second continuation, while held,
 invalidated, deferred, or native-vetoed passes wait for the hourly revisit.
+The files of kept runs are read on that worker too (`run_files_step`, pages of at most
+256 runs and one 50 ms budget, so a thread purge or an export waits for one page). One
+reader in `@claudexor/workspace` (`run-files.ts`) answers three questions about a run,
+with rows and never with a verdict: its identity, age and deletion evidence; the anchor
+objects it names; the vendor sessions it can continue and the runs it continued from.
+The main thread holds the truth (live records, references, holds): it names the runs
+whose records do not already keep them, so an active, referenced or young run costs no
+evidence read, and it decides over the returned rows. A stale row can only nominate or
+spare. The budget is checked between runs, so a page holds at least one. A failed page
+of the run walk ends that walk: what was not read stays, and the receipt is truncated
+with the cause. A failed anchor or native page holds every anchor or native file of the
+pass and leaves the rest of it running. The next pass reads again, on a fresh worker if
+the old one died. Without a worker
+(an embedder, a test) the same reader runs inline, one run per turn.
 After its async byte walk and retirement preparation, each run deletion rereads
-changed SQL owners and mutable filesystem protections. Combined run/native retention shares one SQL inventory and observer; standalone
+changed SQL owners and mutable filesystem protections, the run's own files included, on
+the main thread in the turn of its commit. Combined run/native retention shares one SQL inventory and observer; standalone
 native retention owns and closes its own. Quota/event
 writes and unrelated metadata do not restart it. References accumulate during a pass
 and lifecycle records refresh before the synchronous last proof and expiration marker.
@@ -6648,8 +6671,7 @@ during the pass keeps the namespaces of every old, intermediate and new root for
 keep-last and ownership are unknown) while other namespaces progress. A partition entering pending recovery holds the whole pass with its named cause. An unreadable
 owner, a generation the pass excluded that becomes a retained owner (its rows were never
 inventoried), a registry status change, or a burst exceeding one final synchronous read
-page keeps every remaining candidate and schedules a fresh pass. An existing tombstone is
-skipped before any proof refresh, and no await separates a candidate's final proof from
+page keeps every remaining candidate and schedules a fresh pass. No await separates a candidate's final proof from
 its expiration marker. A project's Git object store that ends a pass strictly empty (no
 root record, pending lease, object or recent entry) is retired under its prune lock; an
 import that raced it recreates the store. The pass releases its observer even after failure. Stop, restart and storage recovery cancel all admitted retention passes, including queued manual requests. Inventory checks cancellation between rows/projects and deletion between candidates/native files; the receipt is truncated and the next pass resumes unfinished work. Upload-binding cleanup, which runs after the pass, checks it between its steps: a scan cut short keeps what it deleted, makes the pass truncated instead of completed (so its stored summary carries the preceding holds like any truncated pass), and the next scan starts again from the first key. A published expiration marker retains its recovery intent until cleanup completes. Patch-cache
@@ -7335,7 +7357,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   whose sequence moved while it was staged) has no owner and is not collected
   until the orphan sweep of the next start reclaims it; this costs disk space
   only.
-  An upload part is that same write-through file, written incrementally on the
+  An upload is a row until its transfer begins: the POST creates no file. The part is
+  that same write-through file, created by the PUT's own open (the directory entry is
+  registered before the commit that receipts the bytes) and written incrementally on the
   libuv pool under the process's pool write gate
   ([Main thread and disk waits](#main-thread-and-disk-waits)), which concurrent
   uploads share with the engine's other pool writes. The bytes of each network
@@ -7359,9 +7383,27 @@ kept only for cold import and an independent frozen copy kept for tests.
   this process just wrote uses that digest and does not read the part again.
   Finalize drops the in-memory copy as soon as its first commit records the
   publication; a rejected `expectedSha256` keeps it for the next attempt. Dedup,
-  replay and recovery still read and check the bytes. A restart drops the
-  digest, so publication reads the part as before, and an unfinished PUT reopens
+  an unfinished publication's replay and its recovery still check the bytes: they are read
+  on the pool and hashed on the request thread. A settled one answers its saved receipt. A restart drops the
+  digest, so publication reads and hashes the part on the request thread as before, and an unfinished PUT reopens
   at byte zero.
+  Finalize runs in two commits around its file work (for a fresh transfer, one hard
+  link): the first commits the binding,
+  the `publishing` resource and the pending obligation, the hard link then runs on the
+  pool, and the second commits `ready` with the materialized obligation. The first commit
+  owns the digest, so no collection can take the name while the link waits. The row is
+  read again after the wait: a resource released meanwhile completes its custody without
+  coming back, and its bytes are collected. A link that finds the name taken checks the
+  bytes it would serve, unless it had just checked that very file. `deduplicated` is read
+  before the first commit, so two equal bodies published at once can both answer false. A replay during the wait joins it (one flight per upload), so no
+  caller is answered with a result that is only reserved. The daemon's own model result
+  takes the same path, but its bytes are written before any row names them, and one
+  commit then records the finished upload: a crash in between leaves a file for the
+  orphan sweep and no row. None of these writes falls back to the request thread.
+  Once the publication's barrier cleared its obligation, the part is removed on the pool
+  too: an upload id is never used again. A content name can gain an owner at any moment,
+  and that owner trusts the file it finds, so the blob collection keeps its owner check
+  and its unlink in one synchronous section.
 - Schema version 2 adds the INV-135 `account_last_service` table to the
   version-1 DDL in place; no other row changes. Opening the store applies it
   automatically, before startup advances the root-authority floor, and the
@@ -7463,13 +7505,17 @@ kept only for cold import and an independent frozen copy kept for tests.
   checkpoints — sets `checkpoint_fullfsync`, so the checkpoint that completes a backfill
   syncs WAL → database → reuse in order and database pages become durable
   there, not through the WAL fsync;
-  the writer's `wal_autocheckpoint` of 4000 pages (about 16 MiB) is the
-  trigger threshold of that checkpoint, not a physical bound: under a pinned
+  the flusher checkpoints once the log holds 4,000 frames (about 16 MiB), and
+  the writer's `wal_autocheckpoint` of 16,000 pages (about 64 MiB) is the
+  backstop for a late or dead flusher. Both are
+  trigger thresholds, not physical bounds: under a pinned
   reader (a maintenance integrity check or export, a long statement) or a
   large transaction the WAL keeps growing and resets once the reader
-  releases, after which `journal_size_limit` truncates the file; the first
-  such checkpoint after a long pinned read copies the accumulated backlog in
-  one longer stop on the request thread. The writer's automatic checkpoint
+  releases, after which `journal_size_limit` truncates the file; the backlog of a
+  long pinned read is copied by whichever connection checkpoints first, and when that
+  is the writer, in one longer stop on the request thread. Closing the store copies what
+  the flusher left (up to its threshold in ordinary work) on that thread too, and deletes
+  the log file, so every start grows it again. The writer's automatic checkpoint
   runs inside a COMMIT call once the WAL reaches the threshold, and a COMMIT
   that restarts the WAL syncs the new WAL header, so `synchronous=NORMAL`
   removes the per-commit WAL sync, not every native sync on the request thread.
@@ -7487,8 +7533,11 @@ kept only for cold import and an independent frozen copy kept for tests.
   deadline. If the early pass is still running then, the worker finishes it
   before serving followers. Periodic passes that serve waiters keep subsequent
   waiters on the timer. A periodic pass with no waiters permits another early
-  pass in the following slot. Every periodic pass attempts a PASSIVE checkpoint
-  for space. A pass whose data version matches the last proven barrier skips the
+  pass in the following slot. Every periodic pass reads the log's length
+  (`wal_checkpoint(NOOP)`) and, after it has answered its waiters (one that arrives
+  during the copy waits for it), runs a PASSIVE
+  checkpoint when the log reached the flusher's threshold: emptying a short log
+  frees nothing and makes the writer's next COMMIT sync a new WAL header. A pass whose data version matches the last proven barrier skips the
   explicit WAL fsync.
   Pass cost, worker delays and pinned readers affect when space is reclaimed.
 - Obligations (`effect_obligation`) are rows created in the same transaction
@@ -7496,7 +7545,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   publication, archive/purge/quarantine steps). The row stays `pending` until
   the owner has performed every effect and materializes it, recording the
   generation of the last registration in `materialized_g`; only a barrier
-  covering that generation deletes it. Startup replays every open row through
+  covering that generation deletes it, one turn after that barrier's waiters
+  resumed: a model request waiting to be sent never waits for row clearing or file
+  collection. Startup replays every open row through
   an idempotent per-kind handler, so their count is unfinished work, never
   history.
 - Blob files are collected through that same rule: only after the barrier of
@@ -7507,14 +7558,15 @@ kept only for cold import and an independent frozen copy kept for tests.
   cache ceiling (`cache_size = -65536`). The maintenance worker — its own
   read-only connection, never the flusher's thread — runs the integrity check
   after admission and on request, exports a consistent snapshot copy, serves
-  thread-closure snapshots and bounded `retention_inventory_step` retention
-  inventory slices, and
+  thread-closure snapshots, bounded `retention_inventory_step` retention
+  inventory slices and bounded `run_files_step` pages of kept runs' files, and
   enumerates orphan candidates (blob files, temp files and upload parts older
   than the process start that no row in its snapshot owns); every removal is
   decided on the request thread by one rule: the main thread records the
   generation of every committed change to a file's owner rows, the unlink
   waits for the barrier covering the latest one and, in a single synchronous
-  section, retries if the owner moved, keeps if an owner exists, else unlinks.
+  section, retries if the owner moved, keeps if an owner exists, else unlinks (an
+  upload part, whose name nobody can take again, on the pool).
   `EngineStore` owns this generation map; blob helpers, obligation completion
   and maintenance share it automatically, including when constructed separately.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop

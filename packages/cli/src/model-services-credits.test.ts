@@ -297,7 +297,7 @@ async function fixture() {
       account,
       messages: [{ role: "user", content: "fixture" }],
     });
-    const ref = graph.resources.publishModel(Buffer.from(JSON.stringify(body)));
+    const ref = await graph.resources.publishModel(Buffer.from(JSON.stringify(body)));
     const created = await services.routes.createModelOperation(
       ref,
       key,

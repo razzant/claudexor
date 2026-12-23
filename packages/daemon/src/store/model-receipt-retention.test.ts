@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { beforeEach, describe, expect, it } from "vitest";
 import { SqlCommandPruner } from "./command-prune.js";
 import { SqlEventLedger } from "./event-store.js";
@@ -306,7 +307,11 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
     // 1. Caller prompt upload (creates 2 idempotency rows + 1 upload + 1 resource).
     const created = graph.resources.create(uploadRequest, "caller-create");
     await graph.resources.write(created.uploadId, chunks("test"));
-    const promptRes = graph.resources.finalize(created.uploadId, undefined, "caller-finalize");
+    const promptRes = await graph.resources.finalize(
+      created.uploadId,
+      undefined,
+      "caller-finalize",
+    );
 
     const uploadKeys = () =>
       store
@@ -318,7 +323,7 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
       ["create", "finalize"].map((operation) => ({ pid: 0, operation, target_id }));
     expect(uploadKeys()).toEqual(pair(created.uploadId));
     // 2. Internal response publishModel (creates 0 idempotency rows + 1 upload + 1 resource).
-    const responseRef = graph.resources.publishModel(Buffer.from('{"ok":true}'));
+    const responseRef = await graph.resources.publishModel(Buffer.from('{"ok":true}'));
     expect(uploadKeys()).toEqual(pair(created.uploadId));
 
     // 3. Ordinary attachment upload (purpose undefined -> never swept by model upload pruner).
@@ -327,7 +332,11 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
       "ord-create",
     );
     await graph.resources.write(ordinaryCreated.uploadId, chunks("note"));
-    const ordinaryRes = graph.resources.finalize(ordinaryCreated.uploadId, undefined, "ord-fin");
+    const ordinaryRes = await graph.resources.finalize(
+      ordinaryCreated.uploadId,
+      undefined,
+      "ord-fin",
+    );
 
     // Bind model command + stream events; command sits ready for 29.8 days, then ACKed!
     const ledger = new SqlEventLedger(store, graph.blobs, { pid, name: "global", epoch: "e" });
@@ -367,7 +376,7 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
       interrupted: false,
     });
     expect(graph.resources.create(uploadRequest, "caller-create")).toEqual(created);
-    expect(graph.resources.finalize(created.uploadId, undefined, "caller-finalize")).toEqual(
+    expect(await graph.resources.finalize(created.uploadId, undefined, "caller-finalize")).toEqual(
       promptRes,
     );
 
@@ -392,7 +401,7 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
       interrupted: false,
     });
     expect(graph.resources.create(uploadRequest, "caller-create")).toEqual(created);
-    expect(graph.resources.finalize(created.uploadId, undefined, "caller-finalize")).toEqual(
+    expect(await graph.resources.finalize(created.uploadId, undefined, "caller-finalize")).toEqual(
       promptRes,
     );
     expect(store.prepare("SELECT count(*) AS n FROM event").get()).toEqual({ n: 1 });
@@ -401,6 +410,7 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
 
     // Wait for the flusher barrier so `publish_blob` obligations clear, just like normal serving.
     await store.flushed();
+    await nextTurn(); // the proof clears them one turn after its waiters
     expect(
       store.prepare("SELECT count(*) AS n FROM effect_obligation WHERE kind='publish_blob'").get(),
     ).toEqual({ n: 0 });
@@ -425,9 +435,9 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
     expect(graph.resources.create(uploadRequest, "caller-create").uploadId).not.toBe(
       created.uploadId,
     );
-    expect(() => graph.resources.finalize(created.uploadId, undefined, "caller-finalize")).toThrow(
-      /no such upload/,
-    );
+    await expect(
+      graph.resources.finalize(created.uploadId, undefined, "caller-finalize"),
+    ).rejects.toThrow(/no such upload/);
     expect(
       store.prepare("SELECT count(*) AS n FROM idempotency WHERE owner='upload'").get(),
     ).toEqual({ n: 3 }); // newly minted caller-create (1) + ord-create + ord-fin (2)!

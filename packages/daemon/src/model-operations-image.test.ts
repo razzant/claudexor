@@ -151,7 +151,7 @@ async function fixture(
     operations.close();
     await sql.close();
   });
-  const upload = (body: unknown = imageRequest()): ModelPayloadRef =>
+  const upload = (body: unknown = imageRequest()): Promise<ModelPayloadRef> =>
     resources.publishModel(Buffer.from(JSON.stringify(body)));
   const terminal = async (id: string) => {
     await vi.waitFor(
@@ -178,7 +178,7 @@ describe("image requests over the existing model-operation substrate", () => {
   it("runs one image dispatch through the same SQL store, publishes the exact result and releases on ACK", async () => {
     const f = await fixture();
     const created = await f.operations.create(
-      f.upload(),
+      await f.upload(),
       "image-one",
       undefined,
       undefined,
@@ -211,7 +211,7 @@ describe("image requests over the existing model-operation substrate", () => {
     expect(parsed.requestedModel).toBe("gpt-image-2");
     // Same key + same kind replays the accepted command; no second generation.
     const replay = await f.operations.create(
-      f.upload(),
+      await f.upload(),
       "image-one",
       undefined,
       undefined,
@@ -220,7 +220,7 @@ describe("image requests over the existing model-operation substrate", () => {
     expect(replay.id).toBe(created.id);
     expect(f.sends).toHaveBeenCalledTimes(1);
     // Same key with the TEXT kind is a different identity and conflicts.
-    await expect(f.operations.create(f.upload(), "image-one")).rejects.toMatchObject({
+    await expect(f.operations.create(await f.upload(), "image-one")).rejects.toMatchObject({
       code: expect.stringContaining("idempotency"),
     });
     f.operations.acknowledge(created.id, stored.sha256);
@@ -233,7 +233,7 @@ describe("image requests over the existing model-operation substrate", () => {
 
   it("expires image bytes while replay retains the original command and cannot dispatch again", async () => {
     const f = await fixture();
-    const ref = f.upload();
+    const ref = await f.upload();
     const created = await f.operations.create(ref, "image-expiry", undefined, undefined, "image");
     const done = await f.terminal(created.id);
     expect(f.resources.listModelResources()).toHaveLength(1); // request released
@@ -259,7 +259,7 @@ describe("image requests over the existing model-operation substrate", () => {
       return imageResult();
     });
     const first = await f.operations.create(
-      f.upload(),
+      await f.upload(),
       "image-running",
       undefined,
       undefined,
@@ -269,7 +269,7 @@ describe("image requests over the existing model-operation substrate", () => {
     // under disk contention, #441); a 1 s window is not part of the contract.
     await vi.waitFor(() => expect(sends).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     const queued = await f.operations.create(
-      f.upload(imageRequest("queued")),
+      await f.upload(imageRequest("queued")),
       "image-queued",
       undefined,
       undefined,
@@ -300,7 +300,7 @@ describe("image requests over the existing model-operation substrate", () => {
 
   it("refuses the evidence flags with the image kind and a text-shaped payload before admission", async () => {
     const f = await fixture();
-    const ref = f.upload();
+    const ref = await f.upload();
     for (const [failure, effort, routing, typed] of [
       [true],
       [undefined, true],
@@ -317,7 +317,7 @@ describe("image requests over the existing model-operation substrate", () => {
       ModelCallRequest.parse({ ...text, messages: [{ role: "user", content: "hello" }] }),
     ]) {
       await expect(
-        f.operations.create(f.upload(body), "image-shape", undefined, undefined, "image"),
+        f.operations.create(await f.upload(body), "image-shape", undefined, undefined, "image"),
       ).rejects.toMatchObject({ code: "model_request_invalid", status: 400 });
     }
     expect(f.records()).toHaveLength(0);
@@ -329,7 +329,7 @@ describe("image requests over the existing model-operation substrate", () => {
       return imageResult(0);
     });
     const created = await f.operations.create(
-      f.upload(),
+      await f.upload(),
       "image-empty",
       undefined,
       undefined,
@@ -356,7 +356,7 @@ describe("image requests over the existing model-operation substrate", () => {
       throw new Error("socket vanished");
     });
     const created = await f.operations.create(
-      f.upload(),
+      await f.upload(),
       "image-torn",
       undefined,
       undefined,
@@ -373,7 +373,7 @@ describe("image requests over the existing model-operation substrate", () => {
   it("refuses an image request when the source declares no image facet, with no dispatch", async () => {
     const f = await fixture(undefined, { withImage: false });
     const created = await f.operations.create(
-      f.upload(),
+      await f.upload(),
       "image-none",
       undefined,
       undefined,

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readRunFiles } from "@claudexor/workspace";
 import { BlobFiles, sha256Hex } from "./blob-files.js";
 import { MaintenanceController } from "./maintenance.js";
 import { Obligations } from "./obligations.js";
@@ -355,6 +356,35 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
     expect(report.removedParts).toEqual([part]);
     expect(existsSync(part)).toBe(false);
     expect(blobs.owners.generationOf(key)).toBeUndefined();
+  });
+
+  it("reads the files of kept runs in bounded steps, and a thread closure waits for one step only", async () => {
+    const { maintenance } = await openStore();
+    const runs = Array.from({ length: 40 }, (_, i) => {
+      const dir = join(root, "runs", `run-${i}`);
+      mkdirSync(join(dir, "final"), { recursive: true });
+      writeFileSync(join(dir, "final", "failure.yaml"), "code: x\n");
+      return { dir, evidence: true };
+    });
+    const rows = await maintenance.runFiles("keep", runs);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows[0]).toEqual(readRunFiles("keep", runs[0]!));
+    const order: string[] = [];
+    const walk = (async () => {
+      for (let step = 0; step < 5; step += 1) {
+        await maintenance.runFiles("keep", runs);
+        order.push("step");
+      }
+    })();
+    const closure = maintenance.threadClosure("absent").then(() => order.push("closure"));
+    await Promise.all([walk, closure]);
+    expect(order.slice(0, 2)).toEqual(["step", "closure"]);
+    // Unreadable strict evidence fails the page with its path and leaves the worker serving.
+    writeFileSync(join(runs[3]!.dir, "final", "resumable.yaml"), "[torn");
+    await expect(maintenance.runFiles("native", [runs[3]!])).rejects.toThrow(/resumable\.yaml/);
+    await expect(maintenance.runFiles("native", [runs[4]!])).resolves.toEqual([
+      { sessions: [], sources: [] },
+    ]);
   });
 
   it("serializes requests on one worker and refuses after stop", async () => {

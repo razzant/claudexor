@@ -396,7 +396,7 @@ export async function comparePartition(input: {
   };
 }
 
-export function compareResources(input: {
+export async function compareResources(input: {
   c: Comparisons;
   owners: Owners;
   store: any;
@@ -497,7 +497,7 @@ export function compareResources(input: {
         c.equal(
           `upload-finalize-replay:${digest}`,
           reference.finalize(id, undefined, key),
-          graph.resources.finalize(id, undefined, key),
+          await graph.resources.finalize(id, undefined, key),
         );
         finalizeAdoptions++;
       }

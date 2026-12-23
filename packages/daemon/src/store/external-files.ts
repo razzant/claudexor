@@ -4,7 +4,6 @@ import {
   closeSync,
   constants,
   existsSync,
-  linkSync,
   mkdirSync,
   openSync,
   renameSync,
@@ -213,8 +212,8 @@ export async function writeStagedTemp(
 export const EXTERNAL_WRITE_BLOCK_BYTES = 1 << 20;
 
 /**
- * Incremental `O_DSYNC` write of an existing file on the libuv pool, using the
- * same flags as `writeStagedTemp`. The caller owns the path (an upload part).
+ * Incremental write-through (`O_DSYNC`) of one file on the libuv pool, from byte zero. The open creates the file when it is absent. The caller
+ * owns the path (an upload part) and registers its directory before the commit that counts on it.
  * `accept` runs on the request thread for each network chunk, with the bytes
  * accepted before it, and may throw to stop the transfer before that chunk is
  * written. Accepted bytes are copied into one owned block bounded by the declared
@@ -223,7 +222,7 @@ export const EXTERNAL_WRITE_BLOCK_BYTES = 1 << 20;
  * `committed` runs after each write returns, with a view of the written bytes
  * valid only during the call and the bytes written so far.
  * A write already sitting in the pool finishes before the next `accept`.
- * Each pool operation (the open with its truncate, every write, the close)
+ * Each pool operation (the open, every write, the close)
  * holds one slot of the upload gate until it returns, so a transfer waiting for
  * its next chunk from the network holds none. `cancelled` runs while the open
  * or a write waits for a slot and may throw. The close waits for its slot even
@@ -240,16 +239,10 @@ export async function writeExternalIncremental(
   },
 ): Promise<number> {
   const blockBytes = Math.min(EXTERNAL_WRITE_BLOCK_BYTES, hooks?.expectedBytes || Infinity);
-  const handle = await withPoolWriteSlot(hooks?.cancelled, async () => {
-    const opened = await open(path, externalWriteFlags(constants.O_RDWR));
-    try {
-      await opened.truncate(0);
-      return opened;
-    } catch (error) {
-      await opened.close().catch(() => undefined);
-      throw error;
-    }
-  });
+  const fromZero = constants.O_RDWR | constants.O_CREAT | constants.O_TRUNC;
+  const handle = await withPoolWriteSlot(hooks?.cancelled, () =>
+    open(path, externalWriteFlags(fromZero), 0o600),
+  );
   let received = 0;
   let closed = false;
   const close = async (): Promise<void> => {
@@ -327,16 +320,17 @@ export async function stageExternalFile(input: {
   }
 }
 
-/** Publish by hard link (finalize, SYNTHESIS_R5 §6.4): an existing target wins. */
-export function linkExternalFile(
+/** Publish by hard link (finalize, SYNTHESIS_R5 §6.4) on the libuv pool: an existing target
+ * wins, and `written` is then false. */
+export async function linkExternalFile(
   registry: ExternalRegistry,
   input: { source: string; dir: string; name: string },
-): ExternalFileReceipt {
+): Promise<ExternalFileReceipt> {
   const target = join(input.dir, input.name);
   ensureDirectory(registry, input.dir);
   let written = false;
   try {
-    linkSync(input.source, target);
+    await withPoolWriteSlot(undefined, () => link(input.source, target));
     written = true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
@@ -346,10 +340,14 @@ export function linkExternalFile(
   return { path: target, generation: registry.registerExternal(input.dir), written };
 }
 
-/** Remove a file; a missing file is already removed. The directory is registered. */
-export function unlinkExternalFile(registry: ExternalRegistry, path: string): number {
+/** Remove, on the libuv pool, a file whose name nobody creates again; a missing file is
+ * already removed. The directory is registered. */
+export async function unlinkExternalFile(
+  registry: ExternalRegistry,
+  path: string,
+): Promise<number> {
   try {
-    unlinkSync(path);
+    await withPoolWriteSlot(undefined, () => unlink(path));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw mapStoreError(error, `unlinking ${path}`);

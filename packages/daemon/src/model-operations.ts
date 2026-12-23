@@ -36,7 +36,7 @@ export const MODEL_OPERATION_ID = "model.operation.create";
 export interface ModelPayloadStore {
   readModel(ref: ModelPayloadRef): Buffer;
   readModelAsync(ref: ModelPayloadRef): Promise<Buffer>;
-  publishModel(bytes: Uint8Array): ModelPayloadRef;
+  publishModel(bytes: Uint8Array): ModelPayloadRef | Promise<ModelPayloadRef>;
   releaseModel(ref: ModelPayloadRef): void;
   expireModel(ref: ModelPayloadRef, expiredAt: string): void;
   listModelResources(): Array<ModelPayloadRef & { createdAt: string }>;
