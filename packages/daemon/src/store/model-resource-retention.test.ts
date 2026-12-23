@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { ModelCallRequest, type ModelPayloadRef } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
 import { ModelOperations } from "../model-operations.js";
@@ -215,6 +216,7 @@ describe("model response expiry through the SQL composition", () => {
       op.id,
     ]);
     await f.store.flushed();
+    await nextTurn(); // the proof clears its obligations one turn after its waiters
     expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
       [],
     );
@@ -256,6 +258,7 @@ describe("model response expiry through the SQL composition", () => {
       op.id,
     ]);
     await f.store.flushed();
+    await nextTurn(); // the proof clears its obligations one turn after its waiters
     expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
       [],
     );

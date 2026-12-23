@@ -115,7 +115,7 @@ describe("publication off the request thread", () => {
       for (const spy of spies) spy.mockRestore();
       syncBuiltinESMExports();
     }
-    expect(calls).toEqual([`unlinkSync blobs/${blobs[1]}`]);
+    expect(calls).toEqual([`unlinkSync ${join("blobs", blobs[1]!)}`]);
     expect(files(f.store.paths.blobs)).toEqual([blobs[0]]);
   });
 

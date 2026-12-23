@@ -27,6 +27,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createPartition,
@@ -112,10 +113,16 @@ const sentinel = (dir: string): string => readFileSync(join(dir, "USER-SENTINEL"
 const openPurges = () =>
   graph.obligations.open().map((row) => ({ kind: row.kind, key: row.key, state: row.state }));
 
+/** The barrier, and the turn after it in which it clears its obligations. */
+async function proved() {
+  await store.flushed();
+  await nextTurn();
+}
+
 /** Startup replay of the open purge obligations. */
 async function replay() {
   const receipt = await graph.recoverAfterStartup();
-  await store.flushed();
+  await proved();
   return receipt;
 }
 
@@ -268,7 +275,7 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
     expect(existsSync(join(projectRuntimeDir(project.root), "lanes", asked.id))).toBe(false);
     expect(readFileSync(other, "utf8")).toBe("not owned");
     expect(owner.hasPurgeLeftovers(asked)).toBe(false);
-    await store.flushed();
+    await proved();
     expect(openPurges()).toEqual([]);
     expect(sentinel(project.root)).toBe("user data must remain");
   });
@@ -488,7 +495,7 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
       expect(graph.obligations.get("purge_fs", thread.id)?.payload).toMatchObject({
         repository: { gitDir: join(project.root, ".git"), identity: expect.any(String) },
       });
-      await store.flushed();
+      await proved();
       expect(openPurges()).toEqual([{ kind: "purge_fs", key: thread.id, state: "pending" }]);
 
       await graph.close();
@@ -517,7 +524,7 @@ describe("purge cleanup refusals stay pending (#333 review C1, C2)", () => {
     expect(receipt.purgedThreads).toEqual([
       { threadId: thread.id, cleanup: "completed", cleanupError: null },
     ]);
-    await store.flushed();
+    await proved();
     expect(openPurges()).toEqual([]);
     expect(existsSync(join(project.root, ".git"))).toBe(false);
   });

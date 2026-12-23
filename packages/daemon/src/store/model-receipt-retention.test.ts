@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { beforeEach, describe, expect, it } from "vitest";
 import { SqlCommandPruner } from "./command-prune.js";
 import { SqlEventLedger } from "./event-store.js";
@@ -409,6 +410,7 @@ describeStore("model receipt and transport retention (1A, INV-064)", () => {
 
     // Wait for the flusher barrier so `publish_blob` obligations clear, just like normal serving.
     await store.flushed();
+    await nextTurn(); // the proof clears them one turn after its waiters
     expect(
       store.prepare("SELECT count(*) AS n FROM effect_obligation WHERE kind='publish_blob'").get(),
     ).toEqual({ n: 0 });
