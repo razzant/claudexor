@@ -31,6 +31,10 @@ describe("daemon timing contract", () => {
           "process.launch",
           "retention.inventory",
           "retention.candidate",
+          "retention.lanes",
+          "retention.anchors",
+          "retention.runtime",
+          "retention.native",
           "prune.terminal",
         ].map((kind) => ({
           kind,
@@ -74,6 +78,10 @@ describe("daemon timing contract", () => {
         "daemon.log_line",
         "retention.inventory",
         "retention.candidate",
+        "retention.lanes",
+        "retention.anchors",
+        "retention.runtime",
+        "retention.native",
         "prune.terminal",
       ].map(sample),
     };

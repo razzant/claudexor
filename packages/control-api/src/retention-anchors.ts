@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { parse } from "yaml";
 import type { GcHold } from "@claudexor/schema";
+import { measureSection } from "@claudexor/util";
 import type { RetentionDeps, RetentionProject } from "./retention.js";
 
 /** A held namespace keeps its own anchors too; the name scan still reads its runs. */
@@ -114,18 +115,23 @@ export async function survivingAnchorIds(
       const root = join(project.runsDir, entry.name);
       if (deleted.has(root)) continue;
       if (entry.isSymbolicLink()) throw new Error(`linked run ${root}`);
-      if (!entry.isDirectory() || !plainDirectory(root)) continue;
-      if (document(join(root, "tombstone.yaml"))) continue;
-      const final = join(root, "final");
-      if (!plainDirectory(final)) continue;
-      const work = document(join(final, "work_product.yaml"));
-      const meta = work?.meta;
-      if (meta !== undefined && (meta === null || typeof meta !== "object" || Array.isArray(meta)))
-        throw new Error(`unreadable work-product meta in ${root}`);
-      const fields = meta as Record<string, unknown> | undefined;
-      add(fields?.revert_anchor_id, root);
-      add(fields?.exact_patch_object, root);
-      add(document(join(final, "delivery_state.yaml"))?.revertAnchorId, root);
+      if (!entry.isDirectory()) continue;
+      measureSection("retention.anchors", () => {
+        if (!plainDirectory(root) || document(join(root, "tombstone.yaml"))) return;
+        const final = join(root, "final");
+        if (!plainDirectory(final)) return;
+        const work = document(join(final, "work_product.yaml"));
+        const meta = work?.meta;
+        if (
+          meta !== undefined &&
+          (meta === null || typeof meta !== "object" || Array.isArray(meta))
+        )
+          throw new Error(`unreadable work-product meta in ${root}`);
+        const fields = meta as Record<string, unknown> | undefined;
+        add(fields?.revert_anchor_id, root);
+        add(fields?.exact_patch_object, root);
+        add(document(join(final, "delivery_state.yaml"))?.revertAnchorId, root);
+      });
     }
   }
   return ids;

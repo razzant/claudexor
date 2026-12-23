@@ -791,6 +791,10 @@
                       "daemon.log_line",
                       "retention.inventory",
                       "retention.candidate",
+                      "retention.lanes",
+                      "retention.anchors",
+                      "retention.runtime",
+                      "retention.native",
                       "prune.terminal"
                     ]
                   },
@@ -827,6 +831,10 @@
                       "process.launch",
                       "retention.inventory",
                       "retention.candidate",
+                      "retention.lanes",
+                      "retention.anchors",
+                      "retention.runtime",
+                      "retention.native",
                       "prune.terminal"
                     ]
                   },

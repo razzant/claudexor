@@ -19,7 +19,7 @@ import {
   type GcKeepCounts,
   type GcRunDeletion,
 } from "@claudexor/schema";
-import { measureSync, measureWork } from "@claudexor/util";
+import { measureSection } from "@claudexor/util";
 import type { PreparationQuietRead } from "@claudexor/workspace";
 export { readRunTombstone } from "./run-tombstone.js";
 import { treeReclaimableBytes } from "./retention-bytes.js";
@@ -115,9 +115,7 @@ export interface RetentionDeps {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const TOMBSTONE = "tombstone.yaml";
 
-function measureCandidate<T>(body: () => T): T {
-  return measureWork("retention.candidate", () => measureSync("retention.candidate", body));
-}
+const measureCandidate = <T>(body: () => T): T => measureSection("retention.candidate", body);
 
 export async function runRetentionPass(
   policy: RetentionPolicy,

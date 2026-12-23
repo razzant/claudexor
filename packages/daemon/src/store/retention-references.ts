@@ -1,7 +1,7 @@
 import { Thread, type GcHold } from "@claudexor/schema";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { access } from "node:fs/promises";
-import { measureSync, measureWork, oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
+import { measureSection, oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
 import type { EngineStore } from "./store.js";
 import type { MaintenanceController } from "./maintenance.js";
 import { decodeBody } from "./thread-rows.js";
@@ -63,9 +63,7 @@ export interface DiskRetentionReferences {
   records: Array<{ runId: string; state: string; finishedAt?: string }>;
 }
 
-function measureInventory<T>(body: () => T): T {
-  return measureWork("retention.inventory", () => measureSync("retention.inventory", body));
-}
+const measureInventory = <T>(body: () => T): T => measureSection("retention.inventory", body);
 
 /** Maintenance's served thread listing, including unfinished purges. Unlike
  * public synchronous listing it does not stat every registered project root. */

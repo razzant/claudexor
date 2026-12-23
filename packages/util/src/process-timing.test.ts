@@ -80,6 +80,32 @@ describe("bounded process timing", () => {
     });
   });
 
+  it("names a window's own longest sections when the lifetime list is full of longer ones", () => {
+    const timing = new ProcessTiming();
+    for (let i = 0; i < 32; i++) timing.recordSync("store.commit", 5_000 + i);
+    timing.recordWork("run.stream", 7, "codex");
+    timing.roll(10_000, "2026-12-23T00:00:10.000Z");
+    for (const durationMs of [900, 1_200, 10, 1_100]) {
+      expect(timing.recordSync("retention.native", durationMs)).toBe(false);
+      timing.recordWork("retention.native", durationMs);
+    }
+    timing.recordWork("run.stream", 40, "codex");
+    timing.roll(10_000, "2026-12-23T00:00:20.000Z");
+    const closed = timing.windowSections();
+    expect(closed.longest.map((s) => [s.operation, s.durationMs])).toEqual([
+      ["retention.native", 1_200],
+      ["retention.native", 1_100],
+      ["retention.native", 900],
+    ]);
+    expect(closed.work).toEqual({
+      "retention.native": { count: 4, totalMs: 3_210, maxMs: 1_200 },
+      "run.stream:codex": { count: 1, totalMs: 40, maxMs: 40 },
+    });
+    // A quiet window names nothing: an old hold never sticks to a later one.
+    timing.roll(10_000, "2026-12-23T00:00:30.000Z");
+    expect(timing.windowSections()).toEqual({ longest: [], work: {} });
+  });
+
   it("preserves return values and thrown errors, recording both synchronous outcomes", () => {
     const result = {};
     expect(measureSync("scope.persist", () => result)).toBe(result);

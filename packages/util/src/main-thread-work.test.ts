@@ -101,6 +101,10 @@ describe("main-thread work by class (timing.work)", () => {
       "process.launch",
       "retention.inventory",
       "retention.candidate",
+      "retention.lanes",
+      "retention.anchors",
+      "retention.runtime",
+      "retention.native",
       "prune.terminal",
     ])
       timing.recordWork(kind as WorkClass, 1);

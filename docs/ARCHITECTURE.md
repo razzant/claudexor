@@ -4501,8 +4501,11 @@ null) with p50/p99/max delay (`monitorEventLoopDelay`, 10 ms sampling, idle
 p50 near 10 ms), `eventLoopUtilization` busy share and GC pauses (count, total,
 longest). A late timer extends the ten-second `windowMs`. A blocked timer leaves
 it stale. Maximum delay or late close ≥1 s records `loop_stall` with current
-RSS and heap used in bytes. `worstSyncInWindow` filters the lifetime top 32 by
-end time. Timing alone cannot identify the cause.
+RSS and heap used in bytes. `worstSyncInWindow` names the three longest labeled
+sections of that same window (the lifetime top 32 of `worstSync` stops taking
+one-second sections after the first bad hour) and `work` the time of its eight
+largest classes of work. The part of the busy share that neither covers is
+unlabeled, which is a fact too: timing alone cannot identify its cause.
 
 The root owner writes JSON stages and `[time] message` lines to `claudexord.log`
 (16 KiB per record, 256 KiB per generation). Opens check parent privacy, owner,
@@ -4537,7 +4540,8 @@ timestamp. Labels cover `store.begin_immediate`, `store.commit`, `store.external
 so clients can parse status from engines that report those synchronous spans.
 `process.identity_capture`, `run.telemetry_write`, `metrics.harness_write`,
 `file.write_text`, `file.capture_write`, `daemon.log_line`, `retention.inventory`,
-`retention.candidate` and `prune.terminal` name the synchronous
+`retention.candidate`, `retention.lanes`, `retention.anchors`, `retention.runtime`,
+`retention.native` and `prune.terminal` name the synchronous
 work that stays on the main thread by design ([Main thread and disk waits](#main-thread-and-disk-waits)).
 Detail and summary report worker queue/projection wall time in `bulk`.
 The `work` array in `timing` records count, total milliseconds and the longest
@@ -4550,8 +4554,10 @@ and aside interfaces. A queued append counts a second section when the durable w
 lands and its persistence and live-reader callbacks run. `store.commit` measures store commits, `catalog.read`
 measures catalog parsing, `process.launch` measures child launch and identity
 capture (plus parsing the output of a Codex login probe), and `retention.inventory`,
-`retention.candidate`, and `prune.terminal` measure main-thread retention
-reconciliation, candidate checks, and command pruning. Each section subtracts
+`retention.candidate`, `retention.lanes`, `retention.anchors`, `retention.runtime`,
+`retention.native`, and `prune.terminal` measure main-thread retention
+reconciliation, candidate checks, the lane sweep, anchor objects, empty runtime
+directories, native session files, and command pruning. Each section subtracts
 the time spent in nested sections. Work resuming after an `await` counts only
 when another measured section starts. Work outside the sections is unattributed.
 The counters live in memory.

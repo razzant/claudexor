@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import type { ControlGcReceipt, GcRunDeletion } from "@claudexor/schema";
-import { prunePatchObjects, redactSecrets } from "@claudexor/util";
+import { measureSection, prunePatchObjects, redactSecrets } from "@claudexor/util";
 import { pruneProjectObjectStore, type PreparationQuietRead } from "@claudexor/workspace";
 import { hasDueRunAnchors, pruneRunAnchors, survivingAnchorIds } from "./retention-anchors.js";
 import { pruneEmptyRuntimeDirectories } from "./retention-directories.js";
@@ -152,9 +152,11 @@ export async function sweepProjectRuntimeArtifacts(input: {
         ).freedBytes;
       }
       if (!input.dryRun && input.proofCurrent()) {
-        pruneEmptyRuntimeDirectories(runtime, Date.parse(input.startedAt), (path, error) =>
-          input.errors.push(
-            `runtime cleanup ${path}: ${error instanceof Error ? error.message : String(error)}`,
+        measureSection("retention.runtime", () =>
+          pruneEmptyRuntimeDirectories(runtime, Date.parse(input.startedAt), (path, error) =>
+            input.errors.push(
+              `runtime cleanup ${path}: ${error instanceof Error ? error.message : String(error)}`,
+            ),
           ),
         );
       }

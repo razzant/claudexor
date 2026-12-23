@@ -2,7 +2,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { collectNativeRunSessions } from "./native-run-sessions.js";
-import { globalRunStores, userConfigDir } from "@claudexor/util";
+import { globalRunStores, measureSection, userConfigDir } from "@claudexor/util";
 import { RETIRING } from "./retention-removal.js";
 
 async function optionalStat(path: string) {
@@ -35,7 +35,10 @@ export async function retainedNativeSessions(
   const read = async (run: string) => {
     await yieldToAdmission();
     signal?.throwIfAborted();
-    if (!seen.has(run)) collectNativeRunSessions(run, sessions, seen, ignoredRunIds, signal);
+    if (!seen.has(run))
+      measureSection("retention.native", () =>
+        collectNativeRunSessions(run, sessions, seen, ignoredRunIds, signal),
+      );
   };
   const projects = join(userConfigDir(), "projects");
   const runStores: string[] = [];
