@@ -1,5 +1,19 @@
 # @claudexor/workspace
 
+## 6.10.0
+
+### Minor Changes
+
+- 5514062: The hourly retention pass reads the files of kept runs on the store's maintenance worker instead of the request thread. On an install with 41,000 kept runs the pass held that thread for most of 4 to 19 minutes an hour to delete tens of runs. The request thread still decides, and it still reads a run again, completely, in the turn that deletes it.
+
+### Patch Changes
+
+- Updated dependencies [d014b6c]
+  - @claudexor/util@6.10.0
+  - @claudexor/core@6.10.0
+  - @claudexor/event-log@6.10.0
+  - @claudexor/schema@6.10.0
+
 ## 6.9.0
 
 ### Patch Changes

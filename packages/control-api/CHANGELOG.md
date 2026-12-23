@@ -1,5 +1,20 @@
 # @claudexor/control-api
 
+## 6.10.0
+
+### Patch Changes
+
+- d014b6c: A delayed event-loop window now names its own three longest labeled sections and the time of its largest classes of work. The lifetime list of the 32 longest sections had stopped taking one-second sections after the first bad hour, so most long holds were logged without a cause. The sweeps of a retention pass that had no label are now counted as `retention.inventory`.
+- 5514062: The hourly retention pass reads the files of kept runs on the store's maintenance worker instead of the request thread. On an install with 41,000 kept runs the pass held that thread for most of 4 to 19 minutes an hour to delete tens of runs. The request thread still decides, and it still reads a run again, completely, in the turn that deletes it.
+- Updated dependencies [d014b6c]
+- Updated dependencies [5514062]
+  - @claudexor/util@6.10.0
+  - @claudexor/workspace@6.10.0
+  - @claudexor/delivery@6.10.0
+  - @claudexor/event-log@6.10.0
+  - @claudexor/schema@6.10.0
+  - @claudexor/secrets@6.10.0
+
 ## 6.9.0
 
 ### Minor Changes

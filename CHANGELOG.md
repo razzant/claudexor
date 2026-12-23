@@ -4,6 +4,39 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.10.0** (candidate prepared 2026-12-24) — **A busy daemon keeps answering.**
+  The hourly cleanup, upload and result files and the store's log take less time
+  on the thread that answers requests (`#866`).
+
+  **Before upgrading:** this release keeps store schema 9. From 6.8.0 or 6.9.0
+  nothing is migrated. From 6.7.0 or older the store still crosses the 6.8.0
+  migration, and the older engine cannot serve it afterwards. There is no
+  automatic backup: stop all writers and back up the full data root, caches and
+  external stores first, also before the macOS **Install** button. See
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.10.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
+
+  1. **Hourly cleanup:** the files of kept runs are read on a worker thread. On an
+     install with 41,000 kept runs this pass used to hold the request thread for
+     most of 4 to 19 minutes an hour. What is kept and what is deleted does not
+     change: the request thread still decides and reads a run again, completely,
+     before it deletes it.
+  2. **Uploads and results:** creating, writing and linking their files no longer
+     waits on the request thread, so one call on a stalled disk does not hold
+     every other request. An upload has no file until its bytes start to arrive.
+  3. **Store log:** it is emptied once it reaches a length instead of five times a
+     second, and after the requests that wait for it have been answered. On a log
+     file that already has its size, waits for the store were shorter in four of
+     four measured pairs; on a file that still grows the result was mixed. See the
+     [measurement](https://github.com/razzant/claudexor/blob/v6.10.0/docs/benchmarks/store-log-20261223.md),
+     made on one Mac. The whole daemon was not measured.
+  4. **Diagnosis:** when the daemon pauses, its log names the longest sections of
+     that same pause.
+  5. **For embedders of `@claudexor/daemon`:** `ResourceStorePort.finalize`,
+     `importUpload` and `publishModel` now return promises.
+
+  The store itself is still written on the request thread, so a machine without
+  free memory, processor time or disk bandwidth still slows the daemon down.
+
 - **v6.9.0** (candidate prepared 2026-12-22) — Stop writers; back up the full
   data root, caches and external stores. No auto-backup. To roll back, set new
   data aside and restore to original paths with the old engine. A Claude session

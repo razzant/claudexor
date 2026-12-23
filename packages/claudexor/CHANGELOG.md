@@ -1,5 +1,14 @@
 # claudexor
 
+## 6.10.0
+
+### Patch Changes
+
+- Updated dependencies [d014b6c]
+- Updated dependencies [5514062]
+- Updated dependencies [fc34d50]
+  - @claudexor/cli@6.10.0
+
 ## 6.9.0
 
 ### Patch Changes
