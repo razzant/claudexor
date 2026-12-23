@@ -96,10 +96,11 @@ describe("runs read off the request thread", () => {
     let away = false;
     const evidence = new Map<string, boolean | undefined>();
     const onThread: string[] = [];
+    const touched: string[] = [];
     const spies = (["readFileSync", "existsSync", "lstatSync", "statSync"] as const).map((name) => {
       const original = fs[name] as (...args: unknown[]) => unknown;
       return vi.spyOn(fs, name).mockImplementation(((path: unknown, ...rest: unknown[]) => {
-        if (!away && typeof path === "string") onThread.push(path);
+        if (typeof path === "string") (away ? touched : onThread).push(path);
         return original.call(fs, path, ...rest);
       }) as never);
     });
@@ -122,7 +123,11 @@ describe("runs read off the request thread", () => {
       for (const spy of spies) spy.mockRestore();
       syncBuiltinESMExports();
     }
-    // A run its records keep costs no evidence read anywhere.
+    // A run its records keep costs no evidence read anywhere, the worker included.
+    const evidenceOf = (dir: string) =>
+      touched.filter((path) => path.startsWith(join(dir, "final")));
+    expect(evidenceOf(kept[1]!)).toEqual([]);
+    expect(evidenceOf(free)).not.toEqual([]);
     expect([...evidence]).toEqual(
       expect.arrayContaining([
         [kept[0], true],

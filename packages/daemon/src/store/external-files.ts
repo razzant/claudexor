@@ -212,8 +212,7 @@ export async function writeStagedTemp(
 export const EXTERNAL_WRITE_BLOCK_BYTES = 1 << 20;
 
 /**
- * Incremental `O_DSYNC` write of one file on the libuv pool, from byte zero, using the
- * same flags as `writeStagedTemp`. The open creates the file when it is absent. The caller
+ * Incremental write-through (`O_DSYNC`) of one file on the libuv pool, from byte zero. The open creates the file when it is absent. The caller
  * owns the path (an upload part) and registers its directory before the commit that counts on it.
  * `accept` runs on the request thread for each network chunk, with the bytes
  * accepted before it, and may throw to stop the transfer before that chunk is

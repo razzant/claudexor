@@ -34,8 +34,8 @@ const rounded = (value: number) => Math.round(value * 1_000) / 1_000;
 /**
  * Measured facts of one delayed loop window. `worstSyncInWindow` lists the
  * three longest labeled synchronous sections of that window and `work` the time
- * of its largest classes of work; what they leave of the busy share is
- * unlabeled. The window updates only if the event loop returns to its timer.
+ * of its eight largest classes of work; the two overlap and neither is complete.
+ * The window updates only if the event loop returns to its timer.
  * Unobserved measurements stay null.
  */
 export function loopStallMessage(facts: DaemonLoopFacts, expectedMs: number): string {

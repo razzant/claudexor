@@ -378,7 +378,7 @@ describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4
     })();
     const closure = maintenance.threadClosure("absent").then(() => order.push("closure"));
     await Promise.all([walk, closure]);
-    expect(order.indexOf("closure")).toBeLessThanOrEqual(2);
+    expect(order.slice(0, 2)).toEqual(["step", "closure"]);
     // Unreadable strict evidence fails the page with its path and leaves the worker serving.
     writeFileSync(join(runs[3]!.dir, "final", "resumable.yaml"), "[torn");
     await expect(maintenance.runFiles("native", [runs[3]!])).rejects.toThrow(/resumable\.yaml/);

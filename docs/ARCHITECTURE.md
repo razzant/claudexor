@@ -7383,11 +7383,12 @@ kept only for cold import and an independent frozen copy kept for tests.
   this process just wrote uses that digest and does not read the part again.
   Finalize drops the in-memory copy as soon as its first commit records the
   publication; a rejected `expectedSha256` keeps it for the next attempt. Dedup,
-  an unfinished publication's replay and its recovery still read and check the bytes, on
-  the pool; a settled one answers its saved receipt. A restart drops the
+  an unfinished publication's replay and its recovery still check the bytes: they are read
+  on the pool and hashed on the request thread. A settled one answers its saved receipt. A restart drops the
   digest, so publication reads and hashes the part on the request thread as before, and an unfinished PUT reopens
   at byte zero.
-  Finalize runs in two commits around one pool operation: the first commits the binding,
+  Finalize runs in two commits around its file work (for a fresh transfer, one hard
+  link): the first commits the binding,
   the `publishing` resource and the pending obligation, the hard link then runs on the
   pool, and the second commits `ready` with the materialized obligation. The first commit
   owns the digest, so no collection can take the name while the link waits. The row is
@@ -7510,9 +7511,11 @@ kept only for cold import and an independent frozen copy kept for tests.
   trigger thresholds, not physical bounds: under a pinned
   reader (a maintenance integrity check or export, a long statement) or a
   large transaction the WAL keeps growing and resets once the reader
-  releases, after which `journal_size_limit` truncates the file; when the
-  backlog of a long pinned read is past the writer's threshold, its first
-  checkpoint copies it in one longer stop on the request thread. The writer's automatic checkpoint
+  releases, after which `journal_size_limit` truncates the file; the backlog of a
+  long pinned read is copied by whichever connection checkpoints first, and when that
+  is the writer, in one longer stop on the request thread. Closing the store copies what
+  the flusher left (up to its threshold in ordinary work) on that thread too, and deletes
+  the log file, so every start grows it again. The writer's automatic checkpoint
   runs inside a COMMIT call once the WAL reaches the threshold, and a COMMIT
   that restarts the WAL syncs the new WAL header, so `synchronous=NORMAL`
   removes the per-commit WAL sync, not every native sync on the request thread.

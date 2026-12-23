@@ -346,6 +346,10 @@ describeStore("flusher protocol", () => {
       pinned.exec("COMMIT");
       pinned.close();
     }
+    // Released, the flusher catches up without a new write.
+    await pass(store, seen);
+    const caught = (await pass(store, seen)).checkpoint!;
+    expect(caught.checkpointed).toBe(caught.log);
   });
 });
 

@@ -242,17 +242,23 @@ describe("publication off the request thread", () => {
   });
 
   it("closes with the parts of its last publications removed", async () => {
-    const f = await fixture();
-    await f.close();
+    const root = mkdtempSync(join(tmpdir(), "cx-publication-close-"));
+    roots.push(root);
     const store = await EngineStore.open({
-      daemonDir: join(roots.at(-1)!, "daemon"),
+      daemonDir: join(root, "daemon"),
       workerEntry: builtWorker("flusher-worker.js"),
     });
-    const graph = createSqlDaemonServices(store, { purgeFiles: async () => [] });
-    await graph.resources.publishModel(Buffer.from("{}"));
-    expect(files(store.paths.uploads)).toHaveLength(1);
-    await graph.close();
-    await store.close();
+    try {
+      const graph = createSqlDaemonServices(store, { purgeFiles: async () => [] });
+      try {
+        await graph.resources.publishModel(Buffer.from("{}"));
+        expect(files(store.paths.uploads)).toHaveLength(1);
+      } finally {
+        await graph.close();
+      }
+    } finally {
+      await store.close();
+    }
     expect(files(store.paths.uploads)).toEqual([]);
   });
 });

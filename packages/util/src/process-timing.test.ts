@@ -101,6 +101,25 @@ describe("bounded process timing", () => {
       "retention.inventory": { count: 4, totalMs: 3_210, maxMs: 1_200 },
       "run.stream:codex": { count: 1, totalMs: 40, maxMs: 40 },
     });
+    // Nine classes measured: the line carries the eight largest.
+    for (const [index, kind] of (
+      [
+        "control.handler",
+        "run.stream",
+        "journal.append",
+        "store.commit",
+        "catalog.read",
+        "process.launch",
+        "retention.inventory",
+        "retention.candidate",
+        "prune.terminal",
+      ] as const
+    ).entries())
+      timing.recordWork(kind, index + 1);
+    timing.roll(10_000, "2026-12-23T00:00:25.000Z");
+    const named = Object.keys(timing.windowSections().work);
+    expect(named).toHaveLength(8);
+    expect(named).not.toContain("control.handler");
     // A quiet window names nothing: an old hold never sticks to a later one.
     timing.roll(10_000, "2026-12-23T00:00:30.000Z");
     expect(timing.windowSections()).toEqual({ longest: [], work: {} });

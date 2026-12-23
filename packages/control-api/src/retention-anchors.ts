@@ -53,6 +53,7 @@ export async function hasDueRunAnchors(
   signal?: AbortSignal,
 ): Promise<boolean> {
   for (const project of projects) {
+    signal?.throwIfAborted();
     if (project.namespaceMaintenance === false || isDeferred(project)) continue;
     const runtime = dirname(project.runsDir);
     const anchors = join(runtime, "anchors");
