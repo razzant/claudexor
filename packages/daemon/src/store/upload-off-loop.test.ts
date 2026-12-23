@@ -491,6 +491,8 @@ describe("libuv pool under blocked upload writes", () => {
           state: "cancelled",
           receivedBytes: 0,
         });
+        // Removing the part is a pool operation of its own: it takes the next free slot.
+        held.release();
         await f.resources.drainCleanup();
         expect(existsSync(join(f.store.paths.uploads, `${initial.uploadId}.part`))).toBe(false);
       } finally {

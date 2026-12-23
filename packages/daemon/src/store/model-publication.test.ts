@@ -240,7 +240,7 @@ describe("new model result publication with unavailable legacy upload keys", () 
       );
       await first.graph.resources.write(upload.uploadId, chunks(bytes));
       const input = payloadRef(
-        first.graph.resources.finalize(
+        await first.graph.resources.finalize(
           upload.uploadId,
           `sha256:${sha256Hex(bytes)}`,
           "caller-finalize",

@@ -136,7 +136,7 @@ it("recovers a lost create response from SQL without touching payload custody or
       }),
     ),
   );
-  const request = payloads.publishModel(input);
+  const request = await payloads.publishModel(input);
   const creditApproval = { client: "ouroboros", revisions: ["revision-one"] };
   const body = { request, creditApproval };
   const flags = [
@@ -181,7 +181,7 @@ it("recovers a lost create response from SQL without touching payload custody or
   );
   expect(resources).not.toHaveBeenCalled();
 
-  const responseRef = payloads.publishModel(Buffer.from('{"fixture":"result"}'));
+  const responseRef = await payloads.publishModel(Buffer.from('{"fixture":"result"}'));
   // Use synthetic terminal evidence; this test drives no provider or scheduler.
   const creditAdmission = {
     client: "ouroboros",
@@ -227,7 +227,7 @@ it("recovers a lost create response from SQL without touching payload custody or
   model.acknowledge(id, responseRef.sha256);
   expect(() => payloads.readModel(responseRef)).toThrow(/no such resource/);
   // Create would clean up a redundant upload; lookup must not consume or release it.
-  const copy = payloads.publishModel(input);
+  const copy = await payloads.publishModel(input);
   expect(copy.resourceId).not.toBe(request.resourceId);
   resources.mockClear();
   const bindings = rows();

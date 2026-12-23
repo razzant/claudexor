@@ -141,7 +141,7 @@ async function daemon() {
       account,
       messages: [{ role: "user", content: "ping" }],
     });
-    const ref = sql.graph.resources.publishModel(Buffer.from(JSON.stringify(request)));
+    const ref = await sql.graph.resources.publishModel(Buffer.from(JSON.stringify(request)));
     const { id } = await routes.createModelOperation(ref, randomUUID());
     // Dispatch waits on the store's durable barrier (one flusher pass).
     await vi.waitFor(

@@ -1,16 +1,10 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, ftruncateSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { ControlUploadCreateRequest, ControlUploadStatus } from "@claudexor/schema";
 import { hashJson, newId, wakePoolWriteSlots } from "@claudexor/util";
-import {
-  ensureDirectory,
-  externalWriteFlags,
-  unlinkExternalFile,
-  writeExternalIncremental,
-} from "./external-files.js";
+import { ensureDirectory, unlinkExternalFile, writeExternalIncremental } from "./external-files.js";
 import { mapStoreError } from "./errors.js";
-import { deleteUnownedInlineInTx } from "./blob-files.js";
+import { deleteUnownedInlineInTx, sha256Hex } from "./blob-files.js";
 import { bindIdempotencyInTx } from "./idempotency.js";
 import { runMutation } from "./mutation.js";
 import {
@@ -61,16 +55,14 @@ export async function cleanupUploadPart(
         tx.changes.uploadChanged(uploadId);
       }
     });
-    unlinkExternalFile(store, path);
+    await unlinkExternalFile(store, path);
     return "removed";
   }
   // Discarded metadata keeps its public cancelled receipt but owns no .part.
   return store.owners.unlinkWhenUnowned(`upload:${uploadId}`, {
     path,
+    retired: true,
     owners: () => observe() !== "unowned",
-    afterUnlink: () => {
-      store.registerExternal(store.paths.uploads);
-    },
   });
 }
 
@@ -133,18 +125,6 @@ export class SqlUploads {
     bindKey = true,
   ): ControlUploadStatus {
     const uploadId = newId("upl");
-    ensureDirectory(this.store, this.store.paths.uploads);
-    try {
-      const fd = openSync(
-        this.partPath(uploadId),
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-        0o600,
-      );
-      closeSync(fd);
-    } catch (error) {
-      throw mapStoreError(error, "creating upload part");
-    }
-    this.store.registerExternal(this.store.paths.uploads);
     const status = ControlUploadStatus.parse({
       uploadId,
       state: "open",
@@ -224,6 +204,7 @@ export class SqlUploads {
       // a restart resets `uploading` to byte zero, so per-chunk totals were not a resume.
       row.status = { ...row.status, state: "uploading", receivedBytes: 0 };
       this.save(row);
+      ensureDirectory(this.store, this.store.paths.uploads);
       const received = await writeExternalIncremental(this.partPath(id), chunks, {
         expectedBytes: row.status.expectedBytes,
         cancelled: () => this.rejectIfCancelled(id),
@@ -236,6 +217,8 @@ export class SqlUploads {
           hash.update(chunk);
         },
       });
+      // The transfer created the part: its entry precedes the commit that receipts the bytes.
+      this.store.registerExternal(this.store.paths.uploads);
       this.rejectIfCancelled(id);
       if (received !== row.status.expectedBytes)
         throw resourceError(
@@ -268,35 +251,32 @@ export class SqlUploads {
     }
   }
 
-  /** The daemon-produced result is synchronous through its publication commit. */
-  writeAll(id: string, bytes: Uint8Array): void {
-    const row = this.get(id);
-    const fd = this.beginWrite(row);
-    const hash = createHash("sha256");
+  /** Bytes the daemon already holds: written first, then one commit records them as received. */
+  async createWritten(request: ControlUploadCreateRequest, bytes: Uint8Array): Promise<string> {
+    const uploadId = newId("upl");
+    const path = this.partPath(uploadId);
+    ensureDirectory(this.store, this.store.paths.uploads);
     try {
-      this.rejectIfCancelled(row.status.uploadId);
-      if (bytes.byteLength > row.status.expectedBytes)
-        throw resourceError("upload exceeds declared size", 413, "upload_size_exceeded");
-      let offset = 0;
-      while (offset < bytes.byteLength)
-        offset += writeSync(fd, bytes, offset, bytes.byteLength - offset);
-      hash.update(bytes);
-      if (bytes.byteLength !== row.status.expectedBytes)
-        throw resourceError(
-          `upload size mismatch: expected ${row.status.expectedBytes}, received ${bytes.byteLength}`,
-          400,
-          "upload_size_mismatch",
-        );
-      this.digests.set(row.status.uploadId, hash.digest("hex"));
-      row.status = { ...row.status, receivedBytes: bytes.byteLength };
-      this.finishWrite(row);
+      await writeExternalIncremental(path, oneChunk(bytes), { expectedBytes: bytes.byteLength });
+      this.store.registerExternal(this.store.paths.uploads);
+      this.save({
+        request,
+        status: ControlUploadStatus.parse({
+          uploadId,
+          state: "uploaded",
+          receivedBytes: bytes.byteLength,
+          expectedBytes: request.sizeBytes,
+        }),
+        state: "uploaded",
+        finalizeSha: null,
+        sql: true,
+      });
     } catch (error) {
-      this.digests.delete(row.status.uploadId);
-      this.markCancelled(row);
+      await unlinkExternalFile(this.store, path).catch(() => undefined);
       throw mapStoreError(error, "writing model result part");
-    } finally {
-      closeSync(fd);
     }
+    this.digests.set(uploadId, sha256Hex(bytes));
+    return uploadId;
   }
 
   cancel(id: string): ControlUploadStatus {
@@ -329,19 +309,6 @@ export class SqlUploads {
     this.defer(cleanupUploadPart(this.store, id, this.partPath(id)));
   }
 
-  private beginWrite(row: UploadRow): number {
-    let fd: number | undefined;
-    try {
-      fd = openSync(this.partPath(row.status.uploadId), externalWriteFlags(constants.O_RDWR));
-      ftruncateSync(fd, 0);
-      row.status = { ...row.status, state: "uploading", receivedBytes: 0 };
-      this.save(row);
-      return fd;
-    } catch (error) {
-      if (fd !== undefined) closeSync(fd);
-      throw mapStoreError(error, "opening upload part for writing");
-    }
-  }
   private finishWrite(row: UploadRow): ControlUploadStatus {
     this.rejectIfCancelled(row.status.uploadId);
     if (row.status.receivedBytes !== row.status.expectedBytes)
@@ -383,4 +350,8 @@ export class SqlUploads {
       tx.changes.blobChanged(row.finalizeSha);
     });
   }
+}
+
+async function* oneChunk(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield bytes;
 }

@@ -1,5 +1,6 @@
 import { unlinkSync } from "node:fs";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { unlinkExternalFile } from "./external-files.js";
 import type { EngineStore } from "./store.js";
 
 /** `blob:<sha256>` or `upload:<uploadId>`: the file families the sweep/GC may unlink by "no owner". */
@@ -9,6 +10,10 @@ export type UnlinkOutcome = "removed" | "owned";
 
 export interface UnlinkRequest {
   path: string;
+  /** Nobody creates this name again once nothing owns it (an upload id), so its unlink
+   * runs on the libuv pool. A content name can gain an owner at any moment, and that owner
+   * trusts the file it finds: its check and its unlink stay one synchronous section. */
+  retired?: true;
   /** Synchronous owner check in the recheck section (reverse indexes / the `upload` row). */
   owners: () => boolean;
   /** Runs in the same synchronous section right after the unlink (e.g. the `blob` row delete). */
@@ -22,7 +27,8 @@ export interface UnlinkRequest {
  * generation of that change; the unlink waits for the barrier covering the
  * latest such generation and then, in ONE synchronous section, retries when
  * the owner moved during the wait, keeps when an owner exists, else unlinks
- * (ENOENT is success). One flight per key; concurrent callers join it.
+ * (ENOENT is success; a retired name leaves the section for the unlink itself).
+ * One flight per key; concurrent callers join it.
  */
 export class OwnerGenerations {
   private readonly generations = new Map<OwnerKey, number>();
@@ -64,11 +70,13 @@ export class OwnerGenerations {
         this.generations.delete(key);
         return "owned";
       }
-      try {
-        unlinkSync(request.path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
+      if (request.retired) await unlinkExternalFile(this.store, request.path);
+      else
+        try {
+          unlinkSync(request.path);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
       request.afterUnlink?.();
       this.generations.delete(key);
       return "removed";

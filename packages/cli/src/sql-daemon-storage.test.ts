@@ -49,7 +49,7 @@ it("keeps physical archive bodies and uploads outside fresh and restarted GC cus
     params_sha: string;
   };
   const modelBytes = Buffer.from("unacknowledged model response ".repeat(4_000));
-  const model = old.resources.publishModel(modelBytes);
+  const model = await old.resources.publishModel(modelBytes);
   const uploadBytes = Buffer.from("unfinished upload ".repeat(6_000));
   const request = ControlUploadCreateRequest.parse({
     purpose: "model",

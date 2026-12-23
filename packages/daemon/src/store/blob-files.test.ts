@@ -108,10 +108,10 @@ describeStore("blob files (SYNTHESIS_R5 §6.5)", () => {
     mkdirSync(store.paths.uploads, { recursive: true });
     writeFileSync(part, bytes);
     const sha = sha256Hex(bytes);
-    const published = blobs.publishLink(part, sha);
+    const published = await blobs.publishLink(part, sha);
     expect(published.linked).toBe(true);
     expect(statSync(published.path).nlink).toBe(2);
-    expect(blobs.publishLink(part, sha).linked).toBe(false);
+    expect((await blobs.publishLink(part, sha)).linked).toBe(false);
     store.transaction(() =>
       blobs.insertRow({
         sha256: sha,

@@ -12,7 +12,7 @@ import {
   readUploadRow,
   resourceError,
   resourceSha,
-  verifiedResourceBytes,
+  readVerifiedResourceFile,
   type UploadRow,
 } from "./resource-rows.js";
 import type { EngineStore } from "./store.js";
@@ -21,6 +21,9 @@ import { SqlUploads } from "./uploads.js";
 
 /** One publication identity across tx1, link, tx2, restart and exact replay. */
 export class PublishBlob {
+  /** One flight per upload: a replay or a recovery during it joins it. */
+  private readonly flights = new Map<string, Promise<ControlResource>>();
+
   constructor(
     private readonly store: EngineStore,
     private readonly blobs: BlobFiles,
@@ -32,7 +35,11 @@ export class PublishBlob {
   }
 
   /** Internal publication mints its own key; every supplied caller key keeps strict replay. */
-  finalize(id: string, expectedSha256: string | undefined, callerKey?: string): ControlResource {
+  async finalize(
+    id: string,
+    expectedSha256: string | undefined,
+    callerKey?: string,
+  ): Promise<ControlResource> {
     const requestDigest = hashJson({ uploadId: id, expectedSha256: expectedSha256 ?? null });
     const key = callerKey ?? newId("model-finalize");
     const prior =
@@ -41,7 +48,7 @@ export class PublishBlob {
         : this.uploads.bindings.lookup("finalize", key, requestDigest, id);
     if (prior) {
       const row = readUploadRow(this.store, id);
-      if (row?.state === "finalizing") this.complete(row, undefined, true);
+      if (row?.state === "finalizing") await this.complete(row, undefined, true);
       return ControlResource.parse(prior.result);
     }
     const upload = this.uploads.get(id);
@@ -68,7 +75,7 @@ export class PublishBlob {
   }
 
   /** A keyed import completes under its own binding, with the digest it declared up front. */
-  publishImport(upload: UploadRow): ControlResource {
+  async publishImport(upload: UploadRow): Promise<ControlResource> {
     const binding = upload.import;
     if (!binding) throw new Error(`upload ${upload.status.uploadId} has no import binding`);
     if (upload.finalization) {
@@ -88,7 +95,7 @@ export class PublishBlob {
     keyDigest: string,
     requestDigest: string,
     bindFinalizeKey: boolean,
-  ): ControlResource {
+  ): Promise<ControlResource> {
     const id = upload.status.uploadId;
     if (upload.status.state !== "uploaded")
       throw resourceError(`upload ${id} is ${upload.status.state}`, 409, "upload_not_uploaded");
@@ -176,58 +183,76 @@ export class PublishBlob {
     upload: UploadRow,
     effects: ObligationEffects | undefined,
     verify: boolean,
-  ): ControlResource {
+  ): Promise<ControlResource> {
+    const id = upload.status.uploadId;
+    const running = this.flights.get(id);
+    if (running) return running;
+    const flight = this.link(upload, effects, verify).finally(() => this.flights.delete(id));
+    this.flights.set(id, flight);
+    return flight;
+  }
+
+  /** The committed publication owns its digest until its obligation clears, so no collection
+   * can take the blob while the link is in the pool. */
+  private async link(
+    upload: UploadRow,
+    effects: ObligationEffects | undefined,
+    verify: boolean,
+  ): Promise<ControlResource> {
     const resource = upload.finalization!.result;
-    const row = readResourceRow(this.store, resource.resourceId);
-    if (!row)
-      throw resourceError(`no such resource: ${resource.resourceId}`, 404, "resource_not_found");
-    // Receipts survive byte release. Never link a released or expired resource again.
-    if (row.state === "released" || row.state === "expired") {
-      // Complete custody without republishing bytes. The new barrier covers
-      // release before the post-clear hook can remove the remaining part.
-      const generation = this.store.mark();
-      upload.state = "published";
-      runMutation(this.store, (tx) => {
-        putUploadInTx(tx, upload);
-        if (!effects)
-          this.obligations.materializeInTx(tx, "publish_blob", upload.status.uploadId, generation);
-        tx.changes.uploadChanged(upload.status.uploadId);
-        tx.changes.blobChanged(upload.finalizeSha);
-      });
-      return resource;
-    }
+    const id = upload.status.uploadId;
     const sha = resourceSha(resource);
     const path = this.blobs.filePath(sha);
-    // Replay, recovery and dedup pass verify. The hot path already hashed the
-    // part while it was written and does not read it again.
-    if (verify)
-      verifiedResourceBytes(
-        resource,
-        existsSync(path) ? path : this.uploads.partPath(upload.status.uploadId),
-      );
-    const linked = this.blobs.publishLink(this.uploads.partPath(upload.status.uploadId), sha);
-    const generation = effects ? effects.register(this.blobs.dir) : linked.generation;
+    const current = () => {
+      const row = readResourceRow(this.store, resource.resourceId);
+      if (!row)
+        throw resourceError(`no such resource: ${resource.resourceId}`, 404, "resource_not_found");
+      return row;
+    };
+    // Receipts survive byte release. Never link a released or expired resource again.
+    const gone = ({ state }: ReturnType<typeof current>) =>
+      state === "released" || state === "expired";
+    let generation: number | undefined;
+    if (!gone(current())) {
+      // Replay, recovery and dedup pass verify. The hot path already hashed the
+      // part while it was written and does not read it again.
+      if (verify)
+        await readVerifiedResourceFile(
+          resource,
+          existsSync(path) ? path : this.uploads.partPath(id),
+        );
+      const linked = await this.blobs.publishLink(this.uploads.partPath(id), sha);
+      // Another publication took the name meanwhile: its bytes are the ones served.
+      if (!linked.linked && !verify) await readVerifiedResourceFile(resource, path);
+      generation = effects ? effects.register(this.blobs.dir) : linked.generation;
+    }
+    // A release may have landed during the wait. It completes custody without the bytes: the
+    // new barrier covers it before the post-clear hook removes the part and the unowned blob.
+    const row = current();
+    const live = !gone(row);
+    const materialized = live ? generation! : this.store.mark();
     // The part stays through the durability barrier. Only the post-clear hook removes it.
     upload.state = "published";
     runMutation(this.store, (tx) => {
-      this.blobs.insertRow({
-        sha256: sha,
-        size: resource.sizeBytes,
-        inline: null,
-        file: path,
-        generation,
-      });
-      putResourceInTx(tx, { ...row, state: "ready" });
+      if (live) {
+        this.blobs.insertRow({
+          sha256: sha,
+          size: resource.sizeBytes,
+          inline: null,
+          file: path,
+          generation: materialized,
+        });
+        putResourceInTx(tx, { ...row, state: "ready" });
+      }
       putUploadInTx(tx, upload);
-      if (!effects)
-        this.obligations.materializeInTx(tx, "publish_blob", upload.status.uploadId, generation);
+      if (!effects) this.obligations.materializeInTx(tx, "publish_blob", id, materialized);
       tx.changes.blobChanged(sha);
-      tx.changes.uploadChanged(upload.status.uploadId);
+      tx.changes.uploadChanged(id);
     });
     return ControlResource.parse(resource);
   }
 
-  private recover(obligation: ObligationRow, effects: ObligationEffects): void {
+  private async recover(obligation: ObligationRow, effects: ObligationEffects): Promise<void> {
     const upload = readUploadRow(this.store, obligation.key);
     if (!upload?.finalization)
       throw new Error(`publication upload ${obligation.key} is unavailable`);
@@ -235,6 +260,6 @@ export class PublishBlob {
     if (resourceSha(upload.finalization.result) !== sha || upload.resourceId !== resource_id)
       throw new Error(`publication binding mismatch for ${obligation.key}`);
     // completeOpen owns rematerialization with this process's new registration.
-    this.complete(upload, effects, true);
+    await this.complete(upload, effects, true);
   }
 }

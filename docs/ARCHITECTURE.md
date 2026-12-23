@@ -6355,7 +6355,9 @@ start; the removal of an in-place envelope's artifact directory on dispose
 whose totals change each time (labeled `file.write_text`); the run's directory
 stubs (`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty
 files (`createReviewerArtifactContext`, its writes labeled `file.write_text`);
-and retention of a capture-refused source (`preserveCaptureSource`). Also, on
+retention of a capture-refused source (`preserveCaptureSource`); the unlink of a
+content-named blob, which stays in its owner check's section; and the per-namespace
+retention phases (`retention.lanes`, `retention.runtime`, both labeled). Also, on
 any harness, `threadReversalCorrections` reads each briefed turn's whole event
 log even when `answer.md` supplies the text. Claude's writer proof separately
 reads the run's journals, continuation sources and prior thread turns. Repeated
@@ -7352,7 +7354,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   whose sequence moved while it was staged) has no owner and is not collected
   until the orphan sweep of the next start reclaims it; this costs disk space
   only.
-  An upload part is that same write-through file, written incrementally on the
+  An upload is a row until its transfer begins: the POST creates no file. The part is
+  that same write-through file, created by the PUT's own open (the directory entry is
+  registered before the commit that receipts the bytes) and written incrementally on the
   libuv pool under the process's pool write gate
   ([Main thread and disk waits](#main-thread-and-disk-waits)), which concurrent
   uploads share with the engine's other pool writes. The bytes of each network
@@ -7376,9 +7380,24 @@ kept only for cold import and an independent frozen copy kept for tests.
   this process just wrote uses that digest and does not read the part again.
   Finalize drops the in-memory copy as soon as its first commit records the
   publication; a rejected `expectedSha256` keeps it for the next attempt. Dedup,
-  replay and recovery still read and check the bytes. A restart drops the
+  replay and recovery still read and check the bytes, on the pool. A restart drops the
   digest, so publication reads the part as before, and an unfinished PUT reopens
   at byte zero.
+  Finalize runs in two commits around one pool operation: the first commits the binding,
+  the `publishing` resource and the pending obligation, the hard link then runs on the
+  pool, and the second commits `ready` with the materialized obligation. The first commit
+  owns the digest, so no collection can take the name while the link waits. The row is
+  read again after the wait: a resource released meanwhile completes its custody without
+  coming back, and its bytes are collected. A link that finds the name taken checks the
+  bytes it would serve. A replay during the wait joins it (one flight per upload), so no
+  caller is answered with a result that is only reserved. The daemon's own model result
+  takes the same path, but its bytes are written before any row names them, and one
+  commit then records the finished upload: a crash in between leaves a file for the
+  orphan sweep and no row. None of these writes falls back to the request thread.
+  Once the publication's barrier cleared its obligation, the part is removed on the pool
+  too: an upload id is never used again. A content name can gain an owner at any moment,
+  and that owner trusts the file it finds, so the blob collection keeps its owner check
+  and its unlink in one synchronous section.
 - Schema version 2 adds the INV-135 `account_last_service` table to the
   version-1 DDL in place; no other row changes. Opening the store applies it
   automatically, before startup advances the root-authority floor, and the
@@ -7537,7 +7556,8 @@ kept only for cold import and an independent frozen copy kept for tests.
   decided on the request thread by one rule: the main thread records the
   generation of every committed change to a file's owner rows, the unlink
   waits for the barrier covering the latest one and, in a single synchronous
-  section, retries if the owner moved, keeps if an owner exists, else unlinks.
+  section, retries if the owner moved, keeps if an owner exists, else unlinks (an
+  upload part, whose name nobody can take again, on the pool).
   `EngineStore` owns this generation map; blob helpers, obligation completion
   and maintenance share it automatically, including when constructed separately.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop

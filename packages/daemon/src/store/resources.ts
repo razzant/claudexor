@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import {
   Attachment,
   ControlResource,
@@ -6,7 +5,7 @@ import {
   type ResourceAttachmentRef,
 } from "@claudexor/schema";
 import type { ResourceStorePort } from "../store-contracts.js";
-import { BlobFiles, deleteUnownedInlineInTx, sha256Hex } from "./blob-files.js";
+import { BlobFiles, deleteUnownedInlineInTx } from "./blob-files.js";
 import { runMutation } from "./mutation.js";
 import { Obligations, type ObligationRow } from "./obligations.js";
 import { PublishBlob } from "./publish-blob.js";
@@ -20,6 +19,7 @@ import {
   resourceError,
   resourceSha,
   purposeMismatch,
+  readVerifiedResourceFile,
   verifiedResourceBytes,
 } from "./resource-rows.js";
 import type { EngineStore } from "./store.js";
@@ -112,20 +112,23 @@ export class SqlResourceStore implements ResourceStorePort {
     assertModelRef(resource, ref);
     return readVerifiedResourceFile(resource, this.blobs.filePath(resourceSha(resource)));
   }
-  publishModel(bytes: Uint8Array): ModelPayloadRef {
-    const status = this.uploads.create({
-      purpose: "model",
-      kind: "file",
-      mime: "application/json",
-      name: "model-result.json",
-      sizeBytes: bytes.byteLength,
-    });
+  /** The daemon's own result: its bytes go to the disk before any row names them, so a crash
+   * leaves at most a file that the startup sweep removes. */
+  async publishModel(bytes: Uint8Array): Promise<ModelPayloadRef> {
+    const uploadId = await this.uploads.createWritten(
+      {
+        purpose: "model",
+        kind: "file",
+        mime: "application/json",
+        name: "model-result.json",
+        sizeBytes: bytes.byteLength,
+      },
+      bytes,
+    );
     try {
-      this.uploads.writeAll(status.uploadId, bytes);
-      return payloadRef(this.publisher.finalize(status.uploadId, `sha256:${sha256Hex(bytes)}`));
+      return payloadRef(await this.publisher.finalize(uploadId, undefined));
     } catch (error) {
-      if (!readUploadRow(this.store, status.uploadId)?.finalization)
-        this.uploads.discard(status.uploadId);
+      if (!readUploadRow(this.store, uploadId)?.finalization) this.uploads.discard(uploadId);
       throw error;
     }
   }
@@ -212,25 +215,4 @@ export class SqlResourceStore implements ResourceStorePort {
       .finally(() => this.cleanup.delete(pending));
     this.cleanup.add(pending);
   }
-}
-
-/** Same checks as `verifiedResourceBytes`, on the libuv pool. */
-async function readVerifiedResourceFile(resource: ControlResource, path: string): Promise<Buffer> {
-  let bytes: Buffer;
-  try {
-    bytes = await readFile(path);
-  } catch (error) {
-    const code =
-      error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
-    if (code === "ENOENT")
-      throw resourceError("resource blob is unavailable", 409, "resource_unavailable");
-    throw error;
-  }
-  if (bytes.length !== resource.sizeBytes || sha256Hex(bytes) !== resourceSha(resource))
-    throw resourceError(
-      "resource blob no longer matches finalized bytes",
-      409,
-      "resource_digest_mismatch",
-    );
-  return bytes;
 }
