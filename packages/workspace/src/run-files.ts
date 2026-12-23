@@ -249,7 +249,7 @@ function nativeSessions(run: string): RunNativeSessions | null {
   if (plainDirectory(join(run, "context"))) {
     // Validate the path kind before the canonical strict continuation read.
     const sourceFile = join(run, "context", "continuation.json");
-    if (kindOf(sourceFile) === "other" || kindOf(sourceFile) === "directory")
+    if (!["missing", "file"].includes(kindOf(sourceFile)))
       throw new Error(`native reference is not a plain file: ${sourceFile}`);
     sources = readContinuationSources(run, { strict: true }).map((source) => source.runDir);
   }

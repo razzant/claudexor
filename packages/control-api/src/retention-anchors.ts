@@ -59,7 +59,7 @@ export async function hasDueRunAnchors(
     const objects = join(anchors, "objects");
     let entries;
     try {
-      const present = measureSection("retention.anchors", () =>
+      const present = measureSection("retention.inventory", () =>
         [runtime, anchors, objects].every(plainDirectory),
       );
       if (!present) continue;
@@ -93,7 +93,11 @@ export async function survivingAnchorIds(
 ): Promise<Set<string>> {
   async function* survivors(): AsyncGenerator<RunFilesTarget> {
     for (const { runsDir } of projects) {
-      if (!plainDirectory(dirname(runsDir)) || !plainDirectory(runsDir)) continue;
+      signal?.throwIfAborted();
+      const present = measureSection("retention.inventory", () =>
+        [dirname(runsDir), runsDir].every(plainDirectory),
+      );
+      if (!present) continue;
       for (const entry of await readdir(runsDir, { withFileTypes: true })) {
         const dir = join(runsDir, entry.name);
         if (entry.name === RETIRING || deleted.has(dir)) continue;
@@ -134,26 +138,30 @@ export async function pruneRunAnchors(input: {
     if (input.named.has(`sha256:${anchor[1]}`)) continue;
     await yieldToAdmission();
     if (input.signal?.aborted) break;
-    for (const parent of parents) {
-      const current = lstatSync(parent.path);
-      if (
-        !current.isDirectory() ||
-        current.dev !== parent.stat.dev ||
-        current.ino !== parent.stat.ino
-      )
-        throw new Error(`anchor directory changed: ${parent.path}`);
-    }
-    const path = join(objects, entry.name);
-    const observed = lstatSync(path);
-    if (!observed.isFile() || observed.mtimeMs >= input.cutoff) continue;
-    if (!input.current()) break;
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.mtimeMs >= input.cutoff) continue;
-    const key = `${stat.dev}:${stat.ino}`;
-    const unlinks = input.dryRun ? (input.planned.get(key) ?? 0) : 0;
-    if (!input.dryRun) unlinkSync(path);
-    else input.planned.set(key, unlinks + 1);
-    if (stat.nlink === unlinks + 1) bytes += stat.size;
+    const freed = measureSection("retention.inventory", () => {
+      for (const parent of parents) {
+        const current = lstatSync(parent.path);
+        if (
+          !current.isDirectory() ||
+          current.dev !== parent.stat.dev ||
+          current.ino !== parent.stat.ino
+        )
+          throw new Error(`anchor directory changed: ${parent.path}`);
+      }
+      const path = join(objects, entry.name);
+      const observed = lstatSync(path);
+      if (!observed.isFile() || observed.mtimeMs >= input.cutoff) return 0;
+      if (!input.current()) return null;
+      const stat = lstatSync(path);
+      if (!stat.isFile() || stat.mtimeMs >= input.cutoff) return 0;
+      const key = `${stat.dev}:${stat.ino}`;
+      const unlinks = input.dryRun ? (input.planned.get(key) ?? 0) : 0;
+      if (!input.dryRun) unlinkSync(path);
+      else input.planned.set(key, unlinks + 1);
+      return stat.nlink === unlinks + 1 ? stat.size : 0;
+    });
+    if (freed === null) break;
+    bytes += freed;
   }
   return bytes;
 }

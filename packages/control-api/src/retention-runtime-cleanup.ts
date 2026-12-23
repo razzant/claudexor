@@ -158,7 +158,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
         ).freedBytes;
       }
       if (!input.dryRun && input.proofCurrent()) {
-        measureSection("retention.runtime", () =>
+        measureSection("retention.inventory", () =>
           pruneEmptyRuntimeDirectories(runtime, Date.parse(input.startedAt), (path, error) =>
             input.errors.push(
               `runtime cleanup ${path}: ${error instanceof Error ? error.message : String(error)}`,

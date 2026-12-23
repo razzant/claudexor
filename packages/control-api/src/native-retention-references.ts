@@ -51,12 +51,13 @@ export async function retainedNativeSessions(
       if (/^[0-9a-f]{64}$/.test(hash)) runStores.push(join(projects, hash, "runs"));
     // The folderless Ask and one-shot stores hold retained runs too (#503).
     runStores.push(...globalRunStores().map((store) => store.runsDir));
-    for (const runs of runStores)
+    for (const runs of runStores) {
+      signal?.throwIfAborted();
       for (const id of await directories(runs)) {
-        signal?.throwIfAborted();
         const dir = join(runs, id);
         if (id !== RETIRING && wanted(dir)) yield { dir };
       }
+    }
   }
   await read(stored());
   for (const dir of runDirs) sources.add(dir);

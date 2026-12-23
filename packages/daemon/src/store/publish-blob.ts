@@ -216,14 +216,12 @@ export class PublishBlob {
     if (!gone(current())) {
       // Replay, recovery and dedup pass verify. The hot path already hashed the
       // part while it was written and does not read it again.
-      if (verify)
-        await readVerifiedResourceFile(
-          resource,
-          existsSync(path) ? path : this.uploads.partPath(id),
-        );
-      const linked = await this.blobs.publishLink(this.uploads.partPath(id), sha);
+      const part = this.uploads.partPath(id);
+      const checked = verify ? (existsSync(path) ? path : part) : null;
+      if (checked) await readVerifiedResourceFile(resource, checked);
+      const linked = await this.blobs.publishLink(part, sha);
       // Another publication took the name meanwhile: its bytes are the ones served.
-      if (!linked.linked && !verify) await readVerifiedResourceFile(resource, path);
+      if (!linked.linked && checked !== path) await readVerifiedResourceFile(resource, path);
       generation = effects ? effects.register(this.blobs.dir) : linked.generation;
     }
     // A release may have landed during the wait. It completes custody without the bytes: the

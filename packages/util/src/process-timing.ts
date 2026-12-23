@@ -47,11 +47,7 @@ export type SyncOperation =
   | "daemon.log_line"
   | "retention.inventory"
   | "retention.candidate"
-  | RetentionPhase
   | "prune.terminal";
-/** The parts of a retention pass that stay on the main thread beside its candidate checks. */
-type RetentionPhase =
-  "retention.lanes" | "retention.anchors" | "retention.runtime" | "retention.native";
 /** Classes of main-thread work the daemon attributes (`timing.work`). */
 export type WorkClass =
   | "control.handler"
@@ -62,7 +58,6 @@ export type WorkClass =
   | "process.launch"
   | "retention.inventory"
   | "retention.candidate"
-  | RetentionPhase
   | "prune.terminal";
 type WorkTotals = { count: number; totalMs: number; maxMs: number };
 const noWork = (): WorkTotals => ({ count: 0, totalMs: 0, maxMs: 0 });
@@ -125,11 +120,11 @@ export class ProcessTiming {
   private windowEndedAt: string | null = null;
 
   /** Main-thread time of one section of `kind`, by harness for run streams. Past
-   * 50 keys a new harness folds into `other`, so with the thirteen classes the facts
+   * 54 keys a new harness folds into `other`, so with the nine classes the facts
    * never exceed 64 keys. In memory only. */
   recordWork(kind: WorkClass, durationMs: number, harness: string | null = null): void {
     if (!Number.isFinite(durationMs) || durationMs < 0) return;
-    if (harness !== null && this.work.size >= 50 && !this.work.has(`${kind}\0${harness}`))
+    if (harness !== null && this.work.size >= 54 && !this.work.has(`${kind}\0${harness}`))
       harness = "other";
     const key = `${kind}\0${harness ?? ""}`;
     let entry = this.work.get(key);
@@ -230,7 +225,7 @@ export class ProcessTiming {
   }
 
   /** What the last completed window measured: its three longest labeled sections and the
-   * time of each class of work, largest first. No histogram is read. */
+   * time of its eight largest classes of work. No histogram is read. */
   windowSections(): { longest: SyncSample[]; work: Record<string, WorkTotals> } {
     const work = [...this.work.values()].flatMap(({ kind, harness, window }) =>
       window?.count ? [{ key: harness === null ? kind : `${kind}:${harness}`, window }] : [],

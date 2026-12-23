@@ -9,16 +9,11 @@ import {
 } from "@claudexor/workspace";
 
 const PAGE_RUNS = 256;
-const SECTION = {
-  keep: "retention.candidate",
-  anchors: "retention.anchors",
-  native: "retention.native",
-} as const;
 
 /** The caller without a maintenance worker: one run, then a turn for its other work. */
 const inline: RunFilesReader = async (read, runs) => {
   await yieldToAdmission();
-  return [measureSection(SECTION[read], () => readRunFiles(read, runs[0]!))];
+  return [measureSection("retention.inventory", () => readRunFiles(read, runs[0]!))];
 };
 
 /** Every run of `runs` with its row, read in bounded pages. A failed page ends the walk. */
@@ -37,6 +32,7 @@ export async function* readRuns<K extends RunFilesRead, T extends RunFilesTarget
   };
   let page: T[] = [];
   for await (const run of runs) {
+    signal?.throwIfAborted();
     page.push(run);
     if (page.length < PAGE_RUNS) continue;
     yield* rowsOf(page);

@@ -223,7 +223,7 @@ export const EXTERNAL_WRITE_BLOCK_BYTES = 1 << 20;
  * `committed` runs after each write returns, with a view of the written bytes
  * valid only during the call and the bytes written so far.
  * A write already sitting in the pool finishes before the next `accept`.
- * Each pool operation (the open with its truncate, every write, the close)
+ * Each pool operation (the open, every write, the close)
  * holds one slot of the upload gate until it returns, so a transfer waiting for
  * its next chunk from the network holds none. `cancelled` runs while the open
  * or a write waits for a slot and may throw. The close waits for its slot even
@@ -240,20 +240,10 @@ export async function writeExternalIncremental(
   },
 ): Promise<number> {
   const blockBytes = Math.min(EXTERNAL_WRITE_BLOCK_BYTES, hooks?.expectedBytes || Infinity);
-  const handle = await withPoolWriteSlot(hooks?.cancelled, async () => {
-    const opened = await open(
-      path,
-      externalWriteFlags(constants.O_RDWR | constants.O_CREAT),
-      0o600,
-    );
-    try {
-      await opened.truncate(0);
-      return opened;
-    } catch (error) {
-      await opened.close().catch(() => undefined);
-      throw error;
-    }
-  });
+  const fromZero = constants.O_RDWR | constants.O_CREAT | constants.O_TRUNC;
+  const handle = await withPoolWriteSlot(hooks?.cancelled, () =>
+    open(path, externalWriteFlags(fromZero), 0o600),
+  );
   let received = 0;
   let closed = false;
   const close = async (): Promise<void> => {

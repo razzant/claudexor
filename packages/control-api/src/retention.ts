@@ -174,6 +174,7 @@ export async function runRetentionPass(
   let truncated = false;
   let invalidated = false;
   let invalidationReason = "retention references changed during inventory";
+  let invalidationClass: "references_changed" | "cleanup_suppressed" = "references_changed";
   // A committed finish that throws may already have removed part of its tree: the
   // receipt then reports freed_bytes as a lower bound, never a measured total.
   let effectsUnknown = false;
@@ -249,12 +250,14 @@ export async function runRetentionPass(
     const batch = projects.slice(index, index + PROJECTS_READ_AHEAD);
     for (const project of batch) listed.set(project, []);
     async function* targets() {
-      for (const project of batch)
+      for (const project of batch) {
+        deps.signal?.throwIfAborted();
         for (const runId of await listSubdirs(project.runsDir)) {
           const record = recordsById.get(runId);
           const evidence = recordKeepReason(runId, record, referenced, runCutoff) === null;
           yield { project, runId, dir: join(project.runsDir, runId), evidence };
         }
+      }
     }
     for await (const [run, facts] of readRuns("keep", targets(), deps.readRunFiles, deps.signal))
       if (facts) listed.get(run.project)!.push({ runId: run.runId, root: run.dir, facts });
@@ -266,18 +269,17 @@ export async function runRetentionPass(
     await refreshProof();
     if (!proofCurrent()) break;
     if (deferred(project)) continue;
-    const before = deletions;
+    // Its runs carry their expiry marker already: no row read ahead shows them.
     await recoverPending(project.runsDir, "runs", project.root);
     if (truncated || deps.signal?.aborted) break;
-    // Rows read ahead of a recovery still show the runs it finished.
-    if (deletions !== before) listed.delete(project);
     let runs: ListedRun[];
     try {
       runs = await listRuns(index);
     } catch (error) {
       if (deps.signal?.aborted) break;
       invalidated = true;
-      invalidationReason = `run files could not be read: ${String(error)}`;
+      invalidationClass = "cleanup_suppressed";
+      invalidationReason = `run files could not be read; remaining candidates kept: ${String(error)}`;
       errors.push(invalidationReason);
       break;
     }
@@ -492,14 +494,15 @@ export async function runRetentionPass(
   }
   if (invalidated) {
     holds.push({
-      class: "references_changed",
+      class: invalidationClass,
       count: 1,
       example: invalidationReason,
     });
     deps.onTruncated?.();
-    errors.push(
-      "retention references changed during inventory; remaining candidates kept; retry with a fresh snapshot",
-    );
+    if (invalidationClass === "references_changed")
+      errors.push(
+        "retention references changed during inventory; remaining candidates kept; retry with a fresh snapshot",
+      );
   }
 
   // Advisory data-root disclosure (never a deletion surface): a failed scan

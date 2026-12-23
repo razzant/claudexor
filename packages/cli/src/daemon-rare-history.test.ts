@@ -313,7 +313,7 @@ describe("daemon log writer and rare history (#688, #707)", () => {
     });
     const sample = { operation: "daemon.log_line", durationMs: 4_321 } as const;
     const longest = [{ ...sample, at: "2026-08-13T12:34:55.000Z" }];
-    const work = { "retention.native": { count: 9, totalMs: 5_000, maxMs: 4_321 } };
+    const work = { "retention.inventory": { count: 9, totalMs: 5_000, maxMs: 4_321 } };
     vi.spyOn(processTiming, "windowSections").mockReturnValue({ longest, work });
     const message = loopStallMessage(
       {

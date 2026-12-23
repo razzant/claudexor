@@ -87,24 +87,12 @@ export class SqlUploads {
     this.bindings = new UploadBindings(store);
   }
 
-  /** Omitting a caller key mints a new internal upload, with no historical replay or SQL idempotency row. */
-  create(raw: unknown, callerKey?: string): ControlUploadStatus {
+  create(raw: unknown, key: string): ControlUploadStatus {
     const request = ControlUploadCreateRequest.parse(raw);
     const requestDigest = hashJson(request);
-    const key = callerKey ?? newId("model-create");
-    const prior =
-      callerKey === undefined
-        ? undefined
-        : this.bindings.lookup("create", key, requestDigest, undefined, request);
+    const prior = this.bindings.lookup("create", key, requestDigest, undefined, request);
     if (prior) return ControlUploadStatus.parse(prior.result);
-    return this.open(
-      request,
-      "create",
-      uploadKeyDigest("create", key),
-      requestDigest,
-      undefined,
-      callerKey !== undefined,
-    );
+    return this.open(request, "create", uploadKeyDigest("create", key), requestDigest);
   }
 
   /** The import's key binds this upload in the same transaction that creates it. */
@@ -113,7 +101,7 @@ export class SqlUploads {
     binding: UploadImportBinding,
     requestDigest: string,
   ): ControlUploadStatus {
-    return this.open(request, "import", binding.keyDigest, requestDigest, binding, true);
+    return this.open(request, "import", binding.keyDigest, requestDigest, binding);
   }
 
   private open(
@@ -122,7 +110,6 @@ export class SqlUploads {
     keyDigest: string,
     requestDigest: string,
     importBinding?: UploadImportBinding,
-    bindKey = true,
   ): ControlUploadStatus {
     const uploadId = newId("upl");
     const status = ControlUploadStatus.parse({
@@ -140,18 +127,17 @@ export class SqlUploads {
         sql: true,
         ...(importBinding ? { import: importBinding } : {}),
       });
-      if (bindKey)
-        bindIdempotencyInTx(tx, {
-          owner: "upload",
-          pid: 0,
-          keyDigest,
-          operation,
-          requestDigest,
-          targetId: uploadId,
-          // The import projection is derived from its upload; only create stores a reply.
-          ...(operation === "create" ? { result: status } : {}),
-          createdAt: tx.now().toISOString(),
-        });
+      bindIdempotencyInTx(tx, {
+        owner: "upload",
+        pid: 0,
+        keyDigest,
+        operation,
+        requestDigest,
+        targetId: uploadId,
+        // The import projection is derived from its upload; only create stores a reply.
+        ...(operation === "create" ? { result: status } : {}),
+        createdAt: tx.now().toISOString(),
+      });
       tx.changes.uploadChanged(uploadId);
     });
     return status;

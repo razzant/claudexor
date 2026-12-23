@@ -86,19 +86,19 @@ describe("bounded process timing", () => {
     timing.recordWork("run.stream", 7, "codex");
     timing.roll(10_000, "2026-12-23T00:00:10.000Z");
     for (const durationMs of [900, 1_200, 10, 1_100]) {
-      expect(timing.recordSync("retention.native", durationMs)).toBe(false);
-      timing.recordWork("retention.native", durationMs);
+      expect(timing.recordSync("retention.inventory", durationMs)).toBe(false);
+      timing.recordWork("retention.inventory", durationMs);
     }
     timing.recordWork("run.stream", 40, "codex");
     timing.roll(10_000, "2026-12-23T00:00:20.000Z");
     const closed = timing.windowSections();
     expect(closed.longest.map((s) => [s.operation, s.durationMs])).toEqual([
-      ["retention.native", 1_200],
-      ["retention.native", 1_100],
-      ["retention.native", 900],
+      ["retention.inventory", 1_200],
+      ["retention.inventory", 1_100],
+      ["retention.inventory", 900],
     ]);
     expect(closed.work).toEqual({
-      "retention.native": { count: 4, totalMs: 3_210, maxMs: 1_200 },
+      "retention.inventory": { count: 4, totalMs: 3_210, maxMs: 1_200 },
       "run.stream:codex": { count: 1, totalMs: 40, maxMs: 40 },
     });
     // A quiet window names nothing: an old hold never sticks to a later one.

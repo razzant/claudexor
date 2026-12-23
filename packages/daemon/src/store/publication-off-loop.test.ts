@@ -1,18 +1,15 @@
-import fs, {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import fs, { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 import { sha256Hex } from "./blob-files.js";
+import { readUploadRow } from "./resource-rows.js";
+import { createSqlDaemonServices } from "./sql-daemon-services.js";
+import { EngineStore } from "./store.js";
 import {
+  builtWorker,
   chunks,
   resourceFixture,
   uploaded,
@@ -24,13 +21,38 @@ import {
 const gate = vi.hoisted(() => ({
   links: 0,
   held: null as null | { entered: () => void; released: Promise<void> },
+  /** What fails next, once: a part's creation, its second block, or the link. */
+  fails: null as null | "create" | "second block" | "link",
 }));
+const full = () => Object.assign(new Error("fixture disk full"), { code: "ENOSPC" });
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const part = String(args[0]).endsWith(".part");
+      if (part && gate.fails === "create") {
+        gate.fails = null;
+        throw full();
+      }
+      const handle = await actual.open(...args);
+      if (!part || gate.fails !== "second block") return handle;
+      const write = handle.write.bind(handle) as (...args: unknown[]) => Promise<unknown>;
+      let blocks = 0;
+      handle.write = (async (...args: unknown[]) => {
+        blocks += 1;
+        if (blocks < 2) return write(...args);
+        gate.fails = null;
+        throw full();
+      }) as typeof handle.write;
+      return handle;
+    },
     link: async (...args: Parameters<typeof actual.link>) => {
       gate.links += 1;
+      if (gate.fails === "link") {
+        gate.fails = null;
+        throw Object.assign(new Error("fixture link EIO"), { code: "EIO" });
+      }
       const held = gate.held;
       gate.held = null;
       if (held) {
@@ -66,6 +88,7 @@ async function fixture() {
 }
 afterEachClosed(async () => {
   gate.held = null;
+  gate.fails = null;
   const owned = roots.splice(0);
   for (const f of fixtures.splice(0)) await f.close();
   return () => {
@@ -170,37 +193,66 @@ describe("publication off the request thread", () => {
     expect(gate.links).toBe(1);
   });
 
-  it("serves the winner of a raced name only when it holds the same bytes", async () => {
+  it("serves the winner of a raced name only when it holds the same bytes, also on a retry", async () => {
     const f = await fixture();
-    for (const [key, winner, outcome] of [
-      ["same", "test", "ready"],
-      ["torn", "tes!", "publishing"],
+    const blob = f.blobs.filePath(sha256Hex(Buffer.from("test")));
+    for (const [key, winner, outcome, retry] of [
+      ["same", "test", "ready", false],
+      ["torn", "tes!", "publishing", false],
+      ["same-retry", "test", "ready", true],
+      ["torn-retry", "tes!", "publishing", true],
     ] as const) {
-      const held = holdNextLink();
       const upload = await uploaded(f, key);
-      const publishing = f.resources.finalize(upload.uploadId, undefined, `${key}-finalize`);
+      const finalize = () => f.resources.finalize(upload.uploadId, undefined, `${key}-finalize`);
+      if (retry) {
+        // The retry checks the part, then loses the name to a file it has not read.
+        gate.fails = "link";
+        await expect(finalize()).rejects.toThrow(/EIO/);
+      }
+      const held = holdNextLink();
+      const publishing = finalize();
       await held.entered;
-      writeFileSync(f.blobs.filePath(sha256Hex(Buffer.from("test"))), winner);
+      const id = readUploadRow(f.store, upload.uploadId)!.resourceId!;
+      writeFileSync(blob, winner);
       held.release();
-      const id = (
-        f.store.prepare("SELECT id FROM resource WHERE state='publishing'").get() as { id: string }
-      ).id;
       if (outcome === "ready") await publishing;
       else await expect(publishing).rejects.toMatchObject({ code: "resource_digest_mismatch" });
       expect(state(f, id)).toBe(outcome);
-      rmSync(f.blobs.filePath(sha256Hex(Buffer.from("test"))));
+      rmSync(blob);
     }
   });
 
-  it("leaves no row and no file of a result whose bytes did not reach the disk", async () => {
+  it("answers a full disk on the transfer, and leaves no row and no file of an unfinished result", async () => {
     const f = await fixture();
-    mkdirSync(f.store.paths.resourceStore, { recursive: true });
-    writeFileSync(f.store.paths.uploads, "not a directory");
-    await expect(f.resources.publishModel(Buffer.from("{}"))).rejects.toThrow();
-    expect(f.store.prepare("SELECT count(*) AS n FROM upload").get()).toEqual({ n: 0 });
-    expect(f.store.prepare("SELECT count(*) AS n FROM resource").get()).toEqual({ n: 0 });
-    rmSync(f.store.paths.uploads);
-    const ref = await f.resources.publishModel(Buffer.from("{}"));
-    expect(f.resources.readModel(ref).toString()).toBe("{}");
+    const upload = f.resources.create(uploadRequest, "full");
+    gate.fails = "create";
+    await expect(f.resources.write(upload.uploadId, chunks("test"))).rejects.toMatchObject({
+      code: "store_full",
+      status: 507,
+    });
+    expect(f.resources.status(upload.uploadId).state).toBe("cancelled");
+    const rows = () => f.store.prepare("SELECT count(*) AS n FROM upload").get();
+    const before = rows();
+    const result = Buffer.alloc(1_500_000, 3); // two blocks
+    gate.fails = "second block";
+    await expect(f.resources.publishModel(result)).rejects.toMatchObject({ code: "store_full" });
+    expect(rows()).toEqual(before);
+    expect(files(f.store.paths.uploads)).toEqual([]);
+    expect(f.resources.readModel(await f.resources.publishModel(result))).toEqual(result);
+  });
+
+  it("closes with the parts of its last publications removed", async () => {
+    const f = await fixture();
+    await f.close();
+    const store = await EngineStore.open({
+      daemonDir: join(roots.at(-1)!, "daemon"),
+      workerEntry: builtWorker("flusher-worker.js"),
+    });
+    const graph = createSqlDaemonServices(store, { purgeFiles: async () => [] });
+    await graph.resources.publishModel(Buffer.from("{}"));
+    expect(files(store.paths.uploads)).toHaveLength(1);
+    await graph.close();
+    await store.close();
+    expect(files(store.paths.uploads)).toEqual([]);
   });
 });

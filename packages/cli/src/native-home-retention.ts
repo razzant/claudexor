@@ -169,7 +169,7 @@ export function createNativeHomeRetention(deps: {
               maxDeletions: remaining,
               canPrune: () => {
                 try {
-                  const current = measureSection("retention.native", canPrune);
+                  const current = measureSection("retention.inventory", canPrune);
                   vetoed ||= !current;
                   return current;
                 } catch (error) {

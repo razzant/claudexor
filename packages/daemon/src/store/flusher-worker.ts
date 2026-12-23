@@ -47,8 +47,6 @@ export async function runFlusherWorker(port: MessagePort, data: FlusherWorkerDat
   const db = new sqlite.DatabaseSync(data.dbPath, { timeout: 0 });
   applyPragmas(db, FLUSHER_CONNECTION_PRAGMAS);
   const dataVersion = db.prepare("PRAGMA data_version");
-  // An SQLite that does not know NOOP reads the unknown mode as PASSIVE: every
-  // periodic pass then checkpoints, which costs the writer syncs and is never wrong.
   const logLength = db.prepare("PRAGMA wal_checkpoint(NOOP)");
   const passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
   const counters: FlusherCounters = {
@@ -78,7 +76,6 @@ export async function runFlusherWorker(port: MessagePort, data: FlusherWorkerDat
 
   const checkpointRow = (statement: typeof passive) => {
     const row = statement.get() as Record<"busy" | "log" | "checkpointed", number | bigint>;
-    if (row.busy) counters.busyPassive += 1;
     return {
       busy: Number(row.busy),
       log: Number(row.log),
@@ -154,12 +151,11 @@ export async function runFlusherWorker(port: MessagePort, data: FlusherWorkerDat
         at: Date.now(),
       },
     });
-    if (
-      checkpoint &&
+    const due =
+      checkpoint !== null &&
       checkpoint.log >= FLUSHER_CHECKPOINT_FRAMES &&
-      checkpoint.checkpointed < checkpoint.log
-    )
-      checkpointRow(passive);
+      checkpoint.checkpointed < checkpoint.log;
+    if (due && checkpointRow(passive).busy) counters.busyPassive += 1;
   };
 
   const stop = (): void => {

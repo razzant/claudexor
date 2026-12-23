@@ -94,6 +94,7 @@ describe("runs read off the request thread", () => {
     ];
     const free = seedRun(runsDir, "free");
     let away = false;
+    const evidence = new Map<string, boolean | undefined>();
     const onThread: string[] = [];
     const spies = (["readFileSync", "existsSync", "lstatSync", "statSync"] as const).map((name) => {
       const original = fs[name] as (...args: unknown[]) => unknown;
@@ -108,6 +109,7 @@ describe("runs read off the request thread", () => {
         referencedRunIds: () => new Set(["named"]),
         readRunFiles: async (read, runs) => {
           away = true;
+          if (read === "keep") for (const run of runs) evidence.set(run.dir, run.evidence);
           try {
             return readRunFilesPage(read, runs, 50);
           } finally {
@@ -120,6 +122,14 @@ describe("runs read off the request thread", () => {
       for (const spy of spies) spy.mockRestore();
       syncBuiltinESMExports();
     }
+    // A run its records keep costs no evidence read anywhere.
+    expect([...evidence]).toEqual(
+      expect.arrayContaining([
+        [kept[0], true],
+        [kept[1], false],
+        [free, true],
+      ]),
+    );
     for (const dir of kept) expect(onThread.filter((path) => path.startsWith(dir))).toEqual([]);
     expect(onThread).toContain(join(free, "final", "work_product.yaml"));
   });
@@ -130,10 +140,12 @@ describe("runs read off the request thread", () => {
       const runsDir = store();
       const stale = seedRun(runsDir, "stale");
       const neighbor = seedRun(runsDir, "neighbor");
+      let changed = false;
       const receipt = await pass([runsDir], {
         readRunFiles: async (read, runs) => {
-          const rows = readRunFilesPage(read, runs, 50);
-          if (read === "keep") {
+          const rows = readRunFilesPage(read, runs, 0);
+          if (read === "keep" && !changed && runs[0]!.dir === stale) {
+            changed = true;
             if (change === "held")
               writeFileSync(join(stale, "final", "work_product.yaml"), "kind: patch\nmeta: {}\n");
             if (change === "expired") writeFileSync(join(stale, "tombstone.yaml"), "run_id: x\n");
@@ -145,6 +157,7 @@ describe("runs read off the request thread", () => {
           return rows;
         },
       });
+      expect(changed).toBe(true);
       expect(receipt.deleted_runs.map((run) => run.run_id)).toEqual(["neighbor"]);
       expect(existsSync(join(stale, "final", "failure.yaml"))).toBe(true);
       expect(existsSync(join(neighbor, "final"))).toBe(false);
@@ -165,10 +178,35 @@ describe("runs read off the request thread", () => {
     const cut = await pass(stores, { readRunFiles: lost });
     expect(cut.truncated).toBe(true);
     expect(cut.errors.join("\n")).toContain("the maintenance worker exited with code 1");
+    expect(cut.holds).toMatchObject([{ class: "cleanup_suppressed" }]);
+    expect(cut.errors.join("\n")).not.toContain("references changed");
     expect(cut.deleted_runs).toHaveLength(2);
     const rest = await pass(stores, { readRunFiles: page() });
     expect(rest.deleted_runs).toHaveLength(1);
     expect(rest.truncated).toBe(false);
+  });
+
+  it("ends a page at its budget, and a listing at the pass's cancellation", async () => {
+    const runsDir = store();
+    const runs = ["a", "b", "c"].map((id) => ({ dir: seedRun(runsDir, id) }));
+    expect(readRunFilesPage("keep", runs, 0)).toHaveLength(1);
+    expect(readRunFilesPage("keep", runs, Infinity)).toHaveLength(3);
+    const stop = new AbortController();
+    let listed = 0;
+    const reader = vi.fn() as unknown as RunFilesReader;
+    const walk = async () => {
+      const targets = function* () {
+        for (const run of runs) {
+          listed += 1;
+          stop.abort(new Error("stopping"));
+          yield run;
+        }
+      };
+      for await (const row of readRuns("keep", targets(), reader, stop.signal)) void row;
+    };
+    await expect(walk()).rejects.toThrow("stopping");
+    expect(listed).toBe(1);
+    expect(reader).not.toHaveBeenCalled();
   });
 
   it("sends the rest of a short page again and keeps each row with its run", async () => {

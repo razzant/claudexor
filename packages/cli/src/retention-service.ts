@@ -218,7 +218,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
                   morePending = true;
                 } else if (!references.protectedProjectRoots.has(root))
                   deletedLanes += measureSection(
-                    "retention.lanes",
+                    "retention.inventory",
                     () => sweepOrphanLanes(runtime, ids).length,
                   );
               } catch (error) {

@@ -289,8 +289,8 @@ describeStore("flusher protocol", () => {
       const waiter = store.flushed();
       store.flusherControl.requestExit(3);
       // This reader predates the commit. A restart has to prove a barrier even
-      // though the checkpoint cannot reach the new frames.
-      commitRows(store, 5);
+      // though the checkpoint it attempts cannot reach the new frames.
+      commitRows(store, FLUSHER_CHECKPOINT_FRAMES);
       const failure = (await waiter.catch((error: unknown) => error)) as StoreFlushUnavailableError;
       expect(failure).toBeInstanceOf(StoreFlushUnavailableError);
       expect(failure).toMatchObject({
@@ -317,6 +317,8 @@ describeStore("flusher protocol", () => {
       expect(report.dirsSynced).toEqual([dir]);
       expect(report.g).toBeGreaterThan(gReg + 1);
       expect(store.facts().flusher.pending_registrations).toBe(0);
+      const pinnedStill = (await pass(store, seen)).checkpoint!;
+      expect(pinnedStill.checkpointed).toBeLessThan(pinnedStill.log);
 
       // T-BAR-5: both public schemas can express this failure.
       const startedAt = new Date().toISOString();
@@ -348,6 +350,34 @@ describeStore("flusher protocol", () => {
 });
 
 describeStore("a waiting flushed() wakes the flusher", () => {
+  it("answers a pass before it copies the log's pages", async () => {
+    const store = await openStore({ manualTick: true });
+    const { port1, port2 } = new MessageChannel();
+    const length = () =>
+      store.prepare("PRAGMA wal_checkpoint(NOOP)").get() as { log: number; checkpointed: number };
+    let answered: ReturnType<typeof length> | undefined;
+    const post = vi.spyOn(port1, "postMessage").mockImplementation((event: FlusherEvent) => {
+      if (event.type === "synced") answered = length();
+    });
+    try {
+      await runFlusherWorker(port1, {
+        [STORE_WORKER_DATA_KEY]: "flusher",
+        dbPath: store.paths.database,
+        hooks: { manualTick: true },
+      });
+      commitRows(store, FLUSHER_CHECKPOINT_FRAMES);
+      port1.emit("message", { type: "tick" });
+      expect(answered!.checkpointed).toBeLessThan(answered!.log);
+      const copied = length();
+      expect(copied.checkpointed).toBe(copied.log);
+    } finally {
+      port1.emit("message", { type: "stop" });
+      port1.close();
+      port2.close();
+      post.mockRestore();
+    }
+  });
+
   it("keeps the original deadline after an early barrier and adds no early pass under sustained demand", async () => {
     const store = await openStore({ manualTick: true });
     const { port1, port2 } = new MessageChannel();

@@ -4504,8 +4504,8 @@ it stale. Maximum delay or late close ≥1 s records `loop_stall` with current
 RSS and heap used in bytes. `worstSyncInWindow` names the three longest labeled
 sections of that same window (the lifetime top 32 of `worstSync` stops taking
 one-second sections after the first bad hour) and `work` the time of its eight
-largest classes of work. The part of the busy share that neither covers is
-unlabeled, which is a fact too: timing alone cannot identify its cause.
+largest classes of work. The two overlap and neither is complete, so the rest of the
+busy share is not a measured remainder. Timing alone cannot identify a cause.
 
 The root owner writes JSON stages and `[time] message` lines to `claudexord.log`
 (16 KiB per record, 256 KiB per generation). Opens check parent privacy, owner,
@@ -4540,8 +4540,7 @@ timestamp. Labels cover `store.begin_immediate`, `store.commit`, `store.external
 so clients can parse status from engines that report those synchronous spans.
 `process.identity_capture`, `run.telemetry_write`, `metrics.harness_write`,
 `file.write_text`, `file.capture_write`, `daemon.log_line`, `retention.inventory`,
-`retention.candidate`, `retention.lanes`, `retention.anchors`, `retention.runtime`,
-`retention.native` and `prune.terminal` name the synchronous
+`retention.candidate` and `prune.terminal` name the synchronous
 work that stays on the main thread by design ([Main thread and disk waits](#main-thread-and-disk-waits)).
 Detail and summary report worker queue/projection wall time in `bulk`.
 The `work` array in `timing` records count, total milliseconds and the longest
@@ -4554,10 +4553,9 @@ and aside interfaces. A queued append counts a second section when the durable w
 lands and its persistence and live-reader callbacks run. `store.commit` measures store commits, `catalog.read`
 measures catalog parsing, `process.launch` measures child launch and identity
 capture (plus parsing the output of a Codex login probe), and `retention.inventory`,
-`retention.candidate`, `retention.lanes`, `retention.anchors`, `retention.runtime`,
-`retention.native`, and `prune.terminal` measure main-thread retention
-reconciliation, candidate checks, the lane sweep, anchor objects, empty runtime
-directories, native session files, and command pruning. Each section subtracts
+`retention.candidate`, and `prune.terminal` measure main-thread retention
+reconciliation (with the lane and empty-directory sweeps, anchor objects and the
+recheck before a native session file goes), candidate checks, and command pruning. Each section subtracts
 the time spent in nested sections. Work resuming after an `await` counts only
 when another measured section starts. Work outside the sections is unattributed.
 The counters live in memory.
@@ -6339,8 +6337,10 @@ read-modify-write of `harness-metrics.json`), `file.write_text` (a remaining
 synchronous text or JSON write, which creates its directory only when the write
 proves it missing), `file.capture_write` (a chunk of a Git child's output streamed
 to its capture file: the capture projection is synchronous and the child's output
-has no other backpressure) and `daemon.log_line` (a daemon log line through the
-bounded writer, which rotates with synchronous calls).
+has no other backpressure), `daemon.log_line` (a daemon log line through the
+bounded writer, which rotates with synchronous calls) and, for the parts of a
+retention pass whose check and removal are one step (lanes, empty directories, anchor
+objects, the final recheck of a run), `retention.inventory` and `retention.candidate`.
 
 **Not covered yet.** These synchronous sites run on paths whose count grows with
 work and are not converted or labeled: resolving and inspecting each spawned
@@ -6356,8 +6356,8 @@ whose totals change each time (labeled `file.write_text`); the run's directory
 stubs (`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty
 files (`createReviewerArtifactContext`, its writes labeled `file.write_text`);
 retention of a capture-refused source (`preserveCaptureSource`); the unlink of a
-content-named blob, which stays in its owner check's section; and the per-namespace
-retention phases (`retention.lanes`, `retention.runtime`, both labeled). Also, on
+content-named blob, which stays in its owner check's section; and the first finalize of
+an upload after a restart, which reads the whole part to hash it. Also, on
 any harness, `threadReversalCorrections` reads each briefed turn's whole event
 log even when `answer.md` supplies the text. Claude's writer proof separately
 reads the run's journals, continuation sources and prior thread turns. Repeated
@@ -6652,8 +6652,11 @@ objects it names; the vendor sessions it can continue and the runs it continued 
 The main thread holds the truth (live records, references, holds): it names the runs
 whose records do not already keep them, so an active, referenced or young run costs no
 evidence read, and it decides over the returned rows. A stale row can only nominate or
-spare. A page that fails ends the run walk: what was not read stays, the receipt is
-truncated with the cause, and the next pass starts on a fresh worker. Without a worker
+spare. The budget is checked between runs, so a page holds at least one. A failed page
+of the run walk ends that walk: what was not read stays, and the receipt is truncated
+with the cause. A failed anchor or native page holds every anchor or native file of the
+pass and leaves the rest of it running. The next pass reads again, on a fresh worker if
+the old one died. Without a worker
 (an embedder, a test) the same reader runs inline, one run per turn.
 After its async byte walk and retirement preparation, each run deletion rereads
 changed SQL owners and mutable filesystem protections, the run's own files included, on
@@ -7380,8 +7383,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   this process just wrote uses that digest and does not read the part again.
   Finalize drops the in-memory copy as soon as its first commit records the
   publication; a rejected `expectedSha256` keeps it for the next attempt. Dedup,
-  replay and recovery still read and check the bytes, on the pool. A restart drops the
-  digest, so publication reads the part as before, and an unfinished PUT reopens
+  an unfinished publication's replay and its recovery still read and check the bytes, on
+  the pool; a settled one answers its saved receipt. A restart drops the
+  digest, so publication reads and hashes the part on the request thread as before, and an unfinished PUT reopens
   at byte zero.
   Finalize runs in two commits around one pool operation: the first commits the binding,
   the `publishing` resource and the pending obligation, the hard link then runs on the
@@ -7389,7 +7393,8 @@ kept only for cold import and an independent frozen copy kept for tests.
   owns the digest, so no collection can take the name while the link waits. The row is
   read again after the wait: a resource released meanwhile completes its custody without
   coming back, and its bytes are collected. A link that finds the name taken checks the
-  bytes it would serve. A replay during the wait joins it (one flight per upload), so no
+  bytes it would serve, unless it had just checked that very file. `deduplicated` is read
+  before the first commit, so two equal bodies published at once can both answer false. A replay during the wait joins it (one flight per upload), so no
   caller is answered with a result that is only reserved. The daemon's own model result
   takes the same path, but its bytes are written before any row names them, and one
   commit then records the finished upload: a crash in between leaves a file for the
@@ -7526,7 +7531,8 @@ kept only for cold import and an independent frozen copy kept for tests.
   before serving followers. Periodic passes that serve waiters keep subsequent
   waiters on the timer. A periodic pass with no waiters permits another early
   pass in the following slot. Every periodic pass reads the log's length
-  (`wal_checkpoint(NOOP)`) and, after it has answered its waiters, runs a PASSIVE
+  (`wal_checkpoint(NOOP)`) and, after it has answered its waiters (one that arrives
+  during the copy waits for it), runs a PASSIVE
   checkpoint when the log reached the flusher's threshold: emptying a short log
   frees nothing and makes the writer's next COMMIT sync a new WAL header. A pass whose data version matches the last proven barrier skips the
   explicit WAL fsync.
