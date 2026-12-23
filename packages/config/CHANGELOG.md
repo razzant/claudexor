@@ -1,5 +1,13 @@
 # @claudexor/config
 
+## 6.10.0
+
+### Patch Changes
+
+- Updated dependencies [d014b6c]
+  - @claudexor/util@6.10.0
+  - @claudexor/schema@6.10.0
+
 ## 6.9.0
 
 ### Patch Changes

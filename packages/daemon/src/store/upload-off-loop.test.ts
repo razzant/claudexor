@@ -372,8 +372,9 @@ async function holdPoolWrites(count: number): Promise<HeldWrites> {
   return {
     readyCount: () => ready,
     writes,
+    // Each holder is released once: writing again to one that has exited raises EPIPE on its stdin.
     release: () => {
-      for (const holder of holders) {
+      for (const holder of holders.splice(0)) {
         try {
           holder.stdin?.write("\n");
         } catch {

@@ -1,5 +1,24 @@
 # @claudexor/daemon
 
+## 6.10.0
+
+### Minor Changes
+
+- fc34d50: Accepting a model request and storing its answer no longer create, write, link or remove upload files on the request thread. One such call on a stalled disk used to hold every request. (A finished blob is still removed there, in one step with the check that nothing owns it.) An upload has no file until its PUT, finalize links on the thread pool and answers only a completed publication, and the daemon's own result is written before any row names it, with two commits fewer. `ResourceStorePort.finalize`, `importUpload` and `publishModel` now return promises.
+
+### Patch Changes
+
+- d014b6c: A delayed event-loop window now names its own three longest labeled sections and the time of its largest classes of work. The lifetime list of the 32 longest sections had stopped taking one-second sections after the first bad hour, so most long holds were logged without a cause. The sweeps of a retention pass that had no label are now counted as `retention.inventory`.
+- f77c08a: The store's flusher checkpoints the write-ahead log once it holds 4,000 frames, after it has answered the pass, instead of every 200 ms. Emptying a short log made the next commit on the request thread restart it and sync a new header, on macOS with a full device flush, up to several times a second. The writer's own checkpoint is a backstop at 16,000 frames.
+- a850d62: A proved storage barrier resumes the requests that wait for it before it clears finished obligations and collects files. Both used to run first, on the request thread, between a model request and its dispatch.
+- 5514062: The hourly retention pass reads the files of kept runs on the store's maintenance worker instead of the request thread. On an install with 41,000 kept runs a recorded pass took 19 minutes and held that thread for most of them, to delete tens of runs. The request thread still decides, and it still reads a run again, completely, in the turn that deletes it.
+- Updated dependencies [d014b6c]
+- Updated dependencies [5514062]
+  - @claudexor/util@6.10.0
+  - @claudexor/workspace@6.10.0
+  - @claudexor/core@6.10.0
+  - @claudexor/schema@6.10.0
+
 ## 6.9.0
 
 ### Minor Changes

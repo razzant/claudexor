@@ -1,5 +1,27 @@
 # @claudexor/orchestrator
 
+## 6.10.0
+
+### Patch Changes
+
+- Updated dependencies [d014b6c]
+- Updated dependencies [5514062]
+  - @claudexor/util@6.10.0
+  - @claudexor/workspace@6.10.0
+  - @claudexor/artifact-store@6.10.0
+  - @claudexor/budget@6.10.0
+  - @claudexor/config@6.10.0
+  - @claudexor/context@6.10.0
+  - @claudexor/core@6.10.0
+  - @claudexor/delivery@6.10.0
+  - @claudexor/event-log@6.10.0
+  - @claudexor/policy@6.10.0
+  - @claudexor/review@6.10.0
+  - @claudexor/schema@6.10.0
+  - @claudexor/gateway@6.10.0
+  - @claudexor/arbitration@6.10.0
+  - @claudexor/synthesis@6.10.0
+
 ## 6.9.0
 
 ### Minor Changes

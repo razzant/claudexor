@@ -4,6 +4,52 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.10.0** (candidate prepared 2026-12-24) — **Less disk work on the thread
+  that answers requests:** the hourly cleanup, upload and result files, and the
+  store's log (`#866`).
+
+  **Before upgrading:** once 6.10.0 has served a data root, every older engine
+  refuses it, 6.9.0 included. Store schema 9 is unchanged, so nothing is migrated
+  from 6.8.0 or 6.9.0; from 6.7.0 or older the store also crosses the 6.8.0
+  migration. There is no automatic backup. Stop all writers and back up the full
+  data root, caches and external stores first, also before the macOS **Install**
+  button. To go back, keep the newer data aside and restore the backup to its
+  original paths with the engine that matches it. See
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.10.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
+
+  1. **Hourly cleanup:** the files of kept runs are read on a worker thread. On an
+     install with 41,000 kept runs a recorded pass took 19 minutes, and the request
+     thread was busy 90% of that time against 26% just before and after it. The
+     rules for what is kept and what is deleted do not change: the request thread
+     still decides, and checks a run's files again immediately before it deletes
+     them.
+  2. **Uploads and results:** their files are opened, written and linked off the
+     request thread, so one such call on a stalled disk no longer holds every
+     other request. Creating an upload writes no file: the PUT opens it, so a full
+     disk is reported by the PUT (507 `store_full`), which cancels that upload.
+     Start again with a new create key. Two equal bodies published at the same
+     time can both answer `deduplicated: false`; they are still stored once.
+  3. **Store log:** the background writer copies the log into the store once it
+     holds 4,000 frames instead of trying five times a second, and reports its
+     pass before it copies. On a log file that already has its size, the total and
+     the longest wait for the store were lower in four of four measured pairs;
+     while the file still grows, transaction times were mixed. See the
+     [measurement](https://github.com/razzant/claudexor/blob/v6.10.0/docs/benchmarks/store-log-20261223.md):
+     one Mac, the store alone, not the whole daemon. In the daemon status
+     `store.flusher.last_pass` now describes the log before that copy, and
+     `pass_ms` does not include it.
+  4. **Diagnosis:** when the request thread was delayed by a second or more, the
+     log names the longest labeled sections of that ten-second window. Work
+     without a label is not named.
+  5. **For embedders of `@claudexor/daemon`:** `ResourceStorePort.finalize`,
+     `importUpload` and `publishModel`, and `BlobFiles.publishLink`, now return
+     promises; `ModelPayloadStore.publishModel` may. Await them. Store listeners
+     run one turn after the callers that waited for `flushed()`.
+
+  The store itself is still written on the request thread, and so are a few file
+  checks, reads and removals. A machine without free memory, processor time or disk
+  bandwidth still slows the daemon down.
+
 - **v6.9.0** (candidate prepared 2026-12-22) — Stop writers; back up the full
   data root, caches and external stores. No auto-backup. To roll back, set new
   data aside and restore to original paths with the old engine. A Claude session
