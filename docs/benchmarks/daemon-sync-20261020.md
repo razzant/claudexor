@@ -1,5 +1,7 @@
 # Request-thread checkpoint comparison, 2026-10-20
 
+_Note of 2026-12-23: the engine now empties the log at 4,000 frames from the flusher, without the writer lock ([comparison](store-log-20261223.md)). The candidates below stay not adopted._
+
 **Outcome: moving checkpoints off the request thread was measured and not adopted.** Every candidate lowered the request thread's COMMIT tail, but none lowered its event-loop tail consistently, and that tail is what a client of the daemon feels: the worst-window loop p99 was lower in 4, 2, 3 and 3 of six pairs and the loop maximum in 4, 5, 3 and 4 (`7910d11ef`, `f42b74085`, `6cded9b17` and the 64 MiB variant, in that order). A WAL can be reused only at a moment when nobody writes, so the final backfill of each cycle and its two full syncs (WAL, then database) need the writer lock wherever they run. On base the committing request runs them inside its COMMIT; with the flusher owning checkpoints, its RESTART holds the writer lock for the same syncs and the request thread waits in BEGIN instead (`store.begin_immediate`, 44.8–117.0 ms across the three RESTART candidates). The stall moves; it does not disappear. The engine keeps the base checkpointing; the per-route request timing, the worst synchronous sections (including the BEGIN label), skipping work for hung-up clients and the opt-in store identity ship without it.
 
 Base: `0919faac45dc34f67439bfb55443777143c9cfd0` (main autocheckpoint at 4,000 frames with `checkpoint_fullfsync=1`, flusher PASSIVE every pass). Candidates, all in this branch's history:
