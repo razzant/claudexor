@@ -22,6 +22,7 @@ import {
   ensureThreadWorktree,
   rawAcceptedPaths,
   retainedEnvelopeOfRun,
+  readRunFiles,
 } from "@claudexor/workspace";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { runKeepReason } from "../../control-api/src/retention-candidates.js";
@@ -437,8 +438,13 @@ describe("a file an accepted patch writes stays in the result whatever the ignor
     const errors: unknown[] = [];
     const finished = { runId: result.runId, state: "succeeded", finishedAt: "2020-01-01" };
     expect(
-      runKeepReason(result.runDir, result.runId, finished, new Set(), Date.now(), (e) =>
-        errors.push(e),
+      runKeepReason(
+        readRunFiles("keep", { dir: result.runDir, evidence: true })!,
+        result.runId,
+        finished,
+        new Set(),
+        Date.now(),
+        (e) => errors.push(e),
       ),
     ).toBe("actionable");
     expect(errors).toEqual([]);

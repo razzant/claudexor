@@ -3,7 +3,11 @@ import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import type { ControlGcReceipt, GcRunDeletion } from "@claudexor/schema";
 import { measureSection, prunePatchObjects, redactSecrets } from "@claudexor/util";
-import { pruneProjectObjectStore, type PreparationQuietRead } from "@claudexor/workspace";
+import {
+  pruneProjectObjectStore,
+  type PreparationQuietRead,
+  type RunFilesReader,
+} from "@claudexor/workspace";
 import { hasDueRunAnchors, pruneRunAnchors, survivingAnchorIds } from "./retention-anchors.js";
 import { pruneEmptyRuntimeDirectories } from "./retention-directories.js";
 import type { RetentionProject } from "./retention.js";
@@ -22,6 +26,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
   anchorsHeld: boolean;
   maxColdGitStoreSweepsPerPass?: number;
   preparationQuiet?: PreparationQuietRead;
+  readRunFiles?: RunFilesReader;
   signal?: AbortSignal;
   deferredRuntimes?: () => ReadonlySet<string>;
   heldRuntimes?: () => ReadonlySet<string>;
@@ -58,6 +63,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
             ),
           ),
           input.signal,
+          input.readRunFiles,
         );
       }
     } catch (error) {

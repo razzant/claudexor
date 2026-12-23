@@ -89,6 +89,7 @@ export function createNativeHomeRetention(deps: {
           request.signal,
           snapshot.nativeRunDirs,
           seenRunDirs,
+          snapshot.readRunFiles,
         );
         await snapshot.refresh?.();
         if (!canPrune()) throw new Error("native references or setup state changed; homes kept");

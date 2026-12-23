@@ -6642,8 +6642,20 @@ checking `tombstone.yaml` before reusing non-empty ancestor links and hydrating
 parsed params back to main-thread refreshes). Deletion-capped passes (`onBatchTruncated`
 or native-home `budgetExhausted`) schedule a 1-second continuation, while held,
 invalidated, deferred, or native-vetoed passes wait for the hourly revisit.
+The files of kept runs are read on that worker too (`run_files_step`, pages of at most
+256 runs and one 50 ms budget, so a thread purge or an export waits for one page). One
+reader in `@claudexor/workspace` (`run-files.ts`) answers three questions about a run,
+with rows and never with a verdict: its identity, age and deletion evidence; the anchor
+objects it names; the vendor sessions it can continue and the runs it continued from.
+The main thread holds the truth (live records, references, holds): it names the runs
+whose records do not already keep them, so an active, referenced or young run costs no
+evidence read, and it decides over the returned rows. A stale row can only nominate or
+spare. A page that fails ends the run walk: what was not read stays, the receipt is
+truncated with the cause, and the next pass starts on a fresh worker. Without a worker
+(an embedder, a test) the same reader runs inline, one run per turn.
 After its async byte walk and retirement preparation, each run deletion rereads
-changed SQL owners and mutable filesystem protections. Combined run/native retention shares one SQL inventory and observer; standalone
+changed SQL owners and mutable filesystem protections, the run's own files included, on
+the main thread in the turn of its commit. Combined run/native retention shares one SQL inventory and observer; standalone
 native retention owns and closes its own. Quota/event
 writes and unrelated metadata do not restart it. References accumulate during a pass
 and lifecycle records refresh before the synchronous last proof and expiration marker.
@@ -6654,8 +6666,7 @@ during the pass keeps the namespaces of every old, intermediate and new root for
 keep-last and ownership are unknown) while other namespaces progress. A partition entering pending recovery holds the whole pass with its named cause. An unreadable
 owner, a generation the pass excluded that becomes a retained owner (its rows were never
 inventoried), a registry status change, or a burst exceeding one final synchronous read
-page keeps every remaining candidate and schedules a fresh pass. An existing tombstone is
-skipped before any proof refresh, and no await separates a candidate's final proof from
+page keeps every remaining candidate and schedules a fresh pass. No await separates a candidate's final proof from
 its expiration marker. A project's Git object store that ends a pass strictly empty (no
 root record, pending lease, object or recent entry) is retired under its prune lock; an
 import that raced it recreates the store. The pass releases its observer even after failure. Stop, restart and storage recovery cancel all admitted retention passes, including queued manual requests. Inventory checks cancellation between rows/projects and deletion between candidates/native files; the receipt is truncated and the next pass resumes unfinished work. Upload-binding cleanup, which runs after the pass, checks it between its steps: a scan cut short keeps what it deleted, makes the pass truncated instead of completed (so its stored summary carries the preceding holds like any truncated pass), and the next scan starts again from the first key. A published expiration marker retains its recovery intent until cleanup completes. Patch-cache
@@ -7519,8 +7530,8 @@ kept only for cold import and an independent frozen copy kept for tests.
   cache ceiling (`cache_size = -65536`). The maintenance worker — its own
   read-only connection, never the flusher's thread — runs the integrity check
   after admission and on request, exports a consistent snapshot copy, serves
-  thread-closure snapshots and bounded `retention_inventory_step` retention
-  inventory slices, and
+  thread-closure snapshots, bounded `retention_inventory_step` retention
+  inventory slices and bounded `run_files_step` pages of kept runs' files, and
   enumerates orphan candidates (blob files, temp files and upload parts older
   than the process start that no row in its snapshot owns); every removal is
   decided on the request thread by one rule: the main thread records the

@@ -20,11 +20,17 @@ import {
   type GcRunDeletion,
 } from "@claudexor/schema";
 import { measureSection } from "@claudexor/util";
-import type { PreparationQuietRead } from "@claudexor/workspace";
+import {
+  readRunFiles,
+  type PreparationQuietRead,
+  type RunFilesReader,
+  type RunKeepFacts,
+} from "@claudexor/workspace";
 export { readRunTombstone } from "./run-tombstone.js";
 import { treeReclaimableBytes } from "./retention-bytes.js";
-import { ageStampOf, runKeepReason } from "./retention-candidates.js";
+import { ageStampOf, recordKeepReason, runKeepReason } from "./retention-candidates.js";
 import { retentionDeferral } from "./retention-anchors.js";
+import { readRuns } from "./retention-run-files.js";
 import { sweepProjectRuntimeArtifacts } from "./retention-runtime-cleanup.js";
 import { scanDataRootUnrecognized, type DataRootMode } from "./retention-data-root.js";
 import {
@@ -92,6 +98,9 @@ export interface RetentionDeps {
   /** The held-staging release criterion; the daemon's reads the scope index row too
    * (#694). Absent: a staging scope is read by its marker census alone. */
   preparationQuiet?: PreparationQuietRead;
+  /** Reads run files off this thread. Absent: the same rows are read inline. Either way
+   * they only nominate, and each deletion reads its run again in the turn of its commit. */
+  readRunFiles?: RunFilesReader;
   /**
    * Absolute Claudexor-owned data root to scan for NOT-engine-owned top-level
    * entries (advisory disclosure only — the pass never deletes anything
@@ -113,7 +122,8 @@ export interface RetentionDeps {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const TOMBSTONE = "tombstone.yaml";
+/** Projects whose runs are read ahead together: most namespaces hold few runs. */
+const PROJECTS_READ_AHEAD = 64;
 
 const measureCandidate = <T>(body: () => T): T => measureSection("retention.candidate", body);
 
@@ -230,44 +240,60 @@ export async function runRetentionPass(
     }
   };
 
-  runProjects: for (const project of projects) {
+  type ListedRun = { runId: string; root: string; facts: RunKeepFacts };
+  const listed = new Map<RetentionProject, ListedRun[]>();
+  const listRuns = async (index: number): Promise<ListedRun[]> => {
+    const known = listed.get(projects[index]!);
+    if (known) return known;
+    listed.clear();
+    const batch = projects.slice(index, index + PROJECTS_READ_AHEAD);
+    for (const project of batch) listed.set(project, []);
+    async function* targets() {
+      for (const project of batch)
+        for (const runId of await listSubdirs(project.runsDir)) {
+          const record = recordsById.get(runId);
+          const evidence = recordKeepReason(runId, record, referenced, runCutoff) === null;
+          yield { project, runId, dir: join(project.runsDir, runId), evidence };
+        }
+    }
+    for await (const [run, facts] of readRuns("keep", targets(), deps.readRunFiles, deps.signal))
+      if (facts) listed.get(run.project)!.push({ runId: run.runId, root: run.dir, facts });
+    return listed.get(projects[index]!)!;
+  };
+
+  runProjects: for (const [index, project] of projects.entries()) {
     if (deps.signal?.aborted) break;
     await refreshProof();
     if (!proofCurrent()) break;
     if (deferred(project)) continue;
+    const before = deletions;
     await recoverPending(project.runsDir, "runs", project.root);
     if (truncated || deps.signal?.aborted) break;
-    const candidates: {
-      runId: string;
-      root: string;
-      ageStamp: number;
-      dev: number;
-      ino: number;
-    }[] = [];
-    for (const runId of await listSubdirs(project.runsDir)) {
-      const root = join(project.runsDir, runId);
-      // Already reclaimed: a compact receipt costs no proof refresh (most entries).
-      if (existsSync(join(root, TOMBSTONE))) continue;
-      await yieldToAdmission();
-      await refreshProof();
-      if (!proofCurrent()) break runProjects;
-      examined += 1;
-      const candidate = measureCandidate(() => {
-        const record = recordsById.get(runId);
-        const reason = runKeepReason(root, runId, record, referenced, runCutoff, (error) =>
-          reportUnreadableRun(runId, error),
-        );
-        if (reason) {
-          kept[reason] += 1;
-          return null;
-        }
-        const ageStamp = ageStampOf(root, record);
-        const identity = lstatSync(root);
-        if (!identity.isDirectory()) return null;
-        return { runId, root, ageStamp, dev: identity.dev, ino: identity.ino };
-      });
-      if (candidate) candidates.push(candidate);
+    // Rows read ahead of a recovery still show the runs it finished.
+    if (deletions !== before) listed.delete(project);
+    let runs: ListedRun[];
+    try {
+      runs = await listRuns(index);
+    } catch (error) {
+      if (deps.signal?.aborted) break;
+      invalidated = true;
+      invalidationReason = `run files could not be read: ${String(error)}`;
+      errors.push(invalidationReason);
+      break;
     }
+    await refreshProof();
+    if (!proofCurrent()) break;
+    const candidates = measureCandidate(() =>
+      runs.flatMap((run) => {
+        examined += 1;
+        const record = recordsById.get(run.runId);
+        const reason = runKeepReason(run.facts, run.runId, record, referenced, runCutoff, (error) =>
+          reportUnreadableRun(run.runId, error),
+        );
+        if (reason) kept[reason] += 1;
+        return reason ? [] : [{ ...run, ageStamp: ageStampOf(run.facts, record) }];
+      }),
+    );
     // Recent history belongs to a still-owned project, not an orphan namespace.
     candidates.sort((a, b) => b.ageStamp - a.ageStamp);
     const keepLast = project.keepLastRuns === false ? 0 : policy.keepLastRunsPerProject;
@@ -306,16 +332,11 @@ export async function runRetentionPass(
             ? recordsById.get(candidate.runId)
             : deps.records().find((row) => row.runId === candidate.runId);
           const liveReferences = deps.referencesCurrent ? referenced : deps.referencedRunIds();
-          const identity = lstatSync(candidate.root);
-          if (
-            !identity.isDirectory() ||
-            identity.dev !== candidate.dev ||
-            identity.ino !== candidate.ino ||
-            existsSync(join(candidate.root, TOMBSTONE))
-          )
+          const facts = readRunFiles("keep", { dir: candidate.root, evidence: true });
+          if (!facts || facts.dev !== candidate.facts.dev || facts.ino !== candidate.facts.ino)
             return false;
           const reason = runKeepReason(
-            candidate.root,
+            facts,
             candidate.runId,
             record,
             liveReferences,
@@ -448,6 +469,7 @@ export async function runRetentionPass(
     anchorsHeld: Boolean(deps.anchorsHeld),
     maxColdGitStoreSweepsPerPass: deps.maxColdGitStoreSweepsPerPass,
     preparationQuiet: deps.preparationQuiet,
+    readRunFiles: deps.readRunFiles,
     signal: deps.signal,
     deferredRuntimes: deps.deferredRuntimes,
     heldRuntimes: deps.heldRuntimes,

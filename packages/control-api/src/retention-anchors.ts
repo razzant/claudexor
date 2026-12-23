@@ -1,10 +1,12 @@
-import { lstatSync, readFileSync, unlinkSync } from "node:fs";
+import { lstatSync, unlinkSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
-import { parse } from "yaml";
 import type { GcHold } from "@claudexor/schema";
 import { measureSection } from "@claudexor/util";
+import type { RunFilesReader, RunFilesTarget } from "@claudexor/workspace";
+import { RETIRING } from "./retention-removal.js";
+import { readRuns } from "./retention-run-files.js";
 import type { RetentionDeps, RetentionProject } from "./retention.js";
 
 /** A held namespace keeps its own anchors too; the name scan still reads its runs. */
@@ -32,27 +34,12 @@ export function retentionDeferral(
   return deferred;
 }
 
-const ID = /^sha256:[0-9a-f]{64}$/;
-
 function plainDirectory(path: string): boolean {
   try {
     if (lstatSync(path).isDirectory()) return true;
     throw new Error(`${path} is not a plain directory`);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-}
-
-function document(path: string): Record<string, unknown> | null {
-  try {
-    if (!lstatSync(path).isFile()) throw new Error(`${path} is not a plain file`);
-    const doc: unknown = parse(readFileSync(path, "utf8"));
-    if (!doc || typeof doc !== "object" || Array.isArray(doc))
-      throw new Error(`${path} is not a mapping`);
-    return doc as Record<string, unknown>;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
 }
@@ -72,7 +59,10 @@ export async function hasDueRunAnchors(
     const objects = join(anchors, "objects");
     let entries;
     try {
-      if (![runtime, anchors, objects].every(plainDirectory)) continue;
+      const present = measureSection("retention.anchors", () =>
+        [runtime, anchors, objects].every(plainDirectory),
+      );
+      if (!present) continue;
       entries = await readdir(objects, { withFileTypes: true });
     } catch {
       // Let the per-project cleanup loop classify any broken runtime path.
@@ -94,46 +84,27 @@ export async function hasDueRunAnchors(
 }
 
 /** References are install-wide: an exact object may live in a different namespace.
- * Absence is ordinary for answer-only/unfinished runs; unreadable evidence is not. */
+ * Unreadable evidence of any run throws, and every anchor stays. */
 export async function survivingAnchorIds(
   projects: readonly RetentionProject[],
   deleted: ReadonlySet<string>,
   signal?: AbortSignal,
+  reader?: RunFilesReader,
 ): Promise<Set<string>> {
-  const ids = new Set<string>();
-  const add = (id: unknown, source: string) => {
-    if (id === undefined || id === null) return;
-    if (typeof id !== "string" || !ID.test(id)) throw new Error(`invalid anchor id in ${source}`);
-    ids.add(id);
-  };
-  for (const project of projects) {
-    if (!plainDirectory(dirname(project.runsDir)) || !plainDirectory(project.runsDir)) continue;
-    for (const entry of await readdir(project.runsDir, { withFileTypes: true })) {
-      await yieldToAdmission();
-      signal?.throwIfAborted();
-      if (entry.name === ".retiring") continue;
-      const root = join(project.runsDir, entry.name);
-      if (deleted.has(root)) continue;
-      if (entry.isSymbolicLink()) throw new Error(`linked run ${root}`);
-      if (!entry.isDirectory()) continue;
-      measureSection("retention.anchors", () => {
-        if (!plainDirectory(root) || document(join(root, "tombstone.yaml"))) return;
-        const final = join(root, "final");
-        if (!plainDirectory(final)) return;
-        const work = document(join(final, "work_product.yaml"));
-        const meta = work?.meta;
-        if (
-          meta !== undefined &&
-          (meta === null || typeof meta !== "object" || Array.isArray(meta))
-        )
-          throw new Error(`unreadable work-product meta in ${root}`);
-        const fields = meta as Record<string, unknown> | undefined;
-        add(fields?.revert_anchor_id, root);
-        add(fields?.exact_patch_object, root);
-        add(document(join(final, "delivery_state.yaml"))?.revertAnchorId, root);
-      });
+  async function* survivors(): AsyncGenerator<RunFilesTarget> {
+    for (const { runsDir } of projects) {
+      if (!plainDirectory(dirname(runsDir)) || !plainDirectory(runsDir)) continue;
+      for (const entry of await readdir(runsDir, { withFileTypes: true })) {
+        const dir = join(runsDir, entry.name);
+        if (entry.name === RETIRING || deleted.has(dir)) continue;
+        if (entry.isSymbolicLink()) throw new Error(`linked run ${dir}`);
+        if (entry.isDirectory()) yield { dir };
+      }
     }
   }
+  const ids = new Set<string>();
+  for await (const [, named] of readRuns("anchors", survivors(), reader, signal))
+    for (const id of named) ids.add(id);
   return ids;
 }
 

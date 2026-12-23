@@ -1,9 +1,10 @@
 import { lstat, readdir } from "node:fs/promises";
-import { join } from "node:path";
-import { setImmediate as yieldToAdmission } from "node:timers/promises";
-import { collectNativeRunSessions } from "./native-run-sessions.js";
-import { globalRunStores, measureSection, userConfigDir } from "@claudexor/util";
+import { basename, join } from "node:path";
+import { globalRunStores, userConfigDir } from "@claudexor/util";
+import type { RunFilesReader, RunFilesTarget } from "@claudexor/workspace";
+import { addNativeSessions } from "./native-run-sessions.js";
 import { RETIRING } from "./retention-removal.js";
+import { readRuns } from "./retention-run-files.js";
 
 async function optionalStat(path: string) {
   try {
@@ -31,30 +32,39 @@ export async function retainedNativeSessions(
   signal?: AbortSignal,
   runDirs: ReadonlySet<string> = new Set(),
   seen = new Set<string>(),
+  reader?: RunFilesReader,
 ): Promise<Map<string, Set<string>>> {
-  const read = async (run: string) => {
-    await yieldToAdmission();
-    signal?.throwIfAborted();
-    if (!seen.has(run))
-      measureSection("retention.native", () =>
-        collectNativeRunSessions(run, sessions, seen, ignoredRunIds, signal),
-      );
-  };
-  const projects = join(userConfigDir(), "projects");
-  const runStores: string[] = [];
-  for (const hash of await directories(projects)) {
-    signal?.throwIfAborted();
-    if (/^[0-9a-f]{64}$/.test(hash)) runStores.push(join(projects, hash, "runs"));
-  }
-  // The folderless Ask and one-shot stores hold retained runs too (#503).
-  runStores.push(...globalRunStores().map((store) => store.runsDir));
-  for (const runs of runStores) {
-    for (const id of await directories(runs)) {
-      signal?.throwIfAborted();
-      if (id === RETIRING || ignoredRunIds.has(id)) continue;
-      await read(join(runs, id));
+  const wanted = (dir: string) => !seen.has(dir) && !ignoredRunIds.has(basename(dir));
+  let sources = new Set<string>();
+  const read = async (runs: AsyncIterable<RunFilesTarget> | Iterable<RunFilesTarget>) => {
+    for await (const [{ dir }, row] of readRuns("native", runs, reader, signal)) {
+      if (!row) continue;
+      seen.add(dir);
+      addNativeSessions(sessions, row);
+      for (const source of row.sources) sources.add(source);
     }
+  };
+  async function* stored(): AsyncGenerator<RunFilesTarget> {
+    const projects = join(userConfigDir(), "projects");
+    const runStores: string[] = [];
+    for (const hash of await directories(projects))
+      if (/^[0-9a-f]{64}$/.test(hash)) runStores.push(join(projects, hash, "runs"));
+    // The folderless Ask and one-shot stores hold retained runs too (#503).
+    runStores.push(...globalRunStores().map((store) => store.runsDir));
+    for (const runs of runStores)
+      for (const id of await directories(runs)) {
+        signal?.throwIfAborted();
+        const dir = join(runs, id);
+        if (id !== RETIRING && wanted(dir)) yield { dir };
+      }
   }
-  for (const run of runDirs) await read(run);
+  await read(stored());
+  for (const dir of runDirs) sources.add(dir);
+  // Terminal ancestry is immutable: each ancestor is read once, wherever it is stored.
+  while (sources.size > 0) {
+    const next = [...sources].filter(wanted).map((dir) => ({ dir }));
+    sources = new Set();
+    await read(next);
+  }
   return sessions;
 }

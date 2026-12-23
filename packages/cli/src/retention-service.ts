@@ -248,6 +248,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
             referencesCurrent: references.recheck ?? references.isCurrent,
             referencesHeld: references.held,
             refreshReferences: references.refresh,
+            readRunFiles: references.readRunFiles,
             ...(references.deferredRuntimes
               ? { deferredRuntimes: references.deferredRuntimes }
               : {}),
