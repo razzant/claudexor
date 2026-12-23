@@ -7469,13 +7469,15 @@ kept only for cold import and an independent frozen copy kept for tests.
   checkpoints — sets `checkpoint_fullfsync`, so the checkpoint that completes a backfill
   syncs WAL → database → reuse in order and database pages become durable
   there, not through the WAL fsync;
-  the writer's `wal_autocheckpoint` of 4000 pages (about 16 MiB) is the
-  trigger threshold of that checkpoint, not a physical bound: under a pinned
+  the flusher checkpoints once the log holds 4,000 frames (about 16 MiB), and
+  the writer's `wal_autocheckpoint` of 16,000 pages (about 64 MiB) is the
+  backstop for a late or dead flusher. Both are
+  trigger thresholds, not physical bounds: under a pinned
   reader (a maintenance integrity check or export, a long statement) or a
   large transaction the WAL keeps growing and resets once the reader
-  releases, after which `journal_size_limit` truncates the file; the first
-  such checkpoint after a long pinned read copies the accumulated backlog in
-  one longer stop on the request thread. The writer's automatic checkpoint
+  releases, after which `journal_size_limit` truncates the file; when the
+  backlog of a long pinned read is past the writer's threshold, its first
+  checkpoint copies it in one longer stop on the request thread. The writer's automatic checkpoint
   runs inside a COMMIT call once the WAL reaches the threshold, and a COMMIT
   that restarts the WAL syncs the new WAL header, so `synchronous=NORMAL`
   removes the per-commit WAL sync, not every native sync on the request thread.
@@ -7493,8 +7495,10 @@ kept only for cold import and an independent frozen copy kept for tests.
   deadline. If the early pass is still running then, the worker finishes it
   before serving followers. Periodic passes that serve waiters keep subsequent
   waiters on the timer. A periodic pass with no waiters permits another early
-  pass in the following slot. Every periodic pass attempts a PASSIVE checkpoint
-  for space. A pass whose data version matches the last proven barrier skips the
+  pass in the following slot. Every periodic pass reads the log's length
+  (`wal_checkpoint(NOOP)`) and, after it has answered its waiters, runs a PASSIVE
+  checkpoint when the log reached the flusher's threshold: emptying a short log
+  frees nothing and makes the writer's next COMMIT sync a new WAL header. A pass whose data version matches the last proven barrier skips the
   explicit WAL fsync.
   Pass cost, worker delays and pinned readers affect when space is reclaimed.
 - Obligations (`effect_obligation`) are rows created in the same transaction

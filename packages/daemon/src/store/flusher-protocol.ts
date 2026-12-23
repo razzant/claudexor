@@ -16,7 +16,7 @@ export interface FlusherHooks {
   manualTick?: boolean;
   /** Honour an `exit` command (worker-death tests). */
   allowExit?: boolean;
-  /** Sleep inside the pass, between checkpoint and barrier (kill-during-pass tests). */
+  /** Sleep inside the pass, before the barrier (kill-during-pass tests). */
   passDelayMs?: number;
   /** A longer pass interval, so a test can tell a woken pass from a periodic one. */
   intervalMs?: number;
@@ -53,7 +53,8 @@ export interface FlusherPassReport {
   dirsSynced: string[];
   /** Registered directories that no longer existed at pass time (nothing left to prove). */
   dirsMissing: string[];
-  /** Raw `PRAGMA wal_checkpoint(PASSIVE)` row — informational, never a barrier proof. */
+  /** The log as a periodic pass found it (`wal_checkpoint(NOOP)`): informational, never a
+   * barrier proof. Null on an early pass. */
   checkpoint: { busy: number; log: number; checkpointed: number } | null;
   walBytes: number | null;
   passMs: number;

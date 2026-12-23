@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -23,6 +24,7 @@ import {
   type FlusherPassReport,
 } from "./flusher-protocol.js";
 import { runFlusherWorker } from "./flusher-worker.js";
+import { FLUSHER_CHECKPOINT_FRAMES, MAIN_CONNECTION_PRAGMAS } from "./pragmas.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -84,6 +86,18 @@ function commitRows(store: EngineStore, n: number): void {
   store.transaction(() => {
     for (let i = 0; i < n; i += 1) insert.run(nextSeq++, Buffer.alloc(3000, 1));
   });
+}
+
+/** The WAL header's checkpoint sequence: it moves only when a COMMIT restarts the log. */
+function logRestarts(store: EngineStore): number {
+  const header = Buffer.alloc(32);
+  const fd = openSync(store.paths.wal, "r");
+  try {
+    readSync(fd, header, 0, header.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  return header.readUInt32BE(12);
 }
 
 /** One pass under manual ticking: tick, then await the synced report it produces. */
@@ -154,6 +168,31 @@ describeStore("flusher protocol", () => {
     expect(fourth.barrier).toBe(true);
     expect(fourth.counters.barriers).toBe(second.counters.barriers + 1);
     expect(Atomics.load(wal, 0)).toBe(3);
+  });
+
+  it("empties the log only once it reached the flusher's threshold, after answering the pass", async () => {
+    expect(FLUSHER_CHECKPOINT_FRAMES).toBeLessThan(
+      Number(MAIN_CONNECTION_PRAGMAS.wal_autocheckpoint),
+    );
+    const store = await openStore({ manualTick: true });
+    const seen = reports(store);
+    const before = logRestarts(store);
+    // A short log stays: no COMMIT on the request thread pays for restarting it.
+    for (let i = 0; i < 3; i += 1) {
+      commitRows(store, 5);
+      const short = await pass(store, seen);
+      expect(short.checkpoint!.checkpointed).toBeLessThan(short.checkpoint!.log);
+    }
+    expect(logRestarts(store)).toBe(before);
+    commitRows(store, FLUSHER_CHECKPOINT_FRAMES);
+    const reached = await pass(store, seen);
+    expect(reached.checkpoint!.log).toBeGreaterThanOrEqual(FLUSHER_CHECKPOINT_FRAMES);
+    // This pass reported its barrier before it copied a page.
+    expect(reached.checkpoint!.checkpointed).toBeLessThan(reached.checkpoint!.log);
+    const emptied = await pass(store, seen);
+    expect(emptied.checkpoint!.checkpointed).toBe(emptied.checkpoint!.log);
+    commitRows(store, 1);
+    expect(logRestarts(store)).toBe(before + 1);
   });
 
   it("resumes a proof's waiters before its listeners and its file collection", async () => {

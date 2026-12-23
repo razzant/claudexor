@@ -47,7 +47,7 @@ describeStore("EngineStore adapter", () => {
     expect(readPragmas(store.db, MAIN_CONNECTION_PRAGMAS)).toEqual({
       journal_mode: "wal",
       synchronous: 1,
-      wal_autocheckpoint: 4000,
+      wal_autocheckpoint: 16_000,
       checkpoint_fullfsync: 1,
       fullfsync: 0,
       journal_size_limit: 67108864,

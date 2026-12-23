@@ -3,10 +3,15 @@ import type { DatabaseSync } from "node:sqlite";
 /**
  * Connection pragmas of the engine store (SYNTHESIS_R5 §2, topology A2).
  *
- * Main connection: WAL + NORMAL, autocheckpoint TRIGGERED at 4000 pages
- * (about 16 MiB of frames — a threshold, not a WAL size bound: a pinned reader
- * or a large transaction grows the WAL beyond it until the reader releases,
- * R5_AMENDMENTS A6) with `checkpoint_fullfsync=1`; plain `fullfsync` stays off.
+ * The log is emptied by the flusher, off the request thread, once it holds
+ * `FLUSHER_CHECKPOINT_FRAMES` (about 16 MiB). The writer's own automatic
+ * checkpoint is the backstop above it, for a flusher that is late or down:
+ * 16000 pages, the 64 MiB `journal_size_limit` keeps. Both are thresholds, not
+ * WAL size bounds: a pinned reader or a large transaction grows the WAL beyond
+ * them until the reader releases (R5_AMENDMENTS A6).
+ *
+ * Main connection: WAL + NORMAL with `checkpoint_fullfsync=1`; plain
+ * `fullfsync` stays off.
  * NORMAL skips the per-commit WAL sync, yet COMMIT on this thread is not
  * sync-free: a commit that restarts the WAL syncs its new header, and a commit
  * that reaches the threshold runs that checkpoint inside the same call, which
@@ -25,7 +30,7 @@ export interface PragmaSpec {
 export const MAIN_CONNECTION_PRAGMAS: PragmaSpec = Object.freeze({
   journal_mode: "wal",
   synchronous: 1,
-  wal_autocheckpoint: 4000,
+  wal_autocheckpoint: 16_000,
   checkpoint_fullfsync: 1,
   fullfsync: 0,
   journal_size_limit: 67108864,
@@ -35,6 +40,9 @@ export const MAIN_CONNECTION_PRAGMAS: PragmaSpec = Object.freeze({
   page_size: 4096,
   auto_vacuum: 0,
 });
+
+/** Frames in the log at which the flusher checkpoints; below the writer's own trigger. */
+export const FLUSHER_CHECKPOINT_FRAMES = 4_000;
 
 export const FLUSHER_CONNECTION_PRAGMAS: PragmaSpec = Object.freeze({
   checkpoint_fullfsync: 1,
