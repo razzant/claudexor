@@ -81,22 +81,24 @@ Claudexor; runs are its turns; a vendor CLI session is a re-hostable cache,
 never the source of truth.
 
 The executing pair (harness, account) defines a lane within the thread. The
-same lane resumes its own native vendor session — the cheapest, highest-
-fidelity continuity there is, and the reason read-only turns keep durable
-per-lane sessions instead of disposable ones. Switching lanes — another
-harness, another subscription of the same harness — must never silently drop
-the conversation: the new lane is hydrated with a bounded continuation packet
+same lane resumes its own native vendor session wherever that session can
+continue — the cheapest, highest-fidelity continuity there is, and the reason
+read-only turns keep durable per-lane sessions instead of disposable ones.
+Switching lanes — another harness, another subscription of the same harness — or
+moving to a folder the saved session cannot follow must never silently drop the
+conversation: the new session is hydrated with a bounded continuation packet
 (recent turns verbatim, a summarized older prefix, accepted decisions, the
 active plan, a workspace anchor), and the turn visibly discloses that
-hydration. Returning to a previously used lane resumes it natively and
-injects only what it missed.
+hydration. Returning to a lane whose session can continue resumes it and injects
+only what it missed.
 
 Rejected alternative: porting raw vendor traces between harnesses. Raw traces
 are vendor-specific, schema-unstable, full of tool noise and potentially
 sensitive tool output, and no vendor supports importing another's session.
 Every vendor's own guidance for context handoff is the same: carry the
 semantic conversation — turns, decisions, state — not the wire log. Claudexor
-follows that: native resume within a lane, a typed packet across lanes.
+follows that: native resume where a lane's session can continue, a typed packet
+everywhere else.
 
 Silent conversation loss on any switch is classified as data loss, not a UX
 blemish. That classification is constitutional (Bible §14).
@@ -224,7 +226,7 @@ terminates through a tool schema that cannot carry the final WorkReport footer
 Claudexor asks for; the plan intent still comes from Claudexor's planning prompt. The
 lanes converge on the same shape: research read-only, ask clarifying questions,
 propose, refine — and surface the questions as typed cards the user can answer;
-each answer round continues the planner's own lane natively. Open questions
+each answer round continues in the planner's own lane. Open questions
 block implementation by default; an explicit **Implement anyway** choice may
 override that readiness check, and the resulting turn records the override.
 Otherwise, a plan whose questions are resolved freezes on implement into a

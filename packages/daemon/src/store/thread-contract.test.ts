@@ -437,6 +437,19 @@ it("keeps a lane's observed model across reopen only for the same native session
   ]);
 });
 
+// SQL only: the frozen reference predates the recorded folder.
+it("hands a turn its session's creation folder across reopen, never an earlier session's", async () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const resumes = () => [sql.resumeMap(t.id, "a").agy, sql.resumeMapAuto(t.id).agy];
+  sql.recordSession(t.id, "agy", "first", null, "a", undefined, null, "/tmp/proj");
+  await reopen();
+  const first = { sessionId: "first", profileId: "a", originCwd: "/tmp/proj" };
+  expect(resumes()).toEqual([first, first]);
+  sql.recordSession(t.id, "agy", "second", null, "a");
+  const second = { sessionId: "second", profileId: "a" };
+  expect(resumes()).toEqual([second, second]);
+});
+
 it("atomically transfers a Claude native binding with its checkpoint and only stales the matching source", () => {
   const t = sql.createThread({ repoRoot: "/tmp/proj" });
   const turn = sql.createTurn(t.id, "verified moved session");

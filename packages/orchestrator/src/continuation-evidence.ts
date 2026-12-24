@@ -40,6 +40,8 @@ export interface EvidenceIndexSources {
   /** The prompt carries the whole work order itself (a route that cannot read files). */
   workOrderInPrompt?: boolean;
   steering: EvidenceSteering[];
+  /** Its work was, or may have been, done in another folder than the one that continues it. */
+  otherFolder?: boolean;
   /** Earlier runs, oldest first; each keeps its own tool-result pairing boundary. */
   predecessors?: readonly PredecessorEvidenceSource[];
 }
@@ -69,6 +71,7 @@ export interface EvidenceToolCall {
 export interface EvidenceIndexInput {
   cause: ResumableCause;
   completed?: boolean;
+  otherFolder?: boolean;
   workOrder: string;
   workOrderPath?: string | null;
   workOrderInPrompt?: boolean;
@@ -145,6 +148,10 @@ const CAUSE_LINE: Record<ResumableCause, string> = {
   other: "an interruption",
 };
 
+/** Said by both packets, this index and the thread's (`continuity.ts`). */
+export const OTHER_FOLDER_LINE =
+  "Recorded work may have been done in another folder: work in the current one, and check which of the recorded changes are present in it.";
+
 /** Pure: render the bounded evidence index for a packet carrier. */
 export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
   let summarized = false;
@@ -164,8 +171,8 @@ export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
       : "# Evidence index of the interrupted work",
     "",
     input.completed
-      ? "This index records the completed predecessor's work order, messages and actions. Check the current workspace before relying on its changes."
-      : `The previous process stopped (${CAUSE_LINE[input.cause]}) before finishing. This index is mechanical evidence of what it was asked, told and did; it is not a summary. The workspace is as it was left.`,
+      ? `This index records the completed predecessor's work order, messages and actions. ${input.otherFolder ? OTHER_FOLDER_LINE : "Check the current workspace before relying on its changes."}`
+      : `The previous process stopped (${CAUSE_LINE[input.cause]}) before finishing. This index is mechanical evidence of what it was asked, told and did; it is not a summary. ${input.otherFolder ? OTHER_FOLDER_LINE : "The workspace is as it was left."}`,
     "",
     "## Original work order",
     "",

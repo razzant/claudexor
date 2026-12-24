@@ -9,6 +9,7 @@ import {
   type HarnessContinuityCapability,
 } from "@claudexor/core";
 import type { CredentialProfile, SessionCapsule } from "@claudexor/schema";
+import { SESSION_ORIGIN_FILE } from "@claudexor/workspace";
 import {
   readSessionCapsule,
   registryProfile,
@@ -50,6 +51,27 @@ describe("session capsule", () => {
     // A torn/invalid file reads as "no capsule" rather than throwing.
     writeFileSync(sessionCapsulePath(attemptDir), "{not json");
     expect(readSessionCapsule(attemptDir)).toBeNull();
+  });
+
+  it("keeps the creation folder beside the capsule, for exactly that session", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cx-capsule-"));
+    roots.push(dir);
+    const attemptDir = join(dir, "attempts", "a01");
+    const located = { ...capsule(), originCwd: "/made/here" };
+    writeSessionCapsule(attemptDir, located);
+    // The capsule file keeps the shape an older engine parses strictly, crash recovery included.
+    expect(JSON.parse(readFileSync(sessionCapsulePath(attemptDir), "utf8"))).toEqual(capsule());
+    expect(readSessionCapsule(attemptDir)).toEqual(located);
+    // Another session or harness in that attempt, a torn or an absent record: unknown.
+    for (const over of [{ nativeSessionId: "sid-2" }, { harness: "codex" }]) {
+      writeSessionCapsule(attemptDir, capsule(over));
+      expect(readSessionCapsule(attemptDir)).toEqual(capsule(over));
+    }
+    writeSessionCapsule(attemptDir, located);
+    writeFileSync(join(attemptDir, SESSION_ORIGIN_FILE), "{not json");
+    expect(readSessionCapsule(attemptDir)).toEqual(capsule());
+    rmSync(join(attemptDir, SESSION_ORIGIN_FILE));
+    expect(readSessionCapsule(attemptDir)).toEqual(capsule());
   });
 
   it("names the profile store with the one neutral locator key", () => {

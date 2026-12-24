@@ -17,6 +17,7 @@ import {
   migrateNullProfileContinuityMutation,
   resumeMapAutoFrom,
   resumeMapFrom,
+  type ResumeMap,
   rollbackProfileContinuityMutation,
   stampContinuity,
   staleSession,
@@ -293,10 +294,7 @@ export class SqlThreadStore {
   }
 
   /** Native resume map for a thread: harnessId -> native session id (live sessions only). */
-  resumeMap(
-    threadId: string,
-    profileId: string | null = null,
-  ): Record<string, { sessionId: string; profileId: string | null }> {
+  resumeMap(threadId: string, profileId: string | null = null): ResumeMap {
     return resumeMapFrom(this.sessionsForThread(threadId), threadId, profileId);
   }
 
@@ -421,6 +419,7 @@ export class SqlThreadStore {
     profileId: string | null = null,
     movedFrom?: string | null,
     checkpointTurnId?: string | null,
+    originCwd?: string,
   ): void {
     const sessions = this.sessionsForThread(threadId);
     const existing = sessions.find(
@@ -436,6 +435,7 @@ export class SqlThreadStore {
       nativeSessionId,
       observedModel,
       profileId,
+      originCwd,
     );
     const thread = this.getThread(threadId);
     const nextThread = thread
@@ -525,7 +525,7 @@ export class SqlThreadStore {
     );
   }
 
-  resumeMapAuto(threadId: string): Record<string, { sessionId: string; profileId: string | null }> {
+  resumeMapAuto(threadId: string): ResumeMap {
     return resumeMapAutoFrom(this.sessionsForThread(threadId), threadId);
   }
 

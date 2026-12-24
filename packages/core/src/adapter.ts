@@ -343,14 +343,13 @@ export interface HarnessAdapter {
     abortSignal?: AbortSignal,
   ): Promise<CredentialAccountProbeReceipt>;
 
-  /**
-   * Optional continuity capability: locate the native session's holder file,
-   * move it into another account's store, type the vendor's rejection of
-   * carried state. Absent = no `native_moved` carrier for this harness;
-   * same-account resume keeps using `resume_session_id`, guarded by the
-   * engine-side session-id comparison.
-   */
+  /** Locate the native session's holder file, move it into another account's store, type the
+   * vendor's rejection of carried state. Absent = no `native_moved` carrier; same-account
+   * resume keeps using `resume_session_id`, guarded by the engine-side session-id comparison. */
   continuity?: HarnessContinuityCapability;
+  /** A resumed session keeps running commands in the folder it was created in, whatever
+   * `spec.cwd` names: the engine resumes it natively only in that folder. */
+  resumeKeepsCreationCwd?: true;
   /** Adapter owns its native store format and safe retirement boundary. */
   nativeHomeLifetime?: NativeHomeLifetime;
   /** Where one exact session's material lives, for a thread's exact export. Absent

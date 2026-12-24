@@ -7,9 +7,15 @@ import { TryModels } from "./inrun-continuity-receipt.js";
 import { claudeHolderWritersGone, claudeWriterHooks } from "./claude-writer-proof.js";
 import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { moveDispatchContext, type PendingMove } from "./moved-session.js";
+import {
+  sessionOriginCwd,
+  type ResumeRootAdapter,
+  type SessionLaunch,
+} from "./native-session-root.js";
 
 export class NativeTry {
   readonly models = new TryModels();
+  launch!: SessionLaunch;
   identity: ContinuityIdentityCheck = "not_applicable";
   inputTokens: number | null = null;
   started: HarnessEvent | null = null;
@@ -78,7 +84,8 @@ export class NativeTry {
     move?.observe(ev);
   }
 
-  begin(spec: HarnessRunSpec) {
+  begin(spec: HarnessRunSpec, adapter: ResumeRootAdapter) {
+    this.launch = { harness: adapter.id, originCwd: sessionOriginCwd(adapter, spec.cwd) };
     this.sessionId = spec.session_id;
     this.profileId = spec.credential_profile?.profile_id ?? null;
     this.identity = "not_applicable";

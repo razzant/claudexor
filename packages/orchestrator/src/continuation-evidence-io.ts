@@ -22,8 +22,10 @@ import {
   type EvidenceIndexSources,
   type EvidenceSteering,
   type EvidenceToolCall,
+  type PredecessorEvidenceSource,
   type UncoveredWork,
 } from "./continuation-evidence.js";
+import { workingFolderNote, type PreviousFolder } from "./continuity-notice.js";
 
 type Row = Record<string, unknown>;
 
@@ -430,6 +432,7 @@ export function collectEvidenceIndexInput(
   const current = {
     ...sourceInput(sources, extras),
     ...(extras.completed ? { completed: true } : {}),
+    otherFolder: [...(sources.predecessors ?? []), sources].some((source) => source.otherFolder),
     steering: steeringOnce([...(sources.predecessors ?? []), sources]),
   };
   const preceding = (sources.predecessors ?? []).map((source) =>
@@ -452,6 +455,28 @@ export function collectEvidenceIndexInput(
       [...new Set(all.flatMap((input) => input.diffStat?.split("\n") ?? []))].join("\n") || null,
     predecessorArtifacts: preceding.map((input) => input.artifacts),
   };
+}
+
+/** The folder note (`workingFolderNote`) of a process that continues `sources` in `cwd`; ""
+ * when it needs none. A resumed session already knows what came before the process it
+ * continues, so only that one can call for a note there. The patch is the newest one made in
+ * another tree; a run stopped in a copy of its own has only its attempt's. */
+export function recordedFolderNote(
+  cwd: string,
+  sources: readonly PredecessorEvidenceSource[] | undefined,
+  previous: PreviousFolder | undefined,
+  resumed: boolean,
+): string {
+  const elsewhere = (sources ?? []).filter((source) => source.otherFolder);
+  if (!previous && (resumed || elsewhere.length === 0)) return "";
+  const patched =
+    previous === "session" ? undefined : elsewhere.findLast((source) => source.diffStat !== null);
+  const patchPath =
+    patched &&
+    ["final", join("attempts", patched.attemptId)]
+      .map((dir) => join(patched.runDir, dir, "patch.diff"))
+      .find((file) => existsSync(file));
+  return workingFolderNote({ cwd, previous, patchPath: patchPath ?? null });
 }
 
 /** `git diff`-style file list from a unified diff: one line per changed path. */

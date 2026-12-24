@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { moveReversalEvidencePath } from "@claudexor/core";
-import { threadContinuityRequest } from "./continuity-facts.js";
+import { priorRunDirs, threadContinuityRequest } from "./continuity-facts.js";
 import { buildContinuation } from "./continuity.js";
 import { continuationNotice } from "./continuity-notice.js";
 import * as evidenceIO from "./continuation-evidence-io.js";
@@ -12,6 +12,7 @@ import {
   EVIDENCE_SECTION_BUDGET_BYTES,
   EVIDENCE_TOTAL_BUDGET_BYTES,
   EVIDENCE_TOOL_ROWS,
+  OTHER_FOLDER_LINE,
   buildEvidenceIndex,
   type EvidenceIndexInput,
 } from "./continuation-evidence.js";
@@ -131,6 +132,17 @@ describe("evidence index (pure)", () => {
     expect(md).toContain("(a usage limit on its account)");
   });
 
+  it("sends the reader to the current folder when recorded work may be in another one", () => {
+    const line = "Recorded work may have been done in another folder: work in the current one";
+    for (const completed of [false, true]) {
+      const elsewhere = buildEvidenceIndex(input({ completed, otherFolder: true })).markdown;
+      expect(elsewhere).toContain(line);
+      expect(elsewhere).not.toContain("as it was left");
+      expect(buildEvidenceIndex(input({ completed })).markdown).not.toContain(line);
+    }
+    expect(buildEvidenceIndex(input()).markdown).toContain("The workspace is as it was left.");
+  });
+
   it("names the complete retained output in surviving refs; the cut notice cites only that exact copy", () => {
     const long = "y".repeat(EVIDENCE_SECTION_BUDGET_BYTES * 4);
     const complete = buildEvidenceIndex(
@@ -232,6 +244,21 @@ describe("evidence collector (I/O)", () => {
     expect(collected.steering).toEqual([{ text: "preserve the interface", delivery: "uncertain" }]);
     expect(collected.retainedOutput).toBe("earlier answer\n\nnew answer");
     expect(collected.predecessorArtifacts?.[0]?.attemptDir).toBe(join(ancestor, "attempts", "a01"));
+  });
+  it("one source from another folder marks the whole index", () => {
+    const source = { runDir: "/nope", attemptId: "a01", workOrder: "W", steering: [] };
+    const collect = (predecessor: { otherFolder?: boolean }, own: { otherFolder?: boolean }) =>
+      collectEvidenceIndexInput(
+        {
+          ...source,
+          ...own,
+          predecessors: [{ ...source, ...predecessor, retainedOutput: "", diffStat: null }],
+        },
+        { cause: "transport", retainedOutput: "", diffStat: null },
+      ).otherFolder;
+    expect(collect({}, {})).toBe(false);
+    expect(collect({ otherFolder: true }, {})).toBe(true);
+    expect(collect({}, { otherFolder: true })).toBe(true);
   });
   it("pairs legacy rows without ids and reads steering delivery from the run log", () => {
     const dir = mkdtempSync(join(tmpdir(), "cx-evidence-"));
@@ -385,6 +412,52 @@ describe("evidence collector (I/O)", () => {
     expect(built.inlineMarkdown).toContain("B correction");
     expect(built.inlineMarkdown).not.toContain("A correction");
     expect(built.inlineMarkdown).not.toContain("initial instruction already held");
+  });
+
+  it("reads a relinked thread's earlier runs where they were recorded, its own store first", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cx-relinked-thread-"));
+    roots.push(dir);
+    const [before, now] = ["before", "now"].map(
+      (name) => new ArtifactStore(join(dir, name), { claudexorDir: join(dir, name) }),
+    ) as [ArtifactStore, ArtifactStore];
+    const record = (store: ArtifactStore, runId: string, file: string, text: string) => {
+      const { root } = store.createRun(runId);
+      writeFileSync(join(root, file), text);
+      return root;
+    };
+    const planned = record(before, "planned", "final/plan.md", "PLAN");
+    const answered = record(before, "answered", "final/answer.md", "ANSWER BEFORE");
+    const stopped = record(before, "stopped", "final/retained-output.md", "PARTIAL OUTPUT");
+    const sent = { message_id: "m1", text: "LATE CORRECTION" };
+    const move = { harness_id: "claude", attempt_id: "a01", session_id: "b", move_outcome: "kept" };
+    const rows = [
+      { type: "message.accepted", payload: sent },
+      { type: "run.continuity", payload: move },
+    ].map((row) => JSON.stringify(row));
+    const corrected = record(before, "corrected", "events.jsonl", rows.join("\n"));
+    record(before, "here", "final/answer.md", "ANOTHER PROJECT'S RUN");
+    const here = record(now, "here", "final/answer.md", "ANSWER HERE");
+
+    const lane = { harness: "claude", profileId: "a" };
+    const runIds = ["planned", "answered", "stopped", "corrected", "here"];
+    const ctx = {
+      priorTurns: runIds.map((runId) => ({ id: runId, prompt: `${runId}?`, runId })),
+      laneCheckpoints: [],
+      recordedRunDir: (runId: string) => before.runPaths(runId).root,
+    };
+    expect(priorRunDirs(ctx, now)).toEqual([planned, answered, stopped, corrected, here]);
+    const request = await threadContinuityRequest(ctx, lane, false, now, dir);
+    const packet = buildContinuation(request).packetMarkdown;
+    for (const told of [
+      join(planned, "final", "plan.md"),
+      "ANSWER BEFORE",
+      "PARTIAL OUTPUT",
+      "LATE CORRECTION",
+      "ANSWER HERE",
+      OTHER_FOLDER_LINE,
+    ])
+      expect(packet).toContain(told);
+    expect(packet).not.toContain("ANOTHER PROJECT'S RUN");
   });
 
   it.each(["reversed", "kept"])(

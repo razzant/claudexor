@@ -502,10 +502,10 @@ onto `agent --create`; old WIRE mode ids hard-error at every API/DTO boundary.
 
 Chat is the normal loop: `claudexor` with no arguments opens a REPL over a
 thread. Read-only ask/plan turns RESUME the routed harness's own native CLI
-session (codex `exec resume`, claude `--resume`) — plan first, then keep
-asking, in ONE conversation. Each such turn runs in a DURABLE per-lane scoped
-home (a lane is a thread + harness + credential profile), so the native
-session it records survives the run and the next lane turn actually reaches
+session where it can continue (codex `exec resume`, claude `--resume`) — plan
+first, then keep asking, in ONE conversation. Each such turn runs in a DURABLE
+per-lane scoped home (a lane is a thread + harness + credential profile), so the
+native session it records survives the run and the next lane turn actually reaches
 it; a one-shot ask/plan with no thread keeps a disposable throwaway home.
 Write (agent) turns run
 IN-PLACE: a single-candidate turn mutates the thread's live execution tree
@@ -516,30 +516,32 @@ session, so the next turn sees the work. A race (`--n N` > 1) runs its candidate
 isolated throwaway envelopes and AUTO-ADOPTS the winner's patch into the live
 tree.
 
-When a turn runs on a lane that has NOT seen the whole conversation — a lane
-switch (a different harness or account) or a gap (A→B→A) — the engine hydrates
-it with a bounded **continuation packet**: the delta turns since that lane's
-checkpoint, verbatim (past a byte budget the oldest turns are condensed — into a
+When a turn's session has NOT seen the whole conversation — a lane switch (a
+different harness or account), a gap (A→B→A), or a new session because the saved
+one cannot follow the thread to another folder (Antigravity) — the engine hydrates
+it with a bounded **continuation packet**: the turns it has not seen, verbatim
+(past a byte budget the oldest turns are condensed — into a
 cached LLM summary when one is available, else mechanical one-liners), plus the
-active plan pointer and a workspace anchor. The packet is written as a file
-(`context/THREAD.md` in the run's artifact tree) and the prompt points at its
+active plan pointer and a workspace anchor. The packet is written as a file of that
+attempt (`context/THREAD.md` in the run's artifact tree for the first one,
+`THREAD-<attempt>.md` for any other) and the prompt points at its
 absolute path; a lane that opens no files (raw API) gets the packet text in its
 prompt instead, held within a fixed bound however long the thread (the file keeps
 what that copy omits), never an earlier turn's attachments. Every hydrated
-turn DISCLOSES it (INV-137): a typed `session.continuity` event carries the
-stats, the turn record stamps a `continuity` field (`native_resume` | `packet`
-| `fresh`), and the CLI prints one line (e.g. `continued with thread context ·
-3 turns`). Returning to a previously used lane resumes its native session and
-injects ONLY the missed delta — never the whole conversation again.
+turn DISCLOSES it (INV-137): a typed `session.continuity` event of each attempt
+carries the stats, the turn record stamps a `continuity` field (`native_resume` |
+`packet` | `fresh`; of lanes run side by side, the one given the most), and the CLI
+prints one line (e.g. `continued with thread context · 3 turns`). Returning to a
+lane whose session can still continue resumes it and injects ONLY the missed
+delta — never the whole conversation again.
 
 The condensed prefix's summary is produced lazily at packet-build time: when a
-collapse is forced and no fresh cached summary covers it, the engine runs ONE
-bounded read-only pass (ask-mode, the lane's own harness + credential route, a
-single turn, a hard timeout — no job queue) and caches the result keyed by
-(thread, collapse-boundary turn) under the thread's lane dir. Later packets
-reuse the cache until a new head turn advances the boundary; a timeout or an
-unavailable harness falls back to the mechanical one-liners, so the packet
-always carries the delta.
+collapse is forced and no cached summary was made from exactly those turns, the
+engine runs ONE bounded read-only pass (ask-mode, the lane's own harness +
+credential route, a single turn, a hard timeout — no job queue) and caches the
+result under the thread's lane dir. Later packets reuse it while the same turns
+collapse; a timeout or an unavailable harness falls back to the mechanical
+one-liners, so the packet always carries the delta.
 
 Inside the REPL, `/harness <id>` and `/profile <id|default>` set the thread's
 sticky lane preference (its primary harness / credential profile) through the

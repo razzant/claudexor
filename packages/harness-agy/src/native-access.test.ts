@@ -22,3 +22,9 @@ describe("agy native access disclosure", () => {
     expect(createAgyAdapter().nativeAccess?.(spec(access))).toBe(expected);
   });
 });
+
+it("declares that a resumed conversation keeps its creation folder, and offers no move", () => {
+  const { resumeKeepsCreationCwd, continuity } = createAgyAdapter();
+  expect(resumeKeepsCreationCwd).toBe(true);
+  expect(continuity).toBeUndefined();
+});

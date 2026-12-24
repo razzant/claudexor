@@ -107,7 +107,9 @@ export const SessionCapsule = z
       .describe(
         "Absolute paths of sibling state a move must carry (claude `<sid>/` tool-results and subagents; codex rollout parts).",
       ),
-    cwd: z.string().describe("Working directory the session was created under."),
+    cwd: z
+      .string()
+      .describe("Working directory the session was last started in; `locate` searches from it."),
     requestedModel: z
       .string()
       .nullable()

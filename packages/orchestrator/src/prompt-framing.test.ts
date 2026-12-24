@@ -14,6 +14,7 @@ import {
 import {
   buildContinuation,
   planContinuation,
+  summaryKey,
   TOTAL_BUDGET_BYTES,
   type ContinuityRequest,
 } from "./continuity.js";
@@ -78,8 +79,8 @@ it("leads a raw API question with the bounded copy of a summarized thread of fai
     activePlan: null,
     anchor: null,
   };
-  const upToTurnId = planContinuation(request).summaryUpToTurnId as string;
-  const r = buildContinuation({ ...request, cachedSummary: { upToTurnId, text: "SUMMARY." } });
+  const key = summaryKey(planContinuation(request).collapsedPrefix);
+  const r = buildContinuation({ ...request, cachedSummary: { key, text: "SUMMARY." } });
   const raw = { implementationTransport: "git_patch_envelope" };
   const question = `${"Ж".repeat(20_000)} QUESTION-END`;
   const prompt = turnPrompt(threadContinuity("/run/THREAD.md", r.inlineMarkdown!, raw), question);

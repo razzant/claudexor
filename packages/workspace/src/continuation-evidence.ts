@@ -19,12 +19,35 @@ import { readContinuationSources } from "./continuation-sources.js";
 
 export { runFilesExpired } from "./run-expiry.js";
 
-export function readSessionCapsule(attemptDir: string): SessionCapsule | null {
+/** A capsule with the real folder its session was created in, known only for a harness whose
+ * resumed session keeps running there. The folder is stored beside the capsule: older engines
+ * parse the capsule strictly, their crash recovery included. */
+export type LocatedCapsule = SessionCapsule & { originCwd?: string };
+export const SESSION_ORIGIN_FILE = "session-origin.json";
+
+export function readSessionCapsule(attemptDir: string): LocatedCapsule | null {
   try {
     const text = readTextSafe(join(attemptDir, "session-capsule.json"));
-    return text === null ? null : SessionCapsule.parse(JSON.parse(text));
+    if (text === null) return null;
+    const capsule = SessionCapsule.parse(JSON.parse(text));
+    const originCwd = sessionOrigin(attemptDir, capsule);
+    return originCwd === undefined ? capsule : { ...capsule, originCwd };
   } catch {
     return null;
+  }
+}
+
+/** The folder recorded for exactly this session; a missing, torn or foreign record is unknown. */
+function sessionOrigin(attemptDir: string, capsule: SessionCapsule): string | undefined {
+  try {
+    const origin = JSON.parse(readTextSafe(join(attemptDir, SESSION_ORIGIN_FILE)) ?? "null");
+    return origin?.harness === capsule.harness &&
+      origin.nativeSessionId === capsule.nativeSessionId &&
+      typeof origin.originCwd === "string"
+      ? origin.originCwd
+      : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -40,7 +63,7 @@ function yaml(path: string): unknown {
 
 interface HeldSession {
   attemptId: string;
-  capsule: SessionCapsule;
+  capsule: LocatedCapsule;
 }
 
 function sessionCapsules(runDir: string): HeldSession[] {

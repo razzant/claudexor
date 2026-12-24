@@ -32,6 +32,7 @@ it.each(["agent", "ask", "plan"] as const)(
     });
     const runner = createDaemonAgentRunner({
       commands: {
+        select: () => [],
         getByRunId: (id) =>
           id === "prior"
             ? {

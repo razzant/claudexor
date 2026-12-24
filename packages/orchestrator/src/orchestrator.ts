@@ -14,7 +14,7 @@ import {
 } from "./orchestrator-route-ranking.js";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
 import { emitPrimaryDivergence } from "./primary-divergence.js";
-import { applyWorkEnvelope, ledBy, threadContinuity, turnPrompt } from "./prompt-framing.js";
+import { applyWorkEnvelope, deliverThreadPacket, ledBy, turnPrompt } from "./prompt-framing.js";
 import {
   lastUnknownMediaDelivery,
   MEDIA_DELIVERY_WARNING,
@@ -62,6 +62,8 @@ import {
   effectiveAuthPreference,
   laneSendAuthPreference,
   resumeReadySessionForProfile,
+  type ResumableSession,
+  type SessionObserver,
 } from "./credential-profiles.js";
 import {
   AdmissionProfileProbes,
@@ -72,7 +74,8 @@ import {
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import type { InRunContinuity } from "./inrun-continuity.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
-import { continuityThreadServices } from "./inrun-continuity-thread.js";
+import { continuityThreadServices, stampContinuity } from "./inrun-continuity-thread.js";
+import { boundElsewhere } from "./native-session-root.js";
 import {
   continuityWorkspace,
   carryingAttempts,
@@ -346,7 +349,7 @@ import { resolveAutoReviewerPanel, resolveExplicitReviewerPanel } from "./review
 import { ensureWriteModeGitBoundary, preTurnSnapshot } from "./git-precondition.js";
 import { buildContinuation, type ContinuityDisclosureResult } from "./continuity.js";
 import { resolveContinuitySummary, threadContinuityRequest } from "./continuity-facts.js";
-import { continuitySummaryModel, summaryRouteFacts } from "./continuity-facts.js";
+import { continuitySummaryModel, priorRunDirs, summaryRouteFacts } from "./continuity-facts.js";
 import { runDiffReview, type DiffReviewInput, type DiffReviewResult } from "./diffReview.js";
 import {
   type DeepScanReducerDeps,
@@ -641,16 +644,8 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    * session cache). A routed harness with an entry continues its own native
    * conversation (`codex exec resume` / `claude --resume`) instead of starting fresh.
    */
-  resumeSessions?: Record<string, { sessionId: string; profileId: string | null }>;
-  /** Records a native session for later resume. profileId = the row holding it now: rotation or an
-   * accepted move makes it differ from the requested one; movedFrom = holder before that move. */
-  onSessionObserved?: (
-    harnessId: string,
-    nativeSessionId: string,
-    observedModel?: string | null,
-    profileId?: string | null,
-    movedFrom?: string | null,
-  ) => void;
+  resumeSessions?: Record<string, ResumableSession>;
+  onSessionObserved?: SessionObserver;
   /**
    * Continuity facts for this thread turn (INV-137), supplied by the daemon
    * which owns the thread store. The engine computes the per-lane continuation
@@ -1138,6 +1133,7 @@ export class Orchestrator {
         profile,
         this.deps.registry.get(harnessId),
         log,
+        this.execRootOf(input),
         harnessId === "claude" ? claudeResumeScope(input, account) : undefined,
       ),
     };
@@ -1960,7 +1956,7 @@ export class Orchestrator {
    * Build the per-lane continuation packet for a thread turn (INV-137).
    * Resolves the lane (harness + effective profile), computes the delta since
    * the lane's checkpoint, reads prior outputs + the git anchor, and — for a
-   * lane switch or gap — materializes `context/THREAD.md` and returns the
+   * lane switch or gap — writes the attempt's own packet file and returns the
    * one-line prompt pointer. Emits `session.continuity` and stamps the turn.
    * Returns null (no packet, no pointer) for native resume, a fresh thread, or
    * a non-thread run. Never throws: continuity failure degrades to no packet.
@@ -1968,6 +1964,7 @@ export class Orchestrator {
   private async resolveContinuity(
     runInput: RunInput,
     harnessId: string,
+    attemptId: string,
     resolvedProfileId: string | null,
     nativeResumeAvailable: boolean,
     sessionFields: LaneSession,
@@ -1988,6 +1985,7 @@ export class Orchestrator {
     const ctx = runInput.threadContinuity;
     if (!runInput.threadId || !ctx) return null;
     try {
+      const adapter = this.deps.registry.get(harnessId);
       const profileId = resolvedProfileId ?? ctx.profileId ?? null;
       const req = await threadContinuityRequest(
         ctx,
@@ -1995,6 +1993,7 @@ export class Orchestrator {
         nativeResumeAvailable,
         store,
         repoRoot,
+        boundElsewhere(adapter, runInput.resumeSessions?.[harnessId], repoRoot),
       );
       // V9c: when the packet would collapse an older prefix, replace the
       // mechanical one-liners with a cached (or freshly summarized) prose
@@ -2007,18 +2006,14 @@ export class Orchestrator {
         projectRoot: runInput.repoRoot,
         cwd: repoRoot,
         inputFileDir: paths.contextDir,
-        // A dated login serves the requested Ask once. Without an adapter the
-        // continuity owner still reads its cache, or uses the mechanical collapse.
+        // A dated login serves the requested Ask once, and parallel Deep Scan explorers
+        // would each pay for the same summary. Without an adapter the continuity
+        // owner still reads its cache, or uses the mechanical collapse.
         adapter:
-          route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
+          runInput.deepScan || route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
             ? undefined
-            : this.deps.registry.get(harnessId),
-        ...continuitySummaryModel(
-          this.deps.registry.get(harnessId),
-          runInput,
-          harnessId,
-          processing,
-        ),
+            : adapter,
+        ...continuitySummaryModel(adapter, runInput, harnessId, processing),
         credentialProfile: sessionFields.credential_profile,
         authPreference: sessionFields.auth_preference ?? "auto",
         laneEnv:
@@ -2041,20 +2036,20 @@ export class Orchestrator {
         req,
         route?.implementationTransport === "git_patch_envelope",
       );
-      // Disclose on every lane and stamp the turn (INV-137: never silent).
+      const framed = await deliverThreadPacket(store, paths.contextDir, attemptId, result, route);
+      // Disclose on every lane and stamp the turn (INV-137: never silent), once the packet
+      // is in place: one that could not be written is told as degraded below, never here.
       log?.emit("session.continuity", {
         thread_id: runInput.threadId,
         harness_id: harnessId,
+        attempt_id: attemptId,
         kind: result.disclosure.kind,
         packet_turns: result.disclosure.packetTurns,
         summarized: result.disclosure.summarized,
         lane_switched_from: result.disclosure.laneSwitchedFrom,
       });
-      runInput.onContinuityResolved?.(ctx.turnId, result.disclosure);
-      if (!result.packetMarkdown) return { pointerLine: null };
-      const briefPath = join(paths.contextDir, "THREAD.md");
-      await store.writeTextAsync(briefPath, result.packetMarkdown);
-      return threadContinuity(briefPath, result.inlineMarkdown, route);
+      stampContinuity(runInput, result.disclosure);
+      return framed;
     } catch (err) {
       // Continuity is best-effort — a packet-build failure must never fail the
       // run — but it is NEVER silent (INV-137). Disclose the degradation: emit
@@ -2065,6 +2060,7 @@ export class Orchestrator {
       log?.emit("session.continuity", {
         thread_id: runInput.threadId,
         harness_id: harnessId,
+        attempt_id: attemptId,
         kind: "fresh",
         packet_turns: 0,
         summarized: false,
@@ -2072,7 +2068,7 @@ export class Orchestrator {
         degraded: true,
         reason,
       });
-      runInput.onContinuityResolved?.(ctx.turnId, {
+      stampContinuity(runInput, {
         kind: "fresh",
         packetTurns: 0,
         summarized: false,
@@ -2201,6 +2197,7 @@ export class Orchestrator {
       ? await this.resolveContinuity(
           runInput,
           adapter.id,
+          attemptId,
           sessionFields?.credential_profile?.profile_id ?? runInput.credentialProfileId ?? null,
           inPlaceEnvelope && !!sessionFields?.resume_session_id,
           sessionFields!,
@@ -2860,9 +2857,7 @@ export class Orchestrator {
       newSessionId: () => newId("ses"),
       ...continuityThreadServices(runInput, adapter.id, lane.publish, liveConfig),
       priorClaudeWriterRuns: () =>
-        runInput?.threadContinuity?.priorTurns.flatMap(({ runId }) =>
-          runId ? [this.artifactStore(runInput).runPaths(runId).root] : [],
-        ) ?? [],
+        runInput ? priorRunDirs(runInput.threadContinuity, this.artifactStore(runInput)) : [],
     };
   }
 
@@ -5569,6 +5564,7 @@ export class Orchestrator {
           ? await this.resolveContinuity(
               input,
               adapter.id,
+              attemptId,
               sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
               sessionFields.resume_session_id !== null,
               sessionFields,
@@ -6447,26 +6443,26 @@ export class Orchestrator {
           sessionFields.resume_session_id !== null && !resumeGranted.has(adapter.id);
         if (grantResume) resumeGranted.add(adapter.id);
         // Continuity (INV-137): a thread ASK turn is a chat turn — hydrate a lane
-        // switch/gap with a packet and disclose it. Gated on laneRun (deep-scan
-        // scouts are excluded from laneRun); native resume is available only when
-        // this slot was granted the lane's recorded session.
-        const laneContinuity = laneRun
-          ? await this.resolveContinuity(
-              input,
-              adapter.id,
-              sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
-              grantResume,
-              sessionFields,
-              store,
-              paths,
-              this.execRootOf(input),
-              log,
-              this.harnessSpecKnobs(contract, knobs, opts.intent),
-              processingAdmission,
-              () => ledger.markPhysicalDispatchStarted(lease.lease!.lease_id),
-              routed,
-            )
-          : null;
+        // switch/gap with a packet and disclose it. Native resume is available only
+        // when this slot was granted the lane's recorded session. A Deep Scan
+        // explorer publishes no session, yet it is told what it lacks: the turns the
+        // granted session missed, or without that session the whole conversation.
+        const laneContinuity = await this.resolveContinuity(
+          input,
+          adapter.id,
+          attemptId,
+          sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
+          grantResume,
+          sessionFields,
+          store,
+          paths,
+          this.execRootOf(input),
+          log,
+          this.harnessSpecKnobs(contract, knobs, opts.intent),
+          processingAdmission,
+          () => ledger.markPhysicalDispatchStarted(lease.lease!.lease_id),
+          routed,
+        );
         // D-16d: the continuation packet pointer rides after the lane pointer so
         // the fresh session is re-grounded in the exhausted attempt's work.
         const promptWithPointers = turnPrompt(laneContinuity, explorerPrompt, continuationPointer);

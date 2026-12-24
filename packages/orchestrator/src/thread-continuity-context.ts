@@ -4,12 +4,15 @@
  * itself (it owns the artifact store) and does the checkpoint math.
  */
 export interface ThreadContinuityContext {
-  /** The current turn being run (the disclosure is stamped here). */
-  turnId: string;
+  /** The current turn being run; null when the run creates it at its start. */
+  turnId: string | null;
   /** Requested credential profile for this run (null = engine default). */
   profileId: string | null;
   /** Prior turns of the thread, in order (EXCLUDES the current turn). */
   priorTurns: Array<{ id: string; prompt: string; runId: string | null }>;
+  /** Where a prior run's files are. Asked only for a run this project's store does not
+   * hold: relinking a project leaves its earlier runs in the store that recorded them. */
+  recordedRunDir?: (runId: string) => string | undefined;
   /** All lane checkpoints of the thread (to locate the prior head's lane). */
   laneCheckpoints: Array<{ harness: string; profileId: string | null; turnId: string }>;
 }
