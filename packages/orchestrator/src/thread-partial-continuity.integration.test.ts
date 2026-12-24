@@ -23,7 +23,7 @@ import {
 } from "@claudexor/schema";
 import { readThreadSummary, writeThreadSummary } from "@claudexor/workspace";
 import { threadContinuityContext } from "../../cli/src/thread-continuity-context.js";
-import { buildContinuation } from "./continuity.js";
+import { buildContinuation, summaryKey } from "./continuity.js";
 import { threadContinuityRequest } from "./continuity-facts.js";
 import { Orchestrator } from "./orchestrator.js";
 
@@ -61,8 +61,9 @@ type Ending = "stream_broke" | "turn_cap" | "answered" | "planned";
 /** A long answered turn: three of them after turn 1 outgrow the 24 KiB packet budget. */
 const filler = (kind: "PROMPT" | "ANSWER", n: number) => `FILLER-${kind}-${n} ${"f".repeat(6144)}`;
 const FRESH_SUMMARY = "FRESH-SUMMARY: the earlier turns read the retry modules.";
-/** What a summary cached before #405 says: nothing of the unfinished turn. */
+/** A cached summary that says nothing of the unfinished turn. */
 const CACHED_SUMMARY = "CACHED-SUMMARY: the earlier turns read the retry modules.";
+const COLLAPSED_KEY = summaryKey([{ id: "t1" }, { id: "t2" }]);
 
 /** Lane A: speaks, then ends the way the case says; a filler prompt gets its long answer. */
 function laneA(ending: Ending, speech: string): HarnessAdapter {
@@ -131,7 +132,7 @@ function lane(id: string, script: (spec: HarnessRunSpec) => HarnessEvent[]): Har
  * `forget` deletes turn 1's named final files: its terminal facts, as when they
  * cannot be read, and its retained output, as when its terminal never wrote it.
  * With `summary`, three long answered turns follow turn 1 on lane A, so lane B's
- * packet collapses turns 1 and 2 under a summary keyed by turn 2: lane B's own
+ * packet collapses turns 1 and 2 under one summary of both: lane B's own
  * summary pass writes it (`fresh`), or it was already cached (`cached`). */
 async function nextLaneInput(
   ending: Ending,
@@ -207,7 +208,8 @@ async function nextLaneInput(
   for (const name of options.forget ?? []) unlinkSync(join(first.runDir, "final", name));
   if (options.summary) {
     for (const n of [2, 3, 4]) await turn(`t${n}`, "lane-a", filler("PROMPT", n), "ask");
-    if (options.summary === "cached") writeThreadSummary(repo, "th-partial", "t2", CACHED_SUMMARY);
+    if (options.summary === "cached")
+      writeThreadSummary(repo, "th-partial", COLLAPSED_KEY, CACHED_SUMMARY);
   }
   await turn(options.summary ? "t5" : "t2", "lane-b", "NEXT-PROMPT: continue the audit", "ask");
   const prompt = received.at(-1) ?? "";
@@ -341,9 +343,9 @@ describe("#405 a summary of the collapsed turns keeps an unfinished turn's outpu
     expect(packet).not.toContain("FILLER-ANSWER-2");
     expect(packet).toContain("\n\n## Recent turns\n\n### Turn 3\n");
     expect(packet).toContain("FILLER-ANSWER-4");
-    // Fresh: lane B's one pass wrote the boundary's cache entry. Cached: no pass ran.
+    // Fresh: lane B's one pass wrote the cache entry. Cached: no pass ran.
     expect(summaryPasses).toBe(summary === "fresh" ? 1 : 0);
-    expect(readThreadSummary(repo, "th-partial", "t2")).toBe(text);
+    expect(readThreadSummary(repo, "th-partial", COLLAPSED_KEY)).toBe(text);
   });
 
   it("a capped Plan turn is kept beside the summary like an Ask turn, with no plan to point at", async () => {

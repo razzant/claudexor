@@ -10,7 +10,7 @@ import {
   type ProcessingReceipt,
   type QuotaSnapshot,
 } from "@claudexor/schema";
-import { readThreadSummary } from "@claudexor/workspace";
+import { readThreadSummary, writeThreadSummary } from "@claudexor/workspace";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
 import {
   continuitySummaryModel,
@@ -20,6 +20,7 @@ import {
 import {
   buildContinuation,
   planContinuation,
+  summaryKey,
   type ContinuityRequest,
   type ContinuityTurn,
 } from "./continuity.js";
@@ -264,8 +265,8 @@ function cutInside(char: string, limit: number, into: number): { text: string; k
 
 describe("summary pass byte bounds keep whole UTF-8 characters (INV-137, #577)", () => {
   it("cuts each transcript field at 2 KiB and the summary at 8 KiB on a character boundary, through the thread packet", async () => {
-    // The summary cache lives under (config dir, project root, thread, boundary
-    // turn). A fresh config dir and project root for each execution keep a
+    // The summary cache lives under (config dir, project root, thread, summarized
+    // turns). A fresh config dir and project root for each execution keep a
     // repeat, retry, restart or parallel worker from reading another
     // execution's cached summary, so every case below reaches the adapter.
     const configDir = reapMk(join(tmpdir(), "claudexor-577-summary-config-"));
@@ -298,7 +299,8 @@ describe("summary pass byte bounds keep whole UTF-8 characters (INV-137, #577)",
           const plan = planContinuation(req);
           expect(plan.collapsedPrefix[0]?.id).toBe("t1");
           const threadId = `th-577-${utf8Bytes(char)}-${into}`;
-          expect(readThreadSummary(projectRoot, threadId, plan.summaryUpToTurnId ?? "")).toBeNull();
+          const key = summaryKey(plan.collapsedPrefix);
+          expect(readThreadSummary(projectRoot, threadId, key)).toBeNull();
           const prompts: string[] = [];
           const resolved = await resolveContinuitySummary({
             req,
@@ -317,9 +319,7 @@ describe("summary pass byte bounds keep whole UTF-8 characters (INV-137, #577)",
             `Turn 1\nUser: ${prompt.kept}…\nAssistant: ${output.kept}…\n`,
           );
           expect(resolved?.text).toBe(summary);
-          expect(readThreadSummary(projectRoot, threadId, resolved?.upToTurnId ?? "")).toBe(
-            summary,
-          );
+          expect(readThreadSummary(projectRoot, threadId, key)).toBe(summary);
           const packet = buildContinuation({ ...req, cachedSummary: resolved }).packetMarkdown;
           expect(packet).toContain(`## Earlier conversation (summary)\n\n${summary}\n`);
           for (const text of [prompts[0], packet])
@@ -367,6 +367,55 @@ describe("summary pass byte bounds keep whole UTF-8 characters (INV-137, #577)",
       expect(prompts[0]).toContain(`\nUser: ${fits}\nAssistant: ${fits}…`);
       expect(text).toBe(summary);
     }
+  });
+});
+
+describe("a cached summary serves exactly the turns it was made from (INV-137, #839)", () => {
+  it("a lane told only what it missed and one told the whole thread each get their own", async () => {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-summary-turns-"));
+    const threadId = "th-turns";
+    const decision = "DECISION: keep the retry loop";
+    const turn = (id: string, prompt: string) => ({ id, prompt, outputText: "ok" });
+    const thread = [
+      turn("t1", decision),
+      ...["t2", "t3", "t4", "t5", "t6", "t7"].map((id) => turn(id, "x".repeat(4096))),
+      turn("t8", "back"),
+    ];
+    // Told turns 2–7 (its own session holds turn 1) or all eight: both collapse up to turn 2.
+    const missed: ContinuityRequest = {
+      lane: { harness: "lane-b", profileId: null },
+      priorTurns: thread.slice(0, 7),
+      laneCheckpointTurnId: "t1",
+      nativeResumeAvailable: true,
+      priorHeadLane: null,
+      activePlan: null,
+      anchor: null,
+    };
+    const whole = { ...missed, priorTurns: thread, nativeResumeAvailable: false };
+    const prompts: string[] = [];
+    const summaryOf = async (req: ContinuityRequest, answer: string) =>
+      (
+        await resolveContinuitySummary({
+          req,
+          threadId,
+          projectRoot,
+          cwd: projectRoot,
+          adapter: answeringLane("lane-b", answer, prompts),
+          credentialProfile: null,
+          authPreference: "auto",
+          laneEnv: {},
+          envInheritance: "clean",
+        })
+      )?.text;
+    // An entry named by its last turn does not tell which turns it covers: never used.
+    writeThreadSummary(projectRoot, threadId, "t2", "NAMED-BY-LAST-TURN");
+    expect(await summaryOf(missed, "OF-MISSED")).toBe("OF-MISSED");
+    expect(await summaryOf(whole, "OF-WHOLE")).toBe("OF-WHOLE");
+    expect(prompts.map((prompt) => prompt.includes(decision))).toEqual([false, true]);
+    // From here each is served from its own entry, without another send.
+    expect(await summaryOf(missed, "SENT-AGAIN")).toBe("OF-MISSED");
+    expect(await summaryOf(whole, "SENT-AGAIN")).toBe("OF-WHOLE");
+    expect(prompts).toHaveLength(2);
   });
 });
 

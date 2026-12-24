@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import type { ContinuityDisclosureResult } from "./continuity.js";
+import { stampContinuity } from "./inrun-continuity-thread.js";
 import { run, seedSession, crash, limit } from "./inrun-continuity.test-support.js";
+import type { RunInput } from "./orchestrator.js";
 
 describe("thread continuity across in-run tries", () => {
   it.each(["agent", "ask"] as const)(
@@ -126,6 +129,26 @@ describe("thread publication and disclosure", () => {
       );
     },
   );
+});
+
+it.each([
+  { lane: "fullest lane of a best-of", shape: { n: 2 }, says: "packet" },
+  { lane: "latest lane of a repair loop", shape: { n: 2, attempts: 3 }, says: "native_resume" },
+  { lane: "latest lane until clean", shape: { n: 2, untilClean: true }, says: "native_resume" },
+])("a turn keeps the disclosure of the $lane", ({ shape, says }) => {
+  const told: string[] = [];
+  const input: RunInput = {
+    ...shape,
+    repoRoot: "/project",
+    prompt: "p",
+    threadContinuity: { turnId: "t2", profileId: null, priorTurns: [], laneCheckpoints: [] },
+    onContinuityResolved: (_turn, { kind }) => void told.push(kind),
+  };
+  const stamp = (kind: ContinuityDisclosureResult["kind"], packetTurns: number) =>
+    stampContinuity(input, { kind, packetTurns, summarized: false, laneSwitchedFrom: null });
+  stamp("packet", 3);
+  stamp("native_resume", 0);
+  expect(told.at(-1)).toBe(says);
 });
 
 it("a rejected move's final thread disclosure is packet, and neither rejected nor packet sessions are published", async () => {

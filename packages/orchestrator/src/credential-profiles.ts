@@ -16,6 +16,7 @@ import { redactSecrets } from "@claudexor/util";
 import type { CredentialHonoredObservation, EnvMap, HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
+import { discloseRootRefusal, resumeRootRefusal } from "./native-session-root.js";
 import {
   applicableCredentialUnusable,
   composeCredentialProfileEvidence,
@@ -394,6 +395,26 @@ export function admittedLaneAuthPreference(
   );
 }
 
+/** A recorded vendor session a lane may resume. `originCwd` is the only folder it can
+ * resume in (`resumeKeepsCreationCwd`); for any other harness it is absent. */
+export interface ResumableSession {
+  sessionId: string;
+  profileId: string | null;
+  originCwd?: string;
+}
+
+/** Records a native session for later resume. profileId = the row holding it now: rotation or an
+ * accepted move makes it differ from the requested one; movedFrom = holder before that move;
+ * originCwd as in `ResumableSession`. */
+export type SessionObserver = (
+  harnessId: string,
+  nativeSessionId: string,
+  observedModel?: string | null,
+  profileId?: string | null,
+  movedFrom?: string | null,
+  originCwd?: string,
+) => void;
+
 /**
  * INV-135 at the engine boundary: a cached vendor session resumes ONLY under
  * exactly the profile it was recorded with (null-default equality included) —
@@ -401,7 +422,7 @@ export function admittedLaneAuthPreference(
  * profile therefore starts fresh.
  */
 export function resumeSessionForProfile(
-  cached: { sessionId: string; profileId: string | null } | undefined,
+  cached: ResumableSession | undefined,
   profile: CredentialProfile | null,
 ): string | null {
   if (!cached) return null;
@@ -417,19 +438,27 @@ export interface ResumeScope {
   requireTranscript: boolean;
 }
 
-/** The cached binding is a candidate, not permission to open pending custody.
+/** The cached binding is a candidate, not permission to open pending custody or to
+ * resume away from the folder a session is bound to (`cwd` is where this send works).
  * Deciding before the thread packet is built keeps its prior turns available.
  * A null scope is a home that keeps no session (a Deep Scan scout on a token or
  * key): it starts fresh, which is no custody problem to report. */
 export async function resumeReadySessionForProfile(
-  cached: Parameters<typeof resumeSessionForProfile>[0],
+  cached: ResumableSession | undefined,
   profile: CredentialProfile | null,
   adapter: HarnessAdapter | undefined,
   log: Pick<EventLog, "emit"> | undefined,
+  cwd: string,
   scope?: ResumeScope | null,
 ): Promise<string | null> {
   const id = resumeSessionForProfile(cached, profile);
-  if (!id || !adapter?.continuity?.resumeBlocked) return id;
+  if (!id || !adapter) return id;
+  const elsewhere = resumeRootRefusal(adapter, cached?.originCwd, cwd);
+  if (elsewhere) {
+    if (log) discloseRootRefusal((type, data) => log.emit(type, data), adapter.id, elsewhere);
+    return null;
+  }
+  if (!adapter.continuity?.resumeBlocked) return id;
   if (scope === null) return null;
   let invalidStore = false;
   let reason: string | null;
@@ -453,20 +482,11 @@ export async function resumeReadySessionForProfile(
  * the EFFECTIVE profile (rotation makes it differ from the requested id).
  */
 export function observeNativeSessionEvent(
-  input:
-    | {
-        onSessionObserved?: (
-          harnessId: string,
-          nativeSessionId: string,
-          observedModel?: string | null,
-          profileId?: string | null,
-          movedFrom?: string | null,
-        ) => void;
-      }
-    | undefined,
+  input: { onSessionObserved?: SessionObserver } | undefined,
   harnessId: string,
   ev: HarnessEvent,
   movedFrom?: string | null,
+  originCwd?: string,
 ): boolean {
   if (!input?.onSessionObserved || ev.type !== "started") return false;
   const nid = ev.payload?.["native_session_id"];
@@ -477,7 +497,11 @@ export function observeNativeSessionEvent(
         nid,
         ev.observed_model ?? null,
         ev.credential_profile_id ?? null,
-        ...(movedFrom === undefined ? [] : [movedFrom]),
+        ...(originCwd !== undefined
+          ? [movedFrom, originCwd]
+          : movedFrom === undefined
+            ? []
+            : [movedFrom]),
       );
       return true;
     } catch {

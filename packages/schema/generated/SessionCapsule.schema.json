@@ -51,7 +51,7 @@
         },
         "cwd": {
           "type": "string",
-          "description": "Working directory the session was created under."
+          "description": "Working directory the session was last started in; `locate` searches from it."
         },
         "requestedModel": {
           "type": [

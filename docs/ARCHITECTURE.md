@@ -2929,9 +2929,11 @@ its answer and the ordinary harness/contract axes.
 Runs a bounded read-only swarm (`intent: audit`, default width 4, capped by
 `runtime.max_deep_scan_width`, default 8; see [Main Execution Paths](#6-main-execution-paths)).
 The CLI `claudexor ask --deep-scan` maps here. Each explorer writes a per-attempt
-event stream and a findings markdown artifact (`findings/<attempt>.md`). Sweep
-final artifacts include `final/report.md`, `final/explore-findings.yaml`, and
-`final/omissions.md`. Partial explorer failures are recorded as omissions when
+event stream and a findings markdown artifact (`findings/<attempt>.md`). In a
+thread, one explorer per harness may resume the lane's session and gets the turns
+it missed, every other one gets the whole conversation, and none records its own
+session. Sweep final artifacts include `final/report.md`,
+`final/explore-findings.yaml`, and `final/omissions.md`. Partial explorer failures are recorded as omissions when
 at least one explorer succeeds; if all explorers fail, the run emits
 `run.failed` with `final/failure.yaml`.
 
@@ -3448,10 +3450,11 @@ execution tree (the live project for an `in_place` thread, or the thread's
 persistent worktree for an `isolated` thread — the orchestrator's internal
 run-input carries this as `executionRoot`). A read-only turn uses an existing
 isolated worktree directly, or the stable project until the first mutating turn
-materializes that worktree. Thus the
-routed harness resumes its own native CLI session and the next turn sees the
-work — no continuation packet for these (the native session already holds the
-delta). A best-of-N race still runs candidates in
+materializes that worktree. Thus the next turn sees the work, and the routed
+harness resumes its own native CLI session, which already holds the delta, with
+no continuation packet. A session bound to another folder cannot follow, as when
+an Antigravity thread leaves the project for its worktree: that turn starts a new
+one from the packet. A best-of-N race still runs candidates in
 throwaway envelopes from the tree's current state and may auto-adopt a verified
 winner through the shared preimage-bound protected apply path
 ([Live-tree mutation paths](#live-tree-mutation-paths), item 3); stale or
@@ -4852,17 +4855,25 @@ not retry automatically.
   `resumable` facts: `native` (same account, resume by id), `native_moved`
   (the session moved into the successor's account store), `packet` (a fresh
   session briefed by the evidence index) or `fresh` (the predecessor did no
-  work: the index carries its work order); another harness gets the packet,
-  and `continueCarrier: "packet"` forces the re-brief. A native carrier never
+  work: the index carries its work order). Another harness, a session bound to
+  another or an unrecorded folder and `continueCarrier: "packet"` leave only the
+  last two. A native carrier never
   resends the original prompt: the continuation notice (cause, any undelivered
   input) plus the caller's text is the user prompt, and a follow-up on
   finished work uses the caller's text alone when delivery is certain; an empty
   follow-up gets a neutral continue notice, including with a packet carrier
   and when a rejected native first try falls back to a later in-run packet.
-  A different-root notice includes the predecessor's saved `final/patch.diff`
-  path when available. If no capsule/workspace recorded a root, the predecessor's
-  inherited project scope root is the comparison baseline. The chain's work order
-  (predecessor's work order + continuation text) is recorded as
+  When recorded work was, or may have been, done outside the run's folder, a
+  process that does not resume a session of that folder is told to work there,
+  whether the previous process or only earlier work ran elsewhere, and where that
+  work's newest saved patch is, when known; neither its notice nor the evidence
+  index then calls the workspace unchanged. Whichever harness continues, the run's
+  folder is compared with the real one recorded for the predecessor's session
+  (`resumeKeepsCreationCwd` adapters only; a link put in its place later is another
+  folder), else with the path its capsule or workspace names, else with its
+  inherited project scope root; without a recorded folder a link retargeted since
+  then goes unnoticed.
+  The chain's work order (predecessor's work order + continuation text) is recorded as
   `context/work-order.md`. An earlier continuation's caller text without a
   confirmed first-try delivery is carried as an uncertain reference to reconcile,
   never blindly replay; the receipt reports `inputDelivery: "uncertain"`.
@@ -4948,7 +4959,8 @@ not retry automatically.
   the nearest retained envelope and available session/evidence. An Ask head
   leaves the retained tree available for a later Agent successor. Adopting that
   ancestor's tree or explicitly selecting the same retained root reports
-  `same_root`, even when the Ask ran at the project base.
+  `same_root`, even when the Ask ran at the project base; the word describes the
+  tree, so a session bound to the project base still takes the packet there.
   Predecessor
   references are recorded in `context/continuation.json` before announcement;
   a failed head's `resumable` projection names its inherited carriers; a head
@@ -4988,12 +5000,19 @@ not retry automatically.
   routed harness resumes its own native CLI session and the next turn sees the
   work. A best-of-N race runs candidates in isolated envelopes and auto-applies
   the winner to the execution tree. When a turn runs on a lane that has not seen
-  the whole conversation (a lane switch or an A→B→A gap), the engine hydrates it
-  with a bounded continuation packet delivered as `context/THREAD.md` (its text
+  the whole conversation (a lane switch or an A→B→A gap), or whose saved session is
+  bound to another or an unrecorded folder, the engine hydrates it
+  with a bounded continuation packet in a file of that attempt alone (`context/THREAD.md`
+  for a run's first one, `context/THREAD-<attempt>.md` for any other; its text
   inline in the prompt on a lane that opens no files) and discloses it via a typed `session.continuity` event + a `continuity` field on
   the turn record (INV-137); a plain in-lane turn resumes natively with no
-  packet. Unread HEAD and dirty-file counts stay unknown in the packet's workspace
-  anchor, not unborn or zero. Each earlier turn carries its `final/answer.md`.
+  packet. Lanes started side by side (Council, Deep Scan, best-of) each get the turns
+  they lack and emit an event of their own; the turn's one field keeps the disclosure
+  of the lane given the most. Unread HEAD and dirty-file counts stay unknown in the
+  packet's workspace anchor, not unborn or zero. A run sent to the raw daemon socket with only a
+  `threadId` creates its turn when it starts and is hydrated and disclosed alike.
+  Each earlier turn carries its `final/answer.md`, read where its run was recorded:
+  a relinked project keeps it while that run's command is retained.
   A turn that wrote no answer and whose run did not succeed carries its recorded output, read
   by the rule a `continueFrom` successor uses: its `final/retained-output.md`
   exactly as stored, else the same projection of its `events.jsonl` when its
@@ -5001,7 +5020,9 @@ not retry automatically.
   heading says it ended without a final answer and that the text is not a
   completion verdict; when its terminal facts (`final/run_facts.yaml`) cannot be
   read, the heading says only that no final answer is recorded and the outcome
-  is unknown. A successful turn without `answer.md` (a plan or a report) keeps
+  is unknown. When such a turn recorded no text either, the packet names its
+  `events.jsonl` for any commands it ran and calls none of them finished. A
+  successful turn without `answer.md` (a plan or a report) keeps
   its earlier rendering, with the active plan pointer for a plan. A verbatim
   turn carries at most 4 KiB of its output: an answer keeps its start, and an
   unfinished turn keeps its end, where its newest output is. The kept part is
@@ -5011,17 +5032,15 @@ not retry automatically.
   is disclosed on the same channel as `native_resume` with `lane_switched_from`
   naming the previous profile — the conversation continued natively on another
   account; the per-try run receipt (`run.continuity`) carries the carrier. Past a byte budget the packet's oldest turns collapse; the engine
-  replaces the collapsed prefix with a cached LLM summary keyed by (thread,
-  collapse-boundary turn) under the thread's lane dir — computed once by a
+  replaces them with a cached LLM summary of exactly those turns, kept under the
+  thread's lane dir: a lane told only what it missed and one told the whole thread
+  can collapse up to the same turn and still need two. Each is computed once by a
   bounded read-only ask-mode pass on the lane's own harness + credential route
-  (single turn, hard timeout, no job queue) and reused until a new head turn
-  advances the boundary. The pass receives at most 2 KiB of each collapsed
-  turn's prompt and of its answer (of an unfinished turn's output, its end) and
-  keeps at most 8 KiB of its summary; each cut keeps whole UTF-8 characters and
-  adds a `…` outside those limits (before a kept end). A summary saved
-  before that rule is reused as saved, with any U+FFFD
-  its byte cut left, until the boundary advances; it is neither regenerated nor
-  migrated. A timeout or unavailable harness falls back to
+  (single turn, hard timeout, no job queue) and reused while the same turns
+  collapse. The pass receives at most 2 KiB of each collapsed turn's prompt and of
+  its answer (of an unfinished turn's output, its end) and keeps at most 8 KiB of
+  its summary; each cut keeps whole UTF-8 characters and adds a `…` outside those
+  limits (before a kept end). A timeout or unavailable harness falls back to
   mechanical one-liners of at most 200 UTF-16 code units per field, cut the
   same way; an unfinished turn's line keeps the end of its output and, when
   cut, names the file holding it whole, so the delta is never lost. That line
@@ -5031,7 +5050,7 @@ not retry automatically.
   8 KiB and count the older ones as omitted. The copy a prompt carries inline
   holds the lines that follow a summary to the same bound, counting the omitted
   ones as turns without a final answer, and cuts a cached summary at 8 KiB;
-  `THREAD.md` keeps every such line and the whole summary. A prior turn's output
+  the packet file keeps every such line and the whole summary. A prior turn's output
   is read only for the turns the packet carries. A `planRunId` body field implements an approved
   plan from an earlier turn: Implement freezes that plan (sha256 recorded on the
   turn) and delivers it to the executor as a server-owned file reference, so the
@@ -9636,7 +9655,17 @@ ended the try, this try's attested model, the identity of a resumed session
 (compared on `started` for adapters with the `continuity` capability, whose
 resume keeps the id; codex compares the `thread/resume` reply before
 `turn/start`; on other harnesses a new id after a resume is recorded as the
-session) and the adapter's typed rejection of carried state. "Acted" is a
+session) and the adapter's typed rejection of carried state. An adapter whose
+CLI keeps running a resumed session's commands in the folder that created it
+declares `resumeKeepsCreationCwd` (Antigravity). That folder's real path, read
+before the creating launch and carried unchanged through later resumes, is kept in
+the thread session row and beside the capsule (`session-origin.json`, matched by
+harness and session id), whose own shape older engines parse. Continue and thread turns resume
+such a session natively only when their own folder has that real path. Otherwise a
+new session starts from the recorded work, and a status event carries the code
+`native_session_root_changed` or `native_session_root_unknown`; on Continue,
+`run.continuity` repeats the reason as text (`move_note`). Tries of one attempt
+share a folder, so none is refused. "Acted" is a
 sticky fact of the attempt (an accepted answer, agent progress, a file change
 or a diff in any try). An attempt that did not act keeps the rotation and
 transient rules above, except typed context exhaustion, the max-turns cap and

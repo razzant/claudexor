@@ -901,6 +901,8 @@ describe("continueFrom successor: kept isolated envelope", () => {
     expect(succ.receipts[0]).toMatchObject({ carrier: "native", workspace: "different_root" });
     const first = f.spawns.find((s) => s.phase === "successor")!;
     expect(first.prompt).toContain("runs in a different working tree");
+    expect(first.prompt).toContain(`Work in ${f.root}:`);
+    expect(first.prompt).not.toContain("as it was left");
     expect(first.prompt).toContain("Also add tests");
     // The predecessor's kept tree stays kept until its own disposition.
     expect(retainedEnvelopeOfRun(pred.result.runDir, pred.result.runId)).not.toBeNull();

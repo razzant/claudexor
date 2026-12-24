@@ -23,7 +23,8 @@ import {
   type RunResumable,
   type SessionCapsule,
 } from "@claudexor/schema";
-import type { RecordedCredential } from "@claudexor/workspace";
+import { readRunEvents } from "@claudexor/event-log";
+import { carryingAttempt, runExecutionFacts, type RecordedCredential } from "@claudexor/workspace";
 import { laneStorePreference, type LaneStorePreference } from "./auth-route-classification.js";
 import { decideCarrier, prepareCarrier, type CarrierFacts } from "./carrier-planner.js";
 import {
@@ -36,6 +37,7 @@ import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { readlessWorkOrder } from "./continuation-evidence.js";
 import {
   diffStatFromPatch,
+  recordedFolderNote,
   steeringFromRunLog,
   unacceptedMoveWork,
   workOrderFile,
@@ -76,7 +78,8 @@ export interface ContinuedTry {
   sourceRetirement?: RunContinuityReceipt["sourceRetirement"];
   /** A native_moved try whose target has not accepted the session yet. */
   pendingMove?: PendingMove;
-  /** A move outcome left a fresh Continue carrying only its evidence index. */
+  /** A move outcome or a folder-bound session left a fresh Continue carrying only its
+   * evidence index. */
   freshAfterMove?: true;
   /** Why a native move was abandoned (the ladder went on to its next rung). */
   moveNote?: string;
@@ -213,6 +216,12 @@ export function predecessorHolder(
   };
 }
 
+/** Whether a vendor process of this run was accepted (`openLaterAttempt` reads the same). */
+function startedHere(runDir: string): boolean {
+  const { events } = readRunEvents(join(runDir, "events.jsonl"));
+  return carryingAttempt(runExecutionFacts(events)) !== null;
+}
+
 /** Plan and prepare the carrier for the next try, then compose its spec. */
 export async function composeContinuedTry(
   ctx: ContinuedTryContext,
@@ -339,14 +348,24 @@ export async function composeContinuedTry(
         capsule: null,
       };
     }
+    // Until a process of this run has started here, the one continued is still the
+    // seeded predecessor, wherever that one worked.
+    const previousFolder =
+      deps.seed?.previousFolder && !startedHere(deps.runDir) ? deps.seed.previousFolder : undefined;
+    const folderNote = recordedFolderNote(
+      deps.cwd,
+      deps.seed?.evidenceSources,
+      previousFolder,
+      prepared.carrier !== "packet",
+    );
+    const unaccepted =
+      deps.adapter.id === "claude" ? unacceptedMoveWork(deps.runDir, carriedRunAttempts(deps)) : "";
     const notice = continuationNotice({
       cause,
       completed,
+      otherFolder: folderNote !== "",
       uncertainInput: ctx.uncertainInput,
-      callerText:
-        deps.adapter.id === "claude"
-          ? unacceptedMoveWork(deps.runDir, carriedRunAttempts(deps))
-          : null,
+      callerText: [folderNote, unaccepted].filter(Boolean).join("\n\n"),
     });
     // A null hint must not re-resolve to another default on any continued try:
     // native and packet carriers pin the attested model, but only an id the route itself

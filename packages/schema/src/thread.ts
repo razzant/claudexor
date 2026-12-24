@@ -244,6 +244,12 @@ export const Session = z
       .nullable()
       .default(null)
       .describe("Model last observed on the session's stream."),
+    origin_cwd: z
+      .string()
+      .optional()
+      .describe(
+        "Real path of the folder the vendor session was created in, recorded only for a harness whose resumed session keeps running there. Such a session resumes natively only in that folder; absent means it is unknown.",
+      ),
     state: SessionState.default("live"),
     created_at: IsoTimestamp.describe("When the session was created."),
     updated_at: IsoTimestamp.describe("When the session was last updated."),

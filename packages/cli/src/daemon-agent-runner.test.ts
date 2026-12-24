@@ -59,7 +59,7 @@ function runnerFixture(ingest = vi.fn(), publish = vi.fn()) {
     quotaStore: () => ({ ingest }) as unknown as QuotaRegistry,
     accounts: createAccountEvidence(),
     threads,
-    commands: { getByRunId: () => undefined },
+    commands: { getByRunId: () => undefined, select: () => [] },
     interactions: { register: () => {} } as unknown as InteractionRegistry,
     liveInputs: { register: () => ({ release: () => {} }) } as never,
     resources: () => ({ resolve: () => [] }) as unknown as ResourceStorePort,

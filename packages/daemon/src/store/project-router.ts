@@ -283,6 +283,7 @@ export class SqlProjectRouter {
     profileId: string | null = null,
     movedFrom?: string | null,
     checkpointTurnId?: string | null,
+    originCwd?: string,
   ): void {
     this.requireThread(id).recordSession(
       id,
@@ -292,6 +293,7 @@ export class SqlProjectRouter {
       profileId,
       movedFrom,
       checkpointTurnId,
+      originCwd,
     );
   }
   recordLaneCheckpoint(

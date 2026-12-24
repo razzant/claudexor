@@ -102,9 +102,20 @@ describe("threadContinuityContext", () => {
     expect(
       threadContinuityContext({ threads, threadId: null, turnId: "t3", profileId: null }),
     ).toBeUndefined();
-    expect(
-      threadContinuityContext({ threads, threadId: "th-1", turnId: null, profileId: null }),
-    ).toBeUndefined();
+  });
+
+  it("puts a run that creates its turn at its start after every turn, in the thread's order", () => {
+    const created_at = "2026-01-01T00:00:00.000Z";
+    const recordedRunDir = () => "/recorded";
+    const ctx = threadContinuityContext({
+      threads: source(turns.map((turn) => ({ ...turn, created_at }))),
+      threadId: "th-1",
+      turnId: undefined,
+      profileId: null,
+      recordedRunDir,
+    });
+    expect(ctx).toMatchObject({ turnId: null, recordedRunDir });
+    expect(ctx?.priorTurns.map((t) => t.id)).toEqual(["t1", "t3", "t4"]);
   });
 });
 

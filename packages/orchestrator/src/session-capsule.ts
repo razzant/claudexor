@@ -21,7 +21,9 @@ import {
   type EnvMap,
   type HarnessContinuityCapability,
 } from "@claudexor/core";
+import { SESSION_ORIGIN_FILE, writeAtomic, type LocatedCapsule } from "@claudexor/workspace";
 import type { LaneStorePreference } from "./auth-route-classification.js";
+import type { SessionLaunch } from "./native-session-root.js";
 
 export const SESSION_CAPSULE_FILE = "session-capsule.json";
 
@@ -31,10 +33,17 @@ export function sessionCapsulePath(attemptDir: string): string {
 
 /** Atomic write (temp + rename in the same directory): a process that dies
  * mid-write leaves the previous capsule in place, never a torn file that
- * reads as "no capsule" while the session itself is intact. */
-export function writeSessionCapsule(attemptDir: string, capsule: SessionCapsule): void {
+ * reads as "no capsule" while the session itself is intact. A known creation folder is
+ * written first, beside it and under the same session id. */
+export function writeSessionCapsule(
+  attemptDir: string,
+  { originCwd, ...capsule }: LocatedCapsule,
+): void {
   const path = sessionCapsulePath(attemptDir);
   mkdirSync(dirname(path), { recursive: true });
+  const { harness, nativeSessionId } = capsule;
+  if (originCwd !== undefined)
+    writeAtomic(join(attemptDir, SESSION_ORIGIN_FILE), { harness, nativeSessionId, originCwd });
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, JSON.stringify(SessionCapsule.parse(capsule), null, 2) + "\n");
@@ -47,23 +56,26 @@ export function writeSessionCapsule(attemptDir: string, capsule: SessionCapsule)
 
 export { readSessionCapsule } from "@claudexor/workspace";
 
-/** A handshake identifies native state; only relocation can locate its bytes. */
+/** A handshake identifies native state; only relocation can locate its bytes. A session
+ * already on record keeps its recorded folder, an unknown one included. */
 export function startedCapsule(
-  previous: SessionCapsule | null,
+  previous: LocatedCapsule | null,
   nativeSessionId: string,
   holderProfileId: string | null,
-  harness: string,
+  launch: SessionLaunch,
   spec: HarnessRunSpec,
-): SessionCapsule {
+): LocatedCapsule {
   const located = previous?.nativeSessionId === nativeSessionId ? previous : null;
+  const { originCwd } = located ?? launch;
   return {
-    harness,
+    harness: launch.harness,
     nativeSessionId,
     holderProfileId,
     file: located?.file ?? null,
     mtimeMs: located?.mtimeMs ?? null,
     sidecars: located?.sidecars ?? [],
     cwd: spec.cwd,
+    ...(originCwd === undefined ? {} : { originCwd }),
     requestedModel: spec.model_hint ?? null,
   };
 }
@@ -117,10 +129,10 @@ export function registryProfile(
  * engine compare the resumed session id). Never throws.
  */
 export async function relocateSessionCapsule(
-  capsule: SessionCapsule,
+  capsule: LocatedCapsule,
   continuity: HarnessContinuityCapability | undefined,
   env: EnvMap,
-): Promise<{ capsule: SessionCapsule; located: boolean | null }> {
+): Promise<{ capsule: LocatedCapsule; located: boolean | null }> {
   if (!continuity) return { capsule, located: null };
   try {
     const found = await continuity.locate(

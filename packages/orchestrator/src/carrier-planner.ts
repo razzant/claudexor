@@ -15,9 +15,10 @@
  *   same account:                   native       → (acted ? packet : fresh)
  *   packet preference (re-brief):   acted ? packet : fresh
  * A native rung needs a capsule that no typed fact has rejected (identity
- * mismatch, adapter rejection of carried state); `native_moved` also needs
- * the adapter's `continuity`. `fresh` never follows `acted`: a partially
- * acted attempt never replays its original prompt (INV-046 as amended).
+ * mismatch, adapter rejection of carried state, a session bound to another or an
+ * unrecorded folder); `native_moved` also needs the adapter's `continuity`.
+ * `fresh` never follows `acted`: a partially acted attempt never replays its
+ * original prompt (INV-046 as amended).
  */
 import type {
   ContinuityMoveResult,
@@ -65,8 +66,8 @@ export interface CarrierFacts {
   adapter: Pick<HarnessAdapter, "id" | "continuity">;
   /** A TYPED fact already proved the native carrier unusable on this session
    * (identity mismatch at the handshake, the adapter's typed rejection of carried
-   * state, or a recorded start on another credential without a row): the native
-   * rungs are skipped. */
+   * state, a recorded start on another credential without a row, or a session its CLI
+   * keeps in another or an unrecorded folder): the native rungs are skipped. */
   nativeRejected: boolean;
 }
 

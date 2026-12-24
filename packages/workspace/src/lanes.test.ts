@@ -209,14 +209,14 @@ describe("lane lifecycle owners", () => {
 });
 
 describe("thread continuation-summary cache (INV-137, V9c)", () => {
-  it("expires by NEW HEAD: a new collapse boundary is a new key (old entry harmless)", () => {
+  it("a summary of other turns has another key (the old entry stays, harmless)", () => {
     const repo = reapMk(join(tmpdir(), "claudexor-lanes-repo-"));
     expect(readThreadSummary(repo, "th-1", "t5")).toBeNull(); // cold miss
     writeThreadSummary(repo, "th-1", "t5", "summary up to t5");
     expect(readThreadSummary(repo, "th-1", "t5")).toBe("summary up to t5");
     expect(readThreadSummary(repo, "th-1", "t6")).toBeNull(); // different key => miss
-    // Head advances → the collapse boundary moves to t7 → a fresh key misses,
-    // so the engine recomputes; the t5 entry stays but is never read again.
+    // Other turns collapse → their key misses, so the engine recomputes; the
+    // first entry stays.
     expect(readThreadSummary(repo, "th-1", "t7")).toBeNull();
     writeThreadSummary(repo, "th-1", "t7", "summary up to t7");
     expect(readThreadSummary(repo, "th-1", "t5")).toBe("summary up to t5");

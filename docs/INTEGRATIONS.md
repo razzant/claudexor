@@ -3833,8 +3833,13 @@ generic `error` events — honest degradation, never invented status.
 --model <slug> --mode <plan|accept-edits> --add-dir <cwd>` with the composed
 prompt on piped stdin, without a print flag (agy 1.1.13 selects print mode
 from non-empty non-TTY stdin)
-(`--dangerously-skip-permissions` for full access; `--conversation <id>`
-resumes). agy keeps only the first 192,000 bytes of a larger piped prompt,
+(`--dangerously-skip-permissions` for full access). `--conversation <id>`
+resumes a conversation in the folder it was created in: from another folder with
+its own `--add-dir`, agy 1.6.1 on macOS reports the new one in `init.cwd` but
+still runs shell commands in the first, and fails them once that is removed.
+Claudexor therefore passes the id only to a run in the creation folder and
+[starts a new conversation from the recorded work](ARCHITECTURE.md#7-control-api)
+anywhere else. agy keeps only the first 192,000 bytes of a larger piped prompt,
 counting a 15-byte wrapper (measured on 1.1.13 through 1.5.3; also all 24
 retained inputs of an 8 November 2026 triage). Input over Claudexor's conservative
 128 KiB limit is therefore never sent inline: the caller's instructions and

@@ -1,4 +1,4 @@
-import type { ThreadContinuityContext } from "@claudexor/orchestrator";
+import type { RunInput, ThreadContinuityContext } from "@claudexor/orchestrator";
 import { reconcileClaudeMove } from "@claudexor/harness-claude";
 
 /** The thread-store reads this projection needs; narrower than the whole store. */
@@ -15,6 +15,8 @@ export interface ThreadContinuitySource {
   ): ReadonlyArray<{ harness_id: string; profile_id: string | null; turn_id: string }>;
 }
 
+type ResumeMap = NonNullable<RunInput["resumeSessions"]>;
+
 /**
  * Native resume inputs for one thread run (unified account model): a PINNED
  * turn resumes only the pin's own sessions; an UNPINNED turn gets the latest
@@ -24,19 +26,14 @@ export interface ThreadContinuitySource {
  */
 export function threadRunResumeInputs(
   threads: {
-    resumeMap(
-      threadId: string,
-      profileId: string | null,
-    ): Record<string, { sessionId: string; profileId: string | null }>;
-    resumeMapAuto(
-      threadId: string,
-    ): Record<string, { sessionId: string; profileId: string | null }>;
+    resumeMap(threadId: string, profileId: string | null): ResumeMap;
+    resumeMapAuto(threadId: string): ResumeMap;
     accountBindings(threadId: string): Record<string, string>;
   },
   threadId: string | undefined,
   requestedProfileId: string | null,
 ): {
-  resumeSessions?: Record<string, { sessionId: string; profileId: string | null }>;
+  resumeSessions?: ResumeMap;
   threadAccountBindings?: Record<string, string>;
 } {
   if (!threadId) return {};
@@ -103,8 +100,10 @@ export async function reconcileClaudeThread(
  * Continuity facts for one thread turn (INV-137): the prior turns the engine
  * builds its delta packet from, plus every lane checkpoint of the thread.
  *
- * Only a BOUND thread turn has any — a non-thread one-shot has no conversation
- * to continue, so this returns undefined and the engine hydrates nothing.
+ * Only a thread run has any — a one-shot has no conversation to continue, so
+ * this returns undefined and the engine hydrates nothing. A run given a thread
+ * but no turn creates its turn at its start, after this read: every turn already
+ * in the thread comes before it, in the thread's own order.
  *
  * Lives here rather than inline in `claudexord.ts` because it is a pure
  * thread-store projection with no daemon lifecycle in it, and `claudexord.ts`
@@ -115,13 +114,15 @@ export function threadContinuityContext(input: {
   threadId: string | null | undefined;
   turnId: string | null | undefined;
   profileId: string | null;
+  recordedRunDir?: ThreadContinuityContext["recordedRunDir"];
 }): ThreadContinuityContext | undefined {
-  const { threads, threadId, turnId, profileId } = input;
-  if (!threadId || !turnId) return undefined;
-  const currentCreatedAt = threads.getTurn(turnId)?.created_at ?? "";
+  const { threads, threadId, turnId, profileId, recordedRunDir } = input;
+  if (!threadId) return undefined;
+  const currentCreatedAt = (turnId && threads.getTurn(turnId)?.created_at) || "";
   return {
-    turnId,
+    turnId: turnId ?? null,
     profileId,
+    recordedRunDir,
     priorTurns: threads
       .turnsFor(threadId)
       .filter(

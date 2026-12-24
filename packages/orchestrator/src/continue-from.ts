@@ -22,8 +22,8 @@
  * Later attempts of the same run continue the recorded plan instead
  * (`continuation-later.ts`).
  */
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import { NATIVE_SESSION_SOURCE_CHANGED, supportsModelContextSelectors } from "@claudexor/core";
 import {
@@ -35,7 +35,6 @@ import {
   type ContinuationSources,
   type ResumableCause,
   type RunContinuityReceipt,
-  type SessionCapsule,
 } from "@claudexor/schema";
 import { orderedAppender, readTextSafe } from "@claudexor/util";
 import {
@@ -61,6 +60,7 @@ import {
 import {
   collectEvidenceIndexInput,
   diffStatFromPatch,
+  recordedFolderNote,
   unacceptedMoveWork,
   uncoveredWork,
 } from "./continuation-evidence-io.js";
@@ -85,6 +85,12 @@ import {
 import { claudeSourceWritersGone } from "./claude-writer-proof.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
 import { openLaterAttempt } from "./continuation-later.js";
+import {
+  discloseRootRefusal,
+  resumeRootRefusal,
+  sameTree,
+  workedElsewhere,
+} from "./native-session-root.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import { readSessionCapsule, writeSessionCapsule } from "./session-capsule.js";
 
@@ -112,9 +118,6 @@ export interface ContinueFromSource {
 
 const WORK_ORDER_FILE = join("context", "work-order.md");
 
-const DIFFERENT_ROOT_NOTE =
-  "This process runs in a different working tree than the previous one: check which of its changes are present here before continuing.";
-
 /** What the predecessor left behind, read from its run directory. */
 interface PredecessorFacts {
   /** The run these facts were read from (an ancestor when the head has no carrier). */
@@ -126,7 +129,7 @@ interface PredecessorFacts {
   /** The attempts whose work the held session never received. */
   uncovered: string[];
   runDir: string;
-  capsule: SessionCapsule | null;
+  capsule: ReturnType<typeof readSessionCapsule>;
   /** Recorded history quality of the capsule's session (null without a capsule). */
   sessionMemory: RunContinuityReceipt["memory"] | null;
   /** The credential that session started on, when this very run recorded its start. */
@@ -144,7 +147,8 @@ interface PredecessorFacts {
   workOrder: string;
   output: string;
   diffStat: string | null;
-  /** Execution root the predecessor's work lived in, when known. */
+  /** Where the predecessor's work lived, by name, when known: a link in it may lead elsewhere
+   * by now. The real folder recorded with `capsule` comes first (`sameTree`). */
   root: string | null;
 }
 
@@ -208,12 +212,6 @@ function readChain(from: ContinueFromSource): PredecessorFacts[] {
   );
 }
 
-function samePath(a: string | null, b: string): boolean {
-  if (a === null) return false;
-  const canonical = (path: string) => (existsSync(path) ? realpathSync(path) : resolve(path));
-  return canonical(a) === canonical(b);
-}
-
 /**
  * Open the attempt's continuation controller. For the first candidate attempt
  * of a `continueFrom` successor, plan the carrier of its first try and return
@@ -245,15 +243,6 @@ export async function openContinuity(
   const owner = chain.find((facts) => facts.ownsSource) ?? chain[0]!;
   const pred: PredecessorFacts = { ...owner, workOrder: chain[0]!.workOrder };
   const completed = pred.resumable === null && from.state === "succeeded";
-  const evidenceSources: PredecessorEvidenceSource[] = chain.toReversed().map((facts) => ({
-    runDir: facts.runDir,
-    attemptId: facts.attemptId,
-    attemptIds: facts.attempts,
-    workOrder: facts.workOrder,
-    steering: [],
-    retainedOutput: facts.output,
-    diffStat: facts.diffStat,
-  }));
   const route = deps.route;
   const model = await continuationModel({
     explicitModel: Boolean(deps.explicitModel),
@@ -290,7 +279,7 @@ export async function openContinuity(
     (settled.code !== NATIVE_SESSION_SOURCE_CHANGED ||
       !priorCapsule ||
       priorCapsule.holderProfileId !== targetId);
-  const capsule =
+  const capsule: PredecessorFacts["capsule"] =
     handover && (priorCapsule || handover.outcome === "reversed")
       ? handover.capsule
       : unverified
@@ -319,6 +308,29 @@ export async function openContinuity(
     capsule,
     capsule === priorCapsule ? credentialInChain(chain.slice(chain.indexOf(owner))) : null,
   );
+  const kept = continuation.adopt ?? retainedEnvelopeInChain([from, ...(from.ancestors ?? [])]);
+  // A kept copy is the work of the run that holds it, which an Ask may have followed.
+  const keptWork = kept && {
+    capsule: chain.find(({ runId }) => runId === kept.holder_run_id)?.capsule ?? null,
+    root: kept.envelope.worktree_path,
+  };
+  // About the work's tree only: the session itself may be bound to another folder.
+  const sameRoot = (keptWork !== null && sameTree(keptWork, deps.cwd)) || sameTree(pred, deps.cwd);
+  const elsewhere = capsule && resumeRootRefusal(deps.adapter, capsule.originCwd, deps.cwd);
+  const previousFolder = !sameRoot ? "tree" : elsewhere ? "session" : undefined;
+  const evidenceSources: PredecessorEvidenceSource[] = chain.toReversed().map((facts) => ({
+    runDir: facts.runDir,
+    attemptId: facts.attemptId,
+    attemptIds: facts.attempts,
+    workOrder: facts.workOrder,
+    steering: [],
+    retainedOutput: facts.output,
+    diffStat: facts.diffStat,
+    otherFolder:
+      facts === owner
+        ? previousFolder !== undefined
+        : facts.hasEvidence && workedElsewhere(deps.adapter, facts, deps.cwd),
+  }));
   const facts: CarrierFacts = {
     capsule,
     acted: pred.acted || unverified,
@@ -331,7 +343,7 @@ export async function openContinuity(
         ? "packet"
         : claudeMovePreference(deps, capsule, targetId, "auto"),
     adapter: deps.adapter,
-    nativeRejected: unverified || holder.refused !== undefined,
+    nativeRejected: unverified || holder.refused !== undefined || elsewhere !== null,
   };
   // A route that cannot read files gets the complete work order the index cuts inline.
   const wholeWorkOrder = readlessWorkOrder(deps.route, pred.workOrder, spec.prompt);
@@ -343,6 +355,7 @@ export async function openContinuity(
     workOrderPath: wholeWorkOrder ? null : join(deps.runDir, WORK_ORDER_FILE),
     workOrderInPrompt: wholeWorkOrder !== null,
     steering: [],
+    otherFolder: previousFolder !== undefined,
     predecessors: evidenceSources.filter((source) => source.runDir !== pred.runDir),
   };
   const extras = {
@@ -352,6 +365,8 @@ export async function openContinuity(
     completed,
   };
   const decision = decideCarrier(facts);
+  const rootRefused = decision.reason === "native_rejected" ? elsewhere : null;
+  if (rootRefused) discloseRootRefusal(deps.emit, deps.adapter.id, rootRefused, deps.attemptId);
   const writerUnconfirmed =
     deps.adapter.id === "claude" &&
     decision.ladder[0] === "native_moved" &&
@@ -422,26 +437,11 @@ export async function openContinuity(
       undefined,
       deps.runDir,
     );
-    const retainedRoot =
-      continuation.adopt?.envelope.worktree_path ??
-      retainedEnvelopeInChain([from, ...(from.ancestors ?? [])])?.envelope.worktree_path ??
-      null;
-    const sameRoot = samePath(retainedRoot, deps.cwd) || samePath(pred.root, deps.cwd);
-    // The notice says the workspace is as it was left; in another tree that is
-    // not known, so the child is told to check before relying on it.
-    const patchPath = join(pred.runDir, "final", "patch.diff");
-    const treeNote = sameRoot
-      ? ""
-      : [
-          DIFFERENT_ROOT_NOTE,
-          existsSync(patchPath) ? `The predecessor's saved patch is at: ${patchPath}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n");
     const expiredNote = from.expiredAncestors?.length
       ? `Earlier continuation evidence expired by retention: ${from.expiredAncestors.join(", ")}. Continue using the intact predecessor's evidence; the expired trees are unavailable.`
       : "";
     const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
+    const folderNote = recordedFolderNote(deps.cwd, evidenceSources, previousFolder, native);
     // Work of the predecessor's other attempts that the resumed session never
     // received arrives as labelled evidence; a packet already carries them all.
     const outside = native
@@ -459,7 +459,7 @@ export async function openContinuity(
           .join("\n\n")
       : "";
     const withNote = (text: string) =>
-      [expiredNote, treeNote, outside, text.trim()].filter(Boolean).join("\n\n");
+      [expiredNote, folderNote, outside, text.trim()].filter(Boolean).join("\n\n");
     let composed: HarnessRunSpec;
     if (prepared.carrier === "native" || prepared.carrier === "native_moved") {
       if (!move) writeSessionCapsule(deps.attemptDir, prepared.capsule);
@@ -476,6 +476,7 @@ export async function openContinuity(
           : continuationNotice({
               cause: pred.cause,
               completed,
+              otherFolder: folderNote !== "",
               uncertainInput,
               callerText: withNote(callerText),
             }),
@@ -500,6 +501,7 @@ export async function openContinuity(
           notice: continuationNotice({
             cause: pred.cause,
             completed,
+            otherFolder: folderNote !== "",
             uncertainInput,
             callerText: withNote(""),
           }),
@@ -530,13 +532,13 @@ export async function openContinuity(
         : unverified
           ? { moveNote: settled.note, moveCode: settled.code }
           : decision.reason === "native_rejected"
-            ? { moveNote: holder.refused }
+            ? { moveNote: holder.refused ?? rootRefused?.note }
             : "moveNote" in prepared
               ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
               : {}),
       ...(move ? { pendingMove: move } : {}),
       ...(prepared.carrier === "fresh" &&
-      (handover || (decision.ladder[0] === "native_moved" && prepared.moveNote))
+      (handover || rootRefused || (decision.ladder[0] === "native_moved" && prepared.moveNote))
         ? { freshAfterMove: true }
         : {}),
       ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),
@@ -551,6 +553,7 @@ export async function openContinuity(
       from: continued.from!,
       fromProfileId: continued.fromProfileId,
       workspace: continued.workspace!,
+      previousFolder,
     };
     return {
       continuity: new InRunContinuity({
@@ -562,6 +565,7 @@ export async function openContinuity(
           continued,
           holderRoute: holder.route,
           evidenceSources,
+          previousFolder,
         },
       }),
       spec: composed,

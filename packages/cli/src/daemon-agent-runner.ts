@@ -56,7 +56,7 @@ export function createDaemonAgentRunner(deps: {
   /** The store's account evidence graph: every run binds and reads the same one. */
   accounts: AccountEvidence;
   threads: ProjectThreadPort;
-  commands: Pick<CommandQueries, "getByRunId">;
+  commands: Pick<CommandQueries, "getByRunId" | "select">;
   interactions: InteractionRegistry;
   liveInputs: LiveInputRegistry;
   resources: () => ResourceStorePort;
@@ -211,6 +211,8 @@ export function createDaemonAgentRunner(deps: {
       threadId,
       turnId,
       profileId: requestedProfileId,
+      // Asked again for every lane and earlier turn: the compact row, never the full record.
+      recordedRunDir: (runId) => deps.commands.select({ ids: [runId] })[0]?.runDir,
     });
     const delegationBelt = delegationBeltForRun(p.delegate === true, p.paidBudget);
     const timeLimit = createRunTimeLimit(p, ctx);
@@ -247,7 +249,7 @@ export function createDaemonAgentRunner(deps: {
         projectGitInitialization,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),
         onSessionObserved: threadId
-          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom) => {
+          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom, originCwd) => {
               // The EVENT's profile is the cache truth (INV-135): the
               // effective account can differ from the requested one.
               threads.recordSession(
@@ -258,6 +260,7 @@ export function createDaemonAgentRunner(deps: {
                 profileId ?? null,
                 movedFrom,
                 threadTurnBinding.turnId,
+                originCwd,
               );
             }
           : undefined,
