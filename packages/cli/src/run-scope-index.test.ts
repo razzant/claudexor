@@ -937,6 +937,9 @@ describe("daemon lifecycle wiring", () => {
   it("startup crash GC settles scopes BEFORE the workspace sweep and discloses each action", async () => {
     const root = tempRoot();
     const order: string[] = [];
+    // A store the sweep refuses to walk: its one action marks when the sweep ran.
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
+    writeFileSync(join(root, "projects"), "");
     await runStartupCrashGc({
       daemonDir: root,
       diagnostics: {
@@ -945,23 +948,21 @@ describe("daemon lifecycle wiring", () => {
           return true;
         },
       },
-      knownProjectRoots: () => {
-        order.push("sweep");
-        return [];
-      },
       runScopes: {
         settleDeadOwners: async () => [
           "scope abc of run r: settled (marker+capture, census ok)",
           "scope def of run s: UNRESOLVED (marker, census failed)",
         ],
       },
-    });
+    }).finally(() => vi.unstubAllEnvs());
     expect(
-      order.filter((event) => event === "sweep" || event.startsWith("crash_gc_scopes:")),
+      order.filter((event) =>
+        /^crash_gc_scopes:|^crash_gc_sweep:sweep: kept namespace/.test(event),
+      ),
     ).toEqual([
       "crash_gc_scopes:scopes: scope abc of run r: settled (marker+capture, census ok)",
       "crash_gc_scopes:scopes: scope def of run s: UNRESOLVED (marker, census failed)",
-      "sweep",
+      `crash_gc_sweep:sweep: kept namespace ${join(root, "projects")}: not a plain directory`,
     ]);
   });
 });

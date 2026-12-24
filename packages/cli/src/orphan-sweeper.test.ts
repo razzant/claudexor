@@ -23,7 +23,6 @@ import {
   WorkspaceManager,
 } from "@claudexor/workspace";
 import { oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
-import { commandExecutionRoots, commandScopeRoots } from "@claudexor/daemon";
 import { sweepOrphanWorkspaces } from "./orphan-sweeper.js";
 
 function initRepo(): string {
@@ -50,20 +49,22 @@ function envelope(
   if (owner) {
     writeFileSync(
       join(base, "owner.json"),
-      JSON.stringify({ ...owner, created_at: new Date().toISOString() }) + "\n",
+      JSON.stringify({
+        ...owner,
+        created_at: new Date().toISOString(),
+        envelope_id: `env-${taskId}`,
+        workspace_mode: "isolated",
+        execution_root: root,
+      }) + "\n",
     );
   }
   return base;
 }
 
-/** The composition root hands the sweep the scope roots of the ALREADY
- * PREPARED global command projection — never a second journal replay. */
-function recordProject(root: string): () => string[] {
-  return () => commandScopeRoots([{ params: { scope: { kind: "project", root } } }]);
-}
+const DEAD = { pid: 999_999_990, started: "Thu Jan  1 00:00:00 1970" };
 
 describe("crash-GC live-owner guard", () => {
-  it("keeps envelopes whose recorded owner process is ALIVE and sweeps dead/markerless ones", async () => {
+  it("keeps envelopes whose recorded owner process is ALIVE or whose record names no root, and sweeps dead ones", async () => {
     const root = initRepo();
     try {
       // Live owner: THIS test process (same pid + command name).
@@ -73,19 +74,16 @@ describe("crash-GC live-owner guard", () => {
       });
       // Dead owner: a pid from the far end of the space (guaranteed-ish gone);
       // even a recycled pid cannot reproduce the recorded start time.
-      const dead = envelope(root, "task-dead", "a01", {
-        pid: 999_999_990,
-        started: "Thu Jan  1 00:00:00 1970",
-      });
-      // Legacy envelope without a marker: swept (pre-marker debris).
+      const dead = envelope(root, "task-dead", "a01", DEAD);
+      // Without a record nothing names the tree to dispose against: kept and disclosed.
       const legacy = envelope(root, "task-legacy", "a01");
 
-      const knownProjectRoots = recordProject(root);
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+      const actions = await sweepOrphanWorkspaces();
 
       expect(existsSync(live)).toBe(true);
       expect(existsSync(dead)).toBe(false);
-      expect(existsSync(legacy)).toBe(false);
+      expect(existsSync(legacy)).toBe(true);
+      expect(actions.join("\n")).toMatch(/kept envelope task-legacy\/a01 .*: no execution root/);
       expect(
         actions.some((a) => a.includes("kept envelope task-live/a01") && a.includes("live owner")),
       ).toBe(true);
@@ -115,7 +113,6 @@ describe("crash-GC live-owner guard", () => {
       ]) {
         utimesSync(path, old, old);
       }
-      const knownProjectRoots = recordProject(root);
       // Inverse case: dirs are OLD but one nested file is fresh — editing an
       // existing file bumps only the file's mtime, and that must count as
       // liveness (the walk looks at files, not just directory entries).
@@ -129,7 +126,7 @@ describe("crash-GC live-owner guard", () => {
         utimesSync(path, old, old);
       }
       // tree/work.txt keeps its fresh mtime (just created).
-      await sweepOrphanWorkspaces({ knownProjectRoots });
+      await sweepOrphanWorkspaces();
       expect(existsSync(fresh)).toBe(true);
       expect(existsSync(stale)).toBe(false);
       expect(existsSync(nested)).toBe(true);
@@ -138,22 +135,12 @@ describe("crash-GC live-owner guard", () => {
     }
   });
 
-  it("is strictly read-only on a clean root: no journal file is created and nothing is swept (C1b)", async () => {
+  it("is strictly read-only on a clean root", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "claudexor-sweep-state-"));
     vi.stubEnv("CLAUDEXOR_CONFIG_DIR", stateDir);
     try {
-      // A FRESH root has no journal tree at all. The sweep runs between the
-      // startup's read-only preparation and its prepared activation, so any
-      // file it creates here fails activation's revalidation and traps the
-      // root on the recovery plane.
-      const actions = await sweepOrphanWorkspaces({
-        // An unreadable command projection means no sweep, never a journal read.
-        knownProjectRoots: () => {
-          throw new Error("global command projection unavailable");
-        },
-      });
-      // No project root is known on a clean root, so no envelope/branch action
-      // may appear (the shared tmpdir ro-home sweep is environment-owned).
+      const actions = await sweepOrphanWorkspaces();
+      // The shared tmpdir ro-home sweep is environment-owned.
       expect(actions.filter((action) => !action.includes("stale tmp dir"))).toEqual([]);
       expect(readdirSync(stateDir)).toEqual([]);
     } finally {
@@ -188,9 +175,7 @@ describe("crash-GC live-owner guard", () => {
           started: "Thu Jan  1 00:00:00 1970",
         })}\n`,
       );
-      const knownProjectRoots = recordProject(root);
-
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+      const actions = await sweepOrphanWorkspaces();
 
       expect(actions.some((action) => action.includes("task-inplace-orphan/a01"))).toBe(true);
       expect(existsSync(base)).toBe(false);
@@ -200,22 +185,6 @@ describe("crash-GC live-owner guard", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
-});
-
-describe("commandScopeRoots", () => {
-  it("collects unique project scope roots from accepted command records only", () => {
-    expect(
-      commandScopeRoots([
-        { params: { scope: { kind: "project", root: "/a" } } },
-        { params: { scope: { kind: "project", root: "/a" } } },
-        { params: { scope: { kind: "project", root: "/b", ephemeral: true } } },
-        { params: { scope: { kind: "none" } } },
-        { params: { scope: { kind: "project", root: 7 } } },
-        { params: "not an object" },
-        {},
-      ]),
-    ).toEqual(["/a", "/b"]);
   });
 });
 
@@ -249,7 +218,6 @@ describe("crash-GC of the one-shot namespace (#503)", () => {
       rmSync(tree, { recursive: true, force: true });
     }
   };
-  const sweep = () => sweepOrphanWorkspaces({ knownProjectRoots: () => [] });
 
   it.each(["store", "workspaces"])("leaves a linked one-shot %s and its target intact", (level) =>
     inConfig(async (config, tree) => {
@@ -259,7 +227,7 @@ describe("crash-GC of the one-shot namespace (#503)", () => {
       if (level === "workspaces") mkdirSync(store);
       const linked = level === "store" ? store : join(store, "workspaces");
       symlinkSync(level === "store" ? moved : join(moved, "workspaces"), linked);
-      const actions = await sweep();
+      const actions = await sweepOrphanWorkspaces();
       expect(lstatSync(linked).isSymbolicLink()).toBe(true);
       expect(existsSync(base)).toBe(true);
       expect(actions).toContain(`kept namespace ${linked}: not a plain directory`);
@@ -287,13 +255,7 @@ describe("crash-GC stays inside the namespace it sweeps (#503)", () => {
     );
     return base;
   }
-  const namespaces = {
-    "one-shot": { runtime: () => oneShotRuntimeDir(), roots: () => [] as string[] },
-    project: {
-      runtime: (tree: string) => projectRuntimeDir(tree),
-      roots: (tree: string) => [tree],
-    },
-  };
+  const namespaces = { "one-shot": () => oneShotRuntimeDir(), project: projectRuntimeDir };
   async function inStores(
     run: (stores: { other: string; tree: string }) => Promise<void>,
   ): Promise<void> {
@@ -314,21 +276,19 @@ describe("crash-GC stays inside the namespace it sweeps (#503)", () => {
     (kind) =>
       inStores(async ({ other, tree }) => {
         const namespace = namespaces[kind];
-        const workspaces = join(namespace.runtime(tree), "workspaces");
+        const workspaces = join(namespace(tree), "workspaces");
         const target = orphan(join(other, "workspaces"), "task-linked", tree);
         const plain = orphan(workspaces, "task-plain", tree);
         const link = join(workspaces, "task-linked");
         symlinkSync(join(other, "workspaces", "task-linked"), link);
 
-        const actions = await sweepOrphanWorkspaces({
-          knownProjectRoots: () => namespace.roots(tree),
-        });
+        const actions = await sweepOrphanWorkspaces();
 
         expect(readFileSync(join(target, "home", "kept.txt"), "utf8")).toContain("another store");
         expect(existsSync(join(target, "owner.json"))).toBe(true);
         expect(lstatSync(link).isSymbolicLink()).toBe(true);
         expect(actions).toContain(
-          `kept envelope task-linked under ${namespace.runtime(tree)}: not a plain directory`,
+          `kept envelope task-linked under ${namespace(tree)}: not a plain directory`,
         );
         expect(existsSync(plain)).toBe(false);
         expect(actions).toContain(`disposed orphan envelope task-plain/a01 under ${tree}`);
@@ -366,7 +326,7 @@ describe("crash-GC stays inside the namespace it sweeps (#503)", () => {
       const link = join(task, "a01");
       symlinkSync(base, link);
 
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+      const actions = await sweepOrphanWorkspaces();
 
       expect(readEnvelopeCustody(base)).toEqual(custody);
       expect(existsSync(auth)).toBe(true);
@@ -440,7 +400,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
           plain,
         );
 
-        const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree, plain] });
+        const actions = await sweepOrphanWorkspaces();
 
         expect(readFileSync(join(target, "home", "kept.txt"), "utf8")).toContain("another store");
         expect(actions.join("\n")).toContain(`kept namespace ${namespace}: ${LINK_REFUSED}`);
@@ -454,10 +414,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
     inStores(async ({ other, tree }) => {
       const target = orphanAt(join(other, "workspaces"), "task-linked", tree);
       linkTo["its workspaces directory"]!(projectRuntimeDir(tree), other);
-      const actions = await sweepOrphanWorkspaces({
-        knownProjectRoots: () => [],
-        knownExecutionRoots: () => [tree],
-      });
+      const actions = await sweepOrphanWorkspaces();
       expect(existsSync(target)).toBe(true);
       expect(actions.join("\n")).toContain(LINK_REFUSED);
     }));
@@ -468,7 +425,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       const target = orphanAt(join(other, "projects", digest, "workspaces"), "task-linked", tree);
       symlinkSync(join(other, "projects"), join(config, "projects"));
       const oneShot = orphanAt(join(oneShotRuntimeDir(), "workspaces"), "task-one", tree);
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+      const actions = await sweepOrphanWorkspaces();
       expect(existsSync(target)).toBe(true);
       expect(actions).toContain(
         `kept namespace ${join(config, "projects")}: not a plain directory`,
@@ -484,7 +441,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
         execFileSync("git", ["-C", tree, "branch", branch]);
       const before = attemptBranches(tree);
       const orphan = orphanAt(join(projectRuntimeDir(tree), "workspaces"), "task-other", tree);
-      await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+      await sweepOrphanWorkspaces();
       expect(existsSync(orphan)).toBe(false);
       expect(attemptBranches(tree)).toBe(before);
     }));
@@ -501,7 +458,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
         symlinkSync(join(other, linked), link);
         const worktree = join(projectRuntimeDir(tree), "threads", "th-linked", "tree");
         const held = orphanAt(join(projectRuntimeDir(worktree), "workspaces"), "task-l", worktree);
-        const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+        const actions = await sweepOrphanWorkspaces();
         expect(existsSync(held)).toBe(true);
         expect(actions.join("\n")).toContain(LINK_REFUSED);
       }),
@@ -513,7 +470,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       mkdirSync(dirname(worktree), { recursive: true });
       renameSync(initRepo(), worktree);
       const orphan = orphanAt(join(projectRuntimeDir(worktree), "workspaces"), "task-t", worktree);
-      await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+      await sweepOrphanWorkspaces();
       expect(existsSync(orphan)).toBe(false);
     }));
 
@@ -537,7 +494,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
         JSON.stringify({ ...owner, pid: 999_999_990, started: "Thu Jan  1 00:00:00 1970" }),
       );
 
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+      const actions = await sweepOrphanWorkspaces();
 
       expect(actions).toContain(`disposed orphan envelope task-relocated/a01 under ${tree}`);
       expect(existsSync(base)).toBe(false);
@@ -563,7 +520,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
           execution_root: plain,
         }) + "\n",
       );
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+      const actions = await sweepOrphanWorkspaces();
       expect(existsSync(logical)).toBe(false);
       expect(actions).toContain(`disposed orphan envelope task-exec/a01 under ${plain}`);
       expect(existsSync(owned)).toBe(false);
@@ -572,49 +529,23 @@ describe("crash-GC follows no link below the config root (#503)", () => {
     }));
 });
 
-describe("crash-GC of a thread's unregistered namespace (#503)", () => {
-  it("disposes an orphan while its recorded root exists, and has no reach once it is gone", async () => {
-    const root = initRepo();
-    const knownProjectRoots = () => [root];
-    try {
-      const reached = envelope(root, "task-reached", "a01");
-      await sweepOrphanWorkspaces({ knownProjectRoots });
-      expect(existsSync(reached)).toBe(false);
-      // The limitation: such an orphan keeps the namespace until an operator acts.
-      const stranded = envelope(root, "task-stranded", "a01");
-      rmSync(root, { recursive: true, force: true });
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
-      expect(existsSync(stranded)).toBe(true);
-      expect(actions.join("\n")).toMatch(/kept envelope task-stranded\/a01 .*: no execution root/);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-      rmSync(projectRuntimeDir(root), { recursive: true, force: true });
-    }
-  });
-});
-
-describe("what the startup sweep reads", () => {
-  it("finds an orphan no recorded root leads to, and never reads the command history for it", async () => {
-    const config = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-swept-reads-")));
+describe("crash-GC reach (#503)", () => {
+  it("disposes an orphan of a project nothing recorded while its root exists, and keeps it once that is gone", async () => {
+    const config = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-sweep-reach-")));
     const root = realpathSync(initRepo());
-    const history = vi.fn(() => [] as string[]);
     vi.stubEnv("CLAUDEXOR_CONFIG_DIR", config);
     try {
-      const base = envelope(root, "task-unlisted", "a01");
-      writeFileSync(
-        join(base, "owner.json"),
-        JSON.stringify({
-          pid: 999_999_990,
-          started: "Thu Jan  1 00:00:00 1970",
-          envelope_id: "env-unlisted",
-          workspace_mode: "in_place",
-          execution_root: root,
-        }) + "\n",
+      const reached = envelope(root, "task-reached", "a01", DEAD);
+      await sweepOrphanWorkspaces();
+      expect(existsSync(reached)).toBe(false);
+      // The limitation: such an orphan stays until its root is back or an operator acts.
+      const stranded = envelope(root, "task-stranded", "a01", DEAD);
+      rmSync(root, { recursive: true, force: true });
+      const actions = await sweepOrphanWorkspaces();
+      expect(existsSync(stranded)).toBe(true);
+      expect(actions).toContain(
+        `kept envelope task-stranded/a01 under ${root}: execution root is not there`,
       );
-      await sweepOrphanWorkspaces({ knownProjectRoots: history, knownExecutionRoots: history });
-      expect(existsSync(base)).toBe(false);
-      // Admission waits for this pass: the history of a used install is long.
-      expect(history).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
@@ -627,9 +558,7 @@ describe("crash-GC reach into caller-owned execution roots", () => {
   it("disposes only Claudexor scratch under a delegated root, never the caller's tree or refs", async () => {
     const copy = initRepo();
     try {
-      // A caller ref shaped like attempt debris: under a SCOPE root the branch
-      // sweep would delete it; under a caller-owned execution root it is not
-      // Claudexor's to collect.
+      // A caller ref shaped like attempt debris is not Claudexor's to collect.
       execFileSync("git", ["-C", copy, "branch", "claudexor/task-gone/a01"]);
       const base = join(projectRuntimeDir(copy), "workspaces", "task-del", "a01");
       mkdirSync(join(base, "home"), { recursive: true });
@@ -641,20 +570,10 @@ describe("crash-GC reach into caller-owned execution roots", () => {
           created_at: new Date().toISOString(),
           envelope_id: "env-del",
           workspace_mode: "in_place",
+          execution_root: copy,
         }) + "\n",
       );
-      const actions = await sweepOrphanWorkspaces({
-        knownProjectRoots: () => [],
-        knownExecutionRoots: () =>
-          commandExecutionRoots([
-            {
-              params: {
-                scope: { kind: "project", root: "/author" },
-                execution: { workspaceRoot: copy },
-              },
-            },
-          ]),
-      });
+      const actions = await sweepOrphanWorkspaces();
       expect(existsSync(base)).toBe(false);
       expect(actions.some((a) => a.includes("disposed orphan envelope task-del/a01"))).toBe(true);
       expect(

@@ -2,7 +2,7 @@
  * Held preparation maintenance (#694 r17): inspection after an unproven stop or
  * crash, and explicit release of one resource.
  *
- * The crash sweep's known roots supply thread directories (including hidden
+ * The recorded roots supply thread directories (including hidden
  * and purged threads), envelopes, object stores, delegated execution envelopes
  * and the one-shot namespace. Selectors are addresses, not credentials: `locate`
  * resolves them again under current roots, by the discovery rule. Below a runtime
@@ -69,7 +69,7 @@ type Selector =
   | { k: "staging"; root: string; name: string };
 
 export interface HeldPreparationDeps {
-  /** Project and execution roots the command store knows (as the crash sweep reads them). */
+  /** Project and execution roots the command store knows (`sqlRecordedRoots`). */
   roots: () => { projects: () => readonly string[]; execution: () => readonly string[] };
   /** Durable product command records (state and thread id). */
   jobs: () => ReadonlyArray<{ state: string; params?: unknown }>;

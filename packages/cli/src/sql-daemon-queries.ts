@@ -113,7 +113,7 @@ export function deferredCommands(current: () => CommandBackend): CommandBackend 
 }
 
 /** Startup and retention consume metadata, never command body blobs. */
-export function sqlStartupRoots(store: EngineStore) {
+export function sqlRecordedRoots(store: EngineStore) {
   const roots = (query: string) =>
     (store.prepare(query).all() as Array<{ root: string }>).map((row) => row.root);
   return {

@@ -336,11 +336,8 @@ export async function main(): Promise<void> {
         }
         if (dutiesFor !== value) {
           await value.recoverAfterStartup();
-          const roots = sqlReads.sqlStartupRoots(value.store);
           await runStartupCrashGc({
             daemonDir: daemonDir(),
-            knownProjectRoots: roots.projects,
-            knownExecutionRoots: roots.execution,
             runScopes: daemonRunScopeIndex(),
             diagnostics: diagnostics.port,
           });

@@ -64,9 +64,6 @@ function lifecycleDiagnostic(
  * envelopes/branches/tmp-homes and model-call prompt files nothing owns anymore. */
 export async function runStartupCrashGc(
   deps: Pick<LifecycleDeps, "daemonDir" | "diagnostics" | "logPath"> & {
-    /** Recorded scope roots, read only for an envelope whose record names no root. */
-    knownProjectRoots: () => readonly string[];
-    knownExecutionRoots?: () => readonly string[];
     /** The run-scope index: unresolved scopes of dead daemon generations are
      * settled or disclosed here, BEFORE the workspace sweep. */
     runScopes?: { settleDeadOwners(): Promise<string[]>; list?(): RunScopeEntry[] };
@@ -94,13 +91,11 @@ export async function runStartupCrashGc(
     }
   }
   try {
-    const sweepActions = await sweepOrphanWorkspaces({
-      knownProjectRoots: deps.knownProjectRoots,
-      ...(deps.runScopes?.list
-        ? { quiet: preparationQuietFor({ list: () => deps.runScopes?.list?.() ?? [] }) }
-        : {}),
-      ...(deps.knownExecutionRoots ? { knownExecutionRoots: deps.knownExecutionRoots } : {}),
-    });
+    const sweepActions = await sweepOrphanWorkspaces(
+      deps.runScopes?.list
+        ? preparationQuietFor({ list: () => deps.runScopes?.list?.() ?? [] })
+        : undefined,
+    );
     for (const action of sweepActions) {
       lifecycleDiagnostic(deps, { stage: "crash_gc_sweep", message: `sweep: ${action}` });
     }

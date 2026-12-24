@@ -11443,9 +11443,9 @@ code touching one of these areas must honor it or change it explicitly here.
   it, so it does not visit the projects a command history remembers and looks for
   no refs in them: an attempt uses a private clone, which leaves no branch in the
   user's repository. An envelope is disposed
-  against the execution root its owner record names, and is kept when that root is
-  gone. For a record written before records named one, the command store's recorded
-  roots are looked up; without a match it is kept. For a caller-owned
+  against the execution root its owner record names. It is kept and disclosed when
+  that root is not there or the record names none (an engine older than 5.1.0, or a
+  crash before the record was written); its custody is repaired either way. For a caller-owned
   `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
   envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the

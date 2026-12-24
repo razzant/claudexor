@@ -11,8 +11,9 @@
  * projects with nothing left in them. It looks for no refs there either: an attempt
  * runs in a private clone and leaves no branch in the user's repository. Each envelope
  * is disposed against the execution root its
- * owner record names (#503); a legacy record belongs to its namespace's own root,
- * and an envelope with neither is kept: cleanup never moves to another tree. Below
+ * owner record names (#503). One whose record names none (an engine older than
+ * 5.1.0, or a crash before the record was written) is kept and disclosed: cleanup
+ * never guesses a tree. Below
  * the config root, which may itself be a link, the sweep follows none: what a link
  * leads to may be another store's, so it stays.
  *
@@ -44,38 +45,28 @@ import {
   type PreparationQuietRead,
 } from "@claudexor/workspace";
 import {
+  canonicalProjectRoot,
   oneShotRuntimeDir,
   ownedRuntimeNamespaceDir,
-  projectRuntimeDir,
   userConfigDir,
 } from "@claudexor/util";
 
 const RO_HOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-interface SweepInput {
-  /** Roots the command history recorded. Read only when a record that names no
-   * execution root is found: its namespace's own root is then looked up here. */
-  knownProjectRoots: () => readonly string[];
-  /** Caller-owned execution roots recorded by delegated commands (same lookup). */
-  knownExecutionRoots?: () => readonly string[];
-  /** The release criterion of an unfinished preparation (with the scope index). */
-  quiet?: PreparationQuietRead;
-}
-
 /** Concurrent directory reads while looking for namespaces that hold envelopes. */
 const NAMESPACE_READS = 32;
 
-export async function sweepOrphanWorkspaces(input: SweepInput): Promise<string[]> {
+/** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
+export async function sweepOrphanWorkspaces(quiet?: PreparationQuietRead): Promise<string[]> {
   const actions: string[] = [];
-  const rootOf = recordedRootLookup(input);
   for (const runtime of await occupiedNamespaces(actions))
-    actions.push(...(await sweepEnvelopeNamespace(runtime, () => rootOf(runtime), input.quiet)));
+    actions.push(...(await sweepEnvelopeNamespace(runtime, quiet)));
   // Explicitly ephemeral runs keep their envelopes in the one-shot namespace (#503).
   // Like retention, this never follows a linked store: it may hold another one's envelopes.
   const oneShot = oneShotRuntimeDir();
   const linked = [oneShot, join(oneShot, "workspaces")].find(presentButNotPlainDirectory);
   if (linked) actions.push(`kept namespace ${linked}: not a plain directory`);
-  else actions.push(...(await sweepEnvelopeNamespace(oneShot, () => null, input.quiet)));
+  else actions.push(...(await sweepEnvelopeNamespace(oneShot, quiet)));
   actions.push(...sweepReadOnlyHomes());
   return actions;
 }
@@ -116,25 +107,15 @@ function namespaceLink(runtime: string, ...segments: string[]): string | null {
   }
 }
 
-/** The link an execution root inside the store (a thread tree) is reached through. */
+/** The link an execution root inside the store (a thread tree) is reached through,
+ * whichever spelling of a linked config root its record holds. */
 function linkedStoreRoot(root: string): string | null {
-  const [namespace, ...segments] = relative(join(userConfigDir(), "projects"), root).split(sep);
-  if (!namespace || namespace === ".." || isAbsolute(namespace)) return null;
-  return namespaceLink(join(userConfigDir(), "projects", namespace), ...segments);
-}
-
-/** Namespace to root through the recorded roots; the history is read at most once. */
-function recordedRootLookup(input: SweepInput): (runtime: string) => string | null {
-  let byRuntime: Map<string, string> | null = null;
-  return (runtime) => {
-    byRuntime ??= new Map(
-      [
-        ...knownProjectRoots(input.knownExecutionRoots ?? (() => [])),
-        ...knownProjectRoots(input.knownProjectRoots),
-      ].map((root) => [projectRuntimeDir(root), root]),
-    );
-    return byRuntime.get(runtime) ?? null;
-  };
+  for (const config of [userConfigDir(), canonicalProjectRoot(userConfigDir())]) {
+    const [namespace, ...segments] = relative(join(config, "projects"), root).split(sep);
+    if (namespace && namespace !== ".." && !isAbsolute(namespace))
+      return namespaceLink(join(userConfigDir(), "projects", namespace), ...segments);
+  }
+  return null;
 }
 
 function presentButNotPlainDirectory(path: string): boolean {
@@ -145,28 +126,9 @@ function presentButNotPlainDirectory(path: string): boolean {
   }
 }
 
-/** Project roots this daemon has ever run against (command journal scope roots).
- *
- * STRICTLY READ-ONLY: crash-GC runs inside the two-stage startup BETWEEN the
- * read-only preparation and the prepared activation, so this scan must never
- * create or open-for-write anything under the journal tree. (Opening a writer
- * here used to create journal.bin on a clean root, which failed activation's
- * revalidation and trapped every FRESH root on the recovery plane.) The roots
- * come from the prepared in-memory command projection, so the journal file is
- * not read a second time; an unreadable projection means no sweep. */
-function knownProjectRoots(read: () => readonly string[]): string[] {
-  try {
-    return [...new Set(read().filter((root) => existsSync(root)))];
-  } catch {
-    return [];
-  }
-}
-
-/** Envelopes of one engine runtime namespace; `legacyRoot` finds the tree a record
- * without `execution_root` was created for (null: none can be assumed). */
+/** Envelopes of one engine runtime namespace. */
 async function sweepEnvelopeNamespace(
   runtimeRoot: string,
-  legacyRoot: () => string | null,
   quiet?: PreparationQuietRead,
 ): Promise<string[]> {
   const actions: string[] = [];
@@ -187,8 +149,7 @@ async function sweepEnvelopeNamespace(
         );
         continue;
       }
-      const execRoot =
-        readEnvelopeRecoveryRecord(join(taskDir, attemptId))?.executionRoot ?? legacyRoot();
+      const execRoot = readEnvelopeRecoveryRecord(join(taskDir, attemptId))?.executionRoot ?? null;
       const where = execRoot ?? runtimeRoot;
       // LIVE-OWNER GUARD: an envelope created by a still-running process
       // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
@@ -230,9 +191,11 @@ async function sweepEnvelopeNamespace(
         );
         continue;
       }
-      // Custody above needs no root. Disposal does, and one that is gone may be a disk that is away.
+      // Custody above needs no root. Disposal does, and a missing one may be a disk that is away.
       if (!execRoot || !existsSync(execRoot)) {
-        actions.push(`kept envelope ${taskId}/${attemptId} under ${where}: no execution root`);
+        actions.push(
+          `kept envelope ${taskId}/${attemptId} under ${where}: ${execRoot ? "execution root is not there" : "no execution root"}`,
+        );
         continue;
       }
       try {

@@ -10,7 +10,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { commandScopeRoots } from "@claudexor/daemon";
 import { RawContextPacket, RawGitPatchEnvelope } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
 import {
@@ -51,9 +50,11 @@ function initRepo(): string {
 
 /** The previous daemon process is gone: its owner marker names a dead pid. */
 function ownerDied(base: string): void {
+  const path = join(base, "owner.json");
+  const record = JSON.parse(readFileSync(path, "utf8")) as object;
   writeFileSync(
-    join(base, "owner.json"),
-    JSON.stringify({ pid: 999_999_990, started: "Thu Jan  1 00:00:00 1970" }) + "\n",
+    path,
+    JSON.stringify({ ...record, pid: 999_999_990, started: "Thu Jan  1 00:00:00 1970" }) + "\n",
   );
 }
 
@@ -77,9 +78,7 @@ describe("crash GC honors continuation custody", () => {
     retainForContinuation(env, { runId: "run-task-kept", runDir }, "pool_exhausted");
     ownerDied(envelopeBaseOf(env));
 
-    const knownProjectRoots = () =>
-      commandScopeRoots([{ params: { scope: { kind: "project", root: repo } } }]);
-    const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+    const actions = await sweepOrphanWorkspaces();
 
     expect(actions.some((a) => a.startsWith("kept retained envelope task-kept/a01"))).toBe(true);
     expect(actions.find((a) => a.includes("task-kept/a01"))).toMatch(/ for continueFrom$/);
@@ -105,9 +104,7 @@ describe("crash GC honors continuation custody", () => {
     rmSync(join(runDir, "attempts/a01/retained-envelope.json"));
     ownerDied(envelopeBaseOf(env));
 
-    const knownProjectRoots = () =>
-      commandScopeRoots([{ params: { scope: { kind: "project", root: source } } }]);
-    const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+    const actions = await sweepOrphanWorkspaces();
 
     const line = actions.find((a) => a.includes("task-inspect/a01"));
     expect(line).toMatch(/^kept retained envelope task-inspect\/a01 under .* for inspection$/);
@@ -172,10 +169,7 @@ describe("crash GC honors continuation custody", () => {
     ownerDied(envelopeBaseOf(accepted));
     ownerDied(envelopeBaseOf(incidental));
 
-    const actions = await sweepOrphanWorkspaces({
-      knownProjectRoots: () =>
-        commandScopeRoots([{ params: { scope: { kind: "project", root: repo } } }]),
-    });
+    const actions = await sweepOrphanWorkspaces();
 
     expect(actions.some((a) => a.startsWith("retained interrupted envelope task-raw/a01"))).toBe(
       true,
@@ -210,10 +204,7 @@ describe("crash GC honors continuation custody", () => {
     ownerDied(envelopeBaseOf(edited));
     ownerDied(envelopeBaseOf(untouched));
 
-    const actions = await sweepOrphanWorkspaces({
-      knownProjectRoots: () =>
-        commandScopeRoots([{ params: { scope: { kind: "project", root: repo } } }]),
-    });
+    const actions = await sweepOrphanWorkspaces();
 
     expect(actions.some((a) => a.startsWith("retained interrupted envelope task-crash/a01"))).toBe(
       true,
