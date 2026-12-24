@@ -728,7 +728,10 @@ echo 1.18.0
     expect(row.actions.update).toMatchObject({ available: true, reason: null });
     const unanswered =
       "The selected program cannot answer --version; repair it or use Update before installing.";
-    expect(row.actions.install).toMatchObject({ available: false, reason: unanswered });
+    expect(row.actions.install).toMatchObject({
+      available: false,
+      reason: `${unanswered} Version check: exit code 2.`,
+    });
     const receipt = await runHarnessUpdate("fixture", undefined, {
       ...w.options,
       installOnly: true,
@@ -1157,12 +1160,13 @@ ${answers ? "echo 1.5.0" : "exit 1"}
     // Not "use Update": that action is unavailable here as well.
     expect(selected.actions.install).toEqual(unavailable(reasons.install));
     expect(selected.actions.update).toEqual(unavailable(reasons.update));
-    // A selected program that does not answer: Install and its receipt say the same.
+    // A selected program that does not answer: Install and its receipt say the
+    // same; the inspection adds how the version check ended.
     writeFileSync(w.installed, "#!/bin/sh\nexit 3\n");
     const mute = await inspectHarness("fixture", w.options);
     expect(mute.selection).toMatchObject({ path: w.installed, version: null });
     const unanswered = `The selected program cannot answer --version. ${reasons.install}`;
-    expect(mute.actions.install).toEqual(unavailable(unanswered));
+    expect(mute.actions.install).toEqual(unavailable(`${unanswered} Version check: exit code 3.`));
     const receipt = await runHarnessUpdate("fixture", undefined, {
       ...w.options,
       installOnly: true,
@@ -1316,11 +1320,12 @@ echo 2.0.0
         existsSync(join(profile.isolation_locator, ".local/share/.cursor-agent.claudexor-hidden")),
       ).toBe(false);
     }
+    // An answer that only went missing shows no other program.
     expect(receipt).toMatchObject({
       ok: healthy,
       after: { version: healthy ? "2.0.0" : null },
-      outcome: "changed",
-      mutation: "applied",
+      outcome: healthy ? "changed" : "unknown",
+      mutation: healthy ? "applied" : "unknown",
       problem: healthy ? null : { code: "program_verification_failed" },
     });
     expect(receipt.limitations.some((line) => line.includes("in use"))).toBe(false);
@@ -1446,6 +1451,41 @@ echo 2.0.0
       elsewhere: { before: { version: "1.0.0" }, after: { version: "2.0.0" } },
     });
   });
+  // The program's file stays the same; it only starts to answer once the vendor command ran.
+  it.each([
+    ["selected", 0, "changed", "applied"],
+    ["selected", 17, "unknown", "unknown"],
+    ["unselected", 0, "changed_elsewhere", "applied"],
+    ["unselected", 17, "not_changed", "unknown"],
+  ])(
+    "settles a first version answer of the %s program after exit %i as %s with mutation %s",
+    async (place, exit, outcome, mutation) => {
+      const w = world();
+      const ran = join(w.home, "command-ran");
+      mkdirSync(dirname(w.installed), { recursive: true });
+      writeFileSync(w.installed, `#!/bin/sh\n[ -e '${ran}' ] && echo 1.0.0\n`, { mode: 0o755 });
+      if (place === "unselected") {
+        const wrapper = join(w.home, "wrapper");
+        executable(wrapper);
+        w.options.sourceEnv!.FIXTURE_BIN = wrapper;
+      }
+      w.options.spawn = ((
+        bin: string,
+        args: readonly string[] = [],
+        opts: SpawnSyncOptions = {},
+      ) => {
+        if (args[0] === "--version") return spawnSync(bin, args, opts);
+        writeFileSync(ran, "");
+        return result("Vendor command ended", exit);
+      }) as typeof spawnSync;
+      expect(await runHarnessUpdate("fixture", undefined, w.options)).toMatchObject({
+        ok: exit === 0,
+        exitCode: exit,
+        outcome,
+        mutation,
+      });
+    },
+  );
   it("uses installation HOME and declared inputs in a clean environment, with bounded redacted vendor advice", async () => {
     const w = world();
     executable(w.installed);

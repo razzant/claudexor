@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, realpathSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, symlinkSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import {
+  describeSkipped,
   programPath,
   programPlatform,
   programUpdateAvailable,
@@ -29,6 +30,16 @@ function real(path: string): string {
   }
 }
 
+/** What is at a path, by identity: a reinstall puts a new one there. Null when unreadable. */
+function fileId(path: string): string | null {
+  try {
+    const { dev, ino } = lstatSync(path, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch {
+    return null;
+  }
+}
+
 /** The declared installer's file through its folder's real path, as selections
  * report real paths; a linked HOME or folder compares as what it points to. */
 export function nativeTarget(program: HarnessProgram, runtime: InstallerRuntime): string | null {
@@ -36,6 +47,34 @@ export function nativeTarget(program: HarnessProgram, runtime: InstallerRuntime)
   if (!native) return null;
   const file = programPath(native.path, runtime.sourceEnv);
   return file ? join(real(resolve(dirname(file))), basename(file)) : null;
+}
+
+/** What a declared package's file starts by the resolver runs use, or why it starts nothing. */
+function starts(file: string, { environment, platform }: InstallerRuntime) {
+  const { command, skipped } = resolveHarnessCommandOnPath(file, "", platform, environment);
+  return {
+    path: command?.entrypoint ?? null,
+    refusal: describeSkipped(skipped),
+    vacant: skipped.some((item) => item.vacant),
+  };
+}
+
+/** A declared package's own launcher and what it starts; null where no package is declared. */
+function ownPackage(program: HarnessProgram, runtime: InstallerRuntime) {
+  const launcher = programPlatform(program, runtime.platform)?.packageLauncher;
+  if (!launcher) return null;
+  const file = join(resolve(programPath(launcher.root, runtime.environment)), launcher.script);
+  return { file, ...starts(file, runtime) };
+}
+
+/** Why an installed package leaves nothing selected; null when that is not the case. */
+export function packageProblem(
+  program: HarnessProgram,
+  runtime: InstallerRuntime,
+  selection: SelectedHarnessProgram,
+): string | null {
+  const refusal = selection.path ? null : ownPackage(program, runtime)?.refusal;
+  return refusal ? `No ${program.id} program is selected: ${refusal}.` : null;
 }
 
 const offLine = (program: HarnessProgram, version: string | null) =>
@@ -70,6 +109,11 @@ export async function selectionCommands(
  * program of another line, or its own file when that cannot be identified, to an
  * exact version. A displaced copy gets no Update or exact version. Only a
  * conversion to an existing file needs a version read behind the npm copy.
+ *
+ * A package's installer serves a missing program, which a launcher without any
+ * build is too, and what the package's own launcher starts, even when that does
+ * not answer --version. It serves no override, no other copy and no package
+ * whose builds its launcher refuses to choose from.
  */
 async function platformFor(
   program: HarnessProgram,
@@ -79,6 +123,21 @@ async function platformFor(
   read: ProgramRead,
 ): Promise<HarnessProgramPlatform | undefined> {
   const data = programPlatform(program, runtime.platform);
+  const own = data?.install && ownPackage(program, runtime);
+  if (data && own) {
+    const refused = own.vacant ? null : packageProblem(program, runtime, selection);
+    const reason =
+      selection.overrideValue !== null
+        ? `${program.overrideEnv} names ${selection.overrideValue}, which the installer does not replace; clear it before installing or updating.`
+        : refused
+          ? `${refused} Repair or remove what this names, then install.`
+          : selection.path && selection.path !== own.path
+            ? `The selected ${program.id} is ${selection.path}, not what ${own.file} starts, and the installer changes only the latter. Update this copy with the tool that installed it, or take it off PATH.`
+            : null;
+    if (!reason) return data;
+    const reasons = { ...data.reasons, install: reason, update: reason };
+    return { ...data, install: undefined, update: undefined, reasons };
+  }
   const target = nativeTarget(program, runtime);
   const pinned = copy && selection.overrideValue !== null;
   if (!data?.nativeInstall || !data.install || !target || pinned) return data;
@@ -164,18 +223,73 @@ async function platformFor(
     : data;
 }
 
+/** What the selection must show once a declared installer has run. */
+interface InstallerResult {
+  /** The version it replaces; a plain Update may not end on an older one. */
+  previousVersion: string | null;
+  /** The version its script names, where the newest version is read from it. */
+  names?: string | null;
+  /** What it installed, in words, when the selection is something else. */
+  missed(after: SelectedHarnessProgram): string | null;
+  /** The build folder a finished run puts in place, unless it is proven new and starts. */
+  unproven?(after: SelectedHarnessProgram): string | null;
+  /** Whether the installer put the selected build's own folder in place; only a package tells. */
+  renewed?(after: SelectedHarnessProgram): boolean;
+  /** The one file a native installer writes, by its real path. */
+  target?: string;
+  environment?(env: NodeJS.ProcessEnv, scratch: string): NodeJS.ProcessEnv;
+}
+
 /**
- * A declared installer checks its own target first. If absent, a competing
- * launcher must not satisfy its "already installed" version check. Mask just
- * that name in the installer's child; keep every directory and its tools.
+ * A package's installer must leave selected what the package's own launcher
+ * starts, and the build its script names, or else the selected one, must be in
+ * a new folder and able to start: the script may end without an error code
+ * although it installed nothing or a part, a reinstall changes neither path nor
+ * version, and a later build stays selected over the one just added.
+ *
+ * A native one checks its own target first. If absent, a competing launcher
+ * must not satisfy its "already installed" version check. Mask just that name
+ * in the installer's child; keep every directory and its tools.
  */
-export function nativeScript(
+export function installerResult(
   program: HarnessProgram,
   runtime: InstallerRuntime,
   command: HarnessProgramCommand,
   before: SelectedHarnessProgram,
-) {
+): InstallerResult | null {
   const data = programPlatform(program, runtime.platform);
+  const launcher = data?.packageLauncher;
+  const own = ownPackage(program, runtime);
+  if (launcher && own && command.kind === "script") {
+    const builds = join(dirname(own.file), launcher.builds);
+    // Windows finds a build in any capitalization; the script may use another one.
+    const key = (name: string) => (runtime.platform === "win32" ? name.toLowerCase() : name);
+    // Without that folder there are no builds; an unreadable one throws before anything runs.
+    const there = lstatSync(builds, { throwIfNoEntry: false });
+    const earlier = new Map(
+      (!there || there.isFile() ? [] : readdirSync(builds)).map(
+        (name) => [key(name), fileId(join(builds, name))] as const,
+      ),
+    );
+    const isNew = (folder: string) => {
+      const id = fileId(folder);
+      // Undefined: not there before. Null: there but unread, so nothing proves this one new.
+      const was = earlier.get(key(basename(folder)));
+      return !!id && was !== null && id !== was;
+    };
+    return {
+      previousVersion: before.version,
+      missed: (after) =>
+        after.path === ownPackage(program, runtime)?.path ? null : `what ${own.file} starts`,
+      renewed: ({ path }) => !!path && dirname(dirname(path)) === builds && isNew(dirname(path)),
+      unproven({ path }) {
+        const folder = join(builds, this.names ?? basename(dirname(path!)));
+        if (!isNew(folder)) return folder;
+        const { path: entry, refusal } = starts(join(folder, launcher.entry), runtime);
+        return entry ? null : refusal ? `${folder}: ${refusal}` : folder;
+      },
+    };
+  }
   const target = nativeTarget(program, runtime);
   if (
     !data?.nativeInstall ||
@@ -187,7 +301,8 @@ export function nativeScript(
   return {
     target,
     previousVersion: before.realPath === target ? before.version : null,
-    environment(env: NodeJS.ProcessEnv, scratch: string): NodeJS.ProcessEnv {
+    missed: (after) => (after.realPath === target ? null : `${target}, which the installer writes`),
+    environment(env, scratch) {
       const { platform } = runtime;
       const inherited = env.PATH ?? "";
       const folder = dirname(target);
@@ -221,7 +336,7 @@ export function nativeScript(
  * What the final observation `after` must show: the declared line after a
  * vendor command (`started`), and after a repeat Install where a declared
  * installer serves the platform; its effect stays recorded and is never rolled
- * back. After a declared installer, its `target` file at any requested `version`.
+ * back. After a declared installer, what it installed at any requested `version`.
  */
 export function settledProblem(
   program: HarnessProgram,
@@ -229,7 +344,7 @@ export function settledProblem(
   after: SelectedHarnessProgram,
   started: boolean,
   version: string | null,
-  script: ReturnType<typeof nativeScript>,
+  installer: InstallerResult | null,
 ): ControlProblem | null {
   const judged = started || !!programPlatform(program, runtime.platform)?.nativeInstall;
   if (judged && offLine(program, after.version))
@@ -240,21 +355,25 @@ export function settledProblem(
         : `The selected ${program.id} reports ${after.version}; Claudexor supports only ${program.majorVersion}.x. Install left it in place.`,
       retryable: false,
     });
+  const missed = started ? installer?.missed(after) : null;
+  const unproven = started ? installer?.unproven?.(after) : null;
   const wrong =
-    !started || !script
+    !started || !installer
       ? null
-      : after.realPath !== script.target
-        ? `the selected ${program.id} is ${after.path} (real path ${after.realPath}), not ${script.target}, which the installer writes`
+      : missed
+        ? `the selected ${program.id} is ${after.path} (real path ${after.realPath}), not ${missed}`
         : version && after.version !== version
           ? `the selected ${program.id} reports ${after.version}, not the requested ${version}`
           : !version &&
               programUpdateAvailable(
                 program.versionScheme,
                 after.version,
-                script.previousVersion,
+                installer.previousVersion,
               ) === "yes"
-            ? `the selected ${program.id} changed from ${script.previousVersion} to the older version ${after.version} during a plain Update. The installed program was kept`
-            : null;
+            ? `the selected ${program.id} changed from ${installer.previousVersion} to the older version ${after.version} during a plain Update. The installed program was kept`
+            : unproven
+              ? `nothing shows that it put a new build in ${unproven}. Close any running ${program.id} agent and run it again`
+              : null;
   return wrong
     ? ControlProblem.parse({
         code: "program_verification_failed",

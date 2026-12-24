@@ -10538,10 +10538,16 @@ availability predicate refuses pinned product npm overrides before downloading
 or invoking the installer. Repeating Install on a healthy program is a no-op.
 
 The CLI discloses commands and asks for confirmation unless `--yes` supplies
-explicit authorization. Script installers are downloaded completely, hashed and
-executed from a temporary file by their declared interpreter. A CLI dry-run
-prepares that disclosure without the install lease or mutation; it can probe the
-selected version and fetch the script. Maintenance uses the real installation
+explicit authorization. It asks on stdout, or on stderr when stdout leads
+elsewhere, and refuses where neither is a terminal. Script installers are
+downloaded completely, hashed and executed from a temporary file by their
+declared interpreter. A CLI dry-run prepares that disclosure without the install
+lease or mutation; it can probe the selected version and fetch the script. An
+installer that changes more than the program declares that as `installerEffects`,
+which `--yes` does not cover: the question shows them, or
+`--accept-installer-effects` stands beside `--yes`. Otherwise the operation ends
+`installer_effects_not_accepted`, with the effects and both commands, before any
+recovery, cleanup, download or start. Maintenance uses the real installation
 HOME and the clean runtime environment, preserving declared installation inputs
 such as CODEX_HOME and XDG roots. On Windows the vendor command's own PATH, after
 its declared values, starts with SystemRoot's System32, Windows, Wbem and Windows
@@ -10557,16 +10563,22 @@ exact-version checks. Ordinary profile cleanup runs only after the result answer
 its acknowledgment includes that observation. Interrupted-hide recovery still runs
 when the program does not answer; the selection is read again before the vendor
 command only when a recovery started to change something.
-If the second read answers, the receipt records one limitation. The final
-observation after all mutations determines verification; no vendor command is
-repeated and the version recheck adds no sleep; it can take its own ten-second limit.
+One limitation records how each read without an answer ended (a timeout, exit
+code, signal or error code, never the program's output); the inventory's Install
+reason says the same of its own read. The final observation after all mutations
+determines verification; no vendor command is repeated and the version recheck
+adds no sleep; it can take its own ten-second limit.
 A zero child exit alone proves no runnable installation. A dry-run Install of an
 existing program requires the same version answer as a real Install.
 
 `harness-maintenance-service.ts` uses existing command admission, queue,
 idempotency, cancellation and retention. A repeated key/body rejoins the same
 operation; another body conflicts, and one operation per harness may be active.
-Work runs in a custodied CLI child. Before each mutation the durable command
+A request cannot say that anyone was shown an installer's declared effects, so
+inventory offers no such Install or Update and a new request for one is refused
+before it is queued, both with the effects and the commands that accept them. Work
+runs in a custodied CLI child with `--yes` alone, so an order that an earlier
+engine queued starts no such installer. Before each mutation the durable command
 acknowledges requester, prepared command and before-evidence. The cross-process
 install lease serializes mutations; a SQLite write lock protects lease ownership
 and dead-owner reclamation from concurrent claimants. Active runs are counted at
@@ -10574,6 +10586,11 @@ start as a fact, never an update gate. Before/after path and version, actual
 commands, script URL/size/hash, bounded redacted vendor lines, exit, effects and
 termination remain in the receipt even after cancellation. Outcomes distinguish
 changed, unchanged, an unselected copy changed, and unknown; none implies rollback.
+A version answer that only goes missing is unknown rather than changed. So is a
+first one at an unchanged path, since the same program may simply answer again,
+unless a package's build folder is new or, for any other program, the operation
+succeeded. Neither alone makes `mutation` applied: after a failure or
+cancellation it stays unknown. An operation that ran nothing has `mutation: none`.
 
 A product-made npm copy is converted during Update only when its package's bin
 entry proves the launcher's relation inside the product prefix. The operation
@@ -10673,6 +10690,20 @@ or update that leaves the wrong file or exact version selected ends
 `program_verification_failed`; so does a plain Update that installs a known
 older version over the selected target. The receipt keeps the observed change.
 
+An installer beside a `packageLauncher` (Cursor on Windows) serves a missing
+program, or a launcher without any build, and what that launcher starts, even
+when that does not answer `--version`. An override, another selected copy and
+builds the resolver refuses get neither Install nor Update, with the path and the
+reason. Afterwards the launcher's own choice must be selected, and the build the
+script names, or else the selected one, must be one the resolver can start, in a
+folder new by device and inode, even when a later build stays selected. The
+script can end without an error code after a failed download, or when an agent
+still runs from the copy an earlier reinstall moved aside. A miss ends
+`program_verification_failed`, as does a plain Update below its previous version.
+To end Cursor's own switch of `agent` to Grok, the script may start that launcher,
+which can promote a staged build; the engine's version checks never do. Accepted
+effects reach past the selection, so a verified run's `mutation` is `applied`.
+
 The inventory exposes action command previews, newest observation time/failure,
 selected identity, last operation and optional release notes. The engine's
 adapter-declared scheme answers `updateAvailable` as yes, no or cannot_tell.
@@ -10733,7 +10764,7 @@ and explicit overrides/PATH may select a different copy.
 | --- | --- | --- |
 | Claude | `~/.local/bin/claude`; `~/.local/share/claude/versions` | `%USERPROFILE%\.local\bin\claude.exe`; `%USERPROFILE%\.local\share\claude` |
 | Codex | `~/.local/bin/codex`; `$CODEX_HOME/packages/standalone` (default `~/.codex`) | `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`; vendor side-by-side releases |
-| Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly; installation and update stay with Cursor (#667) |
+| Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly |
 | Antigravity | `~/.local/bin/agy` | `%LOCALAPPDATA%\agy\bin` |
 | Copilot | `~/.local/bin/copilot` | `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` for the MSI, declared for runs, probes and inventory; WinGet may also provide links |
 | OpenCode | `~/.opencode/bin/opencode`, the pinned 1.x installer's file (also `~/.local/bin`) | Unattended installation unsupported (#668) |
@@ -10746,7 +10777,7 @@ Linux OpenCode therefore names `~/.opencode/bin/opencode` as its installer's
 file and runs the vendor's 1.x installer pinned to one commit, with
 `--no-modify-path`; its `displaced` pattern covers other `.opencode/bin` and
 `.local/bin` copies, and package-manager 1.x copies keep `opencode upgrade`.
-The five Windows installation routes are Claude, Codex,
+The six Windows installation routes are Claude, Codex, Cursor,
 Antigravity, Copilot and Grok. Their version proof does not establish login,
 model execution or app-server compatibility. Vendor pruning or OS file locks
 can affect running programs; Claudexor records the vendor's result rather than
@@ -10800,10 +10831,9 @@ same command also fails directly under the runner environment. A direct success
 or launch error fails the route. Every route is attempted before the proof fails. Windows
 phases share the actual ephemeral runner profile because winget/MSI ignore a
 fictitious LOCALAPPDATA; POSIX uses disposable homes. Last, on a GitHub-hosted
-Windows runner, Cursor's own installer installs into a private LOCALAPPDATA;
-the engine must then select that build's entry, read its version, state why
-maintenance stays with Cursor and leave a staged build staged. Native Windows
-login and Agent execution are separate acceptance claims.
+Windows runner, Cursor's installation, launch and updates each have a route over
+one private LOCALAPPDATA ([checks](DEVELOPMENT.md#development-commands)). Native
+Windows login and Agent execution are separate acceptance claims.
 
 Outside required CI, `.github/workflows/copilot-cached-version-proof.yml` runs
 `scripts/copilot-cached-version-proof.mjs` on Linux, macOS and Windows runners

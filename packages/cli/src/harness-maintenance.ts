@@ -3,9 +3,9 @@ import {
   programUpdateAvailable,
   programObservationPublisher,
   invalidateProgramObservations,
-  resolveHarnessCommandOnPath,
   resolveSelectedProgramAsync,
   resolveSelectedProgram,
+  unansweredVersion,
   verifyProgramSelection,
   type HarnessAdapter,
 } from "@claudexor/core";
@@ -16,8 +16,6 @@ import {
   type HarnessMaintenanceEntry,
   type HarnessMaintenanceEvidence,
   type HarnessProgram,
-  type HarnessProgramCommand,
-  type HarnessProgramPlatform,
   type SelectedHarnessProgram,
 } from "@claudexor/schema";
 import { noProjectRepoRoot, redactSecrets } from "@claudexor/util";
@@ -27,7 +25,7 @@ import {
 } from "./harness-install-lease.js";
 import { installerRuntime, type InstallerRuntimeOptions } from "./harness-install-runtime.js";
 import { harnessProgram, harnessProgramAdapter } from "./harness-programs.js";
-import { newestSource, observeNewest } from "./harness-newest.js";
+import { newestSource, observeNewest, scriptVersion } from "./harness-newest.js";
 import {
   recoveryRefusalAdvice,
   renameRefusalProblem,
@@ -37,10 +35,12 @@ import {
   windowsRenameRefusal,
   type WindowsRenameRefusal,
 } from "./harness-npm-conversion.js";
-import { prepareProgramCommand, previewProgramCommand } from "./harness-program-command.js";
+import { installerEffectsReason, programActions } from "./harness-program-actions.js";
+import { prepareProgramCommand } from "./harness-program-command.js";
 import {
-  nativeScript,
+  installerResult,
   nativeTarget,
+  packageProblem,
   selectionCommands,
   settledProblem,
 } from "./harness-native-install.js";
@@ -53,6 +53,10 @@ export interface MaintenanceOptions extends InstallerRuntimeOptions {
   lock?: boolean;
   /** Durable service acknowledges this evidence before any vendor mutation. */
   beforeMutation?: (evidence: HarnessMaintenanceEvidence) => Promise<void>;
+  /** Takes an installer's declared effects before anything is downloaded: true
+   * once they are accepted, or when `beforeMutation` shows them and asks.
+   * Absent, such an installer never runs. */
+  acceptInstallerEffects?: (effects: string) => boolean;
   requester?: HarnessMaintenanceEvidence["requester"];
   activeRunsAtStart?: number | null;
   installOnly?: boolean;
@@ -60,110 +64,7 @@ export interface MaintenanceOptions extends InstallerRuntimeOptions {
   planProfileProgramCleanup?: HarnessAdapter["planProfileProgramCleanup"];
   credentialProfiles?: readonly CredentialProfile[];
 }
-const action = (available: boolean, reason: string, commands: HarnessProgramCommand[]) => ({
-  available,
-  reason: available ? null : reason,
-  commands: available ? commands : [],
-});
-/** Why Install does not run. It points to Update only where Update has a command
- * for the selection; otherwise this platform's own reason stands. */
-function installRefusal(
-  program: HarnessProgram,
-  data: HarnessProgramPlatform | undefined,
-  platform: NodeJS.Platform,
-  selection: Pick<SelectedHarnessProgram, "path" | "version">,
-  updates: boolean,
-): string {
-  const own = data?.install
-    ? "A program is already selected."
-    : (data?.reasons?.install ?? `${program.id} has no installer for ${platform}.`);
-  if (!selection.path) return own;
-  if (selection.version) return updates ? "A program is already selected; use Update." : own;
-  return updates
-    ? "The selected program cannot answer --version; repair it or use Update before installing."
-    : `The selected program cannot answer --version. ${own}`;
-}
-function programActions(
-  program: HarnessProgram,
-  selection: SelectedHarnessProgram,
-  runtime: ReturnType<typeof installerRuntime>,
-  { copy, data }: Awaited<ReturnType<typeof selectionCommands>>,
-): HarnessInspection["actions"] {
-  const harness = program.id;
-  const converting = copy !== null;
-  const pinnedCopy = converting && selection.overrideValue !== null;
-  const pinnedReason =
-    "An override pins the program to the old product-made npm copy; clearing the override lets Update replace it.";
-  const update = converting ? data?.install : data?.update;
-  const preview = (command: HarnessProgramCommand | undefined, path = selection.path) =>
-    command ? [previewProgramCommand(command, runtime, path)] : [];
-  const exactCommands =
-    converting && data?.exactVersion?.kind === "exec" && data.exactVersion.command === "{program}"
-      ? [...preview(data.install), ...preview(data.exactVersion, null)]
-      : preview(data?.exactVersion);
-  // An action this platform has no command for gives the platform's own reason,
-  // never a pointer to the other action, which may be unavailable too.
-  const actions = {
-    install: action(
-      !selection.path && !!data?.install,
-      installRefusal(program, data, runtime.platform, selection, !!update),
-      preview(data?.install),
-    ),
-    update: action(
-      !!selection.path && !!update && !pinnedCopy,
-      pinnedCopy
-        ? pinnedReason
-        : !selection.path && update
-          ? data?.install
-            ? "No program is selected; use Install."
-            : `No program is selected. ${installRefusal(program, data, runtime.platform, selection, false)}`
-          : ((converting ? data?.reasons?.install : data?.reasons?.update) ??
-            `${harness} has no update command for ${runtime.platform}.`),
-      preview(update),
-    ),
-    exactVersion: action(
-      !pinnedCopy &&
-        !!data?.exactVersion &&
-        (!converting || !!data.install) &&
-        (data.exactVersion.kind !== "exec" ||
-          data.exactVersion.command !== "{program}" ||
-          !!selection.path),
-      pinnedCopy
-        ? pinnedReason
-        : converting && !data?.install
-          ? (data?.reasons?.install ??
-            `${harness} has no vendor installer for this conversion on ${runtime.platform}.`)
-          : (data?.reasons?.exactVersion ??
-            (selection.path
-              ? `${harness} has no exact-version command for ${runtime.platform}.`
-              : "Install the program before requesting an exact version.")),
-      exactCommands,
-    ),
-  };
-  // Windows can launch app execution aliases that are not readable executable
-  // images. Only the OS launch can establish that an installer command is absent.
-  if (runtime.platform === "win32") return actions;
-  for (const offered of Object.values(actions)) {
-    if (!offered.available) continue;
-    for (const command of offered.commands) {
-      if (command.kind !== "exec" || command.command.startsWith("{")) continue;
-      if (
-        !resolveHarnessCommandOnPath(
-          command.command,
-          runtime.environment.PATH ?? "",
-          runtime.platform,
-          runtime.environment,
-        ).command
-      ) {
-        offered.available = false;
-        offered.reason = `${command.command} is not available on this machine; install it before running this vendor command.`;
-        offered.commands = [];
-        break;
-      }
-    }
-  }
-  return actions;
-}
+
 export async function inspectHarness(
   harness: string,
   options: MaintenanceOptions & { latest?: boolean } = {},
@@ -182,6 +83,10 @@ export async function inspectHarness(
         status: "not_read" as const,
         source: newestSource(program, runtime.platform, runtime.arch)?.url ?? null,
       };
+  const actions = programActions(program, selection, runtime, commands);
+  const unanswered = unansweredVersion(selection);
+  if (unanswered && actions.install.reason)
+    actions.install.reason += ` Version check: ${unanswered}.`;
   return {
     harness,
     selection,
@@ -193,7 +98,7 @@ export async function inspectHarness(
       newest.status === "available" ? newest.version : null,
     ),
     releaseNotesUrl: program.releaseNotesUrl ?? null,
-    actions: programActions(program, selection, runtime, commands),
+    actions,
   };
 }
 
@@ -204,6 +109,17 @@ export interface HarnessUpdateReceipt extends HarnessMaintenanceEvidence {
 }
 function changed(before: SelectedHarnessProgram, after: SelectedHarnessProgram): boolean {
   return (["path", "realPath", "version"] as const).some((key) => before[key] !== after[key]);
+}
+/** Whether two observations show another program. A version answer that went
+ * missing shows none. A first one does only where the program is known to be
+ * `repaired`: the same one may simply answer again. */
+export function programReplaced(
+  before: SelectedHarnessProgram,
+  after: SelectedHarnessProgram,
+  repaired: boolean,
+): boolean {
+  const answered = !!after.version && (repaired || !!before.version);
+  return changed(before, answered ? after : { ...after, version: before.version });
 }
 export function emptyMaintenanceEvidence(
   target: HarnessMaintenanceEvidence["target"],
@@ -256,6 +172,10 @@ export async function runHarnessUpdate(
   let lease: ReturnType<typeof acquireHarnessInstallLease> | undefined;
   const preparedCommands: Array<Awaited<ReturnType<typeof prepareProgramCommand>>> = [];
   let started = false;
+  /** This operation ran something that may change a program: a vendor command,
+   * an npm recovery or a profile cleanup. */
+  let acted = false;
+  let effectsAccepted = false;
   let cleaned = false;
   let verifyFinalSelection = !receipt.dryRun;
   let program: HarnessProgram | undefined;
@@ -269,7 +189,7 @@ export async function runHarnessUpdate(
     | undefined;
   let renameRefusal: WindowsRenameRefusal | undefined;
   let recoveryRefusals: WindowsRenameRefusal[] = [];
-  let script: ReturnType<typeof nativeScript> = null;
+  let installer: ReturnType<typeof installerResult> = null;
   const observe = () =>
     verifyProgramSelection(() => resolveSelectedProgram(program!, runtime!), receipt.limitations);
   const decide = (selection: SelectedHarnessProgram) =>
@@ -321,7 +241,7 @@ export async function runHarnessUpdate(
         receipt.profileCleanup ??= { plannedPaths: [], removedPaths: [] };
         receipt.profileCleanup.plannedPaths.push(...plan.paths);
         await options.beforeMutation?.(receipt);
-        executing = true;
+        executing = acted = true;
         const result = plan.execute(() => resolveSelectedProgram(program!, runtime!));
         receipt.profileCleanup.removedPaths.push(...result.removed);
         receipt.limitations.push(...result.limitations.map(redactSecrets));
@@ -340,6 +260,18 @@ export async function runHarnessUpdate(
       ];
       if (!available)
         throw Object.assign(new Error(reason!), { code: "program_action_unavailable" });
+      const effects = commands.data?.installerEffects;
+      if (effects && !effectsAccepted) {
+        if (!options.dryRun && !options.acceptInstallerEffects?.(effects))
+          throw Object.assign(
+            new Error(
+              installerEffectsReason(harness, effects, options.installOnly ? "install" : "update"),
+            ),
+            { code: "installer_effects_not_accepted" },
+          );
+        effectsAccepted = true;
+        receipt.limitations.push(effects);
+      }
       return commands;
     };
     // Unavailable actions cannot mutate profile copies. Repeat Install still gets recovery first.
@@ -353,6 +285,7 @@ export async function runHarnessUpdate(
         async (path) => {
           receipt.limitations.push(`Recovering interrupted npm conversion at ${path}.`);
           await options.beforeMutation?.(receipt);
+          acted = true;
         },
       );
       receipt.limitations.push(...recovered.limitations.map(redactSecrets));
@@ -391,17 +324,19 @@ export async function runHarnessUpdate(
       receipt.outcome = "not_changed";
       return receipt;
     }
-    script = nativeScript(program, runtime, selectedCommand, before);
+    installer = installerResult(program, runtime, selectedCommand, before);
     const prepared = await prepareProgramCommand(
       selectedCommand,
       runtime,
       before.path,
       version,
       options.fetch,
-      script?.environment,
+      installer?.environment,
     );
     preparedCommands.push(prepared);
     receipt.commands = [prepared.evidence];
+    if (installer && prepared.source)
+      installer.names = scriptVersion(program, runtime.platform, runtime.arch, prepared.source);
     if (options.dryRun) {
       if (exactAfterInstall)
         receipt.limitations.push(
@@ -418,7 +353,7 @@ export async function runHarnessUpdate(
       receipt.mutation = "unknown";
       await options.beforeMutation?.(receipt);
       const result = invocation.run();
-      started = true;
+      started = acted = true;
       receipt.exitCode = result.exitCode;
       receipt.progress = [...receipt.progress, ...result.progress].slice(-40);
       if (result.exitCode !== 0) {
@@ -471,7 +406,7 @@ export async function runHarnessUpdate(
           runtime,
           before,
           receipt.limitations,
-          script ? { realPath: script.target, version } : {},
+          installer?.target ? { realPath: installer.target, version } : {},
         );
         conversion = { selection, installerFailure, installerExit };
       }
@@ -553,31 +488,40 @@ export async function runHarnessUpdate(
                 ? programActions(program, receipt.after, runtime, await decide(receipt.after))
                     .install.reason
                 : null) ??
-              "The selected program did not answer --version after maintenance and profile cleanup.",
+              packageProblem(program, runtime, receipt.after) ??
+              (started && !receipt.after.path
+                ? `The vendor command finished, but no ${harness} program is selected.`
+                : "The selected program did not answer --version after maintenance and profile cleanup."),
             retryable: true,
           });
         }
         const otherAfter = other();
         if (otherBefore) receipt.elsewhere = { before: otherBefore, after: otherAfter };
-        const selectedChanged = changed(receipt.before, receipt.after);
-        const elsewhereChanged = !!otherBefore && changed(otherBefore, otherAfter);
-        receipt.outcome = selectedChanged
-          ? "changed"
-          : elsewhereChanged
-            ? "changed_elsewhere"
-            : receipt.after.version
-              ? "not_changed"
-              : "unknown";
         const settled =
           receipt.ok && (started || options.installOnly)
-            ? settledProblem(program, runtime, receipt.after, started, version, script)
+            ? settledProblem(program, runtime, receipt.after, started, version, installer)
             : null;
         if (settled) {
           receipt.ok = false;
           receipt.problem = settled;
         }
+        // A program that only now answers may be the one that was there. A package's
+        // build folder tells; for any other program, only an operation that succeeded.
+        const replaced = (was: SelectedHarnessProgram, now: SelectedHarnessProgram) =>
+          programReplaced(was, now, acted && (installer?.renewed?.(now) ?? receipt.ok));
+        const selectedChanged = replaced(receipt.before, receipt.after);
+        const elsewhereChanged = !!otherBefore && replaced(otherBefore, otherAfter);
+        receipt.outcome = selectedChanged
+          ? "changed"
+          : elsewhereChanged
+            ? "changed_elsewhere"
+            : receipt.after.version && (receipt.before.version || !acted)
+              ? "not_changed"
+              : "unknown";
+        // Declared effects reach past the selection, and a finished installer has had them.
+        const affected = started && receipt.ok && effectsAccepted;
         receipt.mutation =
-          selectedChanged || elsewhereChanged || cleaned
+          acted && (selectedChanged || elsewhereChanged || cleaned || affected)
             ? "applied"
             : started && !receipt.ok
               ? "unknown"

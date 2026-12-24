@@ -6,8 +6,8 @@ import { print, printJson, printUsageError } from "./cli-io.js";
 import { runHarnessUpdate, type MaintenanceOptions } from "./harness-maintenance.js";
 
 /** A controlling terminal or an explicitly authorized --yes owns consent. */
-export function confirmOnTty(question: string): boolean {
-  process.stdout.write(question);
+export function confirmOnTty(question: string, screen: NodeJS.WriteStream): boolean {
+  screen.write(question);
   const buffer = Buffer.alloc(1024);
   try {
     return /^y(es)?$/i.test(
@@ -70,7 +70,7 @@ export async function harnessMutationCommand(
   if (!harness || args._.length !== 3)
     return printUsageError(
       json,
-      "usage: claudexor harness install|update <id> [--vendor-version <exact>] [--yes]",
+      "usage: claudexor harness install|update <id> [--vendor-version <exact>] [--dry-run] [--yes [--accept-installer-effects]]",
     );
   const requested = flagStr(args, "vendor-version");
   if (
@@ -83,13 +83,17 @@ export async function harnessMutationCommand(
     );
   const dryRun = flagBool(args, "dry-run");
   const confirm = !dryRun && !flagBool(args, "yes");
-  if (confirm && (json || !process.stdin.isTTY))
+  // Where a person reads what they answer; stdout may lead to a file or a pipe.
+  const screen = process.stdout.isTTY ? process.stdout : process.stderr;
+  if (confirm && (json || !process.stdin.isTTY || !screen.isTTY))
     return printUsageError(
       json,
       "Pass --yes to authorize this vendor operation, or run on a terminal.",
     );
   const acknowledgments =
     process.env.CLAUDEXOR_MAINTENANCE_PROTOCOL === "1" ? evidenceAcknowledgments() : null;
+  // Declared installer effects that the consent question below shows and covers.
+  const shown: string[] = [];
   let cancelled = false;
   const cancel = () => {
     cancelled = true;
@@ -100,11 +104,16 @@ export async function harnessMutationCommand(
     const receipt = await runHarnessUpdate(harness, requested, {
       ...options,
       dryRun,
+      acceptInstallerEffects: (effects) => {
+        if (confirm) shown.push(effects);
+        return confirm || flagBool(args, "accept-installer-effects");
+      },
       beforeMutation: async (evidence) => {
         if (cancelled) throw new Error("Maintenance cancelled before mutation");
         if (confirm) {
-          printJson(evidence);
-          if (!confirmOnTty(`Run this vendor operation for ${harness}? [y/N] `))
+          for (const text of [JSON.stringify(evidence, null, 2), ...shown])
+            screen.write(`${text}\n`);
+          if (!confirmOnTty(`Run this vendor operation for ${harness}? [y/N] `, screen))
             throw new Error("Vendor operation declined before mutation");
         }
         await options.beforeMutation?.(evidence);
@@ -119,7 +128,9 @@ export async function harnessMutationCommand(
           `${command.binary} ${command.args.join(" ")}${command.script ? ` (script ${command.script.url}, ${command.script.size} bytes, sha256 ${command.script.sha256})` : ""}`,
         );
       for (const line of receipt.progress) print(line);
-      for (const line of receipt.limitations) print(line);
+      // Effects a person has just read here are not repeated; a redirected receipt keeps them.
+      const read = screen === process.stdout ? shown : [];
+      for (const line of receipt.limitations) if (!read.includes(line)) print(line);
       print(
         receipt.problem?.message ??
           `${harness}: ${receipt.outcome} (${receipt.before?.version ?? "missing"} → ${receipt.after?.version ?? "unknown"})`,

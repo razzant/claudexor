@@ -286,6 +286,9 @@
                     "displaced"
                   ],
                   "additionalProperties": false
+                },
+                "installerEffects": {
+                  "type": "string"
                 }
               },
               "required": [
