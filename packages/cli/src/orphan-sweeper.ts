@@ -18,10 +18,10 @@
  * leads to may be another store's, so it stays.
  *
  * LIVE-OWNER GUARD: envelopes carry owner.json (pid + kernel start time);
- * a live owner's envelopes survive the sweep. When start-time recycling
- * proof is unavailable on either side (ps-less/sandboxed env, legacy
- * marker), a live pid keeps the envelope only while its working dirs are
- * FRESH (24h window over the newest of base/tree/home/owner.json mtimes) —
+ * a live owner's envelopes survive the sweep. When the start times do not
+ * match or one is unavailable (ps-less/sandboxed env, legacy marker), a live
+ * pid keeps the envelope only while its working dirs are FRESH (24h window over
+ * the newest of base/tree/home/owner.json mtimes) and its record is of this boot —
  * a declared tradeoff: brief proof-less windows never kill in-flight work,
  * while a recycled pid cannot pin a seeded-credential home forever.
  *
@@ -32,7 +32,7 @@
  */
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import nodePath, { join } from "node:path";
 import { mapBounded } from "@claudexor/core";
 import {
@@ -236,7 +236,7 @@ async function sweepEnvelope(
 }
 
 /** How long an envelope may be KEPT on live-pid evidence alone when
- * start-time recycling proof is unavailable on either side. Bounds scoped
+ * the start times do not match or one is unavailable. Bounds scoped
  * auth/scratch retention: a recycled pid cannot pin a route-scoped home forever. */
 const OWNERLESS_PROOF_KEEP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -268,6 +268,9 @@ function envelopeOwner(envelopeBase: string): number | null {
     const recorded = typeof raw.started === "string" ? raw.started : null;
     const live = processStartTime(raw.pid);
     if (recorded !== null && live === recorded) return raw.pid;
+    // Pids start over with the machine: no process outlives the boot its record predates.
+    const bootedAt = Date.now() - os.uptime() * 1000;
+    if (safeMtime(join(envelopeBase, "owner.json")) < bootedAt) return null;
     // Not proven the same process: bounded keep on freshness. Freshness is
     // the NEWEST mtime across the envelope base, owner.json, and a BOUNDED
     // recursive walk of the working dirs — editing an EXISTING file bumps

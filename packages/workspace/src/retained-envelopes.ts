@@ -15,6 +15,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
@@ -273,12 +274,12 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
     );
     return "kept";
   }
-  if (!existsSync(custody.holder_run_dir)) return null;
+  if (!present(custody.holder_run_dir)) return null;
   if (!holderHasSession(custody.holder_run_dir)) {
     const changed = await envelopeTreeChanged(custody.envelope);
     // A clone borrows its objects from the project: with that disk away Git cannot
     // answer, and a tree nobody could compare may hold the run's only edits.
-    if (changed === null && existsSync(custody.envelope.worktree_path))
+    if (changed === null && present(custody.envelope.worktree_path))
       throw new Error("Git cannot compare its tree with its base");
     if (changed !== true) return null;
   }
@@ -288,6 +289,17 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
     "host_restart",
   );
   return "retained";
+}
+
+/** There, or absent for certain; a path that cannot be looked at throws. */
+function present(path: string): boolean {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    if (absentPath(error)) return false;
+    throw error;
+  }
 }
 
 function holderHasSession(runDir: string): boolean {

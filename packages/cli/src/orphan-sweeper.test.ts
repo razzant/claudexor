@@ -15,7 +15,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import {
   envelopeBaseOf,
@@ -97,6 +97,8 @@ describe("crash-GC live-owner guard", () => {
   it("without start-time proof: a live pid keeps only a FRESH envelope; a stale one is swept (bounded credential retention)", async () => {
     const root = initRepo();
     try {
+      // Up for a week, whatever machine runs this.
+      vi.spyOn(os, "uptime").mockReturnValue(7 * 24 * 60 * 60);
       // Live pid, NO recorded start time (legacy/ps-less marker), fresh dir -> kept.
       const fresh = envelope(root, "task-fresh", "a01", { pid: process.pid, started: null });
       // Same marker shape but the envelope is OLD -> swept (a recycled pid
@@ -111,6 +113,13 @@ describe("crash-GC live-owner guard", () => {
         pid: process.pid,
         started: "четверг, 24 декабря 2026 г. 23:47:47",
       });
+      // Written before this boot: its creator is gone, whoever holds the pid now.
+      const rebooted = envelope(root, "task-rebooted", "a01", {
+        pid: process.pid,
+        started: "Thu Jan  1 00:00:00 1970",
+      });
+      const beforeBoot = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      utimesSync(join(rebooted, "owner.json"), beforeBoot, beforeBoot);
       const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
       // Freshness = newest mtime across base + working dirs; age them ALL.
       for (const base of [stale, recycled])
@@ -140,8 +149,10 @@ describe("crash-GC live-owner guard", () => {
       expect(existsSync(foreign)).toBe(true);
       expect(existsSync(stale)).toBe(false);
       expect(existsSync(recycled)).toBe(false);
+      expect(existsSync(rebooted)).toBe(false);
       expect(existsSync(nested)).toBe(true);
     } finally {
+      vi.restoreAllMocks();
       rmSync(root, { recursive: true, force: true });
     }
   });

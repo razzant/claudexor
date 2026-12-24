@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -245,4 +247,20 @@ describe("crash GC honors continuation custody", () => {
     );
     expect(retainedEnvelopeOfRun(runDir, "run-task-away")?.envelope.id).toBe(env.id);
   });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "keeps an interrupted run's edits while its run folder cannot be looked at",
+    async () => {
+      const repo = initRepo();
+      const runs = temp("runs");
+      const runDir = join(runs, "run-task-shut");
+      mkdirSync(runDir);
+      const env = await editedEnvelope(repo, runDir, "task-shut");
+      ownerDied(envelopeBaseOf(env));
+      chmodSync(runs, 0o000);
+      const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(runs, 0o700));
+      expect(actions.join("\n")).toMatch(/kept envelope task-shut\/a01 .*: EACCES/);
+      expect(readFileSync(join(env.worktree_path, "a.txt"), "utf8")).toBe("edited\n");
+    },
+  );
 });

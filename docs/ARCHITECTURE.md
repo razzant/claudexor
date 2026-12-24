@@ -7259,11 +7259,11 @@ mid-flight. A dead in-place envelope is reconstructed with that exact identity,
 allowing marker-bound Browser cleanup without treating the live project as an
 isolated worktree. One bounded exception: when the start times do not match
 (a recycled pid, but also a creator whose shell has another language or time zone)
-or one is unavailable (`ps`-less or sandboxed
-environment, legacy marker), a live pid keeps the envelope only while its working dirs are fresh
+or one is unavailable (`ps`-less or sandboxed environment, legacy marker), a live
+pid keeps the envelope only while its working dirs are fresh
 (24h window over the newest mtime of the envelope base, owner marker, and
-a bounded recursive walk of tree/home) — a recycled pid must not pin a
-seeded-credential home forever. A second daemon refuses to start while a live daemon
+a bounded recursive walk of tree/home), and not at all when the record predates
+this boot — a recycled pid must not pin a seeded-credential home forever. A second daemon refuses to start while a live daemon
 holds the socket — checked BEFORE crash GC so a racing start can never reap
 the live daemon's children. `claudexor daemon rotate-token` rotates the local
 auth token (refused while the daemon is live; takes effect on next start),
