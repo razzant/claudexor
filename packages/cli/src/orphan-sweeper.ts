@@ -1,19 +1,20 @@
 /**
- * Crash GC: a daemon crash leaves three kinds of debris behind —
- * workspace envelopes (worktree + scoped home WITH SEEDED CREDENTIALS),
- * per-attempt `claudexor/<task>/<attempt>` branches, and `claudexor-ro-*`
- * read-only tmp homes. The sweep runs at daemon startup BEFORE any new work
- * is accepted, when nothing can own an envelope (running jobs were flipped
- * to interrupted, queued jobs have not materialized task ids), so every
- * found envelope under a daemon-known project root is an orphan.
+ * Crash GC: a daemon crash leaves two kinds of debris behind — workspace
+ * envelopes (private clone + scoped home WITH SEEDED CREDENTIALS) and
+ * `claudexor-ro-*` read-only tmp homes. The sweep runs at daemon startup BEFORE
+ * any new work is accepted, when none of this daemon's jobs can own an envelope
+ * (running jobs were flipped to interrupted, queued jobs have not materialized
+ * task ids); one of another process is recognized by its live owner.
  *
- * Reach is honest: only roots recorded in the command journal (plus their thread
- * trees) and the one-shot namespace are sweepable — a project never run through
- * this daemon is not. Each envelope is disposed against the execution root its
+ * It walks Claudexor's own runtime namespaces and the one-shot store, never the
+ * projects: startup waits for it, and a used install remembers thousands of
+ * projects with nothing left in them. It starts no Git in a project and deletes no
+ * ref there: attempts and verifications have private clones, so neither leaves a
+ * branch in the user's repository. Each envelope is disposed against the execution root its
  * owner record names (#503); a legacy record belongs to its namespace's own root,
  * and an envelope with neither is kept: cleanup never moves to another tree. Below
  * the config root, which may itself be a link, the sweep follows none: what a link
- * leads to may be another store's, so it stays, with the branches it hides the owner of.
+ * leads to may be another store's, so it stays.
  *
  * LIVE-OWNER GUARD: envelopes carry owner.json (pid + kernel start time);
  * a live owner's envelopes survive the sweep. When start-time recycling
@@ -29,87 +30,111 @@
  * kept the same way (`host_restart`), so the interrupted run can be continued.
  */
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { mapBounded } from "@claudexor/core";
 import {
   WorkspaceManager,
   envelopePreparationVerdict,
-  git,
   processStartTime,
   readEnvelopeCustody,
   readEnvelopeRecoveryRecord,
   recoverOrphanCustody,
   type PreparationQuietRead,
 } from "@claudexor/workspace";
-import { oneShotRuntimeDir, ownedProjectRuntimeDir, projectRuntimeDir } from "@claudexor/util";
+import {
+  oneShotRuntimeDir,
+  ownedRuntimeNamespaceDir,
+  projectRuntimeDir,
+  userConfigDir,
+} from "@claudexor/util";
 
 const RO_HOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 interface SweepInput {
-  /** Project roots this daemon has run against, read from the ALREADY
-   * PREPARED global command projection (the stage-2 replay) — never a second
-   * `DurableJournal.prepare()` over the same file. */
+  /** Roots the command history recorded. Read only when a record that names no
+   * execution root is found: its namespace's own root is then looked up here. */
   knownProjectRoots: () => readonly string[];
-  /** Caller-owned execution roots recorded by delegated commands. Only
-   * Claudexor's envelope scratch under their runtime namespace is swept; the
-   * caller's tree and Git refs are never Claudexor's to collect. */
+  /** Caller-owned execution roots recorded by delegated commands (same lookup). */
   knownExecutionRoots?: () => readonly string[];
   /** The release criterion of an unfinished preparation (with the scope index). */
   quiet?: PreparationQuietRead;
 }
 
+/** Concurrent directory reads while looking for namespaces that hold envelopes. */
+const NAMESPACE_READS = 32;
+
 export async function sweepOrphanWorkspaces(input: SweepInput): Promise<string[]> {
   const actions: string[] = [];
-  const roots = knownProjectRoots(input.knownProjectRoots);
-
-  for (const root of roots) {
-    const project = projectRuntimeDir(root);
-    for (const tree of [root, ...threadTreesUnder(root, actions)]) {
-      const swept = await sweepTreeNamespace(tree, actions, input.quiet);
-      // A current envelope of an isolated thread lives in its project's namespace. One
-      // that cannot be walked hides which branches are owned, so they all stay.
-      if (swept && !runtimeLink(root, "workspaces"))
-        actions.push(...(await sweepAttemptBranches(tree, [projectRuntimeDir(tree), project])));
-    }
-  }
-  const executionRoots = knownProjectRoots(input.knownExecutionRoots ?? (() => []));
-  for (const root of executionRoots.filter((candidate) => !roots.includes(candidate))) {
-    await sweepTreeNamespace(root, actions, input.quiet);
-  }
+  const rootOf = recordedRootLookup(input);
+  for (const runtime of await occupiedNamespaces(actions))
+    actions.push(...(await sweepEnvelopeNamespace(runtime, () => rootOf(runtime), input.quiet)));
   // Explicitly ephemeral runs keep their envelopes in the one-shot namespace (#503).
   // Like retention, this never follows a linked store: it may hold another one's envelopes.
   const oneShot = oneShotRuntimeDir();
   const linked = [oneShot, join(oneShot, "workspaces")].find(presentButNotPlainDirectory);
   if (linked) actions.push(`kept namespace ${linked}: not a plain directory`);
-  else actions.push(...(await sweepEnvelopeNamespace(oneShot, null, input.quiet)));
+  else actions.push(...(await sweepEnvelopeNamespace(oneShot, () => null, input.quiet)));
   actions.push(...sweepReadOnlyHomes());
   return actions;
 }
 
-/** The refusal to walk these segments of a tree's namespace: a link below the config root.
+/**
+ * The runtime namespaces that hold envelopes, found in Claudexor's own store. The
+ * store lists every one, whoever registered its root; the command history lists
+ * every project ever used, nearly all of them with nothing left to sweep, and
+ * admission waits for this pass.
+ */
+async function occupiedNamespaces(actions: string[]): Promise<string[]> {
+  const projects = join(userConfigDir(), "projects");
+  if (presentButNotPlainDirectory(projects)) {
+    actions.push(`kept namespace ${projects}: not a plain directory`);
+    return [];
+  }
+  const names = await readdir(projects).catch(() => [] as string[]);
+  const occupied = await mapBounded(names, NAMESPACE_READS, async (name) => {
+    const entries = await readdir(join(projects, name, "workspaces")).catch(() => []);
+    return entries.length > 0 ? join(projects, name) : null;
+  });
+  return occupied.filter((runtime): runtime is string => {
+    if (runtime === null) return false;
+    const link = namespaceLink(runtime, "workspaces");
+    if (link) actions.push(`kept namespace ${runtime}: ${link}`);
+    return !link;
+  });
+}
+
+/** The refusal to walk these segments of a namespace: a link below the config root.
  * Only a check: every path stays as recorded, so a linked config root keeps its spelling. */
-function runtimeLink(tree: string, ...segments: string[]): string | null {
+function namespaceLink(runtime: string, ...segments: string[]): string | null {
   try {
-    ownedProjectRuntimeDir(tree, ...segments);
+    ownedRuntimeNamespaceDir(runtime, ...segments);
     return null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
 }
 
-async function sweepTreeNamespace(
-  tree: string,
-  actions: string[],
-  quiet?: PreparationQuietRead,
-): Promise<boolean> {
-  const runtime = projectRuntimeDir(tree);
-  const link = runtimeLink(tree, "workspaces");
-  if (link) {
-    actions.push(`kept namespace ${runtime}: ${link}`);
-    return false;
-  }
-  actions.push(...(await sweepEnvelopeNamespace(runtime, tree, quiet)));
-  return true;
+/** The link an execution root inside the store (a thread tree) is reached through. */
+function linkedStoreRoot(root: string): string | null {
+  const [namespace, ...segments] = relative(join(userConfigDir(), "projects"), root).split(sep);
+  if (!namespace || namespace === ".." || isAbsolute(namespace)) return null;
+  return namespaceLink(join(userConfigDir(), "projects", namespace), ...segments);
+}
+
+/** Namespace to root through the recorded roots; the history is read at most once. */
+function recordedRootLookup(input: SweepInput): (runtime: string) => string | null {
+  let byRuntime: Map<string, string> | null = null;
+  return (runtime) => {
+    byRuntime ??= new Map(
+      [
+        ...knownProjectRoots(input.knownExecutionRoots ?? (() => [])),
+        ...knownProjectRoots(input.knownProjectRoots),
+      ].map((root) => [projectRuntimeDir(root), root]),
+    );
+    return byRuntime.get(runtime) ?? null;
+  };
 }
 
 function presentButNotPlainDirectory(path: string): boolean {
@@ -137,32 +162,11 @@ function knownProjectRoots(read: () => readonly string[]): string[] {
   }
 }
 
-/** Isolated-thread worktrees live in the external per-project runtime namespace. */
-function threadTreesUnder(root: string, actions: string[]): string[] {
-  const threadsDir = join(projectRuntimeDir(root), "threads");
-  if (!existsSync(threadsDir)) return [];
-  const link = runtimeLink(root, "threads");
-  if (link) {
-    actions.push(`kept thread trees of ${root}: ${link}`);
-    return [];
-  }
-  try {
-    return readdirSync(threadsDir).flatMap((tid) => {
-      const treeLink = runtimeLink(root, "threads", tid, "tree");
-      if (treeLink) actions.push(`kept thread tree ${tid} of ${root}: ${treeLink}`);
-      const tree = join(threadsDir, tid, "tree");
-      return !treeLink && existsSync(tree) ? [tree] : [];
-    });
-  } catch {
-    return [];
-  }
-}
-
-/** Envelopes of one engine runtime namespace; `legacyRoot` is the tree a record
+/** Envelopes of one engine runtime namespace; `legacyRoot` finds the tree a record
  * without `execution_root` was created for (null: none can be assumed). */
 async function sweepEnvelopeNamespace(
   runtimeRoot: string,
-  legacyRoot: string | null,
+  legacyRoot: () => string | null,
   quiet?: PreparationQuietRead,
 ): Promise<string[]> {
   const actions: string[] = [];
@@ -184,7 +188,7 @@ async function sweepEnvelopeNamespace(
         continue;
       }
       const execRoot =
-        readEnvelopeRecoveryRecord(join(taskDir, attemptId))?.executionRoot ?? legacyRoot;
+        readEnvelopeRecoveryRecord(join(taskDir, attemptId))?.executionRoot ?? legacyRoot();
       const where = execRoot ?? runtimeRoot;
       // LIVE-OWNER GUARD: an envelope created by a still-running process
       // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
@@ -195,6 +199,16 @@ async function sweepEnvelopeNamespace(
       if (owner) {
         actions.push(
           `kept envelope ${taskId}/${attemptId} under ${where}: live owner pid ${owner}`,
+        );
+        continue;
+      }
+      // A tree behind a link may be another store's, and one that is gone cannot be
+      // disposed against: neither is read, recovered or removed.
+      const unreachable =
+        execRoot && (linkedStoreRoot(execRoot) ?? (existsSync(execRoot) ? null : "it is gone"));
+      if (unreachable) {
+        actions.push(
+          `kept envelope ${taskId}/${attemptId} under ${where}: execution root: ${unreachable}`,
         );
         continue;
       }
@@ -288,58 +302,6 @@ function envelopeOwner(envelopeBase: string): number | null {
   } catch {
     return null;
   }
-}
-
-/**
- * Per-attempt branches whose envelope is gone are debris (disposeOrphan
- * removes its own branch; this catches branches whose envelope dir was
- * deleted out-of-band). Persistent thread branches are lifecycle-owned and
- * are removed only by explicit purge, never by this generic debris sweep.
- */
-async function sweepAttemptBranches(execRoot: string, namespaces: string[]): Promise<string[]> {
-  const actions: string[] = [];
-  const branches = await git(execRoot, [
-    "branch",
-    "--list",
-    "claudexor/*",
-    "--format=%(refname:short)",
-  ]);
-  if (branches.code !== 0) return actions;
-  for (const branch of branches.stdout
-    .split("\n")
-    .map((b) => b.trim())
-    .filter(Boolean)) {
-    const rest = branch.slice("claudexor/".length);
-    if (rest.startsWith("verify-")) {
-      // FinalVerifier branches leak only when a crash hit mid-verify (the
-      // verifier deletes them in its finally). git refuses to delete a branch
-      // a live verify worktree still has checked out, so this is safe.
-      const del = await git(execRoot, ["branch", "-D", branch]);
-      if (del.code === 0) actions.push(`deleted leaked verify branch ${branch} under ${execRoot}`);
-      continue;
-    }
-    if (rest.startsWith("thread-")) {
-      continue;
-    }
-    const [taskId, attemptId] = rest.split("/");
-    if (!taskId || !attemptId) continue;
-    // A kept link can be dangling: it hides ownership, it does not prove absence.
-    if (
-      namespaces.some((runtime) => {
-        const task = join(runtime, "workspaces", taskId);
-        const attempt = join(task, attemptId);
-        return (
-          presentButNotPlainDirectory(task) ||
-          presentButNotPlainDirectory(attempt) ||
-          existsSync(attempt)
-        );
-      })
-    )
-      continue;
-    const del = await git(execRoot, ["branch", "-D", branch]);
-    if (del.code === 0) actions.push(`deleted orphan attempt branch ${branch} under ${execRoot}`);
-  }
-  return actions;
 }
 
 /** Read-only scoped homes and verify worktree dirs leak on crash; ro homes can hold injected API-route material. */

@@ -7249,8 +7249,7 @@ nothing may act on it: its warden is done and no record naming it as Delegate
 parent is held or has a warden that may act. Startup reconciles in two passes:
 the terminal state of every earlier generation's retained record, then the
 removal of what nothing needs. The sweep covers orphaned envelopes (with their
-seeded-credential homes), dead per-attempt `claudexor/<task>/<attempt>`
-branches, leaked `claudexor/verify-*` branches, and stale
+seeded-credential homes) in Claudexor's own runtime namespaces and stale
 `claudexor-ro-*`/`claudexor-verify-*` tmp dirs. Envelopes whose creating
 process is STILL ALIVE survive the sweep: `WorkspaceManager.create()` records
 an owner marker (pid + kernel start time — recycling-proof, plus the envelope id
@@ -11438,18 +11437,22 @@ code touching one of these areas must honor it or change it explicitly here.
   keeps the tolerant legacy degradation to free-text/single-choice questions;
   output with no parseable block is an `unverified` readiness. No shape fails
   the plan run.
-- Startup crash GC sweeps orphaned envelopes only under project roots recorded
-  in the command store and retained root metadata; envelopes created by CLI/MCP/ACP runs
-  in roots the daemon never saw are reclaimed only by their own process. For a
-  caller-owned `execution.workspaceRoot` recorded by a delegated command (global
-  or project partition), it disposes only Claudexor's envelope scratch under that
-  root's runtime namespace; it never deletes the caller's tree or its Git refs. The
-  sweep follows no link below the config root, which may itself be a link: like the
-  lane, worktree and retention owners, it discloses and keeps a project namespace,
-  its `workspaces` or `threads`, a thread worktree, the one-shot store or a task or
-  attempt entry that is a link, before anything reads, recovers or disposes through
-  it, because that link may reach another store. A namespace kept this way keeps its
-  project's attempt branches too, since it hides which of them are owned. Moving this
+- Startup crash GC finds orphaned envelopes in Claudexor's own runtime namespaces
+  (`projects/*/workspaces` and the one-shot store), whoever registered the project:
+  the daemon, or a CLI, MCP or ACP run whose process is gone. Admission waits for
+  it, so it does not visit the projects a command history remembers, starts no Git
+  in them and deletes no ref there: attempts and final verification use private
+  clones, which leave no branch in the user's repository. An envelope is disposed
+  against the execution root its owner record names, and is kept when that root is
+  gone. For a record written before records named one, the command store's recorded
+  roots are looked up; without a match it is kept. For a caller-owned
+  `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
+  envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
+  follows no link below the config root, which may itself be a link: like the
+  lane, worktree and retention owners, it discloses and keeps a namespace or its
+  `workspaces`, an envelope of a thread worktree reached through one, the one-shot
+  store or a task or attempt entry that is a link, before anything reads, recovers
+  or disposes through it, because that link may reach another store. Moving this
   tree means moving the whole root with `CLAUDEXOR_CONFIG_DIR`.
 - Web use is optional under `auto`, `cached`, and `live`; no
   did-this-task-NEED-web resolver or mandatory evidence gate is inferred from

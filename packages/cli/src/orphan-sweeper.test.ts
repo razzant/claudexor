@@ -470,47 +470,41 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       const oneShot = orphanAt(join(oneShotRuntimeDir(), "workspaces"), "task-one", tree);
       const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
       expect(existsSync(target)).toBe(true);
-      expect(actions.join("\n")).toContain(LINK_REFUSED);
+      expect(actions).toContain(
+        `kept namespace ${join(config, "projects")}: not a plain directory`,
+      );
       expect(existsSync(oneShot)).toBe(false);
     }));
 
-  it.each(["workspaces", "workspaces/task-held", "workspaces/task-held/a01"])(
-    "leaves a project's branches alone when a dangling %s link hides ownership",
+  // Attempts and verifications run in private clones, so whatever carries such a name
+  // in a user's repository is not this sweep's to delete, and it starts no Git there.
+  it("touches no branch in a project's repository", () =>
+    inStores(async ({ tree }) => {
+      for (const branch of ["claudexor/task-gone/a01", "claudexor/verify-gone"])
+        execFileSync("git", ["-C", tree, "branch", branch]);
+      const before = attemptBranches(tree);
+      const orphan = orphanAt(join(projectRuntimeDir(tree), "workspaces"), "task-other", tree);
+      await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+      expect(existsSync(orphan)).toBe(false);
+      expect(attemptBranches(tree)).toBe(before);
+    }));
+
+  it.each(["threads", "threads/th-linked", "threads/th-linked/tree"])(
+    "keeps the envelope of a thread tree reached through a linked %s",
     (linked) =>
       inStores(async ({ other, tree }) => {
-        execFileSync("git", ["-C", tree, "branch", "claudexor/task-held/a01"]);
-        // The linked disk is away: every envelope behind it merely looks absent.
-        const namespace = projectRuntimeDir(tree);
-        const link = join(namespace, linked);
+        const foreign = join(other, "threads", "th-linked", "tree");
+        mkdirSync(dirname(foreign), { recursive: true });
+        renameSync(initRepo(), foreign);
+        const link = join(projectRuntimeDir(tree), linked);
         mkdirSync(dirname(link), { recursive: true });
-        symlinkSync(join(other, "unmounted"), link);
-        await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
-        expect(attemptBranches(tree)).toContain("claudexor/task-held/a01");
+        symlinkSync(join(other, linked), link);
+        const worktree = join(projectRuntimeDir(tree), "threads", "th-linked", "tree");
+        const held = orphanAt(join(projectRuntimeDir(worktree), "workspaces"), "task-l", worktree);
+        const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
+        expect(existsSync(held)).toBe(true);
+        expect(actions.join("\n")).toContain(LINK_REFUSED);
       }),
-  );
-
-  it.each([
-    ["the threads directory", "threads"],
-    ["a thread's directory", "threads/th-linked"],
-    ["a thread's worktree", "threads/th-linked/tree"],
-  ])("deletes no branch in another repository through %s", (_kind, linked) =>
-    inStores(async ({ other, tree }) => {
-      // A repository the link reaches, with what would read here as attempt debris.
-      const foreign = join(other, "threads", "th-linked", "tree");
-      mkdirSync(dirname(foreign), { recursive: true });
-      renameSync(initRepo(), foreign);
-      execFileSync("git", ["-C", foreign, "branch", "claudexor/task-foreign/a01"]);
-      execFileSync("git", ["-C", foreign, "branch", "claudexor/verify-foreign"]);
-      const link = join(projectRuntimeDir(tree), linked);
-      mkdirSync(dirname(link), { recursive: true });
-      symlinkSync(join(other, linked), link);
-
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
-
-      expect(attemptBranches(foreign)).toContain("claudexor/task-foreign/a01");
-      expect(attemptBranches(foreign)).toContain("claudexor/verify-foreign");
-      expect(actions.join("\n")).toContain(LINK_REFUSED);
-    }),
   );
 
   it("still sweeps a plain thread tree and its namespace beside the fence", () =>
@@ -518,11 +512,9 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       const worktree = join(projectRuntimeDir(tree), "threads", "th-plain", "tree");
       mkdirSync(dirname(worktree), { recursive: true });
       renameSync(initRepo(), worktree);
-      execFileSync("git", ["-C", worktree, "branch", "claudexor/task-gone/a01"]);
       const orphan = orphanAt(join(projectRuntimeDir(worktree), "workspaces"), "task-t", worktree);
       await sweepOrphanWorkspaces({ knownProjectRoots: () => [tree] });
       expect(existsSync(orphan)).toBe(false);
-      expect(attemptBranches(worktree)).not.toContain("claudexor/task-gone/a01");
     }));
 
   it("still sweeps under a config root that is itself a link, at the path recorded there", () =>
@@ -537,10 +529,8 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       });
       const base = envelopeBaseOf(env);
       expect(base.startsWith(relocated)).toBe(true);
-      // The private clone has no branch in the project. Leave a real, older attempt ref there.
-      const branch = "claudexor/task-relocated/a01";
-      execFileSync("git", ["-C", tree, "branch", branch]);
-      expect(attemptBranches(tree)).toContain(branch);
+      // The private clone has no branch in the project.
+      expect(attemptBranches(tree)).toBe("");
       const owner = JSON.parse(readFileSync(join(base, "owner.json"), "utf8")) as object;
       writeFileSync(
         join(base, "owner.json"),
@@ -551,7 +541,6 @@ describe("crash-GC follows no link below the config root (#503)", () => {
 
       expect(actions).toContain(`disposed orphan envelope task-relocated/a01 under ${tree}`);
       expect(existsSync(base)).toBe(false);
-      expect(attemptBranches(tree)).not.toContain(branch);
       expect(actions.join("\n")).not.toContain(LINK_REFUSED);
     }));
 
@@ -596,7 +585,34 @@ describe("crash-GC of a thread's unregistered namespace (#503)", () => {
       rmSync(root, { recursive: true, force: true });
       const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
       expect(existsSync(stranded)).toBe(true);
-      expect(actions.filter((action) => action.includes("task-stranded"))).toEqual([]);
+      expect(actions.join("\n")).toMatch(/kept envelope task-stranded\/a01 .*: no execution root/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(projectRuntimeDir(root), { recursive: true, force: true });
+    }
+  });
+});
+
+describe("what the startup sweep reads", () => {
+  it("finds an orphan no recorded root leads to, and never reads the command history for it", async () => {
+    const root = realpathSync(initRepo());
+    const history = vi.fn(() => [] as string[]);
+    try {
+      const base = envelope(root, "task-unlisted", "a01");
+      writeFileSync(
+        join(base, "owner.json"),
+        JSON.stringify({
+          pid: 999_999_990,
+          started: "Thu Jan  1 00:00:00 1970",
+          envelope_id: "env-unlisted",
+          workspace_mode: "in_place",
+          execution_root: root,
+        }) + "\n",
+      );
+      await sweepOrphanWorkspaces({ knownProjectRoots: history, knownExecutionRoots: history });
+      expect(existsSync(base)).toBe(false);
+      // Admission waits for this pass: the history of a used install is long.
+      expect(history).not.toHaveBeenCalled();
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(projectRuntimeDir(root), { recursive: true, force: true });

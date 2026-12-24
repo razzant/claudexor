@@ -64,7 +64,7 @@ function lifecycleDiagnostic(
  * envelopes/branches/tmp-homes and model-call prompt files nothing owns anymore. */
 export async function runStartupCrashGc(
   deps: Pick<LifecycleDeps, "daemonDir" | "diagnostics" | "logPath"> & {
-    /** Scope roots of the stage-2 prepared global command projection. */
+    /** Recorded scope roots, read only for an envelope whose record names no root. */
     knownProjectRoots: () => readonly string[];
     knownExecutionRoots?: () => readonly string[];
     /** The run-scope index: unresolved scopes of dead daemon generations are

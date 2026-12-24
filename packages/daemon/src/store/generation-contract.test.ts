@@ -19,6 +19,7 @@ import { Obligations } from "./obligations.js";
 import { createPartition, currentGeneration } from "./partitions.js";
 import { SqlProjectRouter } from "./project-router.js";
 import { SqlProjectStore } from "./projects.js";
+import { queryPlan } from "./retention.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -263,7 +264,14 @@ describe("served partition generations", () => {
         )
         .run(pid, turn.id, Buffer.from(JSON.stringify({ error: "later refusal" }))),
     );
+    const prepare = vi.spyOn(store, "prepare");
     expect(router.recoverRunlessTurns()).toBe(1);
+    const read = prepare.mock.calls.map(([sql]) => sql).find((sql) => sql.includes("FROM turn t"));
+    prepare.mockRestore();
+    // Every model command has a null run_id: starting there reads all of them on each start.
+    const plan = queryPlan(store, read!).join("\n");
+    expect(plan).toContain("SEARCH c USING INDEX command_turn (turn_id=?)");
+    expect(plan).not.toContain("command_run");
     expect(router.getTurn(turn.id)?.enqueue_error).toMatchObject({
       code: "daemon_restarted_before_start",
       message: "restarted",

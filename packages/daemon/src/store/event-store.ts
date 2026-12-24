@@ -147,7 +147,9 @@ export class SqlEventLedger implements EventLedger {
     if (types.length === 0) return [];
     const rows = this.store
       .prepare(
-        `SELECT seq, time, type, payload, payload_sha FROM event${groupKey === undefined ? "" : " INDEXED BY event_group"}
+        // Named, because the planner prefers the primary key once several types are asked for
+        // in `seq` order, and so reads the partition's whole history for a few rows.
+        `SELECT seq, time, type, payload, payload_sha FROM event INDEXED BY ${groupKey === undefined ? "event_type" : "event_group"}
          WHERE pid = ? AND seq > ? AND type IN (${types.map(() => "?").join(",")})${groupKey === undefined ? "" : " AND group_key = ?"} ORDER BY seq`,
       )
       .all(
