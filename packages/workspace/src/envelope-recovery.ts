@@ -50,15 +50,13 @@ let ownStartTime: string | null | undefined;
  * (command names/titles mutate; the kernel start time never does). The
  * process's own start time is read once and remembered (null too, where `ps`
  * cannot say), so a lane start does not run `ps` on the main thread; every
- * other pid is read fresh. `lstart` follows the locale, and a run started from a
- * shell is compared by a daemon started from an app: both read it in `C`. */
+ * other pid is read fresh. The text follows the reader's locale and time zone. */
 export function processStartTime(pid: number): string | null {
   if (pid === process.pid && ownStartTime !== undefined) return ownStartTime;
   let out: string | null;
   try {
     out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
-      env: { ...process.env, LC_ALL: "C" },
     }).trim();
   } catch {
     out = null;

@@ -101,7 +101,8 @@ describe("crash-GC live-owner guard", () => {
       const fresh = envelope(root, "task-fresh", "a01", { pid: process.pid, started: null });
       // Same marker shape but the envelope is OLD -> swept (a recycled pid
       // must not pin a seeded-credential home forever).
-      const stale = envelope(root, "task-stale", "a01", {
+      const stale = envelope(root, "task-stale", "a01", { pid: process.pid, started: null });
+      const recycled = envelope(root, "task-recycled", "a01", {
         pid: process.pid,
         started: "Thu Jan  1 00:00:00 1970",
       });
@@ -111,17 +112,16 @@ describe("crash-GC live-owner guard", () => {
         started: "четверг, 24 декабря 2026 г. 23:47:47",
       });
       const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
-      const staleBase = join(projectRuntimeDir(root), "workspaces", "task-stale", "a01");
       // Freshness = newest mtime across base + working dirs; age them ALL.
-      for (const path of [
-        join(staleBase, "tree", "work.txt"),
-        join(staleBase, "tree"),
-        join(staleBase, "home"),
-        join(staleBase, "owner.json"),
-        staleBase,
-      ]) {
-        utimesSync(path, old, old);
-      }
+      for (const base of [stale, recycled])
+        for (const path of [
+          join(base, "tree", "work.txt"),
+          join(base, "tree"),
+          join(base, "home"),
+          join(base, "owner.json"),
+          base,
+        ])
+          utimesSync(path, old, old);
       // Inverse case: dirs are OLD but one nested file is fresh — editing an
       // existing file bumps only the file's mtime, and that must count as
       // liveness (the walk looks at files, not just directory entries).
@@ -139,20 +139,10 @@ describe("crash-GC live-owner guard", () => {
       expect(existsSync(fresh)).toBe(true);
       expect(existsSync(foreign)).toBe(true);
       expect(existsSync(stale)).toBe(false);
+      expect(existsSync(recycled)).toBe(false);
       expect(existsSync(nested)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("reads a start time the same way whatever language the shell speaks", () => {
-    const plain = processStartTime(process.ppid);
-    vi.stubEnv("LANG", "ru_RU.UTF-8");
-    vi.stubEnv("LC_ALL", "ru_RU.UTF-8");
-    try {
-      expect(processStartTime(process.ppid)).toBe(plain);
-    } finally {
-      vi.unstubAllEnvs();
     }
   });
 
@@ -626,15 +616,18 @@ describe("crash-GC of what it cannot read", () => {
     }));
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "names a namespace it cannot read",
+    "names a directory it cannot read, at every level",
     () =>
       inStore(async (root) => {
         const held = envelope(root, "task-held", "a01", DEAD);
-        const namespace = projectRuntimeDir(root);
-        chmodSync(namespace, 0o000);
-        const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(namespace, 0o700));
-        expect(actions.join("\n")).toMatch(new RegExp(`kept namespace ${namespace}: EACCES`));
-        expect(existsSync(held)).toBe(true);
+        const task = dirname(held);
+        for (const dir of [projectRuntimeDir(root), dirname(task), task]) {
+          chmodSync(dir, 0o000);
+          const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(dir, 0o700));
+          const line = actions.find((action) => action.includes("EACCES"));
+          expect(line).toContain(dir);
+          expect(existsSync(held)).toBe(true);
+        }
       }),
   );
 

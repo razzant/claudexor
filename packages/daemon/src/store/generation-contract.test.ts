@@ -272,6 +272,7 @@ describe("served partition generations", () => {
         )
         .run(pid, thread.id),
     );
+    interrupt("of-damaged", "damaged");
     const prepare = vi.spyOn(store, "prepare");
     expect(router.recoverRunlessTurns()).toBe(1);
     const read = prepare.mock.calls.map(([sql]) => sql).find((sql) => sql.includes("FROM turn t"));

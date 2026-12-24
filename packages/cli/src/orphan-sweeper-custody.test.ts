@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -49,12 +50,17 @@ function initRepo(): string {
 }
 
 /** The previous daemon process is gone: its owner marker names a dead pid. */
-function ownerDied(base: string): void {
+function ownerDied(base: string, facts: object = {}): void {
   const path = join(base, "owner.json");
   const record = JSON.parse(readFileSync(path, "utf8")) as object;
   writeFileSync(
     path,
-    JSON.stringify({ ...record, pid: 999_999_990, started: "Thu Jan  1 00:00:00 1970" }) + "\n",
+    JSON.stringify({
+      ...record,
+      pid: 999_999_990,
+      started: "Thu Jan  1 00:00:00 1970",
+      ...facts,
+    }) + "\n",
   );
 }
 
@@ -102,7 +108,8 @@ describe("crash GC honors continuation custody", () => {
     writeFileSync(join(env.worktree_path, "authored.txt"), "authored\n");
     retainForInspection(env, { runId: "run-task-inspect", runDir });
     rmSync(join(runDir, "attempts/a01/retained-envelope.json"));
-    ownerDied(envelopeBaseOf(env));
+    // An older engine's record names no root: custody is repaired all the same.
+    ownerDied(envelopeBaseOf(env), { execution_root: undefined });
 
     const actions = await sweepOrphanWorkspaces();
 
@@ -216,5 +223,26 @@ describe("crash GC honors continuation custody", () => {
     });
     expect(retainedEnvelopeOfRun(runDir, "run-task-crash")?.envelope.id).toBe(edited.id);
     expect(existsSync(envelopeBaseOf(untouched))).toBe(false);
+  });
+
+  it("keeps the edits of an interrupted run while the project's disk is away, and retains them once it is back", async () => {
+    const repo = initRepo();
+    const runDir = temp("run");
+    const env = await editedEnvelope(repo, runDir, "task-away");
+    ownerDied(envelopeBaseOf(env));
+    const away = `${repo}-away`;
+    renameSync(repo, away);
+    try {
+      const actions = await sweepOrphanWorkspaces();
+      expect(actions.join("\n")).toMatch(/kept envelope task-away\/a01 .*: Git cannot compare/);
+      expect(existsSync(env.worktree_path)).toBe(true);
+    } finally {
+      renameSync(away, repo);
+    }
+    const actions = await sweepOrphanWorkspaces();
+    expect(actions.some((a) => a.startsWith("retained interrupted envelope task-away/a01"))).toBe(
+      true,
+    );
+    expect(retainedEnvelopeOfRun(runDir, "run-task-away")?.envelope.id).toBe(env.id);
   });
 });

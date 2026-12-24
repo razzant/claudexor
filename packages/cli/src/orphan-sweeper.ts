@@ -152,8 +152,7 @@ async function sweepEnvelopeNamespace(
 ): Promise<string[]> {
   const actions: string[] = [];
   const workspacesDir = join(runtimeRoot, "workspaces");
-  if (!existsSync(workspacesDir)) return actions;
-  for (const taskId of safeReaddir(workspacesDir)) {
+  for (const taskId of listed(workspacesDir, actions)) {
     const taskDir = join(workspacesDir, taskId);
     // Every path below this one is read, recovered or removed, so a link here would
     // carry all of that into whatever it reaches (#503). Checked before anything is.
@@ -161,7 +160,7 @@ async function sweepEnvelopeNamespace(
       actions.push(`kept envelope ${taskId} under ${runtimeRoot}: not a plain directory`);
       continue;
     }
-    for (const attemptId of safeReaddir(taskDir))
+    for (const attemptId of listed(taskDir, actions))
       // One envelope that cannot be read or repaired stays, and stops no other.
       actions.push(
         await sweepEnvelope(runtimeRoot, taskId, attemptId, quiet).catch(
@@ -171,6 +170,16 @@ async function sweepEnvelopeNamespace(
       );
   }
   return actions;
+}
+
+/** The entries of a directory; one that is there and cannot be read is named. */
+function listed(dir: string, actions: string[]): string[] {
+  try {
+    return readdirSync(dir);
+  } catch (error) {
+    if (!absentPath(error)) actions.push(`kept envelopes under ${dir}: ${messageOf(error)}`);
+    return [];
+  }
 }
 
 /** Keep, repair or dispose one envelope; the answer says which and why. */
@@ -238,8 +247,7 @@ const OWNERLESS_PROOF_KEEP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
  * missing/sandboxed, legacy marker), a LIVE pid keeps the envelope only while it
  * is FRESH — in-flight work survives, but a recycled pid cannot retain
  * route-scoped homes indefinitely. Different texts are not proof of recycling:
- * an older engine recorded them in its own shell's language, and the time zone
- * may have changed. A pid alive under another uid (EPERM) counts as alive. */
+ * `ps` prints them in its reader's language and time zone. A pid alive under another uid (EPERM) counts as alive. */
 function envelopeOwner(envelopeBase: string): number | null {
   try {
     const raw = JSON.parse(readFileSync(join(envelopeBase, "owner.json"), "utf8")) as {
