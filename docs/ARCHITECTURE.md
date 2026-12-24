@@ -11440,9 +11440,9 @@ code touching one of these areas must honor it or change it explicitly here.
 - Startup crash GC finds orphaned envelopes in Claudexor's own runtime namespaces
   (`projects/*/workspaces` and the one-shot store), whoever registered the project:
   the daemon, or a CLI, MCP or ACP run whose process is gone. Admission waits for
-  it, so it does not visit the projects a command history remembers, starts no Git
-  in them and deletes no ref there: attempts and final verification use private
-  clones, which leave no branch in the user's repository. An envelope is disposed
+  it, so it does not visit the projects a command history remembers and looks for
+  no refs in them: an attempt uses a private clone, which leaves no branch in the
+  user's repository. An envelope is disposed
   against the execution root its owner record names, and is kept when that root is
   gone. For a record written before records named one, the command store's recorded
   roots are looked up; without a match it is kept. For a caller-owned

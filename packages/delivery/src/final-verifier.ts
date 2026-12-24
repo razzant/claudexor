@@ -7,9 +7,12 @@ import { FinalVerifyRecord, type RunOutcomeFacts } from "@claudexor/schema";
 import { type GateSpec, gatesPassed, runGates } from "@claudexor/review";
 import {
   applyPatchProtected,
+  branchDelete,
   isolatedCloneAdd,
   materializeTree,
   objectStorePath,
+  worktreeAdd,
+  worktreeRemove,
 } from "@claudexor/workspace";
 import { newId, redactSecrets, removeTree } from "@claudexor/util";
 
@@ -99,14 +102,12 @@ export async function finalVerifyPatch(
   const verifyBase = mkdtempSync(join(tmpdir(), "claudexor-verify-"));
   const verifyTree = join(verifyBase, "tree");
   const branch = `claudexor/verify-${newId("fv").slice(3)}`;
+  const privateClone = "tree" in candidate;
   try {
-    // Always a private clone: a verification leaves no worktree and no branch in the
-    // user's repository, so a crash in the middle of one leaves nothing there either.
-    const store =
-      "tree" in candidate
-        ? join(objectStorePath(candidate.projectRoot ?? execRoot), "objects")
-        : undefined;
-    await isolatedCloneAdd(execRoot, verifyTree, branch, candidate.baseSha, store);
+    if (privateClone) {
+      const store = join(objectStorePath(candidate.projectRoot ?? execRoot), "objects");
+      await isolatedCloneAdd(execRoot, verifyTree, branch, candidate.baseSha, store);
+    } else await worktreeAdd(execRoot, verifyTree, branch, candidate.baseSha);
     // An object result writes its composed tree; a legacy patch applies.
     const applied =
       "tree" in candidate
@@ -158,6 +159,18 @@ export async function finalVerifyPatch(
       reason: redactSecrets(error instanceof Error ? error.message : String(error)),
     });
   } finally {
+    if (!privateClone) {
+      try {
+        await worktreeRemove(execRoot, verifyTree);
+      } catch {
+        // Best-effort cleanup; startup GC owns crash debris.
+      }
+      try {
+        await branchDelete(execRoot, branch);
+      } catch {
+        // Best-effort; a crash here leaves one unused branch, which nothing sweeps.
+      }
+    }
     // The verify clone is removed off the main thread, one entry at a time (#688).
     await removeTree(verifyBase);
   }

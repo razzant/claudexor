@@ -476,8 +476,8 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       expect(existsSync(oneShot)).toBe(false);
     }));
 
-  // Attempts and verifications run in private clones, so whatever carries such a name
-  // in a user's repository is not this sweep's to delete, and it starts no Git there.
+  // Attempts run in private clones, so whatever carries such a name in a user's
+  // repository is not this sweep's to look for or delete.
   it("touches no branch in a project's repository", () =>
     inStores(async ({ tree }) => {
       for (const branch of ["claudexor/task-gone/a01", "claudexor/verify-gone"])
@@ -595,8 +595,10 @@ describe("crash-GC of a thread's unregistered namespace (#503)", () => {
 
 describe("what the startup sweep reads", () => {
   it("finds an orphan no recorded root leads to, and never reads the command history for it", async () => {
+    const config = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-swept-reads-")));
     const root = realpathSync(initRepo());
     const history = vi.fn(() => [] as string[]);
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", config);
     try {
       const base = envelope(root, "task-unlisted", "a01");
       writeFileSync(
@@ -614,8 +616,9 @@ describe("what the startup sweep reads", () => {
       // Admission waits for this pass: the history of a used install is long.
       expect(history).not.toHaveBeenCalled();
     } finally {
+      vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
-      rmSync(projectRuntimeDir(root), { recursive: true, force: true });
+      rmSync(config, { recursive: true, force: true });
     }
   });
 });

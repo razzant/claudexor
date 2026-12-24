@@ -8,9 +8,9 @@
  *
  * It walks Claudexor's own runtime namespaces and the one-shot store, never the
  * projects: startup waits for it, and a used install remembers thousands of
- * projects with nothing left in them. It starts no Git in a project and deletes no
- * ref there: attempts and verifications have private clones, so neither leaves a
- * branch in the user's repository. Each envelope is disposed against the execution root its
+ * projects with nothing left in them. It looks for no refs there either: an attempt
+ * runs in a private clone and leaves no branch in the user's repository. Each envelope
+ * is disposed against the execution root its
  * owner record names (#503); a legacy record belongs to its namespace's own root,
  * and an envelope with neither is kept: cleanup never moves to another tree. Below
  * the config root, which may itself be a link, the sweep follows none: what a link
@@ -202,14 +202,10 @@ async function sweepEnvelopeNamespace(
         );
         continue;
       }
-      // A tree behind a link may be another store's, and one that is gone cannot be
-      // disposed against: neither is read, recovered or removed.
-      const unreachable =
-        execRoot && (linkedStoreRoot(execRoot) ?? (existsSync(execRoot) ? null : "it is gone"));
-      if (unreachable) {
-        actions.push(
-          `kept envelope ${taskId}/${attemptId} under ${where}: execution root: ${unreachable}`,
-        );
+      // A tree behind a link may be another store's: nothing of it is recovered or removed.
+      const link = execRoot && linkedStoreRoot(execRoot);
+      if (link) {
+        actions.push(`kept envelope ${taskId}/${attemptId} under ${where}: ${link}`);
         continue;
       }
       // An unfinished preparation (owner.json `preparing`) is read before any
@@ -234,7 +230,8 @@ async function sweepEnvelopeNamespace(
         );
         continue;
       }
-      if (!execRoot) {
+      // Custody above needs no root. Disposal does, and one that is gone may be a disk that is away.
+      if (!execRoot || !existsSync(execRoot)) {
         actions.push(`kept envelope ${taskId}/${attemptId} under ${where}: no execution root`);
         continue;
       }
