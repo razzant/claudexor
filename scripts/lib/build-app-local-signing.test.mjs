@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -205,3 +206,51 @@ shellTest("injected verification failure propagates after signing succeeds", () 
     `[--force][--sign][-][${app}]\n[--verify][--deep][--strict][--verbose=2][${app}]\n`,
   );
 });
+
+// actool ships only with full Xcode; build-app.sh has a flat fallback without it.
+const hasActool =
+  process.platform === "darwin" &&
+  spawnSync("/usr/bin/xcrun", ["--find", "actool"], { encoding: "utf8" }).status === 0;
+const iconTest = hasActool || (process.platform === "darwin" && process.env.CI) ? test : test.skip;
+const compileIcon = fileURLToPath(
+  new URL("../../apps/macos/scripts/compile-icon.sh", import.meta.url),
+);
+const appIcon = fileURLToPath(new URL("../../apps/macos/packaging/AppIcon.icon", import.meta.url));
+
+iconTest(
+  "the tracked app icon compiles into the layered asset and its flat fallback",
+  () => {
+    const f = fixtureRoot();
+    const resources = join(f.root, "Resources");
+    mkdirSync(resources);
+    const compile = (icon) =>
+      spawnSync("/bin/bash", [compileIcon, icon, resources], {
+        cwd: f.root,
+        env: { ...process.env, TMPDIR: f.root },
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+
+    // actool names the icon after its document: another name yields no AppIcon.
+    const renamed = join(f.root, "Other.icon");
+    cpSync(appIcon, renamed, { recursive: true });
+    const refused = compile(renamed);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain("actool wrote no Assets.car");
+    expect(existsSync(join(resources, "Assets.car"))).toBe(false);
+
+    expectSuccess(compile(appIcon));
+    expect(existsSync(join(resources, "AppIcon.icns"))).toBe(true);
+    const info = run(f, "/usr/bin/xcrun", ["assetutil", "--info", join(resources, "Assets.car")]);
+    expectSuccess(info);
+    const looks = JSON.parse(info.stdout)
+      .filter((entry) => entry.Name === "AppIcon" && entry.AssetType === "IconImageStack")
+      .map((entry) => entry.Appearance);
+    expect(looks.sort()).toEqual([
+      "ISAppearanceTintable",
+      "NSAppearanceNameAqua",
+      "NSAppearanceNameDarkAqua",
+    ]);
+  },
+  120_000,
+);
