@@ -405,7 +405,8 @@ export class SqlProjectRouter {
   /** Startup-only query joins the selected turn to its command, without
    * loading accepted request bodies or every command's retained history. The
    * join order is fixed: every model command has a null `run_id`, so starting
-   * from commands reads all of them to find the few turns without a run. */
+   * from commands reads all of them to find the few turns without a run. A turn
+   * whose body is not JSON is skipped: validation reports it, admission goes on. */
   recoverRunlessTurns(): number {
     const rows = this.store
       .prepare(
@@ -413,7 +414,8 @@ export class SqlProjectRouter {
         CROSS JOIN command c INDEXED BY command_turn ON c.turn_id=t.id
       WHERE t.pid IN (${SERVED_PIDS_SQL}) AND t.run_id IS NULL AND c.pid=t.pid AND c.live=1
         AND c.state='interrupted' AND c.run_id IS NULL
-        AND json_extract(CAST(t.body AS TEXT),'$.enqueue_error') IS NULL ORDER BY c.rowid`,
+        AND CASE WHEN json_valid(CAST(t.body AS TEXT))
+          THEN json_extract(CAST(t.body AS TEXT),'$.enqueue_error') IS NULL END ORDER BY c.rowid`,
       )
       .all() as Array<{ turn_id: string; error: string | null }>;
     return recordInterruptedRunlessTurns(

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix, win32 } from "node:path";
 import {
   envelopeBaseOf,
   processStartTime,
@@ -23,7 +24,7 @@ import {
   WorkspaceManager,
 } from "@claudexor/workspace";
 import { oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
-import { sweepOrphanWorkspaces } from "./orphan-sweeper.js";
+import { storeSegments, sweepOrphanWorkspaces } from "./orphan-sweeper.js";
 
 function initRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "claudexor-sweep-"));
@@ -100,7 +101,15 @@ describe("crash-GC live-owner guard", () => {
       const fresh = envelope(root, "task-fresh", "a01", { pid: process.pid, started: null });
       // Same marker shape but the envelope is OLD -> swept (a recycled pid
       // must not pin a seeded-credential home forever).
-      const stale = envelope(root, "task-stale", "a01", { pid: process.pid, started: null });
+      const stale = envelope(root, "task-stale", "a01", {
+        pid: process.pid,
+        started: "Thu Jan  1 00:00:00 1970",
+      });
+      // A start time in another language is the same process, not a recycled pid.
+      const foreign = envelope(root, "task-foreign", "a01", {
+        pid: process.pid,
+        started: "четверг, 24 декабря 2026 г. 23:47:47",
+      });
       const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
       const staleBase = join(projectRuntimeDir(root), "workspaces", "task-stale", "a01");
       // Freshness = newest mtime across base + working dirs; age them ALL.
@@ -128,10 +137,22 @@ describe("crash-GC live-owner guard", () => {
       // tree/work.txt keeps its fresh mtime (just created).
       await sweepOrphanWorkspaces();
       expect(existsSync(fresh)).toBe(true);
+      expect(existsSync(foreign)).toBe(true);
       expect(existsSync(stale)).toBe(false);
       expect(existsSync(nested)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a start time the same way whatever language the shell speaks", () => {
+    const plain = processStartTime(process.ppid);
+    vi.stubEnv("LANG", "ru_RU.UTF-8");
+    vi.stubEnv("LC_ALL", "ru_RU.UTF-8");
+    try {
+      expect(processStartTime(process.ppid)).toBe(plain);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
@@ -558,9 +579,13 @@ describe("crash-GC reach (#503)", () => {
       expect(existsSync(reached)).toBe(false);
       // The limitation: such an orphan stays until its root is back or an operator acts.
       const stranded = envelope(root, "task-stranded", "a01", DEAD);
+      // A private clone left nothing in that root, so it does not wait for it.
+      const clone = envelope(root, "task-clone", "a01", DEAD);
+      writeFileSync(join(clone, "private-clone-v1"), "private Git authority\n");
       rmSync(root, { recursive: true, force: true });
       const actions = await sweepOrphanWorkspaces();
       expect(existsSync(stranded)).toBe(true);
+      expect(existsSync(clone)).toBe(false);
       expect(actions).toContain(
         `kept envelope task-stranded/a01 under ${root}: execution root is not there`,
       );
@@ -569,6 +594,68 @@ describe("crash-GC reach (#503)", () => {
       rmSync(root, { recursive: true, force: true });
       rmSync(config, { recursive: true, force: true });
     }
+  });
+});
+
+describe("crash-GC of what it cannot read", () => {
+  async function inStore(run: (root: string, config: string) => Promise<void>): Promise<void> {
+    const config = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-sweep-unread-")));
+    const root = realpathSync(initRepo());
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", config);
+    try {
+      await run(root, config);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(config, { recursive: true, force: true });
+    }
+  }
+
+  it("keeps an envelope with a torn custody record, says so, and sweeps the others", () =>
+    inStore(async (root) => {
+      const torn = envelope(root, "task-a-torn", "a01", DEAD);
+      writeFileSync(join(torn, "continuation-custody.json"), '{"state": "retai');
+      const plain = envelope(root, "task-b-plain", "a01", DEAD);
+      const actions = await sweepOrphanWorkspaces();
+      // It may name the only copy of a run's work.
+      expect(existsSync(join(torn, "tree", "work.txt"))).toBe(true);
+      expect(actions.join("\n")).toMatch(
+        /kept envelope task-a-torn\/a01 .*: invalid envelope custody record/,
+      );
+      expect(existsSync(plain)).toBe(false);
+    }));
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "names a namespace it cannot read",
+    () =>
+      inStore(async (root) => {
+        const held = envelope(root, "task-held", "a01", DEAD);
+        const namespace = projectRuntimeDir(root);
+        chmodSync(namespace, 0o000);
+        const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(namespace, 0o700));
+        expect(actions.join("\n")).toMatch(new RegExp(`kept namespace ${namespace}: EACCES`));
+        expect(existsSync(held)).toBe(true);
+      }),
+  );
+
+  it("tells a root inside the store from one beside it or on another drive", () => {
+    const store = "C:\\cfg\\projects";
+    expect(storeSegments(store, "D:\\repo", win32)).toBeNull();
+    expect(storeSegments(store, "\\\\host\\share\\repo", win32)).toBeNull();
+    expect(storeSegments(store, "C:\\repo", win32)).toBeNull();
+    expect(storeSegments(store, "C:\\cfg\\projects\\ab\\threads\\t\\tree", win32)).toEqual([
+      "ab",
+      "threads",
+      "t",
+      "tree",
+    ]);
+    expect(storeSegments("/cfg/projects", "/repo", posix)).toBeNull();
+    expect(storeSegments("/cfg/projects", "/cfg/projects/ab/threads/t/tree", posix)).toEqual([
+      "ab",
+      "threads",
+      "t",
+      "tree",
+    ]);
   });
 });
 

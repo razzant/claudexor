@@ -264,6 +264,14 @@ describe("served partition generations", () => {
         )
         .run(pid, turn.id, Buffer.from(JSON.stringify({ error: "later refusal" }))),
     );
+    // Admission waits for this read: a damaged turn elsewhere must not end it.
+    store.transaction(() =>
+      store
+        .prepare(
+          "INSERT INTO turn(id,pid,thread_id,ordinal,created_at,prompt_sha,body) VALUES('damaged',?,?,99,'2000','p',x'00')",
+        )
+        .run(pid, thread.id),
+    );
     const prepare = vi.spyOn(store, "prepare");
     expect(router.recoverRunlessTurns()).toBe(1);
     const read = prepare.mock.calls.map(([sql]) => sql).find((sql) => sql.includes("FROM turn t"));

@@ -33,10 +33,11 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import nodePath, { join } from "node:path";
 import { mapBounded } from "@claudexor/core";
 import {
   WorkspaceManager,
+  absentPath,
   envelopePreparationVerdict,
   processStartTime,
   readEnvelopeCustody,
@@ -59,8 +60,12 @@ const NAMESPACE_READS = 32;
 /** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
 export async function sweepOrphanWorkspaces(quiet?: PreparationQuietRead): Promise<string[]> {
   const actions: string[] = [];
-  for (const runtime of await occupiedNamespaces(actions))
-    actions.push(...(await sweepEnvelopeNamespace(runtime, quiet)));
+  for (const runtime of await occupiedNamespaces(actions)) {
+    // Before anything is read through it.
+    const link = namespaceLink(runtime, "workspaces");
+    if (link) actions.push(`kept namespace ${runtime}: ${link}`);
+    else actions.push(...(await sweepEnvelopeNamespace(runtime, quiet)));
+  }
   // Explicitly ephemeral runs keep their envelopes in the one-shot namespace (#503).
   // Like retention, this never follows a linked store: it may hold another one's envelopes.
   const oneShot = oneShotRuntimeDir();
@@ -83,20 +88,24 @@ async function occupiedNamespaces(actions: string[]): Promise<string[]> {
     actions.push(`kept namespace ${projects}: not a plain directory`);
     return [];
   }
-  const entries = await readdir(projects, { withFileTypes: true }).catch(() => []);
+  const entries = await readdir(projects, { withFileTypes: true }).catch((error: unknown) => {
+    if (!absentPath(error)) actions.push(`kept namespaces under ${projects}: ${messageOf(error)}`);
+    return [];
+  });
   const occupied = await mapBounded(entries, NAMESPACE_READS, async (entry) => {
     const runtime = join(projects, entry.name);
     if (entry.isSymbolicLink()) return runtime;
-    return (await lstat(join(runtime, "workspaces")).catch(() => null)) ? runtime : null;
+    // One that cannot be read counts as occupied: the link check then names the reason.
+    return lstat(join(runtime, "workspaces")).then(
+      () => runtime,
+      (error: unknown) => (absentPath(error) ? null : runtime),
+    );
   });
-  return occupied.filter((runtime): runtime is string => {
-    if (runtime === null) return false;
-    // Before anything is read through it.
-    const link = namespaceLink(runtime, "workspaces");
-    if (link) actions.push(`kept namespace ${runtime}: ${link}`);
-    return !link;
-  });
+  return occupied.filter((runtime) => runtime !== null);
 }
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 
 /** The refusal to walk these segments of a namespace: a link below the config root.
  * Only a check: every path stays as recorded, so a linked config root keeps its spelling. */
@@ -105,17 +114,25 @@ function namespaceLink(runtime: string, ...segments: string[]): string | null {
     ownedRuntimeNamespaceDir(runtime, ...segments);
     return null;
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return messageOf(error);
   }
+}
+
+/** The namespace and segments of a path below `projects`, or null for one outside it
+ * (on Windows a path on another drive has no relative form and stays absolute). */
+export function storeSegments(projects: string, root: string, path = nodePath): string[] | null {
+  const below = path.relative(projects, root);
+  if (!below || path.isAbsolute(below)) return null;
+  const segments = below.split(path.sep);
+  return segments[0] === ".." ? null : segments;
 }
 
 /** The link an execution root inside the store (a thread tree) is reached through,
  * whichever spelling of a linked config root its record holds. */
 function linkedStoreRoot(root: string): string | null {
   for (const config of [userConfigDir(), canonicalProjectRoot(userConfigDir())]) {
-    const [namespace, ...segments] = relative(join(config, "projects"), root).split(sep);
-    if (namespace && namespace !== ".." && !isAbsolute(namespace))
-      return namespaceLink(join(userConfigDir(), "projects", namespace), ...segments);
+    const [namespace, ...segments] = storeSegments(join(config, "projects"), root) ?? [];
+    if (namespace) return namespaceLink(join(userConfigDir(), "projects", namespace), ...segments);
   }
   return null;
 }
@@ -144,75 +161,69 @@ async function sweepEnvelopeNamespace(
       actions.push(`kept envelope ${taskId} under ${runtimeRoot}: not a plain directory`);
       continue;
     }
-    for (const attemptId of safeReaddir(taskDir)) {
-      if (presentButNotPlainDirectory(join(taskDir, attemptId))) {
-        actions.push(
-          `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`,
-        );
-        continue;
-      }
-      const execRoot = readEnvelopeRecoveryRecord(join(taskDir, attemptId))?.executionRoot ?? null;
-      const where = execRoot ?? runtimeRoot;
-      // LIVE-OWNER GUARD: an envelope created by a still-running process
-      // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
-      // The startup premise "nothing can own an envelope" only covers
-      // daemon-tracked jobs; owner.json (pid + command, recycling-guarded)
-      // covers everyone else. Fail-safe: a live-looking owner means KEEP.
-      const owner = envelopeOwner(join(taskDir, attemptId));
-      if (owner) {
-        actions.push(
-          `kept envelope ${taskId}/${attemptId} under ${where}: live owner pid ${owner}`,
-        );
-        continue;
-      }
-      // A tree behind a link may be another store's: nothing of it is recovered or removed.
-      const link = execRoot && linkedStoreRoot(execRoot);
-      if (link) {
-        actions.push(`kept envelope ${taskId}/${attemptId} under ${where}: ${link}`);
-        continue;
-      }
-      // An unfinished preparation (owner.json `preparing`) is read before any
-      // change: while what its stop left may still run, the base stays (r10 C),
-      // and where no read can prove its end only an operator's confirmation frees it.
-      const preparation = await envelopePreparationVerdict(join(taskDir, attemptId), quiet);
-      if (preparation.status === "held") {
-        actions.push(
-          `kept envelope ${taskId}/${attemptId} under ${where}: its stopped preparation may still run (${preparation.reasons.join("; ")})${preparation.operatorMayConfirm ? "; 'claudexor gc preparations' shows it, and releases it once you confirm its processes ended" : ""}`,
-        );
-        continue;
-      }
-      const held = await recoverOrphanCustody(join(taskDir, attemptId));
-      if (held) {
-        // A capture-refused source is kept for inspection only, not continuation.
-        const purpose =
-          readEnvelopeCustody(join(taskDir, attemptId))?.continuation_eligible === false
-            ? "for inspection"
-            : "for continueFrom";
-        actions.push(
-          `${held === "kept" ? "kept retained" : "retained interrupted"} envelope ${taskId}/${attemptId} under ${where} ${purpose}`,
-        );
-        continue;
-      }
-      // Custody above needs no root. A project's missing one may be a disk that is away;
-      // a one-shot run's was temporary from the start.
-      const away = execRoot && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot);
-      if (!execRoot || away) {
-        actions.push(
-          `kept envelope ${taskId}/${attemptId} under ${where}: ${execRoot ? "execution root is not there" : "no execution root"}`,
-        );
-        continue;
-      }
-      try {
-        await new WorkspaceManager(execRoot, { runtimeRoot }).disposeOrphan(taskId, attemptId);
-        actions.push(`disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`);
-      } catch (err) {
-        actions.push(
-          `FAILED to dispose orphan envelope ${taskId}/${attemptId} under ${execRoot}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    for (const attemptId of safeReaddir(taskDir))
+      // One envelope that cannot be read or repaired stays, and stops no other.
+      actions.push(
+        await sweepEnvelope(runtimeRoot, taskId, attemptId, quiet).catch(
+          (error: unknown) =>
+            `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`,
+        ),
+      );
   }
   return actions;
+}
+
+/** Keep, repair or dispose one envelope; the answer says which and why. */
+async function sweepEnvelope(
+  runtimeRoot: string,
+  taskId: string,
+  attemptId: string,
+  quiet?: PreparationQuietRead,
+): Promise<string> {
+  const base = join(runtimeRoot, "workspaces", taskId, attemptId);
+  if (presentButNotPlainDirectory(base))
+    return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`;
+  const recovery = readEnvelopeRecoveryRecord(base);
+  const execRoot = recovery?.executionRoot ?? null;
+  const kept = (reason: string): string =>
+    `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${reason}`;
+  // LIVE-OWNER GUARD: an envelope created by a still-running process
+  // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
+  // The startup premise "nothing can own an envelope" only covers
+  // daemon-tracked jobs; owner.json (pid + command, recycling-guarded)
+  // covers everyone else. Fail-safe: a live-looking owner means KEEP.
+  const owner = envelopeOwner(base);
+  if (owner) return kept(`live owner pid ${owner}`);
+  // A tree behind a link may be another store's: nothing of it is recovered or removed.
+  const link = execRoot && linkedStoreRoot(execRoot);
+  if (link) return kept(link);
+  // An unfinished preparation (owner.json `preparing`) is read before any
+  // change: while what its stop left may still run, the base stays (r10 C),
+  // and where no read can prove its end only an operator's confirmation frees it.
+  const preparation = await envelopePreparationVerdict(base, quiet);
+  if (preparation.status === "held")
+    return kept(
+      `its stopped preparation may still run (${preparation.reasons.join("; ")})${preparation.operatorMayConfirm ? "; 'claudexor gc preparations' shows it, and releases it once you confirm its processes ended" : ""}`,
+    );
+  const held = await recoverOrphanCustody(base);
+  if (held) {
+    // A capture-refused source is kept for inspection only, not continuation.
+    const purpose =
+      readEnvelopeCustody(base)?.continuation_eligible === false
+        ? "for inspection"
+        : "for continueFrom";
+    return `${held === "kept" ? "kept retained" : "retained interrupted"} envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot} ${purpose}`;
+  }
+  if (!execRoot) return kept("no execution root");
+  // An in-place envelope may still own a folder in a missing root, which may be a disk
+  // that is away. A private clone or a directory copy left nothing there, and a one-shot
+  // run's root was temporary from the start.
+  const selfContained =
+    recovery?.workspaceKind === "directory" || existsSync(join(base, "private-clone-v1"));
+  if (!selfContained && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot))
+    return kept("execution root is not there");
+  await new WorkspaceManager(execRoot, { runtimeRoot }).disposeOrphan(taskId, attemptId);
+  return `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`;
 }
 
 /** How long an envelope may be KEPT on live-pid evidence alone when
@@ -221,13 +232,14 @@ async function sweepEnvelopeNamespace(
 const OWNERLESS_PROOF_KEEP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** The live owner pid recorded in the envelope's owner.json, or null when the
- * marker is missing, the pid is dead, or the pid was RECYCLED (the live
- * process's kernel start time no longer matches the recorded one — command
- * names/titles mutate, start times never do). FAIL-SAFE, bounded: when
- * start-time evidence is unavailable on either side (`ps` missing/sandboxed,
- * legacy marker), a LIVE pid keeps the envelope only while it is FRESH —
- * in-flight work survives, but a recycled pid cannot retain route-scoped
- * homes indefinitely. A pid alive under another uid (EPERM) counts as alive. */
+ * marker is missing or the pid is dead. A live pid whose kernel start time is
+ * the recorded one owns it (command names/titles mutate, start times never do).
+ * FAIL-SAFE, bounded: when the two do not match or one is unavailable (`ps`
+ * missing/sandboxed, legacy marker), a LIVE pid keeps the envelope only while it
+ * is FRESH — in-flight work survives, but a recycled pid cannot retain
+ * route-scoped homes indefinitely. Different texts are not proof of recycling:
+ * an older engine recorded them in its own shell's language, and the time zone
+ * may have changed. A pid alive under another uid (EPERM) counts as alive. */
 function envelopeOwner(envelopeBase: string): number | null {
   try {
     const raw = JSON.parse(readFileSync(join(envelopeBase, "owner.json"), "utf8")) as {
@@ -247,9 +259,8 @@ function envelopeOwner(envelopeBase: string): number | null {
     if (!alive) return null;
     const recorded = typeof raw.started === "string" ? raw.started : null;
     const live = processStartTime(raw.pid);
-    // Recycling proof requires BOTH sides; with both present they must match.
-    if (recorded !== null && live !== null) return live === recorded ? raw.pid : null;
-    // No recycling proof available: bounded keep on freshness. Freshness is
+    if (recorded !== null && live === recorded) return raw.pid;
+    // Not proven the same process: bounded keep on freshness. Freshness is
     // the NEWEST mtime across the envelope base, owner.json, and a BOUNDED
     // recursive walk of the working dirs — editing an EXISTING file bumps
     // only the file's mtime, not its parent directory's, so directory stats

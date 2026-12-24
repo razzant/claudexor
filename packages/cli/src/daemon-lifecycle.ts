@@ -61,7 +61,7 @@ function lifecycleDiagnostic(
 }
 
 /** Pre-start: kill surviving children of a previous daemon life, then GC
- * envelopes/branches/tmp-homes and model-call prompt files nothing owns anymore. */
+ * envelopes/tmp-homes and model-call prompt files nothing owns anymore. */
 export async function runStartupCrashGc(
   deps: Pick<LifecycleDeps, "daemonDir" | "diagnostics" | "logPath"> & {
     /** The run-scope index: unresolved scopes of dead daemon generations are

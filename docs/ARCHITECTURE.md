@@ -7257,9 +7257,10 @@ and in-place/isolated recovery mode) that the sweeper honors, so a workspace
 whose owner is still active is never garbage-collected by a daemon starting
 mid-flight. A dead in-place envelope is reconstructed with that exact identity,
 allowing marker-bound Browser cleanup without treating the live project as an
-isolated worktree. One bounded exception: when start-time proof is
-unavailable on either side (`ps`-less or sandboxed environment, legacy
-marker), a live pid keeps the envelope only while its working dirs are fresh
+isolated worktree. One bounded exception: when the start times do not match
+(a recycled pid, but also a time zone that changed or a record an older engine
+wrote in its shell's language) or one is unavailable (`ps`-less or sandboxed
+environment, legacy marker), a live pid keeps the envelope only while its working dirs are fresh
 (24h window over the newest mtime of the envelope base, owner marker, and
 a bounded recursive walk of tree/home) — a recycled pid must not pin a
 seeded-credential home forever. A second daemon refuses to start while a live daemon
@@ -11438,14 +11439,18 @@ code touching one of these areas must honor it or change it explicitly here.
   output with no parseable block is an `unverified` readiness. No shape fails
   the plan run.
 - Startup crash GC finds orphaned envelopes in Claudexor's own runtime namespaces
-  (`projects/*/workspaces` and the one-shot store), whoever registered the project:
-  the daemon, or a CLI, MCP or ACP run whose process is gone. Admission waits for
+  (`projects/*/workspaces` and the one-shot store), also where the command history
+  no longer names the project or never did (an in-process run). Admission waits for
   it, so it does not visit the projects a command history remembers and looks for
   no refs in them: an attempt uses a private clone, which leaves no branch in the
   user's repository. An envelope is disposed
-  against the execution root its owner record names. It is kept and disclosed when
-  that root is not there or the record names none (an engine older than 5.1.0, or a
-  crash before the record was written); its custody is repaired either way. For a caller-owned
+  against the execution root its owner record names; for an in-place run that
+  includes the run's own marked artifact folder there. It is kept and disclosed when
+  the record names no root (an engine older than 5.1.0, or a crash before the record
+  was written), or when that root is not there and the envelope is neither a private
+  clone, a directory copy nor a one-shot run's; its custody is repaired either way.
+  One whose custody record cannot be read is kept too, and none stops the sweep of
+  the others. For a caller-owned
   `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
   envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the

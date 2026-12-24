@@ -260,7 +260,8 @@ export async function releaseRetainedEnvelope(custody: EnvelopeCustody): Promise
  * orphan the sweeper disposes as before.
  */
 export async function recoverOrphanCustody(base: string): Promise<"kept" | "retained" | null> {
-  const custody = readEnvelopeCustody(base);
+  // Strict: a record that cannot be read may name the only copy, and `null` disposes.
+  const custody = readEnvelopeCustodyStrict(base);
   if (!custody) return null;
   if (custody.state === "retained") {
     stripRouteScopedAuth(custody.envelope);
