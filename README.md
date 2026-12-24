@@ -176,9 +176,11 @@ An old-looking version alone is not a compatibility refusal.
 
 Receipts record actual commands, script URL/size/hash, before/after identity and
 vendor diagnostics. A successful install requires the program to answer its own
-version probe. Windows has vendor routes for Claude, Codex, Antigravity, Grok and
-Copilot. Cursor CLI installed with Cursor's own Windows installer runs from its
-newest installed build, and its installation and updates stay with Cursor (#667).
+version probe. Windows has vendor routes for Claude, Codex, Cursor, Antigravity,
+Grok and Copilot. Cursor's Windows installer also edits your user PATH, replaces
+the `agent` command and removes older builds, so Claudexor states this and asks
+first; without a terminal, add `--accept-installer-effects` to `--yes`. A host's
+Connect action through the Control API cannot start it (#667).
 OpenCode's unattended Windows installation and second line (#668) remain
 unsupported. OpenCode stays on 1.x: on macOS and Linux its installation, npm
 copy replacement and updates of `~/.opencode/bin/opencode` run the vendor's 1.x

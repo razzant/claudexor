@@ -110,6 +110,12 @@ export const HarnessProgramPlatform = z
       })
       .strict()
       .optional(),
+    /**
+     * What this platform's `install` and `update` script changes beyond the
+     * program, in plain words. It runs only after a person or caller shown this
+     * text accepts it; a general confirmation such as `--yes` does not cover it.
+     */
+    installerEffects: z.string().optional(),
   })
   .strict();
 export type HarnessProgramPlatform = z.infer<typeof HarnessProgramPlatform>;

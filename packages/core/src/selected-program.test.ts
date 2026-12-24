@@ -24,6 +24,7 @@ import {
   resolveSelectedProgram,
   resolveSelectedProgramAsync,
   selectProgramLauncher,
+  unansweredVersion,
   verifyProgramSelection,
 } from "./selected-program.js";
 
@@ -85,10 +86,67 @@ echo 1.0.0
       }, limitations);
       expect(observed.version).toBe(answer === "never" ? null : "1.0.0");
       expect(asks).toBe(answer === "immediate" ? 1 : 2);
-      expect(limitations).toHaveLength(answer === "second" ? 1 : 0);
-      if (answer === "second") expect(limitations[0]).toContain("next check answered");
+      expect(limitations).toEqual(
+        answer === "immediate"
+          ? []
+          : [
+              answer === "second"
+                ? "The first version check did not answer (exit code 1); the next check answered without repeating a vendor command."
+                : "Neither version check answered: exit code 1, then exit code 1.",
+            ],
+      );
     },
   );
+  it("says how each version check ended in both readers, never what the program printed", async () => {
+    const home = root();
+    const path = join(home, "program");
+    executable(path);
+    const sourceEnv = { HOME: home, PATH: "", FIXTURE_BIN: path };
+    const ended = { stdout: "synthetic-output", stderr: "synthetic-output" };
+    const timeout = Object.assign(new Error("synthetic-output"), { code: "ETIMEDOUT" });
+    const denied = Object.assign(new Error("synthetic-output"), { code: "EACCES" });
+    for (const [end, reason] of [
+      [{ status: null, signal: "SIGTERM", error: timeout }, "no answer within 10 s"],
+      [{ status: null, signal: null, error: denied }, "failed with EACCES"],
+      [{ status: null, signal: "SIGKILL" }, "ended by SIGKILL"],
+      [{ status: 3, signal: null }, "exit code 3"],
+      [{ status: 0, signal: null, stdout: "" }, "no output"],
+    ] as const) {
+      const spawn = (() => ({ ...ended, ...end })) as unknown as typeof spawnSync;
+      const observed = resolveSelectedProgram(fixture, { sourceEnv, spawn });
+      expect(observed).toMatchObject({ path, version: null, versionOutput: null });
+      expect(unansweredVersion(observed)).toBe(reason);
+    }
+    const capture = vi.mocked(runCapture);
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      for (const [code, exitedAt, closedAt, reason] of [
+        // Windows ends a timed out tree with an ordinary exit code.
+        [1, 10_000, 10_000, "no answer within 10 s"],
+        // An exit in time stays one, however late its output closes.
+        [1, 9_999, 12_000, "exit code 1"],
+        [null, 0, 0, "ended without an exit code"],
+      ] as const) {
+        now = 0;
+        capture.mockImplementationOnce(async (_command, _args, options) => {
+          now = exitedAt;
+          options?.onExit?.(code, null);
+          now = closedAt;
+          return { ...ended, code, signal: null };
+        });
+        const observed = await resolveSelectedProgramAsync(fixture, { sourceEnv });
+        expect(unansweredVersion(observed)).toBe(reason);
+      }
+    } finally {
+      clock.mockRestore();
+    }
+    capture.mockRejectedValueOnce(denied);
+    const refused = await resolveSelectedProgramAsync(fixture, { sourceEnv });
+    expect(unansweredVersion(refused)).toBe("failed with EACCES");
+    const answered = await resolveSelectedProgramAsync(fixture, { sourceEnv });
+    expect([answered.version, unansweredVersion(answered)]).toEqual(["1.0.0", null]);
+  });
   it.each([
     ["2.1.322 (Claude Code)", "2.1.322"],
     ["codex-cli 0.167.1", "0.167.1"],
@@ -391,7 +449,7 @@ exit 9
     expect(
       verifyProgramSelection(() => resolveSelectedProgram(declared, { sourceEnv }), limitations),
     ).toMatchObject({ path, version: null, versionOutput: null });
-    expect(limitations).toEqual([]);
+    expect(limitations).toEqual(["Neither version check answered: exit code 2, then exit code 2."]);
     expect(await resolveSelectedProgramAsync(declared, { sourceEnv })).toMatchObject({
       path,
       version: null,
@@ -443,7 +501,7 @@ exit 9
     >;
     expect(askedArgs).toEqual(["--fixture-no-update", "--version"]);
     expect(twinArgs).toEqual(["--version"]);
-    expect({ ...asked, env: null }).toEqual({ ...plain, env: null });
+    expect({ ...asked, env: null, onExit: null }).toEqual({ ...plain, env: null, onExit: null });
     expect(asked).toMatchObject({
       inheritEnv: "clean",
       timeoutMs: 10_000,

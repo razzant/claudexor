@@ -10,6 +10,8 @@ export interface SkippedLaunchCandidate {
   image?: string;
   /** Refused by its program's declared package launcher (#667), not the generic rule. */
   packaged?: true;
+  /** That launcher has no build at all: the program is missing rather than broken. */
+  vacant?: true;
 }
 
 /**

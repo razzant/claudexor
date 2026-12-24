@@ -2,7 +2,7 @@
 import type { CliCommandSpec } from "./command-registry.js";
 
 export const HARNESS_USAGE_ARGS =
-  "list [--all] | install <id> [--vendor-version <exact>] [--dry-run] [--yes] | inspect [<id>] [--latest] | update <id> [--vendor-version <exact>] [--yes]";
+  "list [--all] | install <id> [--vendor-version <exact>] [--dry-run] [--yes [--accept-installer-effects]] | inspect [<id>] [--latest] | update <id> [--vendor-version <exact>] [--dry-run] [--yes [--accept-installer-effects]]";
 
 export const HARNESS_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
@@ -21,6 +21,7 @@ export const HARNESS_COMMAND_SPECS: readonly CliCommandSpec[] = [
       "target",
       "dry-run",
       "yes",
+      "accept-installer-effects",
       "latest",
       "vendor-version",
       "release-tested",
@@ -28,9 +29,16 @@ export const HARNESS_COMMAND_SPECS: readonly CliCommandSpec[] = [
     ],
     subcommandFlags: {
       list: ["all"],
-      install: ["target", "dry-run", "yes", "vendor-version", "release-tested"],
+      install: [
+        "target",
+        "dry-run",
+        "yes",
+        "accept-installer-effects",
+        "vendor-version",
+        "release-tested",
+      ],
       inspect: ["latest"],
-      update: ["vendor-version", "yes"],
+      update: ["vendor-version", "dry-run", "yes", "accept-installer-effects"],
     },
     mutability: "ops",
     stability: "stable",

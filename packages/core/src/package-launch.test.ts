@@ -274,6 +274,21 @@ describe("declared package launcher on Windows", () => {
     ]);
   });
 
+  it("calls a launcher vacant only when it has no build, not when it refuses the ones it has", () => {
+    const pkg = install();
+    const vacant = () => find("fixture-agent", pkg).skipped.map((item) => item.vacant ?? false);
+    // A staged build is not installed yet.
+    build(pkg.versions, "2026.12.11-ccc.new");
+    expect(vacant()).toEqual([true]);
+    rmSync(pkg.versions, { recursive: true });
+    expect(vacant()).toEqual([true]);
+    writeFileSync(pkg.versions, "");
+    expect(vacant()).toEqual([false]);
+    rmSync(pkg.versions);
+    for (const name of ["2026.12.10-bbb", "2026.12.10-ccc"]) build(pkg.versions, name);
+    expect(vacant()).toEqual([false]);
+  });
+
   it("refuses a broken newest build instead of starting an older one", () => {
     const pkg = install("2026.1.5-aaa", "2026.12.10-bbb");
     const newest = join(pkg.versions, "2026.12.10-bbb");

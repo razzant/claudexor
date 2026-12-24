@@ -64,6 +64,13 @@ export interface ProgramResolutionOptions {
   spawn?: typeof spawnSync;
 }
 
+const VERSION_TIMEOUT_MS = 10_000;
+/** How an observation's version question ended without an answer. Kept beside
+ * the observation, which is wire data; it never carries the program's output. */
+const unanswered = new WeakMap<SelectedHarnessProgram, string>();
+export const unansweredVersion = (selection: SelectedHarnessProgram): string | null =>
+  unanswered.get(selection) ?? null;
+
 /** Maintenance decisions get one immediate second read after a missing answer.
  * The observer keeps its usual timeout; no vendor command is repeated. */
 export function verifyProgramSelection(
@@ -73,11 +80,17 @@ export function verifyProgramSelection(
   const first = observe();
   if (first.path && first.version) return first;
   const second = observe();
-  if (second.path && second.version) {
-    const limitation =
-      "The first version check did not answer; the next check answered without repeating a vendor command.";
-    if (!limitations.includes(limitation)) limitations.push(limitation);
-  }
+  const why = (selection: SelectedHarnessProgram) =>
+    selection.path
+      ? (unansweredVersion(selection) ?? "reason not recorded")
+      : "no program was selected";
+  const limitation =
+    second.path && second.version
+      ? `The first version check did not answer (${why(first)}); the next check answered without repeating a vendor command.`
+      : first.path || second.path
+        ? `Neither version check answered: ${why(first)}, then ${why(second)}.`
+        : null;
+  if (limitation && !limitations.includes(limitation)) limitations.push(limitation);
   return second;
 }
 
@@ -146,7 +159,21 @@ function withVersion(observed: SelectedHarnessProgram, output: string): Selected
     versionOutput?.match(
       /(?:^|\s)(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=\s|$|[.,;:!?)](?![0-9A-Za-z]))/,
     )?.[1] ?? versionOutput;
-  return { ...observed, versionOutput, version };
+  const answered = { ...observed, versionOutput, version };
+  if (!version) unanswered.set(answered, "no output");
+  return answered;
+}
+
+/** How a version child ended, in words that repeat none of its output. */
+function endReason(
+  end: { error?: unknown; signal?: string | null; code?: number | null },
+  timedOut = false,
+): string {
+  const code = (end.error as NodeJS.ErrnoException | null | undefined)?.code;
+  if (timedOut || code === "ETIMEDOUT") return `no answer within ${VERSION_TIMEOUT_MS / 1000} s`;
+  if (end.error) return code ? `failed with ${code}` : "failed";
+  if (end.signal) return `ended by ${end.signal}`;
+  return typeof end.code === "number" ? `exit code ${end.code}` : "ended without an exit code";
 }
 
 /** Synchronous CLI child variant. No memo: an unchanged wrapper can change its target. */
@@ -156,6 +183,7 @@ export function resolveSelectedProgram(
 ): SelectedHarnessProgram {
   const { command, env, observed } = selectProgramEntry(program, options);
   if (command) {
+    let reason: string;
     try {
       const question = versionQuestion(program, env);
       const invocation = interpretedCommand(
@@ -168,16 +196,19 @@ export function resolveSelectedProgram(
         env: invocation.env,
         cwd: options.cwd,
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: VERSION_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
       if (result.status === 0 && !result.error)
         return withVersion(observed, String(result.stdout ?? ""));
-    } catch {
+      reason = endReason({ error: result.error, signal: result.signal, code: result.status });
+    } catch (error) {
       /* A selected but unreadable version stays unknown. */
+      reason = endReason({ error });
     }
+    unanswered.set(observed, reason);
   }
   return observed;
 }
@@ -192,22 +223,33 @@ export async function resolveSelectedProgramAsync(
 ): Promise<SelectedHarnessProgram> {
   const { command, env, observed } = selectProgramEntry(program, options);
   if (command) {
+    let reason: string;
     try {
       const question = versionQuestion(program, env);
+      const started = performance.now();
+      let ended: number | undefined;
       const result = await runCapture(command.entrypoint, question.args, {
         inheritEnv: "clean",
         env: question.env,
         cwd: options.cwd,
-        timeoutMs: 10_000,
+        timeoutMs: VERSION_TIMEOUT_MS,
         abortSignal: options.abortSignal,
         windowsConsole: options.windowsConsole,
         cancelSignal: "SIGTERM",
         cancelKillDelayMs: 0,
+        onExit: () => {
+          ended = performance.now();
+        },
       });
       if (result.code === 0) return withVersion(observed, result.stdout);
-    } catch {
+      // The capture reports its own timeout only as the end it caused, which on
+      // Windows is an ordinary exit code. Its output may close long after that end.
+      reason = endReason(result, (ended ?? performance.now()) - started >= VERSION_TIMEOUT_MS);
+    } catch (error) {
       /* Missing or failed version does not invent a version. */
+      reason = endReason({ error });
     }
+    unanswered.set(observed, reason);
   }
   return observed;
 }

@@ -301,17 +301,21 @@ Windows phases run in order against the ephemeral runner's actual profile and
 standard folders, because winget/MSI ignore a fictitious LOCALAPPDATA; POSIX uses
 disposable homes. The script requires GitHub Actions and must never run on an
 operator machine. These facts establish no login, model or app-server compatibility.
-Cursor's Windows installer deletes `%LOCALAPPDATA%\cursor-agent` and puts it first
-on the user's PATH in the registry, so the product never runs it (#667). The
-proof's `launch` route runs it once, after every other route, and only when
-`cursorInstallerRefusal` finds a GitHub-hosted Windows runner: a self-hosted
-runner or any other machine refuses before any download. It installs into a
-fresh private LOCALAPPDATA and Cursor config folder under the proof's root and
-fails if the runner's own `%LOCALAPPDATA%\cursor-agent` appears or disappears.
-The engine must select the installed build's `index.js`, prepare a run on that
-build's own `node.exe`, read its version, state both maintenance reasons, read
-the newest version from the same installer and leave a staged `.new` folder
-unpromoted. `win32-launch.test.ts` in `packages/harness-cursor` lays out that
+Cursor's Windows installer puts its folder first on the user's PATH in the
+registry, which no private folder contains (#667). Its routes therefore run last,
+and only when `cursorInstallerRefusal` finds a GitHub-hosted Windows runner: a
+self-hosted runner or any other machine refuses before any download. They share one
+private LOCALAPPDATA, and the runner's own `%LOCALAPPDATA%\cursor-agent` must
+neither appear nor disappear. `install`: `--yes` alone must start nothing, an
+installer stopped by a file named `versions` must fail with its effects open, and
+Install then starts without the folder. `launch`: the installed build's `index.js`
+must be selected, and a run prepared on that build's own `node.exe`; a staged
+`.new` folder must stay unpromoted and two builds of one date must get no action.
+`update`: beside a running agent it must add its build and keep `agent.cmd`; the
+next one must replace both and keep other files. Without an installed build
+the last two fail. The log keeps each installation's exit code, the installer's
+own lines and any unanswered version check, even when its route fails.
+`win32-launch.test.ts` in `packages/harness-cursor` lays out that
 installation from its own files, with the test's Node as each build's
 `node.exe`, and checks the started process, arguments, stdin and variables,
 also for the API-key smoke and a clean profile run, which keep the daemon's
@@ -327,14 +331,15 @@ after a refused Update that must keep the npm copy and offer `retry_update`; a
 second, explicit Update then converts.
 `harness-program-command-win32.test.ts` runs a vendor PowerShell script beside a
 controlled wrong `tar`. Neither seeks or stops another process.
-No CI step runs the native Windows cases of these suites or of the folder state
-and data floor queries (#820, #821): the Windows step lists its suites by name,
-and the full suite runs only on Linux, where those cases are skipped. To qualify
-a change to them, run on native Windows after `pnpm build`, with no credentials;
-the stopped-root case starts the built CLI and no daemon:
+The Windows step of CI lists its suites by name. It runs `win32-launch.test.ts`
+and `windows-scoped-env.test.ts`, but no step runs the native Windows cases of
+the other suites here or of the folder state and data floor queries (#820,
+#821): the full suite runs only on Linux, where those cases are skipped. To
+qualify a change to them, run on native Windows after `pnpm build`, with no
+credentials; the stopped-root case starts the built CLI and no daemon:
 
 ```sh
-pnpm vitest run packages/harness-cursor/src/win32-launch.test.ts packages/core/src/package-launch.test.ts packages/harness-cursor/src/windows-scoped-env.test.ts packages/cli/src/harness-npm-conversion-win32.test.ts packages/cli/src/harness-program-command-win32.test.ts packages/daemon/src/root-authority-floor.test.ts packages/daemon/src/store/project-registration-release.test.ts packages/cli/src/project-registration-http.test.ts packages/cli/src/daemon-floor-command.test.ts packages/cli/src/daemon-floor-stopped-root.test.ts
+pnpm vitest run packages/core/src/package-launch.test.ts packages/cli/src/harness-npm-conversion-win32.test.ts packages/cli/src/harness-program-command-win32.test.ts packages/daemon/src/root-authority-floor.test.ts packages/daemon/src/store/project-registration-release.test.ts packages/cli/src/project-registration-http.test.ts packages/cli/src/daemon-floor-command.test.ts packages/cli/src/daemon-floor-stopped-root.test.ts
 pnpm vitest run packages/cli/src/native-login.test.ts -t "Cursor's Windows package at login"
 ```
 

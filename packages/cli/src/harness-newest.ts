@@ -65,6 +65,23 @@ export function newestSource(
   return { ...data.newest, url: data.newest.url.replaceAll("{arch}", nativeArch) };
 }
 
+/** The version an installer script names, where the adapter reads the newest
+ * version from that same script; null anywhere else. */
+export function scriptVersion(
+  program: HarnessProgram,
+  platform: NodeJS.Platform,
+  arch: string,
+  script: { url: string; text: string },
+): string | null {
+  const source = newestSource(program, platform, arch);
+  if (source?.url !== script.url) return null;
+  try {
+    return pickNewest(source, script.text);
+  } catch {
+    return null;
+  }
+}
+
 export async function observeNewest(
   program: HarnessProgram,
   platform: NodeJS.Platform,

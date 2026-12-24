@@ -16,7 +16,7 @@ import type { HarnessProgramCommand, SelectedHarnessProgram } from "@claudexor/s
 import { OPENCODE_PROGRAM } from "../../harness-opencode/src/program.js";
 import { installerRuntime } from "./harness-install-runtime.js";
 import { inspectHarness, runHarnessUpdate } from "./harness-maintenance.js";
-import { nativeScript, selectionCommands, settledProblem } from "./harness-native-install.js";
+import { installerResult, selectionCommands, settledProblem } from "./harness-native-install.js";
 import { executable, result, vendorFixture } from "./test-support/vendor-program-fixture.js";
 
 const roots: string[] = [];
@@ -586,13 +586,13 @@ describe("OpenCode declaration", () => {
       data: OPENCODE_PROGRAM.platforms.win32,
     });
     const v1Installer = OPENCODE_PROGRAM.platforms.darwin!.install!;
-    expect(nativeScript(OPENCODE_PROGRAM, win, v1Installer, v2)).toBeNull();
+    expect(installerResult(OPENCODE_PROGRAM, win, v1Installer, v2)).toBeNull();
     expect(settledProblem(OPENCODE_PROGRAM, win, v2, false, null, null)).toBeNull();
     expect(settledProblem(OPENCODE_PROGRAM, win, v2, true, null, null)?.code).toBe(
       "program_unsupported_major",
     );
     const mac = runtime("darwin");
-    expect(nativeScript(OPENCODE_PROGRAM, mac, v1Installer, v2)).not.toBeNull();
+    expect(installerResult(OPENCODE_PROGRAM, mac, v1Installer, v2)).not.toBeNull();
     expect(settledProblem(OPENCODE_PROGRAM, mac, v2, false, null, null)?.code).toBe(
       "program_unsupported_major",
     );

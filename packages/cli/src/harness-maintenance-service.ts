@@ -1,4 +1,5 @@
 import {
+  programPlatform,
   programUpdateAvailable,
   programObservationPublisher,
   invalidateProgramObservations,
@@ -36,8 +37,10 @@ import { accountObservations } from "./account-observations.js";
 import {
   emptyMaintenanceEvidence,
   maintenanceProblemCode,
+  programReplaced,
   type HarnessInspection,
 } from "./harness-maintenance.js";
+import { installerEffectsReason } from "./harness-program-actions.js";
 import { harnessProgram, harnessPrograms } from "./harness-programs.js";
 import { MAINTENANCE_EVIDENCE_PREFIX } from "./harness-installer.js";
 import { trackHarnessRuns } from "./harness-maintenance-runs.js";
@@ -60,6 +63,7 @@ export interface HarnessMaintenanceDependencies {
   bus?: RunEventBus;
   cli?: { command: string; args: string[] };
   spawn?: typeof spawnProcess;
+  platform?: NodeJS.Platform;
   cancelKillDelayMs?: number;
   now?: () => Date;
 }
@@ -83,6 +87,26 @@ export function createHarnessMaintenance(deps: HarnessMaintenanceDependencies) {
     { body: string; result: Promise<ControlHarnessMaintenanceOperation> }
   >();
   const activeRuns = deps.bus ? trackHarnessRuns(deps.bus) : null;
+  /** Why this API neither offers nor accepts an installer with declared effects:
+   * a request cannot say that anyone was shown them. */
+  const consentReason = (id: string, verb: "install" | "update") => {
+    const platform = programPlatform(harnessProgram(id), deps.platform ?? process.platform);
+    const effects = platform?.installerEffects;
+    return effects ? installerEffectsReason(id, effects, verb) : null;
+  };
+  /** The actions this API offers. Install and Update are never both available, and
+   * the reason of the other may point to it, so both say where consent is taken. */
+  const offered = ({ harness, actions }: HarnessInspection): HarnessInspection["actions"] => {
+    const verb = (["install", "update"] as const).find((name) => actions[name].available);
+    const consent = verb && consentReason(harness, verb);
+    if (!consent) return actions;
+    const withheld = ({ reason }: { reason: string | null }) => ({
+      available: false,
+      reason: reason ? `${reason} ${consent}` : consent,
+      commands: [],
+    });
+    return { ...actions, install: withheld(actions.install), update: withheld(actions.update) };
+  };
   const operationsOf = (id: string) => deps.maintenanceQueries.maintenanceForHarness(id);
   const save = (id: string, evidence: Evidence) => {
     const store = commandStoreForId(deps.commands, id);
@@ -293,17 +317,13 @@ export function createHarnessMaintenance(deps: HarnessMaintenanceDependencies) {
       if (ctx.signal.aborted) {
         lifecycle = "cancelled";
         // Re-observe after confirmed tree death. The cancelled child might have
-        // committed its update before it could return a receipt.
+        // committed its update before it could return a receipt. A first version
+        // answer alone does not show that: the same program may answer again.
         if (!out.unconfirmed && !receipt.success && evidence.phase === "installing") {
           try {
             const [row] = await inspect([params.harness], false);
             evidence.after = row!.selection;
-            if (
-              evidence.before &&
-              (evidence.before.path !== row!.selection.path ||
-                evidence.before.realPath !== row!.selection.realPath ||
-                evidence.before.version !== row!.selection.version)
-            ) {
+            if (evidence.before && programReplaced(evidence.before, row!.selection, false)) {
               evidence.mutation = "applied";
               evidence.outcome = "changed";
             }
@@ -357,7 +377,7 @@ export function createHarnessMaintenance(deps: HarnessMaintenanceDependencies) {
               /* Legacy receipts keep their addressed command record. */
             }
           }
-          return { ...row, operation: recorded };
+          return { ...row, actions: offered(row), operation: recorded };
         }),
       });
     },
@@ -394,6 +414,10 @@ export function createHarnessMaintenance(deps: HarnessMaintenanceDependencies) {
         idempotencyParams: request,
       });
       if (replay) return detail(replay.id);
+      // An exact version keeps its own answer; its child takes no consent either.
+      const refused =
+        request.target.kind === "latest" ? consentReason(request.harness, "update") : null;
+      if (refused) throw failure("installer_effects_not_accepted", refused);
       const active = operationsOf(request.harness).find(
         (record) => !isTerminalLifecycle(record.state),
       );

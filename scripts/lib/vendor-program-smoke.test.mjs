@@ -35,22 +35,31 @@ const installed = { path: "/vendor/program", version: "1.2.3" };
 const missing = { ...installed, version: null };
 const newer = { ...installed, version: "2.0.0" };
 const other = { ...installed, path: "/another/program" };
+const inspection = (selection, reason) => ({
+  harness: "fixture",
+  selection: { ...selection },
+  actions: { install: { reason } },
+});
 test.each([
-  ["first version", installed, newer, 1, installed],
-  ["second version", missing, installed, 2, installed],
-  ["no version", missing, missing, 2, missing],
-  ["different version", newer, installed, 1, newer],
-  ["different path", other, installed, 1, other],
+  ["first version", installed, newer, 1, installed, []],
+  ["second version", missing, installed, 2, installed, ["first reason"]],
+  ["no version", missing, missing, 2, missing, ["first reason", "second reason"]],
+  ["different version", newer, installed, 1, newer, []],
+  ["different path", other, installed, 1, other, []],
 ])(
-  "inspection retries only a missing answer and preserves the selection (%s)",
-  (_, first, second, asks, expected) => {
+  "inspection retries only a missing answer, logs each reason and preserves the selection (%s)",
+  (_, first, second, asks, expected, reasons) => {
     const inspect = vi
       .fn()
-      .mockReturnValueOnce({ selection: { ...first } })
-      .mockReturnValue({ selection: { ...second } });
-    const row = inspectProgramSelection(inspect);
+      .mockReturnValueOnce(inspection(first, "first reason"))
+      .mockReturnValue(inspection(second, "second reason"));
+    const log = vi.fn();
+    const row = inspectProgramSelection(inspect, log);
     expect(inspect).toHaveBeenCalledTimes(asks);
     expect(row.selection).toEqual(expected);
+    expect(log.mock.calls.flat()).toEqual(
+      reasons.map((reason) => `fixture gave no version: ${reason}`),
+    );
   },
 );
 

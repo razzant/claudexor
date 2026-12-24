@@ -315,6 +315,10 @@ release.
 vendor's current copy when missing. `harness update <id> --yes --json` runs its
 own declared updater or installs when missing. Either accepts
 `--vendor-version <exact>` only where the adapter declares that capability.
+An installer that changes more than the program (Cursor's on Windows) also needs
+`--accept-installer-effects`, once the host has shown its user the effects that
+`--dry-run --json` returns in `limitations`. Without it the response carries
+`installer_effects_not_accepted`, and nothing was downloaded or started.
 The valid CLI response is one JSON object: `ok`, `harness`, `dryRun` plus the
 shared `HarnessMaintenanceEvidence`. Vendor output is bounded/redacted in
 `progress`; streamed progress goes to stderr. Failed preparation keeps the
@@ -325,7 +329,7 @@ catalog. `GET /v2/maintenance/harnesses` returns `{observedAt, harnesses}`.
 Every row supplies `selection` (path, realPath, self-reported version,
 versionOutput and override provenance), `newest` (not_read, available with
 version/time, or unavailable with time/problem), and `actions` (install, update,
-exactVersion). Each action has `available`, a one-sentence `reason` when absent,
+exactVersion). Each action has `available`, a `reason` when absent,
 and display-only `commands`. Exec previews contain command/args; script
 previews contain URL/interpreter/args. Exact previews use `{version}` for the
 caller's input, and conversion may use `{installedProgram}` for the replacement
@@ -343,7 +347,11 @@ failure does not remove an available Update action.
 
 `POST /v2/maintenance/operations` takes `{harness,target:{kind:"latest"}}` or
 `{harness,target:{kind:"version",version:"1.2.3"}}` and a stable Idempotency-Key.
-A repeated key/body rejoins; a changed body conflicts. Acceptance returns a
+A repeated key/body rejoins; a changed body conflicts. This request has no field
+for that consent: both actions of such an installer are unavailable in the
+inventory, and a new `latest` request gets 409 `installer_effects_not_accepted`
+before it is queued. Where the CLI could run one, both reasons state the effects
+and the commands that accept them on the engine's machine. Acceptance returns a
 handle, not completion. Read `/v2/maintenance/operations/:id` or POST its
 `/cancel` route. The operation has id/harness/state/timestamps and the same
 evidence as the direct CLI: phase, target, requester, installationHome,
@@ -362,9 +370,11 @@ the actual command. A successful install requires the selected program to
 answer its own version probe. Re-read doctor/readiness after maintenance.
 Package-manager copies whose own verb only advises retain that sentence in the
 result; the host must not invent a package-manager action. Windows routes cover
-Claude, Codex, Antigravity, Grok and Copilot. Cursor CLI on Windows is installed
-and updated with Cursor's own tools: its actions are unavailable with that
-reason, and the installed build is selected and started (#667). OpenCode's
+Claude, Codex, Cursor, Antigravity, Grok and Copilot. Cursor's serve a missing
+program and the build its root launcher starts; an override, another selected copy
+and a refused build get neither action, with the path and the reason. A Cursor
+installer that puts no new, startable copy of its build in place returns
+`program_verification_failed`, even with exit code 0 (#667). OpenCode's
 second line and unattended Windows installation (#668) remain unsupported.
 OpenCode commands and conversion replacements stay on 1.x; an Update that leaves
 another major selected returns `program_unsupported_major` with its change kept.
@@ -3714,8 +3724,8 @@ searches it as the first of Cursor's declared folders: after the engine-managed
 folders, `~/.local/bin` and the folders of adapters whose ids sort before
 `cursor`, and before the inherited PATH. `LOCALAPPDATA`, the search path,
 `CLAUDEXOR_CURSOR_BIN`, and the scoped `HOME` and Cursor folders below are read
-under any capitalization, from a supplied environment too. Cursor's `.cmd`
-and `.ps1` launchers never run: the engine starts the build in `versions` with
+under any capitalization, from a supplied environment too. The engine never runs
+Cursor's `.cmd` and `.ps1` launchers: it starts the build in `versions` with
 the newest date in its name (a one- or two-digit month and day, with or without
 a time of day, which orders nothing), as those scripts choose it, through that
 build's own `node.exe` and `index.js`. It sets `CURSOR_INVOKED_AS` as the scripts

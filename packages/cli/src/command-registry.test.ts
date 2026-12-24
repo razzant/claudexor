@@ -156,7 +156,9 @@ describe("command registry — the one owner of the CLI surface", () => {
     }
     // The verb's own flags plus the global affordances still pass.
     expect(subcommandFlagScopeError("harness", "list", ["all", "json"])).toBeNull();
-    expect(subcommandFlagScopeError("harness", "install", ["dry-run", "yes", "json"])).toBeNull();
+    const vendor = ["vendor-version", "dry-run", "yes", "accept-installer-effects", "json"];
+    for (const verb of ["install", "update"])
+      expect(subcommandFlagScopeError("harness", verb, vendor)).toBeNull();
     expect(subcommandFlagScopeError("project", "list", ["json"])).toBeNull();
     // An absent ownership map and an unknown subcommand both defer to dispatch.
     expect(subcommandFlagScopeError("inspect", "run-1", ["json"])).toBeNull();

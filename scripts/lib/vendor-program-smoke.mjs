@@ -9,10 +9,17 @@ import {
 import { HarnessRunSpec } from "../../packages/schema/dist/index.js";
 
 /** Match maintenance's second ask after a missing version; callers still
- * require exact agreement with the receipt's path and version. */
-export function inspectProgramSelection(inspect) {
-  const row = inspect();
-  return row.selection.version === null ? inspect() : row;
+ * require exact agreement with the receipt's path and version. The log keeps
+ * how each version check without an answer ended, as the inventory gives it. */
+export function inspectProgramSelection(inspect, log = console.log) {
+  const ask = () => {
+    const row = inspect();
+    if (row.selection.version === null)
+      log(`${row.harness} gave no version: ${row.actions.install.reason ?? "nothing is selected"}`);
+    return row;
+  };
+  const row = ask();
+  return row.selection.version === null ? ask() : row;
 }
 
 /** Exercise the native run's selector without login, a session or a version child. */
@@ -48,10 +55,10 @@ export function withValues(env, values) {
   return result;
 }
 
-/** #667: Cursor's Windows installer deletes %LOCALAPPDATA%\cursor-agent and
- * writes the user's PATH in the registry, which no private folder contains. It
- * runs only where that user is discarded with the machine: a GitHub-hosted
- * Windows runner. A self-hosted runner or any other machine refuses here. */
+/** #667: Cursor's Windows installer writes the user's PATH in the registry,
+ * which no private LOCALAPPDATA contains. Its proof runs only where that user
+ * is discarded with the machine: a GitHub-hosted Windows runner. A self-hosted
+ * runner or any other machine refuses here. */
 export function cursorInstallerRefusal(env, platform = process.platform) {
   if (platform !== "win32") return "Cursor's Windows installer runs only on Windows.";
   if (env.GITHUB_ACTIONS !== "true" || env.RUNNER_ENVIRONMENT !== "github-hosted")

@@ -1,26 +1,30 @@
 #!/usr/bin/env node
 /** Disposable-runner proof of every adapter-declared vendor route on this platform:
  * installation, vendor update, and replacement of a product-made npm
- * copy; on Windows also Cursor's launch from its own installer's folder (#667).
+ * copy. Cursor's Windows installer edits the user's PATH, so its routes there
+ * run last, with one more for the launch of what it installed (#667).
  * Real vendor installers and updaters run. No login or model call. Versions
  * come from the installed program's own answer. Every route is attempted, so one
  * run reports all of them.
  */
 import { spawnSync } from "node:child_process";
 import {
+  appendFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   readFileSync,
+  readdirSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { harnessPrograms } from "../packages/cli/dist/harness-programs.js";
-import { newestSource, pickNewest, readVendorBytes } from "../packages/cli/dist/harness-newest.js";
 import {
   normalizedHarnessPath,
   prepareHarnessCommand,
@@ -36,7 +40,6 @@ import {
   withValues,
   cursorInstallerRefusal,
 } from "./lib/vendor-program-smoke.mjs";
-import { windowsPowerShellEnv } from "./lib/c672-capture-prep.mjs";
 
 const platform = process.platform;
 const win = platform === "win32";
@@ -62,6 +65,7 @@ if (process.env.GITHUB_ACTIONS !== "true")
   throw new Error("Real vendor proof requires an ephemeral GitHub Actions runner.");
 const machineHome = win ? process.env.USERPROFILE : null;
 if (win && !machineHome) throw new Error("Windows runner has no USERPROFILE");
+if (win && !process.env.LOCALAPPDATA) throw new Error("Windows runner has no LOCALAPPDATA");
 const installed = new Set();
 
 /** POSIX uses a disposable HOME; Windows keeps the real runner's OS folders. */
@@ -172,15 +176,32 @@ async function attempt(route, harness, run) {
   }
 }
 
+/** How a receipt says an installer ended, with the vendor's own lines. */
+const ended = ({ exitCode, outcome, problem, progress, limitations }) => ({
+  exitCode,
+  outcome,
+  problem,
+  progress,
+  limitations,
+});
+
+/** Puts a receipt in the log as it arrives, before the checks that may fail its route. */
+function logged(stage, receipt) {
+  const { harness, after } = receipt;
+  console.log(JSON.stringify({ receipt: stage, harness, after, ...ended(receipt) }));
+  return receipt;
+}
+
 /** Install with the vendor's installer, read it back, install again as a no-op. */
-async function installRoute(program, env) {
+async function installRoute(program, env, consent = ["--yes"]) {
   const initial = cli(env, ["harness", "inspect", program.id]).harnesses[0];
   if (initial.selection.path)
     throw new Error(
       `Runner already selects ${initial.selection.path}; this would not prove installation.`,
     );
-  const { ok, harness, dryRun, ...body } = cli(env, ["harness", "install", program.id, "--yes"]);
+  const { ok, harness, dryRun, ...body } = cli(env, ["harness", "install", program.id, ...consent]);
   const receipt = HarnessMaintenanceEvidence.parse(body);
+  logged("install", { harness, ...receipt });
   if (isPosixOpenCode(program)) assertV1Installer(env, receipt);
   if (
     !ok ||
@@ -437,108 +458,193 @@ async function conversionRoute(program) {
   };
 }
 
-/** #667: the engine runs neither Cursor's Windows installer nor its launcher
- * scripts. This route runs that installer once, after every other route, into
- * a fresh private LOCALAPPDATA and Cursor config folder. The engine must then
- * select the installed build's own index.js, prepare its run on that build's
- * node.exe and ask its version, keep the vendor's maintenance with Cursor,
- * leave a staged build staged, and leave the runner's own
- * %LOCALAPPDATA%\cursor-agent as it was. */
-async function cursorLaunchRoute(program) {
-  const refusal = cursorInstallerRefusal(process.env);
-  if (refusal) throw new Error(refusal);
-  const own = process.env.LOCALAPPDATA;
+/** #667: Cursor's Windows installer, through the product's own Install and
+ * Update, as three routes over one private LOCALAPPDATA. Install: --yes alone
+ * starts nothing, an installer that stopped is not taken for a finished one,
+ * and the next one starts without the folder. Launch: the engine starts the
+ * installed build's own node.exe with its index.js, chooses between no two
+ * builds of one date and leaves a staged build staged. Update: it moves on from
+ * an older build, leaves a running agent its commands, then replaces that same
+ * build and keeps other files. */
+async function cursorWindowsRoutes(program) {
+  const own = join(process.env.LOCALAPPDATA, "cursor-agent");
+  const ownBefore = present(own);
   const local = mkdtempSync(join(root, "cursor-local-"));
+  const env = withValues(user, { LOCALAPPDATA: local });
   const folder = join(local, "cursor-agent");
-  if (!own || local.toUpperCase() === own.toUpperCase() || present(folder))
-    throw new Error(`Cursor's installer would replace an existing folder: ${folder}`);
-  const ownBefore = present(join(own, "cursor-agent"));
-  const env = withValues(user, { LOCALAPPDATA: local, CURSOR_CONFIG_DIR: join(local, "config") });
-  mkdirSync(env.CURSOR_CONFIG_DIR);
-  const reasons = program.platforms.win32.reasons;
-  const before = cli(env, ["harness", "inspect", program.id]).harnesses[0];
-  if (
-    before.selection.path ||
-    before.actions.install.available ||
-    before.actions.install.reason !== reasons.install
-  )
-    throw new Error(`An empty folder must select nothing and say why: ${JSON.stringify(before)}`);
-  // The documented installer, as the product's newest-version check reads it.
-  const source = newestSource(program, platform, process.arch);
-  const bytes = await readVendorBytes(source.url);
-  const version = pickNewest(source, bytes.toString("utf8"));
-  const installer = join(root, "cursor-install.ps1");
-  writeFileSync(installer, bytes);
-  const run = spawnSync(
-    join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer],
-    {
-      // Let Windows PowerShell discover its own modules (including Get-FileHash)
-      // rather than inheriting PowerShell 7 module paths from the CI step.
-      env: windowsPowerShellEnv(env).env,
-      cwd: root,
-      encoding: "utf8",
-      timeout: 15 * 60_000,
-      maxBuffer: 8 * 1024 * 1024,
-      windowsHide: true,
-    },
-  );
-  if (run.error || run.status !== 0)
-    throw new Error(
-      `Cursor's installer failed (exit ${run.status}${run.error ? `, ${run.error}` : ""})\n${run.stdout}\n${run.stderr}`,
-    );
-  // The launcher scripts' hook renames every staged build; nothing here may run it.
-  const staged = join(folder, "versions", "2000.01.01-0.new");
-  mkdirSync(staged);
-  const row = inspectProgramSelection(
-    () => cli(env, ["harness", "inspect", program.id, "--latest"]).harnesses[0],
-  );
-  const entry = join(folder, "versions", version, "index.js");
-  if (row.selection.path?.toUpperCase() !== entry.toUpperCase() || !row.selection.version)
-    throw new Error(`The installed build was not selected: ${JSON.stringify(row.selection)}`);
-  const runPath = await assertNativeRunSelection(program, row.selection, env, root);
-  // A run starts that build's own node.exe with its index.js, never another Node.
-  const started = prepareHarnessCommand(runPath, [], { ...env, PATH: normalizedHarnessPath(env) });
-  const node = join(folder, "versions", version, "node.exe");
-  if (
-    started.binary.toUpperCase() !== node.toUpperCase() ||
-    started.args[0]?.toUpperCase() !== entry.toUpperCase()
-  )
-    throw new Error(
-      `A run would not start the build's own node.exe with index.js: ${JSON.stringify({ binary: started.binary, args: started.args })}`,
-    );
-  if (
-    row.actions.install.available ||
-    row.actions.update.available ||
-    row.actions.update.reason !== reasons.update
-  )
-    throw new Error(`Maintenance must stay with Cursor's tools: ${JSON.stringify(row.actions)}`);
-  if (
-    row.newest.status !== "available" ||
-    row.newest.source !== source.url ||
-    (row.newest.version === version && row.updateAvailable === "yes")
-  )
-    throw new Error(`The newest check misread Cursor's Windows source: ${JSON.stringify(row)}`);
-  if (!present(staged) || present(join(folder, "versions", "2000.01.01-0")))
-    throw new Error("A staged build was promoted");
-  if (present(join(own, "cursor-agent")) !== ownBefore)
-    throw new Error("The runner's own %LOCALAPPDATA%\\cursor-agent changed");
-  return {
-    path: row.selection.path,
-    runPath,
-    interpreter: started.binary,
-    version: row.selection.version,
-    installed: version,
-    newest: row.newest.version,
-    updateAvailable: row.updateAvailable,
-    limitations: ["Cursor's installer put the private folder first on this runner user's PATH."],
+  const versions = join(folder, "versions");
+  const entry = (build) => join(versions, build, "index.js");
+  const accepted = ["--yes", "--accept-installer-effects"];
+  const run = (verb, consent) =>
+    cli(env, ["harness", verb, program.id, ...consent], { refusal: true });
+  const inspect = (...flags) => cli(env, ["harness", "inspect", program.id, ...flags]).harnesses[0];
+  const userPath = () =>
+    spawnSync(
+      join(process.env.SystemRoot, "System32", "reg.exe"),
+      ["query", "HKCU\\Environment", "/v", "Path"],
+      { encoding: "utf8", windowsHide: true },
+    ).stdout;
+  const same = (one, other) => one?.toUpperCase() === other.toUpperCase();
+  const prove = (claim, holds, seen) => {
+    if (!holds) throw new Error(`${claim}: ${JSON.stringify(seen)}`);
   };
+  const untouched = () =>
+    prove("The runner's own folder must stay as it was", present(own) === ownBefore, own);
+
+  let first;
+  await attempt("install", program.id, async () => {
+    const refusal = cursorInstallerRefusal(process.env);
+    if (refusal) throw new Error(refusal);
+    const pathBefore = userPath();
+    const unasked = run("install", ["--yes"]);
+    prove(
+      "--yes alone must start nothing",
+      unasked.problem?.code === "installer_effects_not_accepted" &&
+        !present(folder) &&
+        userPath() === pathBefore,
+      unasked,
+    );
+    // A file where the builds belong stops the installer after its PATH change.
+    mkdirSync(folder);
+    writeFileSync(versions, "");
+    const stopped = logged("stopped", run("install", accepted));
+    const [, firstOnPath] = /\sREG_\w+\s+([^;\r\n]*)/.exec(userPath()) ?? [];
+    prove(
+      "A stopped installer must be a failure whose effects stay open",
+      !stopped.ok &&
+        stopped.mutation === "unknown" &&
+        !stopped.after?.path &&
+        same(firstOnPath, folder),
+      { stopped, firstOnPath },
+    );
+    rmSync(folder, { recursive: true });
+    first = await installRoute(program, env, accepted);
+    untouched();
+    return {
+      ...first,
+      stopped: ended(stopped),
+      limitations: ["Cursor's installer put the private folder first on this runner user's PATH."],
+    };
+  });
+
+  const installedBuild = () => {
+    if (!first) throw new Error("Installation phase did not establish this program on the runner");
+    return basename(dirname(first.path));
+  };
+  await attempt("launch", program.id, async () => {
+    const build = installedBuild();
+    // The launcher scripts' hook would rename this build; nothing here may run it.
+    const staged = join(versions, "2099.12.31-0.new");
+    const twin = join(versions, `${build.split("-")[0]}-0`);
+    try {
+      mkdirSync(staged);
+      const latest = inspectProgramSelection(() => inspect("--latest"));
+      const { selection, newest, updateAvailable } = latest;
+      prove(
+        "The installed build must be selected and compared with what its installer names",
+        same(selection.path, entry(build)) &&
+          selection.version === first.version &&
+          newest.status === "available" &&
+          newest.source === first.commands[0].script.url &&
+          (newest.version !== build || updateAvailable !== "yes"),
+        latest,
+      );
+      const runPath = await assertNativeRunSelection(program, selection, env, root);
+      const started = prepareHarnessCommand(runPath, [], {
+        ...env,
+        PATH: normalizedHarnessPath(env),
+      });
+      prove(
+        "A run must start the build's own node.exe with index.js",
+        same(started.binary, join(versions, build, "node.exe")) &&
+          same(started.args[0], entry(build)),
+        { binary: started.binary, args: started.args },
+      );
+      mkdirSync(twin);
+      const tied = inspect();
+      const denied = run("update", accepted);
+      prove(
+        "Two builds of one date must leave nothing selected and nothing to run",
+        !tied.selection.path &&
+          !tied.actions.install.available &&
+          !tied.actions.update.available &&
+          denied.problem?.code === "program_action_unavailable" &&
+          denied.commands.length === 0,
+        { tied, denied },
+      );
+      prove(
+        "Every build must keep its name",
+        [staged, twin, join(versions, build)].every(present) &&
+          !present(join(versions, "2099.12.31-0")),
+        readdirSync(versions),
+      );
+      return {
+        path: selection.path,
+        runPath,
+        interpreter: started.binary,
+        version: selection.version,
+        newest: newest.version,
+        updateAvailable,
+      };
+    } finally {
+      for (const path of [staged, twin]) rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  await attempt("update", program.id, async () => {
+    const build = join(versions, installedBuild());
+    // This installed build under an older name, held by a process as a running agent holds it.
+    const older = join(versions, "2000.01.01-0");
+    cpSync(build, older, { recursive: true });
+    rmSync(build, { recursive: true, maxRetries: 10, retryDelay: 500 });
+    const running = join(older, ".running");
+    mkdirSync(running, { recursive: true });
+    writeFileSync(join(running, String(process.pid)), "");
+    const kept = join(folder, "kept.txt");
+    writeFileSync(kept, "kept");
+    const agent = join(folder, "agent.cmd");
+    appendFileSync(agent, "\r\nrem the previous command\r\n");
+    const command = readFileSync(agent, "utf8");
+    const busy = logged("busy", run("update", accepted));
+    prove(
+      "An update beside a running agent must add its build and keep the agent command",
+      busy.ok &&
+        same(busy.before?.path, join(older, "index.js")) &&
+        !same(busy.after?.path, busy.before.path) &&
+        readFileSync(agent, "utf8") === command,
+      busy,
+    );
+    rmSync(running, { recursive: true, force: true });
+    const earlier = join(dirname(busy.after.path), "earlier.txt");
+    writeFileSync(earlier, "");
+    const idle = logged("idle", run("update", accepted));
+    prove(
+      "An update with no agent running must replace the build and the agent command and keep other files",
+      idle.ok &&
+        idle.outcome === "not_changed" &&
+        !present(earlier) &&
+        readFileSync(agent, "utf8") !== command &&
+        readFileSync(kept, "utf8") === "kept",
+      idle,
+    );
+    const runPath = await assertNativeRunSelection(program, idle.after, env, root);
+    untouched();
+    return {
+      runPath,
+      before: busy.before,
+      after: idle.after,
+      commands: idle.commands,
+      busy: ended(busy),
+      idle: ended(idle),
+      builds: readdirSync(versions),
+    };
+  });
 }
 
 const programs = harnessPrograms().filter((program) => program.platforms[platform]?.install);
 // Acceptance expectation, not a runtime capability list: adding or losing a route needs review.
 const expected = win
-  ? ["agy", "claude", "codex", "copilot", "grok"]
+  ? ["agy", "claude", "codex", "copilot", "cursor", "grok"]
   : ["agy", "claude", "codex", "copilot", "cursor", "grok", "opencode"];
 const declared = programs.map((program) => program.id).sort();
 if (JSON.stringify(declared) !== JSON.stringify(expected)) {
@@ -556,7 +662,9 @@ console.log(
     windowsFolders: win ? "actual ephemeral runner profile; all phases share it" : null,
   }),
 );
+const cursor = win ? programs.find((program) => program.id === "cursor") : undefined;
 for (const program of programs) {
+  if (program === cursor) continue;
   await attempt("install", program.id, () =>
     win && program.id === "codex"
       ? gitBashInstallRoute(program, user)
@@ -568,10 +676,7 @@ for (const program of programs)
   if (program.legacyNpmPackage)
     await attempt("conversion", program.id, () => conversionRoute(program));
 // Last: Cursor's Windows installer edits this runner user's PATH.
-if (win) {
-  const cursor = harnessPrograms().find((program) => program.id === "cursor");
-  await attempt("launch", cursor.id, () => cursorLaunchRoute(cursor));
-}
+if (cursor) await cursorWindowsRoutes(cursor);
 
 console.log(
   JSON.stringify({

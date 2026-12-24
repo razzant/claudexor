@@ -743,6 +743,10 @@ for (const [label, mutated] of [
     ci.replace("          packages/harness-agy/src/win32-print-acceptance.test.ts\n", ""),
   ],
   [
+    "deleted native Cursor launch suite",
+    ci.replace("          packages/harness-cursor/src/win32-launch.test.ts\n", ""),
+  ],
+  [
     "deleted release stop-loop consumer test",
     ci.replace("          scripts/lib/release-windows-stop.test.mjs\n", ""),
   ],
@@ -1292,6 +1296,10 @@ function windowsPrLegFindings(workflow) {
   requirePattern(
     "Windows PR legs must run the real agy print/client_pty acceptance",
     /packages\/harness-agy\/src\/win32-print-acceptance\.test\.ts/,
+  );
+  requirePattern(
+    "Windows PR legs must run Cursor's native launch suite, which every other leg skips",
+    /packages\/harness-cursor\/src\/win32-launch\.test\.ts/,
   );
   requirePattern(
     "Windows PR legs must execute the release smoke's daemon stop loop under pwsh",
