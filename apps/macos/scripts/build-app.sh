@@ -139,26 +139,34 @@ PLIST
 sed -e "s/__CLAUDEXOR_VERSION__/$VERSION/" -e "s/__CLAUDEXOR_BUILD__/$BUILD/" \
     "$PACKAGING/Info.plist" > "$APP/Contents/Info.plist"
 
-# App icon: derived at build time from the single tracked source PNG (the SPM
-# resource the dev executable also uses), so no multi-MB .icns lives in git.
-# CONTRACT: the source PNG must already sit on the Apple icon grid — 1024x1024
-# canvas whose opaque squircle spans ONLY the centered 824x824 (~80.5%, corner
-# radius ~185) with transparent margins around it. The Dock renders the bitmap
-# as-is: full-bleed artwork ships an icon that looms ~20% LARGER than every
-# neighbor (shipped bug, fixed in the asset). Verify after replacing the art:
-# the alpha bounding box must be (100, 100, 924, 924).
-ICON_SRC="$APP_PKG/Sources/ClaudexorApp/Resources/AppIcon.png"
-[ -f "$ICON_SRC" ] || { echo "ERROR: icon source missing at $ICON_SRC" >&2; exit 1; }
-ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
-mkdir -p "$ICONSET_DIR"
-for size in 16 32 64 128 256 512; do
-  /usr/bin/sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
-  retina=$((size * 2))
-  /usr/bin/sips -z "$retina" "$retina" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
-done
-/usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf "$(dirname "$ICONSET_DIR")"
-echo "    AppIcon.icns derived from $(basename "$ICON_SRC")"
+# App icon. The source is packaging/AppIcon.icon (Icon Composer): actool compiles it into
+# Assets.car, which is what gives the Dock its Light, Dark, Clear and Tinted looks.
+# actool needs full Xcode, so a distribution build requires it. A local build without
+# Xcode falls back to the flat AppIcon.png the bare dev executable also uses.
+# CONTRACT for that PNG: it is a render of AppIcon.icon on the Apple icon grid, a
+# 1024x1024 canvas whose squircle spans ONLY the centered 824x824 with transparent
+# margins (alpha bounding box 100, 100, 924, 924). The Dock renders the bitmap as-is:
+# full-bleed artwork ships an icon that looms ~20% LARGER than every neighbor (shipped
+# bug, fixed in the asset). docs/DESIGN_SYSTEM.md section 2.7 has the commands.
+if /usr/bin/xcrun --find actool >/dev/null 2>&1; then
+  bash "$HERE/compile-icon.sh" "$PACKAGING/AppIcon.icon" "$APP/Contents/Resources"
+  echo "    Assets.car and AppIcon.icns compiled from AppIcon.icon"
+else
+  [ -z "${SIGN_IDENTITY:-}" ] \
+    || { echo "ERROR: a distribution build needs actool from full Xcode for the app icon" >&2; exit 1; }
+  ICON_SRC="$APP_PKG/Sources/ClaudexorApp/Resources/AppIcon.png"
+  [ -f "$ICON_SRC" ] || { echo "ERROR: icon source missing at $ICON_SRC" >&2; exit 1; }
+  ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+  mkdir -p "$ICONSET_DIR"
+  for size in 16 32 64 128 256 512; do
+    /usr/bin/sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+    retina=$((size * 2))
+    /usr/bin/sips -z "$retina" "$retina" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP/Contents/Resources/AppIcon.icns"
+  rm -rf "$(dirname "$ICONSET_DIR")"
+  echo "    no actool (full Xcode): flat AppIcon.icns derived from $(basename "$ICON_SRC"), without Dark, Clear and Tinted"
+fi
 
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 

@@ -103,14 +103,15 @@ enum AboutPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // Dock icon override. Essential for the bare dev executable (no .icns);
-        // the packaged .app also passes through here and re-applies the same
-        // artwork its AppIcon.icns was derived from — harmless by construction.
+        // Dock icon for the bare dev executable, which has no icon of its own. The
+        // packaged .app declares one, and a flat image set here would replace its
+        // layered icon in the Dock and lose the Dark, Clear and Tinted looks.
         // Never touch Bundle.module here: its generated accessor fatalErrors when the
         // resource bundle fails to load, and CFBundle refuses a quarantined bundle that
         // has no Info.plist — which crashed every browser-downloaded 3.0.0 install at
         // launch. A cosmetic icon must degrade to "no icon", not kill the app.
-        if let url = Self.devIconURL, let img = NSImage(contentsOf: url) {
+        if !Self.declaresIcon(Bundle.main.infoDictionary),
+           let url = Self.devIconURL, let img = NSImage(contentsOf: url) {
             NSApp.applicationIconImage = img
         }
         applyDebugSizeIfRequested()
@@ -144,6 +145,11 @@ enum AboutPanel {
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    /// Whether the running bundle brings its own icon (packaging/Info.plist).
+    nonisolated static func declaresIcon(_ info: [String: Any]?) -> Bool {
+        info?["CFBundleIconName"] != nil
     }
 
     /// Resolve the dev icon by plain file path — bypassing Bundle(url:) entirely, so a

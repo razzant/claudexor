@@ -260,7 +260,29 @@ the status scale (blocker→failed, major→blocked, minor→running, nit→neut
      each tab's label + selected trait explicitly — a `.plain` button's visible
      text is not a reliable AX name on macOS 26.
 - A small set of custom marks: the Claudexor app icon (Icon Composer, layered,
-  Light/Dark/Clear/Tinted) and the vendor harness marks.
+  Light/Dark/Clear/Tinted) and the vendor harness marks. The app icon is a pixel
+  eclipse, the same picture as on the site: a lit crescent on the left that dissolves
+  into a checkered halo, a ring at least two cells thick, one warm cell block at about
+  eleven o'clock. Its only source is `apps/macos/packaging/AppIcon.icon`, on a grid of
+  32 x 32 cells; every layer is one solid outline and lies one cell under the layer
+  above it, because separate cells show hairline seams at the sizes the system draws.
+  The flat copies are renders of it, never drawn by hand; after a change
+  to the source, render them again from the repository root:
+
+  ```bash
+  ictool="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+  render() { "$ictool" apps/macos/packaging/AppIcon.icon --export-image --platform macOS \
+    --rendition Default --width "$1" --height "$1" --scale 1 --output-file "$2"; }
+  render 824 /tmp/claudexor-icon.png
+  magick /tmp/claudexor-icon.png -background none -gravity center -extent 1024x1024 -strip \
+    apps/macos/ClaudexorApp/Sources/ClaudexorApp/Resources/AppIcon.png
+  cp apps/macos/ClaudexorApp/Sources/ClaudexorApp/Resources/AppIcon.png site/assets/claudexor-app.png
+  render 64 site/assets/favicon.png
+  # The phone cuts its own corners, so this one is a full square.
+  render 200 /tmp/claudexor-touch.png
+  magick -size 180x180 gradient:'#1a2537-#0b1019' /tmp/claudexor-touch.png \
+    -gravity center -composite -depth 8 -strip site/assets/apple-touch-icon.png
+  ```
 - **Vendor iconography has ONE owner: `HarnessIcon`.** Every surface that shows a
   harness's identity (the harness picker, accounts, composer chips, run/turn
   identity, readiness) renders through `HarnessIcon` — never a scattered

@@ -35,6 +35,20 @@ import Testing
         }
     }
 
+    @Test func onlyABundleWithoutItsOwnIconTakesTheDevIcon() throws {
+        // The shipped Info.plist must keep the layered icon; the bare executable
+        // has no such key and still needs the image.
+        let plist = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("packaging/Info.plist")
+        let shipped = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: plist), format: nil) as? [String: Any]
+        #expect(AppDelegate.declaresIcon(shipped))
+        #expect(!AppDelegate.declaresIcon(["CFBundleName": "ClaudexorApp"]))
+        #expect(!AppDelegate.declaresIcon(nil))
+    }
+
     @Test func returnsNilNonfatallyWhenBundleAbsent() throws {
         // The crash class this hotfix exists to kill: no bundle anywhere must
         // mean "no icon", never a trap.
