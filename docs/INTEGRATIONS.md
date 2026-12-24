@@ -1462,9 +1462,9 @@ problem adds `context.turnRetryable: true` and the stored turn has
 `POST /v2/threads/:id/turns/:turnId/retry` starts a new job and preflight for
 the same refused tail turn. The original create key replays its refusal.
 Sealing an undispatched start removes obsolete Retry guidance without replacing
-its cause or a prior nonretryable refusal's repair instructions. A claimed job
-stopped or failed at its start barrier cannot offer Retry if it held a deadline,
-even one that had not expired.
+its cause or a prior nonretryable refusal's repair instructions. A job stopped
+while queued, or a claimed job stopped or failed at its start barrier, cannot
+offer Retry if it held a deadline, even one that had not expired.
 A definite refusal before command acceptance, including failure to reserve its
 deadline, has no command to Retry even if the HTTP request is retryable.
 It leaves the plan open for a new answer after repair. A failed read after
@@ -3147,7 +3147,9 @@ turn to one account with `_meta.claudexor.credentialProfileId`, the same strict
 pin MCP run tools accept. Images and embedded resources are uploaded/finalized
 into immutable daemon resource IDs before the turn enqueues. Blocked/failed
 daemon outcomes return ACP `refusal` plus typed `_meta.claudexor`
-run/status/apply evidence rather than a false `end_turn`.
+run/status/apply evidence rather than a false `end_turn`. A turn that ended
+before it had a run, such as one cancelled in the queue, reports
+`_meta.claudexor.runId` as `null`; a job id never stands in for it.
 Terminal turns also carry the exact validated RunFacts receipt at
 `_meta.claudexor.runFacts` (`null` for active runs and legacy runs without a
 receipt). A missing/404 or transport-unavailable detail keeps the receipt
@@ -3158,6 +3160,20 @@ the typed `detailProblem`.
 The same projection distinguishes deadline exhaustion from user cancellation:
 a terminal `cancelled` lifecycle with `wall_clock_exceeded` returns ACP
 `refusal`, while an explicit ACP/session Stop returns `cancelled`.
+A client that disconnects during a prompt leaves the run to the daemon, on every
+platform. Explicit `session/cancel`, `session/close` and prompt cancellation
+requests ask the daemon to stop the run, by its run or job id, even before the
+daemon has answered the turn. When the bridge detects a lost answer during a
+cancel, it makes one final lookup, even if an earlier lookup is still in flight.
+It never sends the turn again. If the client leaves
+right after a cancel, the bridge stays for up to 35 seconds to pass it on, and
+asks again if the daemon refuses. When that time runs out it stops polling
+and ends with an error; a cancel already sent can still be taken.
+It also ends with an error if the prompt fails first. The bridge may be killed
+before any of that, so only the run's own state shows that it stopped. If a
+client leaves or cancels before its turn is sent, no further upload step and no
+turn follow. The bridge then tries to delete an unfinished upload; attachments
+already finalized can remain in the daemon.
 
 Tool activity streams as `tool_call` (`in_progress`) followed by one closing
 `tool_call_update`. `claudexor acp serve` reads it from the run's own event

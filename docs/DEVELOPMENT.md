@@ -295,7 +295,11 @@ replacement must preserve npm and is reported as a guarded refusal. On Windows,
 Codex installs from a Git Bash PATH (Git's MinGW and MSYS tools first) only after
 a control shows that PowerShell under that PATH resolves a bare `tar` to Git's
 GNU tar (#680). The conversion route judges the receipt of its one Update and
-never repeats it (#672). Every route is attempted before the script fails.
+never repeats it (#672). An answer of the CLI counts only when it is one JSON
+object and its process ended as that answer implies: exit 0, or for `ok: false`
+its `exitCode`, or 1 when that is 0, null or absent. A spawn error, timeout,
+signal, another status or an `exitCode` that is no exit status fails the route
+even after a complete receipt. Every route is attempted before the script fails.
 Versions come only from the programs.
 Windows phases run in order against the ephemeral runner's actual profile and
 standard folders, because winget/MSI ignore a fictitious LOCALAPPDATA; POSIX uses
@@ -325,21 +329,24 @@ resolution is still tested; custom batch programs are not interpreted as npm
 launchers.
 `harness-npm-conversion-win32.test.ts` holds a Codex or Copilot npm entry with
 the test's own file handle and proves the hold only when Windows refuses the
-hide's own move of that package to its `.claudexor-converted` sibling. It
-releases the handle in the first retry pause, where the Update converts, or
-after a refused Update that must keep the npm copy and offer `retry_update`; a
-second, explicit Update then converts.
+hide's own move of that package to its `.claudexor-converted` sibling. A handle
+released after more than two seconds of real time lets the same Update convert.
+One held through the whole wait, on a synthetic clock, leaves a refused Update
+that must keep the npm copy and offer `retry_update`; a second, explicit Update
+then converts. A Codex entry replaced during the wait stops the conversion and
+stays in place.
 `harness-program-command-win32.test.ts` runs a vendor PowerShell script beside a
 controlled wrong `tar`. Neither seeks or stops another process.
 The Windows step of CI lists its suites by name. It runs `win32-launch.test.ts`
-and `windows-scoped-env.test.ts`, but no step runs the native Windows cases of
-the other suites here or of the folder state and data floor queries (#820,
-#821): the full suite runs only on Linux, where those cases are skipped. To
-qualify a change to them, run on native Windows after `pnpm build`, with no
-credentials; the stopped-root case starts the built CLI and no daemon:
+and `windows-scoped-env.test.ts` on both runners, and
+`harness-npm-conversion-win32.test.ts` separately on `windows-latest`.
+The other native Windows cases here and the folder state and data floor
+queries (#820, #821) are skipped in the full Linux suite. To qualify a change
+to them, run on native Windows after `pnpm build`, with no credentials;
+the stopped-root case starts the built CLI and no daemon:
 
 ```sh
-pnpm vitest run packages/core/src/package-launch.test.ts packages/cli/src/harness-npm-conversion-win32.test.ts packages/cli/src/harness-program-command-win32.test.ts packages/daemon/src/root-authority-floor.test.ts packages/daemon/src/store/project-registration-release.test.ts packages/cli/src/project-registration-http.test.ts packages/cli/src/daemon-floor-command.test.ts packages/cli/src/daemon-floor-stopped-root.test.ts
+pnpm vitest run packages/core/src/package-launch.test.ts packages/cli/src/harness-program-command-win32.test.ts packages/daemon/src/root-authority-floor.test.ts packages/daemon/src/store/project-registration-release.test.ts packages/cli/src/project-registration-http.test.ts packages/cli/src/daemon-floor-command.test.ts packages/cli/src/daemon-floor-stopped-root.test.ts
 pnpm vitest run packages/cli/src/native-login.test.ts -t "Cursor's Windows package at login"
 ```
 
@@ -602,16 +609,22 @@ Tests and local smokes must never touch real user state:
   private root, plus the daemon log, before removal.
   Child diagnostics include the observed exit code and signal, whether stdio
   closed, and bounded stdout and stderr tails.
-- The Windows agy print/ConPTY acceptance reports a failed or timed-out run
-  as the worker's error message (or, without one, the console host's stderr)
-  followed by typed facts: its stage, the in-app runner's exit, allowlisted
-  receipt, input and state facts recorded before the worker's checks and
-  cleanup, and every recorded process not proven gone with its role; a probe
-  that cannot decide stays unknown. The typed facts never carry raw vendor
-  output, OAuth URLs or one-shot input. A cleanup failure is appended to the
-  run's own failure instead of replacing it. Portable controls drive the
-  worker's in-app outcome check with real exited children and the real receipt
-  decoder.
+- The Windows agy print/ConPTY acceptance waits up to ten seconds for a login
+  runner's first state. All its waits share one monotonic budget inside Vitest's
+  90 seconds, so that a hanging run still has time to report. A failed or
+  timed-out run reports the worker's first failure, stored before cleanup and
+  never rewritten, or says that none was stored or why the record is unusable.
+  Typed facts follow: the last stage, the login runner's exit, allowlisted
+  sidecar facts, and every process not proven gone with its role. Once its worker
+  has ended, the console host reports the worker's exit, separately from its own,
+  and what is left in its Windows Job or the error that hid it. An unusable
+  record hides neither. No report quotes raw vendor or login output, OAuth URLs
+  or one-shot input; of stderr it gives only the size and the kind of Node error.
+  A process is its PID and birth: a free PID or another birth proves it gone, and
+  an unread birth stays unknown. PID reuse itself is tested only with injected
+  births. The test stops the host by handle; a deliberately surviving child must
+  be visible before this stop and gone afterwards. A cleanup failure is appended
+  to the run's own failure instead of replacing it.
 - Council regression fixtures exercise actual planner transports and final
   artifacts: retained unverified drafts, original failures, merge selection and
   terminal RunFacts must agree. Check solo/draft/merge prompt guidance through

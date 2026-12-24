@@ -9,12 +9,19 @@ import { dirname, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import {
+  expectProcessesAlive,
+  expectProcessesGone,
+  observeProcesses,
+  processBirthReader,
+} from "../../../scripts/lib/win32-observed-processes.mjs";
 import { killWindowsProcessTree } from "./process-tree.js";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const helper = resolve(packageRoot, "dist", "native", "claudexor-conpty-helper.exe");
 const fixture = resolve(packageRoot, "dist", "native-test", "claudexor-conpty-test-child.exe");
 const protocol = "claudexor-conpty-helper-v1";
+const readBirths = processBirthReader(fixture);
 
 describe.skipIf(process.platform !== "win32")("Win32 ConPTY helper integration", () => {
   it("probes a real HPCON and reports the frozen x64 protocol", () => {
@@ -125,14 +132,19 @@ describe.skipIf(process.platform !== "win32")("Win32 ConPTY helper integration",
       const finished = collect(worker);
       if (!worker.pid) throw new Error("worker PID was not assigned");
       const workerPid = worker.pid;
-      let helperPid = 0;
-      let vendorPid = 0;
-      let descendantPid = 0;
 
       try {
-        ({ helperPid, vendorPid, descendantPid } = await observedPids);
-        const treePids = [workerPid, helperPid, vendorPid, descendantPid];
-        expect(treePids.every(pidAlive)).toBe(true);
+        const { helperPid, vendorPid, descendantPid } = await observedPids;
+        const tree = observeProcesses(
+          [
+            { pid: workerPid, role: "worker" },
+            { pid: helperPid, role: "helper" },
+            { pid: vendorPid, role: "vendor" },
+            { pid: descendantPid, role: "descendant" },
+          ],
+          readBirths,
+        );
+        expectProcessesAlive(tree, readBirths, "worker tree did not read as alive:");
         const termination = killWindowsProcessTree(workerPid);
         expect(termination.pid).toBe(workerPid);
         // taskkill can return a non-zero aggregate result when one enumerated
@@ -140,9 +152,12 @@ describe.skipIf(process.platform !== "win32")("Win32 ConPTY helper integration",
         // four-process postcondition below remains the whole-tree authority.
         expect(termination.status).not.toBe("not_found");
         await withTimeout(finished, 10_000, "worker tree taskkill");
-        await expectPidsGone(treePids);
+        await expectProcessesGone(tree, readBirths, 5_000, "processes survived taskkill:");
       } finally {
-        cleanupPids([workerPid, helperPid, vendorPid, descendantPid]);
+        // Our own handle, never a PID. If taskkill failed, Windows ends the rest:
+        // libuv's Job holds the helper, and the vendor and its descendant are
+        // clients of the helper's pseudoconsole.
+        worker.kill();
       }
     },
   );
@@ -300,28 +315,5 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-  }
-}
-
-async function expectPidsGone(pids: number[]): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (pids.some(pidAlive)) {
-    if (Date.now() >= deadline) throw new Error(`processes survived taskkill: ${pids.join(",")}`);
-    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
-  }
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-function cleanupPids(pids: number[]): void {
-  for (const pid of pids) {
-    if (pid > 0 && pidAlive(pid)) killWindowsProcessTree(pid);
   }
 }

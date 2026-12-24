@@ -48,8 +48,8 @@ export function printJsonLine(value: unknown): void {
   process.stdout.write(JSON.stringify(value) + "\n");
 }
 
-/** On Windows, how long a finished command may stay alive on a stray handle
- *  before the backstop forces termination. The clean path never waits for it. */
+/** How long a finished command may stay alive on a stray handle before the
+ *  backstop forces termination. The clean path never waits for it. */
 const STRAY_HANDLE_EXIT_GRACE_MS = 1_000;
 
 export function exitAfterOutputFlush(code: number): void {
@@ -58,24 +58,35 @@ export function exitAfterOutputFlush(code: number): void {
   // success. Empty writes queue behind every prior write; exit only after both pipes
   // have drained.
   //
-  // On Windows, an empty event loop lets Node dispose the isolate and finish
-  // background work before shutdown. A forced process.exit() raced that work in
-  // Node 24.16 and libuv aborted after valid JSON (nodejs/node#56645, fixed in
-  // Node 24.20.0). Keep the former immediate exit on other platforms. The
-  // Windows-only unref'd backstop fires if a stray handle keeps the loop alive.
+  // Then let the event loop empty: Node disposes the isolate before it joins V8's
+  // worker threads. A forced process.exit() joins them with the isolate alive. A
+  // background compile that waits for a garbage collection, which only this thread
+  // can run, then keeps the finished command alive forever (nodejs/node#64274), and
+  // on Windows before Node 24.20.0 libuv aborts after valid JSON (nodejs/node#56645).
+  // The unref'd backstop forces the exit only if a stray handle keeps the loop alive.
   let pending = 2;
   const flushed = () => {
     pending -= 1;
     if (pending !== 0) return;
-    if (process.platform !== "win32") {
-      process.exit(code);
-      return;
-    }
     process.exitCode = code;
     setTimeout(() => process.exit(code), STRAY_HANDLE_EXIT_GRACE_MS).unref();
   };
-  process.stdout.write("", flushed);
-  process.stderr.write("", flushed);
+  const flush = (stream: NodeJS.WriteStream) => {
+    // Node calls `flushed` for a failed write too, and only then emits `error`.
+    stream.on("error", (error: NodeJS.ErrnoException) => {
+      // A reader that closed first (`| head`) does not change the command's code.
+      // Windows can report that broken pipe as EOF.
+      if (error.code === "EPIPE" || error.code === "EOF") return;
+      // Any other failure lost output, which must not pass for success.
+      code ||= 1;
+      process.exitCode = code;
+      if (stream === process.stdout)
+        process.stderr.write(`claudexor: output is incomplete: ${error.message}\n`);
+    });
+    stream.write("", flushed);
+  };
+  flush(process.stdout);
+  flush(process.stderr);
 }
 
 /**

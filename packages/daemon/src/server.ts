@@ -83,8 +83,8 @@ export interface DaemonOptions extends RuntimeReplacementAuthority {
   onRunTerminal?: (runId: string, threadId?: string) => void;
   /** Best-effort observer after a durable terminal; it must not throw. */
   onCommandTerminal?: (record: JobRecord) => void;
-  /** Called when a job carrying `params.turnId` fails before binding a run;
-   * persists one sanitized typed problem on the turn without dropping recovery fields. */
+  /** Called when a job carrying `params.turnId` fails before binding a run, to persist one sanitized
+   * typed problem with its recovery fields. A queued Stop's is written in the Stop's own commit. */
   onTurnEnqueueFailed?: (turnId: string, problem: TurnEnqueueProblemValue) => void;
   /** Best-effort observer for background coalesced command-prune errors. */
   onMaintenanceError?: (error: unknown) => void;
@@ -106,7 +106,7 @@ export class DaemonServer {
   private readonly followers = new RpcFollowers();
   private readonly queue: AdmissionJob[] = [];
   private readonly activeJobs = new Map<string, AdmissionJob>();
-  private readonly cancelled = new Set<string>();
+  private readonly cancelled = new Map<string, CancelReasonCode | undefined>();
   private readonly holds: DeadlineHolds;
   private readonly controllers = new Map<string, JobAbortController>();
   private readonly timeLimits = new RunTimeLimits();
@@ -418,7 +418,7 @@ export class DaemonServer {
   ): { id: string; cancelled: true; deferredMessageStop: DeferredMessageStopReport } {
     const rec = this.getRecord(jid);
     if (!rec) throw new Error(`no such job: ${jid}`);
-    this.cancelled.add(jid);
+    this.cancelled.set(jid, this.cancelled.get(jid) ?? reasonCode); // the first named reason stays
     const index = this.queue.findIndex((job) => job.id === jid);
     if (rec.state === "queued" || (index !== -1 && isTerminalLifecycle(rec.state))) {
       try {
@@ -479,11 +479,11 @@ export class DaemonServer {
   private updateRecord(record: JobRecord, patch: Partial<JobRecord>): JobRecord {
     const store = commandStoreForId(this.commands, record.id);
     if (!store) throw new Error(`command authority lost job ${record.id}`);
-    const next = store.update(record.id, patch, this.deadlines.closeAtCommit(record.id));
+    const refusal = this.deadlines.queuedStop(record, patch, this.cancelled.get(record.id));
+    const next = store.update(record.id, patch, this.deadlines.closeAtCommit(record.id), refusal);
     if (isTerminalLifecycle(next.state)) this.deadlines.close(record.id);
-    if (isTerminalLifecycle(next.state) && !isTerminalLifecycle(record.state)) {
+    if (isTerminalLifecycle(next.state) && !isTerminalLifecycle(record.state))
       this.opts.onCommandTerminal?.(next);
-    }
     return next;
   }
 

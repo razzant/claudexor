@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <process.h>
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,34 @@ static int parse_exit(const wchar_t *value) {
   long parsed = wcstol(value, &end, 10);
   if (end == value || *end != L'\0' || parsed < 0 || parsed > 255) return 2;
   return (int)parsed;
+}
+
+/* A process's creation FILETIME; 0 means unread. Windows gives a freed PID to
+ * the next process, so only the PID and this birth together name one. */
+static ULONGLONG process_birth(HANDLE process) {
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
+  return ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
+}
+
+/* Answers for one PID: the birth of the process that has it now, "gone", or
+ * the error that hid it. */
+static void print_process_birth(DWORD pid) {
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  DWORD exit_code = STILL_ACTIVE;
+  int gone = process == NULL
+                 ? GetLastError() == ERROR_INVALID_PARAMETER
+                 : GetExitCodeProcess(process, &exit_code) &&
+                       exit_code != STILL_ACTIVE;
+  ULONGLONG birth = gone || process == NULL ? 0 : process_birth(process);
+  if (gone)
+    printf("BIRTH|%lu|gone|END\n", (unsigned long)pid);
+  else if (birth == 0)
+    printf("BIRTH|%lu|error-%lu|END\n", (unsigned long)pid,
+           (unsigned long)GetLastError());
+  else
+    printf("BIRTH|%lu|%llu|END\n", (unsigned long)pid, birth);
+  if (process != NULL) CloseHandle(process);
 }
 
 static int run_interactive(void) {
@@ -170,13 +199,14 @@ static int append_fake_evidence(const wchar_t *home, const char *mode,
   wchar_t *updater = environment_value(L"AGY_CLI_DISABLE_AUTO_UPDATE");
   char line[256];
   int length = snprintf(
-      line, sizeof(line), "FAKE\t%s\t%s\t%lu\t%u\t%d\t%d\t%d\t%d\t%d\t%d\n",
+      line, sizeof(line),
+      "FAKE\t%s\t%s\t%lu\t%u\t%d\t%d\t%d\t%d\t%d\t%d\t%llu\n",
       mode, command, (unsigned long)GetCurrentProcessId(),
       (unsigned)GetConsoleCP(), GetConsoleWindow() != NULL ? 1 : 0,
       conin_available(), stdin_eof,
       user_profile != NULL && wcscmp(home, user_profile) == 0 ? 1 : 0,
       updater != NULL && _wcsicmp(updater, L"true") == 0 ? 1 : 0,
-      provider_keys_absent());
+      provider_keys_absent(), process_birth(GetCurrentProcess()));
   free(user_profile);
   free(updater);
   int ok = length > 0 && (size_t)length < sizeof(line) &&
@@ -205,6 +235,39 @@ static int console_control(void) {
   return available ? 0 : 74;
 }
 
+/* The Job that this host and every process it starts from here on belong to,
+ * detached or not. Its only handle stays open on purpose, so Windows ends them
+ * all when this host ends: a test stops its own host and never a PID. */
+static HANDLE own_started_processes(void) {
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+  ZeroMemory(&limits, sizeof(limits));
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  HANDLE job = CreateJobObjectW(NULL, NULL);
+  if (job != NULL &&
+      SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                              sizeof(limits)) &&
+      AssignProcessToJobObject(job, GetCurrentProcess()))
+    return job;
+  return NULL;
+}
+
+/* Every other process still in the Job, whether or not a test knows of it. */
+static int print_job_members(HANDLE job) {
+  union {
+    JOBOBJECT_BASIC_PROCESS_ID_LIST list;
+    BYTE room[4096];
+  } members;
+  if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, &members,
+                                 sizeof(members), NULL))
+    return 0;
+  for (DWORD index = 0; index < members.list.NumberOfProcessIdsInList;
+       index += 1) {
+    DWORD pid = (DWORD)members.list.ProcessIdList[index];
+    if (pid != GetCurrentProcessId()) print_process_birth(pid);
+  }
+  return 1;
+}
+
 static int console_host(int argc, wchar_t **argv) {
   if (argc < 4) return 76;
   HANDLE captured_output = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -221,10 +284,31 @@ static int console_host(int argc, wchar_t **argv) {
     (void)FreeConsole();
     return 79;
   }
-  intptr_t child = _wspawnv(_P_WAIT, argv[2], (const wchar_t *const *)&argv[2]);
+  HANDLE job = own_started_processes();
+  if (job == NULL) {
+    (void)FreeConsole();
+    return 90;
+  }
+  /* errno, read before any other call, tells a worker that never started from
+   * one that exited with -1. */
+  errno = 0;
+  intptr_t worker = _wspawnv(_P_WAIT, argv[2], (const wchar_t *const *)&argv[2]);
+  int spawn_error = errno;
   (void)FreeConsole();
-  if (child < 0 || child > 255) return 80;
-  return (int)child;
+  if (worker == -1 && spawn_error != 0) return 80;
+  /* Exiting now would close the Job and end a survivor before the test could
+   * find it. Name what is left, report the worker's exit and the Job list as
+   * two facts, and stay until the test stops us. If the test process dies
+   * first, leave after five minutes, far past the test's 90 s limit: our exit
+   * closes our own Job and nothing else. */
+  unsigned long worker_exit = (unsigned long)(DWORD)worker;
+  if (print_job_members(job))
+    printf("HOST_REPORT|%lu|listed|END\n", worker_exit);
+  else
+    printf("HOST_REPORT|%lu|error-%lu|END\n", worker_exit,
+           (unsigned long)GetLastError());
+  if (fflush(stdout) == 0) Sleep(5 * 60 * 1000);
+  return 91;
 }
 
 static BOOL WINAPI stall_close_handler(DWORD control_type) {
@@ -255,6 +339,8 @@ static int spawn_descendant(const wchar_t *self, BOOL stream_output,
   }
   free(command);
   CloseHandle(process.hThread);
+  print_process_birth(GetCurrentProcessId());
+  print_process_birth(process.dwProcessId);
   printf("PIDS|%lu|%lu|END\n", (unsigned long)GetCurrentProcessId(),
          (unsigned long)process.dwProcessId);
   fflush(stdout);
@@ -403,6 +489,11 @@ int wmain(int argc, wchar_t **argv) {
             stdout);
     }
     fflush(stdout);
+    return 0;
+  }
+  if (argc >= 3 && wcscmp(argv[1], L"--process-births") == 0) {
+    for (int index = 2; index < argc; index += 1)
+      print_process_birth(wcstoul(argv[index], NULL, 10));
     return 0;
   }
   if (argc == 2 && wcscmp(argv[1], L"--console-state") == 0) {

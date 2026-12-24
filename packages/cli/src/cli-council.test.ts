@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   enqueueAndAwait: vi.fn(),
   fetchCouncil: vi.fn(),
   controlApiFetch: vi.fn(),
+  exit: vi.fn(),
 }));
 vi.mock("./daemon-run.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./daemon-run.js")>()),
@@ -28,6 +29,12 @@ vi.mock("./live.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./live.js")>()),
   followRun: async () => {},
   controlApiFetch: mocks.controlApiFetch,
+}));
+
+// A test worker's event loop never empties, so the exit code is read here.
+vi.mock("./cli-io.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cli-io.js")>()),
+  exitAfterOutputFlush: mocks.exit,
 }));
 
 function planner(id: string, bad: boolean): HarnessAdapter {
@@ -184,7 +191,6 @@ describe("Council human CLI terminal display", () => {
         return { runId: result.runId, runDir: result.runDir, status: result.lifecycle };
       });
       const priorArgv = process.argv;
-      const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
       let output = "";
       let errors = "";
       const capture =
@@ -207,7 +213,7 @@ describe("Council human CLI terminal display", () => {
       process.argv = [process.execPath, "claudexor", "plan", "Prepare the plan", "--council"];
       try {
         await import("./cli.js");
-        await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), { timeout: 2_500 });
+        await vi.waitFor(() => expect(mocks.exit).toHaveBeenCalledWith(0), { timeout: 2_500 });
       } finally {
         process.argv = priorArgv;
         stdout.mockRestore();

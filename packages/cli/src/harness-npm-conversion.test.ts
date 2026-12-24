@@ -98,7 +98,12 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-function virtualTime(duringFirstWait?: (advance: (ms: number) => void) => void) {
+/** The whole retry window, spelled out here so that a changed constant fails. */
+const WINDOW_MS = 15_000;
+
+/** A clock only the retry pauses move. `duringWait` runs once, in the first
+ * pause that reaches `from` milliseconds after the refusal. */
+function virtualTime(duringWait?: (advance: (ms: number) => void) => void, from = 0) {
   let now = 0;
   const advance = (ms: number) => {
     now += ms;
@@ -107,8 +112,9 @@ function virtualTime(duringFirstWait?: (advance: (ms: number) => void) => void) 
   const wait = vi.spyOn(Atomics, "wait").mockImplementation((...args: unknown[]) => {
     faults.log.push("wait");
     advance(args[3] as number);
-    const during = duringFirstWait;
-    duringFirstWait = undefined;
+    if (now < from) return "timed-out";
+    const during = duringWait;
+    duringWait = undefined;
     during?.(advance);
     return "timed-out";
   });
@@ -323,7 +329,56 @@ describe("Windows npm conversion hide refusals", () => {
     },
   );
 
-  it("reports the first persistent refusal at the 2 s boundary and keeps the old copy", async () => {
+  // Retries start 50, 150, 350 and 750 ms after the first refusal, then every 400 ms.
+  it.each([
+    { refusals: 8, ms: 2_350 },
+    { refusals: 39, ms: 14_750 },
+  ])(
+    "converts in the same Update once Windows allows the move after $ms ms",
+    async ({ refusals, ms }) => {
+      const copy = conversionFixture();
+      faults.refusals = Array<string>(refusals).fill("EPERM");
+      const time = virtualTime();
+      const receipt = await copy.update();
+      expect(receipt).toMatchObject({
+        ok: true,
+        problem: null,
+        after: { path: copy.installed, version: "2.0.0" },
+      });
+      expect(renames()).toHaveLength(refusals + 1);
+      expect(time.elapsed()).toBe(ms);
+      expectRetryReceipt(receipt.limitations, "EPERM", ms);
+      expectNoRetrySpawns();
+      for (const path of [copy.pkg, copy.hidden, copy.launcher])
+        expect(existsSync(path)).toBe(false);
+    },
+  );
+
+  it("stops at a package changed 10 s into the wait and keeps the new bytes", async () => {
+    const copy = conversionFixture();
+    const manifest = join(copy.pkg, "package.json");
+    const updated = readFileSync(manifest, "utf8").replace("1.0.0", "3.0.0");
+    faults.refusals = Array<string>(64).fill("EPERM");
+    const time = virtualTime(() => writeFileSync(manifest, updated), 10_000);
+    const receipt = await copy.update();
+    expect(receipt).toMatchObject({
+      ok: false,
+      problem: {
+        code: "conversion_source_changed",
+        message: expect.stringContaining("the npm package manifest changed"),
+        requiredActions: [],
+      },
+      after: { path: copy.entry, version: "1.0.0" },
+    });
+    // The first pause to reach 10 s ends at 10,350 ms; no other follows it.
+    expect(time.elapsed()).toBe(10_350);
+    expectRetryReceipt(receipt.limitations, "EPERM", 10_350);
+    expectNoRetrySpawns();
+    expectOldCopy(copy);
+    expect(readFileSync(manifest, "utf8")).toBe(updated);
+  });
+
+  it("reports the first persistent refusal at the 15 s deadline and keeps the old copy", async () => {
     const copy = conversionFixture();
     faults.refusals = ["EPERM", ...Array<string>(64).fill("EACCES")];
     const time = virtualTime();
@@ -337,15 +392,15 @@ describe("Windows npm conversion hide refusals", () => {
     });
     // The failed move, not the installer, is the problem; its first error stays exact.
     expect(receipt.problem?.context).toEqual({
-      windowsRenameRefusal: { path: copy.pkg, dest: copy.hidden, attempts, elapsedMs: 2_000 },
+      windowsRenameRefusal: { path: copy.pkg, dest: copy.hidden, attempts, elapsedMs: WINDOW_MS },
     });
     expect(receipt.problem?.message).toBe(
-      `Npm conversion could not move the old npm package aside: EPERM: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${attempts} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Run the same Update again when nothing is using it.`,
+      `Npm conversion could not move the old npm package aside: EPERM: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${attempts} attempts within ${WINDOW_MS} ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Run the same Update again when nothing is using it.`,
     );
-    expect(attempts).toBeGreaterThan(1);
-    expect(faults.refusals.length).toBeGreaterThan(0);
-    expect(time.elapsed()).toBe(2_000);
-    expectRetryReceipt(receipt.limitations, "EPERM", 2_000);
+    // The last one started at 14,750 ms; none starts at the deadline itself.
+    expect(attempts).toBe(40);
+    expect(time.elapsed()).toBe(WINDOW_MS);
+    expectRetryReceipt(receipt.limitations, "EPERM", WINDOW_MS);
     expectNoRetrySpawns();
     expectOldCopy(copy);
   });
@@ -399,7 +454,12 @@ describe("Windows npm conversion hide refusals", () => {
         code: "EBUSY",
         requiredActions: ["retry_update"],
         context: {
-          windowsRenameRefusal: { path: copy.pkg, dest: copy.hidden, attempts, elapsedMs: 2_000 },
+          windowsRenameRefusal: {
+            path: copy.pkg,
+            dest: copy.hidden,
+            attempts,
+            elapsedMs: WINDOW_MS,
+          },
         },
       },
       after: { path: copy.entry, version: "1.0.0" },
@@ -409,7 +469,7 @@ describe("Windows npm conversion hide refusals", () => {
       ["update", "--version", "2.1.0"],
     ]);
     expect(receipt.problem?.message).toBe(
-      `Npm conversion could not move the old npm package aside: EBUSY: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${attempts} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Request 2.1.0 again when nothing is using it.`,
+      `Npm conversion could not move the old npm package aside: EBUSY: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${attempts} attempts within ${WINDOW_MS} ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Request 2.1.0 again when nothing is using it.`,
     );
     // The installer's exit stays in the limitations, once as the exit and once beside the move.
     expect(receipt.limitations).toContain("Vendor installer exit status: 17.");
@@ -417,7 +477,7 @@ describe("Windows npm conversion hide refusals", () => {
     expect(receipt.limitations.join(" ")).not.toContain("npm copy conversion failed");
     // One installer call and one exact-version command; nothing repeats either.
     expect(faults.log.filter((event) => event === "exact")).toHaveLength(1);
-    expectRetryReceipt(receipt.limitations, "EBUSY", 2_000);
+    expectRetryReceipt(receipt.limitations, "EBUSY", WINDOW_MS);
     expectNoRetrySpawns();
     expectOldCopy(copy);
   });
@@ -445,9 +505,9 @@ describe("Windows npm conversion hide refusals", () => {
         after: { path: copy.entry, realPath: copy.entry, version: answer || null },
       });
       expect(receipt.problem?.message).toBe(
-        `Npm conversion could not move the old npm package aside: EPERM: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${renames().length} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) ${facts}`,
+        `Npm conversion could not move the old npm package aside: EPERM: synthetic refusal, rename '${copy.pkg}' -> '${copy.hidden}'. Windows refused all ${renames().length} attempts within ${WINDOW_MS} ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) ${facts}`,
       );
-      expectRetryReceipt(receipt.limitations, "EPERM", 2_000);
+      expectRetryReceipt(receipt.limitations, "EPERM", WINDOW_MS);
       expectOldCopy(copy);
     },
   );
@@ -467,7 +527,7 @@ describe("Windows npm conversion hide refusals", () => {
       after: { path: copy.entry, version: "1.0.0" },
     });
     expect(receipt.limitations).toContain(
-      `Npm conversion recovery could not move ${copy.pkg} aside: Windows refused all ${renames().length} attempts within 2000 ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Run Update when nothing is using it.`,
+      `Npm conversion recovery could not move ${copy.pkg} aside: Windows refused all ${renames().length} attempts within ${WINDOW_MS} ms, so conversion removed nothing. The npm copy at ${copy.entry} (real path ${copy.entry}) is still selected and reports 1.0.0, as it did just before the move. Its folder may still be in use: Windows can refuse to move a folder while a program has a file in it open. Run Update when nothing is using it.`,
     );
     // The recovery's own first error stays recorded before the advice.
     expect(receipt.limitations).toContainEqual(
@@ -546,7 +606,7 @@ describe("Windows npm conversion hide refusals", () => {
       faults.refusals = ["EPERM"];
       let lateRead = false;
       const time = virtualTime((advance) => {
-        if (where === "wake") advance(2_001);
+        if (where === "wake") advance(WINDOW_MS + 1);
         faults.beforeStat = (path, options) => {
           const hit =
             where === "wake"
@@ -554,7 +614,7 @@ describe("Windows npm conversion hide refusals", () => {
               : path === (where === "launcher proof" ? copy.launcher : copy.hidden);
           if (!hit) return;
           lateRead = true;
-          if (where !== "wake") advance(2_001);
+          if (where !== "wake") advance(WINDOW_MS + 1);
           faults.beforeStat = null;
         };
       });
@@ -566,7 +626,7 @@ describe("Windows npm conversion hide refusals", () => {
       expect(lateRead).toBe(where !== "wake");
       expect(renames()).toEqual(["rename refused EPERM"]);
       expect(time.wait).toHaveBeenCalledOnce();
-      expect(time.elapsed()).toBeGreaterThan(2_000);
+      expect(time.elapsed()).toBeGreaterThan(WINDOW_MS);
       expectRetryReceipt(receipt.limitations, "EPERM", time.elapsed());
       expectOldCopy(copy);
     },

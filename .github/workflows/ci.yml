@@ -488,6 +488,12 @@ jobs:
           node --input-type=module -e 'import {readFileSync} from "node:fs"; const r=JSON.parse(readFileSync(process.env.OUT,"utf8").trim().split("\n").at(-1)); if(r.integrity?.ok!==true || !(r.flusher.counters.barriers>0) || !(r.flushed?.n>0)) throw new Error("store load smoke did not prove integrity and flush completion");'
           if ($LASTEXITCODE -ne 0) { throw "store load smoke did not pass" }
 
+      # Real NTFS refusals under the test's own file handle (#672). The suite
+      # starts no installer or other process.
+      - name: Windows npm conversion under a held file (no credentials)
+        if: matrix.runner == 'windows-latest'
+        run: pnpm vitest run packages/cli/src/harness-npm-conversion-win32.test.ts
+
       # TEST-ONLY diagnostics for the intermittent Copilot npm->native
       # conversion failure (#672). Prepared BEFORE the smoke and in a separate
       # process, so a later real rename failure is captured with observers that

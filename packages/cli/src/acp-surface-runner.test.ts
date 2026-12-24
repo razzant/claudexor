@@ -586,6 +586,48 @@ describe("ACP prompt with an async question (#628)", () => {
   });
 });
 
+describe("ACP prompt of a client that left (#822)", () => {
+  it("ends its uploads and sends no turn, with no cancel signal beside it", async () => {
+    const daemonRun = await import("./daemon-run.js");
+    const live = await import("./live.js");
+    const disconnected = new AbortController();
+    const left = new Error("client left");
+    const ensureSpy = vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
+      client: {},
+      addr,
+    } as never);
+    const controlSpy = vi.spyOn(live, "controlApiFetch").mockImplementation(async (_addr, path) => {
+      if (path === "/threads/thread-1")
+        return Response.json({ thread: { id: "thread-1", repoRoot: "/repo" } });
+      disconnected.abort(left);
+      return Response.json({ uploadId: "up", state: "open", receivedBytes: 0, expectedBytes: 1 });
+    });
+    const image = { kind: "image", mime: "image/png", name: "acp-image-1", data: "YQ==" };
+    try {
+      await expect(
+        acpSessionQuery(
+          {
+            mode: "__acp_session_prompt",
+            sessionId: "thread-1",
+            prompt: "work",
+            attachments: [image, image],
+          },
+          { disconnected: disconnected.signal },
+          {} as never,
+        ),
+      ).rejects.toBe(left);
+      expect(controlSpy.mock.calls.map(([, path, init]) => [init?.method ?? "GET", path])).toEqual([
+        ["GET", "/threads/thread-1"],
+        ["POST", "/uploads"],
+        ["DELETE", "/uploads/up"],
+      ]);
+    } finally {
+      ensureSpy.mockRestore();
+      controlSpy.mockRestore();
+    }
+  });
+});
+
 describe("ACP terminal primary-output projection", () => {
   const unavailableDetail = {
     applyEligibility: null,

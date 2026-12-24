@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { RunnerHooks } from "@claudexor/acp-server";
 import { noProjectRepoRoot } from "@claudexor/util";
 import {
   TERMINAL_LIFECYCLES,
@@ -212,17 +213,12 @@ export function projectAcpRunControls(input: Record<string, unknown>): Record<st
   return controls;
 }
 
-type Hooks = {
-  onEvent?: (event: unknown) => void;
-  onInteraction?: (ctx: any) => Promise<any | null>;
-  signal?: AbortSignal;
-};
-
 type Bridges = {
+  /** Answers whether the daemon has taken the cancel. */
   cancel: (
     addr: ControlApiAddress,
     signal: AbortSignal,
-  ) => (info: { runId: string }) => Promise<void>;
+  ) => (info: { runId: string }) => Promise<boolean>;
   /** Prompts run beside the poll loop; the caller's cancel or close() ends any left open. */
   interactions: (
     addr: ControlApiAddress,
@@ -234,7 +230,7 @@ type Bridges = {
 /** Daemon-thread implementation behind the official ACP protocol projection. */
 export async function acpSessionQuery(
   p: any,
-  hooks: Hooks | undefined,
+  hooks: RunnerHooks | undefined,
   bridges: Bridges,
 ): Promise<unknown> {
   const { client, addr, engine } = await ensureDaemon();
@@ -243,7 +239,8 @@ export async function acpSessionQuery(
     path: string,
     init: RequestInit = {},
   ): Promise<Record<string, unknown>> => {
-    const response = await controlApiFetch(addr, path, init);
+    // Once `expired` aborts, fetch ends what is still out and sends nothing more.
+    const response = await controlApiFetch(addr, path, { signal: hooks?.expired, ...init });
     const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (!response.ok) {
       throw controlProblemError(
@@ -386,9 +383,19 @@ export async function acpSessionQuery(
   }
   if (p.mode !== "__acp_session_prompt") throw new Error(`unknown ACP action ${p.mode}`);
 
-  const attachments = await uploadAttachments(addr, p.attachments);
+  // Either one ends the uploads.
+  const ended =
+    hooks?.signal && hooks.disconnected
+      ? AbortSignal.any([hooks.signal, hooks.disconnected])
+      : (hooks?.signal ?? hooks?.disconnected);
+  const attachments = await uploadAttachments(addr, p.attachments, ended);
   const controls = projectAcpRunControls(p);
-  const started = await request(`/threads/${encodeURIComponent(sessionId)}/turns`, {
+  // A client that left or cancelled before its turn was sent starts no run.
+  hooks?.disconnected?.throwIfAborted();
+  if (hooks?.signal?.aborted)
+    return { status: "cancelled", summary: "Cancelled before the turn was sent." };
+  const turns = `/threads/${encodeURIComponent(sessionId)}/turns`;
+  const turn = {
     method: "POST",
     headers: { "content-type": "application/json", "Idempotency-Key": randomUUID() },
     body: JSON.stringify({
@@ -396,10 +403,30 @@ export async function acpSessionQuery(
       ...(attachments.length > 0 ? { attachments } : {}),
       ...controls,
     }),
-  });
-  const jobId = String(started["jobId"] ?? started["runId"] ?? "");
-  let runId = typeof started["runId"] === "string" ? started["runId"] : "";
-  let runDir = typeof started["runDir"] === "string" ? started["runDir"] : "";
+  };
+  // The receipt waits for the run to start, up to 30 seconds. A cancel does not: the daemon also
+  // finds the job by the turn's own key and body. One without that lookup leaves it to the receipt.
+  const receipt = request(turns, turn).then(startedJob);
+  const lookup = async () => startedJob((await request(`${turns}/lookup`, turn))["handle"]);
+  let waiting = true;
+  const cancelledJob = async () => {
+    await new Promise((resolve) =>
+      hooks?.signal?.addEventListener("abort", resolve, { once: true }),
+    );
+    while (waiting) {
+      const found = await lookup().catch(() => null);
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return receipt;
+  };
+  let { jobId, runId, runDir } = await Promise.race([receipt, cancelledJob()])
+    .finally(() => (waiting = false))
+    .catch((error: unknown) => {
+      if (!hooks?.signal?.aborted) throw error;
+      // Perhaps only the answer was lost, and the cancel has to reach the job it would have named.
+      return lookup().catch(() => Promise.reject(error));
+    });
   const cancel = hooks?.signal ? bridges.cancel(addr, hooks.signal) : null;
   const interactions = hooks?.onInteraction
     ? bridges.interactions(addr, hooks.onInteraction, hooks.signal)
@@ -408,17 +435,26 @@ export async function acpSessionQuery(
   let terminal = false;
   try {
     for (;;) {
+      hooks?.expired?.throwIfAborted();
+      // By job id while no run is bound.
+      const taken = await cancel?.({ runId: runId || jobId });
+      // Nobody reads this turn any more, and an uncancelled run belongs to the daemon. A cancel it
+      // has not taken is repeated, as for a client that stays, until the run or the time is over.
+      if (taken || !hooks?.signal?.aborted) hooks?.disconnected?.throwIfAborted();
+      hooks?.expired?.throwIfAborted();
       const record = await client.status(jobId);
+      hooks?.expired?.throwIfAborted();
       runId = record.runId ?? runId;
       runDir = record.runDir ?? runDir;
       if (runId) {
         events?.start(runId);
-        if (cancel) await cancel({ runId });
         // Never waits for a prompt, so the cancel above and the terminal below
         // are still observed; only a blocking prompt's failure rejects here.
         if (interactions) await interactions({ runId });
       }
       if (TERMINALS.has(record.state)) {
+        // Nobody is left to read the result.
+        hooks?.disconnected?.throwIfAborted();
         terminal = true;
         const detail = await projectTerminalTurnDetail(
           addr,
@@ -438,7 +474,7 @@ export async function acpSessionQuery(
         // lacks). Empty/null for non-plan turns and ready plans. ONE degrading
         // detail read feeds all terminal projections (projectTerminalTurnDetail).
         return {
-          runId,
+          runId: runId || null,
           runDir,
           status: record.state,
           summary,
@@ -451,6 +487,14 @@ export async function acpSessionQuery(
     interactions?.close();
     await events?.close(terminal);
   }
+}
+
+/** The job a start's answer names, by its id or its run's alone. One that broke off names none. */
+function startedJob(answer: any): { jobId: string; runId: string; runDir: string } {
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  const [jobId, runId, runDir] = [answer?.jobId, answer?.runId, answer?.runDir].map(text);
+  if (!jobId && !runId) throw new Error("The daemon's answer names no job. The run may continue.");
+  return { jobId: jobId || runId, runId, runDir };
 }
 
 function sessionRecord(thread: Record<string, unknown>): {
@@ -473,13 +517,16 @@ function sessionRecord(thread: Record<string, unknown>): {
   };
 }
 
+/** Once `signal` aborts nothing new begins, and an upload left without its resource is deleted. */
 async function uploadAttachments(
   addr: ControlApiAddress,
   input: unknown,
+  signal?: AbortSignal,
 ): Promise<Array<{ resourceId: string }>> {
   if (!Array.isArray(input) || input.length === 0) return [];
   const refs: Array<{ resourceId: string }> = [];
   for (const item of input) {
+    if (signal?.aborted) break;
     if (!item || typeof item !== "object") continue;
     const value = item as Record<string, unknown>;
     const bytes = Buffer.from(String(value["data"] ?? ""), "base64");
@@ -496,26 +543,39 @@ async function uploadAttachments(
     const upload = (await create.json().catch(() => ({}))) as Record<string, unknown>;
     if (!create.ok) throw new Error(`ACP attachment create failed (HTTP ${create.status})`);
     const uploadId = String(upload["uploadId"] ?? "");
-    const put = await controlApiFetch(addr, `/uploads/${encodeURIComponent(uploadId)}/bytes`, {
-      method: "PUT",
-      headers: { "content-type": "application/octet-stream" },
-      body: bytes,
-    });
-    if (!put.ok) throw new Error(`ACP attachment upload failed (HTTP ${put.status})`);
-    const finalize = await controlApiFetch(
-      addr,
-      `/uploads/${encodeURIComponent(uploadId)}/finalize`,
-      {
+    const path = `/uploads/${encodeURIComponent(uploadId)}`;
+    let finalized = false;
+    try {
+      signal?.throwIfAborted();
+      const put = await controlApiFetch(addr, `${path}/bytes`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: bytes,
+        signal,
+      });
+      if (!put.ok) throw new Error(`ACP attachment upload failed (HTTP ${put.status})`);
+      signal?.throwIfAborted();
+      // Never aborted: its answer decides whether the upload may still be deleted.
+      const finalize = await controlApiFetch(addr, `${path}/finalize`, {
         method: "POST",
         headers: { "content-type": "application/json", "Idempotency-Key": randomUUID() },
         body: JSON.stringify({
           expectedSha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
         }),
-      },
-    );
-    const resource = (await finalize.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!finalize.ok) throw new Error(`ACP attachment finalize failed (HTTP ${finalize.status})`);
-    refs.push({ resourceId: String(resource["resourceId"] ?? "") });
+      });
+      const resource = (await finalize.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!finalize.ok) throw new Error(`ACP attachment finalize failed (HTTP ${finalize.status})`);
+      finalized = true;
+      refs.push({ resourceId: String(resource["resourceId"] ?? "") });
+    } catch (error) {
+      if (!signal?.aborted || error !== signal.reason) throw error;
+    } finally {
+      if (!finalized)
+        await controlApiFetch(addr, path, {
+          method: "DELETE",
+          signal: AbortSignal.timeout(2_000),
+        }).catch(() => {});
+    }
   }
   return refs;
 }

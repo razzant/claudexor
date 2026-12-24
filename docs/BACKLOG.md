@@ -305,8 +305,11 @@ deferred; they are recorded here now.
 
 - C2: `claudexor follow` reports "stream ended without a terminal event" on
   some successful runs.
-- C3: cancelling a QUEUED run emits no head ping / `enqueue_error` — the
-  thread view can miss the cancellation.
+- C3 (PARTIALLY SHIPPED, 2026-12-24): a Stop of a queued run now records its
+  reason on the turn and pings the thread head, in the Stop's own commit. STILL
+  OPEN (this row): a turn that an older engine left blank this way stays blank.
+  It reads as still starting, Retry refuses it, and it holds its thread's
+  closure. No startup pass repairs it.
 - E1: fd-based no-follow TOCTOU closure for scoped file serving.
 - E2: daemon↔app protocol version handshake/negotiation.
 - E3: engine-typed `queuedAt`/`startedAt`/`terminalAt` timestamps.

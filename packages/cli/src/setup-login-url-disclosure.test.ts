@@ -266,6 +266,34 @@ describe("terminal sign-in URL detection", () => {
     ).toBeNull();
   });
 
+  it("keeps the whole URL when a chunk ends inside a terminal control", () => {
+    const url = "https://accounts.example.test/o/oauth2/auth?state=s1";
+    const lastEmitted = (chunks: string[]) => {
+      const detector = createOAuthUrlDetector();
+      return chunks.map((chunk) => detector.push(Buffer.from(chunk))).findLast(Boolean);
+    };
+    const cutShort: string[][] = [];
+    for (const control of [
+      "\u001b[m",
+      "\u001b[1;34m",
+      "\u001b[?25l",
+      "\u001b[2 q",
+      "\u001b]0;title\u0007",
+      "\u001b]8;;\u001b\\",
+    ]) {
+      for (let at = 0; at <= url.length; at += 1) {
+        const stream = `Visit ${url.slice(0, at)}${control}${url.slice(at)} to continue\n`;
+        expect(lastEmitted([stream])).toBe(url);
+        for (let cut = 1; cut < stream.length; cut += 1) {
+          const chunks = [stream.slice(0, cut), stream.slice(cut)];
+          if (lastEmitted(chunks) !== url) cutShort.push(chunks);
+        }
+        if (lastEmitted([...stream]) !== url) cutShort.push([...stream]);
+      }
+    }
+    expect(cutShort.slice(0, 1)).toEqual([]);
+  });
+
   it("detector catches a URL split across chunks and reports exactly once", () => {
     const detector = createOAuthUrlDetector();
     expect(detector.push(Buffer.from("Visit https://auth.openai.com/oa"))).toBeNull();

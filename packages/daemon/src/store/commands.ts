@@ -1,4 +1,4 @@
-import { RunEvent, type RunTelemetry } from "@claudexor/schema";
+import { RunEvent, type RunTelemetry, type TurnEnqueueProblem } from "@claudexor/schema";
 import {
   commandDigests,
   validateCommandKey,
@@ -36,7 +36,7 @@ import type { PartitionGeneration } from "./partitions.js";
 import type { EngineStore } from "./store.js";
 import type { SqlTerminalFiles } from "./terminal-files.js";
 import { applyTerminalInTx, storedTerminal } from "./run-events.js";
-import { markTurnDispatchedInTx } from "./thread-rows.js";
+import { markTurnDispatchedInTx, recordTurnRefusalInTx } from "./thread-rows.js";
 import {
   claimResourceUsesInTx,
   referencedResourceIds,
@@ -292,10 +292,11 @@ export class SqlCommandStore implements CommandStorePort {
     id: string,
     patch: Partial<JobRecord>,
     onCommitted?: (record: JobRecord) => void,
+    refusal?: TurnEnqueueProblem,
   ): JobRecord {
     const row = commandRow(this.store, id, this.generation.pid);
     if (!row) throw new Error(`no such job: ${id}`);
-    return this.writeUpdate(row, this.nextRecord(row, patch), false, onCommitted);
+    return this.writeUpdate(row, this.nextRecord(row, patch), false, onCommitted, refusal);
   }
 
   /** The record an update writes: the patch over the row, with a durable
@@ -521,6 +522,7 @@ export class SqlCommandStore implements CommandStorePort {
     next: JobRecord,
     recreateTerminalFiles = false,
     onCommitted?: (record: JobRecord) => void,
+    refusal?: TurnEnqueueProblem,
   ): JobRecord {
     const prepared = this.prepare(next, row);
     const { params: _params, ...record } = next;
@@ -537,6 +539,15 @@ export class SqlCommandStore implements CommandStorePort {
         )
           this.options.obligations.create("terminal_files", next.runId, this.generation.pid, {});
         this.events.appendInTx(tx, event);
+        if (refusal && row.turn_id)
+          recordTurnRefusalInTx(
+            tx,
+            this.blobs,
+            this.generation,
+            row.turn_id,
+            refusal,
+            "queued_stop",
+          );
         tx.changes.blobChanged(
           row.params_sha,
           row.result_sha,
