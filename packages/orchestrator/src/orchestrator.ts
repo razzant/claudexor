@@ -8,7 +8,7 @@ import {
 } from "./run-credit-dispatch.js";
 import type { CreditAdmission } from "@claudexor/schema";
 import {
-  creditPolicyRotation,
+  repairRotation,
   laneRankingCandidates,
   quotaLedgerView,
 } from "./orchestrator-route-ranking.js";
@@ -67,6 +67,10 @@ import {
   AdmissionProfileProbes,
   OrchestratorCredentials,
   reviewerProfileResolver,
+  chainLane,
+  laneAccount,
+  synthesisLane,
+  type AdmittedLane,
   type CredentialResolutionHost,
 } from "./orchestrator-credentials.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
@@ -280,7 +284,7 @@ import { isFullAccess, RequestRequirementsResolver } from "./requestRequirements
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { activateDelegationParent } from "./delegation-parent-activation.js";
 import { writeReviewerPreflightFailure, writeRoutingFailureTerminal } from "./routing-failure.js";
-import { dispatchFallbackStopped } from "./routing-failure.js";
+import { dispatchFallbackStopped, loginEndsFallback, loginEndsRepair } from "./routing-failure.js";
 export { routingFailureClassification } from "./routing-failure.js";
 import {
   parallelCandidateLimit,
@@ -364,6 +368,7 @@ import {
   webUnsatisfied,
 } from "./attemptTelemetry.js";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
+import { retryableTry, sawTryLimit, tryFailures } from "./transientClassify.js";
 import * as delegateFailure from "./delegationFailure.js";
 import * as secretDiff from "./secretDiff.js";
 import {
@@ -789,6 +794,8 @@ export interface RoutedAdapter {
   processingAllowPaid?: boolean;
   /** The probe mode this lane was admitted under (see ModelGovernedRoute). */
   diagnosticGeneration?: "allowed" | "forbidden";
+  /** The logins the vendor refused in this lane's chain of attempts (`chainLane`). */
+  refusedLogins?: Set<string>;
   adapter: HarnessAdapter;
   adapterAccess: AccessProfile;
   /** Canonical auxiliary writable roots THIS lane applies; [] on read-only lanes. */
@@ -1106,22 +1113,14 @@ export class Orchestrator {
     model: string | null,
     log?: EventLog,
     defaultRoute: "local_session" | "api_key" | null = null,
-    quotaAdmission?: RoutedAdapter["quotaAdmission"] & Pick<RoutedAdapter, "diagnosticGeneration">,
+    quotaAdmission?: AdmittedLane,
   ): Promise<LaneSession> {
-    const mode = quotaAdmission?.diagnosticGeneration;
-    const profile =
-      quotaAdmission?.model === model
-        ? quotaAdmission.profile
-        : await this.credentials.preflightProfile(input, harnessId, model, log, defaultRoute, mode);
-    // Q3=A: the PAID api_key route serves ONLY the EXPLICIT api_key
-    // preference (the user's paid election, or the sole permitted service of
-    // an empty/exhausted pool) — never silently under auto, which terminalizes
-    // typed instead; quotaAdmission.route carries the admission verdict.
-    const forcedApiKeyRoute =
-      profile === null &&
-      (quotaAdmission?.model === model
-        ? quotaAdmission.route === "managed_api_key"
-        : this.credentials.poolApiKeyRoute(input, harnessId));
+    const lane = { input, harnessId, model, log, defaultRoute };
+    const { profile, forcedApiKeyRoute } = await laneAccount(
+      this.credentials,
+      quotaAdmission,
+      lane,
+    );
     const pinned = profile === null && quotaAdmission?.pinnedNative === true;
     const auth_preference = laneSendAuthPreference(
       { forcedApiKeyRoute, pinnedNative: pinned },
@@ -2172,7 +2171,7 @@ export class Orchestrator {
           knobs.model,
           log,
           routed.authRouteEstimate,
-          routed.quotaAdmission,
+          { ...routed.quotaAdmission, refusedLogins: routed.refusedLogins },
         )
       : undefined;
     // A delegated thread's in-place lane home is keyed by the RESOLVED account.
@@ -2398,7 +2397,6 @@ export class Orchestrator {
         activeSessionId = runSpec.session_id;
         // #363: bound before the spawn — a credential change mid-try voids it.
         const refusal = continuity.beginTry(runSpec, nativeTry, attemptAbort);
-        const transientStart = telemetry.transientFailures.length;
         const rateLimitStart = telemetry.rateLimits.length;
         rawLane.beginTry();
         try {
@@ -2518,9 +2516,9 @@ export class Orchestrator {
           clearFileBackedContext();
         }
 
-        const newTransients = telemetry.transientFailures.slice(transientStart);
-        const sawRetryable = newTransients.some((f) => f.retryable);
-        const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
+        const newTransients = tryFailures(telemetry);
+        const sawRetryable = retryableTry(newTransients);
+        const sawTypedLimit = sawTryLimit(telemetry, rateLimitStart);
         const tryFacts = {
           harnessErrored,
           originalError: errors[0],
@@ -2530,7 +2528,7 @@ export class Orchestrator {
           newTransients,
           markers: telemetry.outputMarkers,
         };
-        continuity.settleTry(tryFacts);
+        poolEvidence.settle(tryFacts);
         if (directory) await captureDirectory();
         currentCapture = directory
           ? undefined
@@ -3063,7 +3061,7 @@ export class Orchestrator {
     };
     const slots: CandidateSlot[] = [];
     for (let i = 0; i < adapters.length; i++) {
-      const routed = adapters[i] as RoutedAdapter;
+      const routed = (adapters[i] = chainLane(adapters[i] as RoutedAdapter));
       const attemptId = `a${String(i + 1).padStart(2, "0")}`;
       // This slot will get its own funding and lease when a worker frees up.
       // An unstarted slot cannot hold the finite budget's unknown-paid unit.
@@ -3690,7 +3688,7 @@ export class Orchestrator {
     try {
       await store.writeYamlAsync(join(paths.arbitrationDir, "synthesis.yaml"), synth);
       log.emit("synthesis.started", { synthesize: synth.synthesize, reason: synth.reason });
-      const primary = adapters[0]!;
+      const primary = synthesisLane(adapters[0]!, this.credentials, this.deps);
       const synthRouted =
         synth.synthesize && !budgetStopped
           ? await readmit(
@@ -4562,6 +4560,7 @@ export class Orchestrator {
         runId,
       );
       this.requestRequirements.assertConvergenceWorkspace(input.inPlace === true, adapterPool);
+      adapterPool = adapterPool.map(chainLane);
     } catch (err) {
       const message = safeErrorMessage(err);
       writeRoutingFailureTerminal(store, paths, log, {
@@ -4670,6 +4669,7 @@ export class Orchestrator {
     let preTurnSha: string | null = null;
     let lastPostTurnSha: string | null = null;
     let triedSinceProgress = new Set<string>();
+    const denied = new Set<string>(); // harnesses whose refused login repairs nothing more
     let lastSig = "";
     let lastFailingGateDiffHash = "";
     let sameFailingGateDiffs = 0;
@@ -5112,20 +5112,17 @@ export class Orchestrator {
           break;
         }
 
+        if (loginEndsRepair(run, convergenceRuns.at(-2), denied)) break;
         const refusal = correctableRefusal(run); // INV-047: a refused patch has no result
         const requiredGateFailing = !refusal && run.gates.length > 0 && !gatesPassed(run.gates);
-        const diffHash = run.files
-          ? run.files.manifestSha256
-          : input.workspaceKind === "directory"
-            ? null
-            : secretDiff.captureIdentity(run);
+        const diffHash = secretDiff.roundIdentity(run, input.workspaceKind === "directory");
         if (requiredGateFailing && diffHash !== null && diffHash === lastFailingGateDiffHash) {
           sameFailingGateDiffs += 1;
         } else if (!refusal) {
           sameFailingGateDiffs = requiredGateFailing ? 1 : 0;
           lastFailingGateDiffHash = requiredGateFailing ? (diffHash ?? "") : "";
         }
-        if (sameFailingGateDiffs >= 2) {
+        if (sameFailingGateDiffs >= 2 && !denied.has(adapter.id)) {
           stuckNoProgress = true;
           const failedGateIds = run.gates
             .filter((g) => g.required && g.status !== "passed")
@@ -5144,7 +5141,7 @@ export class Orchestrator {
         const sig = refusal ?? failureSignature([...conv.reasons, ...manifest]);
         readiness.recordRound(sig, refusal ?? conv.reasons.join("; "));
         if (sig !== lastSig) {
-          triedSinceProgress = new Set();
+          triedSinceProgress = new Set(denied);
           lastSig = sig;
         }
         triedSinceProgress.add(adapter.id);
@@ -5157,12 +5154,12 @@ export class Orchestrator {
         const roundCap = maxAttempts ?? routed.settings?.maxRounds ?? null;
         if (run.moveStopped || (roundCap !== null && attempt >= roundCap)) break;
 
-        const stalled = readiness.isStalled(sig, stallThreshold);
+        const stalled = denied.has(adapter.id) || readiness.isStalled(sig, stallThreshold);
         if (!stalled && this.canReadmitCreditLane(routed))
           repairRouteRefusal = await readmitRepair();
         if (input.signal?.aborted) break;
         if (allCooledDown()) {
-          if (!repairRouteRefusal) exhausted = true;
+          if (!repairRouteRefusal && !denied.has(adapter.id)) exhausted = true;
           break;
         }
         if (repairRouteRefusal || stalled) {
@@ -5172,12 +5169,12 @@ export class Orchestrator {
             const nextIdx = rotateOnStall(
               adapterPool.map((a) => a.adapter.id),
               adapterIdx,
-              creditPolicyRotation(convergenceQuotaLedger, repairRouteRefusal?.ordinaryHarnesses),
+              repairRotation(convergenceQuotaLedger, repairRouteRefusal, denied),
               triedSinceProgress,
               log,
               lastRun?.harnessId ?? null,
             );
-            if (repairRouteRefusal && nextIdx === adapterIdx) break;
+            if ((repairRouteRefusal || denied.has(adapter.id)) && nextIdx === adapterIdx) break;
             adapterIdx = nextIdx;
             routed = adapterPool[adapterIdx] as RoutedAdapter;
             if (routed.adapter.id !== adapter.id) replaced = adapter.id;
@@ -6441,7 +6438,11 @@ export class Orchestrator {
           knobs.model,
           log,
           routed.authRouteEstimate,
-          { ...routed.quotaAdmission, diagnosticGeneration: routed.diagnosticGeneration },
+          {
+            ...routed.quotaAdmission,
+            diagnosticGeneration: routed.diagnosticGeneration,
+            refusedLogins: routed.refusedLogins,
+          },
         );
         const grantResume =
           sessionFields.resume_session_id !== null && !resumeGranted.has(adapter.id);
@@ -6630,7 +6631,6 @@ export class Orchestrator {
             ? AbortSignal.any([input.signal, tryAbort.signal])
             : tryAbort.signal;
           const refusal = continuity.beginTry(runSpec, nativeTry, tryAbort);
-          const transientStart = telemetry.transientFailures.length;
           const rateLimitStart = telemetry.rateLimits.length;
           log.emit("harness.started", {
             harness_id: adapter.id,
@@ -6721,9 +6721,9 @@ export class Orchestrator {
             if (!failure.settle) break;
           }
 
-          const newTransients = telemetry.transientFailures.slice(transientStart);
-          const sawRetryable = newTransients.some((f) => f.retryable);
-          const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
+          const newTransients = tryFailures(telemetry);
+          const sawRetryable = retryableTry(newTransients);
+          const sawTypedLimit = sawTryLimit(telemetry, rateLimitStart);
           const reportSoFar = answer.text();
           const delivered = !harnessError && reportSoFar.length > 0 && !input.signal?.aborted;
           const moving = continuity.hasPendingMove();
@@ -6940,7 +6940,7 @@ export class Orchestrator {
       } else {
         // ask/audit: first success wins; a blocked attempt falls back to the next harness.
         let continuationCount = 0; // D-16d: one-shot budget across the chain
-        for (const [idx, routed] of adapters.entries()) {
+        for (const [idx, routed] of adapters.map(chainLane).entries()) {
           if (input.signal?.aborted) break;
           const first = await runReadonlyAttempt(routed, idx);
           let last = attempts[attempts.length - 1];
@@ -7029,6 +7029,7 @@ export class Orchestrator {
             last.status === "failed" &&
             !last.telemetry.requestRefusal &&
             !last.telemetry.turnLimitReached &&
+            !loginEndsFallback(last, routed, input, this.config(input.repoRoot).global) &&
             fallbackModel &&
             fallbackModel !== firstModel &&
             !budgetStopped &&

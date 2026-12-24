@@ -96,7 +96,8 @@ export interface InRunContinuityDeps {
   withholdNativeSession?: (nativeSessionId: string) => void;
   /** The model-governed route: an attested model is pinned only if it lists the id;
    * its manifest transport tells whether its process can read a file path. */
-  route?: ModelGovernedRoute & Partial<Pick<RoutedAdapter, "implementationTransport">>;
+  route?: ModelGovernedRoute &
+    Partial<Pick<RoutedAdapter, "implementationTransport" | "refusedLogins">>;
   /** The attempt's per-try account rows, owned by a caller whose catch must keep
    * them when finishing the attempt throws; absent = the controller's own. */
   poolEvidence?: PoolAttemptEvidence;

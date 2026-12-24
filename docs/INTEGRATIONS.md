@@ -3498,21 +3498,21 @@ Events: `system/init` → `started` (carries `native_session_id` for
 `rate_limit`/`transient` enrichment); `assistant` content blocks → `message` /
 `thinking` / `tool_call` (Edit/Write family also → `file_change`; TodoWrite
 and Task tools also carry plan progress); `user` tool_result blocks →
-`tool_result`; terminal `result` → `usage` + the FINAL `message`;
-`stream_event` text deltas → `payload.delta === true` messages. Finality: the
-terminal `result` is the typed final answer — `final: true` is stamped ONLY on
-a success result (`structured_output` verbatim when present, else the result
-text); error subtypes never claim finality. `error_max_turns` is one typed
-`error` carrying `turn_limit` (the run ends `interrupted / turn_limit_reached`
-and is never resumed under the same cap; ARCHITECTURE, context signals), and
-structured-output retries exhausted stay a benign conformance outcome, not a
-run failure. Deltas: only MAIN-conversation `content_block_delta`/`text_delta`
+`tool_result`; terminal `result` → `usage` + the FINAL `message`, or one `error`
+for an API failure (`authentication_failed` on a bare HTTP 401); `stream_event`
+text deltas → `payload.delta === true` messages. Finality: the terminal `result`
+is the typed final answer — `final: true` marks ONLY a success result
+(`structured_output` verbatim when present, else the result text), never an error
+subtype. `error_max_turns` is one typed `error` carrying `turn_limit` (the run
+ends `interrupted / turn_limit_reached` and is never resumed under the same cap;
+ARCHITECTURE, context signals); exhausted structured-output retries stay a benign
+conformance outcome. Deltas: only MAIN-conversation `content_block_delta`/`text_delta`
 frames surface (flagged `delta`); subagent frames (`parent_tool_use_id`) and
 block/lifecycle frames never do. A complete message follows only a block the
 CLI completes: a stream cut short leaves its fragments without one.
-On the ordinary unpinned `fail` / `ask` path, a typed rate-limit observation
-can itself populate transient telemetry. A transient-exhaustion report on that
-path can therefore describe a quota refusal without a preceding transport failure.
+On the ordinary unpinned `fail` / `ask` path, a typed rate-limit observation can
+itself populate transient telemetry, so a transient-exhaustion report there can
+mean a quota refusal without a transport failure.
 Speech identity: the parser keys only observed main-conversation lifecycles.
 Each `message_start` … `message_stop` is one response incarnation, and each
 text block in it (`content_block_start` … `content_block_stop`) gets one opaque

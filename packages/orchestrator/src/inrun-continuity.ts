@@ -27,6 +27,8 @@ import {
   agyActionableLimit,
   legacyTransientRetry,
   nonRotatingTryLimit,
+  noteRefusedLogin,
+  preProgressCause,
   resolveTryLimit,
   transportRetry,
 } from "./inrun-continuity-retry.js";
@@ -34,7 +36,6 @@ import { rotatedSpecInLaneHome } from "./orchestrator-credentials.js";
 import { readSessionCapsule, startedCapsule, writeSessionCapsule } from "./session-capsule.js";
 import { consentedResumeReceipt, emitContinuedReceipt } from "./inrun-continuity-receipt.js";
 import { NativeTry } from "./inrun-native-try.js";
-
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import {
   discloseContinuedTry,
@@ -61,11 +62,12 @@ import { claudeSourceWritersGone } from "./claude-writer-proof.js";
 export class InRunContinuity {
   private capsule: SessionCapsule | null;
   private acted = false;
+  private worked = false; // the attempt's own tries, never a predecessor's
   private nativeRejected = false;
   private holderOnly = false;
   private holderRoute: HarnessEvent["credential_route"]; // as the capsule's `started` was stamped
   private holderLimit: LimitEvidenceState | null = null;
-  private readonly triedProfiles = new Set<string>();
+  private readonly triedProfiles: Set<string>;
   private sameAccountTries = 0;
   private lastCause: ResumableCause | null = null;
   private limit: LimitEvidenceState | null = null;
@@ -100,6 +102,7 @@ export class InRunContinuity {
     this.capsule = readSessionCapsule(deps.attemptDir);
     this.holderRoute = deps.seed?.holderRoute;
     this.acted = deps.seed?.acted === true;
+    this.triedProfiles = new Set(deps.route?.refusedLogins);
     this.pending = deps.seed?.continued ?? null;
     this.sessionMemory =
       this.pending?.carrier === "fresh" && !this.pending.freshAfterMove
@@ -256,10 +259,6 @@ export class InRunContinuity {
     }
   }
 
-  settleTry(facts: Parameters<PoolAttemptEvidence["settle"]>[0]): void {
-    this.poolEvidence.settle(facts);
-  }
-
   async afterTry(settled: TryFacts & { singleNativeTry?: true }): Promise<AfterTryVerdict> {
     this.poolEvidence.settle(settled);
     const move = this.continued?.pendingMove;
@@ -268,14 +267,13 @@ export class InRunContinuity {
       this.limitRetired || (move && !this.nativeTry.terminalQuota)
         ? { ...settled, sawTypedLimit: false, lastLimit: null }
         : settled;
-    if (move && !facts.sawTypedLimit) this.limit = null;
+    if (!facts.sawTypedLimit) this.limit = null;
     this.retainedOutput.add(facts.runSpec.session_id, facts.answer, this.nativeTry.identity);
     const accepted = acceptedTryOutput(facts.answer, facts.harnessErrored);
-    this.acted ||=
-      accepted.length > 0 ||
-      facts.markers.sawAgentProgress ||
-      facts.markers.fileChanges > 0 ||
-      facts.workspaceDiffNonEmpty === true;
+    const { sawAgentProgress, fileChanges } = facts.markers;
+    this.worked ||= accepted.length > 0 || sawAgentProgress || fileChanges > 0;
+    this.acted ||= this.worked || facts.workspaceDiffNonEmpty === true;
+    noteRefusedLogin(this.deps, facts);
     await this.relocate(facts.runSpec);
     this.settledCarrier = this.continued?.carrier ?? null;
     const hopRefused = refusedBeforeOwnWork(facts, this.continued, this.workspaceBefore);
@@ -378,6 +376,7 @@ export class InRunContinuity {
     const facts: ContinuityTerminalFacts = {
       poolAttempts: this.poolEvidence.snapshot(),
       started: this.startedAccepted,
+      worked: this.worked,
       ...(this.moveStopped ? { moveStopped: true } : {}),
     };
     if (resumable) return { ...facts, resumable };
@@ -449,7 +448,7 @@ export class InRunContinuity {
     // AGY fail/ask stops on a vendor window, including unknown reopening.
     if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
       return this.nonRotatingTerminal(facts, false) ?? this.breakWith("vendor_limit");
-    this.lastCause = facts.sawTypedLimit ? "vendor_limit" : "transport";
+    this.lastCause = preProgressCause(facts);
     return legacyTransientRetry(this.deps, facts, this.limit);
   }
 

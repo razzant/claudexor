@@ -53,7 +53,7 @@ import {
 } from "./reviewerWorkspace.js";
 export { extractDiffPostimagePaths as __testExtractDiffPostimagePaths } from "./reviewerWorkspace.js";
 import { acceptedModelArgument, buildRouteProof, classifyDiversity } from "./route.js";
-import { createReviewerRateLimitTracker } from "./reviewerRateLimit.js";
+import { createReviewerRetryGate } from "./reviewerRateLimit.js";
 import { reviewerRouteObservation } from "./route.js";
 import { requireReadingReviewers } from "./reviewerFileReading.js";
 import type {
@@ -794,8 +794,7 @@ async function collectReviewerOutput(
     let text = "";
     const partialPrefix = partialText;
     const reviewerText = new ReviewerTextProjection();
-    let sawTransient = false;
-    const rateLimits = createReviewerRateLimitTracker();
+    const retryGate = createReviewerRetryGate();
     let sawError = false;
     let lastError: string | null = null;
     let attemptObservedModel: string | undefined;
@@ -815,8 +814,7 @@ async function collectReviewerOutput(
       }
       if (ev.effort_resolution)
         updateReviewerMetadata(artifact, { effort_resolution: ev.effort_resolution });
-      if (ev.transient) sawTransient = true;
-      rateLimits.observe(ev);
+      retryGate.observe(ev);
       if (ev.type === "error") {
         sawError = true;
         lastError = redactSecrets(ev.error ?? ev.text ?? "reviewer emitted an error event");
@@ -923,8 +921,7 @@ async function collectReviewerOutput(
       }
     }
     if (
-      sawTransient &&
-      !rateLimits.blocksRetry(attemptObservedModel ?? runSpec.model_hint ?? null) &&
+      retryGate.allowsRetry(attemptObservedModel ?? runSpec.model_hint ?? null) &&
       text.trim() === "" &&
       nativeTry < transientRetryPolicy.maxRetries &&
       !timedOut &&

@@ -12,9 +12,11 @@ import { newAttemptOutputMarkers } from "./attemptOutputMarkers.js";
  * try's too: a later try that ends without it (a crash, a cancel, an early stop)
  * never speaks with an earlier try's cause (#414). So is the selected Browser's
  * startup (#215), the native context window, and the effort resolution: a later
- * process reports its own or nothing.
+ * process reports its own or nothing. The classified failures stay on record;
+ * only where this try's begin moves (`tryFailures`).
  */
 export function beginNativeRetry(t: AttemptTelemetry): void {
+  t.tryStart = t.transientFailures.length;
   t.outputMarkers = newAttemptOutputMarkers();
   t.observedModelCatalogMatch = null;
   t.lastNativeModel = null;

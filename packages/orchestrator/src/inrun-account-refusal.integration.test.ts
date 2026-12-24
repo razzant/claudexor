@@ -126,8 +126,9 @@ const chain = (stores: string, bTry: (ctx: Ctx) => Generator<HarnessEvent>) =>
     else yield* cFinishes(ctx, "agent", "native");
   };
 
-function* heldBeforeWork({ emit }: Ctx): Generator<HarnessEvent> {
+function* heldBeforeWork({ emit }: Ctx, ...first: HarnessEvent[]): Generator<HarnessEvent> {
   yield resumed(emit);
+  yield* first;
   yield* held(emit);
 }
 
@@ -250,11 +251,16 @@ describe("a hop target held before its own work carries the SAME work on: a, b, 
   it("each held account moves the work on in turn until one serves", async () => {
     const stores = tempStoreRoot();
     const finish = chain(stores, heldBeforeWork);
+    // A 401 c's CLI was still retrying is not what its try ended on.
+    const notice = { payload: { api_retry: true } };
     const o = await run({
       mode: "agent",
       profiles: ["a", "b", "c", "d"],
       storeRoot: stores,
-      script: (ctx) => (ctx.profile === "c" ? heldBeforeWork(ctx) : finish(ctx)),
+      script: (ctx) =>
+        ctx.profile === "c"
+          ? heldBeforeWork(ctx, { ...status(ctx.emit, "authentication_failed"), ...notice })
+          : finish(ctx),
     });
     expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
     expect(o.spawns.map((s) => [s.profile, s.resume])).toEqual([

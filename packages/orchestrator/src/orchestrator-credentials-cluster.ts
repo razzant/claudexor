@@ -405,7 +405,7 @@ export class OrchestratorCredentials {
     diagnosticGeneration?: DiagnosticGeneration,
     probes?: AdmissionProfileProbes,
     ledger?: BudgetLedger,
-    /** Accounts this lane's family request already found unable to serve it. */
+    /** Accounts found unable to serve this family request, and logins refused in this chain. */
     excludedProfileIds?: ReadonlySet<string>,
     credits?: Pick<AccountResolutionContext, "creditAdmission" | "onCreditSelected">,
   ): Promise<CredentialProfile | null> {

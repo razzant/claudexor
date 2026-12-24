@@ -279,6 +279,20 @@ describe("dispatch-bound credential intake", () => {
     ledger.honorBound(binding, "model-a");
     expect(ledger.honored()).toEqual([]);
   });
+  it("a model refusal survives any number of later turns, each outliving its own login notice", () => {
+    const ledger = new CredentialUnusableLedger();
+    const observer = createCredentialExecutionObserver(ledger, ledger.bind(subject));
+    observer.observe(event({ status: { kind: "api_retry", error_category: "model_not_found" } }));
+    for (let turn = 2; turn < 200; turn += 1) {
+      observer.observe(event({ payload: { code: "native_turn_started", turn } }));
+      observer.observe({ ...auth(), payload: { api_retry: true } });
+      observer.observe(event({ type: "thinking", text: "working" }));
+    }
+    observer.observe(event({ type: "error", error: "stopped" }));
+    observer.observe(failed());
+    observer.finish();
+    expect(ledger.live()).toMatchObject([{ model: "model-a", code: "capability_refused" }]);
+  });
   it("success on another model or route does not recover the refused scope", () => {
     const ledger = new CredentialUnusableLedger();
     const scoped = createCredentialExecutionObserver(ledger, ledger.bind(subject));

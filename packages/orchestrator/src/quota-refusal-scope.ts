@@ -1,3 +1,4 @@
+import { isFinalAccessRefusal } from "@claudexor/core";
 import {
   ControlProblem,
   REOPENING_UNKNOWN_REFUSAL_CODE,
@@ -152,13 +153,15 @@ export function policyStoppedTypedLimit(
 }
 
 /** A later event that retires a pending typed limit as the explanation of a
- * try's end: the adapter's typed native API failure (`api_error_status`) with a
- * status other than 429 or a typed `request_refusal` is the vendor's own
- * non-quota terminal (authentication, billing, invalid request, server error).
- * A 429, an untyped error, limit prose and a crash keep the limit; a limit
- * observed afterwards re-arms it. */
+ * try's end: the vendor's final refusal of the login, which may name no HTTP
+ * status, a typed `request_refusal`, or the adapter's typed native API failure
+ * (`api_error_status`) with a status other than 429 (billing, invalid request,
+ * server error). A login notice, a 429, an untyped error, limit prose and a
+ * crash keep the limit; a limit observed afterwards re-arms it. */
 export function endsPendingLimit(ev: HarnessEvent): boolean {
-  if (ev.type !== "error" || ev.rate_limit) return false;
+  if (ev.rate_limit) return false;
+  if (isFinalAccessRefusal(ev)) return true;
+  if (ev.type !== "error") return false;
   if (ev.request_refusal) return true;
   const status = ev.payload?.["api_error_status"];
   return Number.isInteger(status) && status !== 429;

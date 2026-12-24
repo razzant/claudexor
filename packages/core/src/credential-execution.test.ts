@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
 import {
+  isFinalAccessRefusal,
   observeCredentialEventOnArrival,
   observeCredentialExecution,
 } from "./credential-execution.js";
@@ -169,5 +170,38 @@ describe("credential evidence stream boundary", () => {
     })))
       events.push(event);
     expect(events).toHaveLength(1);
+  });
+});
+
+describe("the vendor's final refusal of a login's access (#318)", () => {
+  const refusal = (error_category: string, payload?: Record<string, unknown>) =>
+    isFinalAccessRefusal({
+      status: { kind: "api_retry", error_category },
+      ...(payload ? { payload } : {}),
+    } as Pick<HarnessEvent, "status" | "payload">);
+
+  it.each(["authentication_failed", "oauth_org_not_allowed", "verification_required"])(
+    "%s on a failed result is final, and on a retry notice it is not",
+    (category) => {
+      expect(refusal(category)).toBe(true);
+      expect(refusal(category, { api_error_status: 401 })).toBe(true);
+      expect(refusal(category, { api_retry: true })).toBe(false);
+    },
+  );
+
+  it.each([
+    "billing_error",
+    "rate_limit",
+    "overloaded",
+    "invalid_request",
+    "model_not_found",
+    "server_error",
+    "timeout",
+    "unknown",
+  ])("%s refuses no login", (category) => expect(refusal(category)).toBe(false));
+
+  it("reads no HTTP status or vendor record in place of the typed category", () => {
+    expect(isFinalAccessRefusal({ payload: { api_error_status: 401 } })).toBe(false);
+    expect(isFinalAccessRefusal({})).toBe(false);
   });
 });

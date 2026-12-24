@@ -58,6 +58,7 @@ import type { BudgetDenial } from "./budgetFailure.js";
 import { declaredFailure, type DeclaredFailure } from "./runTerminalResults.js";
 import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
 import { marksAgentProgress } from "./attemptOutputMarkers.js";
+import { loginRefused } from "./transientClassify.js";
 import { runModelGovernedRoute } from "./modelGovernance.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import {
@@ -488,6 +489,7 @@ export async function runPlannerAttempt(
   if (
     harnessFailedBeforeReport &&
     !telemetry.contextExhausted &&
+    !loginRefused(telemetry) &&
     lastLimit &&
     (pinnedId != null || agyActionableLimit) &&
     !webBlocked &&

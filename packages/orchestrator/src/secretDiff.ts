@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import { summarizeDiffPaths } from "@claudexor/core";
-import { hasCandidateChanges } from "./candidateEvidence.js";
+import { hasCandidateChanges, type CandidateRun } from "./candidateEvidence.js";
 import { captureInventoryLines } from "@claudexor/schema";
 import type {
   ActiveTaskContract,
@@ -76,6 +76,28 @@ export function deliverableOf(
 /** Identity of a capture for stability and stuck checks: digest v1, or the legacy patch digest. */
 export function captureIdentity(capture: Pick<CandidateCapture, "diff" | "result">): string {
   return capture.result?.digest ?? sha256(capture.diff);
+}
+
+/** What a repair round left, to compare rounds by; null for a directory with no manifest. */
+export function roundIdentity(
+  run: Pick<CandidateRun, "diff" | "result" | "files">,
+  directory = false,
+): string | null {
+  return run.files ? run.files.manifestSha256 : directory ? null : captureIdentity(run);
+}
+
+/** Identity of everything a round left, or null where its capture cannot show it all: a failed one,
+ * a live folder seen only at its selected and reported paths, a legacy patch, which names a changed
+ * binary without its bytes. An empty patch is the base itself. */
+export function exactRoundIdentity(
+  run: Pick<CandidateRun, "diff" | "result" | "files" | "captureRefusal">,
+): string | null {
+  if (run.captureRefusal) return null;
+  if (run.files) {
+    const { isolation, scopePaths } = run.files.manifest;
+    return isolation === "envelope" || scopePaths.includes(".") ? run.files.manifestSha256 : null;
+  }
+  return run.result?.digest ?? (run.diff ? null : "");
 }
 
 /** The revert handles of one run: Git reads where it executed; its project keeps them. */

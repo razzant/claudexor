@@ -1879,9 +1879,9 @@ convergence and Plan, before or after progress; Plan ends that try typed without
 a retry or continuation, and only when its stream itself failed while the limit
 was still the last word: agent work after the limit means the vendor retry
 recovered, and context exhaustion, an empty plan, a work_report contract
-failure, a typed request refusal, the adapter's later typed non-429 API failure
-such as an HTTP 401, a thrown terminal or cancellation keep their own cause; a
-limit observed after that failure is again the last word). A provider block outranks the reserve
+failure, a typed request refusal, a final login refusal, a later typed non-429 API
+failure, a thrown terminal or cancellation keep their own cause; a limit observed
+after that failure is again the last word). A provider block outranks the reserve
 whatever the threshold. A multi-candidate terminal keeps the basis only when
 every candidate shares it, and a window, usage or threshold only where all
 agree; its reset stays the latest. Authentication and billing refusals keep their own
@@ -2135,15 +2135,13 @@ typed marker set (thinking/tool/file/patch/compaction — deliberately not
 retryable deaths stay with the same-profile retry machinery, and an observed
 mutation (workspace diff or any `file_change` event) fences only the `fresh`
 carrier; native, moved and packet carriers continue the work after progress.
-After progress one typed refusal also moves the work: the adapter-proven
-account-wide denial of the account a hop just moved it to, before that try did
-any work of its own (see "In-run continuation").
-Adapters keep a failed result's prose out of answer material entirely: a
-non-success terminal result rides a `status` event, never a `message`, and an
-errored attempt with no typed final has no deliverable (`acceptedTryOutput`) —
-the in-loop rotation evidence reads this same policy owner, so refusal prose
-that legitimately flows as mid-stream `message` events (the claude
-org-disabled incident shape) can never suppress failover on any adapter.
+After progress, the account-wide denial of the account a hop just moved the work
+to, before any work there, moves it on as well (see "In-run continuation").
+Adapters keep a failed result's prose out of answer material: a non-success
+terminal result rides a `status` event, never a `message`, and an errored attempt
+with no typed final has no deliverable (`acceptedTryOutput`). Rotation evidence
+reads that same owner, so refusal prose in mid-stream `message` events (Claude's
+disabled-organization shape) never suppresses failover.
 Credentials never change inside a running spawn; a
 rotation INTO a spent or still-cooling profile is refused by the same
 headroom-plus-cooldown check. A reactive decision reads the quota registry's
@@ -2186,15 +2184,14 @@ organization usage refusals; ordinary window dates remain diagnostic. Explicit
 API-key, project or organization spending limits are billing failures with no
 further hold.
 Cursor's vendor `ActionRequiredError: You have an unpaid invoice` refusal also
-uses this block, labelled as a profile recheck after a prior invoice refusal. A
-late invoice holds after a login change only on the same unchanged registration.
-The refused operation ends without retry, rotation or model fallback; the recheck
-names no payment or reopening date. Other typed billing failures keep their own
-billing remedy, not an invoice claim or a Cursor hold, and also end the operation
-without retry, account rotation or model fallback: a typed `billing_error` status
-(in practice Claude's credit or payment refusal) moves no work to another paid
-account. No further ban is placed on the account. Mixed terminal diagnostics
-keep each failed attempt's guidance without advising a blanket replay.
+uses this block, labelled as a profile recheck after a prior invoice refusal and
+naming no payment or reopening date. A late invoice holds after a login change only
+on the same unchanged registration. Other typed billing failures (a `billing_error`
+status, in practice Claude's credit or payment refusal) keep their own billing
+remedy, not an invoice claim or a Cursor hold, and place no further ban on the
+account. Both end the operation without retry, account rotation or model fallback:
+no work moves to another paid account. Mixed terminal diagnostics keep each failed
+attempt's guidance without advising a blanket replay.
 No transport retry replays the refused account,
 a reviewer seat's included, even when the refusal's words also read as a broken
 stream. A vendor-dated window with no such refusal
@@ -2275,7 +2272,8 @@ finishes even when a caller exits early. Candidate, read-only, planner, reducer,
 reviewer and continuity-summary dispatches use that same boundary; raw model
 catalog and inference calls bind the same authority before provider work.
 An unresolved typed terminal auth or capability refusal enters the daemon's
-bounded, in-memory `CredentialUnusableLedger`. Its scope follows what the vendor's
+bounded, in-memory `CredentialUnusableLedger` until it expires or a managed
+credential change clears it. Its scope follows what the vendor's
 typed category proves, with one owner (`credentialStreamRefusal`) for the observer
 and the differential probe: an auth rejection, or a denial of subscription access on
 the observed subscription route that the adapter proved (`entitlement_denied`: the
@@ -2289,46 +2287,41 @@ like the hold's expiry, makes the row eligible for a retry, not known repaired, 
 no quota read lifts it (only `auth_revoked` yields to newer authenticated quota). Any
 other capability refusal covers only the model the run requested, including prose the
 parser's fallback files under the same category, which keeps its diagnostics and retry
-class. A refusal from a run that named no model enters no ledger,
-because a missing selector proves nothing about the credential: the run keeps its
-own failure diagnostics, and the pre-progress ordering mark applies only under its
-own conditions. A try keeps its broadest proven scope. A pin records evidence without
-rotating. A transport failure or cancellation alone is not an auth verdict;
-served usage can recover an intermediate refusal. The existing differential
-probe still reads typed stream and local/poller evidence when rotation needs it,
-retains the `route.profile.credential_unusable` event and terminal provenance, and
-leaves stream recording to the bound observer. It adds no probe to every completion
-and spawns no miniature generation.
+class. The ledger records a credential-wide refusal even if the run named no model.
+It skips a model-scoped refusal without a model name. The run keeps its own diagnostics, and the
+pre-progress ordering mark its own conditions. One refusal speaks for a try
+everywhere: the login's final one, else the broadest scope, the latest among equals.
+A pin records evidence without rotating. A transport failure, a cancellation or a
+login refusal its try outlived is no auth verdict; served usage can recover an
+intermediate refusal. The differential probe reads typed stream and local/poller
+evidence only when rotation needs it, retains the `route.profile.credential_unusable`
+event and terminal provenance, leaves stream recording to the bound observer and
+spawns no generation.
 
-Only independent stream and local-probe failures enter this ledger. Poller
-rejections remain in the quota owner and are derived for current diagnostics,
-including rotation's sibling rows. A second stored copy must not outlive
-recovery at the canonical poller. Derived diagnostics use the same current
+Only independent stream and local-probe failures enter this ledger. Poller rejections
+stay in the quota owner, so that no second copy outlives recovery there; current
+diagnostics, including rotation's sibling rows, derive them from the same current
 route and successful-contact evidence as account admission.
 
-`CredentialGeneration`, extracted from the existing pre-progress ledger, is the
-shared managed-lifecycle authority. Dispatch captures subject, effective route,
-requested model, generation and ordering, and both recording and success
-clearing respect that binding: old-generation results cannot affect a newer
-login, and a success from an older dispatch cannot erase a newer dispatch's
-refusal. A negative observation made after the last successful contact stays
-meaningful even from a session that started earlier. The ledger keeps negative
+`CredentialGeneration` is the shared managed-lifecycle authority. Dispatch captures
+subject, effective route, requested model, generation and ordering, and both
+recording and success clearing respect that binding: old-generation results cannot
+affect a newer login, and a success from an older dispatch cannot erase a newer
+dispatch's refusal. A negative observation made after the last successful contact
+stays meaningful even from a session that started earlier. The ledger keeps negative
 observation boundaries within its memory and expiry bounds, including after a
 success hides the current refusal, so a later-arriving concurrent refusal cannot
 restore only part of that evidence. Readiness suppresses the merged refusal only
-when one real successful contact covers both its dispatch order and observation
-time; contacts covering different boundaries stay separate until one actual
-contact covers both, because combining their maxima would fabricate a recovery
-that never happened. The bounded
-collection counts retained contacts, not only account keys. Only an observed
+when one successful contact covers both its dispatch order and observation time:
+the combined maxima of several would fabricate a recovery that never happened. The
+bounded collection counts retained contacts, not only account keys. Only an observed
 model heals a model-scoped refusal by default; the request does not prove which
 model was served. A completed Claude model operation with usage and an explicit
 adapter match under its still-current catalog can also heal a refusal for the
 requested selector. The same dispatch and observation time cover both identities.
 Credential mutation windows still make observations ineligible while the
-vendor may be changing the store. External native changes not observed by that
-lifecycle remain a limitation until a covering vendor observation or expiry; this
-is not a token-change detector.
+vendor may be changing the store. External native changes that lifecycle did not
+observe remain a limitation until a covering vendor observation or expiry.
 
 The pure `composeCredentialProfileEvidence` owner combines local readiness,
 applicable hard refusals and authenticated quota evidence for admission, catalog,
@@ -2338,14 +2331,13 @@ account row; `next_up` considers the configured model. A row's live model-scoped
 refusals reach Accounts only as dated evidence through the opt-in routing-evidence
 read (`credentialUnusable[]`), selected by `modelScopedCredentialUnusable` with the
 same rule a run of that model applies. Only expensive probes are
-cached, so a new refusal, recovery or expiry is composed on the next read without
+cached: the next read composes a new refusal, recovery or expiry without
 re-probing every account. Local verification failure stays local. A covering
 successful full-reader vendor observation may supersede an older auth refusal
 without losing that recovery when its numeric quota ages. Its original
 contact time remains visible; it cannot heal unrelated model restrictions or a
 locally failed probe. Bound served-model proof also respects dispatch ordering.
-Passive window notifications alone are numeric evidence, not an independent
-authentication recovery receipt.
+Passive window notifications alone are numeric evidence, not proof of recovery.
 
 Hard credential evidence, soft pool ordering, quota windows and poll pacing stay
 separate. The bound native observer is the single quota intake owner; projected
@@ -2362,8 +2354,7 @@ operations keep a separate dispatch-generation check for their single
 terminal cooldown observation.
 A profile-level refusal does not suppress quota discovery:
 the Claude poller retains its existing present-token rejection memo, so external
-replacement remains discoverable. The hard ledger is non-durable, expires within
-its existing bounded TTLs, and clears through managed credential changes.
+replacement remains discoverable.
 
 Preflight headroom refusal applies to PINS only under the unified model
 (rotation never moves a pin); reactive `vendor_limit_rejected`/structural
@@ -3500,12 +3491,13 @@ and no loser's cause leads.
 One envelope is carried forward across repair attempts. `--attempts` stops at
 the explicit cap. `--until-clean` has no fixed iteration cap and stops on
 convergence, cancellation, budget/quota exhaustion, or no-progress stall after
-eligible harness rotation.
-Explicit review-off capped repair keeps deterministic gates, policy findings,
-and work-report completion as its convergence conditions; it does not wait for
-a model review that was never requested. A loop that ends `not_converged` on an
-errored last attempt leads with that attempt's own cause line and vendor
-evidence, as an errored race winner does; phase and category are unchanged.
+eligible harness rotation; a finally refused login can end either (see the
+transient-failure taxonomy).
+Explicit review-off capped repair converges on deterministic gates, policy
+findings and work-report completion, with no model review. A loop that ends
+`not_converged` on an errored last attempt leads with that attempt's own cause
+line and vendor evidence, as an errored race winner does; phase and category are
+unchanged.
 
 ### Plan
 
@@ -9147,40 +9139,52 @@ through the shared budget classifier (never harness_error).
 Transient-failure taxonomy (adapter→orchestrator boundary): every
 adapter/stream failure is classified into a typed `HarnessFailureCategory`
 (`timeout` / `rate_limited` / `auth_failed` / `capability_refused` /
-`process_crash` / `config_error` / `unknown_harness_error`) alongside the
-fine-grained `kind`, with the safe provider metadata preserved (retry delay,
+`process_crash` / `config_error` / `unknown_harness_error`) beside the
+fine-grained `kind`, keeping the safe provider metadata (retry delay,
 vendor HTTP/adapter code, kill signal). The classifier reads only typed event
 fields — an adapter-declared `transient`/`rate_limit` signal, the vendor's typed
 `status.error_category`, and the run loop's typed exit disclosure (signal /
 spawn-failure / exit code / `harness_reported_error`) — never prose. The
-centralized retry policy gates on each observation's `retryable` verdict rather
-than a bare "saw a transient" boolean. The per-category table is the default for
-signals an adapter disclosed mid-stream: adapter-disclosed transients and rate
-limits retry with backoff (rate limits also feed W5.4 profile rotation), while
-deterministic refusals (auth/capability/config) terminate. Give-ups — terminal
-exit evidence, an adapter throw, an inactivity-watchdog abort — always carry an
-explicit `retryable: false` whatever their category: they never schedule a retry
-themselves (a typed mid-stream transient on the same try still decides as before).
-A signal kill keeps `process_crash` and carries no vendor evidence. The typed
-category rides `route.transient.detected`/`exhausted`, is persisted on the attempt
-telemetry's `transient_failures`, and drives required-actions — authentication
-guidance appears ONLY on a classified `auth_failed`, never on a timeout, rate
-limit, or crash. `route.transient.exhausted` reports `retries` as the number of
-same-profile retries that actually ran (zero when the failure was never
-retryable) beside the configured ceiling `max_retries`.
+centralized retry policy gates on each observation's `retryable` verdict. The
+per-category table is the default for signals an adapter disclosed mid-stream:
+transients and rate limits ask for a retry with backoff (rate limits also feed
+profile rotation), deterministic refusals (auth/capability/config) do not.
+Give-ups — terminal exit evidence, an adapter throw, an inactivity-watchdog
+abort — always carry an explicit `retryable: false` whatever their category: they
+neither ask for a retry nor cancel one. The vendor's final refusal of the login
+itself (`isFinalAccessRefusal`, one rule for Agent, Ask and reviewers) voids every
+retry signal of its native try: an overload and then a final HTTP 401 end as
+`auth_failed` with no replay on that account. `fallback_model` and the next repair
+round then resend the task only to another account or harness, and only if the
+refused attempt left no evidence of work (an accepted answer, agent progress, a
+file change or a new tree). If the capture cannot establish whether the tree changed,
+repair rounds also stop. An empty legacy text patch counts as the unchanged base
+only for the contents compared. The attempt's Ask chain, repair rounds or race
+candidate never uses that login again, whatever `CredentialUnusableLedger` holds; a
+race's synthesis or a new run goes by that ledger. Later events settle a try's login
+refusals for retry, record and ledger alike (`settleLoginRefusals`). The account's
+own spent window retires all. An answer (a final message or agent progress, never a
+tool result or the CLI's interim text) retires those only a retry notice named and,
+in a later native turn, final ones. Another typed final failure (the turn cap and a
+full context too, never a 403 with no exact cause) retires only a notice's 401.
+The typed category rides `route.transient.detected`/`exhausted`, is persisted on
+the attempt telemetry's `transient_failures`, and drives required-actions —
+authentication guidance appears ONLY on a classified `auth_failed`. `exhausted`
+and the actions read the attempt's last native try; an account it rotated away
+from keeps its own `poolAttempts` row. `retries` counts the same-profile retries
+that actually ran, beside the configured ceiling `max_retries`.
 
 A harness that voiced its own error and then exited non-zero did not crash. The
 shared CLI run loop marks the terminal `completed` payload
 `harness_reported_error: true` only when an `error` event was translated from the
-harness's own stdout frames (the adapter's parse or its session handler) — never
-for a spawn failure, an unconfirmed termination, a stderr-only failure, or the
-loop's own synthesized "exited with code N". The classifier labels such a
-non-zero exit `unknown_harness_error` (neutral next actions), or `rate_limited`
-when the same try observed a quota refusal naming a reset or none and the
-completion carries that try's own vendor failure (never an earlier try's), and
-keeps `process_crash` for a signal kill — whatever preceded it — and for a silent
-non-zero exit. This is a label, not a policy: retry, account rotation, cooldown
-and credential verdicts read exactly the inputs they read for a crash.
+harness's own stdout frames (the adapter's parse or its session handler), never
+for a spawn failure, an unconfirmed termination, a stderr-only failure or the
+loop's own "exited with code N". Such a non-zero exit is an `unknown_harness_error`
+(neutral next actions), or `rate_limited` when the same try observed a quota refusal
+naming a reset or none and its completion carries that try's own vendor failure; a
+signal kill, whatever preceded it, and a silent non-zero exit stay `process_crash`.
+The label decides nothing: retry, account rotation, cooldown and credential verdicts
+read the same inputs as for a crash.
 
 Vendor failure evidence: where a vendor keeps its own machine-readable failure
 record, the adapter reads it and attaches it to that same `completed` payload as
@@ -9208,10 +9212,9 @@ winner's arbitration record; read-only and plan lanes: the last attempt; a lone
 deep-scan scout speaks for itself; several failed candidates or scouts and
 budget terminals carry `null`), so a later try that
 ended without evidence, crashed or was cancelled never speaks with an earlier
-try's cause. The forwarded code is OPAQUE evidence with no mapping table: no
-consumer branches on its value, it is never an input to retry, rotation,
-cooldown or credential verdicts, and it never changes the record's
-`category`/`code`. An attempt's cause line in a failure message (and every
+try's cause. The forwarded code is opaque evidence: no consumer branches on its
+value, and it never decides retry, rotation, cooldown, credential verdicts or the
+record's `category`/`code`. An attempt's cause line in a failure message (and every
 text repeating it) quotes its last try's evidence after the error as
 `(vendor <source>: <code>, "<words>")`: words masked, cut to 240 characters and
 omitted when the error already carries them; per-try rows keep it as fields. An
@@ -9264,14 +9267,13 @@ epochs stay scoped to logins that can mutate that profile's store.
 Claude's failed stdout result with the exact `oauth_not_allowed_for_organization`
 or `verification_required` code adds the typed account denial (`status`
 `error_category` `oauth_org_not_allowed` / `verification_required`,
-`entitlement_denied`) beside its unchanged record; a retry frame naming a code
-proves nothing.
+`entitlement_denied`) beside its unchanged record. Its HTTP 401 with no more exact
+cause types its own `error` event `authentication_failed`; no other HTTP status
+names a category, and a retry frame naming a code proves nothing.
 The Codex code covers a spent plan window and a workspace out of credits alike;
-durationless AGY refusals likewise do not imply a timed reopening. Decisions
-read that typed signal (see "In-run continuation" and the quota admission
-rules), never the forwarded code. The app-server run loop keeps
-that code, and the turn's own record (a typed record outranks words alone), on
-arrival for the root turn they belong to, from a non-retrying `error` frame or a
+durationless AGY refusals likewise do not imply a timed reopening. The app-server
+run loop keeps that Codex code, and the turn's own record, on arrival for the
+root turn they belong to, from a non-retrying `error` frame or a
 failed turn. A new root turn clears both. An authorized retry retires the
 previous turn's evidence at the next admitted `turn/start` write: its reply
 must name a new turn. The adapter buffers early events for that identity,
@@ -9758,9 +9760,9 @@ a typed terminal carrying the vendor's reset across Agent, Ask (including
 single-native-try admission after readiness timeout, preserving the one-dispatch
 limit), and unpinned solo Plan (preserving planner dispatch and fallback policy),
 before and after progress; other harnesses keep their prior dated-limit rules.
-A later typed non-quota failure of the same try (an `api_error_status`
-other than 429) retires that try's quota signal before rotation or retry is
-decided. On a native carrier
+A later typed non-quota failure of the same try (a final login refusal or an
+`api_error_status` other than 429) retires that try's quota signal before rotation
+or retry is decided. On a native carrier
 the user prompt is one constant notice ("the previous process stopped …
 continue from where it stopped … a cut-off tool call may or may not have taken
 effect … finish with a self-contained final message") — the original prompt
@@ -9784,9 +9786,10 @@ under read-only access, Ask's or an Agent's; a writable lane also needs the same
 Git-result digest as before, and its incomplete, directory and legacy preview
 captures never qualify), the same work hops on (receipt cause `other`,
 rotation `structural_pre_progress_failure`) with no same-account retry; a refusal
-beside it of another class, a same-account resume and a successor's first try
-keep the stop. A spent pool then ends `credential_pool_exhausted`; the held account
-adds no reset to it. Thread session/checkpoint publication
+beside it of another class (a retired login refusal is none), a same-account resume
+and a successor's first try keep the stop. A spent pool then ends
+`credential_pool_exhausted`; the held account adds no reset to it. Thread
+session/checkpoint publication
 follows an accepted handshake; mismatched sessions and sessions whose recorded
 history is not full (packet-born, or a successor's partial or unknown one) never
 replace the lane binding. A packet continuation updates the thread disclosure to `packet`,

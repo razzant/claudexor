@@ -118,6 +118,18 @@ export function credentialExecutionSubject(
   };
 }
 
+const ACCESS_REFUSALS: ReadonlySet<string | undefined> = new Set([
+  "authentication_failed",
+  "oauth_org_not_allowed",
+  "verification_required",
+]);
+
+/** The vendor's final refusal of the login itself (#318): the category a failed
+ * result carries, never a retry notice, from which the CLI may still recover. */
+export function isFinalAccessRefusal(event: Pick<HarnessEvent, "status" | "payload">): boolean {
+  return ACCESS_REFUSALS.has(event.status?.error_category) && event.payload?.["api_retry"] !== true;
+}
+
 /** Observe before yielding: a consumer's break still finalizes received facts. */
 export async function* observeCredentialExecution(
   harnessId: string,
