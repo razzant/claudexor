@@ -30,23 +30,20 @@ import Testing
         try Data([0x89, 0x50, 0x4E, 0x47]).write(to: icon)
 
         for bases: [URL?] in [[populated], [nil, empty, populated]] {
-            let resolved = AppDelegate.devIconURL(bases: bases)
+            let resolved = AppDelegate.devIconURL(info: ["CFBundleName": "ClaudexorApp"], bases: bases)
             #expect(resolved?.standardizedFileURL == icon.standardizedFileURL)
         }
-    }
 
-    @Test func onlyABundleWithoutItsOwnIconTakesTheDevIcon() throws {
-        // The shipped Info.plist must keep the layered icon; the bare executable
-        // has no such key and still needs the image.
+        // The shipped Info.plist names the layered icon: a flat image set at launch
+        // would replace it in the Dock, even with the file right there.
         let plist = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("packaging/Info.plist")
         let shipped = try PropertyListSerialization.propertyList(
             from: Data(contentsOf: plist), format: nil) as? [String: Any]
-        #expect(AppDelegate.declaresIcon(shipped))
-        #expect(!AppDelegate.declaresIcon(["CFBundleName": "ClaudexorApp"]))
-        #expect(!AppDelegate.declaresIcon(nil))
+        #expect(shipped?.isEmpty == false)
+        #expect(AppDelegate.devIconURL(info: shipped, bases: [populated]) == nil)
     }
 
     @Test func returnsNilNonfatallyWhenBundleAbsent() throws {
@@ -54,7 +51,7 @@ import Testing
         // mean "no icon", never a trap.
         let base = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: base) }
-        #expect(AppDelegate.devIconURL(bases: [nil, base]) == nil)
-        #expect(AppDelegate.devIconURL(bases: []) == nil)
+        #expect(AppDelegate.devIconURL(info: nil, bases: [nil, base]) == nil)
+        #expect(AppDelegate.devIconURL(info: nil, bases: []) == nil)
     }
 }

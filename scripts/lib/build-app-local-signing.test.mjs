@@ -211,7 +211,7 @@ shellTest("injected verification failure propagates after signing succeeds", () 
 const hasActool =
   process.platform === "darwin" &&
   spawnSync("/usr/bin/xcrun", ["--find", "actool"], { encoding: "utf8" }).status === 0;
-const iconTest = hasActool ? test : test.skip;
+const iconTest = hasActool || (process.platform === "darwin" && process.env.CI) ? test : test.skip;
 const compileIcon = fileURLToPath(
   new URL("../../apps/macos/scripts/compile-icon.sh", import.meta.url),
 );
@@ -234,7 +234,9 @@ iconTest(
     // actool names the icon after its document: another name yields no AppIcon.
     const renamed = join(f.root, "Other.icon");
     cpSync(appIcon, renamed, { recursive: true });
-    expect(compile(renamed).status).not.toBe(0);
+    const refused = compile(renamed);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain("actool wrote no Assets.car");
     expect(existsSync(join(resources, "Assets.car"))).toBe(false);
 
     expectSuccess(compile(appIcon));

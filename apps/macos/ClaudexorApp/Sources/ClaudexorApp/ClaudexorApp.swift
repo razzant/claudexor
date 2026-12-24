@@ -110,8 +110,7 @@ enum AboutPanel {
         // resource bundle fails to load, and CFBundle refuses a quarantined bundle that
         // has no Info.plist — which crashed every browser-downloaded 3.0.0 install at
         // launch. A cosmetic icon must degrade to "no icon", not kill the app.
-        if !Self.declaresIcon(Bundle.main.infoDictionary),
-           let url = Self.devIconURL, let img = NSImage(contentsOf: url) {
+        if let url = Self.devIconURL, let img = NSImage(contentsOf: url) {
             NSApp.applicationIconImage = img
         }
         applyDebugSizeIfRequested()
@@ -147,20 +146,19 @@ enum AboutPanel {
         return .terminateLater
     }
 
-    /// Whether the running bundle brings its own icon (packaging/Info.plist).
-    nonisolated static func declaresIcon(_ info: [String: Any]?) -> Bool {
-        info?["CFBundleIconName"] != nil
-    }
-
     /// Resolve the dev icon by plain file path — bypassing Bundle(url:) entirely, so a
     /// quarantined or otherwise unloadable resource bundle can never crash launch.
-    /// Covers both layouts: the wrapped .app (Contents/Resources/<bundle>) and the bare
-    /// `swift run` executable (bundle next to the binary).
+    /// Only for a bundle without an icon of its own, which is the bare `swift run`
+    /// executable (its resource bundle lies next to the binary). The packaged .app names
+    /// its icon in Info.plist, so this returns nil there.
     static var devIconURL: URL? {
-        devIconURL(bases: [Bundle.main.resourceURL, Bundle.main.bundleURL])
+        devIconURL(
+            info: Bundle.main.infoDictionary,
+            bases: [Bundle.main.resourceURL, Bundle.main.bundleURL])
     }
 
-    nonisolated static func devIconURL(bases: [URL?]) -> URL? {
+    nonisolated static func devIconURL(info: [String: Any]?, bases: [URL?]) -> URL? {
+        guard info?["CFBundleIconName"] == nil else { return nil }
         let bundleName = "ClaudexorApp_ClaudexorApp.bundle"
         for base in bases {
             guard let base else { continue }

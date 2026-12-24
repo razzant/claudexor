@@ -278,10 +278,12 @@ the status scale (blocker→failed, major→blocked, minor→running, nit→neut
     apps/macos/ClaudexorApp/Sources/ClaudexorApp/Resources/AppIcon.png
   cp apps/macos/ClaudexorApp/Sources/ClaudexorApp/Resources/AppIcon.png site/assets/claudexor-app.png
   render 64 site/assets/favicon.png
-  # The phone cuts its own corners, so this one is a full square.
-  render 200 /tmp/claudexor-touch.png
+  # The phone cuts its own corners, so this one is a full square without the system's rim.
+  layers=apps/macos/packaging/AppIcon.icon/Assets
+  magick -background none "$layers/moon.svg" "$layers/light.svg" "$layers/accent.svg" \
+    -layers merge -resize 180x180 /tmp/claudexor-touch.png
   magick -size 180x180 gradient:'#1a2537-#0b1019' /tmp/claudexor-touch.png \
-    -gravity center -composite -depth 8 -strip site/assets/apple-touch-icon.png
+    -composite -depth 8 -strip site/assets/apple-touch-icon.png
   ```
 - **Vendor iconography has ONE owner: `HarnessIcon`.** Every surface that shows a
   harness's identity (the harness picker, accounts, composer chips, run/turn
