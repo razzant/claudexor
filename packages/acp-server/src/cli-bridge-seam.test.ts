@@ -1,10 +1,10 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough, Readable, Writable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { acpBridgeServer } from "../../cli/src/bridge-serve.js";
+import { serveWithScriptedDaemon } from "../test-support/scripted-daemon.js";
 
 /**
  * #546 at the production seam (X1, X2): the server `claudexor acp serve` builds
@@ -58,32 +58,21 @@ describe("claudexor acp serve: tool activity reaches a receiving ACP client", ()
   it("opens, closes and refines each try's own calls through the production runner and feed", async () => {
     const project = mkdtempSync(join(tmpdir(), "claudexor-acp-seam-"));
     directories.push(project);
-    const daemonRun = await import("../../cli/src/daemon-run.js");
-    const live = await import("../../cli/src/live.js");
-    const addr = { baseUrl: "http://127.0.0.1:1", token: "fixture" };
-    const ensure = vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue({
-      client: {
-        status: vi
-          .fn()
-          .mockResolvedValueOnce({ state: "running", runId: "run-seam" })
-          .mockResolvedValue({ state: "succeeded", runId: "run-seam" }),
+    const { requests, clientToAgent, agentToClient, serving } = serveWithScriptedDaemon({
+      status: vi
+        .fn()
+        .mockResolvedValueOnce({ state: "running", runId: "run-seam" })
+        .mockResolvedValue({ state: "succeeded", runId: "run-seam" }),
+      answer(request) {
+        if (request === "GET /threads/thread-seam")
+          return Response.json({ thread: { id: "thread-seam", repoRoot: project } });
+        if (request === "POST /threads/thread-seam/turns")
+          return Response.json({ jobId: "job-seam" });
+        if (request === "GET /runs/run-seam/events") return new Response(runEventStream());
+        if (request === "GET /runs/run-seam") return Response.json({ pendingInteractions: [] });
+        throw new Error(`unexpected request ${request}`);
       },
-      addr,
-    } as never);
-    const detail = vi.spyOn(daemonRun, "fetchRunDetail").mockResolvedValue(null);
-    const requests: string[] = [];
-    const http = vi.spyOn(live, "controlApiFetch").mockImplementation(async (_addr, path, init) => {
-      requests.push(`${init?.method ?? "GET"} ${path}`);
-      if (path === "/threads/thread-seam")
-        return Response.json({ thread: { id: "thread-seam", repoRoot: project } });
-      if (path === "/threads/thread-seam/turns") return Response.json({ jobId: "job-seam" });
-      if (path === "/runs/run-seam/events") return new Response(runEventStream());
-      if (path === "/runs/run-seam") return Response.json({ pendingInteractions: [] });
-      throw new Error(`unexpected request ${path}`);
     });
-    const clientToAgent = new PassThrough();
-    const agentToClient = new PassThrough();
-    const serving = acpBridgeServer({ read: clientToAgent, write: agentToClient }).serve();
     const updates: acp.SessionNotification[] = [];
     const client = acp
       .client({ name: "claudexor-seam-client" })
@@ -111,9 +100,7 @@ describe("claudexor acp serve: tool activity reaches a receiving ACP client", ()
     } finally {
       clientToAgent.end();
       await serving;
-      ensure.mockRestore();
-      detail.mockRestore();
-      http.mockRestore();
+      vi.restoreAllMocks();
     }
     expect(requests).toContain("GET /runs/run-seam/events");
 

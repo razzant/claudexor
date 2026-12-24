@@ -83,6 +83,9 @@ export class AcpTimeLimitFeed {
     });
     if (!response.ok || !response.body) throw new Error("Run events unavailable");
     const stream = Readable.fromWeb(response.body as never);
+    // A lost connection reaches the loop below through readline. The error an abort causes arrives
+    // after `stop` has closed readline; with nobody listening, it would end the process.
+    stream.on("error", () => {});
     const lines = createInterface({ input: stream, crlfDelay: Infinity });
     const stop = () => {
       // Destroying the HTTP body alone does not release readline's pending next().

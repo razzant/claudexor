@@ -29,6 +29,7 @@ import type {
   ThreadTurn,
   TaskGroupPageQuery,
   TaskGroupPage,
+  TurnEnqueueProblem,
 } from "@claudexor/schema";
 export type { TaskGroupPageQuery } from "@claudexor/schema";
 import type { AcceptCommand, FindCommand } from "./command-store.js";
@@ -66,11 +67,14 @@ export interface CommandStorePort {
   find(input: FindCommand): JobRecord | null;
   get(id: string): JobRecord | undefined;
   /** `onCommitted` is told at the commit itself with the record written, before
-   * any observer runs (run-deadline/1 takes a terminal's facts then). */
+   * any observer runs (run-deadline/1 takes a terminal's facts then). `refusal`
+   * is committed with the patch on the command's thread turn, if that turn has
+   * neither a run nor a refusal yet (INV-093). */
   update(
     id: string,
     patch: Partial<JobRecord>,
     onCommitted?: (record: JobRecord) => void,
+    refusal?: TurnEnqueueProblem,
   ): JobRecord;
   prune(ids: readonly string[]): void;
   prunedScopeRoots(): string[];

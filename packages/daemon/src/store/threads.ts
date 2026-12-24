@@ -53,8 +53,9 @@ import {
   prepareThreadMutation,
   readThread,
   readTurn,
-  writeTurnEnqueueProblem,
+  recordTurnRefusalInTx,
   type PreparedThreadMutation,
+  type TurnRefusalCause,
 } from "./thread-rows.js";
 
 /** Addressed SQL conversation owner. It never loads retained journal history. */
@@ -401,23 +402,14 @@ export class SqlThreadStore {
     );
   }
 
-  /** Compose inline outcomes with their authority, without hydrating a prompt. */
   writeTurnEnqueueErrorInTx(
     tx: MutationContext,
     turnId: string,
     problem: TurnEnqueueProblem,
-    cause: "job" | "first_create" | "seal",
-    at = tx.now().toISOString(),
+    cause: TurnRefusalCause,
+    at?: string,
   ): void {
-    requireServedGeneration(tx, this.generation.pid);
-    const threadId = writeTurnEnqueueProblem(tx, this.generation.pid, turnId, problem, at, cause);
-    if (!threadId) return;
-    appendEvent(tx, this.generation.pid, {
-      type: "thread.entities_upserted",
-      payload: null,
-      time: at,
-    });
-    this.pingHeadInTx(tx, threadId);
+    recordTurnRefusalInTx(tx, this.blobs, this.generation, turnId, problem, cause, at);
   }
 
   /** Record/refresh a harness's native session; see `makeSessionRecord` (INV-135). */

@@ -22,11 +22,18 @@ import { requestInteractionAnswers } from "./interaction-answers.js";
 
 export const ACP_PROTOCOL_VERSION = acp.PROTOCOL_VERSION;
 const finalMessagesResult = FinalMessagesOutcome.nullable();
+/** The daemon names a turn's job within 30 seconds; then it still has to answer the cancel. */
+const CANCEL_HANDOFF_MS = 35_000;
 
 export interface RunnerHooks {
   onEvent?: (event: any) => void;
   onInteraction?: (ctx: any) => Promise<any | null>;
+  /** The client cancelled this prompt. */
   signal?: AbortSignal;
+  /** The client has gone, which cancels nothing: stop observing, start nothing new. */
+  disconnected?: AbortSignal;
+  /** The time to pass a cancel on is over as well: ask the daemon nothing more. */
+  expired?: AbortSignal;
 }
 
 export type RunnerFn = (params: any, hooks?: RunnerHooks) => Promise<unknown>;
@@ -58,12 +65,17 @@ type AcpSessionRecord = {
  * class only translates stable ACP session methods to the injected /v2 runner. */
 export class AcpServer {
   private readonly activeRuns = new Map<string, AbortController>();
+  /** Every open prompt; `session/close` frees its session in `activeRuns` before its prompt ends. */
+  private readonly prompts = new Set<AbortController>();
   private readonly openToolCalls = new Map<string, string[]>();
   private readonly closedHandoffs = new AcpClosedHandoffs();
 
   constructor(private readonly opts: AcpServerOptions) {}
 
   async serve(): Promise<void> {
+    /** A prompt failed after its client had cancelled it and left: no answer can carry that. */
+    let unanswered = false;
+    const expired = new AbortController();
     const stream = acp.ndJsonStream(
       Writable.toWeb(this.opts.transport.write) as globalThis.WritableStream<Uint8Array>,
       Readable.toWeb(this.opts.transport.read) as globalThis.ReadableStream<Uint8Array>,
@@ -164,11 +176,17 @@ export class AcpServer {
           throw new Error(`session ${params.sessionId} already has an active prompt`);
         }
         const controller = new AbortController();
-        signal.addEventListener("abort", () => controller.abort(), { once: true });
+        // The SDK aborts an open request for `$/cancel_request` and for a lost
+        // connection alike; only the first one asks to stop the run.
+        const abort = () => {
+          if (!connection.signal.aborted) controller.abort();
+        };
+        signal.addEventListener("abort", abort, { once: true });
         this.activeRuns.set(params.sessionId, controller);
+        this.prompts.add(controller);
         try {
           const { mode: requestedMode, includeFinalMessages, ...runControls } = controls;
-          const result = (await this.opts.runner(
+          const running = this.opts.runner(
             {
               ...runControls,
               mode: "__acp_session_prompt",
@@ -180,13 +198,27 @@ export class AcpServer {
             },
             {
               signal: controller.signal,
-              onEvent: (event) => void this.forwardRunEvent(client, params.sessionId, event),
+              disconnected: connection.signal,
+              expired: expired.signal,
+              onEvent: (event) =>
+                void this.forwardRunEvent(client, params.sessionId, event).catch((error) => {
+                  // Nobody is left to receive it. Any other failure stays loud.
+                  if (!connection.signal.aborted) throw error;
+                }),
               onInteraction: (ctx) =>
                 requestInteractionAnswers(client, params.sessionId, ctx, (text) =>
                   this.agentMessage(client, params.sessionId, text),
                 ),
             },
-          )) as Record<string, unknown>;
+          );
+          const result = (await running.catch((error: unknown) => {
+            // Once the daemon has the cancel, the runner ends with the connection's own reason.
+            unanswered ||=
+              controller.signal.aborted &&
+              connection.signal.aborted &&
+              error !== connection.signal.reason;
+            throw error;
+          })) as Record<string, unknown>;
           const summary = summarizeResult(result);
           if (summary) await this.agentMessage(client, params.sessionId, summary);
           // Plan questions end as turn text and continue next prompt; runtime choices use requestPermission.
@@ -225,6 +257,7 @@ export class AcpServer {
             },
           };
         } finally {
+          this.prompts.delete(controller);
           if (this.activeRuns.get(params.sessionId) === controller)
             this.activeRuns.delete(params.sessionId);
           // The turn's run is over: its calls are never closed or refined later.
@@ -235,8 +268,24 @@ export class AcpServer {
         this.activeRuns.get(params.sessionId)?.abort("user_cancelled");
       });
 
-    const connection = app.connect(stream);
+    const connection: acp.AgentConnection = app.connect(stream);
     await connection.closed;
+    // The process ends with serve(), so a prompt its client cancelled is waited for until its
+    // cancel went to the daemon. A prompt nobody cancelled goes on there without this wait.
+    const deadline = performance.now() + CANCEL_HANDOFF_MS;
+    while ([...this.prompts].some(({ signal }) => signal.aborted)) {
+      if (performance.now() > deadline) {
+        expired.abort();
+        throw new Error(
+          "The client cancelled a prompt and left, but the daemon did not take the cancel within 35 seconds. Its run may continue.",
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (unanswered)
+      throw new Error(
+        "The client cancelled a prompt and left, then the prompt failed. The daemon may not have taken the cancel, so a run that has started may continue.",
+      );
   }
 
   private async sessionCall(

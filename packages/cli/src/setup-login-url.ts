@@ -3,6 +3,10 @@ import { C0_CONTROL_RE, TERM_ESCAPE_RE } from "./setup-login-io.js";
 const OAUTH_URL_SIGNATURE_RE =
   /(oauth|authori[sz]e|login|sign[-_]?in|device|sso|verification|callback)/i;
 
+/** A CSI control whose final byte is still in the next chunk. */
+// eslint-disable-next-line no-control-regex
+const CUT_CSI_RE = /\u001b\[[0-9;?]*[ -/]*$/;
+
 /**
  * First sign-in-shaped URL in vendor CLI output, or null. Terminal escapes are
  * stripped first; trailing prose punctuation is trimmed; a docs link in a
@@ -32,7 +36,11 @@ export function createOAuthUrlDetector(): { push(chunk: Buffer): string | null }
     push(chunk) {
       if (finalized) return null;
       window = (window + chunk.toString("utf8")).slice(-OAUTH_URL_SCAN_WINDOW);
-      const plain = window.replace(TERM_ESCAPE_RE, "").replace(C0_CONTROL_RE, "");
+      // Half a control is not output past the URL: left in, it would end the URL here.
+      const plain = window
+        .replace(TERM_ESCAPE_RE, "")
+        .replace(CUT_CSI_RE, "")
+        .replace(C0_CONTROL_RE, "");
       const match = [...plain.matchAll(/https:\/\/[^\s"'<>()[\]]+/g)].find((m) =>
         OAUTH_URL_SIGNATURE_RE.test(m[0]),
       );

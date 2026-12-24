@@ -5111,7 +5111,9 @@ not retry automatically.
   enqueue failure, `plan_not_ready` (open questions without an explicit
   override), `delegated_workspace_unavailable` (missing bound workspace) and
   `daemon_restarted_before_start` (an accepted command interrupted before
-  start). Plan readiness is enforced at run start through the same durable
+  start). Stopping a queued job also records a refusal. It carries the Stop's
+  reason code (`user_cancelled` if it named none) and commits with the job's
+  cancellation. Plan readiness is enforced at run start through the same durable
   path. Missing or unreadable mandatory files report the execution root and
   affected paths. The caller must repair the files before retrying.
 - Turn create and Exact Retry require `Idempotency-Key`. Replaying a key returns
@@ -5122,8 +5124,9 @@ not retry automatically.
   with replayable parameters and a turn with no run bound. Purged threads
   and released inputs keep their own admission errors. First command acceptance
   clears stale pre-job refusals. A bound run clears the error; a later refusal
-  replaces it. See [thread recovery](INTEGRATIONS.md#refused-turns) for HTTP and
-  stored-turn retry fields.
+  replaces it, but a Retry stopped in the queue keeps the one it was for. See
+  [thread recovery](INTEGRATIONS.md#refused-turns) for HTTP and stored-turn retry
+  fields.
 - Run-level `POST /v2/runs/:id/retry` is Exact Retry for any settled run that
   held no run-deadline/1 deadline (one that did is refused
   `409 run_deadline_replay_refused`: Run Again, or a new start with `deadline.at`): it
@@ -6504,9 +6507,10 @@ an idempotent stopped state, while capable or uncertain ownership blocks. The
 battery may start through a stale lease because normal acquisition heals it,
 but cleanup succeeds only after the main lease is physically absent.
 
-Stdio bridges (`mcp serve`/`acp
-serve`) bound their life to their host's with a reparent watchdog — a dead
-host whose pipe stays open (inherited fds) no longer leaves an idle bridge.
+Stdio bridges (`mcp serve`/`acp serve`) end with their pipe; a reparent watchdog
+also ends one whose dead host left the pipe open (inherited fds). `acp serve` may
+outlast its pipe to [pass on a cancel](INTEGRATIONS.md#acp), which the watchdog
+can cut short.
 No-project command state, setup and the project registry use the current global
 SQL generation. Each registered project's commands, threads, turns and sessions
 use `project:<stable-project-id>` with its own generation. Enqueue commits before
@@ -7948,6 +7952,8 @@ be observing it.
 CLI login follows the declared disclosure flow for each accepted daemon job.
 URL-only flows wait without requesting a code; URL-plus-input sends the pasted
 value to that exact job. A corrected URL replaces its earlier disclosure.
+A read ending partway through a recognized terminal CSI sequence leaves the
+link open for the rest of the URL in the next read.
 `--json` returns one disclosure or terminal object: a disclosed active login is
 not a completed login. Repeating the same login command while its target remains
 active reuses that job; after termination it starts a new login, so machine
@@ -10623,7 +10629,7 @@ launchers. A final selection that differs from the verified replacement is
 reported as that change, not a conversion, and the retired copy is not restored.
 Only a Windows forward rename that fails with `EPERM`, `EACCES`, or `EBUSY` may
 be retried; other platforms try once under the same source and final-selection
-checks. New attempts can start for up to two seconds after the first
+checks. New attempts can start for up to fifteen seconds after the first
 refusal reaches the conversion code, with pauses and fresh filesystem checks of
 the same package, launchers and replacement entry. The package directory,
 manifest bytes and proven bin identities must still match the original proof
@@ -11324,6 +11330,15 @@ code touching one of these areas must honor it or change it explicitly here.
   terminal object `--json` prints as the LAST line. It never changes the
   `--json` exactly-one-object contract, and the retired `run` verb stays
   retired.
+- A finished CLI command exits when its event loop is empty, on every platform:
+  `exitAfterOutputFlush` (`packages/cli/src/cli-io.ts`) waits for stdout and
+  stderr to drain, then only sets `process.exitCode`. A forced `process.exit()`
+  can wait forever for a V8 background compile (nodejs/node#64274). Only if
+  something keeps the loop alive for another second does an unref'd timer
+  fall back to that forced exit. The stdout and stderr error listeners are
+  attached only at this final flush: from then on a closed reader preserves the
+  command's code, and any other write error turns success into exit 1. A write
+  that fails earlier, while the command is running, stays an uncaught error.
 - Vendor-owned quota snapshots and typed rejecting rate-limit cooldowns persist
   in the global SQL event ledger through `QuotaRegistry`; routing reads that
   cross-run authority rather than rediscovering pressure independently in each

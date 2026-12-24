@@ -32,6 +32,7 @@ import {
 } from "../packages/core/dist/index.js";
 import { HarnessMaintenanceEvidence } from "../packages/schema/dist/index.js";
 import {
+  readCliReceipt,
   runProofNpm,
   inspectProgramSelection,
   assertNativeRunSelection,
@@ -138,20 +139,7 @@ function cli(env, args, { refusal = false } = {}) {
       maxBuffer: 8 * 1024 * 1024,
     },
   );
-  // A refused operation still prints its receipt; the caller may read it.
-  if (refusal && result.status !== 0) {
-    try {
-      return JSON.parse(result.stdout);
-    } catch {
-      /* fall through to the full report */
-    }
-  }
-  // The receipt on stdout carries the vendor's own lines; print it with stderr.
-  if (result.status !== 0)
-    throw new Error(
-      `${args.join(" ")} failed (exit ${result.status}${result.error ? `, ${result.error}` : ""})\n--- stdout\n${result.stdout}\n--- stderr\n${result.stderr}`,
-    );
-  return JSON.parse(result.stdout);
+  return readCliReceipt(result, args, { refusal });
 }
 
 function npm(env, args) {

@@ -10,6 +10,7 @@
 import {
   delegatedParentOf,
   isTerminalLifecycle,
+  type CancelReasonCode,
   type RunDeadlineSnapshot,
   type TurnEnqueueProblem as TurnEnqueueProblemValue,
 } from "@claudexor/schema";
@@ -280,6 +281,27 @@ export class SchedulerDeadlines extends RunDeadlines {
     return !record.runId && signal.reason === RUN_DEADLINE_EXPIRED
       ? deadlineProblem(EXPIRED_TERMINAL.error, RUN_DEADLINE_EXPIRED, 409, false)
       : null;
+  }
+
+  /**
+   * What a Stop of a queued job records on its thread turn (INV-093): no runner
+   * will settle that turn, so it gets the refusal a Stop at the runner's start
+   * barrier gives. A job that holds a deadline is never replayed, even when the
+   * Stop came first. A deadline's own terminal brings its reason with it.
+   */
+  queuedStop(
+    record: JobRecord,
+    patch: Partial<JobRecord>,
+    reason: CancelReasonCode = "user_cancelled",
+  ): TurnEnqueueProblemValue | undefined {
+    if (record.state !== "queued" || patch.state !== "cancelled" || patch.error) return undefined;
+    return {
+      message: "Stopped before the run started.",
+      code: reason,
+      retryable: !this.has(record.id),
+      required_actions: [],
+      context: {},
+    };
   }
 
   /**
