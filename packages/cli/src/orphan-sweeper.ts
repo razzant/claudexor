@@ -31,7 +31,7 @@
  * kept the same way (`host_restart`), so the interrupted run can be continued.
  */
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { mapBounded } from "@claudexor/core";
@@ -53,7 +53,7 @@ import {
 
 const RO_HOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-/** Concurrent directory reads while looking for namespaces that hold envelopes. */
+/** Concurrent reads while looking for namespaces that hold envelopes. */
 const NAMESPACE_READS = 32;
 
 /** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
@@ -83,13 +83,15 @@ async function occupiedNamespaces(actions: string[]): Promise<string[]> {
     actions.push(`kept namespace ${projects}: not a plain directory`);
     return [];
   }
-  const names = await readdir(projects).catch(() => [] as string[]);
-  const occupied = await mapBounded(names, NAMESPACE_READS, async (name) => {
-    const entries = await readdir(join(projects, name, "workspaces")).catch(() => []);
-    return entries.length > 0 ? join(projects, name) : null;
+  const entries = await readdir(projects, { withFileTypes: true }).catch(() => []);
+  const occupied = await mapBounded(entries, NAMESPACE_READS, async (entry) => {
+    const runtime = join(projects, entry.name);
+    if (entry.isSymbolicLink()) return runtime;
+    return (await lstat(join(runtime, "workspaces")).catch(() => null)) ? runtime : null;
   });
   return occupied.filter((runtime): runtime is string => {
     if (runtime === null) return false;
+    // Before anything is read through it.
     const link = namespaceLink(runtime, "workspaces");
     if (link) actions.push(`kept namespace ${runtime}: ${link}`);
     return !link;
@@ -191,8 +193,10 @@ async function sweepEnvelopeNamespace(
         );
         continue;
       }
-      // Custody above needs no root. Disposal does, and a missing one may be a disk that is away.
-      if (!execRoot || !existsSync(execRoot)) {
+      // Custody above needs no root. A project's missing one may be a disk that is away;
+      // a one-shot run's was temporary from the start.
+      const away = execRoot && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot);
+      if (!execRoot || away) {
         actions.push(
           `kept envelope ${taskId}/${attemptId} under ${where}: ${execRoot ? "execution root is not there" : "no execution root"}`,
         );

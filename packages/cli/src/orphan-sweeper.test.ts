@@ -234,6 +234,15 @@ describe("crash-GC of the one-shot namespace (#503)", () => {
       expect(actions.filter((action) => action.includes("task-one"))).toEqual([]);
     }),
   );
+
+  it("disposes a one-shot orphan whose temporary root is gone", () =>
+    inConfig(async (_config, tree) => {
+      const base = oneShotEnvelope(oneShotRuntimeDir(), tree);
+      rmSync(tree, { recursive: true, force: true });
+      const actions = await sweepOrphanWorkspaces();
+      expect(existsSync(base)).toBe(false);
+      expect(actions).toContain(`disposed orphan envelope task-one/a01 under ${tree}`);
+    }));
 });
 
 describe("crash-GC stays inside the namespace it sweeps (#503)", () => {
@@ -418,6 +427,15 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       expect(existsSync(target)).toBe(true);
       expect(actions.join("\n")).toContain(LINK_REFUSED);
     }));
+
+  it.each(Object.keys(linkTo))("discloses %s when what it leads to is away", (kind) =>
+    inStores(async ({ other, tree }) => {
+      const namespace = projectRuntimeDir(tree);
+      linkTo[kind]!(namespace, join(other, "unmounted"));
+      const actions = await sweepOrphanWorkspaces();
+      expect(actions.join("\n")).toContain(`kept namespace ${namespace}: ${LINK_REFUSED}`);
+    }),
+  );
 
   it("keeps everything behind a linked projects directory, and sweeps the one-shot store", () =>
     inStores(async ({ config, other, tree }) => {
