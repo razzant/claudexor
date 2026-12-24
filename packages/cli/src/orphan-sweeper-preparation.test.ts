@@ -45,7 +45,6 @@ describe.runIf(process.platform !== "win32")(
             envelope_id: "env-prep",
             workspace_mode: "isolated",
             execution_root: root,
-            workspace_mode: "isolated",
             preparation: { scope_marker: marker, preparing: true },
           }) + "\n",
         );
