@@ -5,6 +5,7 @@ import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
 import {
   agyProfileSettingsRevisionMatch,
+  agyReadsHeldBySettings,
   snapshotAgyProfileSettingsRevision,
   type AgyPermissionRules,
   type AgyProfileSettings,
@@ -97,12 +98,104 @@ export function agyReadonlyPolicy(grant: AgyReadGrant): AgyReadonlyPolicy {
       state: "unavailable",
       reason: "reason" in grant ? grant.reason : "settings.json permissions are unknown",
     };
-  const { allow, deny, ask } = rules;
-  const added = AGY_READONLY_DENY_RULES.filter((rule) => !deny.includes(rule));
+  return withAgyDenyRules(rules, AGY_READONLY_DENY_RULES);
+}
+
+/** The profile's three lists with `rules` appended to its deny list: agy
+ * replaces each list a `--settings` file names, so all three are carried. */
+function withAgyDenyRules(
+  { allow, deny, ask }: AgyPermissionRules,
+  rules: readonly string[],
+): Extract<AgyReadonlyPolicy, { state: "composed" }> {
+  const added = rules.filter((rule) => !deny.includes(rule));
   return {
     state: "composed",
     settings: { permissions: { allow, deny: [...deny, ...added], ask } },
   };
+}
+
+/**
+ * Every tool category a raw model call (model.ts) denies for its own session:
+ * agy has no switch that removes its built-in tools, so each category gets a
+ * deny rule. A matching deny rule fails only that call and returns the error
+ * to the model (recorded on 1.5.0), and Deny outranks Ask and Allow, so the
+ * profile's own allow rules (the read grant included) and its toolPermission
+ * cannot reopen one.
+ */
+export const AGY_MODEL_CALL_DENY_RULES = [
+  "command(*)",
+  "write_file(*)",
+  "read_file(*)",
+  "read_url(*)",
+  "execute_url(*)",
+  "mcp(*)",
+] as const;
+
+/**
+ * The `--settings` object for a raw model call, composed like a readonly
+ * run's: all three of the profile's lists, with every tool category denied.
+ * Unreadable settings, or lists that are not lists of rules, are not treated
+ * as empty: no policy, and the caller refuses the call before anything is sent.
+ */
+export function agyModelCallPolicy(profile: AgyProfileSettings): AgyReadonlyPolicy {
+  if (profile.state === "unavailable") return profile;
+  if (profile.rules.state === "invalid")
+    return { state: "unavailable", reason: profile.rules.reason };
+  return withAgyDenyRules(profile.rules.lists, AGY_MODEL_CALL_DENY_RULES);
+}
+
+/**
+ * The deny rules of a model call whose input is delivered as files
+ * (model.ts): every category of `AGY_MODEL_CALL_DENY_RULES` except
+ * `read_file(*)`. Deny outranks Allow, so the all-files read deny would also
+ * refuse the call's own input files; reads are confined by the allow list
+ * instead (`agyModelCallInputFilePolicy`) and verified frame by frame.
+ */
+export const AGY_MODEL_CALL_INPUT_FILE_DENY_RULES = AGY_MODEL_CALL_DENY_RULES.filter(
+  (rule) => rule !== "read_file(*)",
+);
+
+/** Any allow rule of agy's `read_file` category, whatever its pattern. */
+const READ_FILE_RULE = /^\s*read_file\s*\(/i;
+
+export type AgyModelCallInputFilePolicy =
+  | AgyReadonlyPolicy
+  /** The profile's own settings keep agy from reading the input files without asking. */
+  | { state: "held"; reason: string };
+
+/**
+ * The `--settings` object for a model call whose framed input is over the
+ * inline stdin limit and is delivered as `files` in the call's own fresh
+ * working directory. Every other tool category stays denied. The session's
+ * allow list keeps the profile's rules except every `read_file` rule (the
+ * profile's read grant included), plus one exact rule per input file, so a
+ * read of any other path outside the workspace asks, which a headless run
+ * cannot answer, and is refused. The profile's deny and ask lists are kept.
+ * A profile that is known to refuse or ask about every read (deny or ask
+ * `read_file(*)`, or `toolPermission: "strict"`) is `held`: the caller refuses
+ * before anything is sent instead of starting a call that cannot read its input.
+ */
+export function agyModelCallInputFilePolicy(
+  profile: AgyProfileSettings,
+  files: readonly string[],
+): AgyModelCallInputFilePolicy {
+  if (profile.state === "unavailable") return profile;
+  if (profile.rules.state === "invalid")
+    return { state: "unavailable", reason: profile.rules.reason };
+  const held = agyReadsHeldBySettings(profile, false);
+  if (held) return { state: "held", reason: held };
+  const { allow, deny, ask } = profile.rules.lists;
+  return withAgyDenyRules(
+    {
+      allow: [
+        ...allow.filter((rule) => !READ_FILE_RULE.test(rule)),
+        ...files.map((file) => `read_file(${file})`),
+      ],
+      deny,
+      ask,
+    },
+    AGY_MODEL_CALL_INPUT_FILE_DENY_RULES,
+  );
 }
 
 /**

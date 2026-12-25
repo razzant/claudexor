@@ -67,6 +67,12 @@ export {
 } from "./profile.js";
 export { isAgyProfileKeychainUnsafe, prepareAgyProfileKeychain } from "./keychain.js";
 export {
+  createAgyModelAdapter,
+  type AgyModelAdapterDeps,
+  type AgyModelSpawnRequest,
+  type AgyModelSpawnResult,
+} from "./model.js";
+export {
   classifyAgyPrintResult,
   runAgyPrintCommand,
   type AgyPrintClassification,

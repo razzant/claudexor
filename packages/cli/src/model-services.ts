@@ -1,6 +1,7 @@
 import type { ModelAdapter } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
 import { ModelOperations, ModelCapabilityLedger } from "@claudexor/daemon";
+import { createAgyModelAdapter } from "@claudexor/harness-agy";
 import { createClaudeModelAdapter } from "@claudexor/harness-claude";
 import { createCodexModelAdapter } from "@claudexor/harness-codex";
 import type { AccountPoolCause } from "@claudexor/orchestrator";
@@ -56,10 +57,11 @@ import type { Dependencies, ModelSource } from "./model-service-dependencies.js"
 const SOURCE_ON = new Set(["on", "1", "true", "yes"]);
 
 /** The raw model transports a host offers when the caller names none: Codex,
- * and Claude Code only when the operator turned it on with
- * `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on`. That source launches the user's own
- * Claude Code once per model step, and the CLI may repeat its request inside
- * that launch. It submits no processing preference. */
+ * Claude Code only when the operator turned it on with
+ * `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on`, and Antigravity only when the operator
+ * turned it on with `CLAUDEXOR_AGY_MODEL_SOURCE=on`. Those CLI sources launch
+ * the user's own harness once per model step, and submit no processing
+ * preference. */
 export function defaultModelSources(env: NodeJS.ProcessEnv = process.env): ModelSource[] {
   const sources: ModelSource[] = [
     { adapter: createCodexModelAdapter(), label: "Codex", credentialHarness: "codex" },
@@ -69,6 +71,13 @@ export function defaultModelSources(env: NodeJS.ProcessEnv = process.env): Model
       adapter: createClaudeModelAdapter(),
       label: "Claude",
       credentialHarness: "claude",
+      processingPreferences: [],
+    });
+  if (SOURCE_ON.has(env["CLAUDEXOR_AGY_MODEL_SOURCE"]?.trim().toLowerCase() ?? ""))
+    sources.push({
+      adapter: createAgyModelAdapter(),
+      label: "Antigravity",
+      credentialHarness: "agy",
       processingPreferences: [],
     });
   return sources;
