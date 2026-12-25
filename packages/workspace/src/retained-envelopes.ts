@@ -40,6 +40,7 @@ import {
   writeEnvelopeCustody,
 } from "./envelope-custody.js";
 import { envelopeRuntimeRoot, processStartTime } from "./envelope-recovery.js";
+import { samePlace } from "./git.js";
 import { WorkspaceManager } from "./manager.js";
 
 /** Run-dir pointer to the run's retained envelope (address only). */
@@ -298,18 +299,6 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
     "host_restart",
   );
   return "retained";
-}
-
-/** One directory, however it is spelled (a linked store, another letter case); an absent
- * one is none. */
-function samePlace(recorded: string, base: string): boolean {
-  try {
-    const [was, is] = [recorded, base].map((path) => statSync(path, { bigint: true }));
-    return was!.dev === is!.dev && was!.ino === is!.ino;
-  } catch (error) {
-    if (absentPath(error)) return false;
-    throw error;
-  }
 }
 
 /** There, or absent for certain; a path that cannot be looked at throws. */
