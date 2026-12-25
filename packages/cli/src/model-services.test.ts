@@ -837,8 +837,9 @@ describe("production model service composition", () => {
     });
   });
 
-  it("offers Claude Code as a default source only when the operator turns it on", async () => {
+  it("offers Claude Code and Antigravity as default sources only when the operator turns them on", async () => {
     vi.stubEnv("CLAUDEXOR_CLAUDE_MODEL_SOURCE", undefined);
+    vi.stubEnv("CLAUDEXOR_AGY_MODEL_SOURCE", undefined);
     const f = await fixture({ lazy: true, defaultSources: true }).finally(() => vi.unstubAllEnvs());
     expect(await f.services.routes.modelSources()).toEqual({
       sources: [{ id: "codex", label: "Codex", credentialHarness: "codex" }],
@@ -864,10 +865,21 @@ describe("production model service composition", () => {
     expect(offered({})).toEqual([["codex", "codex", "advisory", undefined]]);
     expect(offered({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: "off" })).toEqual(offered({}));
     expect(offered({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: "claude" })).toEqual(offered({}));
-    // It submits no processing preference, so none is offered for it.
+    expect(offered({ CLAUDEXOR_AGY_MODEL_SOURCE: "off" })).toEqual(offered({}));
+    expect(offered({ CLAUDEXOR_AGY_MODEL_SOURCE: "agy" })).toEqual(offered({}));
+    // They submit no processing preference, so none is offered for them.
     expect(offered({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: " On " })).toEqual([
       ["codex", "codex", "advisory", undefined],
       ["claude", "claude", "advisory", []],
+    ]);
+    expect(offered({ CLAUDEXOR_AGY_MODEL_SOURCE: " On " })).toEqual([
+      ["codex", "codex", "advisory", undefined],
+      ["agy", "agy", "advisory", []],
+    ]);
+    expect(offered({ CLAUDEXOR_CLAUDE_MODEL_SOURCE: "1", CLAUDEXOR_AGY_MODEL_SOURCE: "true" })).toEqual([
+      ["codex", "codex", "advisory", undefined],
+      ["claude", "claude", "advisory", []],
+      ["agy", "agy", "advisory", []],
     ]);
   });
 
