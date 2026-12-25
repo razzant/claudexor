@@ -40,6 +40,7 @@ import {
   writeEnvelopeCustody,
 } from "./envelope-custody.js";
 import { envelopeRuntimeRoot, processStartTime } from "./envelope-recovery.js";
+import { samePlace } from "./git.js";
 import { WorkspaceManager } from "./manager.js";
 
 /** Run-dir pointer to the run's retained envelope (address only). */
@@ -266,6 +267,10 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
   // Strict: a record that cannot be read may name the only copy, and `null` disposes.
   const custody = readEnvelopeCustodyStrict(base);
   if (!custody) return null;
+  // Its paths are absolute. In a store that was moved or copied they lead to where it came
+  // from: another copy's tree, or nothing, which is no sign that nobody needs this one.
+  if (!samePlace(envelopeBaseOf(custody.envelope), base))
+    throw new Error("its custody record names another place: the store was moved or copied");
   if (custody.state === "retained") {
     stripRouteScopedAuth(custody.envelope);
     writePointer(
@@ -276,13 +281,18 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
     return "kept";
   }
   if (!present(custody.holder_run_dir)) return null;
-  if (!holderHasSession(custody.holder_run_dir)) {
+  const session = holderSession(custody.holder_run_dir);
+  if (!session.found) {
     const changed = await envelopeTreeChanged(custody.envelope);
     // A clone borrows its objects from the project: with that disk away Git cannot
     // answer, and a tree nobody could compare may hold the run's only edits.
     if (changed === null && present(custody.envelope.worktree_path))
       throw new Error("Git cannot compare its tree with its base");
-    if (changed !== true) return null;
+    // Edits keep it whatever the session says; without them a session nobody could read does.
+    if (changed !== true) {
+      if (session.unread) throw session.unread;
+      return null;
+    }
   }
   retainForContinuation(
     custody.envelope,
@@ -303,19 +313,24 @@ function present(path: string): boolean {
   }
 }
 
-function holderHasSession(runDir: string): boolean {
+/** Whether an attempt left a session to go on with, and what kept one from being read.
+ * An absent or torn capsule is no session. */
+function holderSession(runDir: string): { found: boolean; unread?: unknown } {
   const attempts = join(runDir, "attempts");
+  let unread: unknown;
+  const failed = (error: unknown): void => {
+    if (!(error instanceof SyntaxError) && !absentPath(error)) unread ??= error;
+  };
   try {
-    return readdirSync(attempts).some((attempt) => {
+    for (const attempt of readdirSync(attempts))
       try {
-        return SessionCapsule.safeParse(
-          JSON.parse(readFileSync(join(attempts, attempt, "session-capsule.json"), "utf8")),
-        ).success;
-      } catch {
-        return false;
+        const capsule = readFileSync(join(attempts, attempt, "session-capsule.json"), "utf8");
+        if (SessionCapsule.safeParse(JSON.parse(capsule)).success) return { found: true };
+      } catch (error) {
+        failed(error);
       }
-    });
-  } catch {
-    return false;
+  } catch (error) {
+    failed(error);
   }
+  return { found: false, unread };
 }

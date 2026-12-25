@@ -120,6 +120,10 @@ describe("crash-GC live-owner guard", () => {
       });
       const beforeBoot = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
       utimesSync(join(rebooted, "owner.json"), beforeBoot, beforeBoot);
+      // The same date without a start time to compare is no proof: the clock may have been
+      // set forward since, and the boot time is reckoned from it.
+      const undated = envelope(root, "task-undated", "a01", { pid: process.pid, started: null });
+      utimesSync(join(undated, "owner.json"), beforeBoot, beforeBoot);
       const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
       // Freshness = newest mtime across base + working dirs; age them ALL.
       for (const base of [stale, recycled])
@@ -149,7 +153,9 @@ describe("crash-GC live-owner guard", () => {
       expect(existsSync(foreign)).toBe(true);
       expect(existsSync(stale)).toBe(false);
       expect(existsSync(recycled)).toBe(false);
-      expect(existsSync(rebooted)).toBe(false);
+      // Where the platform cannot name a start time there are no two to differ.
+      expect(existsSync(rebooted)).toBe(processStartTime(process.pid) === null);
+      expect(existsSync(undated)).toBe(true);
       expect(existsSync(nested)).toBe(true);
     } finally {
       vi.restoreAllMocks();

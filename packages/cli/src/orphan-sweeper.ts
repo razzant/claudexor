@@ -21,7 +21,8 @@
  * a live owner's envelopes survive the sweep. When the start times do not
  * match or one is unavailable (ps-less/sandboxed env, legacy marker), a live
  * pid keeps the envelope only while its working dirs are FRESH (24h window over
- * the newest of base/tree/home/owner.json mtimes) and its record is of this boot —
+ * the newest of base/tree/home/owner.json mtimes); two that differ also need a record
+ * of this boot —
  * a declared tradeoff: brief proof-less windows never kill in-flight work,
  * while a recycled pid cannot pin a seeded-credential home forever.
  *
@@ -270,8 +271,11 @@ function envelopeOwner(envelopeBase: string): number | null {
     const live = processStartTime(raw.pid);
     if (recorded !== null && live === recorded) return raw.pid;
     // Pids start over with the machine: no process outlives the boot its record predates.
+    // Only beside two start times that differ. Alone it proves nothing: the boot time is
+    // reckoned from the clock, which may have been set forward since the record was written.
     const bootedAt = Date.now() - os.uptime() * 1000;
-    if (safeMtime(join(envelopeBase, "owner.json")) < bootedAt) return null;
+    const written = safeMtime(join(envelopeBase, "owner.json"));
+    if (recorded !== null && live !== null && written > 0 && written < bootedAt) return null;
     // Not proven the same process: bounded keep on freshness. Freshness is
     // the NEWEST mtime across the envelope base, owner.json, and a BOUNDED
     // recursive walk of the working dirs — editing an EXISTING file bumps
@@ -281,7 +285,7 @@ function envelopeOwner(envelopeBase: string): number | null {
     // route-scoped home forever.
     const newestMtime = Math.max(
       safeMtime(envelopeBase),
-      safeMtime(join(envelopeBase, "owner.json")),
+      written,
       newestMtimeUnder(join(envelopeBase, "tree")),
       newestMtimeUnder(join(envelopeBase, "home")),
     );
