@@ -11559,7 +11559,8 @@ code touching one of these areas must honor it or change it explicitly here.
   read, and an interrupted run's tree that Git cannot compare, for example while the
   project's disk is away. An envelope whose custody record names another place is kept
   too: its paths are absolute, so in a store that was moved or copied they lead to
-  where it came from, and nothing there is read as this tree's or repaired. None stops the sweep of the others. For a caller-owned
+  where it came from, and nothing there is read as this tree's or repaired. Such an
+  envelope is neither repaired nor removed by any later start. None stops the sweep of the others. For a caller-owned
   `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
   envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the

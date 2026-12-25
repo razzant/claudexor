@@ -153,7 +153,8 @@ describe("crash-GC live-owner guard", () => {
       expect(existsSync(foreign)).toBe(true);
       expect(existsSync(stale)).toBe(false);
       expect(existsSync(recycled)).toBe(false);
-      expect(existsSync(rebooted)).toBe(false);
+      // Where the platform cannot name a start time there are no two to differ.
+      expect(existsSync(rebooted)).toBe(processStartTime(process.pid) === null);
       expect(existsSync(undated)).toBe(true);
       expect(existsSync(nested)).toBe(true);
     } finally {

@@ -9,10 +9,11 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { RawContextPacket, RawGitPatchEnvelope } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
@@ -250,6 +251,34 @@ describe("crash GC honors continuation custody", () => {
         const here = join(to, relative(from, edited.worktree_path));
         expect(readFileSync(join(here, "new.txt"), "utf8")).toBe("new file\n");
         expect(existsSync(join(runDir, "final"))).toBe(false);
+        if (how === "copied")
+          expect(readEnvelopeCustody(envelopeBaseOf(edited))?.state).toBe("live");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    ["a link", (store: string) => symlinkSync(store, `${store}-link`), "-link"],
+    ["another letter case", () => {}, ""],
+  ])(
+    "retains an interrupted run's edits when the store is reached by %s",
+    async (how, make, end) => {
+      const store = join(temp("spelling"), "Store");
+      mkdirSync(store);
+      make(store);
+      const other = end ? `${store}${end}` : join(dirname(store), "store");
+      // A case-sensitive volume has no second spelling to try.
+      if (!existsSync(other)) return expect(how).toBe("another letter case");
+      const runDir = temp("run");
+      try {
+        vi.stubEnv("CLAUDEXOR_CONFIG_DIR", store);
+        ownerDied(envelopeBaseOf(await editedEnvelope(initRepo(), runDir, "task-spelled")));
+        vi.stubEnv("CLAUDEXOR_CONFIG_DIR", other);
+        const actions = await sweepOrphanWorkspaces();
+        expect(actions.join("\n")).toMatch(/^retained interrupted envelope task-spelled\/a01/m);
+        expect(retainedEnvelopeOfRun(runDir, "run-task-spelled")).not.toBeNull();
       } finally {
         vi.unstubAllEnvs();
       }
@@ -257,10 +286,12 @@ describe("crash GC honors continuation custody", () => {
   );
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "keeps an interrupted envelope whose session cannot be read",
+    "keeps an interrupted envelope whose session cannot be read, and retains one with edits all the same",
     async () => {
       const repo = initRepo();
       const runDir = temp("run");
+      const edited = await editedEnvelope(repo, runDir, "task-edited");
+      ownerDied(envelopeBaseOf(edited));
       const clean = await new WorkspaceManager(repo).create({
         taskId: "task-session",
         attemptId: "a01",
@@ -270,11 +301,14 @@ describe("crash GC honors continuation custody", () => {
       ownerDied(envelopeBaseOf(clean));
       const attempts = join(runDir, "attempts");
       mkdirSync(join(attempts, "a01"), { recursive: true });
-      chmodSync(attempts, 0o000);
-      const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(attempts, 0o700));
+      const capsule = join(attempts, "a01", "session-capsule.json");
+      writeFileSync(capsule, "{}");
+      chmodSync(capsule, 0o000);
+      const actions = await sweepOrphanWorkspaces();
 
       expect(actions.find((a) => a.includes("task-session/a01"))).toMatch(/^kept .*EACCES/);
       expect(existsSync(clean.worktree_path)).toBe(true);
+      expect(retainedEnvelopeOfRun(runDir, "run-task-edited")?.envelope.id).toBe(edited.id);
     },
   );
 
