@@ -107,12 +107,14 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
     }
     case "session.continuity": {
       // INV-137 disclosure: one line when a lane switch/gap was hydrated with a
-      // continuation packet; the projection owner suppresses native_resume/fresh.
+      // continuation packet, or could not be (the raw `reason` stays in the run log);
+      // the projection owner suppresses a plain native_resume/fresh.
       const line = continuityLabel({
         kind: (p["kind"] as "native_resume" | "packet" | "fresh") ?? "fresh",
         packetTurns: typeof p["packet_turns"] === "number" ? p["packet_turns"] : 0,
         summarized: p["summarized"] === true,
         laneSwitchedFrom: laneSwitchedFromPayload(p["lane_switched_from"]),
+        degraded: p["degraded"] === true,
       });
       return line;
     }
@@ -272,6 +274,7 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
 // existing CLI/MCP/ACP import path stable.
 import {
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_FAILURE_CODES_VERSION,
   CONTROL_PROFILE_REASONS_HEADER,
@@ -306,6 +309,7 @@ export function controlApiFetch(
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
     headers.set(CONTROL_FAILURE_CODES_HEADER, CONTROL_FAILURE_CODES_VERSION);
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
+    headers.set(CONTROL_CONTINUITY_DEGRADED_HEADER, "1");
   }
   if (
     (init.method ?? "GET").toUpperCase() === "POST" &&

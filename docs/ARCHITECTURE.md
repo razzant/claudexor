@@ -429,8 +429,11 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 Control API read projections keep the released run and thread shapes unless the
 client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
-Opted-in readers get the enriched route and inconclusive-readiness facts. Run,
-thread-history and route-health reads negotiate failure vocabulary separately:
+Opted-in readers get the enriched route and inconclusive-readiness facts. Thread
+detail and history add a turn's `continuity.degraded` only for its own header,
+`X-Claudexor-Continuity-Degraded: 1`: strict clients that already send the others
+reject a new key.
+Run, thread-history and route-health reads negotiate failure vocabulary separately:
 `X-Claudexor-Failure-Codes: 2` adds the Claude journal refusal to vocabulary `1`.
 Unknown codes become `null` and unknown request refusals are omitted for that
 reader; the surrounding failure facts stay intact.
@@ -2135,6 +2138,8 @@ typed marker set (thinking/tool/file/patch/compaction — deliberately not
 retryable deaths stay with the same-profile retry machinery, and an observed
 mutation (workspace diff or any `file_change` event) fences only the `fresh`
 carrier; native, moved and packet carriers continue the work after progress.
+In a thread, the session a `fresh` hop opens is first told the whole thread
+(INV-137, see `POST /v2/threads/:id/turns`).
 After progress, the account-wide denial of the account a hop just moved the work
 to, before any work there, moves it on as well (see "In-run continuation").
 Adapters keep a failed result's prose out of answer material: a non-success
@@ -5000,7 +5005,8 @@ not retry automatically.
   the turn record (INV-137); a plain in-lane turn resumes natively with no
   packet. Lanes started side by side (Council, Deep Scan, best-of) each get the turns
   they lack and emit an event of their own; the turn's one field keeps the disclosure
-  of the lane given the most. Unread HEAD and dirty-file counts stay unknown in the
+  of the lane given the most, and a packet that failed outweighs every other lane's.
+  Unread HEAD and dirty-file counts stay unknown in the
   packet's workspace anchor, not unborn or zero. A run sent to the raw daemon socket with only a
   `threadId` creates its turn when it starts and is hydrated and disclosed alike.
   Each earlier turn carries its `final/answer.md`, read where its run was recorded:
@@ -5023,7 +5029,25 @@ not retry automatically.
   An in-run account hop that MOVED the lane's session (claude, codex)
   is disclosed on the same channel as `native_resume` with `lane_switched_from`
   naming the previous profile — the conversation continued natively on another
-  account; the per-try run receipt (`run.continuity`) carries the carrier. Past a byte budget the packet's oldest turns collapse; the engine
+  account; the per-try run receipt (`run.continuity`) carries the carrier. An
+  Agent or Ask attempt that changes account before any work opens a new session
+  instead. That lane is told every earlier turn, in place of what the first lane was
+  told, and is disclosed like any other that had not seen them; past the budget
+  below it gets a saved summary or the one-line entries, with no model pass of its
+  own. A later evidence packet of that attempt resends the prompt this lane was given,
+  with this record in it. The lane the turn left has not seen the turn: its checkpoint
+  goes back to what its resumed session had seen, so a return there is told this turn
+  and its answer. A session this turn opened, or one resumed without a checkpoint, goes
+  stale. A packet that cannot be built or written never stops a turn: its event is
+  `fresh` with `degraded: true` and the `reason`, and the turn is stamped `fresh` with
+  `degraded: true`; both name the lane switched from when it is known. The CLI and the
+  app then say that earlier messages could not be passed to the model, never the raw
+  `reason`, and a later packet or moved session of that attempt stays `degraded`. That
+  lane has not seen the turn either: a session it opened is not recorded, and the
+  thread's own keeps its checkpoint, so the next turn there is told everything since. A
+  move to another account is recorded with that checkpoint in one write, and a session
+  moved without one goes stale.
+  Past a byte budget the packet's oldest turns collapse; the engine
   replaces them with a cached LLM summary of exactly those turns, kept under the
   thread's lane dir: a lane told only what it missed and one told the whole thread
   can collapse up to the same turn and still need two. Each is computed once by a
@@ -9762,7 +9786,8 @@ only while the harness, session, holder and file all match. An inherited key
 holder still reports that it cannot move across accounts.
 When the hop is allowed but the native carrier is unavailable, the carrier is
 `packet` (a fresh session whose
-prompt is the original prompt plus the bounded evidence index; owner answer
+prompt is the original prompt, or in a thread the one given to an account that took
+over before any work, plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not
 aborted, not a typed refusal, not context exhaustion — no proof that a process
 died or the network failed) resumes the same session on the same
@@ -9820,8 +9845,9 @@ and a successor's first try keep the stop. A spent pool then ends
 `credential_pool_exhausted`; the held account adds no reset to it. Thread
 session/checkpoint publication
 follows an accepted handshake; mismatched sessions and sessions whose recorded
-history is not full (packet-born, or a successor's partial or unknown one) never
-replace the lane binding. A packet continuation updates the thread disclosure to `packet`,
+history is not full (packet-born, a successor's partial or unknown one, or one that
+a hop before any work could not tell the thread) never replace the lane binding.
+A packet continuation updates the thread disclosure to `packet`,
 including a preceding lane switch. The next turn hydrates that lane through the
 existing thread packet. Retained assistant evidence spans every try of the
 attempt, exact per physical session (see Retained output); identity-mismatched

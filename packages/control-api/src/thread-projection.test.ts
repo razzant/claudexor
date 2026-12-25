@@ -131,3 +131,14 @@ describe("projectTurn carries the frozen-plan audit fields (QA-046, INV-081)", (
     expect(turn.planReadinessOverridden).toBe(false);
   });
 });
+
+it("projectTurn adds `degraded` only to a turn whose thread delivery failed (INV-137)", () => {
+  const created_at = new Date().toISOString();
+  const project = (continuity: unknown) =>
+    projectTurn({ id: "tn-1", thread_id: "th-1", continuity, created_at }, new Map()).continuity;
+  const stamp = { kind: "fresh", packet_turns: 0, summarized: false, lane_switched_from: null };
+  const fresh = { kind: "fresh", packetTurns: 0, summarized: false, laneSwitchedFrom: null };
+  expect(project({ ...stamp, degraded: true })).toStrictEqual({ ...fresh, degraded: true });
+  expect(project(stamp)).toStrictEqual(fresh);
+  expect(project(null)).toBeNull();
+});

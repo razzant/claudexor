@@ -2491,6 +2491,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
+        },
+        {
+          "name": "x-claudexor-continuity-degraded",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `continuity.degraded` on a turn whose earlier messages could not be passed to the model. Without it that turn's `continuity` keeps its earlier shape, whatever other headers the request sends."
         }
       ],
       "response_schema": "ControlThreadDetail",
@@ -2661,6 +2672,17 @@
           ],
           "schema_ref": null,
           "description": "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`. `1` keeps the earlier opt-in vocabulary (`delivery_unknown`, `provider_refused` and `process_argument_too_large`). An unreadable `failure.code` or route `topFailures[].code` becomes `null`; unfamiliar `failure.requestRefusal` kinds are omitted. Other failure facts remain available."
+        },
+        {
+          "name": "x-claudexor-continuity-degraded",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `continuity.degraded` on a turn whose earlier messages could not be passed to the model. Without it that turn's `continuity` keeps its earlier shape, whatever other headers the request sends."
         }
       ],
       "response_schema": "ThreadHistoryPage",

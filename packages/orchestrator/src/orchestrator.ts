@@ -14,7 +14,7 @@ import {
 } from "./orchestrator-route-ranking.js";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
 import { emitPrimaryDivergence } from "./primary-divergence.js";
-import { applyWorkEnvelope, deliverThreadPacket, ledBy, turnPrompt } from "./prompt-framing.js";
+import { applyWorkEnvelope, ledBy, turnPrompt, type TurnContinuity } from "./prompt-framing.js";
 import {
   lastUnknownMediaDelivery,
   MEDIA_DELIVERY_WARNING,
@@ -78,8 +78,7 @@ import {
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import type { InRunContinuity } from "./inrun-continuity.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
-import { continuityThreadServices, stampContinuity } from "./inrun-continuity-thread.js";
-import { boundElsewhere } from "./native-session-root.js";
+import { continuityThreadServices, tellLane } from "./inrun-continuity-thread.js";
 import {
   continuityWorkspace,
   carryingAttempts,
@@ -351,9 +350,13 @@ import {
 } from "./routeContext.js";
 import { resolveAutoReviewerPanel, resolveExplicitReviewerPanel } from "./reviewerPanel.js";
 import { ensureWriteModeGitBoundary, preTurnSnapshot } from "./git-precondition.js";
-import { buildContinuation, type ContinuityDisclosureResult } from "./continuity.js";
-import { resolveContinuitySummary, threadContinuityRequest } from "./continuity-facts.js";
-import { continuitySummaryModel, priorRunDirs, summaryRouteFacts } from "./continuity-facts.js";
+import type { ContinuityDisclosureResult } from "./continuity.js";
+import {
+  continuitySummaryModel,
+  priorRunDirs,
+  resolveContinuitySummary,
+  summaryRouteFacts,
+} from "./continuity-facts.js";
 import { runDiffReview, type DiffReviewInput, type DiffReviewResult } from "./diffReview.js";
 import {
   type DeepScanReducerDeps,
@@ -651,6 +654,10 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    */
   resumeSessions?: Record<string, ResumableSession>;
   onSessionObserved?: SessionObserver;
+  /** A lane has not seen this thread turn (INV-137): the turn left it before any work, for another
+   * account, or ran there without the thread's record. `seenTurnId` is the last turn that the
+   * session it resumed there had seen; null when it opened a new one. */
+  onLaneLeft?: (harnessId: string, profileId: string | null, seenTurnId: string | null) => void;
   /**
    * Continuity facts for this thread turn (INV-137), supplied by the daemon
    * which owns the thread store. The engine computes the per-lane continuation
@@ -1951,15 +1958,8 @@ export class Orchestrator {
     });
   }
 
-  /**
-   * Build the per-lane continuation packet for a thread turn (INV-137).
-   * Resolves the lane (harness + effective profile), computes the delta since
-   * the lane's checkpoint, reads prior outputs + the git anchor, and — for a
-   * lane switch or gap — writes the attempt's own packet file and returns the
-   * one-line prompt pointer. Emits `session.continuity` and stamps the turn.
-   * Returns null (no packet, no pointer) for native resume, a fresh thread, or
-   * a non-thread run. Never throws: continuity failure degrades to no packet.
-   */
+  /** Tell the resolved lane (harness + effective profile) of a thread turn what it has not
+   * seen; see `tellLane` (INV-137). Null for a run outside a thread. */
   private async resolveContinuity(
     runInput: RunInput,
     harnessId: string,
@@ -1980,101 +1980,60 @@ export class Orchestrator {
      * declared modes, so the summary send is prepared, judged and priced like the lane's own. */
     route?: Parameters<typeof summaryRouteFacts>[0] &
       Pick<RoutedAdapter, "implementationTransport">,
-  ): Promise<{ pointerLine: string | null; lead?: string } | null> {
-    const ctx = runInput.threadContinuity;
-    if (!runInput.threadId || !ctx) return null;
-    try {
-      const adapter = this.deps.registry.get(harnessId);
-      const profileId = resolvedProfileId ?? ctx.profileId ?? null;
-      const req = await threadContinuityRequest(
-        ctx,
-        { harness: harnessId, profileId },
-        nativeResumeAvailable,
-        store,
-        repoRoot,
-        boundElsewhere(adapter, runInput.resumeSessions?.[harnessId], repoRoot),
-      );
+  ): Promise<TurnContinuity | null> {
+    const adapter = this.deps.registry.get(harnessId);
+    const profileId = resolvedProfileId ?? runInput.threadContinuity?.profileId ?? null;
+    return tellLane({
+      input: runInput,
+      harnessId,
+      adapter,
+      profileId,
+      attemptId,
+      resumes: nativeResumeAvailable,
+      store,
+      contextDir: paths.contextDir,
+      repoRoot,
+      route,
+      emit: (type, payload) => log?.emit(type, payload),
       // V9c: when the packet would collapse an older prefix, replace the
       // mechanical one-liners with a cached (or freshly summarized) prose
       // summary. Same credential route + scoped lane home a real read-only
       // thread turn uses (INV-034/135). Best-effort in its OWN guard — a summary
       // failure keeps the full mechanical packet, never drops it.
-      req.cachedSummary = await resolveContinuitySummary({
-        req,
-        threadId: runInput.threadId,
-        projectRoot: runInput.repoRoot,
-        cwd: repoRoot,
-        inputFileDir: paths.contextDir,
-        // A dated login serves the requested Ask once, and parallel Deep Scan explorers
-        // would each pay for the same summary. Without an adapter the continuity
-        // owner still reads its cache, or uses the mechanical collapse.
-        adapter:
-          runInput.deepScan || route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
-            ? undefined
-            : adapter,
-        ...continuitySummaryModel(adapter, runInput, harnessId, processing),
-        credentialProfile: sessionFields.credential_profile,
-        authPreference: sessionFields.auth_preference ?? "auto",
-        laneEnv:
-          scopedSpecEnv(
-            runInput.runScopeMarker,
-            threadLaneEnv(runInput, harnessId, profileId, sessionFields.storePreference) ?? {},
-          ) ?? {},
-        envInheritance: envInheritance(this.config(runInput.repoRoot)),
-        signal: runInput.signal,
-        processing,
-        processingAdmission,
-        physicalDispatchStarted,
-        credentialObserverFactory: this.deps.credentialObserverFactory,
-        billingVerificationForProfile: (profile) =>
-          this.credentials.selectedProfileBillingVerification(profile),
-        paidFallback: this.config(runInput.repoRoot).global.routing.paid_fallback,
-        ...summaryRouteFacts(route, this.deps.quotaSnapshots),
-      });
-      const result = buildContinuation(
-        req,
-        route?.implementationTransport === "git_patch_envelope",
-      );
-      const framed = await deliverThreadPacket(store, paths.contextDir, attemptId, result, route);
-      // Disclose on every lane and stamp the turn (INV-137: never silent), once the packet
-      // is in place: one that could not be written is told as degraded below, never here.
-      log?.emit("session.continuity", {
-        thread_id: runInput.threadId,
-        harness_id: harnessId,
-        attempt_id: attemptId,
-        kind: result.disclosure.kind,
-        packet_turns: result.disclosure.packetTurns,
-        summarized: result.disclosure.summarized,
-        lane_switched_from: result.disclosure.laneSwitchedFrom,
-      });
-      stampContinuity(runInput, result.disclosure);
-      return framed;
-    } catch (err) {
-      // Continuity is best-effort — a packet-build failure must never fail the
-      // run — but it is NEVER silent (INV-137). Disclose the degradation: emit
-      // the session.continuity event carrying the reason (so the failure is in
-      // the run log), and stamp the turn as fresh — it honestly ran WITHOUT the
-      // thread packet. Absent this, a summarization/anchor/read failure vanished.
-      const reason = err instanceof Error ? err.message : String(err);
-      log?.emit("session.continuity", {
-        thread_id: runInput.threadId,
-        harness_id: harnessId,
-        attempt_id: attemptId,
-        kind: "fresh",
-        packet_turns: 0,
-        summarized: false,
-        lane_switched_from: null,
-        degraded: true,
-        reason,
-      });
-      stampContinuity(runInput, {
-        kind: "fresh",
-        packetTurns: 0,
-        summarized: false,
-        laneSwitchedFrom: null,
-      });
-      return { pointerLine: null };
-    }
+      summary: (req) =>
+        resolveContinuitySummary({
+          req,
+          threadId: runInput.threadId,
+          projectRoot: runInput.repoRoot,
+          cwd: repoRoot,
+          inputFileDir: paths.contextDir,
+          // A dated login serves the requested Ask once, and parallel Deep Scan explorers
+          // would each pay for the same summary. Without an adapter the continuity
+          // owner still reads its cache, or uses the mechanical collapse.
+          adapter:
+            runInput.deepScan || route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
+              ? undefined
+              : adapter,
+          ...continuitySummaryModel(adapter, runInput, harnessId, processing),
+          credentialProfile: sessionFields.credential_profile,
+          authPreference: sessionFields.auth_preference ?? "auto",
+          laneEnv:
+            scopedSpecEnv(
+              runInput.runScopeMarker,
+              threadLaneEnv(runInput, harnessId, profileId, sessionFields.storePreference) ?? {},
+            ) ?? {},
+          envInheritance: envInheritance(this.config(runInput.repoRoot)),
+          signal: runInput.signal,
+          processing,
+          processingAdmission,
+          physicalDispatchStarted,
+          credentialObserverFactory: this.deps.credentialObserverFactory,
+          billingVerificationForProfile: (profile) =>
+            this.credentials.selectedProfileBillingVerification(profile),
+          paidFallback: this.config(runInput.repoRoot).global.routing.paid_fallback,
+          ...summaryRouteFacts(route, this.deps.quotaSnapshots),
+        }),
+    });
   }
 
   /**
@@ -2223,19 +2182,18 @@ export class Orchestrator {
       runInput?.runScopeMarker,
       harnessHome.env ?? laneConfigEnv(runInput, adapter.id, sessionFields),
     );
-    let spec = HarnessRunSpec.parse({
-      session_id: newId("ses"),
-      intent,
-      // Engine-derived read-only prompt constraints: protected/auto-protected
-      // paths PLUS the exact typed gate argv the run will execute (QA-022 FIX B).
-      prompt: promptWithEngineConstraints(
+    const preparationNotice = await directoryPreparationNotice(envelope, attemptId, log);
+    // Engine-derived read-only prompt constraints: protected/auto-protected
+    // paths PLUS the exact typed gate argv the run will execute (QA-022 FIX B).
+    const promptWith = (record: TurnContinuity | null) =>
+      promptWithEngineConstraints(
         // The child is told that Claudexor adds no outer OS boundary (disclosure 2 of 3)
         // and which explicit service directories it may write besides its tree.
         [
-          ledBy(laneContinuity, prompt),
+          ledBy(record, prompt),
           outerBoundaryNotice(harnessHome, routed.auxiliaryWritableRoots),
-          await directoryPreparationNotice(envelope, attemptId, log),
-          laneContinuity?.pointerLine,
+          preparationNotice,
+          record?.pointerLine,
           continuationPointer,
         ]
           .filter((s): s is string => typeof s === "string" && s.length > 0)
@@ -2244,7 +2202,11 @@ export class Orchestrator {
         contract.constraints.auto_protected_paths,
         contract.constraints.protected_path_approvals,
         contract.tests.commands,
-      ),
+      );
+    let spec = HarnessRunSpec.parse({
+      session_id: newId("ses"),
+      intent,
+      prompt: promptWith(laneContinuity),
       attachments: runInput?.attachments ?? [],
       browser: this.requestRequirements.browserSpec(
         routed.browserRequirement,
@@ -2361,8 +2323,10 @@ export class Orchestrator {
       this.continuityDeps(adapter, routed, contract, attemptId, paths, runInput, log, {
         envelope,
         harnessHome,
+        store,
         workOrder: prompt,
         firstPrompt: spec.prompt,
+        framing: { record: laneContinuity, promptWith },
         poolEvidence,
         publish: inPlaceEnvelope,
         later: continuationPointer ? "checkpoint" : undefined, // repair/synthesis never re-plan
@@ -2802,9 +2766,13 @@ export class Orchestrator {
     paths: RunPaths,
     runInput: RunInput | undefined,
     log: EventLog,
-    lane: Pick<InRunContinuityDeps, "workOrder" | "firstPrompt" | "later" | "explicitModel"> & {
+    lane: Pick<
+      InRunContinuityDeps,
+      "workOrder" | "firstPrompt" | "framing" | "later" | "explicitModel"
+    > & {
       envelope: WorkspaceEnvelope | null;
       harnessHome: ScopedHarnessHome | null;
+      store: ArtifactStore;
       poolEvidence?: PoolAttemptEvidence;
       publish: boolean;
     },
@@ -2813,6 +2781,8 @@ export class Orchestrator {
     const cwd = lane.envelope?.worktree_path ?? (runInput ? this.execRootOf(runInput) : repoRoot);
     const liveConfig = () => this.config(repoRoot)?.global;
     const registry = liveConfig()?.credential_profiles ?? [];
+    const emit: InRunContinuityDeps["emit"] = (type, payload, publish) =>
+      log.emit(type, payload, publish);
     return {
       adapter,
       runId: paths.runId,
@@ -2823,6 +2793,7 @@ export class Orchestrator {
       ...continuityWorkspace(lane.envelope, cwd, lane.harnessHome),
       workOrder: lane.workOrder,
       firstPrompt: lane.firstPrompt,
+      framing: lane.framing,
       later: lane.later,
       explicitModel: contract.strict_model === true || lane.explicitModel,
       registry,
@@ -2848,12 +2819,19 @@ export class Orchestrator {
         this.credentials.bindPreProgressRefusal(adapter.id, spec, producer),
       rotationObservations: (spec, transients, refusal) =>
         this.credentials.rotationObservations(adapter, spec, transients, refusal),
-      emit: (type, payload, publish) => log.emit(type, payload, publish),
+      emit,
       landWriterOpening: bindWriterOpening(log, paths.eventsPath),
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
-      ...continuityThreadServices(runInput, adapter.id, lane.publish, liveConfig),
+      ...continuityThreadServices(runInput, adapter, lane.publish, liveConfig, {
+        attemptId,
+        store: lane.store,
+        contextDir: paths.contextDir,
+        repoRoot: lane.envelope?.repo_root ?? cwd,
+        route: routed,
+        emit,
+      }),
       priorClaudeWriterRuns: () =>
         runInput ? priorRunDirs(runInput.threadContinuity, this.artifactStore(runInput)) : [],
     };
@@ -5626,6 +5604,7 @@ export class Orchestrator {
           plannerAbort,
           planInteraction,
           planWorkMode,
+          untold: laneContinuity?.degraded === true,
         };
       },
     };
@@ -6466,11 +6445,12 @@ export class Orchestrator {
         );
         // D-16d: the continuation packet pointer rides after the lane pointer so
         // the fresh session is re-grounded in the exhausted attempt's work.
-        const promptWithPointers = turnPrompt(laneContinuity, explorerPrompt, continuationPointer);
+        const promptWith = (record: TurnContinuity | null) =>
+          turnPrompt(record, explorerPrompt, continuationPointer);
         const spec = HarnessRunSpec.parse({
           session_id: newId("ses"),
           intent: opts.intent,
-          prompt: promptWithPointers,
+          prompt: promptWith(laneContinuity),
           cwd: this.execRootOf(input),
           input_file_dir: paths.contextDir,
           access: "readonly",
@@ -6533,6 +6513,7 @@ export class Orchestrator {
         return {
           knobs,
           spec,
+          framing: { record: laneContinuity, promptWith },
           reportInteraction,
           readonlyWorkMode,
           attemptEventsPath,
@@ -6559,6 +6540,7 @@ export class Orchestrator {
       const {
         knobs,
         spec: preparedSpec,
+        framing,
         reportInteraction,
         readonlyWorkMode,
         attemptEventsPath,
@@ -6585,8 +6567,10 @@ export class Orchestrator {
         this.continuityDeps(adapter, routed, contract, attemptId, paths, input, log, {
           envelope: null,
           harnessHome: null,
+          store,
           workOrder: input.prompt,
           firstPrompt: spec.prompt,
+          framing,
           poolEvidence: tried,
           publish: laneRun,
           later: continuationPointer ? "checkpoint" : "fallback",

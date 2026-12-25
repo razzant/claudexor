@@ -926,6 +926,10 @@ describe("v0.9 threads / sessions / decision", () => {
     expect(disclosure.kind).toBe("packet");
     expect(disclosure.packet_turns).toBe(3);
     expect(disclosure.lane_switched_from?.harness_id).toBe("codex");
+    // Only a delivery that failed has the key: an older record reads back as it was written.
+    expect(disclosure).not.toHaveProperty("degraded");
+    expect(ContinuityDisclosure.parse({ kind: "fresh", degraded: true }).degraded).toBe(true);
+    expect(ContinuityDisclosure.safeParse({ kind: "fresh", degraded: false }).success).toBe(false);
     const checkpoint = LaneCheckpoint.parse({
       id: "th-1::claude::default",
       thread_id: "th-1",

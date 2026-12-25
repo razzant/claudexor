@@ -1571,6 +1571,10 @@ one native call. This applies directly to Swift SDK history turns, not to run su
 In HTTP use `X-Claudexor-Route-Receipt: 1`; the deadline and reply-preview
 headers are separate. The CLI and packaged MCP still request precise deadline facts,
 not Claude reply previews. MCP retains previews an embedded runner already supplied.
+A turn whose earlier messages could not be passed to the model has
+`continuity.degraded: true`. The CLI and MCP return it by default. In HTTP, here and on
+`GET /v2/threads/:id`, ask for it with `X-Claudexor-Continuity-Degraded: 1`. No other
+header adds it, so a strict reader of the earlier turn shape keeps working.
 The route option does not change cursors, deadline reasons or apply permissions.
 Limits are 1–20 (default 20); no selector reads
 the newest turns. `aroundTurnId` / `--around` returns the anchor and earlier turns;

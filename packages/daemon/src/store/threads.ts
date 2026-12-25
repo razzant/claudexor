@@ -12,6 +12,8 @@ import {
   accountBindingsFrom,
   invalidateCredentialProfileMutation,
   findLaneCheckpoint,
+  type LaneLeft,
+  leaveLaneMutation,
   makeLaneCheckpoint,
   makeSessionRecord,
   migrateNullProfileContinuityMutation,
@@ -453,8 +455,10 @@ export class SqlThreadStore {
             )
             .map(staleSession)
         : [];
+    // Moved with no checkpoint of its own: the lane's is another session's, so this one goes stale.
+    const unplaced = movedFrom !== undefined && movedFrom !== profileId && !checkpointTurnId;
     this.commit({
-      sessions: [session, ...moved],
+      sessions: [unplaced ? staleSession(session) : session, ...moved],
       ...(nextThread ? { threads: [nextThread] } : {}),
       ...(checkpointTurnId
         ? { checkpoints: [makeLaneCheckpoint(threadId, harnessId, profileId, checkpointTurnId)] }
@@ -472,6 +476,13 @@ export class SqlThreadStore {
     turnId: string,
   ): void {
     this.commit({ checkpoints: [makeLaneCheckpoint(threadId, harnessId, profileId, turnId)] });
+  }
+
+  /** This lane has not seen a turn that ran on it (INV-137); see `leaveLaneMutation`. */
+  leaveLane(threadId: string, left: LaneLeft): void {
+    const sessions = this.sessionsForThread(threadId);
+    const checkpoints = this.laneCheckpointsForThread(threadId);
+    this.applyContinuityMutation(leaveLaneMutation(sessions, checkpoints, left));
   }
 
   /** The last turn a lane has seen, or null when the lane never ran. */

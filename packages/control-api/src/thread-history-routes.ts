@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   ThreadHistoryInput,
@@ -13,6 +14,7 @@ import {
 } from "@claudexor/schema";
 import type { OperationDraft } from "./operation-draft.js";
 import {
+  CONTINUITY_DEGRADED_HEADER,
   FAILURE_CODES_HEADER,
   queryParam,
   REPLY_PROJECTION_HEADER,
@@ -20,7 +22,7 @@ import {
   ROUTE_RECEIPT_HEADER,
 } from "./operation-parameters.js";
 import { requestGone } from "./request-liveness.js";
-import { readsFailureCodes, readsRouteReceipt } from "./run-card-facts.js";
+import { readsContinuityDegraded, readsFailureCodes, readsRouteReceipt } from "./run-card-facts.js";
 import { readsRunDeadline } from "./run-start-receipt.js";
 
 export interface ThreadHistoryServices {
@@ -42,8 +44,8 @@ export async function handleThreadHistoryRoute(
   const historyMatch = /^\/threads\/([^/]+)\/history$/.exec(path);
   const promptMatch = /^\/threads\/([^/]+)\/turns\/([^/]+)\/prompt$/.exec(path);
   if (!((method === "GET" && historyMatch) || (method === "GET" && promptMatch))) return false;
-  // History negotiates reply previews, exact deadline facts, route receipts and failure
-  // codes independently.
+  // History negotiates reply previews, exact deadline facts, route receipts, failure
+  // codes and a turn's failed thread delivery independently.
   if (historyMatch)
     res.setHeader(
       "Vary",
@@ -52,6 +54,7 @@ export async function handleThreadHistoryRoute(
         CONTROL_CAPABILITIES_HEADER,
         CONTROL_ROUTE_RECEIPT_HEADER,
         CONTROL_FAILURE_CODES_HEADER,
+        CONTROL_CONTINUITY_DEGRADED_HEADER,
       ].join(", "),
     );
   try {
@@ -111,6 +114,7 @@ export async function handleThreadHistoryRoute(
               routeReceipt: readsRouteReceipt(req),
               readsClaudeReplies,
               failureCodes: readsFailureCodes(req),
+              readsDegraded: readsContinuityDegraded(req),
             },
           )
         : ctx.threadHistoryReads.threadPromptPart(input as ThreadPromptPartInput);
@@ -148,6 +152,7 @@ export const THREAD_HISTORY_OPERATION_DRAFTS: OperationDraft[] = [
       RUN_DEADLINE_FACTS_HEADER,
       ROUTE_RECEIPT_HEADER,
       FAILURE_CODES_HEADER,
+      CONTINUITY_DEGRADED_HEADER,
     ],
   },
   {

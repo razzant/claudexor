@@ -13,6 +13,17 @@ export function threadContextPointer(path: string): string {
 export interface TurnContinuity {
   pointerLine: string | null;
   lead?: string;
+  /** The record could not be built or written: the turn runs without it, and that is disclosed. */
+  degraded?: true;
+}
+
+/** A prompt and the thread record inside it, kept apart: a try on another lane is given that
+ * lane's own record in place of the first one, never both. */
+export interface ThreadFraming {
+  /** What the active prompt was given: the first try's record, then the one of an account that
+   * took over before any work. Null outside a thread. */
+  record: TurnContinuity | null;
+  promptWith(record: TurnContinuity | null): string;
 }
 
 /** The thread's continuation packet for this turn (INV-137): a pointer to its file,

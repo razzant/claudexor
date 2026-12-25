@@ -1357,6 +1357,49 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
   }
 });
 
+it("publishes B's binding when the turn's thread record failed, and keeps the session's checkpoint", async () => {
+  const observed: unknown[][] = [];
+  const left: unknown[][] = [];
+  const o = await run({
+    mode: "agent",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    input: {
+      threadId: "thread-claude",
+      threadAccountBindings: { claude: "a" },
+      resumeSessions: { claude: { sessionId: SID, profileId: "a" } },
+      threadContinuity: {
+        turnId: "this-turn",
+        profileId: null,
+        priorTurns: ["seen", "missed"].map((id) => ({ id, prompt: id, runId: null })),
+        laneCheckpoints: [{ harness: "claude", profileId: "a", turnId: "seen" }],
+      },
+      onRunStart: ({ runDir }) => {
+        // A folder in the record's place: it cannot be written.
+        mkdirSync(join(runDir, "context", "THREAD.md"), { recursive: true });
+      },
+      onSessionObserved: (...args) => observed.push(args),
+      onLaneLeft: (...args) => left.push(args),
+    },
+    script: function* (ctx) {
+      yield* ctx.profile === "a" ? prior(ctx) : finishedTurn(ctx);
+    },
+  });
+  expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+  expect(spawnsOf(o)).toEqual([
+    ["a", SID],
+    ["b", SID],
+  ]);
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+  expect(o.receipts[0]).toMatchObject({ memory: "partial", sourceRetirement: "retired" });
+  // The thread needs B's binding to find the session, which has still seen no more than "seen":
+  // the binding itself says so, and nothing about B is left to take back.
+  expect(observed.map((row) => row.slice(3))).toEqual([["b", "a", undefined, "seen"]]);
+  expect(left).toEqual([["claude", "a", "seen"]]);
+});
+
 it("continues by packet when a target exists; fails neither the run nor the target's data", async () => {
   const o = await run({
     mode: "ask",

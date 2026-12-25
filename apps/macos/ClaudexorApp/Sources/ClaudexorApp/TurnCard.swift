@@ -123,10 +123,10 @@ struct TurnCard: View {
     private var assistantSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             // Continuity disclosure (INV-137/D21): one quiet line when this turn's
-            // lane was hydrated with a continuation packet.
+            // lane was hydrated with a continuation packet, or could not be.
             if let note = turn.continuity?.disclosure {
                 Label(note, systemImage: "arrow.triangle.branch")
-                    .font(.caption2).foregroundStyle(.tertiary).textSelection(.enabled)
+                    .font(.caption2).foregroundStyle(.primary).textSelection(.enabled)
             }
             // QA-046: an Implement turn that froze an approved plan carries a
             // provenance receipt — the plan run + a short SHA of the exact frozen

@@ -16,6 +16,7 @@
   "thread-delegated": "ControlThread",
   "thread-turn-minimal": "ControlThreadTurn",
   "thread-turn-continuity-packet": "ControlThreadTurn",
+  "thread-turn-continuity-degraded": "ControlThreadTurn",
   "thread-turn-delegation": "ControlThreadTurn",
   "thread-turn-native-resume": "ControlThreadTurn",
   "thread-turn-plan-implemented": "ControlThreadTurn",

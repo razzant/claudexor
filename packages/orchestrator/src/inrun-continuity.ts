@@ -39,7 +39,9 @@ import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-con
 import {
   discloseContinuedTry,
   moveThreadCheckpoint,
+  recordThreadSession,
   settleThreadMove,
+  takeTurnOver,
 } from "./inrun-continuity-thread.js";
 import {
   finishResumableCause,
@@ -79,10 +81,9 @@ export class InRunContinuity {
   private readonly nativeTry = new NativeTry();
   private continued: ContinuedTry | null = null;
   private pending: ContinuedTry | null = null;
-  // A pre-progress replay still sends the same packet, even without a new receipt.
-  private tryUsesPacket = false;
-  /** Packet-born history stays partial even after a native move. */
-  private sessionMemory: RunContinuityReceipt["memory"];
+  private tryUsesPacket = false; // kept by a pre-progress replay
+  private retoldPrompt: string | null = null; // from takeTurnOver; a later packet resends it
+  private sessionMemory: RunContinuityReceipt["memory"]; // packet-born: partial even after a move
   private threadSwitch: { harness: string; profileId: string | null } | null = null;
   private readonly retainedOutput: RetainedAttemptOutput;
   private settledCarrier: RunContinuityReceipt["carrier"] | null = null;
@@ -176,7 +177,7 @@ export class InRunContinuity {
     this.startedAccepted = true;
     const nid = ev.payload?.["native_session_id"];
     if (typeof nid !== "string" || !nid) return null;
-    if (this.tryUsesPacket) this.sessionMemory = "partial";
+    if (this.tryUsesPacket || this.deps.framing?.record?.degraded) this.sessionMemory = "partial";
     else if (this.capsule?.nativeSessionId !== nid) this.sessionMemory = "full";
     this.nativeRejected = false;
     const holder = ev.credential_profile_id ?? runSpec.credential_profile?.profile_id ?? null;
@@ -185,8 +186,8 @@ export class InRunContinuity {
     this.capsule = startedCapsule(this.capsule, nid, holder, this.nativeTry.launch, runSpec);
     this.holderRoute = ev.credential_route;
     writeSessionCapsule(this.deps.attemptDir, this.capsule);
-    if (this.sessionMemory === "full" && !this.nativeTry.identity.startsWith("mismatch"))
-      this.deps.publishThreadSession?.(ev, undefined, this.capsule.originCwd);
+    if (!this.nativeTry.identity.startsWith("mismatch"))
+      recordThreadSession(this.deps, ev, this.capsule, this.continued, this.sessionMemory);
     return null;
   }
 
@@ -442,7 +443,9 @@ export class InRunContinuity {
     const rotated = await this.rotate(facts, false);
     if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (rotated) {
-      return { kind: "continue", spec: this.inLaneHome(facts.runSpec, rotated), delayMs: 0 };
+      const next = await takeTurnOver(this.deps, facts, this.inLaneHome(facts.runSpec, rotated));
+      this.retoldPrompt = next.retold ?? this.retoldPrompt;
+      return { kind: "continue", spec: next.spec, delayMs: 0 };
     }
     // AGY fail/ask stops on a vendor window, including unknown reopening.
     if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
@@ -490,9 +493,8 @@ export class InRunContinuity {
       facts.markers.fileChanges === 0;
     if (packetDiedUnused) return this.hopWithWork(facts, "transport");
     if (this.sameAccountTries >= this.deps.retryPolicy.maxRetries) return { kind: "break" };
-    const retryIndex = this.sameAccountTries;
+    const { spec, delayMs } = transportRetry(this.deps, facts, this.limit, this.sameAccountTries);
     this.sameAccountTries += 1;
-    const { spec, delayMs } = transportRetry(this.deps, facts, this.limit, retryIndex);
     return this.prepareContinuedTry(facts, spec, "transport", delayMs);
   }
 
@@ -543,7 +545,7 @@ export class InRunContinuity {
         : this.holderLimit;
     const composed = await composeContinuedTry(
       {
-        deps: this.deps,
+        deps: { ...this.deps, firstPrompt: this.retoldPrompt ?? this.deps.firstPrompt },
         capsule: this.capsule,
         acted: this.acted,
         nativeRejected: this.nativeRejected,

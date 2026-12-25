@@ -35,6 +35,7 @@ import {
   reconcileClaudeThread,
   threadRunResumeInputs,
   threadContinuityContext,
+  turnContinuityRecord,
 } from "./thread-continuity-context.js";
 import { continuationForRun } from "./continue-from-run.js";
 import { createRunTimeLimit } from "./run-time-limit.js";
@@ -249,7 +250,7 @@ export function createDaemonAgentRunner(deps: {
         projectGitInitialization,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),
         onSessionObserved: threadId
-          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom, originCwd) => {
+          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom, originCwd, seen) => {
               // The EVENT's profile is the cache truth (INV-135): the
               // effective account can differ from the requested one.
               threads.recordSession(
@@ -259,9 +260,15 @@ export function createDaemonAgentRunner(deps: {
                 observedModel,
                 profileId ?? null,
                 movedFrom,
-                threadTurnBinding.turnId,
+                seen === undefined ? threadTurnBinding.turnId : seen,
                 originCwd,
               );
+            }
+          : undefined,
+        onLaneLeft: threadId
+          ? (harnessId, profileId, seenTurnId) => {
+              const { turnId: leaving } = threadTurnBinding;
+              threads.leaveLane(threadId, { harnessId, profileId, turnId: leaving, seenTurnId });
             }
           : undefined,
         // Continuity facts (INV-137): cheap thread-store data; the engine
@@ -269,18 +276,7 @@ export function createDaemonAgentRunner(deps: {
         threadContinuity: continuityContext,
         threadTurnBinding,
         onContinuityResolved: threadId
-          ? (tid, disclosure) =>
-              threads.setTurnContinuity(tid, {
-                kind: disclosure.kind,
-                packet_turns: disclosure.packetTurns,
-                summarized: disclosure.summarized,
-                lane_switched_from: disclosure.laneSwitchedFrom
-                  ? {
-                      harness_id: disclosure.laneSwitchedFrom.harness,
-                      profile_id: disclosure.laneSwitchedFrom.profileId,
-                    }
-                  : null,
-              })
+          ? (tid, disclosure) => threads.setTurnContinuity(tid, turnContinuityRecord(disclosure))
           : undefined,
         credentialProfileId: requestedProfileId,
         parentRunId: p.parentRunId ?? null,

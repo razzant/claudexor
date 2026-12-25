@@ -4,6 +4,7 @@ import {
   type FailureCodesVersion,
   type RunFailure,
 } from "./control-run-failure.js";
+import type { ControlThreadTurn } from "./control.js";
 import type { DecisionRecord, RunOutcomeFacts } from "./decision.js";
 import { ControlRouteInfo, readDecidingRoute } from "./route-model.js";
 import type { RunFacts } from "./run-facts.js";
@@ -91,6 +92,21 @@ function readTurnRoute(value: unknown, mode: string | null | undefined): Control
     : { requestedModel, harnessId, observedModel: null, verified: false };
 }
 
+/** A thread read's own opt-in to `continuity.degraded`. Released strict clients already send the
+ * capabilities header for deadline facts, so that header cannot carry this key as well. */
+export const CONTROL_CONTINUITY_DEGRADED_HEADER = "x-claudexor-continuity-degraded";
+
+/** The released turn has no `continuity.degraded` and forbids new keys: a reader that did not
+ * opt in gets the rest of that disclosure. The recorded turn keeps it. */
+export function continuityForReader<T extends Pick<ControlThreadTurn, "continuity">>(
+  turn: T,
+  readsDegraded: boolean,
+): T {
+  if (readsDegraded || !turn.continuity?.degraded) return turn;
+  const { degraded: _newer, ...released } = turn.continuity;
+  return { ...turn, continuity: released };
+}
+
 /** Project a bounded page without re-reading turns or changing its cursors. The released
  * head card had no route at all; turn rows had the four original route keys. */
 export function threadHistoryForReader(
@@ -98,12 +114,15 @@ export function threadHistoryForReader(
   {
     routeReceipt,
     readsDeadline,
+    readsDegraded,
     readsClaudeReplies,
     failureCodes: version,
     readsFailureCodes,
   }: {
     routeReceipt: boolean;
     readsDeadline?: boolean;
+    /** The opt-in to a turn's `continuity.degraded`; no other opt-in implies it. */
+    readsDegraded?: boolean;
     readsClaudeReplies?: boolean;
     failureCodes?: FailureCodesVersion | undefined;
     /** Legacy vocabulary-1 opt-in; an explicit failureCodes version takes precedence. */
@@ -137,7 +156,8 @@ export function threadHistoryForReader(
           },
         }
       : page.header,
-    turns: page.turns.map((turn) => {
+    turns: page.turns.map((recorded) => {
+      const turn = continuityForReader(recorded, readsDegraded === true);
       if (!turn.run) return turn;
       const { claudeTurnReplies: _previews, ...released } = turn.run;
       const route = readTurnRoute(turn.run.route, turn.run.mode);

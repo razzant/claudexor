@@ -10,10 +10,12 @@ import type {
 } from "@claudexor/schema";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import type { AttemptTelemetry, TransientFailureObservation } from "./attemptTelemetry.js";
+import type { ContinuityDisclosureResult } from "./continuity.js";
 import type { ModelGovernedRoute } from "./modelGovernance.js";
 import type { RoutedAdapter } from "./orchestrator.js";
 import type { ProfilePolicy, rotateSpecOnTypedLimit } from "./credential-profile-rotation.js";
 import type { PreProgressRefusalSubject, ServiceProducer } from "./pre-progress-refusal.js";
+import type { ThreadFraming, TurnContinuity } from "./prompt-framing.js";
 import type { TransientRetryPolicy } from "./runSupport.js";
 
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
@@ -43,8 +45,11 @@ export interface InRunContinuityDeps {
   workspace: RunResumable["workspace"];
   /** The caller's original prompt (the work order), for the evidence index. */
   workOrder: string;
-  /** The first try's full prompt (engine constraints included) — the packet carrier resends it. */
+  /** The first try's full prompt (engine constraints included). The packet carrier resends the
+   * active prompt: this one, or the one an account that took over before any work was given. */
   firstPrompt: string;
+  /** That prompt with its thread record kept apart (INV-137). */
+  framing?: ThreadFraming;
   /** A fallback or D-16d checkpoint attempt continues the plan an earlier attempt of
    * the same continued run made; any other attempt never re-plans the predecessor. */
   later?: LaterAttempt;
@@ -97,6 +102,14 @@ export interface InRunContinuityDeps {
     movedFrom?: string | null,
     originCwd?: string,
   ) => boolean;
+  /** The same for a session that has started without this turn's record: the thread does not go
+   * on from it as if it had been told (INV-137); see `observeUntoldSession`. */
+  publishUntoldSession?: InRunContinuityDeps["publishThreadSession"];
+  /** Tell a new session on this account the whole thread and disclose it, as the first lane was
+   * (INV-137). Its record for the prompt; null outside a thread. */
+  tellThread?: (profileId: string | null) => Promise<TurnContinuity | null>;
+  /** The lane this try ran on was left before any work: it has not seen the thread's turn. */
+  leaveThreadLane?: (left: HarnessRunSpec) => void;
   /** Do not reuse a failed move recovery's exact native binding in this run. */
   withholdNativeSession?: (nativeSessionId: string) => void;
   /** The model-governed route: an attested model is pinned only if it lists the id;
@@ -122,15 +135,7 @@ export interface InRunContinuityDeps {
   thread: {
     threadId: string;
     turnId: string | null;
-    onContinuityResolved?: (
-      turnId: string,
-      disclosure: {
-        kind: "native_resume" | "packet" | "fresh";
-        packetTurns: number;
-        summarized: boolean;
-        laneSwitchedFrom: { harness: string; profileId: string | null } | null;
-      },
-    ) => void;
+    onContinuityResolved?: (turnId: string, disclosure: ContinuityDisclosureResult) => void;
   } | null;
 }
 

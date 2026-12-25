@@ -125,6 +125,7 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
         ? threadHistoryForReader(result, {
             routeReceipt: flagBool(args, "include-route-receipt"),
             readsDeadline: true,
+            readsDegraded: true,
             readsClaudeReplies: true,
             failureCodes: CONTROL_FAILURE_CODES_VERSION,
           })

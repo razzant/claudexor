@@ -156,6 +156,8 @@ export interface ContinuityDisclosureResult {
   packetTurns: number;
   summarized: boolean;
   laneSwitchedFrom: ContinuityLane | null;
+  /** The lane ran without what it had not seen: its record failed (`TurnContinuity.degraded`). */
+  degraded?: true;
 }
 
 export interface ContinuityResult {

@@ -54,6 +54,7 @@ import { settleGrantedAttemptLease } from "./attemptUsageCost.js";
 import { reasoningModeTerminal } from "./continuity-terminal.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
 import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
+import { observeUntoldSession } from "./inrun-continuity-thread.js";
 import { sessionOriginCwd } from "./native-session-root.js";
 import type { BudgetDenial } from "./budgetFailure.js";
 import { declaredFailure, type DeclaredFailure } from "./runTerminalResults.js";
@@ -139,6 +140,8 @@ export interface PreparedPlannerAttempt {
   plannerAbort: AbortController;
   planInteraction: InteractionChannel | undefined;
   planWorkMode: WorkReportEnvelopeMode;
+  /** The prompt runs without the thread's record: that could not be built or written (INV-137). */
+  untold: boolean;
 }
 
 /** Narrow owner boundary: Orchestrator prepares its private route/session
@@ -279,6 +282,7 @@ export async function runPlannerAttempt(
     plannerAbort,
     planInteraction,
     planWorkMode,
+    untold,
     attemptEventsPath,
     answer,
     telemetry,
@@ -328,6 +332,7 @@ export async function runPlannerAttempt(
             )
           : undefined;
       const originCwd = sessionOriginCwd(adapter, spec.cwd);
+      const observeSession = untold ? observeUntoldSession : observeNativeSessionEvent;
       const watchedPlan = withInactivityWatchdog(
         runModelGovernedRoute(routed, spec, {
           onHandoff: modelHandoff(telemetry),
@@ -352,7 +357,7 @@ export async function runPlannerAttempt(
         const shown = !stoppedBefore && ev.payload?.["buffered"] !== true;
         if (shown) safeInvoke(input.onHarnessEvent, ev);
         if (args.laneRun && !stoppedBefore)
-          observeNativeSessionEvent(input, adapter.id, ev, undefined, originCwd);
+          observeSession(input, adapter.id, ev, undefined, originCwd);
         observeAuthSwitch(log, adapter.id, attemptId, ev);
         // Re-sampled: the callback above may itself have pressed Stop.
         log.emit(
