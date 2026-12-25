@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,11 +9,12 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { dirname, join, relative } from "node:path";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { RawContextPacket, RawGitPatchEnvelope } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
 import {
@@ -259,6 +261,89 @@ describe("crash GC honors continuation custody", () => {
     expect(existsSync(base)).toBe(false);
     expect(retainedEnvelopeOfRun(runDir, "run-task-cut")).toBeNull();
   });
+
+  it.each(["moved", "copied"])(
+    "keeps an interrupted run's edits in a store that was %s, and touches nothing where it came from",
+    async (how) => {
+      const from = temp("store");
+      const to = join(temp("other"), "store");
+      const repo = initRepo();
+      vi.stubEnv("CLAUDEXOR_CONFIG_DIR", from);
+      try {
+        const runDir = join(from, "runs", "run-task-crash");
+        mkdirSync(runDir, { recursive: true });
+        const edited = await editedEnvelope(repo, runDir, "task-crash");
+        ownerDied(envelopeBaseOf(edited));
+        if (how === "moved") renameSync(from, to);
+        else cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+        vi.stubEnv("CLAUDEXOR_CONFIG_DIR", to);
+
+        const actions = await sweepAndRemove();
+
+        expect(actions.join("\n")).toMatch(/kept envelope task-crash\/a01 .*moved or copied/);
+        const here = join(to, relative(from, edited.worktree_path));
+        expect(readFileSync(join(here, "new.txt"), "utf8")).toBe("new file\n");
+        expect(existsSync(join(runDir, "final"))).toBe(false);
+        if (how === "copied")
+          expect(readEnvelopeCustody(envelopeBaseOf(edited))?.state).toBe("live");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    ["a link", (store: string) => symlinkSync(store, `${store}-link`), "-link"],
+    ["another letter case", () => {}, ""],
+  ])(
+    "retains an interrupted run's edits when the store is reached by %s",
+    async (how, make, end) => {
+      const store = join(temp("spelling"), "Store");
+      mkdirSync(store);
+      make(store);
+      const other = end ? `${store}${end}` : join(dirname(store), "store");
+      // A case-sensitive volume has no second spelling to try.
+      if (!existsSync(other)) return expect(how).toBe("another letter case");
+      const runDir = temp("run");
+      try {
+        vi.stubEnv("CLAUDEXOR_CONFIG_DIR", store);
+        ownerDied(envelopeBaseOf(await editedEnvelope(initRepo(), runDir, "task-spelled")));
+        vi.stubEnv("CLAUDEXOR_CONFIG_DIR", other);
+        const actions = await sweepAndRemove();
+        expect(actions.join("\n")).toMatch(/^retained interrupted envelope task-spelled\/a01/m);
+        expect(retainedEnvelopeOfRun(runDir, "run-task-spelled")).not.toBeNull();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "keeps an interrupted envelope whose session cannot be read, and retains one with edits all the same",
+    async () => {
+      const repo = initRepo();
+      const runDir = temp("run");
+      const edited = await editedEnvelope(repo, runDir, "task-edited");
+      ownerDied(envelopeBaseOf(edited));
+      const clean = await new WorkspaceManager(repo).create({
+        taskId: "task-session",
+        attemptId: "a01",
+        baseRef: "HEAD",
+        custody: { runId: "run-task-session", runDir },
+      });
+      ownerDied(envelopeBaseOf(clean));
+      const attempts = join(runDir, "attempts");
+      mkdirSync(join(attempts, "a01"), { recursive: true });
+      const capsule = join(attempts, "a01", "session-capsule.json");
+      writeFileSync(capsule, "{}");
+      chmodSync(capsule, 0o000);
+      const actions = await sweepAndRemove();
+
+      expect(actions.find((a) => a.includes("task-session/a01"))).toMatch(/^kept .*EACCES/);
+      expect(existsSync(clean.worktree_path)).toBe(true);
+      expect(retainedEnvelopeOfRun(runDir, "run-task-edited")?.envelope.id).toBe(edited.id);
+    },
+  );
 
   it("keeps the edits of an interrupted run while the project's disk is away, and retains them once it is back", async () => {
     const repo = initRepo();

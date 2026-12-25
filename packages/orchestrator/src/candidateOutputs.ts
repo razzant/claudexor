@@ -1,15 +1,15 @@
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   constants,
   copyFileSync,
-  existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
-  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -21,30 +21,63 @@ import type {
   PatchViewUnavailable,
 } from "@claudexor/schema";
 import type { Stats } from "node:fs";
-import { dirname, extname, join, relative as pathRelative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  extname,
+  join,
+  relative as pathRelative,
+  resolve,
+  sep,
+} from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
-import { CLAUDEXOR_ARTIFACT_DIR, summarizeDiffPaths } from "@claudexor/core";
+import {
+  CLAUDEXOR_ARTIFACT_DIR,
+  CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR,
+  isBrowserServiceFile,
+  summarizeDiffPaths,
+} from "@claudexor/core";
+import type { EventLog } from "@claudexor/event-log";
+import { samePlace } from "@claudexor/workspace";
+import {
+  unsavedOutputHold,
+  type DirectorySourceHolder,
+  type SourceHold,
+} from "./captureRefusal.js";
+import {
+  candidatePathStatus,
+  closeOwnedFolder,
+  endedFolder,
+  lstatIfPresent,
+  ownedFolder,
+  portable,
+  type OwnedFolder,
+} from "./ownedOutputs.js";
+import {
+  fileState,
+  MAX_OUTPUT_BYTES,
+  MAX_TOTAL_BYTES,
+  producedRecord,
+  type CollectedOutputs,
+  type ProducedOmission,
+  type ProducedOmissionReason,
+} from "./producedOmissions.js";
 
 const RASTER_OUTPUT_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
-const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+/** The engine's own envelope ids. Any other folder of the shared root is the project's. */
+const ENVELOPE_ID = /^env-[0-9a-f]{12}$/i;
 
-function lstatIfPresent(path: string): Stats | null {
-  try {
-    return lstatSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
-}
-
-function writeNoFollow(path: string, data: string | Buffer, mode: number, replace: boolean): void {
+/** Without `replace` a taken name is refused, so the file opened is the caller's own. */
+function openNoFollow(path: string, mode: number, replace: boolean): number {
   const flags =
     constants.O_WRONLY |
     constants.O_CREAT |
     constants.O_NOFOLLOW |
     (replace ? constants.O_TRUNC : constants.O_EXCL);
-  const fd = openSync(path, flags, mode);
+  return openSync(path, flags, mode);
+}
+
+function writeAndClose(fd: number, data: string | Buffer): void {
   try {
     writeFileSync(fd, data);
   } finally {
@@ -52,32 +85,19 @@ function writeNoFollow(path: string, data: string | Buffer, mode: number, replac
   }
 }
 
-/** Why a produced raster was not kept, by size and file shape only (never by
- * what its bytes look like). Recorded beside `produced_files` so a reader sees
- * every image the run linked or wrote but did not save. */
-export type ProducedOmissionReason =
-  | "over_file_cap"
-  | "over_total_cap"
-  | "unreadable"
-  | "not_regular_file"
-  | "symlink"
-  | "unsafe_path";
+type OutputFailure = { ok: false } & Pick<ProducedOmission, "reason" | "bytes" | "state">;
+type OutputRead = { ok: true; bytes: Buffer; stat: Stats } | OutputFailure;
 
-export interface ProducedOmission {
-  path: string;
-  reason: ProducedOmissionReason;
-  /** Size observed before the decision; null when it could not be read. */
-  bytes: number | null;
-}
-
-type RasterRead =
-  | { ok: true; bytes: Buffer; mode: number }
-  | { ok: false; reason: ProducedOmissionReason; bytes: number | null };
-
-function rasterBytes(source: string, maxBytes = MAX_OUTPUT_BYTES, totalCapped = false): RasterRead {
+/** A file that cannot be read is still known as it was just seen: `state` (`fileState`). */
+function outputBytes(
+  source: string,
+  state: string,
+  maxBytes: number,
+  totalCapped: boolean,
+): OutputRead {
   let fd: number | null = null;
   let size: number | null = null;
-  const tooLarge = (): RasterRead => ({
+  const tooLarge = (): OutputRead => ({
     ok: false,
     reason: totalCapped ? "over_total_cap" : "over_file_cap",
     bytes: size,
@@ -91,11 +111,15 @@ function rasterBytes(source: string, maxBytes = MAX_OUTPUT_BYTES, totalCapped = 
     const bytes = readFileSync(fd);
     size = bytes.length;
     if (bytes.length > maxBytes) return tooLarge();
-    return { ok: true, bytes, mode: stat.mode & 0o777 };
+    // A file that changed meanwhile is still being written: these are not its final bytes.
+    const after = fstatSync(fd);
+    if (after.size !== size || after.mtimeMs !== stat.mtimeMs)
+      return { ok: false, reason: "unreadable", bytes: size, state: fileState(after) };
+    return { ok: true, bytes, stat };
   } catch {
-    // An unreadable or raced raster is skipped and disclosed; a filesystem
+    // An unreadable or raced output is skipped and disclosed; a filesystem
     // race never turns into an untyped attempt crash.
-    return { ok: false, reason: "unreadable", bytes: size };
+    return { ok: false, reason: "unreadable", bytes: size, state };
   } finally {
     if (fd !== null) {
       try {
@@ -107,106 +131,81 @@ function rasterBytes(source: string, maxBytes = MAX_OUTPUT_BYTES, totalCapped = 
   }
 }
 
-function copyRaster(
-  source: string,
+/** Give an engine-owned file a second name. A name that is taken stays as it is, whoever
+ * took it and whenever. */
+function placeNew(file: string, name: string): void {
+  try {
+    linkSync(file, name); // Whole from the start.
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    // Not every filesystem has hard links. An exclusive copy is refused a taken name too,
+    // but can be seen while it is written.
+    copyFileSync(file, name, constants.COPYFILE_EXCL);
+  }
+}
+
+/** Give a copy an attempt saved another name, in the next attempt or the run root, and
+ * return its size. Where that fails, or the copy is larger than what is `left`, the
+ * omission names the saved copy, if it was seen there. */
+function nameAgain(
+  saved: string,
   target: string,
-  maxBytes: number,
-  totalCapped: boolean,
-):
-  | { ok: true; bytes: number }
-  | { ok: false; reason: ProducedOmissionReason; bytes: number | null } {
-  const read = rasterBytes(source, maxBytes, totalCapped);
+  path: string,
+  left = Infinity,
+): number | ProducedOmission {
+  let omission: ProducedOmission = { path, reason: "copy_failed", bytes: null };
+  try {
+    const stat = lstatSync(saved);
+    if (!stat.isFile()) throw new Error("the attempt's copy is no regular file");
+    omission = { ...omission, bytes: stat.size, kept_at: saved };
+    if (stat.size > left) return { ...omission, reason: "over_total_cap" };
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    placeNew(saved, target);
+    return stat.size;
+  } catch {
+    return omission;
+  }
+}
+
+/** One bounded copy to a new name, written under a temporary one in the attempt's folder
+ * first: a run can be read while its files are saved, and its file list leaves out exactly
+ * that file (`listArtifacts`). A failure is an answer, never a throw. */
+function copyOutput(
+  source: string,
+  state: string,
+  attemptDir: string,
+  target: string,
+  budget: ReturnType<typeof outputBudget>,
+): { ok: true; bytes: number } | OutputFailure {
+  const read = outputBytes(source, state, budget.maxBytes, budget.totalCapped);
   if (!read.ok) return read;
-  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-  writeNoFollow(target, read.bytes, read.mode, false);
-  return { ok: true, bytes: read.bytes.length };
+  const bytes = read.bytes.length;
+  const partial = join(attemptDir, `.produced-${randomUUID()}.tmp`);
+  let fd: number | null = null;
+  try {
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    fd = openNoFollow(partial, read.stat.mode & 0o777, false);
+    writeAndClose(fd, read.bytes);
+    placeNew(partial, target);
+    return { ok: true, bytes };
+  } catch {
+    return { ok: false, reason: "copy_failed", bytes, state: fileState(read.stat) };
+  } finally {
+    // A temporary name this copy was refused belongs to whoever took it.
+    if (fd !== null) {
+      try {
+        rmSync(partial, { force: true });
+      } catch {
+        // It stays under its temporary name, and no record names it as saved.
+      }
+    }
+  }
 }
 
 /** The per-file cap, shrunk to what is left of the combined budget. */
-function rasterBudget(total: number): { maxBytes: number; totalCapped: boolean } {
+function outputBudget(total: number): { maxBytes: number; totalCapped: boolean } {
   const left = MAX_TOTAL_BYTES - total;
   return { maxBytes: Math.min(MAX_OUTPUT_BYTES, left), totalCapped: left < MAX_OUTPUT_BYTES };
-}
-
-type CandidatePathStatus =
-  { kind: "safe"; path: string; stat: Stats } | { kind: "missing" | "symlink" | "unsafe" };
-
-/** Lexically contain a path and reject symlinks or unreadable/non-directory
- * intermediate components before any candidate output is inspected. */
-function candidatePathStatus(root: string, raw: string): CandidatePathStatus {
-  const target = resolve(root, raw);
-  if (target === root || !target.startsWith(root + sep)) return { kind: "unsafe" };
-  const parts = pathRelative(root, target).split(sep).filter(Boolean);
-  let current = root;
-  for (let index = 0; index < parts.length; index += 1) {
-    current = join(current, parts[index]!);
-    let stat: Stats | null;
-    try {
-      stat = lstatIfPresent(current);
-    } catch {
-      return { kind: "unsafe" };
-    }
-    if (!stat) return { kind: "missing" };
-    if (stat.isSymbolicLink()) {
-      return { kind: index === parts.length - 1 ? "symlink" : "unsafe" };
-    }
-    if (index < parts.length - 1 && !stat.isDirectory()) return { kind: "unsafe" };
-    if (index === parts.length - 1) return { kind: "safe", path: target, stat };
-  }
-  return { kind: "unsafe" };
-}
-
-function artifactMediaPaths(
-  root: string,
-  artifactRelativeDir: string | null,
-): { paths: string[]; unsafe: boolean } {
-  if (artifactRelativeDir === null) return { paths: [], unsafe: false };
-  const normalized = artifactRelativeDir.split("\\").join("/");
-  const prefix = `${CLAUDEXOR_ARTIFACT_DIR}/`;
-  const envelopeId = normalized.startsWith(prefix) ? normalized.slice(prefix.length) : "";
-  if (!/^[A-Za-z0-9._-]+$/.test(envelopeId) || envelopeId.includes("/")) {
-    return { paths: [], unsafe: true };
-  }
-  const artifactRoot = join(root, artifactRelativeDir);
-  const rootStatus = candidatePathStatus(root, artifactRoot);
-  if (rootStatus.kind === "missing") return { paths: [], unsafe: false };
-  if (rootStatus.kind !== "safe" || !rootStatus.stat.isDirectory()) {
-    return { paths: [], unsafe: true };
-  }
-  const paths: string[] = [];
-  let unsafe = false;
-  const walk = (dir: string): void => {
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      unsafe = true;
-      return;
-    }
-    for (const name of entries.sort()) {
-      const status = candidatePathStatus(root, join(dir, name));
-      if (status.kind === "missing") continue;
-      // A leaf symlink is never followed or persisted, but its presence beside
-      // ordinary owned media does not make the whole candidate suspicious.
-      if (status.kind === "symlink") continue;
-      if (status.kind !== "safe") {
-        unsafe = true;
-        continue;
-      }
-      if (status.stat.isDirectory()) {
-        walk(status.path);
-        continue;
-      }
-      if (!RASTER_OUTPUT_EXTENSIONS.has(extname(name).toLowerCase())) continue;
-      if (!status.stat.isFile()) {
-        unsafe = true;
-        continue;
-      }
-      paths.push(pathRelative(root, status.path).split("\\").join("/"));
-    }
-  };
-  walk(artifactRoot);
-  return { paths, unsafe };
 }
 
 /** Stage large synthesis evidence in the envelope, returning an idempotent
@@ -223,11 +222,11 @@ export function stageFileBackedContext(worktreePath: string, content?: string): 
     }
     original = { bytes: readFileSync(path), mode: stat.mode & 0o777 };
   }
-  writeNoFollow(path, content, 0o600, existing !== null);
+  writeAndClose(openNoFollow(path, 0o600, existing !== null), content);
   return () => {
     rmSync(path, { recursive: true, force: true });
     if (original) {
-      writeNoFollow(path, original.bytes, original.mode, false);
+      writeAndClose(openNoFollow(path, original.mode, false), original.bytes);
       chmodSync(path, original.mode);
     }
   };
@@ -311,102 +310,179 @@ export function buildFileBackedSynthesisInput(input: {
 }
 
 /**
- * Preserve candidate-generated raster outputs before its disposable envelope
- * is removed. Text/source truth remains in patch.diff; this is specifically
- * the produced-output plane needed by chat markdown screenshots.
+ * Preserve what a candidate produced for its reader before the disposable
+ * envelope is removed: the images it changed or linked, and every file the run
+ * saved through the Browser. That folder is excluded from the candidate's own
+ * result, so this is how its files outlive cleanup. What the attempt before saved
+ * there and nobody touched since is named again from that copy. The Browser folder
+ * of another envelope is never an output here, linked or not. Text/source truth
+ * remains in patch.diff or the directory result.
  */
 export function persistCandidateOutputs(input: {
   worktreePath: string;
   attemptDir: string;
   changedPaths: readonly string[];
+  /** This envelope's marker-owned artifact child; null without one. */
+  artifactRelativeDir?: string | null;
+  /** That child as the attempt found it (`openOwnedFolder`); without it, every file there
+   * is this attempt's. */
+  folder?: OwnedFolder;
+  /** False where the run retains its workspace files itself (directory results). */
+  workspaceMedia?: boolean;
+  /** Keep a file that could not be saved past cleanup and say where it stays. */
+  holdSource?: (path: string) => SourceHold;
 }): { preserved: string[]; omitted: ProducedOmission[] } {
   const root = resolve(input.worktreePath);
-  let total = 0;
-  const preserved: string[] = [];
-  const omitted: ProducedOmission[] = [];
-  const omittedPaths = new Set<string>();
-  const omit = (path: string, reason: ProducedOmissionReason, bytes: number | null) => {
-    if (omittedPaths.has(path)) return;
-    omittedPaths.add(path);
-    omitted.push({ path, reason, bytes });
+  const owned = input.artifactRelativeDir ?? null;
+  const browserDir = owned && join(root, owned, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR) + sep;
+  const isOutput = (raw: string): boolean => {
+    const path = resolve(root, raw);
+    if (browserDir && path.startsWith(browserDir)) return !isBrowserServiceFile(basename(path));
+    return (
+      input.workspaceMedia !== false && RASTER_OUTPUT_EXTENSIONS.has(extname(path).toLowerCase())
+    );
   };
-  const candidates = new Map<string, { relative: string; source: string }>();
+  let total = 0;
+  const omitted = new Map<string, ProducedOmission>();
+  /** One answer for each path: the first, until a later one knows the file's `state`. */
+  const omit = (
+    path: string,
+    reason: ProducedOmissionReason,
+    bytes: number | null,
+    state?: string | null,
+  ) => {
+    if (omitted.has(path) && (!state || omitted.get(path)?.state)) return;
+    omitted.set(path, { path, reason, bytes, ...(state !== undefined && { state }) });
+  };
+  const candidates = new Map<
+    string,
+    { relative: string; path: string; source: string; state: string }
+  >();
+  // One candidate set before the first write: a file may be both linked and
+  // found in the owned child, and both share one O_EXCL name and one byte cap.
+  const { files, listed, sees, whose, copies } = endedFolder(root, owned, input.folder);
+  for (const [path, state] of files) if (state === null) omit(path, "unreadable", null, null);
+  /** It has its answer. Where nobody can tell who wrote what is there now, the answer stays, and
+   * that version is named beside it and held. */
+  const answered = (named: string): boolean => {
+    const path = listed(named);
+    const answer = whose(path);
+    if (answer === "unknown" && isOutput(path)) omit(path, "unreadable", null, files.get(path));
+    return answer !== "own" && answer !== "owed";
+  };
+  const own = [...files.keys()].filter((path) => files.get(path) && !answered(path));
+  const last = input.folder?.last;
 
-  for (const raw of input.changedPaths) {
-    if (!RASTER_OUTPUT_EXTENSIONS.has(extname(raw).toLowerCase())) continue;
+  for (const raw of [...input.changedPaths, ...own]) {
+    if (!isOutput(raw)) continue;
+    const at = listed(portable(raw));
+    // It has its answer, also when it cannot be looked at again now.
+    if (files.get(at) && answered(at)) continue;
     const status = candidatePathStatus(root, raw);
     // A link to a file that does not exist names nothing the run produced.
     if (status.kind === "missing") continue;
     if (status.kind !== "safe") {
-      omit(raw, status.kind === "symlink" ? "symlink" : "unsafe_path", null);
+      const reason = status.kind === "unsafe" ? "unsafe_path" : status.kind;
+      // Only a path the folder's listing found is known to be there, and only that is held.
+      omit(at, reason, null, reason === "unreadable" ? files.get(at) : undefined);
       continue;
     }
-    const relative = pathRelative(root, status.path).split("\\").join("/");
+    let native = pathRelative(root, status.path);
+    const relative = () => portable(native);
     if (!status.stat.isFile()) {
-      omit(relative, "not_regular_file", null);
+      omit(relative(), "not_regular_file", null);
       continue;
     }
-    let identity: string;
+    const state = fileState(status.stat);
+    let identity = "";
+    let foreign = false;
     try {
+      // The filesystem says whose Browser folder this is: where it ignores letter case, a
+      // link may spell it another way. The run's own file is saved under the folder's own name.
+      const [top, id, child, ...file] = native.split(sep);
+      const inBrowserOf = (envelopeDir: string): boolean =>
+        file.length > 0 &&
+        samePlace(
+          join(root, top!, id!, child!),
+          join(root, envelopeDir, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR),
+        );
+      if (owned && inBrowserOf(owned))
+        native = join(owned, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR, ...file);
+      else foreign = ENVELOPE_ID.test(id!) && inBrowserOf(`${CLAUDEXOR_ARTIFACT_DIR}/${id}`);
       // realpath returns the filesystem's canonical spelling, so case and
       // Unicode-normalization aliases on macOS collapse before any O_EXCL
       // destination write. The already-verified lexical path remains the
       // source used by the no-follow copy fence.
-      identity = realpathSync.native(status.path);
+      identity = realpathSync.native(join(root, native));
     } catch {
-      omit(relative, "unreadable", null);
+      // Which file it is cannot be told: it is left out below, unless it has its answer.
+    }
+    if (foreign) {
+      omit(relative(), "not_owned", status.stat.size);
       continue;
     }
-    if (!candidates.has(identity)) {
-      candidates.set(identity, { relative, source: status.path });
-    }
+    const path = listed(relative(), identity);
+    // The listing may not have seen it. Now it has its answer, or gets one from here on. A name
+    // that a whole listing lacks came later, or nobody can resolve now which file it spells.
+    if (!sees(path, state)) identity = "";
+    if (identity) omitted.delete(path);
+    if (files.has(path) && answered(path)) continue;
+    // Nobody can say which file it is, or no address reaches it: a run's file is asked for with
+    // either separator, so a name with a backslash has none.
+    if (!identity) omit(path, "unreadable", null, state);
+    else if (path.includes("\\")) omit(path, "unsupported_name", status.stat.size, state);
+    else if (!candidates.has(identity))
+      candidates.set(identity, { relative: relative(), path, source: status.path, state });
   }
 
-  for (const { relative, source } of candidates.values()) {
-    const target = join(input.attemptDir, "produced", relative);
-    const budget = rasterBudget(total);
-    const copied = copyRaster(source, target, budget.maxBytes, budget.totalCapped);
-    if (!copied.ok) {
-      omit(relative, copied.reason, copied.bytes);
-      continue;
-    }
-    total += copied.bytes;
-    preserved.push(relative);
+  // A file that an earlier attempt left unsaved comes last, linked or not, unless this one
+  // changed it: it may take only the budget that this attempt's own files leave.
+  const late = (path: string) => Number(whose(path) === "owed");
+  const ordered = [...candidates.values()].sort((a, b) => late(a.path) - late(b.path));
+  const saved = (attemptDir: string, path: string) => join(attemptDir, "produced", path);
+  for (const { relative, path, source, state } of ordered) {
+    const target = saved(input.attemptDir, relative);
+    const copied = copyOutput(source, state, input.attemptDir, target, outputBudget(total));
+    omitted.delete(path); // This is its answer, whatever a later look met.
+    if (copied.ok) {
+      total += copied.bytes;
+      copies.set(relative, path);
+    } else omit(path, copied.reason, copied.bytes, copied.state);
   }
-  return { preserved, omitted };
+
+  // The answers the attempt before gave still hold: its copy, whatever its checks did to
+  // the file since, or why there is none. Its copies take what the new files leave of the
+  // budget; one that does not fit stays where that attempt has it.
+  const elsewhere: ProducedOmission[] = [];
+  for (const name of last?.outputs.producedFiles ?? []) {
+    const path = last!.copies?.get(name) ?? name;
+    if (!answered(path)) continue;
+    const from = saved(last!.attemptDir, name);
+    const named = nameAgain(from, saved(input.attemptDir, name), path, MAX_TOTAL_BYTES - total);
+    // What is there now is named beside the copy only when nobody can tell who wrote it.
+    for (const at of [name, path]) if (omitted.get(at)?.state === undefined) omitted.delete(at);
+    if (typeof named === "number") {
+      total += named;
+      copies.set(name, path);
+    } else elsewhere.push(named);
+  }
+  // A file left out with a `state` is there, only this attempt could not save it: it is held.
+  for (const left of omitted.values())
+    if (left.state !== undefined) Object.assign(left, input.holdSource?.(left.path));
+  for (const left of last?.outputs.producedOmitted ?? []) {
+    if (!answered(left.path)) continue;
+    // Without a state, what has an address is the copy of an earlier attempt. What was known of
+    // the file itself comes before a look that failed now.
+    if (left.state === undefined && left.kept_at) elsewhere.push(left);
+    else if (left.state || !omitted.has(left.path)) omitted.set(left.path, left);
+  }
+  // What nobody knew of a file before is as this attempt saw it, if it did.
+  const seen = (left: ProducedOmission): ProducedOmission =>
+    left.state === null ? { ...left, state: files.get(left.path) ?? null } : left;
+  return { preserved: [...copies.keys()], omitted: [...omitted.values(), ...elsewhere].map(seen) };
 }
 
-/**
- * Collect media the harness saved for the USER into this envelope's
- * marker-bound artifact child (F4). These files are EXCLUDED from the candidate diff
- * (so a screenshot-only run reads as noChanges), so they never appear in the
- * diff's changed paths — this walk is how they reach the Evidence gallery.
- * Returns worktree-relative paths (retaining the `.claudexor-artifacts/`
- * prefix) preserved under the attempt's `produced/` plane. Symlink-safe and
- * byte-bounded exactly like `persistCandidateOutputs`.
- */
-export function collectArtifactDirMedia(input: {
-  worktreePath: string;
-  attemptDir: string;
-  artifactRelativeDir: string | null;
-}): string[] {
-  const root = resolve(input.worktreePath);
-  let total = 0;
-  const preserved: string[] = [];
-  for (const rel of artifactMediaPaths(root, input.artifactRelativeDir).paths) {
-    const status = candidatePathStatus(root, rel);
-    if (status.kind !== "safe" || !status.stat.isFile()) continue;
-    const target = join(input.attemptDir, "produced", rel);
-    const budget = rasterBudget(total);
-    const copied = copyRaster(status.path, target, budget.maxBytes, budget.totalCapped);
-    if (!copied.ok) continue;
-    total += copied.bytes;
-    preserved.push(rel);
-  }
-  return preserved;
-}
-
-export function rasterLinksInMarkdown(markdown: string): string[] {
+function relativeLinksInMarkdown(markdown: string): string[] {
   const paths: string[] = [];
   for (const match of markdown.matchAll(/!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g)) {
     const raw = match[1];
@@ -420,13 +496,49 @@ export function rasterLinksInMarkdown(markdown: string): string[] {
   return [...new Set(paths)];
 }
 
+/**
+ * Save an attempt's output files as soon as its changes are captured: its checks may
+ * rewrite or delete them, and a later write of the attempt may fail. What could not be
+ * saved is part of the answer; nothing is thrown.
+ */
+export function collectCandidateOutputs(
+  input: DirectorySourceHolder & {
+    attemptDir: string;
+    captured: { diff: string; patchViewUnavailable?: unknown; changedPaths?: string[] };
+    answerText?: string;
+  },
+): CollectedOutputs {
+  const { wsm, envelope, holder, attemptDir, captured } = input;
+  const changedPaths = captured.patchViewUnavailable
+    ? (captured.changedPaths ?? [])
+    : summarizeDiffPaths(captured.diff).paths;
+  const { preserved, omitted } = persistCandidateOutputs({
+    ...{ worktreePath: envelope.worktree_path, attemptDir },
+    changedPaths: [...changedPaths, ...relativeLinksInMarkdown(input.answerText ?? "")],
+    // By marker: an earlier attempt of this envelope may have had the Browser.
+    artifactRelativeDir: wsm.ownedArtifactRelativeDirectory(envelope),
+    folder: ownedFolder(envelope),
+    workspaceMedia: envelope.workspace_kind !== "directory",
+    holdSource: unsavedOutputHold({
+      ...{ wsm, envelope, holder },
+      inPlace: envelope.worktree_path === envelope.repo_root,
+    }),
+  });
+  const outputs = {
+    producedFiles: preserved,
+    ...(omitted.length ? { producedOmitted: omitted } : {}),
+  };
+  closeOwnedFolder(wsm, envelope, { attemptDir, outputs });
+  return outputs;
+}
+
 /** The attempt's run-end files, awaited off the main thread (#688). */
 export async function writeCandidateAttemptArtifacts(input: {
   store: ArtifactStore;
   attemptDir: string;
-  worktreePath: string;
-  artifactRelativeDir: string | null;
-  /** The EXACT candidate diff: diffstat and changed paths are computed on it. */
+  /** Saved before the checks ran (`collectCandidateOutputs`). */
+  outputs: CollectedOutputs;
+  /** The EXACT candidate diff: the diffstat is computed on it. */
   diff: string;
   /** Set for an object result without a rendered view (#535). */
   patchViewUnavailable?: unknown;
@@ -434,12 +546,9 @@ export async function writeCandidateAttemptArtifacts(input: {
   /** False when no candidate patch may be retained (readonly or uncaptured):
    * even an empty patch.diff would falsely imply an inspectable patch exists. */
   persistPatch?: boolean;
-  /** False only where the run keeps no produced-media plane (directory results
-   * retain their own files). An uncaptured candidate still keeps its media. */
-  persistProducedMedia?: boolean;
   answerText?: string;
   record: Record<string, unknown>;
-}): Promise<{ produced: string[]; omitted: ProducedOmission[] }> {
+}): Promise<void> {
   // A capture refusal must not strand the completed answer only in memory or
   // the stream transcript. Persist the exact selected answer per attempt.
   if (input.answerText) {
@@ -454,22 +563,6 @@ export async function writeCandidateAttemptArtifacts(input: {
   const stats = unrendered
     ? { paths: input.changedPaths ?? [], additions: null, deletions: null }
     : summarizeDiffPaths(input.diff);
-  // Build one candidate path set before the first filesystem write. A raster
-  // may be both linked from markdown and discovered under the owned artifact
-  // directory; copying each source in a separate pass would race itself on the
-  // O_EXCL destination and would incorrectly grant each pass its own byte cap.
-  const { preserved: produced, omitted } =
-    input.persistProducedMedia === false
-      ? { preserved: [], omitted: [] }
-      : persistCandidateOutputs({
-          worktreePath: input.worktreePath,
-          attemptDir: input.attemptDir,
-          changedPaths: [
-            ...stats.paths,
-            ...rasterLinksInMarkdown(input.answerText ?? ""),
-            ...artifactMediaPaths(resolve(input.worktreePath), input.artifactRelativeDir).paths,
-          ],
-        });
   await input.store.writeYamlAsync(join(input.attemptDir, "attempt.yaml"), {
     ...input.record,
     ...(persistPatch || unrendered
@@ -481,48 +574,26 @@ export async function writeCandidateAttemptArtifacts(input: {
           },
         }
       : {}),
-    produced_files: produced,
-    ...(omitted.length ? { produced_omitted: omitted } : {}),
+    ...producedRecord(input.outputs),
   });
-  return { produced, omitted };
 }
 
-/** One `summary.md` line naming every produced image that was not saved, with
- * its size and reason; null when nothing was left out. */
-export function producedOmissionSummaryLine(
-  omitted: readonly ProducedOmission[] | undefined,
-): string | null {
-  if (!omitted?.length) return null;
-  const reasons: Record<ProducedOmissionReason, string> = {
-    over_file_cap: `over the ${MAX_OUTPUT_BYTES / 1024 / 1024} MiB per-image cap`,
-    over_total_cap: `over the ${MAX_TOTAL_BYTES / 1024 / 1024} MiB combined image budget`,
-    unreadable: "unreadable",
-    not_regular_file: "not a regular file",
-    symlink: "a symbolic link",
-    unsafe_path: "outside the workspace or behind a link",
-  };
-  const named = omitted
-    .slice(0, 5)
-    .map((o) => `${o.path}: ${reasons[o.reason]}${o.bytes === null ? "" : `, ${o.bytes} bytes`}`);
-  if (omitted.length > 5) named.push(`+${omitted.length - 5} more`);
-  return `- Images not saved: ${omitted.length} (${named.join("; ")})`;
-}
-
-/** Copy preserved winner outputs into the run root so relative markdown links
- * resolve under the UI's runDir scope after the envelope is gone. */
-export function materializeWinnerOutputs(input: {
-  attemptDir: string;
-  runRoot: string;
-  paths: readonly string[];
-}): string[] {
-  const copied: string[] = [];
-  for (const relative of input.paths) {
-    const source = join(input.attemptDir, "produced", relative);
-    if (!existsSync(source)) continue;
-    const target = join(input.runRoot, relative);
-    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-    copyFileSync(source, target);
-    copied.push(relative);
+/** Give the delivered attempt's saved files a second name in the run root and announce
+ * them, so a file list shows them beside the result. The attempt keeps its own announced
+ * copy, and a file that cannot be named here is recorded with that one. */
+export function publishWinnerOutputs(
+  paths: { root: string; attemptsDir: string },
+  winner: {
+    attemptId: string;
+    producedFiles?: readonly string[];
+    producedOmitted?: ProducedOmission[];
+  },
+  log: Pick<EventLog, "emit">,
+): void {
+  for (const path of winner.producedFiles ?? []) {
+    const saved = join(paths.attemptsDir, winner.attemptId, "produced", path);
+    const named = nameAgain(saved, join(paths.root, path), path);
+    if (typeof named === "number") log.emit("output.ready", { kind: "artifact", path });
+    else (winner.producedOmitted ??= []).push(named);
   }
-  return copied;
 }

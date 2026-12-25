@@ -123,19 +123,18 @@ export function registryProfile(
 }
 
 /**
- * Re-locate the capsule's holder file through the adapter (best-effort I/O).
- * A located file refreshes `file`/`mtimeMs`/`sidecars`; a miss leaves the
- * capsule as it was (a resume by id; only adapters with `continuity` have the
- * engine compare the resumed session id). Never throws.
+ * Re-locate the capsule's holder file through the adapter's `continuity` or
+ * `resumeStore` (best-effort I/O). A located file refreshes
+ * `file`/`mtimeMs`/`sidecars`; a miss leaves the capsule as it was. Never throws.
  */
 export async function relocateSessionCapsule(
   capsule: LocatedCapsule,
-  continuity: HarnessContinuityCapability | undefined,
+  store: Pick<HarnessContinuityCapability, "locate"> | undefined,
   env: EnvMap,
 ): Promise<{ capsule: LocatedCapsule; located: boolean | null }> {
-  if (!continuity) return { capsule, located: null };
+  if (!store) return { capsule, located: null };
   try {
-    const found = await continuity.locate(
+    const found = await store.locate(
       { nativeSessionId: capsule.nativeSessionId, cwd: capsule.cwd },
       env,
     );

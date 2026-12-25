@@ -6,13 +6,8 @@
  * reference, the per-try receipt and the terminal `resumable` block. Free
  * functions over explicit inputs; the controller owns the mutable state.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  NATIVE_SESSION_SOURCE_CHANGED,
-  type SessionMoveSourceProof,
-  type ContinuityMoveResult,
-} from "@claudexor/core";
+import { NATIVE_SESSION_SOURCE_CHANGED, type SessionMoveSourceProof } from "@claudexor/core";
 import {
   HarnessRunSpec as HarnessRunSpecSchema,
   type AuthSourceKind,
@@ -26,7 +21,12 @@ import {
 import { readRunEvents } from "@claudexor/event-log";
 import { carryingAttempt, runExecutionFacts, type RecordedCredential } from "@claudexor/workspace";
 import { laneStorePreference, type LaneStorePreference } from "./auth-route-classification.js";
-import { decideCarrier, prepareCarrier, type CarrierFacts } from "./carrier-planner.js";
+import {
+  decideCarrier,
+  prepareCarrier,
+  type CarrierFacts,
+  type MoveDisposition,
+} from "./carrier-planner.js";
 import {
   claudeMovePreference,
   PendingMove,
@@ -43,7 +43,8 @@ import {
   workOrderFile,
 } from "./continuation-evidence-io.js";
 import { completeInputPath, type UncertainInput } from "./continuation-input.js";
-import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
+import { continuationNotice } from "./continuity-notice.js";
+import { rebriefedPrompt, type ToldThread } from "./inrun-continuity-thread.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
 import { rotateSpecOnTypedLimit, type EmitFn } from "./credential-profile-rotation.js";
@@ -74,16 +75,18 @@ export interface ContinuedTry {
   from?: { runId: string; attemptId: string };
   workspace?: RunContinuityReceipt["workspace"];
   summarized: boolean;
+  /** What a try that starts a new session is told of its thread's earlier turns. */
+  told?: ToldThread | null;
   /** Set only when a native_moved carrier invoked the source's retirement. */
   sourceRetirement?: RunContinuityReceipt["sourceRetirement"];
   /** A native_moved try whose target has not accepted the session yet. */
   pendingMove?: PendingMove;
-  /** A move outcome or a folder-bound session left a fresh Continue carrying only its
-   * evidence index. */
+  /** A move outcome, a folder-bound session or one its store no longer holds left a fresh
+   * Continue carrying only its evidence index. */
   freshAfterMove?: true;
-  /** Why a native move was abandoned (the ladder went on to its next rung). */
+  /** Why the native carrier was abandoned (the ladder went on to its next rung). */
   moveNote?: string;
-  moveCode?: Extract<ContinuityMoveResult, { ok: false }>["code"];
+  moveCode?: MoveDisposition["moveCode"];
 }
 
 /** Retire a moved session's source only after the target accepted the session
@@ -390,24 +393,21 @@ export async function composeContinuedTry(
         : {}),
     };
     if (prepared.carrier === "packet") {
-      const dir = join(deps.attemptDir, "continuation");
-      mkdirSync(dir, { recursive: true });
-      const evidencePath = join(dir, `evidence-index-try${ctx.tryIndex + 1}.md`);
-      writeFileSync(evidencePath, prepared.packet.markdown);
+      const { prompt, told } = await rebriefedPrompt(deps, ctx.tryIndex + 1, to, {
+        originalPrompt: deps.firstPrompt,
+        notice,
+        evidenceMarkdown: prepared.packet.markdown,
+        completed,
+        workOrder: wholeWorkOrder,
+      });
       const spec = HarnessRunSpecSchema.parse({
         ...base,
         model_hint: modelHint,
         resume_session_id: null,
-        prompt: packetContinuationPrompt({
-          originalPrompt: deps.firstPrompt,
-          notice,
-          evidencePath,
-          evidenceMarkdown: prepared.packet.markdown,
-          completed,
-          workOrder: wholeWorkOrder,
-        }),
+        prompt,
       });
-      return { verdict: { kind: "continue", spec, delayMs }, continued, capsule: null };
+      const verdict = { kind: "continue" as const, spec, delayMs };
+      return { verdict, continued: { ...continued, told }, capsule: null };
     }
     const spec = HarnessRunSpecSchema.parse({
       ...base,
@@ -486,7 +486,8 @@ export function resumableBlock(input: {
     deps.adapter.id === "claude" &&
     (row ? row.credential_kind === "api_key" : input.holderRoute === "managed_api_key");
   const carriers: RunResumable["carriers"] = [];
-  if (session) {
+  // Without a recorded file a `resumeStore` session is never resumed, only named.
+  if (session && (session.file !== null || !deps.adapter.resumeStore)) {
     carriers.push("native");
     if (deps.adapter.continuity && !input.holderOnly && !claudeApiKeyHolder)
       carriers.push("native_moved");
@@ -518,7 +519,7 @@ export async function relocateCapsule(
 ): Promise<SessionCapsule> {
   const located = await relocateSessionCapsule(
     capsule,
-    deps.adapter.continuity,
+    deps.adapter.continuity ?? deps.adapter.resumeStore,
     // `runSpec` names the route even before a file is recorded: the session is this attempt's
     // own, or one inherited only after `predecessorHolder` found no other credential behind it.
     profileRef(deps, runSpec, capsule.holderProfileId, capsule.file ?? undefined).env,

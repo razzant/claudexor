@@ -46,7 +46,7 @@ export interface InRunContinuityDeps {
   /** The caller's original prompt (the work order), for the evidence index. */
   workOrder: string;
   /** The first try's full prompt (engine constraints included). The packet carrier resends the
-   * active prompt: this one, or the one an account that took over before any work was given. */
+   * active prompt: this one, in a thread around the record that `framing` holds by then. */
   firstPrompt: string;
   /** That prompt with its thread record kept apart (INV-137). */
   framing?: ThreadFraming;
@@ -105,9 +105,15 @@ export interface InRunContinuityDeps {
   /** The same for a session that has started without this turn's record: the thread does not go
    * on from it as if it had been told (INV-137); see `observeUntoldSession`. */
   publishUntoldSession?: InRunContinuityDeps["publishThreadSession"];
-  /** Tell a new session on this account the whole thread and disclose it, as the first lane was
-   * (INV-137). Its record for the prompt; null outside a thread. */
-  tellThread?: (profileId: string | null) => Promise<TurnContinuity | null>;
+  /** Tell a new session on this account the whole thread in place of what `said` told (INV-137).
+   * Its record for the prompt; null outside a thread. It is disclosed at once, as the first lane's
+   * was, unless it has a file of its own (`path`): the try over recorded work that carries such a
+   * record discloses it when it starts. */
+  tellThread?: (
+    profileId: string | null,
+    said: TurnContinuity,
+    path?: string,
+  ) => Promise<TurnContinuity | null>;
   /** The lane this try ran on was left before any work: it has not seen the thread's turn. */
   leaveThreadLane?: (left: HarnessRunSpec) => void;
   /** Do not reuse a failed move recovery's exact native binding in this run. */

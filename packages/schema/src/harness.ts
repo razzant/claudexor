@@ -453,7 +453,7 @@ export const BrowserToolSpec = z
       .nullable()
       .default(null)
       .describe(
-        "Output directory for the browser MCP's per-navigation accessibility snapshots, kept in the run artifact tree; null = the MCP's own temp dir.",
+        "Workspace directory the browser MCP writes its files to (what the agent asks it to save, its own page snapshots and console logs); null = the MCP's own temp dir.",
       ),
     headless: z
       .boolean()

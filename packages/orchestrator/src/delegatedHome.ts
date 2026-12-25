@@ -3,6 +3,7 @@ import {
   CONTINUITY_PROFILE_KIND_ENV,
   DelegatedEvidenceIncompleteError,
   DelegatedHomeUnavailableError,
+  type HarnessAdapter,
 } from "@claudexor/core";
 import type {
   AccessProfile,
@@ -192,23 +193,31 @@ export function threadLaneEnv(
   ).env;
 }
 
+/** The adapter facts an in-place turn's lane env is built from. */
+type LaneAdapter = Pick<HarnessAdapter, "id" | "resumeStore">;
+
 /**
  * What an ordinary in-place Agent turn takes from its lane. It keeps the operator's HOME,
- * but a Claude child on a token or key (with or without a registry row) stores its
- * session in the CLAUDE_CONFIG_DIR it is given. That must be the directory this lane's Ask
- * and Plan turns use, or neither mode can resume the other. A login child always runs on
- * its account's own store, and no other harness takes anything.
+ * but its session must be where this lane's Ask and Plan turns keep theirs, or neither mode
+ * can resume the other. A Claude child on a token or key (with or without a registry row)
+ * stores it in the CLAUDE_CONFIG_DIR it is given; an adapter with a `resumeStore` names what
+ * its child needs on an account with a folder of its own (`laneEnv`). Any other login child
+ * runs on its account's own store in every mode, and no other route takes anything.
  */
 export function laneConfigEnv(
   input: LaneInput,
-  harnessId: string,
+  adapter: LaneAdapter,
   account?: Partial<Pick<LaneSession, "credential_profile" | "storePreference">>,
 ): Record<string, string> {
   const row = account?.credential_profile ?? null;
+  if (row?.isolation_locator && adapter.resumeStore) {
+    const lane = threadLaneEnv(input, adapter.id, row.profile_id);
+    return lane ? adapter.resumeStore.laneEnv(lane) : {};
+  }
   // The kind is named only for a route without a store of its own: exactly those above.
   const store = storeEnvFor(undefined, row, null, account?.storePreference);
-  if (harnessId !== "claude" || !store[CONTINUITY_PROFILE_KIND_ENV]) return {};
-  const lane = threadLaneEnv(input, harnessId, row?.profile_id ?? null, account?.storePreference);
+  if (adapter.id !== "claude" || !store[CONTINUITY_PROFILE_KIND_ENV]) return {};
+  const lane = threadLaneEnv(input, adapter.id, row?.profile_id ?? null, account?.storePreference);
   const dir = lane?.["CLAUDE_CONFIG_DIR"];
   return dir ? { CLAUDE_CONFIG_DIR: dir } : {};
 }
@@ -230,19 +239,19 @@ export function claudeResumeScope(
 /**
  * The lane env an in-run account hop moves the spec to: the next account's lane HOME, or
  * for an ordinary in-place turn only its `laneConfigEnv`. An account that takes nothing
- * answers `{}`, not null, so a hop from it into a token row still gets that row's config.
+ * answers `{}`, not null, so a hop from or into it still moves the spec's lane env.
  * No hop leaves or reaches a key without a row, so that key's lane is never asked for here.
  */
 export function hopLaneEnv(
   input: LaneInput,
-  harnessId: string,
+  adapter: LaneAdapter,
   home: ScopedHarnessHome | null,
   registry: readonly CredentialProfile[],
 ): (resolvedProfileId: string | null) => Record<string, string> | null {
-  if (home?.isolated !== false) return (id) => threadLaneEnv(input, harnessId, id);
+  if (home?.isolated !== false) return (id) => threadLaneEnv(input, adapter.id, id);
   return (id) =>
-    laneConfigEnv(input, harnessId, {
-      credential_profile: registryProfile(registry, id, harnessId),
+    laneConfigEnv(input, adapter, {
+      credential_profile: registryProfile(registry, id, adapter.id),
     });
 }
 

@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ModelSelectionRequiredError, type CliRunLoopOptions } from "@claudexor/core";
 import { HarnessModel, HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import { runCursorContextSelection } from "./context-run.js";
+import { runInCursorConfigFolder } from "./context-run.js";
 import { createCursorAdapter } from "./index.js";
 import { parseCursorEvent } from "./parse.js";
 import { applyCursorRunProcessing, prepareCursorProcessing } from "./processing.js";
@@ -188,7 +188,7 @@ describe("a context selector's config folder", () => {
     const env = { HOME: home, CURSOR_DATA_DIR: join(root, "data") };
     let seen: CliRunLoopOptions["env"];
     const events = await drain(
-      runCursorContextSelection(async function* (opts) {
+      runInCursorConfigFolder(async function* (opts) {
         seen = opts.env;
         const config = opts.env!["CURSOR_CONFIG_DIR"]!;
         // Only the proven inputs are there: no credential or other entry.
@@ -231,7 +231,7 @@ describe("a context selector's config folder", () => {
     const { home, dir } = lane(root);
     mkdirSync(join(dir, "chats", "old"), { recursive: true });
     await drain(
-      runCursorContextSelection(
+      runInCursorConfigFolder(
         async function* (opts) {
           const chats = join(opts.env!["CURSOR_CONFIG_DIR"]!, "chats");
           expect(lstatSync(chats).isSymbolicLink()).toBe(true);
@@ -243,7 +243,7 @@ describe("a context selector's config folder", () => {
       ),
     );
     expect(existsSync(join(dir, "chats", "old"))).toBe(true);
-    expect(readdirSync(home).filter((name) => name.includes("-context-"))).toHaveLength(1);
+    expect(readdirSync(home).filter((name) => name.includes("-run-"))).toHaveLength(1);
   });
 
   it("names the pair when the refusal arrives as a failed result's prose, on that result's error", async () => {
@@ -255,7 +255,7 @@ describe("a context selector's config folder", () => {
       )!;
     const replay = (frame: HarnessEvent[]) =>
       drain(
-        runCursorContextSelection(
+        runInCursorConfigFolder(
           async function* () {
             yield* frame;
           },
@@ -284,7 +284,7 @@ describe("a context selector's config folder", () => {
       let locked = "";
       try {
         const run = drain(
-          runCursorContextSelection(
+          runInCursorConfigFolder(
             async function* (opts) {
               // An entry its parent may not delete (ignored when run as root).
               locked = join(opts.env!["CURSOR_CONFIG_DIR"]!, "locked");
@@ -315,7 +315,7 @@ describe("a context selector's config folder", () => {
       runs++;
       yield* [];
     };
-    const refused = drain(runCursorContextSelection(run, options({ HOME: home })));
+    const refused = drain(runInCursorConfigFolder(run, options({ HOME: home })));
     await expect(refused).rejects.toBeInstanceOf(ModelSelectionRequiredError);
     await expect(refused).rejects.toThrow(/permissions\.json could not be copied/);
     expect(runs).toBe(0);
@@ -329,13 +329,11 @@ describe("a context selector's config folder", () => {
       expect(opts.env).toEqual({ HOME: "/fixture" });
       yield* [];
     };
-    await expect(drain(runCursorContextSelection(run, options({})))).rejects.toBeInstanceOf(
+    await expect(drain(runInCursorConfigFolder(run, options({})))).rejects.toBeInstanceOf(
       ModelSelectionRequiredError,
     );
     expect(runs).toBe(0);
-    await drain(
-      runCursorContextSelection(run, options({ HOME: "/fixture" }, "gemini-4-neon-xhigh")),
-    );
+    await drain(runInCursorConfigFolder(run, options({ HOME: "/fixture" }, "gemini-4-neon-xhigh")));
     expect(runs).toBe(1);
     expect(existsSync("/fixture")).toBe(false);
   });
@@ -387,7 +385,7 @@ describe("the adapter's prepared carrier", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]!.args[sent[0]!.args.indexOf("--model") + 1]).toBe(NATIVE);
     expect(sent[0]!.spec.model_hint).toBe(SELECTOR);
-    expect(sent[0]!.env!["CURSOR_CONFIG_DIR"]).toMatch(/\.cursor-context-/);
+    expect(sent[0]!.env!["CURSOR_CONFIG_DIR"]).toMatch(/\.cursor-run-/);
     expect(sent[0]!.args).toContain("--approve-mcps");
     // Both MCP readings carry the injected set and the lane's own server.
     expect(mcp[0]).toBe(mcp[1]);
@@ -466,6 +464,6 @@ describe("the adapter's prepared carrier", () => {
     expect(Object.keys(after.mcpServers)).toEqual(["user_tools"]);
     expect(readdirSync(profile)).toEqual([".cursor"]);
     expect(readdirSync(join(profile, ".cursor"))).toEqual(["mcp.json"]);
-    expect(readdirSync(dirname(laneDir)).filter((name) => name.includes("-context-"))).toEqual([]);
+    expect(readdirSync(dirname(laneDir)).filter((name) => name.includes("-run-"))).toEqual([]);
   });
 });

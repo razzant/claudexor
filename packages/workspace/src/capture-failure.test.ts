@@ -36,7 +36,7 @@ it("refuses the lifecycle owner's available line-capture drain fact at exact Git
     code: "capture_output_incomplete",
     drain: "truncated",
   });
-  const result = await capturePlainDiff(join(root, "base"), root, null);
+  const result = await capturePlainDiff(join(root, "base"), root, []);
   expect(result).toMatchObject({ captureIncomplete: true, diff: "" });
   expect(captureFailureEvidence(result.captureFailure)).toMatchObject({
     code: "capture_output_incomplete",
@@ -49,7 +49,7 @@ it("retains typed stderr overflow and its independent cleanup cause through the 
     cleanupError: Object.assign(new Error("cleanup failed"), { code: "EIO" }),
   });
   vi.mocked(runCaptureRaw).mockRejectedValue(error);
-  const result = await capturePlainDiff(join(root, "base"), root, null);
+  const result = await capturePlainDiff(join(root, "base"), root, []);
   expect(result).toMatchObject({ captureIncomplete: true, diff: "" });
   expect(captureFailureEvidence(result.captureFailure)).toMatchObject({
     code: "capture_output_exceeded",
@@ -63,7 +63,7 @@ it("retains spawn errors and failed diff stderr instead of reporting an empty cl
   vi.mocked(runCaptureRaw).mockRejectedValueOnce(
     Object.assign(new Error("spawn diff ENOENT"), { code: "ENOENT" }),
   );
-  const missing = await capturePlainDiff(join(root, "base"), root, null);
+  const missing = await capturePlainDiff(join(root, "base"), root, []);
   expect(missing).toMatchObject({ captureIncomplete: true, diff: "" });
   expect(captureFailureEvidence(missing.captureFailure)).toMatchObject({
     code: "capture_failed",
@@ -75,7 +75,7 @@ it("retains spawn errors and failed diff stderr instead of reporting an empty cl
     stdout: "",
     stderr: "unreadable file",
   });
-  const unreadable = await capturePlainDiff(join(root, "base"), root, null);
+  const unreadable = await capturePlainDiff(join(root, "base"), root, []);
   expect(unreadable).toMatchObject({ captureIncomplete: true, diff: "" });
   expect(captureFailureEvidence(unreadable.captureFailure)).toMatchObject({
     code: "capture_failed",

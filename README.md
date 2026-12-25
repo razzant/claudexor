@@ -518,7 +518,8 @@ tree.
 
 When a turn's session has NOT seen the whole conversation — a lane switch (a
 different harness or account), a gap (A→B→A), or a new session because the saved
-one cannot follow the thread to another folder (Antigravity) — the engine hydrates
+one cannot follow the thread to another folder (Antigravity) or is not where this
+turn would look for it (Cursor) — the engine hydrates
 it with a bounded **continuation packet**: the turns it has not seen, verbatim
 (past a byte budget the oldest turns are condensed — into a
 cached LLM summary when one is available, else mechanical one-liners), plus the
@@ -836,7 +837,8 @@ context/context_pack.yaml?
 context/processing_intent.yaml?   (routed lanes' frozen speed intent)
 attempts/a01/attempt.yaml
 attempts/a01/answer.md?
-attempts/a01/retained-envelope.json?  (capture-refused inspection source)
+attempts/a01/produced/<path>?    (files saved through the Browser, changed or linked images)
+attempts/a01/retained-envelope.json?  (source kept for inspection: refused capture or unsaved file)
 attempts/a01/patch.diff?
 reviews/a01.yaml
 arbitration/decision.yaml

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { stringify } from "yaml";
 import { RETAINED_OUTPUT_PATH } from "@claudexor/event-log";
 import { readArtifact, type ArtifactReadResult } from "./artifact-read.js";
@@ -107,6 +108,55 @@ describe("finite artifact bulk reads", () => {
       });
   });
 
+  it("lists a file saved through the Browser and transfers its text above the preview cap (#837)", () => {
+    const output = "x".repeat(4 * 1024 * 1024 + 1);
+    const saved = ".claudexor-artifacts/env_1/browser/report.csv";
+    const fetch = (relative: string, runArtifact = true) =>
+      readArtifact({ kind: "fetch", root, relative, runArtifact });
+    for (const relative of [saved, `attempts/a01/produced/${saved}`]) {
+      mkdirSync(dirname(join(root, relative)), { recursive: true });
+      writeFileSync(join(root, relative), output);
+      expect(text(fetch(relative))).toBe(output);
+    }
+    const owner = { kind: "run", id: "r" } as const;
+    const { artifacts } = JSON.parse(text(readArtifact({ kind: "list", root, owner })));
+    expect(artifacts).toContainEqual(
+      expect.objectContaining({ path: saved, kind: "file", bytes: output.length }),
+    );
+    // Other text of the run keeps the preview cap, and so does this path outside a run.
+    const others = ["attempts/a01/produced/notes.csv", ".claudexor-artifacts/env_1/notes.csv"];
+    for (const other of others) writeFileSync(join(root, other), output);
+    for (const refused of [...others.map((other) => fetch(other)), fetch(saved, false)])
+      expect(refused).toMatchObject({ kind: "error", status: 413, body: { bytes: output.length } });
+  });
+
+  it("leaves out of a run's list only the output file an attempt is still copying (#837)", () => {
+    const name = `.produced-${randomUUID()}.tmp`; // The engine's own, or a user's like it.
+    const copying = `attempts/a01/${name}`;
+    const others = [
+      name,
+      `.claudexor-artifacts/env_1/browser/${name}`,
+      `attempts/a01/produced/${name}`,
+      `attempts/a02/${name}/page.pdf`,
+    ];
+    for (const path of [copying, ...others]) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), "bytes");
+    }
+    const files = (kind: "run" | "project", runArtifact?: boolean): string[] => {
+      const list = readArtifact({ kind: "list", root, owner: { kind, id: "x" }, runArtifact });
+      const { artifacts } = JSON.parse(text(list)) as {
+        artifacts: { path: string; kind: string }[];
+      };
+      return artifacts.filter((entry) => entry.kind === "file").map((entry) => entry.path);
+    };
+    expect(files("run", true).sort()).toEqual([...others].sort());
+    // A run's `/produced` list and a project's files are the user's own.
+    for (const kind of ["run", "project"] as const)
+      expect(files(kind).sort()).toEqual([copying, ...others].sort());
+    expect(text(readArtifact({ kind: "fetch", root, relative: copying }))).toBe("bytes");
+  });
+
   it("checks the current tombstone when a queued run artifact job actually executes", () => {
     const request = {
       kind: "list" as const,
@@ -194,6 +244,47 @@ describe("artifact routes delegate bulk work", () => {
     expect(res.end).toHaveBeenCalledWith(body);
     expect(res.listenerCount("close")).toBe(0);
   });
+
+  it.each([
+    ["browser/page.html", "application/octet-stream", true],
+    ["browser/chart.svg", "application/octet-stream", true],
+    ["browser/report.pdf", "application/pdf", true],
+    ["browser/report.csv", "application/octet-stream", true],
+    ["browser/shot.png", "image/png", true],
+    ["page.html", "text/html; charset=utf-8", false],
+  ] as const)(
+    "serves %s of a run's artifact folder as %s, whichever address opens it (download: %s, #837)",
+    async (name, type, download) => {
+      const [folder, respelled] = [".claudexor-artifacts", ".Claudexor-Artifacts"];
+      const file = basename(name);
+      for (const at of ["", "attempts/a01/produced/"]) {
+        const saved = join(root, at, folder, "env_1", name);
+        mkdirSync(dirname(saved), { recursive: true });
+        writeFileSync(saved, "saved by the page");
+        // A volume that ignores letter case opens the folder by itself, elsewhere a link does.
+        if (!existsSync(join(root, at, respelled)))
+          symlinkSync(join(root, at, folder), join(root, at, respelled), "junction");
+        symlinkSync(dirname(saved), join(root, at, "shown"), "junction");
+        for (const path of [
+          `${folder}/env_1/${name}`,
+          `${respelled}/env_1/${name}`,
+          `shown/${file}`,
+        ]) {
+          const res = response();
+          const ctx = context(async (request) => readArtifact(request));
+          const url = `/runs/r/artifacts/${at}${path}`;
+          await handleArtifactServeRoute(ctx, "GET", url, res as unknown as ServerResponse);
+          expect(res.writeHead, url).toHaveBeenCalledExactlyOnceWith(200, {
+            "content-type": type,
+            "content-length": 17,
+            ...(download && {
+              "content-disposition": `attachment; filename="${file}"; filename*=UTF-8''${file}`,
+            }),
+          });
+        }
+      }
+    },
+  );
 
   it("cancels a queued read on disconnect and emits no late response", async () => {
     let entered!: () => void;

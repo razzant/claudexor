@@ -342,6 +342,7 @@ jobs:
           packages/harness-cursor/src/status-cache-clock.test.ts
           packages/harness-cursor/src/win32-launch.test.ts
           packages/harness-cursor/src/windows-scoped-env.test.ts
+          packages/harness-cursor/src/session-store.test.ts
           packages/cli/src/cli-io.test.ts
           packages/daemon/src/store/store.test.ts
           packages/daemon/src/store/runtime.test.ts

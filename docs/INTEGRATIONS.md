@@ -154,7 +154,8 @@ requiring one can return `catalog: null`. A larger window can cost more;
 unpriced context selection cannot dispatch under `paid_fallback: never` or a
 zero paid budget, including in standalone and sealed reviews. The same price
 rule applies when the final native argument exactly matches a selector's
-expansion. Only the selector requests a separate Cursor config folder.
+expansion. Among model choices, only the selector requests a separate Cursor
+config folder.
 Disconnecting ends the caller's read without cancelling other readers. Daemon
 shutdown ends the opt-in read with a retryable `503 daemon_stopping`.
 
@@ -2895,8 +2896,7 @@ Claudexor state or envelopes. Codex points native runs at a Claudexor-dedicated
 the operator's ordinary Codex CLI/app Keychain session. Claude points at the
 vendor config and uses the macOS login Keychain; Cursor uses the vendor's own
 file credential store under the selected Claudexor-owned profile HOME with
-`AGENT_CLI_CREDENTIAL_STORE=file`, while its mutable config/session state stays
-in the profile's scoped `CURSOR_CONFIG_DIR`/`CURSOR_DATA_DIR`. The host Cursor
+`AGENT_CLI_CREDENTIAL_STORE=file`. The host Cursor
 OS-Keychain login is retired and is never probed, bridged, or claimed as a
 route. Claudexor's API-key store and Claude setup-token source are separate
 routes with their own typed readiness and route-specific injection.
@@ -3848,17 +3848,31 @@ reason; another program later on the PATH is still found. Builds
 the installer staged for a running agent stay staged until Cursor's own launcher
 promotes them. When no version answers, discovery and doctor add the resolver's
 reason for each skipped file, masked as diagnostics are, and a login that cannot
-start gives the same reason. With a scoped HOME on Windows, runs, model lists
+start gives the same reason. A run in a scoped HOME always gets a
+`CURSOR_CONFIG_DIR`, that HOME's unless the caller set one: without it the CLI
+follows `XDG_CONFIG_HOME` to another folder. With a scoped HOME on Windows, runs, model lists
 and the API-key smoke give Cursor `USERPROFILE`, `APPDATA`, `CURSOR_CONFIG_DIR`
 and `CURSOR_DATA_DIR` under that HOME unless the caller set them;
 `LOCALAPPDATA` keeps the installed program. The `agent` launchers are never
 decoded, so Grok's
 `agent` switch cannot take this route, and this alias fallback adds no Windows
 `agent.exe` discovery.
-Wire: `cursor-agent -p --output-format stream-json <sandbox
-args> [--stream-partial-output]` with the composed prompt on piped stdin (no
+Wire: `cursor-agent -p --output-format stream-json <sandbox args>
+[--stream-partial-output] [--resume <chat>]` with the composed prompt on piped stdin (no
 positional prompt or native system-prompt flag — instructions ride a delimited
-prompt prefix; Full uses the native disabled-sandbox arguments). Events: `system/init` →
+prompt prefix; Full uses the native disabled-sandbox arguments). A chat is
+`<CURSOR_CONFIG_DIR>/chats/<md5 of the working folder>/<id>/store.db` (its real path;
+on Windows the path as given, where another spelling is another chat folder); when that
+file is missing, cursor-agent 2026.12.15 starts an empty chat there under the
+requested id and reports success, hence the adapter's `resumeStore`. The turns of
+a thread on an account share the chats of its lane; an ordinary Agent turn reaches
+them through a link in a config folder made for that run, beside copies of its
+account's `cli-config.json`, `permissions.json` and `mcp.json`, and what the CLI
+writes to those copies goes with the folder. A folder named
+only by the host's own `CURSOR_CONFIG_DIR` is never looked up, because a run with
+`env_inheritance: clean` does not get that name; continuing a chat kept there takes
+the packet.
+Events: `system/init` →
 `started` (session id under
 `chatId`/`chat_id`/`session_id`, version-tolerant); `assistant` →
 `message` — with `--stream-partial-output`, a frame with `timestamp_ms` and
@@ -4140,8 +4154,9 @@ stops with `policy_changed` or `policy_unverifiable` and preserves the saved
 confirmation (including Turn 0 of an explicit resume and conflicting IDs across frames
 of a fresh turn): mismatched or conflicting IDs or vendor output before `init` reject
 foreign finals, prevent continuation, and cannot be overridden by a late `init`
-(explicit resume mismatches surface `resume_identity_mismatch`; fresh-turn conflicts
-surface `agy_conversation_id_conflict`). On unconfirmed continuations, raw spend is
+(explicit resume mismatches surface `resume_identity_mismatch`, with
+`mismatch_after_possible_effects` on the receipt once the turn had worked; fresh-turn
+conflicts surface `agy_conversation_id_conflict`). On unconfirmed continuations, raw spend is
 preserved without subtracting `previousUsage`, and runloop errors plus
 `termination_unconfirmed`/`spawn_failed` diagnostics ride the terminal `completed`
 beside the saved `permission_denial`; an independent `vendor_not_retryable` or vendor

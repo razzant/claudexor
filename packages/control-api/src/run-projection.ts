@@ -357,7 +357,7 @@ export function detailFor(
       hasApplyableChange: applyEligibility !== null,
     }),
     lastSeq,
-    artifacts: rec.runDir ? listArtifacts(rec.runDir) : [],
+    artifacts: rec.runDir ? listArtifacts(rec.runDir, true) : [],
     primaryOutput: retentionProblem
       ? { kind: "diagnostic", path: "events.jsonl", text: retentionProblem }
       : primaryOutput(rec, summary.mode, failure, runFacts, {

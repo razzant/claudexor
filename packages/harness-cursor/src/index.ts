@@ -2,6 +2,7 @@ import { planCursorProfileProgramCleanup } from "./profile-program-cleanup.js";
 import { CURSOR_PROGRAM } from "./program.js";
 import { cursorAccessArgs, cursorModeArgs, cursorNativeAccess } from "./profile.js";
 import { cursorSpawnPinFacts } from "./profile.js";
+import { cursorResumeStore } from "./session-store.js";
 import {
   cursorProcessingMethods,
   applyCursorRunProcessing,
@@ -57,7 +58,7 @@ import {
 export { canonicalCursorProfileHome, cursorProfilePathEnv } from "./profile.js";
 export { readCursorDashboard, CursorDashboardError } from "./quota.js";
 import { prepareCursorMcpInjection } from "./mcp-config.js";
-import { runCursorContextSelection } from "./context-run.js";
+import { runInCursorConfigFolder } from "./context-run.js";
 import type { CursorAcpModelLister } from "./acp-models.js";
 import { cursorVersionUnavailable, detectCursorVersion, resolveCursorBin } from "./bin.js";
 export { resolveCursorBin } from "./bin.js";
@@ -243,6 +244,7 @@ export function createCursorAdapter(deps: Partial<CursorRuntimeDeps> = {}): Harn
     program: CURSOR_PROGRAM,
     planProfileProgramCleanup: planCursorProfileProgramCleanup,
     childHome: cursorChildHome,
+    resumeStore: cursorResumeStore,
     nativeAccess: cursorNativeAccess,
     // The level is a token of the compound model id: `prepareProcessing` selects the
     // listed variant of the requested family from this account's list, with its receipt.
@@ -361,8 +363,7 @@ async function* runCursor(
   args.push(...cursorModeArgs(spec));
   // W-C4 live deltas (engine-gated; the parser applies the documented taxonomy).
   if (spec.stream_deltas) args.push("--stream-partial-output");
-
-  // Resume the thread's native cursor chat as a follow-up turn.
+  // Continues the chat only when this run's config folder holds it (`session-store.ts`).
   if (spec.resume_session_id) args.push("--resume", spec.resume_session_id);
   // Cursor has no native system-prompt flag; layer instructions as a delimited
   // prompt prefix (the engine already withheld them from synthesis/reviewers).
@@ -459,7 +460,7 @@ async function* runCursor(
     false,
     prepared.limitScopeModel,
   );
-  yield* runCursorContextSelection(deps.runCliHarness, {
+  yield* runInCursorConfigFolder(deps.runCliHarness, {
     program: CURSOR_PROGRAM,
     bin: resolveCursorBin(),
     args,

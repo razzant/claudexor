@@ -416,7 +416,7 @@ export async function failedCandidatesResult(
   writeTelemetry();
   await store.writeTextAsync(
     join(paths.finalDir, "summary.md"),
-    `# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Phase: ${phase}\n\n${statement}\n${captureInventorySummary(refusals[0]?.failure)}`,
+    `# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Phase: ${phase}${secretDiff.unsavedOutputLines(input.attempts ?? runs)}\n\n${statement}\n${captureInventorySummary(refusals[0]?.failure)}`,
   );
   const existingEventRefs = runs
     .map((r) => `attempts/${r.attemptId}/events.jsonl`)

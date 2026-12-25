@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { SHORT_ID_LENGTH } from "@claudexor/util";
 import type { CatalogInputLimit, HarnessInputLimit, HarnessRunSpec } from "@claudexor/schema";
-import type { ContinuityResult } from "./continuity.js";
+import type { ContinuityAnchor, ContinuityResult } from "./continuity.js";
 
 export function threadContextPointer(path: string): string {
   return `Earlier conversation context for this thread is at: ${path} — read it before answering.`;
@@ -13,15 +13,25 @@ export function threadContextPointer(path: string): string {
 export interface TurnContinuity {
   pointerLine: string | null;
   lead?: string;
-  /** The record could not be built or written: the turn runs without it, and that is disclosed. */
+  /** What was disclosed of the thread's earlier turns with this prompt; it is `degraded` when
+   * the prompt itself got no record of them. */
+  told?: ContinuityResult["disclosure"];
+  /** The prompt carries every earlier turn; a resumed session is told only those it missed. */
+  whole?: boolean;
+  /** The workspace as it was read for this record; a later try is told the same. */
+  anchor?: ContinuityAnchor | null;
+  /** The last record could not be built or written: the turn runs without it, and that is
+   * disclosed. */
   degraded?: true;
+  /** Why; only the run's own log shows it. */
+  reason?: string;
 }
 
-/** A prompt and the thread record inside it, kept apart: a try on another lane is given that
- * lane's own record in place of the first one, never both. */
+/** A prompt and the thread record inside it, kept apart: a try on another lane, or in a new
+ * session over recorded work, is given its own record in place of the first one, never both. */
 export interface ThreadFraming {
-  /** What the active prompt was given: the first try's record, then the one of an account that
-   * took over before any work. Null outside a thread. */
+  /** What the active prompt was given: the first try's record, then the one of the last try that
+   * was told the thread again. Null outside a thread. */
   record: TurnContinuity | null;
   promptWith(record: TurnContinuity | null): string;
 }
@@ -64,9 +74,9 @@ export async function deliverThreadPacket(
   attemptId: string,
   { packetMarkdown, inlineMarkdown }: ContinuityResult,
   route: Parameters<typeof threadContinuity>[2],
+  path = threadPacketPath(contextDir, attemptId),
 ): Promise<TurnContinuity> {
   if (!packetMarkdown) return { pointerLine: null };
-  const path = threadPacketPath(contextDir, attemptId);
   await store.writeTextAsync(path, packetMarkdown);
   return threadContinuity(path, inlineMarkdown, route);
 }

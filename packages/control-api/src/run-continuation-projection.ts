@@ -11,13 +11,15 @@
  * an engine terminal: its block is derived here from the source the
  * successor's planner would use (`continuationSource`, its
  * `ownsContinuationSource` rule) and the custody record (cause `host_restart`),
- * so it can be continued.
+ * so it can be continued. Neither lists `native` for a session whose record
+ * lacks the file its harness must resume from; earlier versions wrote it.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   RunContinuityReceipt,
   RunResumable,
+  resumeNeedsRecordedFile,
   type ControlRunSummary,
   type RunEvent,
   type SessionCapsule,
@@ -42,6 +44,11 @@ function inPlaceRoot(params: Record<string, unknown>): string | null {
   const scope = params["scope"] as Record<string, unknown> | undefined;
   const root = execution["workspaceRoot"] ?? scope?.["root"];
   return typeof root === "string" ? root : null;
+}
+
+/** Whether Continue can resume a run's native session; `record` is read only when it decides. */
+function resumesNatively(harness: string, record: () => SessionCapsule | null | undefined) {
+  return !resumeNeedsRecordedFile(harness) || Boolean(record()?.file);
 }
 
 type Continuation = Pick<
@@ -134,7 +141,13 @@ export function continuationSummary(
       (written.workspace.kind === "retained_envelope"
         ? { kind: "none" as const, root: null }
         : written.workspace);
-    return { ...base, resumable: { ...written, workspace }, retainedEnvelope };
+    const native =
+      !written.session ||
+      resumesNatively(written.session.harness, () => capsule ?? own().held?.capsule);
+    const carriers = native
+      ? written.carriers
+      : written.carriers.filter((carrier) => carrier !== "native");
+    return { ...base, resumable: { ...written, carriers, workspace }, retainedEnvelope };
   }
   const restarted =
     rec.state === "interrupted" && !existsSync(join(rec.runDir, "final", "run_facts.yaml"));
@@ -153,7 +166,10 @@ export function continuationSummary(
       limitEvidence: null,
       // A fresh session briefed by the evidence index is always available; the
       // native session when its capsule survived.
-      carriers: capsule ? ["native", "packet"] : ["packet"],
+      carriers:
+        capsule && resumesNatively(capsule.harness, () => capsule)
+          ? ["native", "packet"]
+          : ["packet"],
       limitCode: null,
       session: capsule
         ? {

@@ -14917,7 +14917,7 @@ describe("delegation belt injection (D32)", () => {
           },
         });
         expect(existsSync(join(res.runDir, "attempts/a01/produced", expected))).toBe(false);
-        expect(surface).toContain("- Images not saved: 1 (");
+        expect(surface).toContain("- Files not saved: 1 (");
         expect(workProduct).not.toContain("capture_refused");
         expect(workProduct).not.toContain("persisted_patch");
         expect(existsSync(join(res.runDir, "final", "failure.yaml"))).toBe(false);
