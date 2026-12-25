@@ -243,14 +243,15 @@ describe("crash GC honors continuation custody", () => {
     expect(orphans).toHaveLength(1);
     // What a stop in the middle leaves: part of the tree gone, the markers still there.
     rmSync(join(untouched.worktree_path, "a.txt"));
-    expect(await orphans[0]!(AbortSignal.abort())).toMatch(/^left orphan envelope task-cut\/a01 /);
-    expect(existsSync(join(base, "owner.json"))).toBe(true);
+    expect(await orphans[0]!(AbortSignal.abort())).toMatch(
+      /^left the rest of orphan envelope task-cut\/a01 /,
+    );
     expect(existsSync(join(untouched.worktree_path, ".git"))).toBe(true);
 
     const actions = await sweepAndRemove();
 
     expect(actions.filter((a) => a.includes("task-cut"))).toEqual([
-      `disposed orphan envelope task-cut/a01 under ${repo}`,
+      expect.stringMatching(/^disposed orphan envelope task-cut\/a01 /),
     ]);
     expect(existsSync(base)).toBe(false);
     expect(retainedEnvelopeOfRun(runDir, "run-task-cut")).toBeNull();

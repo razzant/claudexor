@@ -551,12 +551,18 @@ describe.skipIf(process.platform === "win32" || !sqlite)(
         if (tries > 400) throw new Error(`stop never closed the socket: ${daemon.log()}`);
         await pause(25);
       }
+      // The stop waits for the removal in flight; past it the lease would be gone.
+      await pause(500);
+      expect(inspectDaemonWriterLease(daemon.socket).status).toBe("owned");
+      expect(daemon.log()).not.toContain("claudexord shut down");
       daemon.release("removal");
       expect(await daemon.exit(), daemon.log()).toEqual({ code: 0, signal: null });
-      expect(daemon.log()).toContain("1 orphan envelopes to remove once new work is admitted");
-      // The file whose removal was held went; the stop left the next one and the markers.
+      expect(daemon.log()).toMatch(
+        /1 orphan envelopes to remove once new work is admitted[^]*left the rest of orphan envelope task-orphan\/a01[^]*claudexord shut down/,
+      );
+      // The file whose removal was held went; the stop left the next one and the mark.
       expect(readdirSync(join(base, "tree"))).toHaveLength(1);
-      expect(existsSync(join(base, "owner.json"))).toBe(true);
+      expect(existsSync(join(base, "released.json"))).toBe(true);
     }, 120_000);
   },
 );

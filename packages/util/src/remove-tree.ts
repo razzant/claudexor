@@ -12,8 +12,7 @@ export interface RemoveTreeOptions {
    * `owner.json`): removed after every other entry, just before the root. */
   lastEntry?: string;
   /** Ends the walk before its next entry: the call rejects with the signal's
-   * reason and leaves the rest for whoever finishes the removal later. The
-   * root's own entries are not split: once every subtree is gone they all go. */
+   * reason and leaves the rest, `lastEntry` with it, to a later removal. */
   signal?: AbortSignal;
 }
 
@@ -69,7 +68,7 @@ export async function removeTree(root: string, options: RemoveTreeOptions = {}):
       ...own.filter((e) => e.name !== last),
       ...own.filter((e) => e.name === last),
     ]) {
-      if (dir !== root) options.signal?.throwIfAborted();
+      options.signal?.throwIfAborted();
       await remove(join(dir, entry.name));
     }
   };

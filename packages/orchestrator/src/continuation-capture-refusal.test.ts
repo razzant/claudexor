@@ -349,12 +349,10 @@ describe.skipIf(!posix || asRoot)(
       expect(sources.map((source) => source.envelope.attempt_id)).toEqual(["a01"]);
       expect(sources[0]!.continuation_eligible).toBe(false);
       expect(retainedEnvelopeOfRun(result.runDir, result.runId)).toBeNull();
-      await (
-        await new WorkspaceManager(root).releaseOrphan(
-          sources[0]!.envelope.task_id,
-          sources[0]!.envelope.attempt_id,
-        )
-      )();
+      await new WorkspaceManager(root).disposeOrphan(
+        sources[0]!.envelope.task_id,
+        sources[0]!.envelope.attempt_id,
+      );
       expect(existsSync(join(tree, "continued.txt"))).toBe(true);
       expect(holdsRetainedSources(result.runDir, result.runId, () => undefined)).toBe(true);
       await releaseRetainedEnvelope(sources[0]!);

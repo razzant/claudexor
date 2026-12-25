@@ -11557,13 +11557,14 @@ code touching one of these areas must honor it or change it explicitly here.
   interrupted run's tree that Git cannot compare, for example while the project's
   disk is away. None stops the sweep of the others. Admission waits for these
   verdicts, for the custody repairs and for what an orphan left in the project
-  (an in-place run's marked artifact folder, an old engine's worktree and branch),
-  not for the orphan's own files: they are deleted after normal admission, one
-  envelope at a time, because nothing adopts an envelope without retained custody.
-  Every disposal ends the custody record before it removes the first file, so what a
-  crash or a stop leaves of a deletion is an orphan at the next start, never an
-  interrupted run whose edits deleted files. A stop ends the deletions between two
-  entries. For a caller-owned
+  (an in-place run's marked artifact folder; an old engine's worktree and branch,
+  removed with the whole envelope), not for the orphan's own files. Those, its scoped
+  home among them, are deleted after normal admission, one envelope at a time:
+  nothing adopts an envelope without retained custody. The verdict is durable first,
+  by renaming the envelope's `owner.json` to `released.json`, which the deletion
+  removes last. So what a stop or a crash leaves of a deletion is finished by the next
+  start, also when the project is gone by then, and is never taken for an interrupted
+  run whose edits deleted files. A stop ends a deletion before its next entry. For a caller-owned
   `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
   envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the

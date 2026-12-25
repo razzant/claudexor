@@ -99,9 +99,10 @@ describe("crash-GC live-owner guard", () => {
     const root = initRepo();
     try {
       const dead = envelope(root, "task-dead", "a01", DEAD);
+      writeFileSync(join(dead, "private-clone-v1"), "");
       const { actions, orphans } = await sweepOrphanWorkspaces();
 
-      expect(existsSync(join(dead, "owner.json"))).toBe(true);
+      expect(existsSync(join(dead, "tree", "work.txt"))).toBe(true);
       expect(actions.some((a) => a.includes("task-dead"))).toBe(false);
       const removed = await Promise.all(orphans.map((r) => r(new AbortController().signal)));
       expect(removed.filter((a) => a.includes("task-dead"))).toEqual([
@@ -613,6 +614,39 @@ describe("crash-GC reach (#503)", () => {
       vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
       rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it("clears an in-place orphan's folder at once, and finishes its files even when the project is gone by then", async () => {
+    const config = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-sweep-released-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-sweep-folder-")));
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", config);
+    try {
+      const manager = new WorkspaceManager(root);
+      const env = await manager.create({
+        taskId: "task-live",
+        attemptId: "a01",
+        workspaceKind: "directory",
+        scopePaths: ["."],
+        inPlace: true,
+      });
+      const owned = manager.ensureArtifactDirectory(env);
+      const base = envelopeBaseOf(env);
+      const owner = join(base, "owner.json");
+      const record = JSON.parse(readFileSync(owner, "utf8")) as object;
+      writeFileSync(owner, JSON.stringify({ ...record, ...DEAD }));
+
+      const { orphans } = await sweepOrphanWorkspaces();
+      expect(existsSync(owned)).toBe(false);
+      expect(existsSync(join(base, "home"))).toBe(true);
+      expect(await orphans[0]!(AbortSignal.abort())).toMatch(/^left the rest of .*task-live\/a01/);
+
+      rmSync(root, { recursive: true, force: true });
+      expect((await sweepAndRemove()).join("\n")).toMatch(/^disposed .*task-live\/a01/m);
+      expect(existsSync(base)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      for (const path of [root, config]) rmSync(path, { recursive: true, force: true });
     }
   });
 

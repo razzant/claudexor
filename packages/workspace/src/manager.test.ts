@@ -1239,7 +1239,7 @@ describe("ensureGitRepository", () => {
   });
 });
 
-describe("releaseOrphan (crash GC)", () => {
+describe("disposeOrphan (crash GC)", () => {
   it.each(["private", "legacy", "private with same-name source branch"])(
     "cleans up an orphan by ids alone: %s",
     async (kind) => {
@@ -1272,9 +1272,7 @@ describe("releaseOrphan (crash GC)", () => {
         if (collision) expect((await git(repo, ["branch", branch, "HEAD"])).code).toBe(0);
       }
       expect(await branchExists(tree, branch)).toBe(true);
-      await (
-        await new WorkspaceManager(repo).releaseOrphan(taskId, "a01")
-      )();
+      await new WorkspaceManager(repo).disposeOrphan(taskId, "a01");
       expect(existsSync(dirname(base))).toBe(false);
       expect(registrations(repo)).toEqual(sourceRegistrations);
       const branches = execFileSync(
@@ -1296,9 +1294,7 @@ describe("releaseOrphan (crash GC)", () => {
     writeFileSync(join(owned, "shot.png"), Buffer.from([0x89, 0x50]));
     const base = join(runtimeRoot, "workspaces", "task-orph-ip", "a01");
 
-    await (
-      await new WorkspaceManager(repo, { runtimeRoot }).releaseOrphan("task-orph-ip", "a01")
-    )();
+    await new WorkspaceManager(repo, { runtimeRoot }).disposeOrphan("task-orph-ip", "a01");
 
     expect(existsSync(base)).toBe(false);
     expect(existsSync(owned)).toBe(false);
@@ -1328,7 +1324,7 @@ describe("releaseOrphan (crash GC)", () => {
         : { ...owner, envelope_id: "env-other" };
     writeFileSync(ownerPath, `${JSON.stringify(replacement)}\n`);
     await expect(
-      new WorkspaceManager(repo, { runtimeRoot }).releaseOrphan("task-orph-invalid", "a01"),
+      new WorkspaceManager(repo, { runtimeRoot }).disposeOrphan("task-orph-invalid", "a01"),
     ).rejects.toThrow(message);
     expect(existsSync(base)).toBe(true);
     expect(existsSync(join(base, "artifact-created.json"))).toBe(true);

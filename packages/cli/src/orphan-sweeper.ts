@@ -6,11 +6,11 @@
  * (running jobs were flipped to interrupted, queued jobs have not materialized
  * task ids); one of another process is recognized by its live owner.
  *
- * The verdicts, the end of an orphan's custody and what it left in the project belong
- * there. Its own files do not: they are deleted after admission, one envelope at a
- * time, because nothing adopts an envelope without retained custody and deleting the
- * trees of twenty interrupted runs takes minutes. A deletion cut off half way is
- * finished by the next start.
+ * The verdicts belong there, and so does what an orphan left in the project. Its own
+ * files do not: deleting the trees of twenty interrupted runs takes minutes, and
+ * nothing adopts an envelope without retained custody. The orphan is marked released,
+ * which no later start judges again, and its files are deleted after admission, one
+ * envelope at a time; what a stop leaves of them the next start deletes.
  *
  * It walks Claudexor's own runtime namespaces and the one-shot store, never the
  * projects: startup waits for it, and a used install remembers thousands of
@@ -45,10 +45,12 @@ import {
   WorkspaceManager,
   absentPath,
   envelopePreparationVerdict,
+  isReleasedEnvelope,
   processStartTime,
   readEnvelopeCustody,
   readEnvelopeRecoveryRecord,
   recoverOrphanCustody,
+  removeReleasedEnvelope,
   type PreparationQuietRead,
 } from "@claudexor/workspace";
 import {
@@ -209,6 +211,14 @@ async function sweepEnvelope(
   const base = join(runtimeRoot, "workspaces", taskId, attemptId);
   if (presentButNotPlainDirectory(base))
     return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`;
+  const removal = (under: string): OrphanRemoval => {
+    const envelope = `orphan envelope ${taskId}/${attemptId} under ${under}`;
+    return async (signal) =>
+      (await removeReleasedEnvelope(base, signal))
+        ? `disposed ${envelope}`
+        : `left the rest of ${envelope} to the next start`;
+  };
+  if (isReleasedEnvelope(base)) return removal(runtimeRoot);
   const recovery = readEnvelopeRecoveryRecord(base);
   const execRoot = recovery?.executionRoot ?? null;
   const kept = (reason: string): string =>
@@ -249,14 +259,14 @@ async function sweepEnvelope(
     existsSync(join(base, "private-clone-v1"));
   if (!selfContained && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot))
     return kept("execution root is not there");
-  const removeBase = await new WorkspaceManager(execRoot, { runtimeRoot }).releaseOrphan(
-    taskId,
-    attemptId,
-  );
-  return async (signal) =>
-    (await removeBase(signal))
-      ? `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`
-      : `left orphan envelope ${taskId}/${attemptId} under ${execRoot}: the next start removes the rest`;
+  const manager = new WorkspaceManager(execRoot, { runtimeRoot });
+  if (selfContained || recovery?.workspaceMode === "in_place") {
+    manager.releaseOrphan(taskId, attemptId);
+    return removal(execRoot);
+  }
+  // An engine without private clones registered a worktree and a branch in the project.
+  await manager.disposeOrphan(taskId, attemptId);
+  return `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`;
 }
 
 /** How long an envelope may be KEPT on live-pid evidence alone when
