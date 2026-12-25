@@ -11,6 +11,10 @@ export interface RemoveTreeOptions {
   /** A root entry a crash recovery reads to recognize the tree (an envelope's
    * `owner.json`): removed after every other entry, just before the root. */
   lastEntry?: string;
+  /** Ends the walk before its next entry: the call rejects with the signal's
+   * reason and leaves the rest for whoever finishes the removal later. The
+   * root's own entries are not split: once every subtree is gone they all go. */
+  signal?: AbortSignal;
 }
 
 /** The path no longer names an entry (ENOTDIR: a parent was replaced meanwhile). */
@@ -55,6 +59,7 @@ export async function removeTree(root: string, options: RemoveTreeOptions = {}):
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
+      options.signal?.throwIfAborted();
       const path = join(dir, entry.name);
       await empty(path);
       await remove(path);
@@ -63,8 +68,10 @@ export async function removeTree(root: string, options: RemoveTreeOptions = {}):
     for (const entry of [
       ...own.filter((e) => e.name !== last),
       ...own.filter((e) => e.name === last),
-    ])
+    ]) {
+      if (dir !== root) options.signal?.throwIfAborted();
       await remove(join(dir, entry.name));
+    }
   };
   let directory: boolean;
   try {

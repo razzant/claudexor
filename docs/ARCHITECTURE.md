@@ -11545,7 +11545,7 @@ code touching one of these areas must honor it or change it explicitly here.
 - Startup crash GC finds orphaned envelopes in Claudexor's own runtime namespaces
   (`projects/*/workspaces` and the one-shot store), also where the command history
   no longer names the project or never did (an in-process run). Admission waits for
-  it, so it does not visit the projects a command history remembers and searches
+  its verdicts, so it does not visit the projects a command history remembers and searches
   them for no refs: an attempt uses a private clone, which leaves no branch in the
   user's repository. An envelope is disposed
   against the execution root its owner record names; for an in-place run that
@@ -11555,7 +11555,15 @@ code touching one of these areas must honor it or change it explicitly here.
   clone, a directory copy nor a one-shot run's; its custody is repaired either way.
   Also kept until a later start: one whose custody record cannot be read, and an
   interrupted run's tree that Git cannot compare, for example while the project's
-  disk is away. None stops the sweep of the others. For a caller-owned
+  disk is away. None stops the sweep of the others. Admission waits for these
+  verdicts, for the custody repairs and for what an orphan left in the project
+  (an in-place run's marked artifact folder, an old engine's worktree and branch),
+  not for the orphan's own files: they are deleted after normal admission, one
+  envelope at a time, because nothing adopts an envelope without retained custody.
+  Every disposal ends the custody record before it removes the first file, so what a
+  crash or a stop leaves of a deletion is an orphan at the next start, never an
+  interrupted run whose edits deleted files. A stop ends the deletions between two
+  entries. For a caller-owned
   `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
   envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the

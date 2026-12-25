@@ -28,6 +28,7 @@ import {
   retainedSourcesOfRun,
 } from "@claudexor/workspace";
 import { sweepOrphanWorkspaces } from "./orphan-sweeper.js";
+import { sweepAndRemove } from "./test-support/sweep-and-remove.js";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -86,7 +87,7 @@ describe("crash GC honors continuation custody", () => {
     retainForContinuation(env, { runId: "run-task-kept", runDir }, "pool_exhausted");
     ownerDied(envelopeBaseOf(env));
 
-    const actions = await sweepOrphanWorkspaces();
+    const actions = await sweepAndRemove();
 
     expect(actions.some((a) => a.startsWith("kept retained envelope task-kept/a01"))).toBe(true);
     expect(actions.find((a) => a.includes("task-kept/a01"))).toMatch(/ for continueFrom$/);
@@ -113,7 +114,7 @@ describe("crash GC honors continuation custody", () => {
     // An older engine's record names no root: custody is repaired all the same.
     ownerDied(envelopeBaseOf(env), { execution_root: undefined });
 
-    const actions = await sweepOrphanWorkspaces();
+    const actions = await sweepAndRemove();
 
     const line = actions.find((a) => a.includes("task-inspect/a01"));
     expect(line).toMatch(/^kept retained envelope task-inspect\/a01 under .* for inspection$/);
@@ -178,7 +179,7 @@ describe("crash GC honors continuation custody", () => {
     ownerDied(envelopeBaseOf(accepted));
     ownerDied(envelopeBaseOf(incidental));
 
-    const actions = await sweepOrphanWorkspaces();
+    const actions = await sweepAndRemove();
 
     expect(actions.some((a) => a.startsWith("retained interrupted envelope task-raw/a01"))).toBe(
       true,
@@ -213,7 +214,7 @@ describe("crash GC honors continuation custody", () => {
     ownerDied(envelopeBaseOf(edited));
     ownerDied(envelopeBaseOf(untouched));
 
-    const actions = await sweepOrphanWorkspaces();
+    const actions = await sweepAndRemove();
 
     expect(actions.some((a) => a.startsWith("retained interrupted envelope task-crash/a01"))).toBe(
       true,
@@ -227,6 +228,34 @@ describe("crash GC honors continuation custody", () => {
     expect(existsSync(envelopeBaseOf(untouched))).toBe(false);
   });
 
+  it("finishes a removal that was cut off half way, and never keeps the rest as somebody's edits", async () => {
+    const repo = initRepo();
+    const runDir = temp("run");
+    const untouched = await new WorkspaceManager(repo).create({
+      taskId: "task-cut",
+      attemptId: "a01",
+      baseRef: "HEAD",
+      custody: { runId: "run-task-cut", runDir },
+    });
+    const base = envelopeBaseOf(untouched);
+    ownerDied(base);
+    const { orphans } = await sweepOrphanWorkspaces();
+    expect(orphans).toHaveLength(1);
+    // What a stop in the middle leaves: part of the tree gone, the markers still there.
+    rmSync(join(untouched.worktree_path, "a.txt"));
+    expect(await orphans[0]!(AbortSignal.abort())).toMatch(/^left orphan envelope task-cut\/a01 /);
+    expect(existsSync(join(base, "owner.json"))).toBe(true);
+    expect(existsSync(join(untouched.worktree_path, ".git"))).toBe(true);
+
+    const actions = await sweepAndRemove();
+
+    expect(actions.filter((a) => a.includes("task-cut"))).toEqual([
+      `disposed orphan envelope task-cut/a01 under ${repo}`,
+    ]);
+    expect(existsSync(base)).toBe(false);
+    expect(retainedEnvelopeOfRun(runDir, "run-task-cut")).toBeNull();
+  });
+
   it("keeps the edits of an interrupted run while the project's disk is away, and retains them once it is back", async () => {
     const repo = initRepo();
     const runDir = temp("run");
@@ -235,13 +264,13 @@ describe("crash GC honors continuation custody", () => {
     const away = `${repo}-away`;
     renameSync(repo, away);
     try {
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(actions.join("\n")).toMatch(/kept envelope task-away\/a01 .*: Git cannot compare/);
       expect(existsSync(env.worktree_path)).toBe(true);
     } finally {
       renameSync(away, repo);
     }
-    const actions = await sweepOrphanWorkspaces();
+    const actions = await sweepAndRemove();
     expect(actions.some((a) => a.startsWith("retained interrupted envelope task-away/a01"))).toBe(
       true,
     );
@@ -258,7 +287,7 @@ describe("crash GC honors continuation custody", () => {
       const env = await editedEnvelope(repo, runDir, "task-shut");
       ownerDied(envelopeBaseOf(env));
       chmodSync(runs, 0o000);
-      const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(runs, 0o700));
+      const actions = await sweepAndRemove().finally(() => chmodSync(runs, 0o700));
       expect(actions.join("\n")).toMatch(/kept envelope task-shut\/a01 .*: EACCES/);
       expect(readFileSync(join(env.worktree_path, "a.txt"), "utf8")).toBe("edited\n");
     },

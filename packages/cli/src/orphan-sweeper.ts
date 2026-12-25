@@ -6,6 +6,12 @@
  * (running jobs were flipped to interrupted, queued jobs have not materialized
  * task ids); one of another process is recognized by its live owner.
  *
+ * The verdicts, the end of an orphan's custody and what it left in the project belong
+ * there. Its own files do not: they are deleted after admission, one envelope at a
+ * time, because nothing adopts an envelope without retained custody and deleting the
+ * trees of twenty interrupted runs takes minutes. A deletion cut off half way is
+ * finished by the next start.
+ *
  * It walks Claudexor's own runtime namespaces and the one-shot store, never the
  * projects: startup waits for it, and a used install remembers thousands of
  * projects with nothing left in them. It looks for no refs there either: an attempt
@@ -57,23 +63,34 @@ const RO_HOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /** Concurrent reads while looking for namespaces that hold envelopes. */
 const NAMESPACE_READS = 32;
 
+/** Deletes the files of one released orphan; the answer says whether they are gone. */
+export type OrphanRemoval = (signal: AbortSignal) => Promise<string>;
+
+export interface OrphanSweep {
+  /** What was kept, retained or refused, and why. */
+  actions: string[];
+  /** The released orphans, their files still on disk: admission need not wait for them. */
+  orphans: OrphanRemoval[];
+}
+
 /** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
-export async function sweepOrphanWorkspaces(quiet?: PreparationQuietRead): Promise<string[]> {
-  const actions: string[] = [];
+export async function sweepOrphanWorkspaces(quiet?: PreparationQuietRead): Promise<OrphanSweep> {
+  const sweep: OrphanSweep = { actions: [], orphans: [] };
+  const { actions } = sweep;
   for (const runtime of await occupiedNamespaces(actions)) {
     // Before anything is read through it.
     const link = namespaceLink(runtime, "workspaces");
     if (link) actions.push(`kept namespace ${runtime}: ${link}`);
-    else actions.push(...(await sweepEnvelopeNamespace(runtime, quiet)));
+    else await sweepEnvelopeNamespace(runtime, sweep, quiet);
   }
   // Explicitly ephemeral runs keep their envelopes in the one-shot namespace (#503).
   // Like retention, this never follows a linked store: it may hold another one's envelopes.
   const oneShot = oneShotRuntimeDir();
   const linked = [oneShot, join(oneShot, "workspaces")].find(presentButNotPlainDirectory);
   if (linked) actions.push(`kept namespace ${linked}: not a plain directory`);
-  else actions.push(...(await sweepEnvelopeNamespace(oneShot, quiet)));
+  else await sweepEnvelopeNamespace(oneShot, sweep, quiet);
   actions.push(...sweepReadOnlyHomes());
-  return actions;
+  return sweep;
 }
 
 /**
@@ -148,9 +165,9 @@ function presentButNotPlainDirectory(path: string): boolean {
 /** Envelopes of one engine runtime namespace. */
 async function sweepEnvelopeNamespace(
   runtimeRoot: string,
+  { actions, orphans }: OrphanSweep,
   quiet?: PreparationQuietRead,
-): Promise<string[]> {
-  const actions: string[] = [];
+): Promise<void> {
   const workspacesDir = join(runtimeRoot, "workspaces");
   for (const taskId of listed(workspacesDir, actions)) {
     const taskDir = join(workspacesDir, taskId);
@@ -160,16 +177,16 @@ async function sweepEnvelopeNamespace(
       actions.push(`kept envelope ${taskId} under ${runtimeRoot}: not a plain directory`);
       continue;
     }
-    for (const attemptId of listed(taskDir, actions))
+    for (const attemptId of listed(taskDir, actions)) {
       // One envelope that cannot be read or repaired stays, and stops no other.
-      actions.push(
-        await sweepEnvelope(runtimeRoot, taskId, attemptId, quiet).catch(
-          (error: unknown) =>
-            `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`,
-        ),
+      const verdict = await sweepEnvelope(runtimeRoot, taskId, attemptId, quiet).catch(
+        (error: unknown) =>
+          `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`,
       );
+      if (typeof verdict === "string") actions.push(verdict);
+      else orphans.push(verdict);
+    }
   }
-  return actions;
 }
 
 /** The entries of a directory; one that is there and cannot be read is named. */
@@ -182,13 +199,13 @@ function listed(dir: string, actions: string[]): string[] {
   }
 }
 
-/** Keep, repair or dispose one envelope; the answer says which and why. */
+/** Keep or repair one envelope, saying which and why, or release it as an orphan. */
 async function sweepEnvelope(
   runtimeRoot: string,
   taskId: string,
   attemptId: string,
   quiet?: PreparationQuietRead,
-): Promise<string> {
+): Promise<string | OrphanRemoval> {
   const base = join(runtimeRoot, "workspaces", taskId, attemptId);
   if (presentButNotPlainDirectory(base))
     return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`;
@@ -232,8 +249,14 @@ async function sweepEnvelope(
     existsSync(join(base, "private-clone-v1"));
   if (!selfContained && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot))
     return kept("execution root is not there");
-  await new WorkspaceManager(execRoot, { runtimeRoot }).disposeOrphan(taskId, attemptId);
-  return `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`;
+  const removeBase = await new WorkspaceManager(execRoot, { runtimeRoot }).releaseOrphan(
+    taskId,
+    attemptId,
+  );
+  return async (signal) =>
+    (await removeBase(signal))
+      ? `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`
+      : `left orphan envelope ${taskId}/${attemptId} under ${execRoot}: the next start removes the rest`;
 }
 
 /** How long an envelope may be KEPT on live-pid evidence alone when

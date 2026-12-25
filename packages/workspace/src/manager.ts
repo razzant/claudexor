@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync } from "node:fs";
-import { rmdir } from "node:fs/promises";
+import { rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import type {
@@ -21,7 +21,7 @@ import {
   physicalEnvelopeBase,
   readEnvelopeRecoveryRecord,
 } from "./envelope-recovery.js";
-import { isRetainedEnvelope } from "./envelope-custody.js";
+import { ENVELOPE_CUSTODY_FILE, isRetainedEnvelope } from "./envelope-custody.js";
 import { rawAcceptedPaths } from "./raw-patch.js";
 import { capturePlainDiff } from "./plain-diff-capture.js";
 import {
@@ -60,6 +60,10 @@ export type { CreateEnvelopeOptions } from "./prepare-envelope.js";
 /** Manages WorkspaceEnvelopes: an isolated Git checkout plus scoped HOME and per-harness
  * config dirs, and dirty-tree handling; Claudexor owns them (no native --worktree). */
 export { processStartTime } from "./envelope-recovery.js";
+
+/** Deletes a released envelope's own files, best effort: false while the base is still
+ * there, for the next startup sweep to finish. `signal` ends it between two entries. */
+export type BaseRemoval = (signal?: AbortSignal) => Promise<boolean>;
 
 export class WorkspaceManager {
   private readonly runtimeRoot: string;
@@ -310,6 +314,18 @@ export class WorkspaceManager {
     // release does nothing, and nothing is announced (#794).
     if (this.retainedEnvelopes.has(env.id) || isRetainedEnvelope(env)) return;
     onReleaseStarted?.();
+    const removeBase = await this.release(env);
+    await removeBase();
+  }
+
+  /** The first half of a disposal: ends the envelope's custody and clears what it left in
+   * the project. The answer is the second half, the deletion of its own files. */
+  private async release(env: WorkspaceEnvelope): Promise<BaseRemoval> {
+    // First of all: a deletion cut off half way would otherwise read as an
+    // interrupted run whose edits deleted the files that are gone.
+    await withPoolWriteSlot(undefined, () =>
+      rm(join(this.baseOf(env), ENVELOPE_CUSTODY_FILE), { force: true }),
+    ).catch(() => undefined);
     // Drop the created-this-run bridge fact so a long-lived manager doesn't
     // accumulate envelope ids (a disposed envelope is never diffed again).
     this.bridgeCreatedEnvelopes.delete(env.id);
@@ -335,16 +351,21 @@ export class WorkspaceManager {
         }
       }
     }
+    return (signal) => this.removeBase(env, signal);
+  }
+
+  private async removeBase(env: WorkspaceEnvelope, signal?: AbortSignal): Promise<boolean> {
     // Remove only the scoped envelope base (worktree + scoped home/env/logs/artifacts/
     // baseline, including any route-scoped API auth material), derived from task/attempt ids.
     // For git mode this equals dirname(worktree_path); for in-place it is a sibling
     // under the external runtime workspaces root, so deriving from ids prevents
     // dispose() from ever deleting the live tree. Off the main thread, owner.json last (#688).
     try {
-      await removeTree(this.baseOf(env), { lastEntry: "owner.json" });
+      await removeTree(this.baseOf(env), { lastEntry: "owner.json", signal });
     } catch {
       /* best-effort */
     }
+    if (signal?.aborted) return !existsSync(this.baseOf(env));
     // Prune the now-empty per-task parent dir (envelopeBase = <task>/<attempt>),
     // guarded to stay strictly inside the workspaces dir. The kernel removes it
     // only while it is empty, so a sibling another `create` makes meanwhile
@@ -352,24 +373,26 @@ export class WorkspaceManager {
     const taskDir = join(this.workspacesDir(), env.task_id);
     if (taskDir.startsWith(this.workspacesDir() + sep))
       await withPoolWriteSlot(undefined, () => rmdir(taskDir)).catch(() => undefined);
-    if (!inPlace && env.workspace_kind !== "directory") {
+    if (env.worktree_path !== env.repo_root && env.workspace_kind !== "directory") {
       try {
         await worktreePrune(this.repoRoot);
       } catch {
         /* best-effort */
       }
     }
+    return !existsSync(this.baseOf(env));
   }
 
   /**
-   * Dispose an ORPHANED envelope by ids alone (crash GC): a daemon
+   * Release an ORPHANED envelope by ids alone (crash GC); the answer deletes its files,
+   * which may wait until after admission. A daemon
    * crash leaves envelopes with no live job. Reconstructs the disposal
    * surface from the envelope owner record when exact in-place identity is
    * needed, while legacy isolated envelopes retain the deterministic-path
    * fallback. Marker-bearing in-place state without valid recovery identity
    * is preserved for manual recovery rather than partially disposed.
    */
-  async disposeOrphan(taskId: string, attemptId: string): Promise<void> {
+  async releaseOrphan(taskId: string, attemptId: string): Promise<BaseRemoval> {
     const base = this.envelopeBase(taskId, attemptId);
     const recovery = readEnvelopeRecoveryRecord(base);
     const artifactMarkerExists = existsSync(join(base, "artifact-created.json"));
@@ -406,6 +429,8 @@ export class WorkspaceManager {
         `refusing to dispose orphan ${taskId}/${attemptId}: artifact ownership does not match recovery identity`,
       );
     }
-    await this.dispose(envelope);
+    if (isRetainedEnvelope(envelope))
+      throw new WorkspaceError(`refusing to release ${taskId}/${attemptId}: it is retained`);
+    return this.release(envelope);
   }
 }

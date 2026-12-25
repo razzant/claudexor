@@ -154,10 +154,12 @@ async function expectRecoveryHoldsThenDiscardReleases(
 ) {
   const tree = source.envelope.worktree_path;
   // A fresh manager's crash recovery keeps it; automatic retention holds the run.
-  await new WorkspaceManager(root).disposeOrphan(
-    source.envelope.task_id,
-    source.envelope.attempt_id,
-  );
+  await (
+    await new WorkspaceManager(root).releaseOrphan(
+      source.envelope.task_id,
+      source.envelope.attempt_id,
+    )
+  )();
   expect(readFileSync(join(tree, "authored.txt"), "utf8")).toBe("authored by the executor\n");
   const errors: unknown[] = [];
   expect(holdsRetainedSources(result.runDir, result.runId, (e) => errors.push(e))).toBe(true);

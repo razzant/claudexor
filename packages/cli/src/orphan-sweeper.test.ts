@@ -25,6 +25,7 @@ import {
 } from "@claudexor/workspace";
 import { oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
 import { storeSegments, sweepOrphanWorkspaces } from "./orphan-sweeper.js";
+import { sweepAndRemove } from "./test-support/sweep-and-remove.js";
 
 function initRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "claudexor-sweep-"));
@@ -79,7 +80,7 @@ describe("crash-GC live-owner guard", () => {
       // Without a record nothing names the tree to dispose against: kept and disclosed.
       const legacy = envelope(root, "task-legacy", "a01");
 
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
 
       expect(existsSync(live)).toBe(true);
       expect(existsSync(dead)).toBe(false);
@@ -89,6 +90,24 @@ describe("crash-GC live-owner guard", () => {
         actions.some((a) => a.includes("kept envelope task-live/a01") && a.includes("live owner")),
       ).toBe(true);
       expect(actions.some((a) => a.includes("disposed orphan envelope task-dead/a01"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("judges an orphan without removing it: its removal is the caller's, for after admission", async () => {
+    const root = initRepo();
+    try {
+      const dead = envelope(root, "task-dead", "a01", DEAD);
+      const { actions, orphans } = await sweepOrphanWorkspaces();
+
+      expect(existsSync(join(dead, "owner.json"))).toBe(true);
+      expect(actions.some((a) => a.includes("task-dead"))).toBe(false);
+      const removed = await Promise.all(orphans.map((r) => r(new AbortController().signal)));
+      expect(removed.filter((a) => a.includes("task-dead"))).toEqual([
+        `disposed orphan envelope task-dead/a01 under ${root}`,
+      ]);
+      expect(existsSync(dead)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -144,7 +163,7 @@ describe("crash-GC live-owner guard", () => {
         utimesSync(path, old, old);
       }
       // tree/work.txt keeps its fresh mtime (just created).
-      await sweepOrphanWorkspaces();
+      await sweepAndRemove();
       expect(existsSync(fresh)).toBe(true);
       expect(existsSync(foreign)).toBe(true);
       expect(existsSync(stale)).toBe(false);
@@ -161,7 +180,7 @@ describe("crash-GC live-owner guard", () => {
     const stateDir = mkdtempSync(join(tmpdir(), "claudexor-sweep-state-"));
     vi.stubEnv("CLAUDEXOR_CONFIG_DIR", stateDir);
     try {
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       // The shared tmpdir ro-home sweep is environment-owned.
       expect(actions.filter((action) => !action.includes("stale tmp dir"))).toEqual([]);
       expect(readdirSync(stateDir)).toEqual([]);
@@ -197,7 +216,7 @@ describe("crash-GC live-owner guard", () => {
           started: "Thu Jan  1 00:00:00 1970",
         })}\n`,
       );
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
 
       expect(actions.some((action) => action.includes("task-inplace-orphan/a01"))).toBe(true);
       expect(existsSync(base)).toBe(false);
@@ -249,7 +268,7 @@ describe("crash-GC of the one-shot namespace (#503)", () => {
       if (level === "workspaces") mkdirSync(store);
       const linked = level === "store" ? store : join(store, "workspaces");
       symlinkSync(level === "store" ? moved : join(moved, "workspaces"), linked);
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(lstatSync(linked).isSymbolicLink()).toBe(true);
       expect(existsSync(base)).toBe(true);
       expect(actions).toContain(`kept namespace ${linked}: not a plain directory`);
@@ -261,7 +280,7 @@ describe("crash-GC of the one-shot namespace (#503)", () => {
     inConfig(async (_config, tree) => {
       const base = oneShotEnvelope(oneShotRuntimeDir(), tree);
       rmSync(tree, { recursive: true, force: true });
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(existsSync(base)).toBe(false);
       expect(actions).toContain(`disposed orphan envelope task-one/a01 under ${tree}`);
     }));
@@ -313,7 +332,7 @@ describe("crash-GC stays inside the namespace it sweeps (#503)", () => {
         const link = join(workspaces, "task-linked");
         symlinkSync(join(other, "workspaces", "task-linked"), link);
 
-        const actions = await sweepOrphanWorkspaces();
+        const actions = await sweepAndRemove();
 
         expect(readFileSync(join(target, "home", "kept.txt"), "utf8")).toContain("another store");
         expect(existsSync(join(target, "owner.json"))).toBe(true);
@@ -357,7 +376,7 @@ describe("crash-GC stays inside the namespace it sweeps (#503)", () => {
       const link = join(task, "a01");
       symlinkSync(base, link);
 
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
 
       expect(readEnvelopeCustody(base)).toEqual(custody);
       expect(existsSync(auth)).toBe(true);
@@ -431,7 +450,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
           plain,
         );
 
-        const actions = await sweepOrphanWorkspaces();
+        const actions = await sweepAndRemove();
 
         expect(readFileSync(join(target, "home", "kept.txt"), "utf8")).toContain("another store");
         expect(actions.join("\n")).toContain(`kept namespace ${namespace}: ${LINK_REFUSED}`);
@@ -445,7 +464,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
     inStores(async ({ other, tree }) => {
       const target = orphanAt(join(other, "workspaces"), "task-linked", tree);
       linkTo["its workspaces directory"]!(projectRuntimeDir(tree), other);
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(existsSync(target)).toBe(true);
       expect(actions.join("\n")).toContain(LINK_REFUSED);
     }));
@@ -454,7 +473,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
     inStores(async ({ other, tree }) => {
       const namespace = projectRuntimeDir(tree);
       linkTo[kind]!(namespace, join(other, "unmounted"));
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(actions.join("\n")).toContain(`kept namespace ${namespace}: ${LINK_REFUSED}`);
     }),
   );
@@ -465,7 +484,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       const target = orphanAt(join(other, "projects", digest, "workspaces"), "task-linked", tree);
       symlinkSync(join(other, "projects"), join(config, "projects"));
       const oneShot = orphanAt(join(oneShotRuntimeDir(), "workspaces"), "task-one", tree);
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(existsSync(target)).toBe(true);
       expect(actions).toContain(
         `kept namespace ${join(config, "projects")}: not a plain directory`,
@@ -481,7 +500,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
         execFileSync("git", ["-C", tree, "branch", branch]);
       const before = attemptBranches(tree);
       const orphan = orphanAt(join(projectRuntimeDir(tree), "workspaces"), "task-other", tree);
-      await sweepOrphanWorkspaces();
+      await sweepAndRemove();
       expect(existsSync(orphan)).toBe(false);
       expect(attemptBranches(tree)).toBe(before);
     }));
@@ -498,7 +517,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
         symlinkSync(join(other, linked), link);
         const worktree = join(projectRuntimeDir(tree), "threads", "th-linked", "tree");
         const held = orphanAt(join(projectRuntimeDir(worktree), "workspaces"), "task-l", worktree);
-        const actions = await sweepOrphanWorkspaces();
+        const actions = await sweepAndRemove();
         expect(existsSync(held)).toBe(true);
         expect(actions.join("\n")).toContain(LINK_REFUSED);
       }),
@@ -510,7 +529,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
       mkdirSync(dirname(worktree), { recursive: true });
       renameSync(initRepo(), worktree);
       const orphan = orphanAt(join(projectRuntimeDir(worktree), "workspaces"), "task-t", worktree);
-      await sweepOrphanWorkspaces();
+      await sweepAndRemove();
       expect(existsSync(orphan)).toBe(false);
     }));
 
@@ -534,7 +553,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
         JSON.stringify({ ...owner, pid: 999_999_990, started: "Thu Jan  1 00:00:00 1970" }),
       );
 
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
 
       expect(actions).toContain(`disposed orphan envelope task-relocated/a01 under ${tree}`);
       expect(existsSync(base)).toBe(false);
@@ -560,7 +579,7 @@ describe("crash-GC follows no link below the config root (#503)", () => {
           execution_root: plain,
         }) + "\n",
       );
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(existsSync(logical)).toBe(false);
       expect(actions).toContain(`disposed orphan envelope task-exec/a01 under ${plain}`);
       expect(existsSync(owned)).toBe(false);
@@ -576,7 +595,7 @@ describe("crash-GC reach (#503)", () => {
     vi.stubEnv("CLAUDEXOR_CONFIG_DIR", config);
     try {
       const reached = envelope(root, "task-reached", "a01", DEAD);
-      await sweepOrphanWorkspaces();
+      await sweepAndRemove();
       expect(existsSync(reached)).toBe(false);
       // The limitation: such an orphan stays until its root is back or an operator acts.
       const stranded = envelope(root, "task-stranded", "a01", DEAD);
@@ -584,7 +603,7 @@ describe("crash-GC reach (#503)", () => {
       const clone = envelope(root, "task-clone", "a01", DEAD);
       writeFileSync(join(clone, "private-clone-v1"), "private Git authority\n");
       rmSync(root, { recursive: true, force: true });
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(existsSync(stranded)).toBe(true);
       expect(existsSync(clone)).toBe(false);
       expect(actions).toContain(
@@ -629,7 +648,7 @@ describe("crash-GC reach (#503)", () => {
       const recorded = markers.map((path) => readFileSync(path, "utf8"));
 
       renameSync(root, away);
-      const whileAway = await sweepOrphanWorkspaces();
+      const whileAway = await sweepAndRemove();
       expect(markers.map((path) => existsSync(path))).toEqual([true, true]);
       expect(markers.map((path) => readFileSync(path, "utf8"))).toEqual(recorded);
       expect(whileAway).toContain(
@@ -639,7 +658,7 @@ describe("crash-GC reach (#503)", () => {
       expect(existsSync(copy)).toBe(false);
 
       renameSync(away, root);
-      const back = await sweepOrphanWorkspaces();
+      const back = await sweepAndRemove();
       expect(back).toContain(`disposed orphan envelope task-live/a01 under ${root}`);
       expect(existsSync(base)).toBe(false);
       expect(existsSync(owned)).toBe(false);
@@ -670,7 +689,7 @@ describe("crash-GC of what it cannot read", () => {
       const torn = envelope(root, "task-a-torn", "a01", DEAD);
       writeFileSync(join(torn, "continuation-custody.json"), '{"state": "retai');
       const plain = envelope(root, "task-b-plain", "a01", DEAD);
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       // It may name the only copy of a run's work.
       expect(existsSync(join(torn, "tree", "work.txt"))).toBe(true);
       expect(actions.join("\n")).toMatch(
@@ -687,7 +706,7 @@ describe("crash-GC of what it cannot read", () => {
         const task = dirname(held);
         for (const dir of [projectRuntimeDir(root), dirname(task), task]) {
           chmodSync(dir, 0o000);
-          const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(dir, 0o700));
+          const actions = await sweepAndRemove().finally(() => chmodSync(dir, 0o700));
           const line = actions.find((action) => action.includes("EACCES"));
           expect(line).toContain(dir);
           expect(existsSync(held)).toBe(true);
@@ -735,7 +754,7 @@ describe("crash-GC reach into caller-owned execution roots", () => {
           execution_root: copy,
         }) + "\n",
       );
-      const actions = await sweepOrphanWorkspaces();
+      const actions = await sweepAndRemove();
       expect(existsSync(base)).toBe(false);
       expect(actions.some((a) => a.includes("disposed orphan envelope task-del/a01"))).toBe(true);
       expect(

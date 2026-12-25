@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -77,6 +78,10 @@ if (isMainThread && step) {
         if (pass && url.endsWith("/retention-service.js")) {
           const read = "const maintenanceThreads = await deps.threads.retentionThreads(signal);";
           return edit(loaded, read, "await globalThis.cxHold('retention');\n" + read);
+        }
+        if (process.env.CX_HOLD_REMOVAL && url.endsWith("/remove-tree.js")) {
+          const entry = "const remove = async (path) => {";
+          return edit(loaded, entry, entry + "\nif (path.includes(process.env.CX_HOLD_REMOVAL)) await globalThis.cxHold('removal');");
         }
         if (url.endsWith("/run-start-preparation.js")) {
           const next = "await services.validateResources?.(request.attachments ?? []);";
@@ -254,8 +259,13 @@ async function foreignRuntime(): Promise<number> {
   return (server.address() as { port: number }).port;
 }
 
-/** A real built daemon in a private root, no credentials, with one step held. */
-function startDaemon(hold: Record<string, string>, extra: Record<string, string> = {}) {
+/** A real built daemon in a private root, no credentials, with one step held.
+ * `seed` writes what an earlier life left into its config root. */
+function startDaemon(
+  hold: Record<string, string>,
+  extra: Record<string, string> = {},
+  seed: (config: string) => void = () => {},
+) {
   expect(existsSync(daemonEntry), "build the daemon before this process qualification").toBe(true);
   // Keep the real daemon socket below macOS's path limit in a long private TMPDIR.
   const root = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), "ds-")));
@@ -273,6 +283,7 @@ function startDaemon(hold: Record<string, string>, extra: Record<string, string>
     }),
     { mode: 0o600 },
   );
+  seed(config);
   const preload = join(root, "hold-step.mjs");
   writeFileSync(preload, HOLD_STEP);
   const socket = join(daemonDir, "claudexord.sock");
@@ -396,11 +407,14 @@ const askRequest = (prompt: string) => ({ mode: "ask", prompt });
 /** A real built daemon at normal admission, with the listed holds available. */
 async function normalDaemon(
   pass: "held" | "none",
+  extra?: Record<string, string>,
+  seed?: (config: string) => void,
 ): Promise<RetentionDaemon & { rpc: DaemonClient }> {
-  const daemon = startDaemon({
-    CX_HOLD_STEP: "retention-pass",
-    CX_HOLD_PASS: pass === "held" ? "1" : "0",
-  });
+  const daemon = startDaemon(
+    { CX_HOLD_STEP: "retention-pass", CX_HOLD_PASS: pass === "held" ? "1" : "0" },
+    extra,
+    seed,
+  );
   for (let tries = 0; ; tries += 1) {
     const mode = await Promise.resolve()
       .then(() => new DaemonClient(daemon.socket, daemon.token()).health())
@@ -503,6 +517,49 @@ function runStop(daemon: RetentionDaemon, target: { version: string; buildSha: s
     },
   };
 }
+
+describe.skipIf(process.platform === "win32" || !sqlite)(
+  "the envelopes an interrupted life left",
+  () => {
+    it("are removed after new work is admitted, and a stop leaves the rest to the next start", async () => {
+      let base = "";
+      const daemon = await normalDaemon("none", { CX_HOLD_REMOVAL: "task-orphan" }, (config) => {
+        base = join(config, "projects", "a".repeat(64), "workspaces", "task-orphan", "a01");
+        mkdirSync(join(base, "tree"), { recursive: true });
+        for (const name of ["one.txt", "two.txt"]) writeFileSync(join(base, "tree", name), name);
+        writeFileSync(
+          join(base, "owner.json"),
+          JSON.stringify({
+            pid: 999_999_990,
+            started: "Thu Jan  1 00:00:00 1970",
+            created_at: new Date().toISOString(),
+            envelope_id: "env-task-orphan",
+            workspace_mode: "isolated",
+            workspace_kind: "directory",
+            execution_root: config,
+          }),
+        );
+      });
+      // Admission is normal while the removal has not taken its first file.
+      await daemon.held("removal-held");
+      expect(readdirSync(join(base, "tree"))).toHaveLength(2);
+      const job = await daemon.rpc.enqueue(askRequest("while removing"), { idempotencyKey: "w" });
+      await settled(daemon.rpc, job.id);
+
+      daemon.child.kill("SIGTERM");
+      for (let tries = 0; existsSync(daemon.socket); tries += 1) {
+        if (tries > 400) throw new Error(`stop never closed the socket: ${daemon.log()}`);
+        await pause(25);
+      }
+      daemon.release("removal");
+      expect(await daemon.exit(), daemon.log()).toEqual({ code: 0, signal: null });
+      expect(daemon.log()).toContain("1 orphan envelopes to remove once new work is admitted");
+      // The file whose removal was held went; the stop left the next one and the markers.
+      expect(readdirSync(join(base, "tree"))).toHaveLength(1);
+      expect(existsSync(join(base, "owner.json"))).toBe(true);
+    }, 120_000);
+  },
+);
 
 describe.skipIf(process.platform === "win32" || !sqlite)(
   "the production stop while a real retention pass drains (issue #603)",

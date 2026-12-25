@@ -10,7 +10,7 @@ import { startOf, until } from "../../core/src/test-support/process-fixtures.js"
 import { mintRunScopeMarker, scopeMarkerEnv } from "@claudexor/core";
 import { projectRuntimeDir } from "@claudexor/util";
 import { describe, expect, it } from "vitest";
-import { sweepOrphanWorkspaces } from "./orphan-sweeper.js";
+import { sweepAndRemove } from "./test-support/sweep-and-remove.js";
 
 describe.runIf(process.platform !== "win32")(
   "sweep of an unfinished preparation's base (#694 r10 C)",
@@ -64,7 +64,7 @@ describe.runIf(process.platform !== "win32")(
             },
             10_000,
           );
-          const actions = await sweepOrphanWorkspaces();
+          const actions = await sweepAndRemove();
           expect(existsSync(base)).toBe(true);
           const kept = actions.find((a) => a.includes("task-prep/a01"));
           expect(kept).toContain("may still run");
@@ -75,7 +75,7 @@ describe.runIf(process.platform !== "win32")(
           if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
           await closed;
         }
-        const after = await sweepOrphanWorkspaces();
+        const after = await sweepAndRemove();
         expect(existsSync(base)).toBe(false);
         expect(after).toContain(`disposed orphan envelope task-prep/a01 under ${root}`);
       } finally {
@@ -94,7 +94,7 @@ describe.runIf(process.platform !== "win32")(
           const owner = join(base, "owner.json");
           writeFileSync(owner, kind === "unparsable" ? '{"pid": 9999999, "prepar' : "{}\n");
           if (kind === "unreadable") chmodSync(owner, 0o000);
-          const actions = await sweepOrphanWorkspaces();
+          const actions = await sweepAndRemove();
           expect(existsSync(base)).toBe(true);
           expect(
             actions.some((a) => a.includes("task-owner/a01") && a.includes("cannot be read")),
@@ -110,7 +110,7 @@ describe.runIf(process.platform !== "win32")(
               execution_root: root,
             }) + "\n",
           );
-          await sweepOrphanWorkspaces();
+          await sweepAndRemove();
           expect(existsSync(base)).toBe(false);
         } finally {
           rmSync(root, { recursive: true, force: true });

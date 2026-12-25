@@ -227,7 +227,9 @@ describe("ordinary directory workspaces", () => {
     await f.manager.captureFiles(env, f.run);
     const base = join(f.runtime, "workspaces/t/a");
     expect(await readdir(base)).toContain("home");
-    await new WorkspaceManager(f.source, { runtimeRoot: f.runtime }).disposeOrphan("t", "a");
+    await (
+      await new WorkspaceManager(f.source, { runtimeRoot: f.runtime }).releaseOrphan("t", "a")
+    )();
     await expect(stat(base)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readWorkspaceFile(join(f.source, "src/a.txt"))).toMatchObject({ kind: "file" });
     expect(await readFile(join(f.source, "src/a.txt"), "utf8")).toBe("live result");
