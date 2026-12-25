@@ -531,7 +531,10 @@ what that copy omits), never an earlier turn's attachments. Every hydrated
 turn DISCLOSES it (INV-137): a typed `session.continuity` event of each attempt
 carries the stats, the turn record stamps a `continuity` field (`native_resume` |
 `packet` | `fresh`; of lanes run side by side, the one given the most), and the CLI
-prints one line (e.g. `continued with thread context · 3 turns`). Returning to a
+prints one line (e.g. `continued with thread context · 3 turns`). A packet that cannot
+be built or written does not stop the turn: the field also says `degraded`, whatever
+other lanes were given, and the CLI and the app show `earlier messages could not be
+passed to the model`. Returning to a
 lane whose session can still continue resumes it and injects ONLY the missed
 delta — never the whole conversation again.
 
@@ -642,7 +645,9 @@ projected daemon-side under that binding's effective credential route; agy
 currently exposes no machine-readable account identity.
 A native session has one holder account at a time: when an Agent or Ask run
 that already did work moves to another account, its session moves too (or the
-work continues from an evidence packet) rather than restarting. Subscription quota is tracked
+work continues from an evidence packet) rather than restarting. Before any work,
+the next account starts a new session, which in a thread is first told the whole
+conversation. Subscription quota is tracked
 per account through each harness's declared vendor source: vendor usage
 endpoints where available and Antigravity's own `/quota` command (proactive
 window/per-model percentages in the app's quota footer, one chip per account).

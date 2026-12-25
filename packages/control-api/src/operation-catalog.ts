@@ -21,6 +21,7 @@ import {
   CAPTURE_PROVENANCE_HEADER,
   RUN_APPLICABILITY_REPO_ROOT,
   RUN_DEADLINE_FACTS_HEADER,
+  CONTINUITY_DEGRADED_HEADER,
 } from "./operation-parameters.js";
 import { REMOTE_OPERATION_DRAFTS } from "./remote-operation-descriptors.js";
 import { MODEL_OPERATION_DRAFTS } from "./model-routes.js";
@@ -318,7 +319,7 @@ const operations: ControlOperationDescriptor[] = [
     idempotency: "key_required",
   }),
   j("GET", "/v2/threads/:id", "read_only", null, "ControlThreadDetail", {
-    parameters: [RUN_DEADLINE_FACTS_HEADER],
+    parameters: [RUN_DEADLINE_FACTS_HEADER, CONTINUITY_DEGRADED_HEADER],
   }),
   j("PATCH", "/v2/threads/:id", "mutating", "ControlThreadUpdateRequest", "ControlThread", {
     idempotency: "natural",

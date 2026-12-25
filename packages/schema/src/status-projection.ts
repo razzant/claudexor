@@ -193,7 +193,8 @@ function outcomeHeadline(
  * disclose (a fresh first turn, or a plain in-lane native resume that carried
  * no packet); a lane switch or a hydrated gap always yields a visible line —
  * including a native resume on ANOTHER lane, which means the session was
- * MOVED to that account mid-run and continued natively there.
+ * MOVED to that account mid-run and continued natively there. A `degraded`
+ * delivery says so whatever its kind.
  */
 /** The lane a disclosure payload switched away from (`lane_switched_from`), typed from an event payload. */
 export function laneSwitchedFromPayload(
@@ -212,19 +213,19 @@ export function continuityLabel(disclosure: {
   packetTurns?: number;
   summarized?: boolean;
   laneSwitchedFrom?: { harness: string; profileId?: string | null } | null;
+  degraded?: boolean;
 }): string | null {
-  if (disclosure.kind === "native_resume" && disclosure.laneSwitchedFrom) {
-    const from = disclosure.laneSwitchedFrom;
+  const from = disclosure.laneSwitchedFrom;
+  const switched = from ? ` · switched from ${from.harness}` : "";
+  if (disclosure.degraded) return `earlier messages could not be passed to the model${switched}`;
+  if (disclosure.kind === "native_resume" && from)
     return `continued natively on another account · session moved from ${from.profileId ?? from.harness}`;
-  }
   if (disclosure.kind !== "packet") return null;
   const turns = disclosure.packetTurns ?? 0;
   const noun = turns === 1 ? "turn" : "turns";
   let line = `continued with thread context · ${turns} ${noun}`;
   if (disclosure.summarized) line += " (older turns condensed)";
-  if (disclosure.laneSwitchedFrom)
-    line += ` · switched from ${disclosure.laneSwitchedFrom.harness}`;
-  return line;
+  return line + switched;
 }
 
 /**

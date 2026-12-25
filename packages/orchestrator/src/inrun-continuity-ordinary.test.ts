@@ -19,6 +19,7 @@ import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { claudeApiRetryEvents } from "../../harness-claude/src/retry-signals.js";
 import { withClaudeApiFailureParser } from "../../harness-claude/src/vendor-failure.js";
 import type { PreProgressRefusalMemory } from "./pre-progress-refusal.js";
+import { threadContextPointer } from "./prompt-framing.js";
 import {
   fileStoreContinuity,
   limit,
@@ -410,7 +411,7 @@ it.each(["watchdog before init", "truncated drain", "confirmed exit", "no prior 
 );
 
 it.each(["truncated drain", "termination unconfirmed", "confirmed exit", "retry then rotate"])(
-  "ordinary parity: structural rotation after %s sends only the original prompt to B",
+  "structural rotation after %s sends B the original prompt and the thread it has not seen",
   async (event) => {
     const o = await run({
       ...fixture(["a", "b"]),
@@ -436,12 +437,129 @@ it.each(["truncated drain", "termination unconfirmed", "confirmed exit", "retry 
       ...(event === "retry then rotate" ? [["a", SID]] : []),
       ["b", null],
     ]);
-    expect(o.spawns.at(-1)?.prompt).toBe(o.spawns[0]?.prompt);
+    // B's session is new to the thread (INV-137): the same prompt, and a pointer to the record.
+    const packet = join(o.result.runDir, "context", "THREAD.md");
+    expect(o.spawns.at(-1)?.prompt).toBe(
+      `${o.spawns[0]?.prompt}\n\n${threadContextPointer(packet)}`,
+    );
     expect(o.spawns.at(-1)?.prompt).not.toContain(PRIOR);
+    expect(readFileSync(packet, "utf8")).toContain(PRIOR);
+    const told = o.events.filter((event) => event.type === "session.continuity");
+    expect(told.map((event) => event.payload)).toMatchObject([
+      { kind: "native_resume", packet_turns: 0, lane_switched_from: null },
+      {
+        kind: "packet",
+        packet_turns: 1,
+        lane_switched_from: { harness: "claude", profileId: "a" },
+      },
+    ]);
     expect(o.receipts).toEqual([]);
     expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
   },
 );
+
+/** The prompt a packet resends before its first notice; its notices and thread records, counted. */
+const resent = ({ prompt }: { prompt: string }) => ({
+  original: prompt.split("\n\nThe previous process stopped (")[0],
+  notices: prompt.split("Continue the task from where it stopped.").length - 1,
+  records: prompt.split("Earlier conversation context for this thread").length - 1,
+});
+it.each<[Scenario["mode"], string, Partial<Scenario>]>([
+  ["agent", "a file", { input: boundInput }],
+  [
+    "ask",
+    "the prompt itself",
+    {
+      capabilities: { implementation_transport: "git_patch_envelope" },
+      // A's session holds the first turn only, so A's own record is a part of the thread.
+      input: {
+        ...boundInput,
+        threadContinuity: {
+          ...boundInput.threadContinuity,
+          priorTurns: [...priorTurns, { id: "between", prompt: "BETWEEN", runId: null }],
+        },
+      },
+    },
+  ],
+])(
+  "%s, the record in %s: a later packet on B or on C resends the thread as B was told it",
+  async (mode, _where, route) => {
+    const o = await run({
+      ...fixture(["a", "b", "c"]),
+      ...route,
+      mode,
+      maxRetries: 2,
+      script: function* (ctx) {
+        if (ctx.profile === "c") return yield* finish(ctx);
+        yield init(ctx, ctx.resume ?? `b-${ctx.tryOfProfile}`);
+        if (ctx.profile === "a") return yield* failure(ctx, {});
+        // B's first try is replayed as it was. The second dies after work, the third on its limit.
+        if (ctx.tryOfProfile === 1) yield* networkRetry(ctx);
+        else yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+        if (ctx.tryOfProfile < 3) return yield* failure(ctx, {});
+        yield* limit(ctx.emit).filter((ev) => ev.type !== "completed");
+        yield complete(ctx, 1);
+      },
+    });
+    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+    expect(dispatches(o)).toEqual([
+      ["a", SID],
+      ["b", null],
+      ["b", null],
+      ["b", null],
+      ["c", null],
+    ]);
+    expect(o.receipts.map((r) => [r["carrier"], r["cause"]])).toEqual([
+      ["packet", "transport"],
+      ["packet", "vendor_limit"],
+    ]);
+    const [left, told, replay, ...packets] = o.spawns;
+    expect(told!.prompt).not.toBe(left!.prompt);
+    expect(replay!.prompt).toBe(told!.prompt);
+    // A packet opens a new session: only the prompt it resends can give it the thread (INV-137).
+    const again = { original: told!.prompt, notices: 1, records: 1 };
+    expect(packets.map(resent)).toEqual([again, again]);
+  },
+);
+
+it("Continue: a brief taken over before any work is not wrapped in a later packet", async () => {
+  const f = fixture(["a", "b"]);
+  const first = await run({ ...f, profiles: ["a"], maxRetries: 0, script: failure });
+  expect(first.result.lifecycle).toBe("failed");
+  const next = await run({
+    ...f,
+    maxRetries: 1,
+    input: {
+      continuation: {
+        retain: false,
+        from: {
+          runId: first.result.runId,
+          runDir: first.result.runDir,
+          state: "failed",
+          preference: "auto",
+          workOrder: "Continue the previous work",
+        },
+      },
+    },
+    script: function* (ctx) {
+      if (ctx.tryOfProfile > 1) return yield* finish(ctx);
+      yield init(ctx, `${ctx.profile}-1`);
+      if (ctx.profile === "b")
+        yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield* failure(ctx, {});
+    },
+  });
+  expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+  expect(dispatches(next)).toEqual([
+    ["a", null],
+    ["b", null],
+    ["b", null],
+  ]);
+  const [brief, taken, packet] = next.spawns;
+  expect(taken!.prompt).toBe(brief!.prompt);
+  expect(resent(brief!)).toMatchObject({ notices: 1, records: 0 });
+  expect(resent(packet!)).toEqual(resent(brief!));
+});
 
 it.each([false, true])(
   "ordinary parity: Ask fallback after a truncated failure (bound=%s)",

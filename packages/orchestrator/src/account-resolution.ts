@@ -418,9 +418,9 @@ export async function resolveAccountForRun(
     const evidence = { ...poolEvidence, model, route: "vendor_native" as const };
     const dead = bound ? applicableCredentialUnusable(bound, evidence) : null;
     if (ctx.excludedProfileIds?.has(boundId)) {
-      // Excluded because its list lacks the model, or because the member a
-      // family resolved to there is spent: neither cause is claimed here.
-      boundSwitchReason = "this request already found the bound account unable to serve its model";
+      // Excluded because its list lacks the model, because the member a family resolved
+      // to there is spent, or because the vendor refused its login: no cause is claimed here.
+      boundSwitchReason = "this request already found the bound account unable to serve it";
     } else if (bound && dead) {
       boundSwitchReason = `the bound account's credential is unusable (${dead.code})`;
     } else if (bound) {

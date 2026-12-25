@@ -428,3 +428,12 @@ fixtures:
     cli_version: "2.1.165"
     recorded_at: "2026-10-04"
     sanitized: "ids, environment fingerprint"
+  # SCRIPTED, not a vendor recording (#318): the stdout of a print-mode run (the
+  # CLI then exits 1). An overloaded request is retried, and the retry ends in
+  # HTTP 401: the CLI's own error message, then a failed result. The retry notice
+  # is shaped after recorded-partial-replay (2.1.311), the message and the result
+  # after vendor-cli-too-old-2.1.288; the statuses, their order and the words are
+  # the scenario. No real refused login was captured: replace this with a
+  # recording at the next smoke that meets one.
+  signals/scripted-overload-then-401.jsonl:
+    source: synthetic

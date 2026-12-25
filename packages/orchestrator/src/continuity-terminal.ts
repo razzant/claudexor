@@ -51,6 +51,9 @@ export interface ContinuityTerminalFacts {
   poolAttempts?: PoolAttemptFailure[];
   /** Some try of the attempt started with an accepted handshake. */
   started?: boolean;
+  /** The attempt's own tries did work: an accepted answer, activity, a compaction or an edit.
+   * A predecessor's work never counts. */
+  worked?: boolean;
   moveStopped?: true;
   resumable?: RunResumable;
   /** Internal snapshot used only if gates/review/arbitration later leave work unfinished. */

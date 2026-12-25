@@ -5,6 +5,7 @@ import {
   emitTransientRetryPlan,
   recordTryThrow,
 } from "./laneStreamEvents.js";
+import { beginNativeRetry } from "./native-retry-telemetry.js";
 import type { HarnessEvent } from "@claudexor/schema";
 import { RawPatchRefusalError } from "@claudexor/workspace";
 
@@ -69,6 +70,18 @@ describe("transient retry disclosure", () => {
       telemetry,
       ev({ type: "status", transient: { kind: "network", retry_delay_ms: 70 } }),
     );
+    // A login notice the final HTTP 500 retired scheduled nothing.
+    const status = { kind: "api_retry", error_category: "authentication_failed" };
+    observeAttemptTelemetry(
+      telemetry,
+      ev({ type: "status", status, payload: { api_retry: true } }),
+    );
+    observeAttemptTelemetry(telemetry, ev({ type: "error", payload: { api_error_status: 500 } }));
+    // Nor did the process exit: the signal that asked for the retry sets its delay.
+    observeAttemptTelemetry(
+      telemetry,
+      ev({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } }),
+    );
     expect(emitTransientRetryPlan(emit, "codex", "a01", telemetry, 0, policy)).toBe(70);
     observeAttemptTelemetry(telemetry, ev({ type: "status", transient: { kind: "timeout" } }));
     expect(emitTransientRetryPlan(emit, "codex", "a01", telemetry, 1, policy)).toBe(20);
@@ -90,6 +103,20 @@ describe("transient retry disclosure", () => {
     events.length = 0;
     emitTransientExhausted(emit, "codex", "a01", telemetry, policy.maxRetries);
     expect(events[0]?.payload).toMatchObject({ category: "timeout", retries: 2, max_retries: 2 });
+  });
+
+  it("names the last try's own failure, never an earlier account's refused login", () => {
+    const telemetry = createAttemptTelemetry("auto", false);
+    const status = { kind: "api_retry", error_category: "authentication_failed" };
+    observeAttemptTelemetry(telemetry, ev({ type: "error", error: "HTTP 401", status }));
+    const { events, emit } = recorder();
+    emitTransientExhausted(emit, "claude", "a01", telemetry, policy.maxRetries);
+    beginNativeRetry(telemetry);
+    emitTransientExhausted(emit, "claude", "a01", telemetry, policy.maxRetries);
+    expect(events.map((e) => e.payload["category"])).toEqual([
+      "auth_failed",
+      "unknown_harness_error",
+    ]);
   });
 
   it("stays silent when no transient failure was ever classified", () => {

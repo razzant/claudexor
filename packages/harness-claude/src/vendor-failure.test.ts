@@ -7,15 +7,13 @@ import { createClaudeParser } from "./parse.js";
 import { withClaudeApiFailureParser, withClaudeVendorFailure } from "./vendor-failure.js";
 
 const binaryPath = "/fixture/install/claude";
-function recording(version: string): Record<string, any>[] {
-  return readFileSync(
-    new URL(`../fixtures/signals/vendor-cli-too-old-${version}.jsonl`, import.meta.url),
-    "utf8",
-  )
+function signal(name: string): Record<string, any>[] {
+  return readFileSync(new URL(`../fixtures/signals/${name}.jsonl`, import.meta.url), "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
 }
+const recording = (version: string) => signal(`vendor-cli-too-old-${version}`);
 function parseRecording(version: string) {
   const parse = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
   return recording(version).flatMap((frame) => parse(frame, "fixture") ?? []);
@@ -149,6 +147,68 @@ describe("Claude native API failure evidence", () => {
     );
   });
 
+  // #318: the terminal structural status is the evidence. Every sentence here is
+  // the same and names a 401, so no case can pass by its words.
+  const WORDS = "API Error: 401 authentication_error (fixture sentence)";
+  const typedBy = (over: Record<string, unknown>) =>
+    withClaudeApiFailureParser(createClaudeParser(), binaryPath)(
+      { ...recording("2.1.165").at(-1), result: WORDS, ...over },
+      "fixture",
+    )!
+      .filter((event) => event.status?.error_category)
+      .map((event) => [event.type, event.status?.error_category]);
+
+  it("types a final HTTP 401 on its own error as the refused login, never as a retry notice (#318)", () => {
+    expect(typedBy({ api_error_status: 401 })).toEqual([["error", "authentication_failed"]]);
+    const parse = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
+    const error = parse(
+      { ...recording("2.1.165").at(-1), api_error_status: 401, result: "fixture" },
+      "fixture",
+    )!.find((event) => event.type === "error")!;
+    EventSchema.parse(error);
+    expect(error).toMatchObject({ error: "fixture", payload: { api_error_status: 401 } });
+    expect(error.payload?.["api_retry"]).toBeUndefined();
+    expect(error.transient ?? error.rate_limit).toBeUndefined();
+  });
+
+  it.each([400, 402, 403, 404, 429, 500, 529])(
+    "a final HTTP %s is no refused login, whatever its words say (#318)",
+    (api_error_status) => expect(typedBy({ api_error_status })).toEqual([]),
+  );
+
+  it("a cause already typed more exactly is not typed again by its HTTP 401 (#318)", () => {
+    const api_error_status = 401;
+    expect(typedBy({ api_error_status, api_error_code: "verification_required" })).toEqual([
+      ["status", "verification_required"],
+    ]);
+    expect(
+      typedBy({ api_error_status, api_error_code: "oauth_not_allowed_for_organization" }),
+    ).toEqual([["status", "oauth_org_not_allowed"]]);
+    expect(
+      typedBy({
+        api_error_status,
+        result: "Your organization has disabled Claude subscription access for Claude Code",
+      }),
+    ).toEqual([["status", "oauth_org_not_allowed"]]);
+    expect(typedBy({ api_error_status, api_error_code: "claude_code_version_too_old" })).toEqual(
+      [],
+    );
+  });
+
+  it("the real adapter/run loop carries an overload, the synthetic message and the final 401 apart (#318)", async () => {
+    const events = await replayFailure(signal("scripted-overload-then-401"));
+    for (const event of events) EventSchema.parse(event);
+    expect(
+      events
+        .filter((event) => event.status?.error_category)
+        .map((event) => [event.type, event.status?.error_category, event.payload?.["api_retry"]]),
+    ).toEqual([
+      ["status", "overloaded", true],
+      ["error", "authentication_failed", undefined],
+    ]);
+    expect(events.at(-1)?.payload).toMatchObject({ exit_code: 1, harness_reported_error: true });
+  });
+
   it("masks the parser's status copy of API-failure prose and keeps event order (INV-146)", () => {
     const secret = ["sk-ant-api03", "Cl4udeStatusCopy7Lm2Xv9Rk4Tz8Nw3Bp6Hs1Jd5Gf0Yc2"].join("-");
     const frame = { ...recording("2.1.165").at(-1), result: `API Error: 401 key ${secret}` };
@@ -201,13 +261,7 @@ describe("Claude native API failure evidence", () => {
 
   it("a context-terminal API failure keeps its context owner and masks both prose copies", () => {
     const secret = ["sk-ant-api03", "Cl4udeContextTerminal7Lm2Xv9Rk4Tz8Nw3Bp6Hs1Jd5"].join("-");
-    const frames = readFileSync(
-      new URL("../fixtures/signals/terminal-prompt-too-long.jsonl", import.meta.url),
-      "utf8",
-    )
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Record<string, any>);
+    const frames = signal("terminal-prompt-too-long");
     const prose = `Prompt is too long; request authorized by ${secret}`;
     frames[1]!.message.content[0].text = prose;
     frames[2]!.result = prose;

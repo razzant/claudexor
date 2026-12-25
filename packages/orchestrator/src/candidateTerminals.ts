@@ -28,6 +28,7 @@ import {
   harnessFailureNextActions,
 } from "./harnessFailure.js";
 import { cancelReasonFromSignalToken, cancelledResult } from "./runTerminals.js";
+import { loginRefused, tryFailures } from "./transientClassify.js";
 import { gatesPassed } from "@claudexor/review";
 import { publishUnverifiedGitCandidate } from "./candidateWorkProduct.js";
 import {
@@ -171,7 +172,8 @@ export async function cancelledCandidatesResult(
  * no-working-candidate terminal does: its vendor evidence (#414) and, when its
  * try ended on a typed refusal (a pinned limit, a spent pool, a request
  * refusal), that refusal's code, reset and basis with the matching remedy
- * (#558). Without a typed refusal, arbitration's own classification stands.
+ * (#558). Without a typed refusal, arbitration's own classification stands; a
+ * login the vendor finally refused still gets its own remedy there (#318).
  */
 export function erroredWinnerFailure(
   winner: CandidateRun | undefined,
@@ -193,19 +195,23 @@ export function erroredWinnerFailure(
     };
   }
   const declared = winner.declaredFailure;
-  if (!declaredFailureSpeaks(declared))
-    return { captureFailure, vendorFailure: attemptVendorFailure([winner], winner.attemptId) };
-  const category = dominantHarnessFailureCategory(winner.telemetry.transientFailures);
+  const vendorFailure = attemptVendorFailure([winner], winner.attemptId);
+  const failures = tryFailures(winner.telemetry);
+  const nextActions = [
+    ...harnessFailureNextActions(dominantHarnessFailureCategory(failures), failures),
+    "Inspect candidate artifacts",
+    ...keptSources,
+  ];
+  if (!declaredFailureSpeaks(declared)) {
+    const refused = loginRefused(winner.telemetry) && !isBudgetTerminal(facts?.reason ?? null);
+    return { captureFailure, vendorFailure, ...(refused ? { nextActions } : {}) };
+  }
   return {
     ...declared,
     captureFailure,
     category: declared.category ?? "harness_error",
-    vendorFailure: attemptVendorFailure([winner], winner.attemptId),
-    nextActions: [
-      ...harnessFailureNextActions(category, winner.telemetry.transientFailures),
-      "Inspect candidate artifacts",
-      ...keptSources,
-    ],
+    vendorFailure,
+    nextActions,
   };
 }
 

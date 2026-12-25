@@ -822,10 +822,10 @@ export const HarnessEvent = z
       "Typed rate-limit/quota signal set by the adapter when the native CLI reports a 429/quota/overload.",
     ),
     /**
-     * Typed transient-status detail; set on `status` events. Its only kind is
-     * claude's native `api_retry` (the CLI retrying an API call), mapped through so
-     * retries land in the activity feed, never the reasoning disclosure; a typed
-     * account denial from a failed result rides it too. `error_category` is the
+     * Typed transient-status detail. Its only kind, `api_retry`, names a CLI's own
+     * retry notice, a `status` event for the activity feed, never the reasoning
+     * disclosure. The typed cause a request finally failed on rides it too, on a
+     * `status` event or on the final `error` event itself. `error_category` is the
      * vendor's own label or exact code (e.g. rate_limit, verification_required).
      */
     status: z
@@ -865,7 +865,7 @@ export const HarnessEvent = z
           ),
       })
       .optional()
-      .describe("Typed transient-status detail set by the adapter on status events."),
+      .describe("Typed transient-status detail set by the adapter on status or error events."),
     /**
      * Typed transient-failure signal. Adapters set this from native CLI/API error
      * shapes in their parse layer; the orchestrator consumes it for bounded retry

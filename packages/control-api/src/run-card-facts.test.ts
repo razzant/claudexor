@@ -311,7 +311,9 @@ describe("Vary names only the headers that change each read", () => {
     // Only the run detail carries attempt evidence, so only it varies on the
     // account-credits read header.
     expect(vary("GET", "/runs/run-1")).toBe(`${runReads}, x-claudexor-account-credits`);
-    expect(vary("GET", "/threads/thread-1")).toBe("x-claudexor-capabilities");
+    expect(vary("GET", "/threads/thread-1")).toBe(
+      "x-claudexor-capabilities, x-claudexor-continuity-degraded",
+    );
     expect(vary("POST", "/runs")).toBeUndefined();
   });
 });

@@ -332,6 +332,20 @@ describe("harness-reported terminal error (exit evidence)", () => {
   });
 });
 
+it("records the HTTP status of the login's final refusal, and none for a notice (#318)", () => {
+  const t = fresh();
+  const status = { kind: "api_retry", error_category: "authentication_failed" };
+  observeAttemptTelemetry(t, ev({ type: "status", status, payload: { api_retry: true } }));
+  observeAttemptTelemetry(
+    t,
+    ev({ type: "error", error: "HTTP 401", status, payload: { api_error_status: 401 } }),
+  );
+  expect(attemptTelemetryRecord("a01", "claude", t).transient_failures).toMatchObject([
+    { category: "auth_failed", http_status: null },
+    { category: "auth_failed", http_status: 401 },
+  ]);
+});
+
 describe("the try's voiced vendor failure (evidence, never a transient)", () => {
   const vendorFailure = { code: "ERROR", message: "stream ended", source: "agy_result" };
 

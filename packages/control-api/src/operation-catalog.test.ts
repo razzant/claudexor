@@ -44,6 +44,21 @@ describe("operation catalog wording (QA-039 / QA-049)", () => {
     ]);
   });
 
+  it("advertises continuity.degraded on both thread reads as its own opt-in", () => {
+    for (const path of ["/v2/threads/:id", "/v2/threads/:id/history"]) {
+      const parameters = op("GET", path)?.parameters ?? [];
+      expect(parameters.find((p) => p.name === "x-claudexor-continuity-degraded")).toMatchObject({
+        location: "header",
+        required: false,
+        enum: ["1"],
+        description: expect.stringContaining("`continuity.degraded`"),
+      });
+      const deadline = parameters.find((p) => p.name === "x-claudexor-capabilities");
+      expect(deadline?.description).toContain("run-deadline/1");
+      expect(deadline?.description).not.toContain("degraded");
+    }
+  });
+
   it("advertises the run-deadline/1 read and set routes", () => {
     expect(op("GET", "/v2/runs/:id/deadline")).toMatchObject({
       mutability: "read_only",

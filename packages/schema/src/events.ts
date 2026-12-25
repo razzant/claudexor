@@ -131,7 +131,8 @@ export const RunEventType = z
     "route.pool.degraded",
     /** A thread turn was continued across the conversation (INV-137); payload
      * carries the ContinuityDisclosure stats (kind, packet_turns, summarized,
-     * lane_switched_from). Replaces the old static session.rebound phrase. */
+     * lane_switched_from, degraded), and the raw `reason` where the delivery failed.
+     * Replaces the old static session.rebound phrase. */
     "session.continuity",
     "interaction.requested",
     "interaction.answered",

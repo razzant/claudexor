@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   RunFailure,
@@ -20,6 +21,7 @@ const HISTORY_VARY = [
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
 ].join(", ");
 
 /** A valid empty history page: no turns, no head run. */
@@ -257,6 +259,48 @@ describe("history HTTP boundary", () => {
       expect(page).toEqual(recorded);
       expect(await f.history(modern)).toEqual(recorded);
     }
+  });
+
+  it("tells a reader that a turn ran without earlier messages only for that field's own header", async () => {
+    const f = fixture();
+    const deadline = makeOutcomeFacts("cancelled", { reason: "run_deadline_expired" });
+    const hostStop = { ...deadline, reason: "host_cancelled" };
+    const base = withTurn(emptyPage("t"), deadline);
+    const laneSwitchedFrom = { harness: "claude", profileId: "work" };
+    const released = { kind: "fresh", packetTurns: 0, summarized: false, laneSwitchedFrom };
+    const degraded = { ...released, degraded: true };
+    const page = ThreadHistoryPage.parse({
+      ...base,
+      turns: base.turns.map((turn) => ({ ...turn, continuity: degraded })),
+    });
+    const recorded = structuredClone(page);
+    f.services.threadHistory.mockReturnValue(page);
+    const ownHeader = { [CONTROL_CONTINUITY_DEGRADED_HEADER]: "1" };
+    // Released strict clients send these already; their page schema forbids the new key.
+    const deadlineOnly = { [CONTROL_CAPABILITIES_HEADER]: "1" };
+    const everyEarlierHeader = {
+      ...deadlineOnly,
+      [CONTROL_ROUTE_RECEIPT_HEADER]: "1",
+      [CONTROL_FAILURE_CODES_HEADER]: "2",
+      [CLAUDE_TURN_REPLIES_HEADER]: "1",
+    };
+    const reads: [Record<string, string>, object, object][] = [
+      [{ ...everyEarlierHeader, ...ownHeader }, degraded, deadline],
+      [ownHeader, degraded, hostStop],
+      [everyEarlierHeader, released, deadline],
+      [deadlineOnly, released, deadline],
+      [{ [CONTROL_CONTINUITY_DEGRADED_HEADER]: "0" }, released, hostStop],
+      [{}, released, hostStop],
+    ];
+    for (const [headers, continuity, outcomeFacts] of reads) {
+      const turns = recorded.turns.map((turn) => ({
+        ...turn,
+        continuity,
+        run: { ...turn.run!, outcomeFacts },
+      }));
+      expect(await f.history(headers)).toEqual({ ...recorded, turns });
+    }
+    expect(page).toEqual(recorded);
   });
 
   it("distinguishes unavailable service from successful empty history and bounds explicit prompt reads", async () => {

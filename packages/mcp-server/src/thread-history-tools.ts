@@ -77,6 +77,7 @@ export function threadHistoryTools(runner: RunnerFn): McpTool[] {
             ? threadHistoryForReader(decoded, {
                 routeReceipt: includeRouteReceipt === true,
                 readsDeadline: true,
+                readsDegraded: true,
                 readsClaudeReplies: true,
               })
             : decoded;

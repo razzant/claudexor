@@ -49,7 +49,7 @@ import type { JournalEventPage, JournalEventPageRequest } from "./store/cursors.
 import type { ThreadClosure } from "./store/thread-closure.js";
 import type { RetirementRefusal } from "./store/thread-retirement.js";
 import type { ResourceUseHolder } from "./store/resource-uses.js";
-import type { ResumeMap } from "./thread-lane-checkpoints.js";
+import type { LaneLeft, ResumeMap } from "./thread-lane-checkpoints.js";
 export interface ProfileContinuityResult {
   sessions: number;
   checkpoints: number;
@@ -283,6 +283,7 @@ export interface ProjectThreadPort {
     profileId: string | null,
     turnId: string,
   ): void;
+  leaveLane(id: string, left: LaneLeft): void;
   laneCheckpoint(id: string, harnessId: string, profileId: string | null): string | null;
   laneCheckpointsForThread(id: string): import("@claudexor/schema").LaneCheckpoint[];
   setTurnContinuity(

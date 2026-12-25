@@ -36,7 +36,7 @@ import {
   vendorCredentialObservation,
   type VendorQuotaObservations,
 } from "./credential-profiles.js";
-import type { TransientFailureObservation } from "./transientClassify.js";
+import { speakingRefusal, type TransientFailureObservation } from "./transientClassify.js";
 import { composeCredentialProfileEvidence } from "./account-evidence.js";
 
 /** Bounded per-code TTLs (clearing contract, half one: self-expiry). A vendor
@@ -179,15 +179,15 @@ export async function differentialSubjectVerdict(args: {
   const ctx = { harnessId: args.harnessId, profileId, now: args.now ?? new Date() };
   // 1. The attempt's own stream: a typed NON-RETRYABLE auth/entitlement refusal
   // the vendor just sent under this exact credential, in the scope
-  // `credentialStreamRefusal` proves for it; the try's broadest proven scope
-  // wins. A refusal that proves nothing about this credential is no verdict, so
-  // the independent evidence below still answers.
-  const verdicts = args.transients.flatMap(
-    (refusal) =>
-      credentialStreamRefusal({ ...ctx, model: args.model, route: route ?? undefined, refusal }) ??
-      [],
-  );
-  const streamVerdict = verdicts.find((verdict) => verdict.model === null) ?? verdicts[0];
+  // `credentialStreamRefusal` proves for it; the ledger picks among several by
+  // the same `speakingRefusal`. A refusal that proves nothing about this
+  // credential is no verdict, so the independent evidence below still answers.
+  const refused = args.transients.flatMap((refusal) => {
+    const scope = { ...ctx, model: args.model, route: route ?? undefined };
+    const value = credentialStreamRefusal({ ...scope, refusal });
+    return value ? [{ refusal, value, wide: value.model === null }] : [];
+  });
+  const streamVerdict = speakingRefusal(refused)?.value;
   if (streamVerdict) return streamVerdict;
   // 2. The quota poller's last authenticated vendor contact: a typed
   // `auth_revoked` absence means the vendor rejected this subject's own token.

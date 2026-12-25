@@ -304,6 +304,9 @@ export class SqlProjectRouter {
   ): void {
     this.requireThread(id).recordLaneCheckpoint(id, harnessId, profileId, turnId);
   }
+  leaveLane(id: string, left: Parameters<SqlThreadStore["leaveLane"]>[1]): void {
+    this.requireThread(id).leaveLane(id, left);
+  }
   laneCheckpoint(id: string, harnessId: string, profileId: string | null) {
     return this.forThread(id)?.laneCheckpoint(id, harnessId, profileId) ?? null;
   }
