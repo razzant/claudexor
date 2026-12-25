@@ -6,7 +6,8 @@
  * spawn replays one cursor-agent process. Catalog rows and stream frames are
  * SYNTHETIC Cursor-style values: no recorded real catalog/init pair exists.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -77,15 +78,20 @@ const DIED_AFTER_PROGRESS: CursorProcess = {
   exitCode: 1,
 };
 
-/** The run loop's process seam: each spawn replays the next scripted process. */
+/** The run loop's process seam: each spawn replays the next scripted process, which keeps
+ * its chat where cursor-agent does (#409: the engine resumes only a chat it finds there). */
 function scriptedCursorAgent(
   processes: CursorProcess[],
   argv: string[][],
 ): NonNullable<CliRunLoopOptions["spawn"]> {
-  return async function* (_bin, args) {
+  return async function* (_bin, args, options) {
     argv.push(args);
     const next = processes[argv.length - 1];
     if (!next) throw new Error(`unscripted cursor-agent spawn #${argv.length}`);
+    const folder = createHash("md5").update(realpathSync(options!.cwd!)).digest("hex");
+    const chat = join(options!.env!["CURSOR_CONFIG_DIR"]!, "chats", folder, "chat-1");
+    mkdirSync(chat, { recursive: true });
+    writeFileSync(join(chat, "store.db"), "chat");
     for (const frame of next.stdout) yield { type: "stdout", line: JSON.stringify(frame) };
     for (const line of next.stderr ?? []) yield { type: "stderr", line };
     yield { type: "exit", code: next.exitCode, signal: null };

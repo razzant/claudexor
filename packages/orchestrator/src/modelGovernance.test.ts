@@ -5,6 +5,7 @@ import {
   ModelCatalogUnavailableError,
   ModelFamilyUnresolvedError,
   RawContextRefusalError,
+  RunPreparationError,
   selectEffortVariant,
   selectModelFamilyVariant,
   dispatchModelCatalog,
@@ -976,7 +977,7 @@ describe("one catalog read per spawn serves the model, the raw packet and the ad
     expect(h.runSpecs).toEqual([]);
   });
 
-  it("recognizes budget, routing, catalog and packet refusals before dispatch", () => {
+  it("recognizes budget, routing, catalog, packet and local-file refusals before dispatch", () => {
     const denial = { code: "hard_cap", reason: "cap" } as ConstructorParameters<
       typeof ProcessingBudgetAdmissionError
     >[0];
@@ -985,6 +986,7 @@ describe("one catalog read per spawn serves the model, the raw packet and the ad
       new RoutingPreflightError("no route"),
       new ModelCatalogUnavailableError("unread", failure),
       new RawContextRefusalError("raw_context_mandatory_unavailable", "missing"),
+      new RunPreparationError("unreadable settings"),
     ])
       expect(isDispatchRefusal(refusal)).toBe(true);
     for (const other of [new HarnessUnavailableError("absent"), new Error("crash"), "text"])

@@ -874,7 +874,7 @@ identify the profile and show a display name, not prove the window or billing;
 string inequality with the native argument alone does not prove substitution.
 Cursor persists the chosen model and Max Mode in its config folder, so after
 the lane's MCP reconcile (its stale-belt
-cleanup stays in the lane) the run gets `<lane>-context-<uuid>` as
+cleanup stays in the lane) the run gets `<lane>-run-<uuid>` as
 `CURSOR_CONFIG_DIR`: copies of `cli-config.json`, `permissions.json` and
 `mcp.json`, and the lane's `chats` (where `--resume` looks) linked in; it is
 removed afterwards without following the link, while HOME, XDG, APPDATA
@@ -883,9 +883,12 @@ locked during cleanup can leave the private copy behind; a failed cleanup
 does not overturn the result. cursor-agent 2026.12.04 reads user MCP
 only from `HOME/.cursor/mcp.json`, so on an account row (HOME the profile,
 `CURSOR_CONFIG_DIR` the lane) that reading stays the profile's file without
-the engine's injection, a limit that predates this folder; nothing is merged
-between them. A run without a Claudexor-owned config
-folder refuses. A vendor "Cannot use this model" error names the sent id and
+the engine's injection. A context run without a Claudexor-owned config
+folder refuses. A thread's ordinary Agent turn on an account gets such a folder on
+any model, because its settings are the account's (the copies, injected MCP
+included) and its chats the lane's. If a copy fails, nothing is spawned and the
+turn ends there (`config_error`), with no retry and no other account.
+A vendor "Cannot use this model" error names the sent id and
 both likely causes (the account lacks that context, or the vendor's
 parameterized list did not load in time). Account catalogs publish
 `modelContexts` only to `includeModelContexts=true` (`view=accounts`): an
@@ -1848,8 +1851,10 @@ where the CLI's auth store is keyed by `HOME`/`USERPROFILE` (macOS),
 `XDG_CONFIG_HOME` (Linux), and `APPDATA` (Windows) — all pinned to the profile
 HOME for the login, the status probe, and every profiled run. Mutable
 config/session state relocates separately: `CURSOR_CONFIG_DIR` and
-`CURSOR_DATA_DIR` stay in the run's lane/envelope HOME so two rows never
-share chat/session state. No token is ever
+`CURSOR_DATA_DIR` name the run's lane/envelope HOME, or the profile HOME of a run
+without one. A thread's ordinary Agent turn is of the second kind, except that its
+config folder is made for the run and links its lane's chats. Lanes are per row, so
+two rows never share a chat. No token is ever
 copied between stores, no env ever receives a host-Keychain bridge, and
 `CURSOR_API_KEY` is scrubbed from profiled native
 runs — the named identity is exactly its file store or a typed refusal.
@@ -3412,7 +3417,12 @@ plan files, session rollouts, transcripts — never lands in the operator's real
 home. Codex and Claude config-directory logins keep transcripts in the
 resolved account's registry store (or the default native store), so those
 sessions survive the scoped home. Claude API keys and OAuth tokens instead
-use the supplied `CLAUDE_CONFIG_DIR`: its lifetime matters. A one-shot ask/plan
+use the supplied `CLAUDE_CONFIG_DIR`: its lifetime matters. Cursor keeps a chat in
+its config folder. On an account login every turn of a thread goes on in the lane's:
+an ordinary Agent turn keeps its account's HOME and settings and has only the lane's
+`chats` linked into the config folder of its run. On an API key such a turn uses the
+host's own Cursor folder, so there a turn after one of the other kind starts a new
+chat from the packet. A delegated thread keeps every turn in its lane. A one-shot ask/plan
 gets a DISPOSABLE throwaway home deleted after the run. A read-only turn of a THREAD instead gets a DURABLE per-lane home under
 `projects/<project-sha256>/lanes/<threadId>/<harness>-<profileOrDefault>/home`
 (a lane = thread + harness + credential profile). Without a profile, Claude's
@@ -3434,9 +3444,10 @@ Agent included) runs in the same lane home, re-keyed to the account the
 attempt actually resolved, so Ask, Plan, and Agent turns of one lane share it;
 an in-run account hop moves the spec and the recorded home and account
 together, on success and failure paths alike. Ordinary in-place Agent turns keep
-the operator's HOME. For a Claude key or token, with or without a profile,
-they use the lane's `CLAUDE_CONFIG_DIR` so Ask and Plan can resume
-that session. Missing transcripts on those routes cause thread hydration instead
+the operator's HOME and take from the lane only what lets Ask and Plan resume their
+session (`laneConfigEnv`): its `CLAUDE_CONFIG_DIR` for a Claude key or token, with or
+without a profile, and its chats for a Cursor account. An in-run account hop replaces
+that too. Missing Claude transcripts on those routes cause thread hydration instead
 of a dead `--resume`. Best-of and other disposable candidates keep their
 per-attempt envelope homes. Read-only Deep Scan scouts also use temporary homes
 and do not take a scoped key or token session from the lane. A missing profile
@@ -3455,8 +3466,8 @@ isolated worktree directly, or the stable project until the first mutating turn
 materializes that worktree. Thus the next turn sees the work, and the routed
 harness resumes its own native CLI session, which already holds the delta, with
 no continuation packet. A session bound to another folder cannot follow, as when
-an Antigravity thread leaves the project for its worktree: that turn starts a new
-one from the packet. A best-of-N race still runs candidates in
+an Antigravity or Cursor thread leaves the project for its worktree: that turn
+starts a new one from the packet. A best-of-N race still runs candidates in
 throwaway envelopes from the tree's current state and may auto-adopt a verified
 winner through the shared preimage-bound protected apply path
 ([Live-tree mutation paths](#live-tree-mutation-paths), item 3); stale or
@@ -4928,8 +4939,8 @@ not retry automatically.
   (the session moved into the successor's account store), `packet` (a fresh
   session briefed by the evidence index) or `fresh` (the predecessor did no
   work: the index carries its work order). Another harness, a session bound to
-  another or an unrecorded folder and `continueCarrier: "packet"` leave only the
-  last two. A native carrier never
+  another or an unrecorded folder or missing from the store the successor reads,
+  and `continueCarrier: "packet"` leave only the last two. A native carrier never
   resends the original prompt: the continuation notice (cause, any undelivered
   input) plus the caller's text is the user prompt, and a follow-up on
   finished work uses the caller's text alone when delivery is certain; an empty
@@ -5045,7 +5056,8 @@ not retry automatically.
   its restart gets a derived block, cause `host_restart`, naming the source
   the successor's planner would use, from the planner's execution facts that
   run detail's bounded event fold keeps or, for a list row, the run's own log
-  read once per cached summary, and its custody), `continuity` (the per-try
+  read once per cached summary, and its custody; neither lists `native` for a
+  `resumeStore` session without a recorded file, as earlier blocks did), `continuity` (the per-try
   receipts; run detail only —
   list rows omit it) and `retainedEnvelope` (root, disk use, cause).
   `continueFrom` appears in `GET /v2/agent-capabilities` `runControlKeys`.
@@ -5073,7 +5085,7 @@ not retry automatically.
   work. A best-of-N race runs candidates in isolated envelopes and auto-applies
   the winner to the execution tree. When a turn runs on a lane that has not seen
   the whole conversation (a lane switch or an A→B→A gap), or whose saved session is
-  bound to another or an unrecorded folder, the engine hydrates it
+  bound to another or an unrecorded folder or missing from the store it reads, the engine hydrates it
   with a bounded continuation packet in a file of that attempt alone (`context/THREAD.md`
   for a run's first one, `context/THREAD-<attempt>.md` for any other; its text
   inline in the prompt on a lane that opens no files) and discloses it via a typed `session.continuity` event + a `continuity` field on
@@ -5110,18 +5122,19 @@ not retry automatically.
   told, and is disclosed like any other that had not seen them; past the budget
   below it gets a saved summary or the one-line entries, with no model pass of its
   own. A later evidence packet of that attempt resends the prompt this lane was given,
-  with this record in it. The lane the turn left has not seen the turn: its checkpoint
+  with this record in it, or tells the thread again if the record failed. The lane the
+  turn left has not seen the turn: its checkpoint
   goes back to what its resumed session had seen, so a return there is told this turn
   and its answer. A session this turn opened, or one resumed without a checkpoint, goes
   stale. A packet that cannot be built or written never stops a turn: its event is
   `fresh` with `degraded: true` and the `reason`, and the turn is stamped `fresh` with
   `degraded: true`; both name the lane switched from when it is known. The CLI and the
   app then say that earlier messages could not be passed to the model, never the raw
-  `reason`, and a later packet or moved session of that attempt stays `degraded`. That
-  lane has not seen the turn either: a session it opened is not recorded, and the
-  thread's own keeps its checkpoint, so the next turn there is told everything since. A
-  move to another account is recorded with that checkpoint in one write, and a session
-  moved without one goes stale.
+  `reason`. A moved session of that attempt stays `degraded`, and so does a later packet
+  that fails as well. An untold lane has not seen the turn either: a session it opened is
+  not recorded, and the thread's own keeps its checkpoint,
+  so the next turn there is told everything since. A move to another account is recorded
+  with that checkpoint in one write, and a session moved without one goes stale.
   Past a byte budget the packet's oldest turns collapse; the engine
   replaces them with a cached LLM summary of exactly those turns, kept under the
   thread's lane dir: a lane told only what it missed and one told the whole thread
@@ -5162,10 +5175,10 @@ not retry automatically.
   row refer to it. Purge commits the `purged` state first, which takes the
   thread out of every listing, then deletes the thread's own directories: the
   isolated worktree, with any changes never applied to the project, and its
-  `claudexor/thread-*` branch, and every lane home. This includes Ask/Plan and
-  delegated thread homes, cached continuation summaries, and Claude config
-  directories in those lanes. This includes in-place Agent transcripts for
-  keys and tokens with or without a profile. Git drops the worktree's
+  `claudexor/thread-*` branch, and every lane home: Ask/Plan and delegated
+  thread homes, cached continuation summaries, Claude config directories
+  with the in-place Agent transcripts of keys and tokens, and the chats of Cursor
+  accounts, in-place Agent turns included. Git drops the worktree's
   registration and then the branch before
   the thread's directory goes, in the repository the worktree's own `.git`
   file names or, without that file, in the project folder's repository.
@@ -5211,9 +5224,11 @@ not retry automatically.
   bodies stay in the engine store, run trees
   follow the run retention below, and native sessions outside the lane home
   stay in the agent's own storage. These include Claude and Codex config-dir
-  logins, Antigravity and Grok Build sessions in the account directory. Purge
-  leaves the project's files untouched. (ACP's view of
-  trashed threads is in INTEGRATIONS.)
+  logins, Antigravity and Grok Build sessions in the account directory, and what an
+  ordinary thread's Cursor Agent turns keep outside the lane: always the project
+  state and text transcripts under `CURSOR_DATA_DIR`, and on an API key the chats
+  too. Purge leaves the project's files untouched.
+  (ACP's view of trashed threads is in INTEGRATIONS.)
 - A turn refused before run start retains a sanitized `ThreadTurn.enqueue_error`
   (API `enqueueError`) with its message, machine code, retryability, failure
   time, bounded actions and redacted structured context. Clients show the
@@ -9766,7 +9781,25 @@ such a session natively only when their own folder has that real path. Otherwise
 new session starts from the recorded work, and a status event carries the code
 `native_session_root_changed` or `native_session_root_unknown`; on Continue,
 `run.continuity` repeats the reason as text (`move_note`). Tries of one attempt
-share a folder, so none is refused. "Acted" is a
+share a folder, so none is refused. An adapter whose CLI answers a missing
+session with an empty one under the requested id declares `resumeStore` (Cursor):
+there a matching id says nothing about the history. Before Continue, an in-run
+continuation or a thread turn resumes such a session, the adapter names the
+history file that launch would read, by path and times only; an empty file counts
+as missing. The engine resumes only from the real file recorded when the session's
+last try settled, neither created after that record nor older than it
+(`native-session-store.ts`). A thread reads the record in the run its lane
+checkpoint names, wherever that run was recorded, from the session that carried the
+run's work. The receipt then says memory `unknown`, since a path and times do not
+identify a conversation: a file replaced with its times kept (or with later ones, on
+a file system without creation times), or lost between this check and the launch,
+goes unnoticed. Otherwise a new session starts from the recorded
+work (a packet is `partial` memory), and the run discloses
+`native_session_store_changed` or, without a usable record,
+`native_session_store_unknown`. The same capability names what an ordinary Agent
+turn on an account needs from its lane (`laneEnv`) to keep its session where the
+thread's other turns look; launch, lookup and an in-run account hop all use that
+answer. "Acted" is a
 sticky fact of the attempt (an accepted answer, agent progress, a file change
 or a diff in any try). An attempt that did not act keeps the rotation and
 transient rules above, except typed context exhaustion, the max-turns cap and
@@ -9861,8 +9894,8 @@ only while the harness, session, holder and file all match. An inherited key
 holder still reports that it cannot move across accounts.
 When the hop is allowed but the native carrier is unavailable, the carrier is
 `packet` (a fresh session whose
-prompt is the original prompt, or in a thread the one given to an account that took
-over before any work, plus the bounded evidence index; owner answer
+prompt is the original prompt, in a thread with all its earlier turns as described
+below, plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not
 aborted, not a typed refusal, not context exhaustion — no proof that a process
 died or the network failed) resumes the same session on the same
@@ -9872,8 +9905,8 @@ carrier unusable, bounded by
 `transient_retry.max_retries` per account; hops are bounded by the profiles
 already tried. Claude's failed terminal CLI diagnostic naming a missing session
 also rejects the native carrier; generic execution errors and model prose do
-not. Existing transcripts misplaced outside the correct holder store are not
-migrated automatically: a locate miss retains them and uses the evidence packet.
+not. A transcript outside its holder's store stays there: a locate miss takes
+the packet.
 A bare backoff frame (`retry_delay_ms`, no reset, no
 constraint) is transport when a session exists to resume. A typed usage
 refusal with no reopening time (`rate_limit.reopening: unknown`) is never a
@@ -9921,9 +9954,15 @@ and a successor's first try keep the stop. A spent pool then ends
 session/checkpoint publication
 follows an accepted handshake; mismatched sessions and sessions whose recorded
 history is not full (packet-born, a successor's partial or unknown one, or one that
-a hop before any work could not tell the thread) never replace the lane binding.
+started without the thread's record) never replace the lane binding.
 A packet continuation updates the thread disclosure to `packet`,
-including a preceding lane switch. The next turn hydrates that lane through the
+including a preceding lane switch: a try's own, else the one the record in its prompt
+names. A resent prompt that lacks any of the thread's earlier turns (the session left behind
+held them, or their record failed) gets the whole thread as a packet of its own (a summary
+only if one is saved, the workspace as the attempt's start read it) in place of what it
+said of them. The disclosure counts the turns in the prompt. When that packet fails too, the
+prompt stands and the disclosure is `degraded`; its event keeps the reason. The next turn
+hydrates that lane through the
 existing thread packet. Retained assistant evidence spans every try of the
 attempt, exact per physical session (see Retained output); identity-mismatched
 tries contribute no assistant output, and their stream stops at the mismatch.
@@ -9964,7 +10003,8 @@ work state is `needs_input`/`incomplete` — carries `resumable` on its
 terminal event and in `final/resumable.yaml` (cause, `resetsAt`, window and
 evidence, the carriers still usable, the native session and the workspace),
 decided by the work outcome, never by the lifecycle word. A known Claude API-key
-holder does not offer `native_moved`. Where there is no profile row, the actual
+holder does not offer `native_moved`, and a `resumeStore` session without a recorded
+file is named but offers no `native`. Where there is no profile row, the actual
 credential route on the session's start event supplies that fact. Completed harness tries
 also retain continuation facts when gates, review or arbitration leave acted work
 unfinished (`cause: other`). Cancellation includes these facts for Ask as well as

@@ -82,7 +82,6 @@ export class InRunContinuity {
   private continued: ContinuedTry | null = null;
   private pending: ContinuedTry | null = null;
   private tryUsesPacket = false; // kept by a pre-progress replay
-  private retoldPrompt: string | null = null; // from takeTurnOver; a later packet resends it
   private sessionMemory: RunContinuityReceipt["memory"]; // packet-born: partial even after a move
   private threadSwitch: { harness: string; profileId: string | null } | null = null;
   private readonly retainedOutput: RetainedAttemptOutput;
@@ -183,7 +182,7 @@ export class InRunContinuity {
     const holder = ev.credential_profile_id ?? runSpec.credential_profile?.profile_id ?? null;
     if (this.capsule?.holderProfileId !== holder || this.capsule?.nativeSessionId !== nid)
       this.holderLimit = null;
-    this.capsule = startedCapsule(this.capsule, nid, holder, this.nativeTry.launch, runSpec);
+    this.capsule = this.nativeTry.openRecord(this.deps, this.capsule, nid, holder, runSpec);
     this.holderRoute = ev.credential_route;
     writeSessionCapsule(this.deps.attemptDir, this.capsule);
     if (!this.nativeTry.identity.startsWith("mismatch"))
@@ -443,9 +442,8 @@ export class InRunContinuity {
     const rotated = await this.rotate(facts, false);
     if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (rotated) {
-      const next = await takeTurnOver(this.deps, facts, this.inLaneHome(facts.runSpec, rotated));
-      this.retoldPrompt = next.retold ?? this.retoldPrompt;
-      return { kind: "continue", spec: next.spec, delayMs: 0 };
+      const next = this.inLaneHome(facts.runSpec, rotated);
+      return { kind: "continue", spec: await takeTurnOver(this.deps, facts, next), delayMs: 0 };
     }
     // AGY fail/ask stops on a vendor window, including unknown reopening.
     if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
@@ -545,7 +543,7 @@ export class InRunContinuity {
         : this.holderLimit;
     const composed = await composeContinuedTry(
       {
-        deps: { ...this.deps, firstPrompt: this.retoldPrompt ?? this.deps.firstPrompt },
+        deps: this.deps,
         capsule: this.capsule,
         acted: this.acted,
         nativeRejected: this.nativeRejected,

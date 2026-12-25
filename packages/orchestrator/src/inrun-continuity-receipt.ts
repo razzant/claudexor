@@ -121,7 +121,12 @@ export function continuityReceipt(input: {
     },
     to: { profileId: continued.toProfileId },
     workspace: continued.workspace ?? "same_root",
-    memory: continued.memory === "full" && input.nativeRejected ? "unknown" : continued.memory,
+    // A resume store places a history by path and times; what the model was given stays unseen.
+    memory:
+      continued.memory === "full" &&
+      (input.nativeRejected || (continued.carrier === "native" && deps.adapter.resumeStore))
+        ? "unknown"
+        : continued.memory,
     instructions: "as_sent",
     reingestedTokens: input.reingestedTokens,
     observedModel: observed,

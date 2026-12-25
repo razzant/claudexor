@@ -2,6 +2,7 @@
 import { abortSignalFromSpec, CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
 import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import type { AppendPacing } from "@claudexor/util";
+import type { LocatedCapsule } from "@claudexor/workspace";
 import { marksAgentProgress, type AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { TryModels } from "./inrun-continuity-receipt.js";
 import { claudeHolderWritersGone, claudeWriterHooks } from "./claude-writer-proof.js";
@@ -12,6 +13,7 @@ import {
   type ResumeRootAdapter,
   type SessionLaunch,
 } from "./native-session-root.js";
+import { startedCapsule } from "./session-capsule.js";
 
 export class NativeTry {
   readonly models = new TryModels();
@@ -102,6 +104,19 @@ export class NativeTry {
     this.models.begin(spec.model_hint ?? null);
   }
 
+  /** The record of the session `started` named. A resume store is looked up anew when the try
+   * settles, so until then the file an earlier try left does not stand for this one. */
+  openRecord(
+    deps: InRunContinuityDeps,
+    known: LocatedCapsule | null,
+    sessionId: string,
+    holder: string | null,
+    spec: HarnessRunSpec,
+  ): LocatedCapsule {
+    const record = startedCapsule(known, sessionId, holder, this.launch, spec);
+    return deps.adapter.resumeStore ? { ...record, file: null, mtimeMs: null } : record;
+  }
+
   observe(
     ev: HarnessEvent,
     spec: HarnessRunSpec,
@@ -128,7 +143,11 @@ export class NativeTry {
       ev.type === "error" &&
       ev.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE
     ) {
-      this.identity = "mismatch_before_effects";
+      // An adapter may learn the real id only from a late frame, after agent work.
+      this.identity =
+        this.sawEffects || markers.sawAgentProgress
+          ? "mismatch_after_possible_effects"
+          : "mismatch_before_effects";
       return {
         rejected: true,
         mismatch: ev.error ?? "recovered native session differs from the requested session",

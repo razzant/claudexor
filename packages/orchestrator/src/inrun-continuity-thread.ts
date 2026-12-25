@@ -1,5 +1,6 @@
 /** What a thread turn tells each lane it runs on (INV-137) and how the turn discloses it.
  * Thread disclosure is separate from publishing a session/checkpoint. */
+import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import type { HarnessAdapter } from "@claudexor/core";
 import type {
@@ -8,6 +9,7 @@ import type {
   HarnessRunSpec,
   RunContinuityReceipt,
 } from "@claudexor/schema";
+import { writeText } from "@claudexor/util";
 import {
   buildContinuation,
   type ContinuityDisclosureResult,
@@ -15,6 +17,7 @@ import {
   type ResolvedSummary,
 } from "./continuity.js";
 import { resolveContinuitySummary, threadContinuityRequest } from "./continuity-facts.js";
+import { packetContinuationPrompt } from "./continuity-notice.js";
 import { observeNativeSessionEvent } from "./credential-profiles.js";
 import type { RoutedAdapter, RunInput, ThreadContinuityContext } from "./orchestrator.js";
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
@@ -99,6 +102,10 @@ interface LaneTelling {
   repoRoot: string;
   route: Pick<RoutedAdapter, "implementationTransport"> | undefined;
   emit: InRunContinuityDeps["emit"];
+  /** The workspace as the attempt's start read it; unset, it is read here. */
+  anchor?: TurnContinuity["anchor"];
+  /** The packet file of a try over recorded work, which discloses itself once it starts. */
+  path?: string;
   /** Prose for the older turns the packet collapses; null keeps their one-line entries. */
   summary: (req: ContinuityRequest) => Promise<ResolvedSummary | null>;
 }
@@ -111,10 +118,11 @@ interface LaneTelling {
  * disclosed, and the turn runs without it.
  */
 export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null> {
-  const { input, harnessId, attemptId, store, repoRoot, route } = lane;
+  const { input, harnessId, attemptId, store, contextDir, repoRoot, route, path } = lane;
   const { threadId, threadContinuity } = input;
   if (!threadId || !threadContinuity) return null;
   const disclose = (disclosure: ContinuityDisclosureResult, reason?: string) => {
+    if (path) return;
     lane.emit("session.continuity", {
       thread_id: threadId,
       harness_id: harnessId,
@@ -127,6 +135,7 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
     });
     stampContinuity(input, attemptId, disclosure);
   };
+  let { anchor } = lane;
   /** The lane this turn switched from, once the packet's facts show one. */
   let switchedFrom: ContinuityDisclosureResult["laneSwitchedFrom"] = null;
   try {
@@ -137,31 +146,32 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
       store,
       repoRoot,
       boundElsewhere(lane.adapter, input.resumeSessions?.[harnessId], repoRoot),
+      anchor,
     );
+    anchor = req.anchor;
     req.cachedSummary = await lane.summary(req);
     const inline = route?.implementationTransport === "git_patch_envelope";
     const result = buildContinuation(req, inline);
     switchedFrom = result.disclosure.laneSwitchedFrom;
-    const record = await deliverThreadPacket(store, lane.contextDir, attemptId, result, route);
+    const record = await deliverThreadPacket(store, contextDir, attemptId, result, route, path);
     // Disclose on every lane and stamp the turn (INV-137: never silent), once the packet
     // is in place: one that could not be written is told as degraded below, never here.
     disclose(result.disclosure);
-    return record;
+    return { ...record, told: result.disclosure, whole: !lane.resumes, anchor };
   } catch (err) {
     // Continuity is best-effort — a packet-build failure must never fail the run — but it
     // is NEVER silent (INV-137): the turn is stamped fresh and degraded, because it honestly
     // ran WITHOUT the packet, and every surface says so. Only the event carries the reason.
-    disclose(
-      {
-        kind: "fresh",
-        packetTurns: 0,
-        summarized: false,
-        laneSwitchedFrom: switchedFrom,
-        degraded: true,
-      },
-      err instanceof Error ? err.message : String(err),
-    );
-    return { pointerLine: null, degraded: true };
+    const told: ContinuityDisclosureResult = {
+      kind: "fresh",
+      packetTurns: 0,
+      summarized: false,
+      laneSwitchedFrom: switchedFrom,
+      degraded: true,
+    };
+    const reason = err instanceof Error ? err.message : String(err);
+    disclose(told, reason);
+    return { pointerLine: null, told, anchor, degraded: true, reason };
   }
 }
 
@@ -169,25 +179,54 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
  * The turn goes on with another account before any work on this one (INV-137). The lane left
  * behind has not seen the turn. The next one starts a new session, so it is told the whole
  * thread in place of what the first lane was told, which may be a part of it or nothing.
- * `framing` then holds that account's record, which may have failed as well. `retold` is the
- * prompt with it, absent when the prompt did not change.
+ * `framing` then holds that account's record, which may have failed as well.
  */
 export async function takeTurnOver(
   deps: InRunContinuityDeps,
   left: Pick<TryFacts, "runSpec">,
   next: HarnessRunSpec,
-): Promise<{ spec: HarnessRunSpec; retold?: string }> {
+): Promise<HarnessRunSpec> {
   deps.leaveThreadLane?.(left.runSpec);
   const { framing, seed, tellThread } = deps;
   // A seeded prompt is built from its predecessor's evidence, and a run in a thread has none.
   const record =
     framing?.record && !seed
-      ? await tellThread?.(next.credential_profile?.profile_id ?? null)
+      ? await tellThread?.(next.credential_profile?.profile_id ?? null, framing.record)
       : null;
-  if (!framing || !record) return { spec: next };
+  if (!framing || !record) return next;
   framing.record = record;
-  const retold = framing.promptWith(record);
-  return { spec: { ...next, prompt: retold }, retold };
+  return { ...next, prompt: framing.promptWith(record) };
+}
+
+/** What a turn disclosed of the thread's earlier turns with a prompt. */
+export type ToldThread = NonNullable<TurnContinuity["told"]>;
+
+/**
+ * The prompt of a try that starts a new session over recorded work: the active prompt, the notice
+ * and the evidence index. That session knows only what its prompt says of the thread (INV-137).
+ * So a prompt without every earlier turn, because the session left behind held the rest or because
+ * its record had failed, is given the whole thread first. If that fails too, the prompt stands and
+ * the turn says so. The files are the attempt's own, so parallel attempts never share one.
+ */
+export async function rebriefedPrompt(
+  { framing, tellThread, attemptDir }: InRunContinuityDeps,
+  tryIndex: number,
+  profileId: string | null,
+  brief: Omit<Parameters<typeof packetContinuationPrompt>[0], "evidencePath">,
+): Promise<{ prompt: string; told: ToldThread | null }> {
+  const dir = join(attemptDir, "continuation");
+  const evidencePath = join(dir, `evidence-index-try${tryIndex}.md`);
+  writeText(evidencePath, brief.evidenceMarkdown);
+  if (framing?.record && !framing.record.whole) {
+    const said = framing.record;
+    const record = await tellThread?.(profileId, said, join(dir, `thread-try${tryIndex}.md`));
+    if (record?.degraded) framing.record = { ...said, degraded: true, reason: record.reason };
+    else if (record) framing.record = record;
+  }
+  const record = framing?.record ?? null;
+  const originalPrompt = framing && record ? framing.promptWith(record) : brief.originalPrompt;
+  const prompt = packetContinuationPrompt({ ...brief, originalPrompt, evidencePath });
+  return { prompt, told: record?.told ?? null };
 }
 
 /** The last turn that the session a lane resumed had seen; null when none is known. `resumed` is
@@ -245,10 +284,11 @@ export function observeUntoldSession(
 }
 
 /** How a session of this attempt reaches the thread: as one that holds the whole conversation,
- * as one without this turn's record, or not at all: one born from a packet of the work so far. */
+ * as one without this turn's record, or not at all: one born from a packet of the work so far.
+ * A record that failed only for such a packet takes nothing back from the lane's own session. */
 function threadPublisher(deps: InRunContinuityDeps, full: boolean) {
   if (full) return deps.publishThreadSession;
-  return deps.framing?.record?.degraded ? deps.publishUntoldSession : undefined;
+  return deps.framing?.record?.told?.degraded ? deps.publishUntoldSession : undefined;
 }
 
 /** A try's session has started on the lane: tell the thread, by what the session holds. */
@@ -271,29 +311,34 @@ export function discloseContinuedTry(
   laneSwitch: { harness: string; profileId: string | null } | null,
 ): void {
   const thread = deps.thread;
-  if (!thread || (continued.carrier !== "packet" && continued.carrier !== "native_moved")) return;
-  const kind = continued.carrier === "packet" ? "packet" : "native_resume";
-  // The packet resends the active prompt, and a moved session began with it: where that prompt's
+  const { carrier, told } = continued;
+  if (!thread || (carrier !== "packet" && carrier !== "native_moved")) return;
+  const kind = carrier === "packet" ? "packet" : "native_resume";
+  const packetTurns = told?.packetTurns ?? 0;
+  const summarized = continued.summarized || told?.summarized === true;
+  // A try that stays on its lane keeps the switch that the record in its prompt named.
+  const laneSwitchedFrom = laneSwitch ?? told?.laneSwitchedFrom ?? null;
+  // The packet resends the active prompt, and a moved session began with it: where the last
   // record failed, this try is without it too, so the turn keeps saying so.
-  const untold = deps.framing?.record?.degraded ? { degraded: true as const } : {};
+  const { degraded, reason } = deps.framing?.record ?? {};
   deps.emit("session.continuity", {
     thread_id: thread.threadId,
     harness_id: deps.adapter.id,
     attempt_id: deps.attemptId,
     kind,
-    packet_turns: 0,
-    summarized: continued.summarized,
-    ...(laneSwitch ? { lane_switched_from: laneSwitch } : {}),
-    ...(continued.carrier === "native_moved" ? { moved: true } : {}),
-    ...untold,
+    packet_turns: packetTurns,
+    summarized,
+    ...(laneSwitchedFrom ? { lane_switched_from: laneSwitchedFrom } : {}),
+    ...(carrier === "native_moved" ? { moved: true } : {}),
+    ...(degraded ? { degraded, reason } : {}),
   });
   if (thread.turnId)
     thread.onContinuityResolved?.(thread.turnId, {
       kind,
-      packetTurns: 0,
-      summarized: continued.summarized,
-      laneSwitchedFrom: laneSwitch,
-      ...untold,
+      packetTurns,
+      summarized,
+      laneSwitchedFrom,
+      ...(degraded ? { degraded } : {}),
     });
 }
 
@@ -317,7 +362,7 @@ export function continuityThreadServices(
   const bindings = input?.resumeSessions;
   return {
     tellThread: input
-      ? (profileId) =>
+      ? (profileId, said, path) =>
           tellLane({
             ...attempt,
             input,
@@ -325,6 +370,10 @@ export function continuityThreadServices(
             adapter,
             profileId,
             resumes: false,
+            path,
+            // Once the attempt has worked, the tree holds that work, so it is not read again:
+            // the evidence index describes it.
+            anchor: said.anchor ?? (path ? null : undefined),
             // Without an adapter only a saved summary is read: a hop asks no model of its own.
             summary: (req) =>
               resolveContinuitySummary({

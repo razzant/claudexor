@@ -149,8 +149,10 @@ export interface CredentialResolutionHost {
  * rotated row — the next turn then provisions a fresh lane for that row and
  * its `--resume` silently starts over. Only a spec that actually RUNS in a
  * lane home is re-keyed: an isolated envelope keeps its disposable scoped
- * home. An ordinary in-place Agent keeps its native HOME; for a secret-backed
- * Claude lane the resolver supplies only that account's config directory.
+ * home. An ordinary in-place Agent keeps its native HOME; the resolver supplies
+ * only what that account's session store takes from its lane (`laneConfigEnv`).
+ * What the previous lane gave goes, even when the next account takes nothing:
+ * a key must not start in the store of the login before it.
  */
 export function rotatedSpecInLaneHome(
   previous: HarnessRunSpec,
@@ -165,5 +167,9 @@ export function rotatedSpecInLaneHome(
   const previousLane = laneEnvFor(previous.credential_profile?.profile_id ?? requestedProfileId);
   if (!previousLane || previous.env?.["HOME"] !== previousLane["HOME"]) return rotated;
   const rotatedLane = laneEnvFor(rotated.credential_profile?.profile_id ?? null);
-  return rotatedLane ? { ...rotated, env: { ...rotated.env, ...rotatedLane } } : rotated;
+  if (!rotatedLane) return rotated;
+  const kept = Object.entries(rotated.env ?? {}).filter(
+    ([key, value]) => previousLane[key] !== value,
+  );
+  return { ...rotated, env: { ...Object.fromEntries(kept), ...rotatedLane } };
 }

@@ -132,6 +132,7 @@ import {
   type LaneSession,
   type ScopedHarnessHome,
 } from "./delegatedHome.js";
+import { heldThreadSession } from "./native-session-store.js";
 import * as AC from "./attemptUsageCost.js";
 import * as custody from "./continuation-custody.js";
 import {
@@ -1116,6 +1117,7 @@ export class Orchestrator {
     log?: EventLog,
     defaultRoute: "local_session" | "api_key" | null = null,
     quotaAdmission?: AdmittedLane,
+    resumable = true, // not in an isolated attempt: its own copy never holds the thread's session
   ): Promise<LaneSession> {
     const lane = { input, harnessId, model, log, defaultRoute };
     const { profile, forcedApiKeyRoute } = await laneAccount(
@@ -1132,16 +1134,19 @@ export class Orchestrator {
     );
     const send = { auth_preference, credential_profile: profile };
     const account = { ...send, storePreference: laneStorePreference(quotaAdmission, send) };
+    const adapter = this.deps.registry.get(harnessId);
+    const saved = await resumeReadySessionForProfile(
+      resumable ? input.resumeSessions?.[harnessId] : undefined,
+      profile,
+      adapter,
+      log,
+      this.execRootOf(input),
+      harnessId === "claude" ? claudeResumeScope(input, account) : undefined,
+    );
+    const store = this.artifactStore(input);
     return {
       ...account,
-      resume_session_id: await resumeReadySessionForProfile(
-        input.resumeSessions?.[harnessId],
-        profile,
-        this.deps.registry.get(harnessId),
-        log,
-        this.execRootOf(input),
-        harnessId === "claude" ? claudeResumeScope(input, account) : undefined,
-      ),
+      resume_session_id: await heldThreadSession(input, adapter, profile, saved, store, log),
     };
   }
 
@@ -2127,6 +2132,7 @@ export class Orchestrator {
           log,
           routed.authRouteEstimate,
           { ...routed.quotaAdmission, refusedLogins: routed.refusedLogins },
+          inPlaceEnvelope,
         )
       : undefined;
     // A delegated thread's in-place lane home is keyed by the RESOLVED account.
@@ -2157,7 +2163,7 @@ export class Orchestrator {
           adapter.id,
           attemptId,
           sessionFields?.credential_profile?.profile_id ?? runInput.credentialProfileId ?? null,
-          inPlaceEnvelope && !!sessionFields?.resume_session_id,
+          !!sessionFields?.resume_session_id,
           sessionFields!,
           store,
           paths,
@@ -2180,7 +2186,7 @@ export class Orchestrator {
     // An ordinary in-place turn has no scoped home, at most its lane's config.
     const scopedEnv = scopedSpecEnv(
       runInput?.runScopeMarker,
-      harnessHome.env ?? laneConfigEnv(runInput, adapter.id, sessionFields),
+      harnessHome.env ?? laneConfigEnv(runInput, adapter, sessionFields),
     );
     const preparationNotice = await directoryPreparationNotice(envelope, attemptId, log);
     // Engine-derived read-only prompt constraints: protected/auto-protected
@@ -2228,10 +2234,8 @@ export class Orchestrator {
         ? {
             auth_preference: sessionFields.auth_preference,
             credential_profile: sessionFields.credential_profile,
+            resume_session_id: sessionFields.resume_session_id,
           }
-        : {}),
-      ...(inPlaceEnvelope && sessionFields?.resume_session_id
-        ? { resume_session_id: sessionFields.resume_session_id }
         : {}),
       ...(scopedEnv ? { env: scopedEnv } : {}),
       stream_deltas: streamDeltas,
@@ -2804,7 +2808,7 @@ export class Orchestrator {
       defaultRouteWasVendorNative: routed.authRouteEstimate === "local_session",
       requestedProfileId: runInput?.credentialProfileId ?? null,
       rotationEnabled: runInput !== undefined,
-      laneEnvFor: hopLaneEnv(runInput, adapter.id, lane.harnessHome, registry),
+      laneEnvFor: hopLaneEnv(runInput, adapter, lane.harnessHome, registry),
       probeReadyProfiles: (spec, tried) =>
         runInput
           ? this.credentials.readyProfileIdsForRotation(

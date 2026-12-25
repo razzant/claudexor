@@ -109,7 +109,7 @@
               "type": "null"
             }
           ],
-          "description": "The native session a continuation can resume, when one exists."
+          "description": "The native session that carried the work, when one is on record; a continuation resumes it only while `carriers` lists a native one."
         },
         "workspace": {
           "type": "object",

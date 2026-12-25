@@ -37,11 +37,11 @@ const MANAGED_MANIFEST = "claudexor-managed-mcp.json";
  * stale engine entry into non-delegate runs. */
 const ENGINE_OWNED_MCP_NAMES: readonly string[] = ["claudexor"];
 
-/** The lane config dir cursor-agent will actually read `mcp.json` from:
- * the explicit CURSOR_CONFIG_DIR when the env carries one (profile routes),
- * else the scoped HOME's `.cursor` (cursor's own default resolution). Null
- * when the env has neither — the HOST ~/.cursor is never touched. Both names
- * are read as the run env gives them (`cursorEnvKey`), on Windows in any case. */
+/** The lane config dir a run is given, `mcp.json` and chats included: the
+ * explicit CURSOR_CONFIG_DIR when the env carries one (profile routes), else
+ * the scoped HOME's `.cursor`. Null when the env has neither — the HOST
+ * ~/.cursor is never touched. Both names are read as the run env gives them
+ * (`cursorEnvKey`), on Windows in any case. */
 export function resolveCursorMcpConfigDir(
   env: Record<string, string | null | undefined>,
 ): string | null {
@@ -241,7 +241,10 @@ export function syncCursorMcpServers(dir: string, servers: readonly ExtraMcpServ
  * reconcile deliberately preserved. A run that REQUESTED injection but has
  * no Claudexor-owned config dir to write into refuses loudly (the host
  * ~/.cursor is never written, and a silent drop would fake a capability —
- * INV-030/INV-063). On approval the env is pinned to the exact dir written.
+ * INV-030/INV-063). Every run of an owned lane is told its config dir: with
+ * XDG_CONFIG_HOME set, as a lane sets it, the CLI would otherwise keep its
+ * settings and chats in `$XDG_CONFIG_HOME/cursor`, apart from the same lane's
+ * MCP and context runs.
  */
 export function prepareCursorMcpInjection(
   env: Record<string, string | null | undefined>,
@@ -264,10 +267,7 @@ export function prepareCursorMcpInjection(
       )}`,
     };
   }
-  if (servers.length > 0) {
-    // The caller's own spelling is pinned, so the child is given one config dir.
-    env[cursorEnvKey(env, "CURSOR_CONFIG_DIR") ?? "CURSOR_CONFIG_DIR"] = dir;
-    return { approved: true, disclosures };
-  }
-  return { approved: false, disclosures };
+  // Under the caller's own spelling, so the child is given one config dir.
+  if (dir !== null) env[cursorEnvKey(env, "CURSOR_CONFIG_DIR") ?? "CURSOR_CONFIG_DIR"] = dir;
+  return { approved: servers.length > 0, disclosures };
 }

@@ -56,6 +56,7 @@ import { observeUsageSpend } from "./laneStreamEvents.js";
 import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
 import { observeUntoldSession } from "./inrun-continuity-thread.js";
 import { sessionOriginCwd } from "./native-session-root.js";
+import { recordPlanSession } from "./native-session-store.js";
 import type { BudgetDenial } from "./budgetFailure.js";
 import { declaredFailure, type DeclaredFailure } from "./runTerminalResults.js";
 import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
@@ -307,6 +308,7 @@ export async function runPlannerAttempt(
     reopening: "unknown" | null;
   } | null = null;
   const budgetSignalState = { quotaPressureDisclosed: false };
+  let session: HarnessEvent | null = null;
   try {
     log.emit("harness.started", {
       harness_id: adapter.id,
@@ -356,8 +358,10 @@ export async function runPlannerAttempt(
         const stoppedBefore = input.signal?.aborted === true;
         const shown = !stoppedBefore && ev.payload?.["buffered"] !== true;
         if (shown) safeInvoke(input.onHarnessEvent, ev);
-        if (args.laneRun && !stoppedBefore)
+        if (args.laneRun && !stoppedBefore) {
           observeSession(input, adapter.id, ev, undefined, originCwd);
+          if (ev.type === "started") session = ev;
+        }
         observeAuthSwitch(log, adapter.id, attemptId, ev);
         // Re-sampled: the callback above may itself have pressed Stop.
         log.emit(
@@ -437,6 +441,7 @@ export async function runPlannerAttempt(
         preStreamFailureSource: "planner-pre-stream",
       });
   }
+  await recordPlanSession(join(paths.attemptsDir, attemptId), adapter, spec, session);
 
   const modeRefusal =
     input.signal?.aborted ||

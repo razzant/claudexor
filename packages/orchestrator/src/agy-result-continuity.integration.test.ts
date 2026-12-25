@@ -617,6 +617,25 @@ describe("AGY packet continuation (no native session reported)", () => {
   });
 });
 
+it("agent: an answer from another conversation, after this one had worked, is a late mismatch and never replayed", async () => {
+  const stranger = { ...succeededResult("words of another conversation"), conversation_id: "c-2" };
+  const out = await run("agent", [
+    [init("conv-1"), ...viewTool(1), ...fragments(FIRST), failedResult("ERROR", "untyped")],
+    [init("conv-1"), ...viewTool(2), stranger],
+    [init("conv-3"), succeededResult("Done after the packet.")],
+  ]);
+  expect(out.result.lifecycle, out.result.summary).toBe("succeeded");
+  expect(out.conversations).toEqual([null, "conv-1", null]);
+  expect(out.receipts.map((r) => [r["carrier"], r["identityCheck"]])).toEqual([
+    ["native", "mismatch_after_possible_effects"],
+    ["packet", "not_applicable"],
+  ]);
+  // The recorded work goes on: neither the bare work order nor the other conversation's words.
+  expect(out.prompts[2]).toContain("# Evidence index of the interrupted work");
+  expect(out.prompts[2]).toContain("fragments are joined verbatim");
+  expect(out.prompts[2]).not.toContain("words of another conversation");
+});
+
 describe("AGY non-SUCCESS response repeating its fragments across a tool", () => {
   it("the retained output and the packet's complete file keep each streamed run once", async () => {
     // SYNTHETIC fixtures/fragment-error-run.jsonl, read as recorded; its vendor
