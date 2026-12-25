@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ControlModelCatalogResponse,
   CredentialProfile,
@@ -1010,6 +1010,448 @@ describe("createClaudeModelAdapter", () => {
     expect(bound.modelMismatch).toBeNull();
   });
 
+  /** A `modelUsage` row as recorded CLIs report it (fixtures/). */
+  const stated = (contextWindow: number, maxOutputTokens = 64_000, costBasis = "list") => ({
+    contextWindow,
+    maxOutputTokens,
+    costBasis,
+    provider: "firstParty",
+  });
+
+  it("returns the limits the CLI states for the answering model, never assumed ones", async () => {
+    const limits = async (modelUsage: unknown, extra: Record<string, unknown> = {}) => {
+      const h = harness(() =>
+        ok(frames(init(), text("Hi", "msg_1"), success({ result: "Hi", modelUsage, ...extra }))),
+      );
+      return ModelCallResult.parse(await h.adapter.invoke(request(), context(h))).modelLimits;
+    };
+    const own = { model: "claude-haiku-5-5", contextWindow: 200_000, maxOutputTokens: 64_000 };
+    expect(await limits({ "claude-haiku-5-5": stated(200_000) })).toEqual(own);
+    // Another model's row is a helper's, whatever its window.
+    expect(
+      await limits({ "claude-opus-5-5": stated(1_000_000), "claude-haiku-5-5": stated(200_000) }),
+    ).toEqual(own);
+    // The answer may be named by its dated snapshot.
+    expect(await limits({ "claude-haiku-5-5-20260901": stated(200_000) })).toEqual({
+      ...own,
+      model: "claude-haiku-5-5-20260901",
+    });
+    for (const modelUsage of [
+      undefined,
+      {},
+      { "claude-haiku-5-5": { costBasis: "list" } },
+      { "claude-haiku-5-5": stated(0, 0) },
+      { "claude-opus-5-5": stated(1_000_000) },
+      // A model the CLI does not know: its numbers are a default.
+      { "claude-haiku-5-5": stated(1_000_000, 32_000, "unknown") },
+      // Two rows of one model: neither is chosen.
+      {
+        "claude-haiku-5-5": stated(200_000),
+        "claude-haiku-5-5-20260901": stated(1_000_000),
+      },
+    ])
+      expect(await limits(modelUsage)).toBeUndefined();
+    // The correction of a structured reply overflowed: the window travels with it.
+    const overflowed = harness(() =>
+      ok(
+        frames(
+          init(),
+          text("{", "msg_1"),
+          success({
+            is_error: true,
+            terminal_reason: "blocking_limit",
+            api_error: "prompt_too_long",
+            result: "Prompt is too long",
+            modelUsage: { "claude-haiku-5-5": stated(200_000) },
+          }),
+        ),
+      ),
+    );
+    expect(await overflowed.adapter.invoke(request(), context(overflowed))).toMatchObject({
+      outcome: "incomplete",
+      modelLimits: own,
+      problem: { code: "context_overflow" },
+    });
+    // A cut capture may hide the row that contradicts this one.
+    const cut = harness(() => ({
+      ...ok(
+        frames(
+          init(),
+          text("Hi", "msg_1"),
+          success({ result: "Hi", modelUsage: { "claude-haiku-5-5": stated(200_000) } }),
+        ),
+      ),
+      stdoutEnded: false,
+    }));
+    expect((await cut.adapter.invoke(request(), context(cut))).modelLimits).toBeUndefined();
+  });
+
+  /** One response frame that states its input: fresh, read from and written to the cache. */
+  const counted = (
+    id: string,
+    [fresh, read, written]: [number, number, number?],
+    value = "Hi",
+    model?: string,
+  ) => {
+    const frame = assistant([{ type: "text", text: value }], model, id);
+    return {
+      ...frame,
+      message: {
+        ...frame.message,
+        usage: {
+          input_tokens: fresh,
+          cache_read_input_tokens: read,
+          ...(written === undefined ? {} : { cache_creation_input_tokens: written }),
+          output_tokens: 1,
+        },
+      },
+    };
+  };
+  const total = (fresh: number, read: number, written: number) => ({
+    ...usage,
+    input_tokens: fresh,
+    cache_read_input_tokens: read,
+    cache_creation_input_tokens: written,
+  });
+  /** A turn the CLI adds itself, as when it asks for a corrected structured reply. */
+  const correction = {
+    type: "user",
+    message: { role: "user", content: [{ type: "text", text: "Call StructuredOutput." }] },
+    parent_tool_use_id: null,
+  };
+  const listed = { "claude-haiku-5-5": stated(200_000) };
+
+  it("states the first response's input as this prompt's size, not the total of a corrected launch", async () => {
+    const run = async (sent: unknown[], extra: Record<string, unknown>) => {
+      const h = harness(() =>
+        ok(frames(init(), ...sent, success({ result: "Hi", modelUsage: listed, ...extra }))),
+      );
+      return ModelCallResult.parse(await h.adapter.invoke(request(), context(h)));
+    };
+    const own = { model: "claude-haiku-5-5", contextWindow: 200_000, maxOutputTokens: 64_000 };
+    // Both frames of the one response repeat its counts, cache included.
+    const plain = await run(
+      [counted("msg_1", [12, 100, 30], ""), counted("msg_1", [12, 100, 30])],
+      {
+        usage: total(12, 100, 30),
+      },
+    );
+    expect(plain.modelLimits).toEqual({ ...own, firstInputTokens: 142 });
+    // Two corrections: the launch read 142 + 150 + 160 tokens, the prompt was 142.
+    const corrected = await run(
+      [
+        counted("msg_1", [12, 100, 30]),
+        correction,
+        counted("msg_2", [8, 142, 0]),
+        correction,
+        counted("msg_3", [10, 150, 0]),
+      ],
+      { usage: total(30, 392, 30) },
+    );
+    expect(corrected.usage.input_tokens).toBe(452);
+    expect(corrected.modelLimits).toEqual({ ...own, firstInputTokens: 142 });
+    // A failed correction does not change what the first response read.
+    const failed = await run(
+      [counted("msg_1", [12, 100, 30]), correction, counted("msg_2", [8, 142, 0])],
+      {
+        usage: total(20, 242, 30),
+        subtype: "error_max_structured_output_retries",
+        is_error: true,
+      },
+    );
+    expect(failed).toMatchObject({ outcome: "incomplete", modelLimits: { firstInputTokens: 142 } });
+  });
+
+  it("names no first input the stream does not prove", async () => {
+    const first = counted("msg_1", [12, 100, 30]);
+    const usage = total(12, 100, 30);
+    const both = total(20, 242, 30);
+    const later = counted("msg_2", [8, 142, 0]);
+    const synthetic = assistant([{ type: "text", text: "API Error" }], "<synthetic>", "msg_0");
+    const side = { ...counted("msg_0", [1, 1, 1]), parent_tool_use_id: "toolu_1" };
+    const compacted = { type: "system", subtype: "compact_boundary", compact_metadata: {} };
+    const cases: Record<string, [unknown[], Record<string, unknown>?]> = {
+      "no counts on the response": [[text("Hi", "msg_1")]],
+      "a part of the input unreported": [[counted("msg_1", [12, 100])]],
+      "a zero count": [[counted("msg_1", [0, 0, 0])], { usage: total(0, 0, 0) }],
+      "frames of one response that disagree": [[first, counted("msg_1", [13, 100, 30])]],
+      "a later frame that states none": [[first, text("Hi", "msg_1")]],
+      "a total below it": [[first], { usage: total(2, 100, 30) }],
+      "a total no visible response explains": [[first], { usage: both }],
+      "a launch that reports no total": [[first], { usage: {} }],
+      "a correction whose own input is unknown": [
+        [first, correction, text("Hi", "msg_2")],
+        { usage: both },
+      ],
+      "a turn before it": [[correction, first]],
+      "a turn of the CLI's own before it": [[synthetic, first]],
+      "a side chain before it": [[side, first]],
+      "a retry before it": [[retry, first]],
+      "a retry after it": [[first, retry, later], { usage: both }],
+      "a resumed cut": [[first, resume(), later], { usage: both }],
+      "the CLI's own compaction": [[compacted, first]],
+      "a second start": [[init(), first]],
+      "another model's first response": [
+        [counted("msg_1", [12, 100, 30], "Hi", "claude-opus-5-5"), correction, later],
+        { usage: both },
+      ],
+    };
+    for (const [name, [sent, extra]] of Object.entries(cases)) {
+      const h = harness(() =>
+        ok(frames(init(), ...sent, success({ result: "Hi", modelUsage: listed, usage, ...extra }))),
+      );
+      const { modelLimits } = await h.adapter.invoke(request(), context(h));
+      expect(modelLimits, name).toMatchObject({ contextWindow: 200_000 });
+      expect(modelLimits, name).not.toHaveProperty("firstInputTokens");
+    }
+    // A proven substitution keeps the answering model's limits and sizes nothing.
+    const other = harness(() =>
+      ok(
+        frames(
+          init(),
+          counted("msg_1", [12, 100, 30], "Hi", "claude-opus-5-5"),
+          success({ result: "Hi", modelUsage: { "claude-opus-5-5": stated(1_000_000) }, usage }),
+        ),
+      ),
+    );
+    const catalog = await other.adapter.catalog({ profile, signal: new AbortController().signal });
+    const swapped = await other.adapter.invoke(
+      request(),
+      context(other, { catalog, catalogRead: catalog }),
+    );
+    expect(swapped.modelMismatch).toEqual({ requested: "haiku", observed: "claude-opus-5-5" });
+    expect(swapped.modelLimits).toEqual({
+      model: "claude-opus-5-5",
+      contextWindow: 1_000_000,
+      maxOutputTokens: 64_000,
+    });
+  });
+
+  it("never takes one context selection's window for another's", async () => {
+    const [plain, long] = ["claude-haiku-5-5", "claude-haiku-5-5[1m]"];
+    /** What one step states, and what the login's next catalog then repeats. */
+    const step = async (model: string, usage: Record<string, number>, rows: HarnessModel[]) => {
+      const h = harness(
+        () =>
+          ok(
+            frames(
+              init(),
+              counted("msg_1", [12, 100, 30]),
+              success({
+                result: "Hi",
+                modelUsage: Object.fromEntries(
+                  Object.entries(usage).map(([row, window]) => [row, stated(window)]),
+                ),
+              }),
+            ),
+          ),
+        { probeModels: vi.fn(async () => picker(rows)), resolveBin: () => process.execPath },
+      );
+      const signal = new AbortController().signal;
+      const read = () => h.adapter.catalog({ profile, signal, credentialGeneration: 1 });
+      const catalog = await read();
+      const result = await h.adapter.invoke(
+        request({ model }),
+        context(h, { catalog, catalogRead: catalog }),
+      );
+      const after = await read();
+      // The size of one prompt is that result's alone.
+      expect(JSON.stringify(after)).not.toContain("firstInputTokens");
+      return {
+        stated: result.modelLimits?.contextWindow,
+        first: result.modelLimits?.firstInputTokens,
+        catalog: after.models.map((entry) => entry.contextWindow),
+      };
+    };
+    const rows = [
+      live("haiku", plain),
+      live(plain, null),
+      live("haiku[1m]", long),
+      live("default", long),
+    ];
+    const nothing = {
+      stated: undefined,
+      first: undefined,
+      catalog: [null, null, null, null],
+    };
+    const short = { stated: 200_000, first: 142, catalog: [200_000, 200_000, null, null] };
+    const wide = { stated: 1_000_000, first: 142, catalog: [null, null, 1_000_000, 1_000_000] };
+    for (const model of ["haiku", plain]) {
+      expect(await step(model, { [plain]: 200_000 }, rows)).toEqual(short);
+      expect(await step(model, { [long]: 1_000_000 }, rows)).toEqual(nothing);
+    }
+    for (const model of ["haiku[1m]", "default", long]) {
+      expect(await step(model, { [long]: 1_000_000 }, rows)).toEqual(wide);
+      // 2.1.358 drops the selector from the row of a model with one window. The
+      // number is what it states for this launch, whatever that is, and still
+      // says nothing about the row a caller lists without the selector.
+      expect(await step(model, { [plain]: 1_000_000 }, rows)).toEqual(wide);
+      expect((await step(model, { [plain]: 200_000 }, rows)).catalog).toEqual([
+        null,
+        null,
+        200_000,
+        200_000,
+      ]);
+      expect(await step(model, { [`${plain}[2m]`]: 2_000_000 }, rows)).toEqual(nothing);
+    }
+    // Both rows at once: neither is chosen.
+    for (const model of ["haiku", "haiku[1m]"])
+      expect(await step(model, { [plain]: 200_000, [long]: 1_000_000 }, rows)).toEqual(nothing);
+    // A resolution that names the model without the selector does not merge them.
+    const bare = [live("haiku", plain), live("haiku[1m]", plain)];
+    for (const row of [plain, long])
+      expect((await step("haiku[1m]", { [row]: 1_000_000 }, bare)).catalog).toEqual([
+        null,
+        1_000_000,
+      ]);
+    // Nothing resolves this alias: the row is reported under its own name, and
+    // no catalog row repeats it.
+    const unlisted = [live(plain, null), live("haiku[1m]", long)];
+    expect(await step("haiku", { [long]: 1_000_000 }, unlisted)).toMatchObject({
+      stated: 1_000_000,
+      catalog: [null, null],
+    });
+  });
+
+  it("repeats a login's observed limits in its catalog, marked, until its sign-in or program changes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cx-claude-limits-"));
+    roots.push(root);
+    const { bin } = replaceableLauncher(root);
+    let answering = "claude-haiku-5-5";
+    const setup = () =>
+      harness(
+        () =>
+          ok(
+            frames(
+              init(),
+              assistant([{ type: "text", text: "Hi" }], answering),
+              success({ result: "Hi", modelUsage: { [answering]: stated(200_000) } }),
+            ),
+          ),
+        {
+          resolveBin: () => bin,
+          probeModels: vi.fn(async () =>
+            picker([
+              live("haiku", "claude-haiku-5-5"),
+              live("claude-haiku-5-5", null),
+              live("haiku[1m]", "claude-haiku-5-5[1m]"),
+              live("claude-opus-5-5", null),
+            ]),
+          ),
+        },
+      );
+    const h = setup();
+    const signal = new AbortController().signal;
+    const read = async (credentialGeneration = 1, of = h, login = profile) =>
+      ControlModelCatalogResponse.parse(
+        await of.adapter.catalog({ profile: login, signal, credentialGeneration }),
+      );
+    const windows = (catalog: ControlModelCatalogResponse) =>
+      Object.fromEntries(catalog.models.map((row) => [row.id, row.contextWindow]));
+    const nothing = {
+      haiku: null,
+      "claude-haiku-5-5": null,
+      "haiku[1m]": null,
+      "claude-opus-5-5": null,
+    };
+    const step = async (credentialGeneration = 1) => {
+      const catalog = await h.adapter.catalog({ profile, signal, credentialGeneration });
+      return h.adapter.invoke(request(), context(h, { catalog, catalogRead: catalog }));
+    };
+    // Nothing is known, and nothing is claimed, before the first answer.
+    const before = await read();
+    expect(windows(before)).toEqual(nothing);
+    expect(before.models.every((row) => row.limitsObservation === undefined)).toBe(true);
+    expect((await step()).outcome).toBe("completed");
+
+    const after = await read();
+    // The alias and its exact id share one model; `[1m]` is another selection
+    // of it, and its name states no window.
+    expect(windows(after)).toEqual({
+      ...nothing,
+      haiku: 200_000,
+      "claude-haiku-5-5": 200_000,
+    });
+    expect(after.models[0]).toMatchObject({
+      maxOutputTokens: 64_000,
+      limitsObservation: { model: "claude-haiku-5-5", observedAt: "2026-12-19T00:00:00.000Z" },
+    });
+    expect(after.models[3]?.limitsObservation).toBeUndefined();
+    // The rest of the read, and its identity, stay as they were.
+    expect(after.capabilityFingerprint).toBe(before.capabilityFingerprint);
+
+    // Another login, an unknown or later sign-in and a new engine know nothing.
+    expect(windows(await read(1, h, { ...profile, profile_id: "claude-b" }))).toEqual(nothing);
+    expect(windows(await read(Number.NaN))).toEqual(nothing);
+    expect(windows(await read(2))).toEqual(nothing);
+    expect(windows(await read(1, setup()))).toEqual(nothing);
+
+    // A substituted answer says nothing about the requested model.
+    answering = "claude-opus-5-5";
+    invalidateProgramObservations("claude");
+    expect(windows(await read())).toEqual(nothing);
+    expect((await step()).modelMismatch).toEqual({
+      requested: "haiku",
+      observed: "claude-opus-5-5",
+    });
+    expect(windows(await read())).toEqual(nothing);
+  });
+
+  it.each(["program", "sign-in"])(
+    "keeps the newer limits when a step begun before a %s change ends last",
+    async (change) => {
+      const root = mkdtempSync(join(tmpdir(), "cx-claude-limits-"));
+      roots.push(root);
+      const { bin, replace } = replaceableLauncher(root);
+      const ends: Array<(window: number) => void> = [];
+      const h = harness(
+        () =>
+          new Promise((resolve) => {
+            ends.push((window) =>
+              resolve(
+                ok(
+                  frames(
+                    init(),
+                    assistant([{ type: "text", text: "Hi" }], "claude-haiku-5-5"),
+                    success({
+                      result: "Hi",
+                      modelUsage: { "claude-haiku-5-5": stated(window) },
+                    }),
+                  ),
+                ),
+              ),
+            );
+          }),
+        { resolveBin: () => bin },
+      );
+      const signal = new AbortController().signal;
+      let credentialGeneration = 1;
+      const read = () => h.adapter.catalog({ profile, signal, credentialGeneration });
+      const begin = async () => {
+        const catalog = await read();
+        const at = ends.length;
+        const result = h.adapter.invoke(request(), context(h, { catalog, catalogRead: catalog }));
+        await vi.waitFor(() => expect(ends).toHaveLength(at + 1));
+        return { result, end: ends[at]! };
+      };
+      const window = async () => (await read()).models[0]!.contextWindow;
+
+      const old = await begin();
+      if (change === "program") {
+        replace(1);
+        invalidateProgramObservations("claude");
+      } else credentialGeneration = 2;
+      const current = await begin();
+      current.end(1_000_000);
+      expect((await current.result).modelLimits?.contextWindow).toBe(1_000_000);
+      expect(await window()).toBe(1_000_000);
+      // The old step still returns what its own launch stated.
+      old.end(200_000);
+      expect((await old.result).modelLimits?.contextWindow).toBe(200_000);
+      expect(await window()).toBe(1_000_000);
+    },
+  );
+
   it("withholds a reply the CLI resumed after a cut, and calls a reply without an ending incomplete", async () => {
     // Continued or started over after the cut, the stream looks the same and
     // the CLI ends the turn either way: neither the join nor the later part is proven.
@@ -1610,6 +2052,116 @@ describe("createClaudeModelAdapter", () => {
     const family = await refusedBy(window("seven_day_opus"));
     expect(family).toMatchObject({ quotaScope: { constraint_id: "seven_day_opus" } });
     expect(family?.resetsAt).toBeUndefined();
+  });
+
+  it("types a size refusal, unsent only when the stream shows no other request", async () => {
+    const refusal = (extra: Record<string, unknown>) =>
+      success({
+        is_error: true,
+        total_cost_usd: 0,
+        stop_reason: "stop_sequence",
+        usage: noUsage,
+        modelUsage: {},
+        api_error: "prompt_too_long",
+        result: "Prompt is too long",
+        ...extra,
+      });
+    // The CLI's own check, before a request; the provider's HTTP 400, after one.
+    const local = (extra: Record<string, unknown> = {}) =>
+      refusal({ terminal_reason: "blocking_limit", ...extra });
+    const provider = (extra: Record<string, unknown> = {}) =>
+      refusal({ terminal_reason: "prompt_too_long", api_error_status: 400, ...extra });
+    const run = async (...values: unknown[]) => {
+      const h = harness(() => ok(frames(init(), ...values)));
+      const { outcome, problem } = ModelCallResult.parse(
+        await h.adapter.invoke(request(), context(h)),
+      );
+      const { cause, generation } = problem!.context.failure as Record<string, unknown>;
+      return [outcome, problem!.code, cause, generation];
+    };
+    const overflow = ["context_overflow", "context_overflow"];
+    const failed = ["failed", ...overflow, "not_started"];
+    const unknown = ["unknown", ...overflow, "unknown"];
+    const recorded = readFileSync(
+      new URL("../fixtures/signals/terminal-blocking-limit.jsonl", import.meta.url),
+      "utf8",
+    ).replace('"apiKeySource":"ANTHROPIC_API_KEY"', '"apiKeySource":"none"');
+    const h = harness(() => ok(recorded));
+    const result = await h.adapter.invoke(request(), context(h));
+    expect(result).toMatchObject({
+      outcome: "failed",
+      message: null,
+      route: { model: null },
+      problem: {
+        code: "context_overflow",
+        retryable: false,
+        context: {
+          terminalReason: "blocking_limit",
+          failure: { cause: "context_overflow", scope: "request", generation: "not_started" },
+        },
+      },
+    });
+    expect(result.problem?.context.httpStatus).toBeUndefined();
+    expect(await run(local())).toEqual(failed);
+    expect(await run(provider())).toEqual(failed);
+
+    for (const refused of [local, provider]) {
+      // A retried attempt, or an unread line, may hide a generation.
+      expect(await run({ ...retry, error_status: 529 }, refused())).toEqual(unknown);
+      // A structured reply's correction overflowed: its first response is real.
+      expect(await run(text("{", "msg_1"), refused({ usage }))).toEqual([
+        "incomplete",
+        ...overflow,
+        "started",
+      ]);
+    }
+    // The CLI's own check follows whatever it sent before, reported or not: its
+    // result must itself count zero everywhere and name no model.
+    const before: unknown[][] = [
+      ...(["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] as const).map(
+        (count) => [local({ usage: { ...noUsage, [count]: 50 } })],
+      ),
+      // A missing or malformed count is no zero.
+      ...Object.keys(noUsage).flatMap((count) => [
+        [local({ usage: { ...noUsage, [count]: undefined } })],
+        [local({ usage: { ...noUsage, [count]: "0" } })],
+      ]),
+      [local({ usage: undefined })],
+      [local({ modelUsage: { "claude-haiku-5-5": {} } })],
+      [local({ modelUsage: undefined })],
+      // The CLI's own compaction asks for a summary, whatever became of it.
+      [{ type: "system", subtype: "status", status: "compacting" }, local()],
+      [{ type: "system", subtype: "status", compact_result: "failed" }, local()],
+      // Two results, even alike.
+      [local(), local()],
+    ];
+    for (const values of before) expect(await run(...values)).toEqual(unknown);
+    for (const broken of [
+      { ...ok(frames(init(), local())), stdoutEnded: false },
+      ok(`${frames(init(), local())}{"type":`),
+    ]) {
+      const cut = harness(() => broken);
+      expect((await cut.adapter.invoke(request(), context(cut))).problem).toMatchObject({
+        code: "context_overflow",
+        context: { failure: { generation: "unknown" } },
+      });
+    }
+    // The provider's refusal keeps the verdict it always had.
+    expect(await run(provider({ usage: undefined, modelUsage: undefined }))).toEqual(failed);
+    // A refusing window or HTTP 429 outranks either, and 413 names no window.
+    for (const refused of [local, provider])
+      expect((await run(refused({ api_error_status: 429 })))[1]).toBe("rate_limited");
+    expect((await run(refusal({ terminal_reason: "api_error", api_error_status: 413 })))[1]).toBe(
+      "request_too_large",
+    );
+    // The terminal name alone proves no size, and result text never does.
+    for (const api_error of [undefined, null, "rate_limit"])
+      expect(await run(local({ api_error }))).toEqual([
+        "unknown",
+        "provider_failed",
+        "unknown",
+        "unknown",
+      ]);
   });
 
   it("maps API statuses, and a visible retry leaves the generation unknown", async () => {
@@ -2433,6 +2985,146 @@ describe("createClaudeModelAdapter", () => {
     expect(h.calls).toHaveLength(1);
   });
 
+  describe("the cache options at the launch", () => {
+    const TTL = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+    const both = { promptCacheTtl: "1h", cachePrefixMessages: 2 };
+    beforeEach(() => {
+      for (const name of Object.keys(process.env))
+        if (/PROMPT_CACH/.test(name)) vi.stubEnv(name, undefined);
+    });
+    /** The lifetime variable of the child's environment and the breakpoint sent;
+     * with `rows`, after the catalog read that resolves its aliases. */
+    const launched = async (
+      options: Record<string, unknown>,
+      {
+        version = "2.1.358" as string | null,
+        model = "haiku",
+        rows = undefined as HarnessModel[] | undefined,
+      } = {},
+    ) => {
+      const observeProgram = vi.fn(async () => installed(version));
+      const h = harness(hello, { observeProgram, probeModels: vi.fn(async () => picker(rows)) });
+      const signal = new AbortController().signal;
+      const catalog = rows && (await h.adapter.catalog({ profile, signal }));
+      const result = await h.adapter.invoke(
+        request({ options, model }),
+        context(h, catalog && { catalog, catalogRead: catalog }),
+      );
+      expect(result.outcome).toBe("completed");
+      const { env, frame, input } = h.calls.at(-1)!;
+      // Whatever the caller's environment forces or disables stays there.
+      for (const name of Object.keys(env))
+        if (name !== TTL) expect(name).not.toMatch(/PROMPT_CACH/);
+      const mark = frame.message.content[0].cache_control;
+      return { sent: [env[TTL], mark?.ttl], asked: observeProgram.mock.calls.length, input };
+    };
+
+    it("gives the CLI's breakpoints and the caller's one lifetime", async () => {
+      expect((await launched(both)).sent).toEqual(["1h", "1h"]);
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual(["5m", "5m"]);
+      expect((await launched({ promptCacheTtl: "1h" })).sent).toEqual(["1h", undefined]);
+    });
+
+    it("follows an inherited native lifetime instead of clearing it", async () => {
+      vi.stubEnv(TTL, "1h");
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual(["1h", "1h"]);
+      expect((await launched({ ...both, promptCacheTtl: "5m" })).sent).toEqual(["5m", "5m"]);
+      vi.stubEnv(TTL, undefined);
+      vi.stubEnv("ENABLE_PROMPT_CACHING_1H", "1");
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual(["1h", "1h"]);
+      // The CLI ranks a force above the variable, so an hour of ours would
+      // follow its five minutes and the provider would refuse the request.
+      vi.stubEnv("FORCE_PROMPT_CACHING_5M", "true");
+      expect((await launched(both)).sent).toEqual(["5m", "5m"]);
+    });
+
+    it("places no breakpoint where a native control turns caching off", async () => {
+      vi.stubEnv("DISABLE_PROMPT_CACHING_OPUS", "1");
+      // The selected read says which model an alias stands for (prompt-cache.test.ts).
+      const rows = [live("default", "claude-sonnet-5-6"), live("opus", "claude-opus-5-6")];
+      for (const model of ["opus", "opus[1m]", "claude-opus-5-6"])
+        expect((await launched(both, { model, rows })).sent, model).toEqual(["1h", undefined]);
+      expect((await launched(both, { model: "default", rows })).sent).toEqual(["1h", "1h"]);
+      expect((await launched(both, { model: "default" })).sent).toEqual(["1h", undefined]);
+      vi.stubEnv("DISABLE_PROMPT_CACHING", "1");
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual([undefined, undefined]);
+    });
+
+    it("sends the plain request where the CLI is not known to forward a breakpoint", async () => {
+      const plain = await launched({});
+      expect(plain).toMatchObject({ sent: [undefined, undefined], asked: 0 });
+      for (const version of ["2.1.354", "2.0.999", "development build", null]) {
+        const old = await launched({ cachePrefixMessages: 2 }, { version });
+        expect(old.sent).toEqual([undefined, undefined]);
+        expect(old.input).toBe(plain.input);
+      }
+      expect((await launched(both, { version: "2.2.0" })).sent).toEqual(["1h", "1h"]);
+    });
+
+    it("lists each option only for a version proven to honor it", async () => {
+      const signal = new AbortController().signal;
+      const listed = async (...versions: Array<string | null>) => {
+        const observeProgram = vi.fn();
+        for (const version of versions) observeProgram.mockResolvedValueOnce(installed(version));
+        const { models } = await harness(hello, { observeProgram }).adapter.catalog({
+          profile,
+          signal,
+        });
+        return models[0]!.supportedOptions.filter((option) => /cache/i.test(option));
+      };
+      expect(await listed("2.1.241")).toEqual([]);
+      expect(await listed("2.1.354")).toEqual(["promptCacheTtl"]);
+      expect(await listed("2.1.355")).toEqual(["cachePrefixMessages", "promptCacheTtl"]);
+      // A version not remembered yet is asked for once; no answer lists nothing.
+      expect(await listed(null, "2.1.358")).toEqual(["cachePrefixMessages", "promptCacheTtl"]);
+      expect(await listed(null, null)).toEqual([]);
+    });
+  });
+
+  it("reports the lifetime the usage shows, only to a caller that asked", async () => {
+    const wrote = (five: number, hour: number) => () =>
+      ok(
+        frames(
+          init(),
+          assistant([{ type: "text", text: "Hi" }]),
+          success({
+            result: "Hi",
+            usage: {
+              ...usage,
+              cache_creation: { ephemeral_5m_input_tokens: five, ephemeral_1h_input_tokens: hour },
+            },
+          }),
+        ),
+      );
+    const applied = async (respond: () => ClaudeModelSpawnResult, options = {}) => {
+      const h = harness(respond);
+      const result = await h.adapter.invoke(request({ options }), context(h));
+      return ModelCallResult.parse(result).appliedOptions;
+    };
+    const asked = { promptCacheTtl: "1h", cachePrefixMessages: 2 };
+    expect(await applied(wrote(0, 30), asked)).toEqual({ promptCacheTtl: "1h" });
+    // What the provider reports, not what was asked for.
+    expect(await applied(wrote(30, 0), asked)).toEqual({ promptCacheTtl: "5m" });
+    // Both, neither or no split name no single lifetime.
+    expect(await applied(wrote(10, 20), asked)).toEqual({});
+    expect(await applied(wrote(0, 0), asked)).toEqual({});
+    expect(await applied(hello, asked)).toEqual({});
+    expect(await applied(wrote(0, 30))).toEqual({});
+  });
+
+  it("refuses a prefix longer than the conversation before it checks the login", async () => {
+    const h = harness(hello);
+    const refused = await h.adapter.invoke(
+      request({ options: { cachePrefixMessages: 3 } }),
+      context(h),
+    );
+    expect(refused.problem).toMatchObject({
+      code: "invalid_request",
+      context: { parameter: "cachePrefixMessages" },
+    });
+    expect(h.order).toEqual([]);
+  });
+
   it("refuses a model id with a NUL before it checks the login or dispatches", async () => {
     const h = harness(hello);
     const refused = ModelCallResult.parse(
@@ -2550,7 +3242,7 @@ describe("createClaudeModelAdapter", () => {
       label: "Haiku",
       reasoningEfforts: LADDER,
       reasoningEffortsVerified: false,
-      supportedOptions: ["toolChoice", "reasoningEffort", "parallelToolCalls"],
+      supportedOptions: ["toolChoice", "reasoningEffort", "parallelToolCalls", "promptCacheTtl"],
     });
     // Selection too captures the picker itself (no Agent cache), dated by that capture.
     const selection = await h.adapter.catalog({ profile, signal, reuseCatalog: true });
@@ -2824,6 +3516,8 @@ describe("createClaudeModelAdapter", () => {
       });
       expect(observeProgram.mock.calls).toEqual([
         [expect.anything(), expect.anything(), "claude", { probe: false }],
+        // Only an unknown version is asked for, once per binary (program observer).
+        ...(version === null ? [[expect.anything(), expect.anything(), "claude"]] : []),
       ]);
     }
   });

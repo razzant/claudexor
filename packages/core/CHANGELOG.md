@@ -1,5 +1,25 @@
 # @claudexor/core
 
+## 6.11.0
+
+### Patch Changes
+
+- e9b86b2: Fix Antigravity running shell commands in the previous, possibly deleted, folder after Continue or a thread turn moved the work to another one (#839). The CLI binds a conversation to the folder it was created in, so Claudexor now records that folder and resumes the conversation only there; a link put in its place later is another folder, whichever harness continues the work. Anywhere else, or when the folder was never recorded, it starts a new conversation from the recorded work and says why; the account and model are chosen as for any other run.
+
+  After Continue, a new session that continues work which was, or may have been, done in another folder is told which folder to work in and, when known, where that work's saved patch is. This holds for every harness and also when a fallback model or another account takes over; neither its notice nor its evidence index calls the workspace unchanged.
+
+  Threads keep their earlier work in more cases. Turns after a project was relinked still get the earlier answers, unfinished output and plan while those runs are retained. A run sent to the daemon socket with only a thread ID gets the conversation and records how it continued. Council, Deep Scan and best-of participants no longer share one history file: each reads its own, with the turns its session missed or, when it starts a new one, the whole conversation. In a long thread the saved summary of the oldest turns is reused only for exactly the turns it was made from, so a new session is not given one that leaves out the beginning. An earlier turn that stopped without any text names its event log, where any commands it ran are.
+
+  Antigravity conversations saved before this version are handed over this way once, and a long thread's saved summary is made anew when next needed. Resuming in the same folder works as before.
+
+- 7e983eb: Install and update Cursor CLI on Windows from Claudexor (#667). `harness install cursor` and `harness update cursor` run Cursor's own installer for a missing program or for the build that `%LOCALAPPDATA%\cursor-agent\cursor-agent.cmd` starts; an override, another selected copy and a linked, incomplete or ambiguous build stay as they are, with the reason. That installer also puts its folder first on the user PATH before it downloads anything, replaces the `agent` and `cursor-agent` commands, even where Grok had taken `agent`, and lets Cursor remove older builds. To end Cursor's own switch of `agent` to Grok, it may start `cursor-agent` once, which can activate an update Cursor had staged. Claudexor states this before the terminal question; without a terminal it runs only with the new `--accept-installer-effects` beside `--yes`. The Control API neither offers nor queues it and answers with those effects and commands. An installer that puts no new, startable copy of its build in place is reported as a failure, even when it exits with code 0 and another build still works; installing the same build again succeeds unless an agent still runs from the copy an earlier reinstall moved aside. `harness update` also accepts `--dry-run`. When the output of `harness install` or `harness update` leads to a file or a pipe, the question now appears on stderr. When a program does not answer `--version`, receipts and inventory now say how each check ended (timeout, exit code, signal or error code), without the program's output, and that alone no longer counts as a change.
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+  - @claudexor/schema@6.11.0
+  - @claudexor/util@6.11.0
+
 ## 6.10.0
 
 ### Patch Changes

@@ -1,5 +1,19 @@
 # @claudexor/harness-codex
 
+## 6.11.0
+
+### Patch Changes
+
+- A caller of the opt-in Claude Code model source can now let the provider reuse its conversation history. Until now only the system prompt could be read from the prompt cache and every step wrote the whole history again, because Claude Code marks the end of the request behind a section of its own and never the history. The new optional `options.cachePrefixMessages` says how many leading messages the caller will repeat unchanged, and one cache breakpoint goes where they end; what the model reads does not change. The new optional `options.promptCacheTtl` (`5m` or `1h`) sets one lifetime for every cache entry of the step, and `appliedOptions.promptCacheTtl` returns the lifetime the usage reported. Cache variables set in the daemon's environment, such as `FORCE_PROMPT_CACHING_5M` and `DISABLE_PROMPT_CACHING`, still apply. The breakpoint needs Claude Code 2.1.355 or later; with an older one the step is served without it. Requests without these options are sent as before. Check the model's `supportedOptions` before sending them: Codex refuses both.
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+  - @claudexor/schema@6.11.0
+  - @claudexor/core@6.11.0
+  - @claudexor/secrets@6.11.0
+  - @claudexor/util@6.11.0
+
 ## 6.10.0
 
 ### Patch Changes

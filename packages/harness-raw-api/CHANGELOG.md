@@ -1,5 +1,18 @@
 # @claudexor/harness-raw-api
 
+## 6.11.0
+
+### Patch Changes
+
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+  - @claudexor/schema@6.11.0
+  - @claudexor/core@6.11.0
+  - @claudexor/secrets@6.11.0
+  - @claudexor/util@6.11.0
+
 ## 6.10.0
 
 ### Patch Changes

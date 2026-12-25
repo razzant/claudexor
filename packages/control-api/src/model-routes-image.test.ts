@@ -81,6 +81,7 @@ describe("image model operations over HTTP", () => {
       "captureFailureEvidence",
       "captureRoutingEvidence",
       "typedRefusals",
+      "includeModelLimits",
     ]) {
       const refused = await request(
         `/model-operations?requestKind=image&${flag}=true`,

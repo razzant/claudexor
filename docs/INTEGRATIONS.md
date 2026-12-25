@@ -217,8 +217,16 @@ architecture reference. For a caller this means:
 
 - Allow for startup latency. A healthy step can first run three `auth status`
   checks (account admission, catalog and dispatch) and a prompt-free picker
-  read. Cold preparation may also query `--help` and `--version` with provider
-  keys and selectors removed. Only the inference launch receives the conversation.
+  read. Auto ranks the connected logins by what is already known and stops at
+  the first that is signed in and lists the model, so their number alone adds
+  nothing. Each login passed over adds its own check, and its picker read if it
+  is signed in. Send a selector exactly as a catalog row's `id` shows it: for
+  one the first login does not list, such as `opus` where the row is
+  `opus[1m]`, every step checks and reads the others until one lists it, and
+  all of them if none does. `opus` and `opus[1m]` can differ in context window,
+  so the engine does not replace one with the other. Cold preparation
+  may also query `--help` and `--version` with provider keys and selectors
+  removed. Only the inference launch receives the conversation.
 - Repeated requests can consume extra quota. `usage` gives the CLI's top-level
   counters. They can omit auxiliary calls that contribute to `total_cost_usd`.
   A helper in `modelUsage` does not identify the answering model. On a visible
@@ -231,6 +239,35 @@ architecture reference. For a caller this means:
   or restarted it, and the quota may already be spent. Any other doubtful stream
   is withheld the same way. Creating another operation to try again is your
   decision.
+- A conversation that is too long returns `context_overflow` (`failure.cause`
+  `context_overflow`, scope `request`), so shorten it before the next
+  operation; `terminalReason` tells the two refusals apart. `blocking_limit` is
+  the CLI's own size check, normally before it sends anything.
+  `prompt_too_long` is the provider's HTTP 400. Read the code whatever the
+  `outcome` is. The outcome is `failed`, with generation `not_started`, when
+  nothing in the stream points to an earlier request. After an attempt that the
+  CLI repeated or a line that could not be read it is `unknown`, as it is for a
+  `blocking_limit` whose result does not itself count zero use, and after
+  output `incomplete`: the size refusal stands, but an earlier request may have
+  used quota.
+- If `post:model-operations` in `GET /v2/operations` advertises
+  `includeModelLimits`, create the operation with `includeModelLimits=true` to
+  receive `modelLimits` in its result; without it the result keeps its earlier
+  shape. It gives the `contextWindow` and `maxOutputTokens` that
+  the installed CLI states for the answering `model` on that login, not a
+  provider measurement. A request refused before generating names none, and
+  neither does a model whose price the CLI does not know, because it reports
+  assumed numbers for those. Numbers stated for another context selector than you
+  selected are left out too. `model` is the CLI's own row name and may lack the
+  `[1m]` you asked with.
+- `firstInputTokens` in `modelLimits`, when present, is the input the provider counted
+  for the first response of that launch, cache reads and writes included. Use it
+  to calibrate your own estimate of how large a request becomes. Do not use
+  `usage.input_tokens` for that: it is the total of the launch and grows with
+  every internal correction. The field is neither a billing total nor a count of
+  requests, and catalogs never repeat it. It is absent after a retry, a resumed
+  reply or a model substitution and whenever the stream's own counts do not add
+  up, so treat a missing value as unknown and keep your last calibration.
 - Functions travel as text. A structured reply is accepted only from the CLI's
   native structured-output carrier, which enforces one fixed top-level shape.
   The engine also checks declared function names, object arguments and required
@@ -249,10 +286,50 @@ architecture reference. For a caller this means:
   sending only the turn's text would change the input. Resend the turn without the
   field for stateless replay. The request's own `nativeContinuation` is accepted
   and ignored; the result carries null when the request carried the field.
-- The CLI places the prompt-cache breakpoints. On stock CLI 2.1.353 against a
-  loopback provider the two system-prompt breakpoints stayed stable across
-  launches and the history breakpoint moved as the conversation grew, so budget
-  for resending the whole history at every step. Real cache hits and
+- To let the provider reuse the history, send `options.cachePrefixMessages`: how
+  many leading messages (system and developer ones included) you will send again
+  unchanged in the next step. Put a clock, cost facts or anything else that
+  changes per step after them. One cache breakpoint goes where they end, except
+  among the leading system and developer messages: those become one system
+  prompt, sent ahead of the history, and no separate mark fits between them. With
+  `[system rules, developer "cost: $1", user, …]`, a new cost in the second
+  message changes that prompt, and the whole history is written again even with
+  `cachePrefixMessages: 1`. Send such a message after the unchanged ones. Without
+  the option only the system prompt is reusable and each step writes the whole
+  history again, even if it only grew. The next step can read that prefix when:
+  - it runs on the same account with the same model, functions, `toolChoice`,
+    `parallelToolCalls` and `reasoningEffort`, and starts after the previous
+    reply began;
+  - it repeats those messages exactly, including string versus parts;
+  - its own breakpoint is at most 19 content blocks further on. A message is one
+    block and each image in it adds two. Beyond that the provider does not look
+    back, and the history is written again once;
+  - no image was added or removed anywhere in the conversation, the tail
+    included.
+- `options.promptCacheTtl` (`5m` or `1h`) sets the lifetime of every cache
+  entry the step writes, the CLI's own included. Omitted beside
+  `cachePrefixMessages`, a lifetime set in the daemon's own environment
+  applies, else `5m`; with both options omitted the CLI's default stands (one
+  hour on a subscription within its included usage, otherwise five minutes). At
+  [list
+  prices](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing)
+  a five-minute write costs 1.25 times and a one-hour write 2 times uncached
+  input, and a read 0.1 times or less, so an hour pays when steps are often
+  more than five minutes apart. How a subscription weighs them is not
+  published. `promptCacheTtl` in the result's `appliedOptions` returns the
+  lifetime the usage reported when all writes had the same one;
+  `usage.cached_input_tokens` and `usage.cache_write_tokens` show the effect.
+- Send either cache option only if the model's `supportedOptions` lists it. An
+  older engine rejects the unknown field, and Codex, which caches prefixes by
+  itself, refuses both as `unsupported_parameter`. Claude Code lists them by
+  its installed version: `promptCacheTtl` from 2.1.242, `cachePrefixMessages`
+  from 2.1.355. On an older one the step is served without the breakpoint.
+  Native controls in the daemon's environment still apply:
+  `FORCE_PROMPT_CACHING_5M` makes every entry five minutes, and
+  `DISABLE_PROMPT_CACHING` removes the breakpoint too, as does
+  `DISABLE_PROMPT_CACHING_<FAMILY>` for a model of that family and for an alias
+  the selected catalog does not resolve. The breakpoint and its shared prefix are
+  proven with the stock CLI against a loopback provider; real cache hits and
   subscription usage have not been measured.
 - Three views list Claude models and answer different questions. A selected-account
   read of the `claude` source catalog captures the CLI picker afresh (identical
@@ -264,8 +341,16 @@ architecture reference. For a caller this means:
   explicit Accounts refresh or a restart discards it. Check `observedAt`; only the
   selected-account read is current, and it is the one a model operation selects
   on. A row shows that the picker lists the model for that login, not
-  entitlement; context window, output limit and input modalities stay unknown, and
-  an explicit model the picker omits is still attempted. The Agent catalog
+  entitlement; input modalities stay unknown, and an explicit model the picker
+  omits is still attempted. The picker names no limits either. After a step
+  answered, a selected-account read repeats that login's last `modelLimits` on
+  every row that resolves to the same exact model, with `limitsObservation`
+  (`model`, `observedAt`) as the mark. Add `includeModelLimits=true` to that read
+  or to `view=accounts`; otherwise the rows keep their older shape with null
+  limits, even with `includeAdmission=true`. The accounts view shows what was known when it was
+  retained. A sign-in change, a Claude program change or a daemon restart forgets
+  the numbers. Until the first answer a caller has to size requests itself. The
+  Agent catalog
   (`GET /v2/harnesses/:id/models`, id `claude`) adds frozen hint rows and caches
   for an hour, and its account view keeps retained observations. Use the Agent
   views to choose Agent models and the source views to decide what a model

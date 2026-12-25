@@ -259,6 +259,16 @@ fixtures:
     cli_version: "2.1.281"
     recorded_at: "2026-09-24"
     sanitized: "ids, environment fingerprint"
+  # The unmodified CLI in an empty isolated state with a dummy key and a
+  # loopback provider that received no request: about 5 MB of text was refused
+  # by the CLI's own size check. The result carries terminal_reason
+  # "blocking_limit", api_error "prompt_too_long", a null api_error_status, no
+  # usage and an empty modelUsage. Pins the shape, not a measured context limit.
+  signals/terminal-blocking-limit.jsonl:
+    source: recorded
+    cli_version: "2.1.358"
+    recorded_at: "2026-12-24"
+    sanitized: "ids, paths, bundled agents and plugins"
   # SYNTHETIC — to be replaced at the next paid smoke that trips a real
   # auto-compaction. A cheap live compact_boundary was not reachable (a
   # single-exchange -p run cannot be compacted; stuffing context to the

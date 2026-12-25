@@ -68,6 +68,11 @@ interface ProviderMessage {
   lastText: string;
   /** The input context that response read, cache included; null when unreported. */
   input: number | null;
+  /** Every frame of it repeated that same known input. */
+  inputAgreed: boolean;
+  /** No other assistant frame of the launch came before it, side chains and the
+   * CLI's own turns included. */
+  leads: boolean;
   /** What the stream showed between the previous response (or the launch) and this one. */
   before: Marker[];
 }
@@ -93,6 +98,8 @@ export interface ParsedStream {
   /** Resume turns the CLI sent after a cut reply. */
   resumes: number;
   compaction: Record<string, unknown> | null;
+  /** The CLI announced its own compaction, whatever became of it. */
+  compacting: boolean;
   /** A positive `system/thinking_tokens` estimate: the model was generating.
    * Progress only; the estimate never becomes a usage total. */
   thinking: boolean;
@@ -135,11 +142,13 @@ export function parseStream(
     apiRetries: [],
     resumes: 0,
     compaction: null,
+    compacting: false,
     thinking: false,
   };
   let gap: Marker[] = [];
   let open: ProviderMessage | null = null;
   let receipt = 0;
+  let answering = false;
   for (let start = 0; start < stdout.length;) {
     const end = stdout.indexOf(0x0a, start);
     const terminated = end >= 0;
@@ -170,6 +179,11 @@ export function parseStream(
       } else if (frame.subtype === "compact_boundary")
         parsed.compaction = record(frame.compact_metadata) ?? {};
       else if (
+        frame.subtype === "status" &&
+        (frame.status === "compacting" || nonBlank(frame.compact_result) !== null)
+      )
+        parsed.compacting = true;
+      else if (
         frame.subtype === "thinking_tokens" &&
         ((counter(frame.estimated_tokens) ?? 0) > 0 ||
           (counter(frame.estimated_tokens_delta) ?? 0) > 0)
@@ -191,6 +205,8 @@ export function parseStream(
         if (block?.type === "tool_use" && typeof block.id === "string")
           parsed.toolUses.set(block.id, String(block.name ?? ""));
       const model = nonBlank(message?.model);
+      const leads = !answering;
+      answering = true;
       // The CLI's own error turn, never a provider response.
       if (model === "<synthetic>") continue;
       parsed.providerFrames += 1;
@@ -199,18 +215,21 @@ export function parseStream(
       // same id after a retry or another turn is a new attempt, and a frame
       // with no id proves no continuity: each is a response of its own.
       const id = nonBlank(message?.id);
+      const input = claudeUsage(message?.usage).input_tokens;
       if (!open || gap.length > 0 || id === null || open.id !== id) {
         open = {
           id,
           model,
           text: "",
           lastText: "",
-          input: claudeUsage(message?.usage).input_tokens,
+          input,
+          inputAgreed: input !== null,
+          leads,
           before: gap,
         };
         parsed.messages.push(open);
         gap = [];
-      }
+      } else if (input !== open.input) open.inputAgreed = false;
       for (const block of content)
         if (block?.type === "text" && typeof block.text === "string") {
           open.text += block.text;

@@ -1211,19 +1211,22 @@ describe("single-generation Codex adapter", () => {
     });
     expect(input.filter((item: { type: string }) => item.type === "function_call")).toHaveLength(1);
   });
-  it.each([{ maxOutputTokens: 1 }, { maxOutputTokens: 32 }, { temperature: 0 }])(
-    "refuses explicit unsupported %j before all I/O",
-    async (options) => {
-      const fixture = setup();
-      const result = await fixture.adapter.invoke({ ...fixture.request, options }, fixture.context);
-      expect(result.problem?.code).toBe("unsupported_parameter");
-      expect(result.problem?.message).toContain("does not support");
-      expect(result.outcome).toBe("failed");
-      expect(fixture.onDispatch).not.toHaveBeenCalled();
-      expect(fixture.fetcher).not.toHaveBeenCalled();
-      expect(fixture.readAuthFile).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    { maxOutputTokens: 1 },
+    { maxOutputTokens: 32 },
+    { temperature: 0 },
+    { cachePrefixMessages: 1 },
+    { promptCacheTtl: "1h" as const },
+  ])("refuses explicit unsupported %j before all I/O", async (options) => {
+    const fixture = setup();
+    const result = await fixture.adapter.invoke({ ...fixture.request, options }, fixture.context);
+    expect(result.problem?.code).toBe("unsupported_parameter");
+    expect(result.problem?.message).toContain("does not support");
+    expect(result.outcome).toBe("failed");
+    expect(fixture.onDispatch).not.toHaveBeenCalled();
+    expect(fixture.fetcher).not.toHaveBeenCalled();
+    expect(fixture.readAuthFile).not.toHaveBeenCalled();
+  });
   it.each(["not-in-this-account", " model-one "])(
     "forwards the exact unlisted model %s after valid discovery",
     async (model) => {

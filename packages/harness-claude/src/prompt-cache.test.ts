@@ -7,6 +7,7 @@ import {
   CLAUDE_PROMPT_CACHE_TTL_ENV,
   claudePromptCacheObserver,
   claudePromptCacheOverrides,
+  modelStepCache,
   withClaudePromptCacheTtl,
 } from "./prompt-cache.js";
 
@@ -102,6 +103,47 @@ describe("Claude prompt-cache override evidence uses the CLI's own value semanti
     expect(
       claudePromptCacheOverrides("1h", "haiku", { DISABLE_PROMPT_CACHING_HAIKU: "0" }),
     ).toEqual([]);
+  });
+});
+
+describe("a raw model step's breakpoint under per-family controls", () => {
+  const picker = {
+    default: "claude-sonnet-5-6",
+    sonnet: "claude-sonnet-5-6",
+    opus: "claude-opus-5-6",
+    fable: "claude-fable-5-2",
+    nova: "claude-nova-1",
+  };
+  const mapped = { opus: "claude-fable-5-2" };
+  it.each([
+    {
+      family: "OPUS",
+      rows: picker,
+      off: ["opus", "opus[1m]", "claude-opus-5-6[1m]", "claude-3-opus-20240229"],
+      on: ["default", "fable", "claude-fable-5-2", "claude-3-5-haiku-20241022"],
+    },
+    { family: "SONNET", rows: picker, off: ["default", "sonnet"], on: ["opus", "fable"] },
+    { family: "FABLE", rows: picker, off: ["fable", "fable[1m]", "best"], on: ["default"] },
+    // Any family the CLI may learn, without a list of ours.
+    { family: "NOVA", rows: picker, off: ["nova", "claude-nova-1"], on: ["opus"] },
+    // An alias pointed at another family's model: under either name 2.1.358
+    // places no mark on that model (ANTHROPIC_DEFAULT_OPUS_MODEL).
+    { family: "OPUS", rows: mapped, off: ["opus", "claude-fable-5-2"], on: ["claude-sonnet-5-6"] },
+    { family: "FABLE", rows: mapped, off: ["opus", "claude-fable-5-2"], on: ["claude-opus-5-6"] },
+    // Nothing resolves these names, so any of them may be that family's.
+    { family: "FABLE", off: ["default", "opus", "my-gateway"], on: ["claude-opus-5-6"] },
+  ])("DISABLE_PROMPT_CACHING_$family, picker $rows", ({ family, rows, off, on }) => {
+    const mark = (model: string, value: string) =>
+      modelStepCache(
+        { cachePrefixMessages: 1 },
+        model,
+        rows && new Map(Object.entries(rows)),
+        { [`DISABLE_PROMPT_CACHING_${family}`]: value },
+        "2.1.358",
+      ).breakpoint;
+    for (const model of off) expect(mark(model, "1"), model).toBeNull();
+    for (const model of on) expect(mark(model, "1"), model).toBe("5m");
+    for (const model of off) expect(mark(model, "0"), model).toBe("5m");
   });
 });
 

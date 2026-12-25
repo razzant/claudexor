@@ -12,6 +12,7 @@ import {
   AccountCreditClient,
   Id,
   ModelOperationRequestKind,
+  type ModelCatalogEntry,
   type ModelPayloadRef,
   type CancelReasonCode,
   type ModelOperationRequestKind as RequestKind,
@@ -57,6 +58,7 @@ export interface ModelRouteServices {
     captureRoutingEvidence?: boolean,
     typedRefusals?: boolean,
     creditApproval?: CreditApproval,
+    includeModelLimits?: boolean,
   ): Promise<unknown>;
   lookupModelOperation: ModelRouteServices["createModelOperation"];
   getModelOperation(id: string, includePreparation?: boolean): Promise<unknown>;
@@ -108,6 +110,7 @@ export async function handleModelRoute(
         "view",
         "includeAdmission",
         "creditClient",
+        "includeModelLimits",
       ]);
       const profile = singleQuery(query, "credentialProfileId");
       const model = singleQuery(query, "requestedModel");
@@ -126,6 +129,7 @@ export async function handleModelRoute(
         model: model === undefined ? undefined : ModelCallRequest.shape.model.parse(model),
         view,
         admission,
+        limits: optionalBooleanQuery(query, "includeModelLimits") === true,
         creditClient:
           creditClient === undefined ? undefined : AccountCreditClient.parse(creditClient),
       };
@@ -155,9 +159,10 @@ export async function handleModelRoute(
           res,
           200,
           input.value.view === "accounts"
-            ? publicModelAccountCatalog(value.value)
+            ? publicModelAccountCatalog(value.value, input.value.limits)
             : legacyModelCatalog(
                 value.value,
+                input.value.limits,
                 input.value.admission ? input.value.model : undefined,
               ),
         ),
@@ -263,9 +268,10 @@ async function handleModelOperationPost(
     const capture = optionalBooleanQuery(query, "captureFailureEvidence");
     const routing = optionalBooleanQuery(query, "captureRoutingEvidence");
     const typedRefusals = optionalBooleanQuery(query, "typedRefusals");
-    if (requestKind !== undefined && (effort || capture || routing || typedRefusals))
+    const limits = optionalBooleanQuery(query, "includeModelLimits");
+    if (requestKind !== undefined && (effort || capture || routing || typedRefusals || limits))
       throw new Error(
-        "requestKind=image cannot be combined with captureEffortEvidence, captureFailureEvidence, captureRoutingEvidence or typedRefusals",
+        "requestKind=image cannot be combined with captureEffortEvidence, captureFailureEvidence, captureRoutingEvidence, typedRefusals or includeModelLimits",
       );
     const key = requiredIdempotencyKey(req);
     const { request, creditApproval } = ControlModelOperationCreateRequest.parse(
@@ -285,6 +291,7 @@ async function handleModelOperationPost(
       routing || undefined,
       typedRefusals || undefined,
       creditApproval,
+      limits || undefined,
     ];
     // Preserve the legacy service call when a caller omits or disables an option.
     while (args.at(-1) === undefined) args.pop();
@@ -324,7 +331,7 @@ function catalogView(query: URL): "accounts" | undefined {
  * keeps its strict schema, so everything the account view carries beyond it —
  * `processing` and effort verification per row, declared client version per catalog — are stripped
  * here and only here. */
-function legacyModelCatalog(value: unknown, requestedModel?: string) {
+function legacyModelCatalog(value: unknown, includeModelLimits: boolean, requestedModel?: string) {
   // capabilityFingerprint is a daemon-internal invalidation token, never public.
   const {
     clientVersion,
@@ -344,14 +351,21 @@ function legacyModelCatalog(value: unknown, requestedModel?: string) {
         reasoningEffortsVerified: _effortVerified,
         reasoningEffortPreferenceOrder: _preferenceOrder,
         ...model
-      }) => model,
+      }) => (includeModelLimits ? model : withoutObservedLimits(model)),
     ),
   };
 }
 
+/** Limits repeated from an earlier result are numbers this read did not state.
+ * A client that did not ask for them gets neither the key nor the numbers. */
+function withoutObservedLimits<T extends Pick<ModelCatalogEntry, "limitsObservation">>(model: T) {
+  const { limitsObservation, ...entry } = model;
+  return limitsObservation ? { ...entry, contextWindow: null, maxOutputTokens: null } : entry;
+}
+
 /** Preference order is operation-local adaptation evidence, not a new public
  * catalog field. Preserve the negotiated account shape as well as the legacy one. */
-function publicModelAccountCatalog(value: unknown) {
+function publicModelAccountCatalog(value: unknown, includeModelLimits: boolean) {
   const view = ControlModelAccountCatalogResponse.parse(value);
   return {
     ...view,
@@ -360,7 +374,8 @@ function publicModelAccountCatalog(value: unknown) {
       catalog: catalog && {
         ...withoutCapabilityFingerprint(catalog),
         models: catalog.models.map(
-          ({ reasoningEffortPreferenceOrder: _preferenceOrder, ...model }) => model,
+          ({ reasoningEffortPreferenceOrder: _preferenceOrder, ...model }) =>
+            includeModelLimits ? model : withoutObservedLimits(model),
         ),
       },
     })),
@@ -386,7 +401,7 @@ const MODEL_OPERATION_POST = {
       name: "requestKind",
       enum: ["image"],
       description:
-        "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations.",
+        "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture, typed refusals and model limits. Absent from this descriptor means the engine has no image operations.",
     }),
     queryParam({
       name: "captureEffortEvidence",
@@ -411,6 +426,12 @@ const MODEL_OPERATION_POST = {
       enum: ["true", "false"],
       description:
         "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence.",
+    }),
+    queryParam({
+      name: "includeModelLimits",
+      enum: ["true", "false"],
+      description:
+        "For text operations, keep modelLimits (the context window and output limit the source stated for the answering model) in the result. Omitted or false publishes the earlier strict result shape without that key. Bound to idempotency.",
     }),
     ACCOUNT_CREDITS_HEADER_PARAM,
   ],
@@ -471,6 +492,12 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
         schemaRef: "CreditApproval#/properties/client",
         description:
           "With requestedModel, select using this client's credit consent after ordinary subscriptions. Admits a catalog read, never a generation; cannot combine with account view.",
+      }),
+      queryParam({
+        name: "includeModelLimits",
+        enum: ["true", "false"],
+        description:
+          "In either view, include the limits this account's last result stated for a listed model, each marked with limitsObservation. Omitted or false reports those numbers as null and omits the mark, whatever includeAdmission says.",
       }),
     ],
   },

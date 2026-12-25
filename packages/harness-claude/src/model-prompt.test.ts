@@ -242,6 +242,125 @@ describe("renderClaudeModelPrompt: ordered content", () => {
   });
 });
 
+describe("renderClaudeModelPrompt: the caller's cache breakpoint", () => {
+  const marks = (blocks: ClaudeUserBlock[]) =>
+    blocks.flatMap((block, index) =>
+      block.type === "text" && block.cache_control ? [[index, block.cache_control]] : [],
+    );
+  const history = [
+    { role: "system", content: "Be brief." },
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+    { role: "user", content: "clock 12:01" },
+  ];
+  const render = (
+    options: Record<string, unknown>,
+    messages: unknown[] = history,
+    breakpoint: "5m" | "1h" | null = "1h",
+  ) => renderClaudeModelPrompt(request({ messages, options }), breakpoint);
+  /** The bytes a breakpoint covers; `cache_control` is a place, not content. */
+  const covered = ({ systemPrompt, content }: ReturnType<typeof render>, end: number) =>
+    JSON.stringify([systemPrompt, content.slice(0, end + 1)], (key, value) =>
+      key === "cache_control" ? undefined : value,
+    );
+
+  it("marks the last block of the last unchanged record, and changes no text", () => {
+    const plain = render({});
+    expect(marks(plain.content)).toEqual([]);
+    const marked = render({ cachePrefixMessages: 3 });
+    expect(marks(marked.content)).toEqual([[1, { type: "ephemeral", ttl: "1h" }]]);
+    expect(marked.content.map(textOf)).toEqual(plain.content.map(textOf));
+    expect(marked.systemPrompt).toBe(plain.systemPrompt);
+  });
+
+  it("carries the step's one lifetime, and places nothing where the step has none", () => {
+    expect(marks(render({ cachePrefixMessages: 4 }, history, "5m").content)).toEqual([
+      [2, { type: "ephemeral", ttl: "5m" }],
+    ]);
+    expect(render({ cachePrefixMessages: 4 }, history, null)).toEqual(render({}));
+  });
+
+  it("keeps the covered bytes while history grows behind a changing tail", () => {
+    const turns = ["read a", "a is done", "read b", "b is done", "read c"].map((content, i) => ({
+      role: i % 2 ? "assistant" : "user",
+      content,
+    }));
+    const step = (kept: number, clock: string) =>
+      render({ cachePrefixMessages: 1 + kept }, [
+        history[0],
+        ...turns.slice(0, kept),
+        { role: "user", content: clock },
+      ]);
+    const steps = [step(1, "12:01"), step(3, "12:02"), step(5, "12:03")];
+    for (const [index, next] of steps.slice(1).entries()) {
+      const before = steps[index]!;
+      const [[end]] = marks(before.content) as [[number, unknown]];
+      expect(covered(next, end)).toBe(covered(before, end));
+      expect(marks(next.content)[0]![0]).toBeGreaterThan(end);
+    }
+  });
+
+  it("shares nothing from a changed early record on, whatever the breakpoint says", () => {
+    const edited = history.map((message, i) =>
+      i === 1 ? { ...message, content: "hi!" } : message,
+    );
+    const [one, two] = [history, edited].map((messages) =>
+      render({ cachePrefixMessages: 3 }, messages),
+    );
+    expect(marks(two!.content)).toEqual(marks(one!.content));
+    expect(covered(two!, 0)).not.toBe(covered(one!, 0));
+    expect(two!.systemPrompt).toBe(one!.systemPrompt);
+  });
+
+  it("marks nothing for a lifetime alone or a prefix within the leading instructions", () => {
+    expect(marks(render({ promptCacheTtl: "1h" }).content)).toEqual([]);
+    expect(marks(render({ cachePrefixMessages: 1 }).content)).toEqual([]);
+  });
+
+  it("joins the leading instructions into one system prompt, so a changed second one shares no history", () => {
+    const step = (second: string, kept: number, late = false) => {
+      const status = { role: "developer", content: second };
+      const [rules, ...turns] = history;
+      return render(
+        { cachePrefixMessages: kept },
+        late ? [rules, ...turns, status] : [rules, status, ...turns],
+      );
+    };
+    // The option may end between them, but no breakpoint can.
+    const [one, two] = [step("cost 1", 1), step("cost 2", 1)];
+    expect(marks(one!.content)).toEqual([]);
+    expect(one!.systemPrompt).toContain("Be brief.");
+    expect(one!.systemPrompt).toContain("cost 1");
+    expect(two!.systemPrompt).not.toBe(one!.systemPrompt);
+    // With the history marked, the change still sits ahead of all of it.
+    expect(covered(step("cost 2", 4), 0)).not.toBe(covered(step("cost 1", 4), 0));
+    // After the unchanged messages the same record leaves them shared.
+    const [before, after] = [step("cost 1", 3, true), step("cost 2", 3, true)];
+    const [[end]] = marks(before!.content) as [[number, unknown]];
+    expect(covered(after!, end)).toBe(covered(before!, end));
+  });
+
+  it("marks the text that closes a record ending in an image, never the image", () => {
+    const { content } = render({ cachePrefixMessages: 1 }, [
+      { role: "user", content: [{ type: "image_url", image_url: { url: pngUrl } }] },
+      { role: "user", content: "clock" },
+    ]);
+    expect(content.map((block) => block.type)).toEqual(["text", "image", "text", "text"]);
+    expect(marks(content)).toEqual([[2, { type: "ephemeral", ttl: "1h" }]]);
+  });
+
+  it("refuses a prefix longer than the conversation", () => {
+    expect(() => render({ cachePrefixMessages: 5 })).toThrow(
+      expect.objectContaining({
+        problem: expect.objectContaining({
+          code: "invalid_request",
+          context: { parameter: "cachePrefixMessages" },
+        }),
+      }),
+    );
+  });
+});
+
 describe("tool-reply guards", () => {
   describe("validateClaudeToolChoice rejects an unenforceable strict:true", () => {
     const tool = (name: string, strict?: boolean) => ({

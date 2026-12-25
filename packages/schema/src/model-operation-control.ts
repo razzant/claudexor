@@ -75,6 +75,12 @@ export const ModelOperationParams = z
       .describe(
         "Return the provider content-refusal code and preserve assistant refusal parts in text operations. Bound to idempotency, independent of failure evidence.",
       ),
+    includeModelLimits: z
+      .literal(true)
+      .optional()
+      .describe(
+        "Keep ModelCallResult.modelLimits in the published result of a text operation; omitted removes it, so an earlier strict client never receives the key. Bound to idempotency.",
+      ),
     requestedModel: NonBlankString.optional().describe(
       "The requested model as declared at enqueue: create stores the model its request bytes parsed, while a raw enqueue caller's value is unverified. Not idempotency identity; execution names the model of the bytes it parses instead.",
     ),

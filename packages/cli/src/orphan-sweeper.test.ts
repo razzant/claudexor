@@ -596,6 +596,59 @@ describe("crash-GC reach (#503)", () => {
       rmSync(config, { recursive: true, force: true });
     }
   });
+
+  it("keeps a live directory run's markers while its disk is away, and clears only its own folder once it is back", async () => {
+    const config = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-sweep-live-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-sweep-folder-")));
+    const away = `${root}-away`;
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", config);
+    try {
+      const userFile = join(root, ".claudexor-artifacts", "user-notes.txt");
+      mkdirSync(dirname(userFile));
+      writeFileSync(userFile, "preserve me\n");
+      const manager = new WorkspaceManager(root);
+      const orphan = async (taskId: string, inPlace: boolean) => {
+        const env = await manager.create({
+          taskId,
+          attemptId: "a01",
+          workspaceKind: "directory",
+          scopePaths: ["."],
+          inPlace,
+        });
+        const owner = join(envelopeBaseOf(env), "owner.json");
+        const record = JSON.parse(readFileSync(owner, "utf8")) as object;
+        writeFileSync(owner, JSON.stringify({ ...record, ...DEAD }));
+        return env;
+      };
+      const copy = envelopeBaseOf(await orphan("task-copy", false));
+      const live = await orphan("task-live", true);
+      const owned = manager.ensureArtifactDirectory(live);
+      writeFileSync(join(owned, "shot.png"), "shot");
+      const base = envelopeBaseOf(live);
+      const markers = ["owner.json", "artifact-created.json"].map((name) => join(base, name));
+      const recorded = markers.map((path) => readFileSync(path, "utf8"));
+
+      renameSync(root, away);
+      const whileAway = await sweepOrphanWorkspaces();
+      expect(markers.map((path) => existsSync(path))).toEqual([true, true]);
+      expect(markers.map((path) => readFileSync(path, "utf8"))).toEqual(recorded);
+      expect(whileAway).toContain(
+        `kept envelope task-live/a01 under ${root}: execution root is not there`,
+      );
+      // A copy left nothing in that root, so it does not wait for it.
+      expect(existsSync(copy)).toBe(false);
+
+      renameSync(away, root);
+      const back = await sweepOrphanWorkspaces();
+      expect(back).toContain(`disposed orphan envelope task-live/a01 under ${root}`);
+      expect(existsSync(base)).toBe(false);
+      expect(existsSync(owned)).toBe(false);
+      expect(readFileSync(userFile, "utf8")).toBe("preserve me\n");
+    } finally {
+      vi.unstubAllEnvs();
+      for (const path of [root, away, config]) rmSync(path, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("crash-GC of what it cannot read", () => {

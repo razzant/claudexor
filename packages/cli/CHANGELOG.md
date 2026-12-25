@@ -1,5 +1,72 @@
 # @claudexor/cli
 
+## 6.11.0
+
+### Minor Changes
+
+- A caller of the opt-in Claude Code model source can now let the provider reuse its conversation history. Until now only the system prompt could be read from the prompt cache and every step wrote the whole history again, because Claude Code marks the end of the request behind a section of its own and never the history. The new optional `options.cachePrefixMessages` says how many leading messages the caller will repeat unchanged, and one cache breakpoint goes where they end; what the model reads does not change. The new optional `options.promptCacheTtl` (`5m` or `1h`) sets one lifetime for every cache entry of the step, and `appliedOptions.promptCacheTtl` returns the lifetime the usage reported. Cache variables set in the daemon's environment, such as `FORCE_PROMPT_CACHING_5M` and `DISABLE_PROMPT_CACHING`, still apply. The breakpoint needs Claude Code 2.1.355 or later; with an older one the step is served without it. Requests without these options are sent as before. Check the model's `supportedOptions` before sending them: Codex refuses both.
+- 7e983eb: Install and update Cursor CLI on Windows from Claudexor (#667). `harness install cursor` and `harness update cursor` run Cursor's own installer for a missing program or for the build that `%LOCALAPPDATA%\cursor-agent\cursor-agent.cmd` starts; an override, another selected copy and a linked, incomplete or ambiguous build stay as they are, with the reason. That installer also puts its folder first on the user PATH before it downloads anything, replaces the `agent` and `cursor-agent` commands, even where Grok had taken `agent`, and lets Cursor remove older builds. To end Cursor's own switch of `agent` to Grok, it may start `cursor-agent` once, which can activate an update Cursor had staged. Claudexor states this before the terminal question; without a terminal it runs only with the new `--accept-installer-effects` beside `--yes`. The Control API neither offers nor queues it and answers with those effects and commands. An installer that puts no new, startable copy of its build in place is reported as a failure, even when it exits with code 0 and another build still works; installing the same build again succeeds unless an agent still runs from the copy an earlier reinstall moved aside. `harness update` also accepts `--dry-run`. When the output of `harness install` or `harness update` leads to a file or a pipe, the question now appears on stderr. When a program does not answer `--version`, receipts and inventory now say how each check ended (timeout, exit code, signal or error code), without the program's output, and that alone no longer counts as a change.
+
+### Patch Changes
+
+- dc54405: An ACP client that disconnects during a prompt now leaves the run to the daemon on every platform. Previously, a broken connection could send an unintended cancellation. Explicit `session/cancel`, `session/close` and prompt cancellation requests still ask the daemon to stop the run, now even before it has answered the turn or when that answer is lost. If the client leaves right after such a request, the bridge stays for up to 35 seconds to pass it on. If time runs out, it stops polling and reports an error. If a client leaves or cancels before its turn is sent, no further upload step and no turn follow; attachments already finalized can remain in the daemon. A turn that ended before it had a run reports `_meta.claudexor.runId` as `null`. A turn that ends while the run's event stream stays open no longer crashes the ACP server.
+- e9b86b2: Fix Antigravity running shell commands in the previous, possibly deleted, folder after Continue or a thread turn moved the work to another one (#839). The CLI binds a conversation to the folder it was created in, so Claudexor now records that folder and resumes the conversation only there; a link put in its place later is another folder, whichever harness continues the work. Anywhere else, or when the folder was never recorded, it starts a new conversation from the recorded work and says why; the account and model are chosen as for any other run.
+
+  After Continue, a new session that continues work which was, or may have been, done in another folder is told which folder to work in and, when known, where that work's saved patch is. This holds for every harness and also when a fallback model or another account takes over; neither its notice nor its evidence index calls the workspace unchanged.
+
+  Threads keep their earlier work in more cases. Turns after a project was relinked still get the earlier answers, unfinished output and plan while those runs are retained. A run sent to the daemon socket with only a thread ID gets the conversation and records how it continued. Council, Deep Scan and best-of participants no longer share one history file: each reads its own, with the turns its session missed or, when it starts a new one, the whole conversation. In a long thread the saved summary of the oldest turns is reused only for exactly the turns it was made from, so a new session is not given one that leaves out the beginning. An earlier turn that stopped without any text names its event log, where any commands it ran are.
+
+  Antigravity conversations saved before this version are handed over this way once, and a long thread's saved summary is made anew when next needed. Resuming in the same folder works as before.
+
+- Three repairs to the opt-in Claude Code model source.
+
+  A conversation that Claude Code itself refuses as too long (`blocking_limit`) now returns `context_overflow`, as the provider's own refusal does, so a caller knows to shorten it. Before, it came back as an unknown outcome. The result says that nothing was generated only when Claude Code's own account of the launch counts no use at all.
+
+  A step no longer checks the sign-in of every connected Claude account before it starts. Auto ranks accounts by what is already known and stops at the first one that is signed in and lists the model, and a signed-out account is still never launched. Send a name that the account's model list shows: for one it does not show, such as `opus` where Claude Code lists `opus[1m]`, every account is still checked and read on each step, because another one may list exactly that name. An account that is signed out, or whose sign-in check gives no answer, is then asked once in that search rather than again after every other account.
+
+  Clients can now learn the context window and output limit that Claude Code states for the model that answered. Create the operation with `includeModelLimits=true` to receive `modelLimits` in its result, and add the same flag to a catalog read to see the numbers the account's last result stated, marked with `limitsObservation`, until its sign-in or the Claude program changes or the daemon restarts. Before the first answer they stay unknown. A result can also carry `modelLimits.firstInputTokens`: the input the provider counted for the first response, cache included, so a client can check its own size estimate even when Claude Code corrected a reply inside the same launch and its usage total grew. It is left out whenever the launch does not prove it. Without the flag results and catalogs keep their earlier shape.
+
+- dc54405: A finished command now ends naturally on macOS and Linux, as it already did on Windows. Forcing the exit could leave Node waiting for a background compile after printing the complete answer (nodejs/node#64274). The CLI still drains both streams and tries to force an exit if a handle keeps the event loop open for another second. During this final flush, a reader that has already closed does not change the command's exit code, and any other write error turns success into exit 1. Write errors while the command is still running are handled as before.
+- d1d9134: Start the daemon without rereading its history. On an install with 183,000 stored events and 98,000 commands, startup walked every event twice to find about 2,000 quota and setup rows, read 59,000 commands to look for turns that never started, and ran Git in each of about 2,000 project folders before it accepted work. Quota and setup rows now come through their index, unstarted turns are looked up from the turns, and the crash cleanup walks Claudexor's own workspace folders instead of the projects.
+
+  The cleanup now also finds workspaces whose project the history no longer names. A live run whose start time was recorded in another shell language or time zone is no longer taken for a dead one while its files are less than a day old. In return, an interrupted run whose process number another program took without a restart of the machine can be continued only after a daemon start a day later. One workspace that cannot be read or repaired no longer stops the cleanup of the others. A workspace is kept, and named in the log, when its record does not say which folder it belongs to (an engine older than 5.1.0, or a crash before the record was written), when an in-place run's project folder is missing (one-shot runs excepted), and when Git cannot tell whether an interrupted run left edits, for example because the project's disk is not connected.
+
+  The cleanup no longer searches your repositories for leftover `claudexor/` branches. One can remain from an engine older than 3.1.2, or from a crash while an old text patch was being verified.
+
+- dc54405: When a terminal color or cursor code splits across reads, the sign-in link detector can now pick up the rest of the URL in Claude Code, Cursor and Antigravity output.
+- dc54405: On Windows, an Update that converts a product-made npm copy of Claude, Codex or Copilot now retries for up to 15 seconds, instead of two, when Windows refuses to move that copy aside (#672). This gives the refusal more time to clear within the same Update, without running the vendor installer again. The last attempt comes shortly before the wait ends, so a refusal that clears at the very end can still need another Update. If no attempt succeeds, conversion removes nothing, as before.
+- Updated dependencies [dc54405]
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+- Updated dependencies [d1d9134]
+- Updated dependencies [dc54405]
+  - @claudexor/acp-server@6.11.0
+  - @claudexor/schema@6.11.0
+  - @claudexor/core@6.11.0
+  - @claudexor/harness-agy@6.11.0
+  - @claudexor/workspace@6.11.0
+  - @claudexor/orchestrator@6.11.0
+  - @claudexor/daemon@6.11.0
+  - @claudexor/harness-claude@6.11.0
+  - @claudexor/harness-codex@6.11.0
+  - @claudexor/control-api@6.11.0
+  - @claudexor/harness-cursor@6.11.0
+  - @claudexor/delivery@6.11.0
+  - @claudexor/harness-acp@6.11.0
+  - @claudexor/config@6.11.0
+  - @claudexor/gateway@6.11.0
+  - @claudexor/harness-fake@6.11.0
+  - @claudexor/harness-grok@6.11.0
+  - @claudexor/harness-opencode@6.11.0
+  - @claudexor/harness-raw-api@6.11.0
+  - @claudexor/mcp-server@6.11.0
+  - @claudexor/review@6.11.0
+  - @claudexor/artifact-store@6.11.0
+  - @claudexor/secrets@6.11.0
+  - @claudexor/util@6.11.0
+
 ## 6.10.0
 
 ### Patch Changes

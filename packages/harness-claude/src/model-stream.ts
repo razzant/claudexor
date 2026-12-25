@@ -24,9 +24,11 @@ import {
   type ParsedStream,
 } from "./model-frames.js";
 import { apiFailureProblem, claudeRateLimitObservations, problem } from "./model-failure.js";
+import { firstInput, statedLimits } from "./model-limits.js";
 import { checkClaudeToolReply } from "./model-prompt.js";
 import { answeredModel, respondingModels } from "./model-verdict.js";
 import { claudeCostBasis } from "./processing.js";
+import { asksForCache, reportedCacheTtl } from "./prompt-cache.js";
 
 /**
  * The captured `claude -p --output-format stream-json` stdout of one model
@@ -194,6 +196,10 @@ export function mapClaudeRun(args: {
   // that disagree report none for the launch (no zero is invented).
   const disagree = resultsDisagree(stream);
   result.usage = claudeUsage(disagree ? null : frame?.usage);
+  // Only a caller that asked about the cache sees the lifetime its writes got.
+  const cacheTtl =
+    disagree || !asksForCache(request.options) ? null : reportedCacheTtl(frame?.usage);
+  if (cacheTtl) result.appliedOptions = { ...args.appliedOptions, promptCacheTtl: cacheTtl };
   result.cost = claudeCost(frame, stream, disagree);
   /** Set once the stream has a result: the adapter's own verdict on a
    * terminal response (model-verdict.ts); unknown stays absent. */
@@ -292,6 +298,16 @@ export function mapClaudeRun(args: {
   const answered = answeredModel(stream, request.model, args.resolutions);
   result.route = { ...args.route, model: answered.model };
   mismatch = answered.mismatch;
+  // Kept beside a later failure too: a size refusal needs the number most. A
+  // cut or doubled capture may hide the row that contradicts it.
+  const limits =
+    cut || stream.unreadable > 0 || stream.results.length > 1
+      ? undefined
+      : statedLimits(frame, answered, request.model, args.resolutions);
+  if (limits) {
+    const firstInputTokens = firstInput(stream, answered, result.usage.input_tokens);
+    result.modelLimits = { ...limits, ...(firstInputTokens && { firstInputTokens }) };
+  }
 
   // The CLI summarized the caller's conversation (a generation of its own)
   // and answered that instead. A typed failure after it still decides.

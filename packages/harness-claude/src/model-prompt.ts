@@ -5,6 +5,7 @@ import type {
   ModelTool,
   ModelToolCall,
   ModelToolChoice,
+  PromptCacheTtl,
 } from "@claudexor/schema";
 import { CLAUDE_CAPABILITY_PROFILE } from "./capability-profile.js";
 
@@ -19,8 +20,11 @@ import { CLAUDE_CAPABILITY_PROFILE } from "./capability-profile.js";
  *  - stdin carries ONE stream-json user message. Each JSON record is split
  *    around any images, with a native block after each numbered image part.
  *
- * Appending history keeps the caller's prefix stable. The CLI controls the
- * actual cache breakpoints and may add sections of its own. A line
+ * Appending history keeps the caller's prefix stable. The CLI marks its system
+ * blocks and the end of the request, after a section of its own that follows
+ * the records, so none of its breakpoints falls on the history. The caller says
+ * where its unchanged prefix ends (`cachePrefixMessages`), and that record's
+ * last block carries the one breakpoint left of the provider's four. A line
  * break occurs only where a record ends: JSON escapes every control character
  * inside a string and this renderer escapes U+2028, U+2029 and U+0085 too, so
  * text inside a record that imitates a record, a role label or a rule never
@@ -128,7 +132,12 @@ export interface ClaudeImageBlock {
   type: "image";
   source: { type: "base64"; media_type: string; data: string };
 }
-export type ClaudeUserBlock = { type: "text"; text: string } | ClaudeImageBlock;
+export interface ClaudeTextBlock {
+  type: "text";
+  text: string;
+  cache_control?: { type: "ephemeral"; ttl: PromptCacheTtl };
+}
+export type ClaudeUserBlock = ClaudeTextBlock | ClaudeImageBlock;
 
 /** The Agent route's declared image class (MIME, byte and count limits). */
 const IMAGE_INPUT = CLAUDE_CAPABILITY_PROFILE.attachment_inputs.find(
@@ -277,12 +286,14 @@ function oneLine(value: unknown): string {
 }
 
 /** A record as user-turn blocks: each image right after its own part, the
- * record's line continuing after it. A part marker cannot occur inside a
+ * record's line continuing after it, so the last block is always text and can
+ * carry the breakpoint. A part marker cannot occur inside a
  * string value, where its quotes are escaped. */
 function recordBlocks(
   json: unknown,
   images: ClaudeImageBlock[],
   firstImage: number,
+  cache: Pick<ClaudeTextBlock, "cache_control">,
 ): ClaudeUserBlock[] {
   const line = oneLine(json);
   const blocks: ClaudeUserBlock[] = [];
@@ -294,7 +305,7 @@ function recordBlocks(
     blocks.push({ type: "text", text: line.slice(from, at + marker.length) }, image);
     from = at + marker.length;
   }
-  blocks.push({ type: "text", text: `${line.slice(from)}\n` });
+  blocks.push({ type: "text", text: `${line.slice(from)}\n`, ...cache });
   return blocks;
 }
 
@@ -334,9 +345,12 @@ export interface ClaudeRenderedPrompt {
   content: ClaudeUserBlock[];
 }
 
-/** Deterministic for a given request: no per-call value enters the prompt. */
+/** Deterministic for a given request: no per-call value enters the prompt.
+ * `breakpoint` is the lifetime of the mark that ends the caller's unchanged
+ * prefix (modelStepCache); null places none and changes nothing else. */
 export function renderClaudeModelPrompt(
   request: Pick<ModelCallRequest, "messages" | "tools" | "toolChoice" | "options">,
+  breakpoint: PromptCacheTtl | null = null,
 ): ClaudeRenderedPrompt {
   // Leading instructions belong in the system prompt; any later instruction
   // stays in the conversation. Both use the same role-preserving records.
@@ -349,11 +363,23 @@ export function renderClaudeModelPrompt(
   const instructionLines = request.messages
     .slice(0, lead)
     .map((message, index) => oneLine(record(message, index, 0).json));
+  const prefix = request.options.cachePrefixMessages;
+  if (prefix !== undefined && prefix > request.messages.length)
+    invalid(
+      `cachePrefixMessages is ${prefix}, but the request has ${request.messages.length} messages.`,
+      { parameter: "cachePrefixMessages" },
+    );
   const content: ClaudeUserBlock[] = [];
   let images = 0;
   for (const [offset, message] of request.messages.slice(lead).entries()) {
     const rendered = record(message, lead + offset, images);
-    content.push(...recordBlocks(rendered.json, rendered.images, images));
+    // A prefix that ends within the leading instructions needs no mark here:
+    // the CLI already marks the system prompt.
+    const cache =
+      breakpoint !== null && lead + offset + 1 === prefix
+        ? { cache_control: { type: "ephemeral" as const, ttl: breakpoint } }
+        : {};
+    content.push(...recordBlocks(rendered.json, rendered.images, images, cache));
     images += rendered.images.length;
   }
   if (images > (IMAGE_INPUT?.max_count ?? 0))

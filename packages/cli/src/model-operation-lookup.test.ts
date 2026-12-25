@@ -144,6 +144,7 @@ it("recovers a lost create response from SQL without touching payload custody or
     "captureEffortEvidence",
     "captureRoutingEvidence",
     "typedRefusals",
+    "includeModelLimits",
   ];
   const query = `?${flags.map((flag) => `${flag}=true`).join("&")}`;
   const read = (input: unknown = body, suffix = query, headers: Record<string, string> = optedIn) =>

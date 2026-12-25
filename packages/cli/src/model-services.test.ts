@@ -98,6 +98,10 @@ async function fixture(
     defaultSources?: boolean;
     /** Also offer opt-in Claude: its real model adapter with these seams, one synthetic login. */
     claude?: ClaudeSeams;
+    /** More synthetic Claude logins, `claude-02` to this number. */
+    claudeLogins?: number;
+    /** What the native Claude adapter declares besides its login probe. */
+    claudeNative?: Partial<HarnessAdapter>;
   } = {},
 ) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-ms-")));
@@ -152,8 +156,14 @@ async function fixture(
       isolation_locator: claudeDir,
     });
   }
+  const moreClaude = Array.from({ length: (options.claudeLogins ?? 1) - 1 }, (_, i) => {
+    const id = `claude-${String(i + 2).padStart(2, "0")}`;
+    const locator = join(claudeLogin!.isolation_locator!, id);
+    mkdirSync(locator);
+    return { ...claudeLogin!, profile_id: id, display_name: id, isolation_locator: locator };
+  });
   const cfg = GlobalConfig.parse({
-    credential_profiles: claudeLogin ? [...profiles, claudeLogin] : profiles,
+    credential_profiles: claudeLogin ? [...profiles, claudeLogin, ...moreClaude] : profiles,
   });
   const catalogModels: Record<string, ModelCatalogEntry[]> = { a: [model()], b: [model()] };
   const failures: Record<string, string> = {};
@@ -175,7 +185,17 @@ async function fixture(
   );
   // Same stub as Codex: the account probe is faked, the native program is not read.
   const claudeNative: Array<[string, HarnessAdapter]> = options.claude
-    ? [["claude", { ...createClaudeAdapter(), program: undefined, probeCredentialProfile: probe }]]
+    ? [
+        [
+          "claude",
+          {
+            ...createClaudeAdapter(),
+            program: undefined,
+            probeCredentialProfile: probe,
+            ...options.claudeNative,
+          },
+        ],
+      ]
     : [];
   // The host's default Claude entry (label, harness, processing) around the real adapter, with seams.
   const defaults = options.claude
@@ -194,6 +214,13 @@ async function fixture(
               live: true,
             }),
             detectVersion: async () => "2.1.340",
+            // Nor the machine's own `claude`: the installed program stays unknown.
+            observeProgram: async () => ({
+              selection: null,
+              program: null,
+              key: "no-program",
+              versionSource: "unknown" as const,
+            }),
             ...options.claude,
           }),
         },
@@ -323,6 +350,7 @@ async function fixture(
     changes: Partial<ModelCallRequest> = {},
     captureRoutingEvidence = true,
     typedRefusals?: boolean,
+    includeModelLimits?: boolean,
   ) => {
     const ref = await resources().publishModel(
       Buffer.from(
@@ -346,6 +374,8 @@ async function fixture(
       undefined,
       captureRoutingEvidence ? true : undefined,
       typedRefusals,
+      undefined,
+      includeModelLimits,
     );
     // Dispatch waits on the store's durable barrier (one flusher pass, 200 ms cadence);
     // vitest's 1 s default is too tight for that on a contended host.
@@ -1074,12 +1104,25 @@ describe("production model service composition", () => {
       rate_limit_info: { status: "rejected", ...info },
     });
 
-    /** The picker resolves these aliases; every other row is an exact id. */
+    /** The picker resolves these aliases; every other row is an exact id, or,
+     * like `sonnet`, an alias this picker leaves unresolved. */
     const aliases: Record<string, string> = {
       haiku: "claude-haiku-5-5",
       default: "claude-opus-5-5[1m]",
+      "opus[1m]": "claude-opus-5-5[1m]",
     };
     async function claudeSteps(...models: string[]) {
+      return claudeFixture({}, ...models);
+    }
+    async function claudeFixture(
+      {
+        seams,
+        ...options
+      }: Pick<NonNullable<Parameters<typeof fixture>[0]>, "claudeLogins" | "claudeNative"> & {
+        seams?: ClaudeSeams;
+      },
+      ...models: string[]
+    ) {
       let stdout = "";
       const spawn = vi.fn(async () => ({
         code: 0,
@@ -1091,6 +1134,7 @@ describe("production model service composition", () => {
       // At each login check: the catalog read's, then the launch's.
       const hooks: { auth?: () => void } = {};
       const f = await fixture({
+        ...options,
         claude: {
           spawn,
           probeAuthStatus: async () => {
@@ -1108,21 +1152,386 @@ describe("production model service composition", () => {
             })),
             observedAtMs: Date.now(),
           }),
+          ...seams,
         },
       });
-      const step = (model: string, next: string, account?: ModelCallRequest["account"]) => {
+      const step = (
+        model: string,
+        next: string,
+        account?: ModelCallRequest["account"],
+        includeModelLimits?: boolean,
+      ) => {
         stdout = next;
-        return f.run(account, {
-          source: "claude",
-          model,
-          messages: [
-            { role: "system", content: "own prompt" },
-            { role: "user", content: "Hi?" },
-          ],
-        });
+        const messages = [
+          { role: "system" as const, content: "own prompt" },
+          { role: "user" as const, content: "Hi?" },
+        ];
+        const changes = { source: "claude", model, messages };
+        return f.run(account, changes, true, undefined, includeModelLimits);
       };
       return { ...f, spawn, step, hooks };
     }
+
+    it("checks one login of 23 before a step instead of every one, and still proves the launched one", async () => {
+      const step = async (
+        native: Partial<HarnessAdapter> | undefined,
+        signedOut: string[],
+        account?: ModelCallRequest["account"],
+      ) => {
+        const f = await claudeFixture(
+          { claudeLogins: 23, claudeNative: native },
+          "claude-sonnet-5-5",
+        );
+        const ready = f.probe.getMockImplementation()!;
+        f.probe.mockImplementation(async (profile) =>
+          signedOut.includes(profile.profile_id)
+            ? {
+                ...(await ready(profile)),
+                availability: "unavailable" as const,
+                verification: "not_run" as const,
+              }
+            : ready(profile),
+        );
+        let proofs = 0;
+        f.hooks.auth = () => void proofs++;
+        const run = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"), account);
+        return {
+          served: run.dispatch.route?.credentialProfileId ?? run.problem?.code,
+          // One `claude auth status` child each: admission, then the served
+          // login's catalog read and its launch.
+          children: [f.probe.mock.calls.length, proofs],
+          launches: f.spawn.mock.calls.length,
+          asked: f.probe.mock.calls.map(([profile]) => profile.profile_id),
+        };
+      };
+      // An adapter that versions its login files, here none it can read, keeps
+      // the whole-pool check: what every Claude step did before.
+      const whole = { credentialProfileIdentity: async () => null };
+      const before = await step(whole, []);
+      expect(before).toMatchObject({ served: "claude-02", children: [23, 2], launches: 1 });
+      const after = await step(undefined, []);
+      expect(after).toMatchObject({ served: "claude-02", children: [1, 2], launches: 1 });
+
+      // Two logins lost meanwhile are passed over, never launched.
+      const lost = ["claude-02", "claude-03"];
+      const passed = await step(undefined, lost);
+      expect(passed).toMatchObject({ served: "claude-04", children: [3, 2], launches: 1 });
+      expect((await step(whole, lost)).served).toBe("claude-04");
+      // A preferred login is asked first; a lost pin starts nothing elsewhere.
+      const preferred = { mode: "auto" as const, preferredProfileId: "claude-09" };
+      expect(await step(undefined, [], preferred)).toMatchObject({
+        served: "claude-09",
+        asked: ["claude-09"],
+      });
+      expect(await step(undefined, lost, { mode: "pin", profileId: "claude-02" })).toMatchObject({
+        served: "auth_unavailable",
+        children: [1, 0],
+        launches: 0,
+      });
+      // With none left every login is asked once, and nothing is launched.
+      const all = Array.from({ length: 23 }, (_, i) =>
+        i === 0 ? "claude-a" : `claude-${String(i + 1).padStart(2, "0")}`,
+      );
+      const none = await step(undefined, all);
+      expect(none).toMatchObject({ children: [23, 0], launches: 0 });
+      expect(new Set(none.asked).size).toBe(23);
+      expect(none.served).toBe((await step(whole, all)).served);
+    });
+
+    describe("a selector over 23 logins, listed or not", () => {
+      const logins = Array.from({ length: 23 }, (_, i) =>
+        i === 0 ? "claude-a" : `claude-${String(i + 1).padStart(2, "0")}`,
+      );
+      /** Rows as recorded on 2.1.280, where no row is named `opus`. */
+      const recorded = ["default", "opus[1m]", "sonnet", "haiku"];
+      const others = ["sonnet", "haiku"];
+      /** What `claude auth status` answered; Claude's own profile probe reads it. */
+      const answers = {
+        ready: { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null },
+        signedOut: { loggedIn: false, authed: false, authMethod: null, probeError: null },
+        wrongMethod: { loggedIn: true, authed: false, authMethod: "api_key", probeError: null },
+        timedOut: { loggedIn: false, authed: false, authMethod: null, probeError: "timed out" },
+        // A timeout over a recent positive answer: not enough for a pool login.
+        stale: {
+          loggedIn: true,
+          authed: true,
+          authMethod: "claude.ai",
+          probeError: null,
+          stale: true,
+          staleAgeMs: 1000,
+        },
+      };
+      type Answer = keyof typeof answers;
+      /** One step over 23 logins: who was checked, whose list was read and who ran. */
+      async function pooled(
+        model: string,
+        {
+          account,
+          lists = () => recorded,
+          login = () => "ready",
+          wholePool = false,
+          spent = [],
+          terminal,
+          onRead,
+        }: {
+          account?: ModelCallRequest["account"];
+          lists?: (profileId: string) => string[];
+          login?: (profileId: string) => Answer;
+          /** Check the whole pool on every pick, as an adapter with versioned login files does. */
+          wholePool?: boolean;
+          spent?: string[];
+          /** The launch's result instead of a reply. */
+          terminal?: string;
+          onRead?: (profileId: string, signIn: (profileId: string) => void) => void;
+        } = {},
+      ) {
+        const read: string[] = [];
+        const checked: string[] = [];
+        // The shared producer of a login's status, over that login's answer.
+        const native = createClaudeAdapter({
+          probeAuthStatus: async (_bin, options) => {
+            const id = basename(options!.configDir!);
+            return answers[login(id.startsWith("claude-") ? id : "claude-a")];
+          },
+        });
+        const f = await claudeFixture({
+          claudeLogins: logins.length,
+          claudeNative: {
+            probeCredentialProfile: (profile, signal) => {
+              checked.push(profile.profile_id);
+              return native.probeCredentialProfile!(profile, signal);
+            },
+            ...(wholePool ? { credentialProfileIdentity: async () => null } : {}),
+          },
+          seams: {
+            probeModels: async (spec) => {
+              const id = spec!.credentialProfile!.profile_id;
+              read.push(id);
+              onRead?.(id, (signedIn) => f.unusable.credentials.clearSubject("claude", signedIn));
+              return {
+                rows: lists(id).map((row) => ({
+                  id: row,
+                  label: null,
+                  context_window: null,
+                  routes: null,
+                  origin: "live" as const,
+                  resolved_model: aliases[row] ?? null,
+                })),
+                observedAtMs: Date.now(),
+              };
+            },
+          },
+        });
+        for (const id of spent)
+          f.quota.upsert(
+            QuotaSnapshot.parse({
+              subject: {
+                harness: "claude",
+                subject_id: id,
+                credential_route: "vendor_native",
+                plan_label: null,
+              },
+              constraints: [
+                {
+                  id: "five_hour",
+                  label: "5h",
+                  used_ratio: 1,
+                  window_seconds: 18000,
+                  resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+                  cooldown_until: null,
+                },
+              ],
+              source: "claude_oauth_usage",
+              observed_at: new Date().toISOString(),
+              freshness: "fresh",
+            }),
+          );
+        let proofs = 0;
+        f.hooks.auth = () => void proofs++;
+        const run = await f.step(model, terminal ?? reply("claude-opus-5-5"), account);
+        const sent = f.spawn.mock.calls as unknown as Array<[{ args: string[] }]>;
+        return {
+          served: run.dispatch.route?.credentialProfileId ?? run.problem?.code,
+          reason: run.routing?.selectionReason,
+          problem: run.problem,
+          checked,
+          read,
+          proofs,
+          models: sent.map(([{ args }]) => args[args.indexOf("--model") + 1]),
+        };
+      }
+
+      it("asks one login of 23 for a selector its list names", async () => {
+        const first = { reason: "listed", proofs: 2, models: ["opus[1m]"] };
+        // One admission check, then its catalog read's own and its launch's.
+        expect(await pooled("opus[1m]")).toEqual({
+          served: "claude-02",
+          problem: null,
+          checked: ["claude-02"],
+          read: ["claude-02"],
+          ...first,
+        });
+        const preferred = { mode: "auto" as const, preferredProfileId: "claude-09" };
+        expect(await pooled("opus[1m]", { account: preferred })).toMatchObject({
+          served: "claude-09",
+          checked: ["claude-09"],
+          read: ["claude-09"],
+          proofs: 2,
+        });
+        // A signed-out login, a spent one (no check at all) and one without that model.
+        const passed = await pooled("opus[1m]", {
+          login: (id) => (id === "claude-02" ? "signedOut" : "ready"),
+          spent: ["claude-03"],
+          lists: (id) => (id === "claude-04" ? others : recorded),
+        });
+        expect(passed).toEqual({
+          served: "claude-05",
+          problem: null,
+          checked: ["claude-02", "claude-04", "claude-05"],
+          read: ["claude-04", "claude-05"],
+          ...first,
+          proofs: 3,
+        });
+      });
+
+      it("gives an unlisted alias to the one login that lists it, however late it is asked", async () => {
+        // Until the last list is read, this pool looks like one where none names `opus`.
+        const late = await pooled("opus", {
+          lists: (id) => (id === "claude-23" ? [...recorded, "opus"] : recorded),
+        });
+        expect(late).toMatchObject({ served: "claude-23", reason: "listed", models: ["opus"] });
+      });
+
+      it("reads every login's list for a name none lists, then sends it unchanged once", async () => {
+        for (const model of ["opus", "claude-made-up-9"]) {
+          const missing = await pooled(model);
+          expect(missing).toMatchObject({
+            served: "claude-02",
+            reason: "unlisted_fallback",
+            models: [model],
+            // One login check per catalog read, then the launch's own.
+            proofs: logins.length + 1,
+          });
+          for (const asked of [missing.checked, missing.read]) {
+            expect(asked).toHaveLength(logins.length);
+            expect(new Set(asked)).toEqual(new Set(logins));
+          }
+        }
+        // A pin asks no other login.
+        const pinned = { account: { mode: "pin" as const, profileId: "claude-05" } };
+        expect(await pooled("opus", pinned)).toMatchObject({
+          served: "claude-05",
+          reason: "pinned",
+          read: ["claude-05"],
+          models: ["opus"],
+        });
+      });
+
+      it.each(["signedOut", "wrongMethod", "timedOut", "stale"] as const)(
+        "asks a login that answered %s once, however many lists miss the name",
+        async (answer) => {
+          const lost = ["claude-02", "claude-03", "claude-04"];
+          const login = (id: string): Answer => (lost.includes(id) ? answer : "ready");
+          const missing = await pooled("opus", { login });
+          expect(missing).toMatchObject({
+            served: "claude-05",
+            reason: "unlisted_fallback",
+            models: ["opus"],
+            proofs: logins.length - lost.length + 1,
+          });
+          for (const id of lost)
+            expect([id, missing.checked.filter((asked) => asked === id).length]).toEqual([id, 1]);
+          // A remembered timeout widens no later pick: every ready login after the
+          // first pick's own batch is asked when its turn comes, and only then.
+          const spare = missing.checked.length - logins.length;
+          expect(spare).toBeLessThanOrEqual(answer === "timedOut" || answer === "stale" ? 3 : 0);
+        },
+      );
+
+      it.each(["signedOut", "wrongMethod", "timedOut", "stale"] as const)(
+        "gives the whole pool's own refusal when every login answered %s",
+        async (answer) => {
+          const none = await pooled("opus", { login: () => answer });
+          expect(none).toMatchObject({ read: [], models: [], proofs: 0 });
+          expect([...none.checked].sort()).toEqual([...logins].sort());
+          const whole = await pooled("opus", { login: () => answer, wholePool: true });
+          expect(none.problem).toEqual(whole.problem);
+        },
+      );
+
+      it("asks a passed-over login again once it signed in during the selection", async () => {
+        let back = false;
+        const signedIn = await pooled("opus", {
+          login: (id) => (id === "claude-02" && !back ? "signedOut" : "ready"),
+          lists: (id) => (id === "claude-02" ? ["opus"] : recorded),
+          onRead: (id, signIn) => {
+            if (id !== "claude-03") return;
+            back = true;
+            signIn("claude-02");
+          },
+        });
+        expect(signedIn).toMatchObject({ served: "claude-02", reason: "listed", proofs: 3 });
+        expect(signedIn.checked).toEqual(["claude-02", "claude-03", "claude-02"]);
+      });
+
+      it.each([
+        ["signed in since", "ready", true],
+        ["still signed out", "signedOut", false],
+      ] as const)(
+        "looks for another account afresh after a refusal: %s",
+        async (_name, later, clean) => {
+          // Only claude-02 could follow; the selection had found it signed out.
+          const spent = logins.filter((id) => id !== "claude-02" && id !== "claude-03");
+          let selecting = true;
+          const run = await pooled("opus[1m]", {
+            login: (id) => (id !== "claude-02" ? "ready" : selecting ? "signedOut" : later),
+            onRead: () => void (selecting = false),
+            spent,
+            terminal: refused({ api_error_status: 404, api_error_code: "model_not_found" }),
+          });
+          expect(run).toMatchObject({
+            served: "claude-03",
+            problem: { context: { retryOnOtherAccount: clean } },
+          });
+          expect(run.checked.slice(0, 3)).toEqual(["claude-02", "claude-03", "claude-02"]);
+          // With no login ready, the resolver asks the rest once to explain the refusal.
+          expect(run.checked.slice(3).sort()).toEqual(clean ? [] : [...spent].sort());
+        },
+      );
+    });
+
+    it("lists the window a step's result stated, marked as observed, until that login signs in again", async () => {
+      // A real file, so the launcher has an identity; the launch itself is a stub.
+      const f = await claudeFixture({ seams: { resolveBin: () => process.execPath } }, "haiku");
+      const row = async () =>
+        (await f.services.routes.modelCatalog("claude", "claude-a", "haiku")).models[0]!;
+      expect(await row()).toMatchObject({ contextWindow: null, maxOutputTokens: null });
+      const answer = reply("claude-haiku-5-5").replace(
+        '"usage":',
+        '"modelUsage":{"claude-haiku-5-5":{"contextWindow":200000,"maxOutputTokens":64000,"costBasis":"list"}},"usage":',
+      );
+      const limits = async (includeModelLimits?: boolean) => {
+        const run = await f.step("haiku", answer, undefined, includeModelLimits);
+        expect(run.state).toBe("succeeded");
+        const { bytes } = await f.services.routes.readModelResult(run.id);
+        return ModelCallResult.parse(JSON.parse(bytes.toString())).modelLimits;
+      };
+      // Learned from any result, published only in one created with the option.
+      expect(await limits()).toBeUndefined();
+      expect(await row()).toMatchObject({
+        contextWindow: 200_000,
+        maxOutputTokens: 64_000,
+        limitsObservation: { model: "claude-haiku-5-5", observedAt: expect.any(String) },
+      });
+      expect(await limits(true)).toEqual({
+        model: "claude-haiku-5-5",
+        contextWindow: 200_000,
+        maxOutputTokens: 64_000,
+      });
+      f.unusable.credentials.clearSubject("claude", "claude-a");
+      expect(await row()).toMatchObject({ contextWindow: null, maxOutputTokens: null });
+      expect((await row()).limitsObservation).toBeUndefined();
+    });
 
     it("keeps a weekly Opus refusal to Opus on that login, and pauses the login on an undated one", async () => {
       const f = await claudeSteps("claude-opus-5-5", "claude-sonnet-5-5");
@@ -3307,6 +3716,56 @@ describe("account/model capability routing", () => {
     expect(f.refusals.live()).toEqual([]);
     expect(f.posts.mock.calls).toEqual([["a"]]);
   });
+  it.each([
+    ["available", "passed", true],
+    ["unavailable", "not_run", false],
+    ["unknown", "not_run", undefined],
+  ] as const)(
+    "asks a login its selection found signed out afresh after an overload: now %s/%s",
+    async (availability, verification, available) => {
+      let later = false;
+      const probeCredentialProfile = vi.fn(
+        async ({ profile_id, harness_id }: CredentialProfile) => ({
+          profile_id,
+          harness_id,
+          ...(profile_id === "b"
+            ? { availability: "available" as const, verification: "passed" as const }
+            : later
+              ? { availability, verification }
+              : { availability: "unavailable" as const, verification: "not_run" as const }),
+          verification_source: "local_store" as const,
+          last_verified_at: null,
+        }),
+      );
+      // As Claude's: no versioned login files, so its selection remembers refusals.
+      const f = await fixture({
+        nativeAdapter: {
+          ...createCodexAdapter(),
+          program: undefined,
+          credentialProfileIdentity: undefined,
+          probeCredentialProfile,
+        },
+      });
+      f.failures.b = "provider_failed";
+      f.failureContext.b = {
+        failure: { cause: "overload", scope: "provider", generation: "not_started" },
+      };
+      const read = f.catalog.getMockImplementation()!;
+      f.catalog.mockImplementation((context) => {
+        later = true;
+        return read(context);
+      });
+      const run = await f.run();
+      expect(run.dispatch.route?.credentialProfileId).toBe("b");
+      const failure = run.problem?.context.failure as Record<string, unknown>;
+      expect(failure.otherCleanAccountsAvailable).toBe(available);
+      expect(probeCredentialProfile.mock.calls.map(([row]) => row.profile_id)).toEqual([
+        "a",
+        "b",
+        "a",
+      ]);
+    },
+  );
   it.each([
     { capabilityKind: "model_not_supported", capabilityEvidence: "provider_text" },
     { capabilityKind: "model_not_found", capabilityEvidence: "provider_text" },
