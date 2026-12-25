@@ -25,6 +25,7 @@ import type { OrchestratorResult } from "./orchestrator.js";
 import { resumableTerminal, type ContinuityTerminalFacts } from "./continuity-terminal.js";
 import { terminalOutcomeFacts } from "./terminalOutcome.js";
 import { captureInventorySummary } from "./captureRefusal.js";
+import { unsavedOutputLines } from "./producedOmissions.js";
 
 export const MEDIA_DELIVERY_WARNING =
   "The POST with native media was attempted and may have reached the provider, but no usable answer came back; it may have been processed and billed, so it was not re-sent automatically or on another account";
@@ -300,7 +301,7 @@ export function cancellationStatement(
   return {
     ...(cancelReason ? { cancelReason } : {}),
     summary,
-    markdown: `# Run ${runId} (${mode})\n\n- Lifecycle: cancelled\n${cancelReason ? `- Reason: ${cancelReason}\n` : ""}\n${summary}\n`,
+    markdown: `# Run ${runId} (${mode})\n\n- Lifecycle: cancelled${cancelReason ? `\n- Reason: ${cancelReason}` : ""}${unsavedOutputLines(attempts)}\n\n${summary}\n`,
     poolAttempts,
     ...(mediaRefusal ? { mediaRefusal } : {}),
   };
@@ -508,10 +509,8 @@ export function failTerminally(
     budget?.safeMessage ?? redactSecrets(err instanceof Error ? err.message : String(err)),
     ...(failureMeta.statements ?? []),
   ].join("\n");
-  const { message, poolAttempts } = poolFailure(
-    lost ? `${cause}\n\n${lost}` : cause,
-    failureMeta.attempts ?? failureMeta.continuity ?? [],
-  );
+  const attempts = failureMeta.attempts ?? failureMeta.continuity ?? [];
+  const { message, poolAttempts } = poolFailure(lost ? `${cause}\n\n${lost}` : cause, attempts);
   const declared = declaredFailure(err);
   const failFacts = terminalOutcomeFacts(
     failureMeta.priorFacts,
@@ -522,7 +521,7 @@ export function failTerminally(
   );
   store.writeText(
     join(paths.finalDir, "summary.md"),
-    `# Run ${runId} (${mode})\n\n- Lifecycle: failed${failFacts.reason ? ` (${failFacts.reason})` : ""}\n- Phase: ${phase}\n\n${message}\n${captureInventorySummary(failureMeta.captureFailure)}`,
+    `# Run ${runId} (${mode})\n\n- Lifecycle: failed${failFacts.reason ? ` (${failFacts.reason})` : ""}\n- Phase: ${phase}${unsavedOutputLines(attempts)}\n\n${message}\n${captureInventorySummary(failureMeta.captureFailure)}`,
   );
   writeFailure(store, paths, {
     phase,

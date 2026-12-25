@@ -21,6 +21,7 @@ import {
 } from "@claudexor/schema";
 import { runExecutionFacts } from "@claudexor/workspace";
 import type { ScopedHarnessHome } from "./delegatedHome.js";
+import type { ProducedOmission } from "./producedOmissions.js";
 
 /** A stream receipt can refuse a mode before the task was sent. This is a
  * terminal request fact, not an unavailable account or a spent retry budget. */
@@ -47,6 +48,11 @@ export function reasoningModeTerminal(
 }
 
 export interface ContinuityTerminalFacts {
+  attemptId?: string;
+  /** Output files that were not saved, with size, reason and any kept original. */
+  producedOmitted?: ProducedOmission[];
+  /** Its one-shot continuation, when that failed, and the files that one did not save. */
+  failedContinuation?: Pick<ContinuityTerminalFacts, "attemptId" | "producedOmitted">;
   /** Every failed try of the attempt with its own account (diagnostic). */
   poolAttempts?: PoolAttemptFailure[];
   /** Some try of the attempt started with an accepted handshake. */

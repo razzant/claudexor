@@ -1343,26 +1343,57 @@ and Codex's native configuration and runtime warnings a plain nonterminal
 Reference.
 Adapters without a verified prompt transport retain their vendor-specific path.
 
-Git-backed candidate envelopes also preserve bounded raster previews before
-cleanup (PNG/JPEG/WebP/GIF, 16 MiB each / 32 MiB total) under the attempt's
-run-artifact tree. The winner's copies materialize at the run root so relative
-markdown screenshot links remain inspectable after the worktree is disposed;
-they remain INTERNAL run evidence until the patch is applied to the project,
-preserving INV-051's two artifact planes. These preview limits do not limit the
-complete content of a [directory file result](#directory-execution).
+Once an attempt's changes are captured, and before its checks can rewrite them, its
+files for the reader are copied into `attempts/<id>/produced/` (16 MiB each, 32 MiB
+together, changed and linked files first): every file the run saved through the
+Browser (a PDF, a screenshot, a finished download) and, in a Git workspace, raster
+images it changed or linked (PNG/JPEG/WebP/GIF). A copy replaces no file, and where
+the volume has hard links its name appears only once it is whole. The delivered
+attempt's copies are repeated at the run root and announced, so they outlive the
+workspace in the run's file list: `GET /v2/runs/:id/artifacts`, in the macOS app
+Artifacts in the Evidence tab (the Artifacts tab shows the project's `/produced`).
+A relative link in the unchanged answer names the same path there, but the app does
+not open it. The copies stay INTERNAL run evidence (INV-051's two artifact planes):
+an image reaches the project with the applied patch; a Browser file is in neither
+the patch nor a [directory file result](#directory-execution), whose complete
+content these limits do not bound. The artifact route returns a Browser file whole
+and as a download from any address that opens it, HTML and SVG as
+`application/octet-stream` because a page may have written it; the list's `mime`
+only follows the extension.
 
-Browser-produced media is written below one envelope-owned child,
-`.claudexor-artifacts/<envelope-id>/`, never into a shared Claudexor-owned
-project namespace. A persisted ownership marker outside the project binds the
-exact child used by Browser output, candidate-media collection, diff exclusion
-and cleanup. A pre-existing `.claudexor-artifacts` root and
-every sibling remain ordinary project/user state: they are captured when
-changed and are never recursively removed by run disposal. The envelope owner
-record also persists the original envelope id and whether the workspace is
-in-place, so crash/startup disposal reconstructs the same marker identity and
-removes the same child before deleting recovery evidence. An artifact marker
-without valid recovery identity refuses cleanup rather than orphaning the child
-by deleting its only proof.
+Browser output goes only into one envelope-owned child,
+`.claudexor-artifacts/<envelope-id>/`. A marker kept outside the project binds
+that child to Browser output, its collection, capture exclusion and cleanup. The
+Browser's own page snapshots and console logs go with the workspace: `events.jsonl`
+keeps the first 1,000 characters of each Browser reply (a page's address and title,
+the start of a snapshot the agent read), and `final/telemetry.yaml` whether its calls
+succeeded. A download is copied there once the browser reports it finished: a failed
+or unfinished one leaves no file, and a Browser killed during that copy can leave a
+shorter file that nothing marks.
+
+An attempt answers in that child for what it made, changed or removed itself, not for
+what a check did before it started. Of the other files there, a later attempt of the run
+repeats the copies the one before it has, after its own files and within the same limits.
+A run that continues in an earlier run's workspace does not: what the earlier run saved
+or left out by size stays with that run. A file that a cut-off attempt left without a
+copy, or that could not be read or copied, is tried again by the next attempt or run,
+after its own files even if the answer links it, unless it is known to have changed
+since. The marker tells those files apart; one that says nothing, as an earlier release
+wrote it, leaves every file to the earlier run. An attempt may fail to look at a file or
+its folder when it starts or ends. A copy saved earlier then stays the answer, and
+`produced_omitted` names the file or folder beside it as unreadable. What is there now is
+only held, since nobody can tell who wrote it: checks run after an end. After such a
+start, a file known to be new or never saved before is saved all the same. Any other is
+named and held by every later attempt or run, until one writes it itself.
+
+A pre-existing `.claudexor-artifacts` root, in any letter case the volume accepts,
+and every sibling remain ordinary project/user state: they are captured when changed
+and never removed by run disposal, and a file in another envelope's Browser folder is
+never copied as this run's output. Before the Browser can run, the envelope owner
+record also keeps the original envelope id and whether the workspace is in-place, so
+crash/startup disposal finds the same marker and removes the same child, uncopied
+files included, before deleting recovery evidence. An artifact marker without valid
+recovery identity refuses cleanup: deleting it would orphan the child.
 
 `auto`, `cached`, and `live` permit web tools where the harness supports them
 and record whether web was attempted and at what verification strength. Web
@@ -2448,12 +2479,23 @@ its file is named `.env`, `credentials.json`, `*.pem` or `secrets/…`.
   the candidate tree. A result recorded without a Git result (by an earlier
   release, or a non-Git capture) keeps the legacy reading: its exact patch is
   the whole result, and review, synthesis, gates and apply read that one patch.
-  Rasters are copied into `produced/` by size and symlink rules only;
-  an image the run wrote or linked but that was not saved (over the 16 MiB
-  per-image cap or the 32 MiB combined budget, unreadable, not a regular file,
-  a symlink or outside the workspace) is recorded as `produced_omitted`
-  (`path`, `bytes`, `reason`) in `attempt.yaml` and the final work-product
-  meta, and named on one `summary.md` line ("Images not saved").
+  Produced files are copied into `produced/` by size, place, name and symlink rules
+  only; one that was not saved (over the 16 MiB file or 32 MiB combined limit,
+  unreadable or changing while read, not copied, not a regular file, a symlink,
+  outside the workspace, another run's Browser file, or a name with a backslash,
+  which no run address reaches) is recorded as `produced_omitted` (`path`, `bytes`,
+  `reason`) in `attempt.yaml` and the final work-product meta. One `summary.md` line
+  ("Files not saved") names the delivered attempt's first five and the record that has
+  the rest; a run that delivers no attempt has a line for each, a failed continuation
+  included. An unreadable or uncopied file, or one with such a name, outlives cleanup
+  at its `kept_at`: in the live project, where the run's own folder then stays until
+  the user removes it and a Revert leaves it alone, or in the isolated workspace, held
+  for inspection until the run's `discard` decision. A hold that may not outlast a
+  crash gives `left_at` instead, and `hold_failure` says what it lacks. A check or a
+  later attempt can still change such a file: a record written after that gives
+  `left_at`, and its `hold_failure` says that the file changed. A file that is gone, or
+  a linked path that cannot be looked at, has no address. A copy that cannot be
+  repeated, in the next attempt or at the run root, names the attempt's own copy.
 - **Apply binds to the exact result.** One resolver serves deferred Apply,
   apply/check, `accept_clean_patch`, the `accept_risk` binding, thread
   contribution checks and RunFacts eligibility, and each binds the identity of
@@ -2570,8 +2612,8 @@ its file is named `.env`, `credentials.json`, `*.pem` or `secrets/…`.
   not, so setup is incomplete until crash recovery restores that address (an
   unreadable address holds the run for GC and is reported), or custody not
   written, so the copy is held by this process only. A per-try or post-review stability
-  capture that a later capture supersedes keeps nothing (`discarded`). Directory
-  runs copy no produced media separately, so their receipt does not claim any.
+  capture that a later capture supersedes keeps nothing (`discarded`). A directory
+  run's Browser files are still copied; its receipt names only the kept tree.
 - **Nested repositories.** A patch cannot carry another repository, so an
   untracked folder holding its own Git repository that the worktree's
   `.gitmodules` does not declare is left out of the candidate capture and of
@@ -5279,7 +5321,9 @@ not retry automatically.
   never a 500 — a poll concurrent with reviewer-workspace churn serves the
   survivors; other errnos stay loud. `.git` entries are never enumerated
   (name-based skip — gitlink FILES are skipped too, not only `.git`
-  directories) but remain fetchable by explicit path.
+  directories), nor, in a run's own tree, is an output file that an attempt is still
+  copying (`attempts/<id>/.produced-<uuid>.tmp`); both remain fetchable by explicit
+  path.
 - `GET /v2/runs` returns a BOUNDED, newest-first, keyset-paginated page of run
   summaries (QA-052), not the whole retained registry. `limit` (1..1000, default
   200), `state`, and an opaque `cursor` are strict and typed — a typoed or
@@ -6372,12 +6416,16 @@ a follow-up); making a read-only lane's scoped home (`readOnlyHomeEnv`: a tempor
 directory and the harness home's directories; its callers include synchronous
 factories); `isolatedCloneAdd`'s alternates append and shallow-clone copy at lane
 start; the removal of an in-place envelope's artifact directory on dispose
-(`removeDirectory` of `ArtifactOwnership`); produced images copied at run end
-(`persistCandidateOutputs`); a reviewer's `metadata.json` rewritten per usage event,
-whose totals change each time (labeled `file.write_text`); the run's directory
-stubs (`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty
-files (`createReviewerArtifactContext`, its writes labeled `file.write_text`);
-retention of a capture-refused source (`preserveCaptureSource`); the unlink of a
+(`removeDirectory` of `ArtifactOwnership`); the listing of an envelope's Browser folder
+and its marker, rewritten when an attempt starts and when its files are saved
+(`openOwnedFolder`, `closeOwnedFolder`); produced files copied after an attempt's
+capture (`persistCandidateOutputs`) and linked at the run root
+(`publishWinnerOutputs`); a reviewer's `metadata.json` rewritten per usage event,
+whose totals change each time (labeled `file.write_text`); the run's directory stubs
+(`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty files
+(`createReviewerArtifactContext`, its writes labeled `file.write_text`); and
+retention of a source whose capture was refused (`preserveCaptureSource`) or that
+holds an unsaved file (`unsavedOutputHold`), which measures its disk use; the unlink of a
 content-named blob, which stays in its owner check's section; and the first finalize of
 an upload after a restart, which reads the whole part to hash it. Also, on
 any harness, `threadReversalCorrections` reads each briefed turn's whole event
@@ -8712,16 +8760,18 @@ fence (Bible INV-113); an unlisted mutation path is a release blocker:
 9. **In-place browser artifact cleanup** — when Browser is effective, workspace
    prep lazily creates one unique `.claudexor-artifacts/<envelope-id>` child and
    persists an envelope-id-bound ownership marker outside the live tree. Only
-   that child is passed as Browser output, excluded from Git/non-Git capture,
-   collected into Evidence, and removed at dispose.
+   that child is passed as Browser output, excluded from Git/non-Git capture and
+   from the snapshot a Revert of the turn compares, copied into the run's
+   artifacts, and removed at dispose. When the Git capture was refused or a file in
+   it could not be copied, it stays, and its marker tells crash recovery so.
    A pre-existing shared root is validated as a real directory and preserved;
    sibling/user files are never excluded or deleted. A symlink or non-directory
    root refuses before Browser starts, and cleanup never widens beyond the
    marker-bound child. The shared root is removed only when this run created it
-   and it is still empty. The envelope owner record persists that exact id and
-   the workspace mode before Browser can run. Normal dispose and crash/startup
-   recovery therefore remove the same marker-bound child; malformed recovery
-   identity preserves both the marker and envelope base for manual recovery.
+   and it is still empty, and a directory result does not report such a root as a
+   change. Normal dispose and crash/startup recovery remove the same marker-bound
+   child; malformed recovery identity preserves both the marker and envelope base
+   for manual recovery.
 
 Review intent is resolved by `resolveRunReviewRequested` at command acceptance,
 before global reviewer defaults are merged, and persisted in accepted params
@@ -9418,7 +9468,7 @@ unverified work state (a contract failure on the native channels, a disclosed
 `unverified` on the instructed fence); no additional generation is performed to
 repair the format.
 A final-only successful answer without captured files needs no duplicate retained
-document. Captured media references are added from the existing attempt capture, using distinct
+document. Captured file references are added from the existing attempt capture, using distinct
 attempt-scoped handles; the original text remains intact. The full retained
 Markdown fetch is exact like other text, but is not restricted by the log
 preview fetch ceiling. Inline/native rendering keeps its own preview limits.
@@ -10005,6 +10055,7 @@ context/processing_intent.yaml?   (routed lanes' frozen speed intent; Codex appl
 context/agy-input-<sha256>/*.txt? (AGY input too large for its stdin, exact parts)
 attempts/aNN/attempt.yaml       (Agent candidate evidence)
 attempts/aNN/answer.md?         (selected answer, even if capture failed)
+attempts/aNN/produced/<path>?   (Browser files and a Git workspace's images)
 attempts/<envelope-attempt>/retained-envelope.json? (inspection-source address)
 attempts/pNN/council-input.yaml? (Council planner input evidence)
 council/draft-<harness>.md?
@@ -10033,7 +10084,7 @@ final/summary.md
 final/failure.yaml?
 final/answer.md?
 final/final-messages.jsonl?
-final/retained-output.md?          # received text and captured-media handles, not acceptance
+final/retained-output.md?          # received text and captured-file handles, not acceptance
 final/retained-changes.md?         # separate unselected candidate patches
 final/explore.md?            (legacy deep-scan output; current runs write final/report.md)
 final/explore-findings.yaml?
@@ -10042,6 +10093,7 @@ final/report.md?
 final/plan.md?
 plans/<harness>.md?           (plan mode)
 attempts/aNN/events.jsonl?    (read-only modes)
+<path>?                       (the delivered attempt's produced files, by the same path)
 ```
 
 Patch writers publish identical bytes through a per-project content-addressed
@@ -10328,7 +10380,7 @@ macOS UI/UX SSOT. This section keeps only the engine-facing facts.
   The runtime is deployed inside the DMG/ZIP and its offline entrypoint is
   build-smoked; no `npx`, runtime package download, or provider credential is
   available to the browser child. The injection is disclosed, the browser runs
-  HEADED, and navigation snapshots land in the run artifact tree. Claudexor
+  HEADED, and what it was asked to save is kept with the run (§4). Claudexor
   passes no Playwright bind option, so the browser is not registered for other
   local Playwright clients such as the Playwright dashboard unless the browser
   child's environment explicitly enables sharing (`PLAYWRIGHT_MCP_BIND`, or the
@@ -11651,9 +11703,9 @@ code touching one of these areas must honor it or change it explicitly here.
   singleton still keeps its source in continuation custody, which run detail
   projects as continuable from that retained envelope. The executor's answer
   remains the diagnostic primary output (`final/retained-output.md`). Produced
-  media are still copied into `attempts/<id>/produced/`, and in-place disposal
-  keeps the run-owned artifact directory, so a screenshot beyond those copy
-  bounds is not deleted. When the capture had already written its candidate
+  files are still copied into `attempts/<id>/produced/`, and in-place disposal
+  keeps the run-owned artifact directory, so a file beyond those copy bounds is
+  not deleted. When the capture had already written its candidate
   tree, a separate bounded pass over that tree (`git diff --raw` plus blob
   sizes, each under the same buffer budget, never the refused patch bytes, run
   before the scratch is removed) records an `inventory` on `captureFailure`: an

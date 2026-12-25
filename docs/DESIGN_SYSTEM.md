@@ -1261,7 +1261,7 @@ views in the shared design-system files; screens compose them.
   values may PATCH a sticky thread preference. Switching to Ask/Plan or losing
   the last capable lane disarms Browser before Send. The hover help explains that the
   agent drives a real HEADED browser window (navigate / screenshot / read) and
-  that navigation snapshots are recorded in the run's artifacts. The run
+  that the screenshots, PDFs and downloads it saves stay with the run. The run
   inspector projects engine receipts for mixed pools: each lane says whether
   Browser was effective and why not; the app never infers that from the toggle.
 - **One minimal toolbar, no second header.** The thread title/subtitle live in the

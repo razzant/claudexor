@@ -435,6 +435,7 @@ async function snapshotStatus(
  * ({@link snapshotStatus}); a dirty snapshot reads every file anyway.
  * `keep`: paths an accepted raw patch wrote, taken in whatever the ignore rules
  * say ({@link addKeptPaths}); `git status` cannot show them, so they skip its answer.
+ * `without`: exclusion pathspecs, usable by `add`, for what the snapshot does not read.
  */
 export async function stashCreate(
   repo: string,
@@ -442,6 +443,7 @@ export async function stashCreate(
   exact: readonly string[] = [],
   keep: readonly string[] = [],
   signal?: AbortSignal,
+  without: readonly string[] = [],
 ): Promise<string | null> {
   // Unique per call: concurrent envelope creates (a best_of_n wave) must never
   // collide on the scratch index (same pid + same millisecond is real). It lives
@@ -484,15 +486,17 @@ export async function stashCreate(
     // An undeclared nested repository stays out, as in the candidate capture:
     // `add` refuses one without a commit and would freeze one with a commit as
     // a commit link (`:/` keeps the whole-tree scope of the bare add).
-    await addSparseNewFiles(repo, env, headSha, [":/"], diskProgress(repo), signal);
-    const nested = await untrackedNestedRepositories(repo, env, [":/"], "snapshot", signal);
+    const scope = [":/", ...without];
+    await addSparseNewFiles(repo, env, headSha, scope, diskProgress(repo), signal);
+    const nested = await untrackedNestedRepositories(repo, env, scope, "snapshot", signal);
+    const excludes = nestedRepositoryExcludes(nested);
     const add = await gitObserved(
       repo,
       [
         ...SCRATCH_INDEX_CONFIG,
         "add",
         "-A",
-        ...(nested.length ? ["--", ":/", ...nestedRepositoryExcludes(nested)] : []),
+        ...(nested.length || without.length ? ["--", ...scope, ...excludes] : []),
       ],
       {
         env,
@@ -505,7 +509,6 @@ export async function stashCreate(
       },
     );
     if (add.code !== 0) throw new WorkspaceError(`snapshot add -A failed: ${add.stderr.trim()}`);
-    const excludes = nestedRepositoryExcludes(nested);
     await addKeptPaths(repo, env, keep, excludes, diskProgress(repo), "tree", signal);
     const writeTree = await gitEnv(
       repo,
@@ -517,9 +520,9 @@ export async function stashCreate(
     if (writeTree.code !== 0)
       throw new WorkspaceError(`snapshot write-tree failed: ${writeTree.stderr.trim()}`);
     const tree = writeTree.stdout.trim();
-    // Read without the clean check: a tree equal to HEAD's is no change either.
-    if ((!status || keep.length > 0) && tree === (await revParse(repo, "HEAD^{tree}", signal)))
-      return null;
+    // Where the clean check did not decide, a tree equal to HEAD's is no change either.
+    const undecided = !status || keep.length > 0 || without.length > 0;
+    if (undecided && tree === (await revParse(repo, "HEAD^{tree}", signal))) return null;
     const commit = await gitEnv(
       repo,
       [
@@ -560,14 +563,15 @@ export async function stashCreate(
  * diff base for in-place threads: snapshot at turn start, snapshot at turn end,
  * `diffTrees(base, end)` yields exactly that turn's net change (pre-existing dirty
  * state is folded into `base`, so the reviewer never sees prior turns' edits).
- * `exact` and `keep`: as for {@link stashCreate}.
+ * `exact`, `keep` and `without`: as for {@link stashCreate}.
  */
 export async function snapshotTree(
   repo: string,
   exact: readonly string[] = [],
   keep: readonly string[] = [],
   signal?: AbortSignal,
+  without: readonly string[] = [],
 ): Promise<string> {
-  const snap = await stashCreate(repo, {}, exact, keep, signal);
+  const snap = await stashCreate(repo, {}, exact, keep, signal, without);
   return snap ?? (await revParse(repo, "HEAD", signal));
 }

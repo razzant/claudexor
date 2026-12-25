@@ -35,6 +35,7 @@ import {
 } from "./captureRefusal.js";
 import { terminalOutcomeFacts } from "./terminalOutcome.js";
 import type { CandidateRun } from "./candidateEvidence.js";
+import { omittedRecord, type ProducedOmission } from "./producedOmissions.js";
 
 export interface DirectoryCandidate extends CapturedWorkspaceFiles {
   artifactRoot: string;
@@ -279,6 +280,8 @@ interface DirectoryPublication {
   taskId: string;
   attemptId: string;
   harnessId: string;
+  /** Output files the attempt did not save; its result states them. */
+  producedOmitted?: readonly ProducedOmission[];
   facts: RunOutcomeFacts;
   log: EventLog;
   /** The run's automatic delivery receipt, when it made one. */
@@ -328,13 +331,14 @@ export async function publishDirectoryCandidate(
  */
 export async function publishRunDirectoryCandidate(
   run: CandidateRun,
-  input: Omit<DirectoryPublication, "files" | "attemptId" | "harnessId">,
+  input: Omit<DirectoryPublication, "files" | "attemptId" | "harnessId" | "producedOmitted">,
 ): Promise<RunOutcomeFacts> {
   const refusal = await publishDirectoryCandidate({
     ...input,
     files: run.files!,
     attemptId: run.attemptId,
     harnessId: run.harnessId,
+    producedOmitted: run.producedOmitted,
   });
   if (!refusal) return input.facts;
   run.captureRefusal = refusal;
@@ -435,6 +439,7 @@ async function writeDirectoryResult(
       source_root: files.manifest.sourceRoot,
       execution_root: files.manifest.executionRoot,
       no_changes: files.noChanges,
+      ...omittedRecord(input.producedOmitted),
       // An automatic delivery's coverage of this manifest: its writes and the changes
       // it found the target already holding (its receipt keeps only the writes).
       applied_paths: input.delivery
