@@ -381,6 +381,8 @@ export class WorkspaceManager {
    */
   releaseOrphan(taskId: string, attemptId: string): void {
     const env = this.orphanEnvelope(taskId, attemptId);
+    if (isRetainedEnvelope(env))
+      throw new WorkspaceError(`refusing to release ${taskId}/${attemptId}: it is retained`);
     if (env.worktree_path === env.repo_root) this.artifactOwnership.removeDirectory(env);
     markEnvelopeReleased(this.baseOf(env));
   }

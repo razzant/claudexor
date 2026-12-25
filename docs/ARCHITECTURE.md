@@ -6427,7 +6427,8 @@ continuation at the run end awaits its auth strip, its disk-use walk (one listin
 entry at a time), its custody record and the run's pointer. Deletes go through
 `removeTree`: depth first, one entry at a time, each
 removed with `fs.promises.rm` (keeping the retries a caller had); the envelope
-root's own entries go last and `owner.json` last of all, so a crash mid-delete
+root's own entries go last and `owner.json` (`released.json` for an orphan the
+startup sweep released) last of all, so a crash mid-delete
 leaves an envelope the startup sweeper still recognizes. One entry at a time is the
 synchronous removal's order moved off the thread, not a tuning number. Envelope
 disposal (orphans included), the discard of an envelope whose clone failed, the
@@ -11564,7 +11565,8 @@ code touching one of these areas must honor it or change it explicitly here.
   by renaming the envelope's `owner.json` to `released.json`, which the deletion
   removes last. So what a stop or a crash leaves of a deletion is finished by the next
   start, also when the project is gone by then, and is never taken for an interrupted
-  run whose edits deleted files. A stop ends a deletion before its next entry. For a caller-owned
+  run whose edits deleted files. An owner record written beside the mark later takes the
+  envelope back to the ordinary verdict. A stop ends a deletion before its next entry. For a caller-owned
   `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
   envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the

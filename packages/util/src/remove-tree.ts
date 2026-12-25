@@ -42,6 +42,8 @@ export async function removeTree(root: string, options: RemoveTreeOptions = {}):
     ...(options.retryDelay !== undefined ? { retryDelay: options.retryDelay } : {}),
   };
   const remove = async (path: string): Promise<void> => {
+    // Not the root: with its last entry gone, nothing would recognize what stays.
+    if (path !== root) options.signal?.throwIfAborted();
     try {
       await withPoolWriteSlot(undefined, () => rm(path, rmOptions));
     } catch (error) {
@@ -58,7 +60,6 @@ export async function removeTree(root: string, options: RemoveTreeOptions = {}):
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      options.signal?.throwIfAborted();
       const path = join(dir, entry.name);
       await empty(path);
       await remove(path);
@@ -67,10 +68,8 @@ export async function removeTree(root: string, options: RemoveTreeOptions = {}):
     for (const entry of [
       ...own.filter((e) => e.name !== last),
       ...own.filter((e) => e.name === last),
-    ]) {
-      options.signal?.throwIfAborted();
+    ])
       await remove(join(dir, entry.name));
-    }
   };
   let directory: boolean;
   try {

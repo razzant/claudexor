@@ -86,6 +86,9 @@ describe("crash GC honors continuation custody", () => {
     const env = await editedEnvelope(repo, runDir, "task-kept");
     retainForContinuation(env, { runId: "run-task-kept", runDir }, "pool_exhausted");
     ownerDied(envelopeBaseOf(env));
+    expect(() => new WorkspaceManager(repo).releaseOrphan("task-kept", "a01")).toThrow(
+      "it is retained",
+    );
 
     const actions = await sweepAndRemove();
 

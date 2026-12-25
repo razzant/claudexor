@@ -80,8 +80,8 @@ if (isMainThread && step) {
           return edit(loaded, read, "await globalThis.cxHold('retention');\n" + read);
         }
         if (process.env.CX_HOLD_REMOVAL && url.endsWith("/remove-tree.js")) {
-          const entry = "const remove = async (path) => {";
-          return edit(loaded, entry, entry + "\nif (path.includes(process.env.CX_HOLD_REMOVAL)) await globalThis.cxHold('removal');");
+          const rm = "await withPoolWriteSlot(undefined, () => rm(path, rmOptions));";
+          return edit(loaded, rm, "if (path.includes(process.env.CX_HOLD_REMOVAL)) await globalThis.cxHold('removal');\n" + rm);
         }
         if (url.endsWith("/run-start-preparation.js")) {
           const next = "await services.validateResources?.(request.attachments ?? []);";

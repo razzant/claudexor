@@ -10,8 +10,9 @@ import { removeTree, withPoolWriteSlot } from "@claudexor/util";
  */
 const RELEASED_OWNER = "released.json";
 
+/** An owner record beside the mark was written after it: that owner decides. */
 export function isReleasedEnvelope(base: string): boolean {
-  return existsSync(join(base, RELEASED_OWNER));
+  return existsSync(join(base, RELEASED_OWNER)) && !existsSync(join(base, "owner.json"));
 }
 
 /** Atomic, and it needs no new space: an orphan is also what fills a disk. */
