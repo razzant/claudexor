@@ -25,7 +25,7 @@ import { clearCodexEffortCache, createCodexAdapter } from "../../harness-codex/s
 import { readModelListEfforts } from "../../harness-codex/src/effort-probe.js";
 import { Orchestrator } from "./orchestrator.js";
 import type { ThreadContinuityContext } from "./orchestrator.js";
-import type { ContinuityDisclosureResult } from "./continuity.js";
+import { summaryKey, type ContinuityDisclosureResult } from "./continuity.js";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
 import { runModelGovernedRoute } from "./modelGovernance.js";
 import { rmSync as __rmSyncReap } from "node:fs";
@@ -200,7 +200,7 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
     expect(packet).toContain(SUMMARY_MARKER);
     expect(packet).toContain("cached conversation summary below");
 
-    expect(readThreadSummary(repo, "th-v9c", "t1")).toContain(SUMMARY_MARKER);
+    expect(readThreadSummary(repo, "th-v9c", summaryKey([{ id: "t1" }]))).toContain(SUMMARY_MARKER);
     // Another orchestrator sees the same six prior turns before B's checkpoint advances.
     const again = await turn("t7-retry", "lane-b", "beta: switch lanes", beforeSwitch);
     expect(summaryInputDirs).toEqual([join(bDir, "context")]);

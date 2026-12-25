@@ -66,6 +66,8 @@ describe("thread/session projections expose the profile bindings (INV-135)", () 
     };
     expect(projectSession({ ...session, profile_id: "work" }).profileId).toBe("work");
     expect(projectSession(session).profileId).toBeNull();
+    // The folder a native session is bound to stays an engine-side fact.
+    expect(projectSession({ ...session, origin_cwd: "/repo" })).toEqual(projectSession(session));
   });
 });
 

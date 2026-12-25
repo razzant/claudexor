@@ -37,10 +37,15 @@ import {
 import {
   collectEvidenceIndexInput,
   keepCompleteRetainedOutput,
+  recordedFolderNote,
   workOrderFile,
 } from "./continuation-evidence-io.js";
 import { unconfirmedContinuationInputs } from "./continuation-input.js";
-import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
+import {
+  continuationNotice,
+  packetContinuationPrompt,
+  type PreviousFolder,
+} from "./continuity-notice.js";
 import { InRunContinuity } from "./inrun-continuity.js";
 import { uncertainInputFor, type ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
@@ -57,6 +62,7 @@ export interface ContinuationPlan {
   from: { runId: string; attemptId: string };
   fromProfileId: string | null;
   workspace: RunContinuityReceipt["workspace"];
+  previousFolder?: PreviousFolder;
 }
 
 /** A fallback attempt, or the D-16d one-shot checkpoint continuation. */
@@ -104,6 +110,9 @@ export function openLaterAttempt(
       ? "context_exhausted"
       : "other";
   const completed = !previous && plan.completed;
+  // An earlier attempt of this run left its work in this very folder.
+  const previousFolder = previous ? undefined : plan.previousFolder;
+  const folderNote = recordedFolderNote(deps.cwd, plan.evidenceSources, previousFolder, false);
   const uncertainInput = uncertainInputFor(
     deps.runDir,
     unconfirmedContinuationInputs([
@@ -136,7 +145,13 @@ export function openLaterAttempt(
     resume_session_id: null,
     prompt: packetContinuationPrompt({
       originalPrompt: first.spec.prompt,
-      notice: continuationNotice({ cause, completed, uncertainInput, callerText: null }),
+      notice: continuationNotice({
+        cause,
+        completed,
+        otherFolder: folderNote !== "",
+        uncertainInput,
+        callerText: folderNote,
+      }),
       evidencePath,
       evidenceMarkdown: index.markdown,
       completed,
@@ -162,7 +177,7 @@ export function openLaterAttempt(
     continuity: new InRunContinuity({
       ...deps,
       workOrder: plan.workOrder,
-      seed: { acted, completed, continued, evidenceSources },
+      seed: { acted, completed, continued, evidenceSources, previousFolder },
     }),
     spec,
   };

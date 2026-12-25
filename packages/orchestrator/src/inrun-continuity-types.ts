@@ -20,6 +20,7 @@ import type { ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import type { PredecessorEvidenceSource } from "./continuation-evidence.js";
 import type { LaterAttempt } from "./continuation-later.js";
+import type { PreviousFolder } from "./continuity-notice.js";
 
 type ContinuityEmit = (
   type: RunEventType,
@@ -91,7 +92,11 @@ export interface InRunContinuityDeps {
     eligible?: readonly string[];
   };
   /** The same native-thread publication path as the lane's ordinary started event. */
-  publishThreadSession?: (event: HarnessEvent, movedFrom?: string | null) => boolean;
+  publishThreadSession?: (
+    event: HarnessEvent,
+    movedFrom?: string | null,
+    originCwd?: string,
+  ) => boolean;
   /** Do not reuse a failed move recovery's exact native binding in this run. */
   withholdNativeSession?: (nativeSessionId: string) => void;
   /** The model-governed route: an attested model is pinned only if it lists the id;
@@ -110,6 +115,8 @@ export interface InRunContinuityDeps {
     /** The route the inherited session started on; this attempt's own start replaces it. */
     holderRoute?: HarnessEvent["credential_route"];
     evidenceSources?: readonly PredecessorEvidenceSource[];
+    /** How the seeded predecessor's folder differs; it holds until a process starts here. */
+    previousFolder?: PreviousFolder;
   } | null;
   /** Thread facts for the moved-session disclosure (INV-137); null outside a thread. */
   thread: {

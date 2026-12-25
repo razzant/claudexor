@@ -7,6 +7,7 @@
  * free function taking explicit, already-resolved inputs (no orchestrator
  * `this`), so they are directly unit-testable.
  */
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   PlanQuestionsArtifact,
@@ -28,6 +29,7 @@ import {
 import {
   deltaTurns,
   planContinuation,
+  summaryKey,
   type ContinuityAnchor,
   type ContinuityLane,
   type ContinuityPlanPointer,
@@ -39,6 +41,22 @@ import { summarizeThreadPrefix, type SummaryRunParams } from "./continuity-summa
 import { hasMoveThreadCorrections, threadReversalCorrections } from "./continuation-evidence-io.js";
 import type { ThreadContinuityContext } from "./orchestrator.js";
 
+type PriorRuns = Pick<ThreadContinuityContext, "priorTurns" | "recordedRunDir">;
+
+/** Where a prior run's files are: this project's store, else the one that recorded
+ * them (`recordedRunDir`). A run neither holds is named where this store would keep it. */
+function priorRunDir(ctx: PriorRuns, runId: string, store: ArtifactStore): string {
+  const { root } = store.runPaths(runId);
+  return existsSync(root) ? root : (ctx.recordedRunDir?.(runId) ?? root);
+}
+
+/** The run folders of a thread's earlier turns. */
+export function priorRunDirs(ctx: PriorRuns | undefined, store: ArtifactStore): string[] {
+  return (ctx?.priorTurns ?? []).flatMap(({ runId }) =>
+    ctx && runId ? [priorRunDir(ctx, runId, store)] : [],
+  );
+}
+
 /**
  * An earlier turn's recorded output for the packet (#405): its final answer
  * when the run wrote one. Otherwise the run's recorded output by the rule a
@@ -49,14 +67,15 @@ import type { ThreadContinuityContext } from "./orchestrator.js";
  * not succeed, `unknown` when they cannot be read (missing or unparsable),
  * which claims nothing about how it ended. A successful run without
  * `answer.md` (a plan or report turn) keeps its previous rendering. The file
- * the text came from is named wherever the packet cuts it.
+ * the text came from is named wherever the packet cuts it; a turn that stopped
+ * without any text names its event log, where any commands it ran are.
  */
-export function priorTurnOutput(
-  runId: string | null,
+function priorTurnOutput(
+  root: string | null,
   store: ArtifactStore,
 ): Pick<ContinuityTurn, "outputText" | "noFinalAnswer" | "outputSource"> {
-  if (!runId) return { outputText: "" };
-  const { root, finalDir } = store.runPaths(runId);
+  if (!root) return { outputText: "" };
+  const finalDir = join(root, "final");
   const answerPath = join(finalDir, "answer.md");
   const answer = readTextSafe(answerPath) ?? "";
   if (answer.trim()) return { outputText: answer, outputSource: answerPath };
@@ -66,22 +85,21 @@ export function priorTurnOutput(
   const lifecycle = RunOutcomeFacts.shape.lifecycle.safeParse(raw?.outcome?.lifecycle).data;
   if (lifecycle === "succeeded") return { outputText: answer };
   const recorded = recordedOutput(root);
+  const log = join(root, "events.jsonl");
+  const outputSource = recorded?.source ?? (existsSync(log) ? log : undefined);
   return {
     outputText: recorded?.text ?? "",
-    ...(recorded ? { outputSource: recorded.source } : {}),
+    ...(outputSource ? { outputSource } : {}),
     noFinalAnswer: lifecycle ? "ended" : "unknown",
   };
 }
 
 /** The thread's most recent readable plan pointer (INV-137 packet section). */
-export function activePlanPointer(
-  priorTurns: ReadonlyArray<{ runId: string | null }>,
-  store: ArtifactStore,
-): ContinuityPlanPointer | null {
-  for (let i = priorTurns.length - 1; i >= 0; i -= 1) {
-    const runId = priorTurns[i].runId;
+function activePlanPointer(ctx: PriorRuns, store: ArtifactStore): ContinuityPlanPointer | null {
+  for (let i = ctx.priorTurns.length - 1; i >= 0; i -= 1) {
+    const runId = ctx.priorTurns[i].runId;
     if (!runId) continue;
-    const finalDir = store.runPaths(runId).finalDir;
+    const finalDir = join(priorRunDir(ctx, runId, store), "final");
     const planText = readTextSafe(join(finalDir, "plan.md"));
     if (!planText || !planText.trim()) continue;
     const questions = readTextSafe(join(finalDir, "questions.json"));
@@ -104,13 +122,16 @@ export function activePlanPointer(
  * workspace anchor. A prior turn's recorded output is read only for the turns
  * the lane is told about (`deltaTurns`); reading it can parse a whole event log,
  * and a turn the lane's native session already holds is never rendered (#405).
+ * `otherFolder`: this harness's saved session does not belong to `repoRoot`; a
+ * told turn another project's store holds says the same of its work.
  */
 export async function threadContinuityRequest(
-  ctx: Pick<ThreadContinuityContext, "priorTurns" | "laneCheckpoints">,
+  ctx: PriorRuns & Pick<ThreadContinuityContext, "laneCheckpoints">,
   lane: ContinuityLane,
   nativeResumeAvailable: boolean,
   store: ArtifactStore,
   repoRoot: string,
+  otherFolder = false,
 ): Promise<ContinuityRequest> {
   const checkpoint = ctx.laneCheckpoints.find(
     (c) => c.harness === lane.harness && (c.profileId ?? null) === lane.profileId,
@@ -127,7 +148,7 @@ export async function threadContinuityRequest(
   const currentCheckpoint = nativeResumeAvailable && laneCheckpointTurnId === headTurnId;
   const correctionEvidence = ctx.priorTurns.flatMap((turn) => {
     if (!turn.runId || (!told.has(turn.id) && turn.id !== laneCheckpointTurnId)) return [];
-    const { root } = store.runPaths(turn.runId);
+    const root = priorRunDir(ctx, turn.runId, store);
     if (currentCheckpoint && !told.has(turn.id) && !hasMoveThreadCorrections(root)) return [];
     const corrections = threadReversalCorrections(root);
     return corrections.length
@@ -139,20 +160,25 @@ export async function threadContinuityRequest(
         ]
       : [];
   });
+  const moved = ({ runId }: { runId: string | null }) =>
+    runId !== null && priorRunDir(ctx, runId, store) !== store.runPaths(runId).root;
   return {
     lane,
     correctionEvidence,
+    otherFolder: otherFolder || delta.some(moved),
     priorTurns: ctx.priorTurns.map((t) => ({
       id: t.id,
       prompt: t.prompt,
-      ...(told.has(t.id) ? priorTurnOutput(t.runId, store) : { outputText: "" }),
+      ...(told.has(t.id)
+        ? priorTurnOutput(t.runId && priorRunDir(ctx, t.runId, store), store)
+        : { outputText: "" }),
     })),
     laneCheckpointTurnId,
     nativeResumeAvailable,
     priorHeadLane: headOwner
       ? { harness: headOwner.harness, profileId: headOwner.profileId ?? null }
       : null,
-    activePlan: activePlanPointer(ctx.priorTurns, store),
+    activePlan: activePlanPointer(ctx, store),
     anchor: await workspaceAnchor(repoRoot),
   };
 }
@@ -234,12 +260,12 @@ export async function resolveContinuitySummary(
   try {
     const plan = planContinuation(inputs.req);
     // Only a budget-forced collapse needs a summary; nothing to collapse → skip.
-    if (plan.kind !== "packet" || !plan.summaryUpToTurnId) return null;
+    if (plan.collapsedPrefix.length === 0) return null;
     const { threadId, projectRoot } = inputs;
-    const upToTurnId = plan.summaryUpToTurnId;
-    // Cache hit: reuse until the collapse boundary (upToTurnId) advances.
-    const cached = readThreadSummary(projectRoot, threadId, upToTurnId);
-    if (cached) return { upToTurnId, text: cached };
+    // Cache hit: a summary made from exactly these turns.
+    const key = summaryKey(plan.collapsedPrefix);
+    const cached = readThreadSummary(projectRoot, threadId, key);
+    if (cached) return { key, text: cached };
     if (!inputs.adapter) return null;
     const text = await summarizeThreadPrefix({
       adapter: inputs.adapter,
@@ -267,8 +293,8 @@ export async function resolveContinuitySummary(
       authModes: inputs.authModes,
     });
     if (!text) return null;
-    writeThreadSummary(projectRoot, threadId, upToTurnId, text);
-    return { upToTurnId, text };
+    writeThreadSummary(projectRoot, threadId, key, text);
+    return { key, text };
   } catch {
     return null;
   }

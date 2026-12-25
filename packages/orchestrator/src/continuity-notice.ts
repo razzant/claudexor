@@ -38,6 +38,8 @@ export interface ContinuationNoticeInput {
   cause: ResumableCause;
   /** A succeeded predecessor without unfinished work receives a neutral follow-up. */
   completed?: boolean;
+  /** The previous work was, or may have been, done in another folder (`workingFolderNote`). */
+  otherFolder?: boolean;
   /** The predecessor's last input when its delivery is uncertain; null when confirmed. */
   uncertainInput: string | null;
   /** The caller's own continuation text (`continueFrom` prompt); null in-run. */
@@ -49,7 +51,7 @@ export function continuationNotice(input: ContinuationNoticeInput): string {
   const parts = [
     input.completed
       ? "Continue from the previous work. Check the current workspace before making further changes. Finish with a self-contained final message: this process's final message alone is the run's answer."
-      : `The previous process stopped (${CAUSE_PHRASE[input.cause]}). Continue the task from where it stopped. The workspace is as it was left. A tool call that was cut off may or may not have taken effect: check before repeating it. Finish with a self-contained final message: this process's final message alone is the run's answer.`,
+      : `The previous process stopped (${CAUSE_PHRASE[input.cause]}). Continue the task from where it stopped.${input.otherFolder ? "" : " The workspace is as it was left."} A tool call that was cut off may or may not have taken effect: check before repeating it. Finish with a self-contained final message: this process's final message alone is the run's answer.`,
   ];
   if (input.uncertainInput !== null && input.uncertainInput.trim()) {
     parts.push(
@@ -58,6 +60,30 @@ export function continuationNotice(input: ContinuationNoticeInput): string {
   }
   if (input.callerText !== null && input.callerText.trim()) parts.push(input.callerText.trim());
   return parts.join("\n\n");
+}
+
+/** How the process being continued may not have worked in this folder: it ran in another
+ * tree, or here with a session bound to another or an unknown folder. */
+export type PreviousFolder = "tree" | "session";
+
+/** What a process is told when its folder is not proven to hold the recorded work.
+ * Without `previous`, the process it continues ran here and only earlier work did not. */
+export function workingFolderNote(input: {
+  cwd: string;
+  previous?: PreviousFolder;
+  patchPath: string | null;
+}): string {
+  const where =
+    input.previous === "tree"
+      ? "This process runs in a different working tree than the previous one"
+      : input.previous === "session"
+        ? "The previous process may have worked in another folder"
+        : "The previous process ran in this folder, but earlier recorded work was, or may have been, done in another one";
+  return [
+    `${where}: check which of its changes are present here before continuing.`,
+    `Work in ${input.cwd}: paths recorded in the previous work may name another folder.`,
+    ...(input.patchPath ? [`The saved patch of that work is at: ${input.patchPath}`] : []),
+  ].join("\n");
 }
 
 /** Pointer to the evidence index of a packet carrier (fresh session). */

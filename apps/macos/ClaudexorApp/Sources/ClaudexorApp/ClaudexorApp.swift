@@ -103,9 +103,9 @@ enum AboutPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // Dock icon override. Essential for the bare dev executable (no .icns);
-        // the packaged .app also passes through here and re-applies the same
-        // artwork its AppIcon.icns was derived from — harmless by construction.
+        // Dock icon for the bare dev executable, which has no icon of its own. The
+        // packaged .app declares one, and a flat image set here would replace its
+        // layered icon in the Dock and lose the Dark, Clear and Tinted looks.
         // Never touch Bundle.module here: its generated accessor fatalErrors when the
         // resource bundle fails to load, and CFBundle refuses a quarantined bundle that
         // has no Info.plist — which crashed every browser-downloaded 3.0.0 install at
@@ -148,13 +148,17 @@ enum AboutPanel {
 
     /// Resolve the dev icon by plain file path — bypassing Bundle(url:) entirely, so a
     /// quarantined or otherwise unloadable resource bundle can never crash launch.
-    /// Covers both layouts: the wrapped .app (Contents/Resources/<bundle>) and the bare
-    /// `swift run` executable (bundle next to the binary).
+    /// Only for a bundle without an icon of its own, which is the bare `swift run`
+    /// executable (its resource bundle lies next to the binary). The packaged .app names
+    /// its icon in Info.plist, so this returns nil there.
     static var devIconURL: URL? {
-        devIconURL(bases: [Bundle.main.resourceURL, Bundle.main.bundleURL])
+        devIconURL(
+            info: Bundle.main.infoDictionary,
+            bases: [Bundle.main.resourceURL, Bundle.main.bundleURL])
     }
 
-    nonisolated static func devIconURL(bases: [URL?]) -> URL? {
+    nonisolated static func devIconURL(info: [String: Any]?, bases: [URL?]) -> URL? {
+        guard info?["CFBundleIconName"] == nil else { return nil }
         let bundleName = "ClaudexorApp_ClaudexorApp.bundle"
         for base in bases {
             guard let base else { continue }

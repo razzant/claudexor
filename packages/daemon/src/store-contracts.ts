@@ -49,6 +49,7 @@ import type { JournalEventPage, JournalEventPageRequest } from "./store/cursors.
 import type { ThreadClosure } from "./store/thread-closure.js";
 import type { RetirementRefusal } from "./store/thread-retirement.js";
 import type { ResourceUseHolder } from "./store/resource-uses.js";
+import type { ResumeMap } from "./thread-lane-checkpoints.js";
 export interface ProfileContinuityResult {
   sessions: number;
   checkpoints: number;
@@ -263,23 +264,8 @@ export interface ProjectThreadPort {
     problem: import("@claudexor/schema").TurnEnqueueProblem,
     firstCreateOnly?: boolean,
   ): void;
-  resumeMap(
-    id: string,
-    profileId?: string | null,
-  ): Record<
-    string,
-    {
-      sessionId: string;
-      profileId: string | null;
-    }
-  >;
-  resumeMapAuto(id: string): Record<
-    string,
-    {
-      sessionId: string;
-      profileId: string | null;
-    }
-  >;
+  resumeMap(id: string, profileId?: string | null): ResumeMap;
+  resumeMapAuto(id: string): ResumeMap;
   accountBindings(id: string): Record<string, string>;
   recordSession(
     id: string,
@@ -289,6 +275,7 @@ export interface ProjectThreadPort {
     profileId?: string | null,
     movedFrom?: string | null,
     checkpointTurnId?: string | null,
+    originCwd?: string,
   ): void;
   recordLaneCheckpoint(
     id: string,

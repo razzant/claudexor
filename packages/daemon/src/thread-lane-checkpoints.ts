@@ -64,8 +64,23 @@ export function stampContinuity(turn: ThreadTurn, disclosure: ContinuityDisclosu
   });
 }
 
+/** harnessId -> the session a turn may resume. The engine boundary re-verifies its profile
+ * and, for a harness that binds a session to its folder, `originCwd`. */
+export type ResumeMap = Record<
+  string,
+  { sessionId: string; profileId: string | null; originCwd?: string }
+>;
+
+function resumable(sessionId: string, session: Session): ResumeMap[string] {
+  return {
+    sessionId,
+    profileId: session.profile_id ?? null,
+    ...(session.origin_cwd === undefined ? {} : { originCwd: session.origin_cwd }),
+  };
+}
+
 /**
- * Native resume map for a thread (INV-135): harnessId -> {sessionId, profile}.
+ * Native resume map for a thread (INV-135).
  * Resume never crosses credential profiles — a session recorded under one
  * profile (or the null engine default) is eligible ONLY for a turn running as
  * exactly that profile; the entry carries its profile so the engine boundary
@@ -75,8 +90,8 @@ export function resumeMapFrom(
   sessions: readonly Session[],
   threadId: string,
   profileId: string | null,
-): Record<string, { sessionId: string; profileId: string | null }> {
-  const map: Record<string, { sessionId: string; profileId: string | null }> = {};
+): ResumeMap {
+  const map: ResumeMap = {};
   for (const s of sessions) {
     if (
       s.thread_id === threadId &&
@@ -84,7 +99,7 @@ export function resumeMapFrom(
       s.native_session_id &&
       (s.profile_id ?? null) === profileId
     ) {
-      map[s.harness_id] = { sessionId: s.native_session_id, profileId: s.profile_id ?? null };
+      map[s.harness_id] = resumable(s.native_session_id, s);
     }
   }
   return map;
@@ -129,18 +144,15 @@ export function accountBindingsFrom(
  * RESOLVED account, so a pool switch away from the recorded account starts
  * fresh instead of crossing profiles (INV-135/137).
  */
-export function resumeMapAutoFrom(
-  sessions: readonly Session[],
-  threadId: string,
-): Record<string, { sessionId: string; profileId: string | null }> {
-  const map: Record<string, { sessionId: string; profileId: string | null }> = {};
+export function resumeMapAutoFrom(sessions: readonly Session[], threadId: string): ResumeMap {
+  const map: ResumeMap = {};
   const freshest: Record<string, string> = {};
   for (const s of sessions) {
     if (s.thread_id !== threadId || s.state !== "live" || !s.native_session_id) continue;
     const seen = freshest[s.harness_id];
     if (seen !== undefined && seen >= s.updated_at) continue;
     freshest[s.harness_id] = s.updated_at;
-    map[s.harness_id] = { sessionId: s.native_session_id, profileId: s.profile_id ?? null };
+    map[s.harness_id] = resumable(s.native_session_id, s);
   }
   return map;
 }
@@ -266,6 +278,7 @@ export function makeSessionRecord(
   nativeSessionId: string,
   observedModel: string | null | undefined,
   profileId: string | null,
+  originCwd?: string,
 ): Session {
   const now = nowIso();
   return SessionSchema.parse({
@@ -280,6 +293,8 @@ export function makeSessionRecord(
     last_observed_model:
       observedModel ||
       (existing?.native_session_id === nativeSessionId ? existing.last_observed_model : null),
+    // The engine names the folder on every record; an earlier session's never stands in for it.
+    origin_cwd: originCwd,
     resume_kind: "resume_by_id",
     state: "live",
     updated_at: now,

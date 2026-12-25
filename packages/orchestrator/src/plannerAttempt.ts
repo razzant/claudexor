@@ -54,6 +54,7 @@ import { settleGrantedAttemptLease } from "./attemptUsageCost.js";
 import { reasoningModeTerminal } from "./continuity-terminal.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
 import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
+import { sessionOriginCwd } from "./native-session-root.js";
 import type { BudgetDenial } from "./budgetFailure.js";
 import { declaredFailure, type DeclaredFailure } from "./runTerminalResults.js";
 import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
@@ -326,6 +327,7 @@ export async function runPlannerAttempt(
               pacing,
             )
           : undefined;
+      const originCwd = sessionOriginCwd(adapter, spec.cwd);
       const watchedPlan = withInactivityWatchdog(
         runModelGovernedRoute(routed, spec, {
           onHandoff: modelHandoff(telemetry),
@@ -349,7 +351,8 @@ export async function runPlannerAttempt(
         const stoppedBefore = input.signal?.aborted === true;
         const shown = !stoppedBefore && ev.payload?.["buffered"] !== true;
         if (shown) safeInvoke(input.onHarnessEvent, ev);
-        if (args.laneRun && !stoppedBefore) observeNativeSessionEvent(input, adapter.id, ev);
+        if (args.laneRun && !stoppedBefore)
+          observeNativeSessionEvent(input, adapter.id, ev, undefined, originCwd);
         observeAuthSwitch(log, adapter.id, attemptId, ev);
         // Re-sampled: the callback above may itself have pressed Stop.
         log.emit(

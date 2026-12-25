@@ -188,6 +188,9 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
     id: "agy",
     program: AGY_PROGRAM,
     childHome: agyChildHome,
+    // `--conversation` from another folder only adds that folder: shell commands keep
+    // running in the creation folder, while `init.cwd` reports the new one.
+    resumeKeepsCreationCwd: true,
     nativeAccess: (spec) => formatNativeArgs(accessArgs(spec.access)),
     // The level is a token of the model id: `prepareProcessing` selects the
     // listed variant of the requested model's family from the pinned

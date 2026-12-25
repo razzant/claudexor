@@ -24,6 +24,9 @@
     <string>__CLAUDEXOR_BUILD__</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
+    <!-- The layered icon in Assets.car; CFBundleIconFile is its flat fallback. -->
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSApplicationCategoryType</key>

@@ -35,6 +35,7 @@ export * from "./continuation-facts.js";
 export * from "./auxiliary-writable-roots.js";
 
 export {
+  SESSION_ORIGIN_FILE,
   continuationSource,
   ownsContinuationSource,
   readContinuationEvidence,
@@ -42,6 +43,7 @@ export {
   recordedOutput,
   runFilesExpired,
   unrepresentedOutput,
+  type LocatedCapsule,
 } from "./continuation-evidence.js";
 export * from "./git-observed.js";
 export * from "./git-result.js";

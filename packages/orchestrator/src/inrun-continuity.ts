@@ -6,7 +6,6 @@ import {
   type ResumableCause,
   type RunContinuityReceipt,
   type RunResumable,
-  type SessionCapsule,
   type WorkState,
 } from "@claudexor/schema";
 import { errorCode, orderedAppender, type AppendPacing } from "@claudexor/util";
@@ -60,7 +59,7 @@ import { observedClaudeLaunch, vendorReset, type PendingMove } from "./moved-ses
 import { claudeSourceWritersGone } from "./claude-writer-proof.js";
 
 export class InRunContinuity {
-  private capsule: SessionCapsule | null;
+  private capsule: ReturnType<typeof readSessionCapsule>;
   private acted = false;
   private worked = false; // the attempt's own tries, never a predecessor's
   private nativeRejected = false;
@@ -131,7 +130,7 @@ export class InRunContinuity {
     if (nativeTry === 0 || this.continued)
       this.tryUsesPacket =
         this.continued?.carrier === "packet" || this.continued?.freshAfterMove === true;
-    this.nativeTry.begin(runSpec);
+    this.nativeTry.begin(runSpec, this.deps.adapter);
     if (this.continued) {
       if (this.continued.fromProfileId !== this.continued.toProfileId)
         this.threadSwitch ??= {
@@ -183,11 +182,11 @@ export class InRunContinuity {
     const holder = ev.credential_profile_id ?? runSpec.credential_profile?.profile_id ?? null;
     if (this.capsule?.holderProfileId !== holder || this.capsule?.nativeSessionId !== nid)
       this.holderLimit = null;
-    this.capsule = startedCapsule(this.capsule, nid, holder, this.deps.adapter.id, runSpec);
+    this.capsule = startedCapsule(this.capsule, nid, holder, this.nativeTry.launch, runSpec);
     this.holderRoute = ev.credential_route;
     writeSessionCapsule(this.deps.attemptDir, this.capsule);
     if (this.sessionMemory === "full" && !this.nativeTry.identity.startsWith("mismatch"))
-      this.deps.publishThreadSession?.(ev);
+      this.deps.publishThreadSession?.(ev, undefined, this.capsule.originCwd);
     return null;
   }
 
@@ -202,7 +201,7 @@ export class InRunContinuity {
           null,
           sid,
           spec.credential_profile?.profile_id ?? null,
-          "claude",
+          this.nativeTry.launch,
           spec,
         );
         this.holderOnly = true;
@@ -251,7 +250,7 @@ export class InRunContinuity {
       this.continued = this.pending;
       this.pending = null;
       this.tryIndex = this.nativeTry.sessionId === null ? 0 : this.tryIndex + 1;
-      this.nativeTry.begin(spec);
+      this.nativeTry.begin(spec, this.deps.adapter);
     }
     if (this.continued?.pendingMove) {
       await this.settleMove();
