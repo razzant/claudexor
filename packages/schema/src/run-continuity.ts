@@ -65,7 +65,7 @@ export const ContinuityIdentityCheck = z
     "not_applicable",
   ])
   .describe(
-    "Whether the resumed vendor session was the one requested, judged at the earliest handshake (codex thread/resume before turn/start; claude system/init): matched, mismatch caught before the child could act, mismatch caught after it may have acted, or not applicable (no resume was requested, or a harness without the continuity capability answered with another session id, which is recorded as before).",
+    "Whether the session id reported by a resumed try was the one requested, judged when the session starts (for example codex thread/resume before turn/start, claude system/init) or from a later frame (an agy result). matched_before_effects: the requested id was reported, which alone does not show that the earlier history was loaded; mismatch_before_effects: another id, with no recorded sign that the try had acted; mismatch_after_possible_effects: another id, and the try may have acted; not_applicable: no resume was requested, no session id was confirmed, or a harness without the continuity capability started a session under another id and reported no mismatch.",
   );
 export type ContinuityIdentityCheck = z.infer<typeof ContinuityIdentityCheck>;
 
@@ -119,6 +119,17 @@ export const SessionCapsule = z
   .describe("Durable per-attempt record of the native vendor session and its holder file.");
 export type SessionCapsule = z.infer<typeof SessionCapsule>;
 
+/** Harnesses whose CLI answers a missing session with a new, empty one (harness-cursor
+ * `resumeStore`), for readers that hold no adapter: the run status. Where an adapter is at
+ * hand, its own declaration decides. */
+const RESUME_STORE_HARNESSES: ReadonlySet<string> = new Set(["cursor"]);
+
+/** Whether a harness resumes a session only from the history file its capsule names: without
+ * one, a continuation starts a new session. */
+export function resumeNeedsRecordedFile(harnessId: string): boolean {
+  return RESUME_STORE_HARNESSES.has(harnessId);
+}
+
 /**
  * Terminal block of a run whose WORK is unfinished and can be continued:
  * present on non-success lifecycles and on `succeeded` runs whose work state
@@ -157,7 +168,9 @@ export const RunResumable = z
         holderProfileId: Id.nullable(),
       })
       .nullable()
-      .describe("The native session a continuation can resume, when one exists."),
+      .describe(
+        "The native session that carried the work, when one is on record; a continuation resumes it only while `carriers` lists a native one.",
+      ),
     workspace: z
       .object({
         kind: z.enum(["in_place", "retained_envelope", "none"]),
@@ -194,7 +207,7 @@ export const RunContinuityReceipt = z
     memory: z
       .enum(["full", "partial", "unknown"])
       .describe(
-        "Its own fact: a native resume carries the whole history (full); a packet re-brief is partial; a native resume that lost history (e.g. a rejected compacted item) is partial/unknown.",
+        "Its own fact: a native resume carries the whole history (full), or unknown when only its file's place and times could be checked; a packet re-brief is partial; a native resume that lost history (e.g. a rejected compacted item) is partial/unknown.",
       ),
     instructions: z
       .enum(["as_sent", "vendor_snapshot"])

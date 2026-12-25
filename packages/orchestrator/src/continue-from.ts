@@ -405,12 +405,13 @@ export async function openContinuity(
       completed,
     },
   );
-  if ("moveCode" in prepared && prepared.moveCode === NATIVE_SESSION_SOURCE_CHANGED)
+  const moveCode = "moveCode" in prepared ? prepared.moveCode : undefined;
+  if (moveCode === NATIVE_SESSION_SOURCE_CHANGED || (moveCode && deps.adapter.resumeStore))
     emitMoveCustodyStatus(
       deps.emit,
-      "claude",
-      prepared.moveNote ?? "Claude source history changed",
-      { code: prepared.moveCode },
+      deps.adapter.id,
+      ("moveNote" in prepared && prepared.moveNote) || `${deps.adapter.id} session history changed`,
+      { code: moveCode },
       deps.attemptId,
     );
   const priorLimit = handover
@@ -538,7 +539,7 @@ export async function openContinuity(
               : {}),
       ...(move ? { pendingMove: move } : {}),
       ...(prepared.carrier === "fresh" &&
-      (handover || rootRefused || (decision.ladder[0] === "native_moved" && prepared.moveNote))
+      (handover || rootRefused || moveCode || (decision.hop && prepared.moveNote))
         ? { freshAfterMove: true }
         : {}),
       ...("retire" in prepared ? await retireMovedSource(prepared.retire) : {}),

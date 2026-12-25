@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ControlRunSummary } from "@claudexor/schema";
+import { ControlRunSummary, type SessionCapsule } from "@claudexor/schema";
 import {
   WorkspaceManager,
   adoptRetainedEnvelope,
@@ -32,7 +32,13 @@ function runDir(): string {
   return dir;
 }
 
-function capsule(dir: string, attempt: string, sid: string, mtimeMs: number): void {
+function capsule(
+  dir: string,
+  attempt: string,
+  sid: string,
+  mtimeMs: number,
+  change: Partial<SessionCapsule> = {},
+): void {
   mkdirSync(join(dir, "attempts", attempt), { recursive: true });
   writeFileSync(
     join(dir, "attempts", attempt, "session-capsule.json"),
@@ -45,6 +51,7 @@ function capsule(dir: string, attempt: string, sid: string, mtimeMs: number): vo
       sidecars: [],
       cwd: "/work",
       requestedModel: null,
+      ...change,
     }),
   );
 }
@@ -257,6 +264,31 @@ describe("continuationSummary (run-status projection of the continueFrom chain)"
     expect(continuationSummary(rec).resumable).toBeNull();
     // Finished work has no block at all.
     expect(continuationSummary({ ...rec, state: "succeeded" }).resumable).toBeNull();
+  });
+
+  /* #409: Cursor answers a missing chat with an empty one, so Continue resumes only a chat whose
+   * file is on record. The other CLIs refuse a missing session themselves. */
+  it.each([
+    { harness: "cursor", file: null, carriers: ["packet"] },
+    { harness: "cursor", file: "/store/chat/store.db", carriers: ["native", "packet"] },
+    { harness: "claude", file: null, carriers: ["native", "packet"] },
+    { harness: "agy", file: null, carriers: ["native", "packet"] },
+  ])("a $harness session recorded with file $file offers $carriers", (row) => {
+    const { harness, file, carriers } = row;
+    const session = { harness, nativeSessionId: "sid-A", holderProfileId: "claude-a" };
+    const [restarted, stopped, head] = [runDir(), runDir(), runDir()];
+    for (const dir of [restarted, stopped]) capsule(dir, "a01", "sid-A", 1, { harness, file });
+    // The engine of an earlier version listed `native` for every session.
+    writeFileSync(
+      join(stopped, "final", "resumable.yaml"),
+      stringifyYaml({ ...written, session, carriers: ["native", "packet"] }),
+    );
+    writeContinuationSources(head, [{ runId: "run-s", runDir: stopped, state: "failed" }]);
+    const offered = (dir: string, state: DaemonRunRecord["state"]) =>
+      continuationSummary({ id: "job-f", runId: "run-f", runDir: dir, state }).resumable;
+    expect(offered(restarted, "interrupted")).toMatchObject({ carriers, session });
+    expect(offered(stopped, "failed")).toMatchObject({ carriers, session });
+    expect(offered(head, "failed")).toMatchObject({ carriers, session });
   });
 
   /* Astra r1 `source-consumers-review.mjs` scenario: worked a01, a later idle

@@ -1,4 +1,5 @@
 import type { NativeHomeLifetime } from "./native-home-lifetime.js";
+import type { ResumeStoreCapability } from "./resume-store.js";
 import type { AdmittedLaunch, CredentialProfileProbeOptions } from "./credential-selection.js";
 import type {
   MovedSubscription,
@@ -344,9 +345,11 @@ export interface HarnessAdapter {
   ): Promise<CredentialAccountProbeReceipt>;
 
   /** Locate the native session's holder file, move it into another account's store, type the
-   * vendor's rejection of carried state. Absent = no `native_moved` carrier; same-account
-   * resume keeps using `resume_session_id`, guarded by the engine-side session-id comparison. */
+   * vendor's rejection of carried state. Absent = no `native_moved` carrier. */
   continuity?: HarnessContinuityCapability;
+  /** The CLI silently starts an empty session when the resumed one is missing: the engine
+   * resumes it only when this store still holds what the session's last try recorded. */
+  resumeStore?: ResumeStoreCapability;
   /** A resumed session keeps running commands in the folder it was created in, whatever
    * `spec.cwd` names: the engine resumes it natively only in that folder. */
   resumeKeepsCreationCwd?: true;
@@ -426,13 +429,10 @@ export const CONTINUITY_PROFILE_LOCATOR_ENV = "CLAUDEXOR_PROFILE_LOCATOR";
 export const CONTINUITY_PROFILE_KIND_ENV = "CLAUDEXOR_CONTINUITY_PROFILE_KIND";
 export const CONTINUITY_HELD_FILE_ENV = "CLAUDEXOR_CONTINUITY_HELD_FILE";
 
-/**
- * The typed `payload.code` of the error event an adapter yields when the
- * session it recovered at its earliest handshake is NOT the one
- * `resume_session_id` asked for (codex: the `thread/resume` reply before
- * `turn/start`). The engine reads only this code (never prose) and records
- * `identityCheck: mismatch_before_effects`.
- */
+/** The typed `payload.code` of the error event an adapter yields when the vendor's session
+ * is NOT the one `resume_session_id` asked for, at the handshake or in a later frame. The
+ * engine reads only this code (never prose) and records `mismatch_before_effects`, or
+ * `mismatch_after_possible_effects` once the try had shown agent work. */
 export const CONTINUITY_IDENTITY_MISMATCH_CODE = "resume_identity_mismatch";
 
 /** A native session the adapter located: the concrete history file (the holder) plus sidecars. */

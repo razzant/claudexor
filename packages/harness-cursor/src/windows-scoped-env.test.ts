@@ -108,6 +108,31 @@ async function keyRoute(
   return { run: runs[0]!, list: lists[0]!, args: args[0]!, events };
 }
 
+/** A run pinned to an account with a login of its own. */
+function loginSpec(cwd: string, profileHome: string, env: Env, over: object = {}): HarnessRunSpec {
+  const spec = HarnessRunSpec.parse({
+    session_id: "s-profile",
+    intent: "review",
+    prompt: "fixture",
+    cwd,
+    auth_preference: "subscription",
+    credential_profile: {
+      profile_id: "fixture",
+      harness_id: "cursor",
+      display_name: "Fixture",
+      credential_kind: "config_dir_login",
+      isolation_locator: profileHome,
+      secret_ref: null,
+      enabled: true,
+      created_at: null,
+    },
+    env,
+    ...over,
+  });
+  stampCredentialProfileSelection(spec, { pinned: true });
+  return spec;
+}
+
 const owned = (home: string) => ({
   USERPROFILE: home,
   APPDATA: join(home, "AppData", "Roaming"),
@@ -141,13 +166,18 @@ it("keeps the caller's own values, in any case, without a second spelling", asyn
   }
 });
 
-it("leaves the unscoped route and POSIX unchanged", async () => {
+it("leaves the unscoped route unchanged and tells a POSIX run its config folder alone", async () => {
   const home = lane();
   const unscoped = await keyRoute("win32", { FIXTURE_ONLY: "1" }, home);
-  const posix = await keyRoute("linux", { HOME: home }, home);
-  for (const env of [unscoped.run, unscoped.list, posix.run, posix.list])
-    for (const key of Object.keys(owned(home))) expect(env).not.toHaveProperty(key);
-  expect(posix.run).toMatchObject({ HOME: home, CURSOR_API_KEY: "fixture-key" });
+  // A lane sets XDG_CONFIG_HOME, which the CLI would follow away from `<HOME>/.cursor` (#409).
+  const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+  const posix = await keyRoute("linux", env, home);
+  const { CURSOR_CONFIG_DIR, ...rest } = owned(home);
+  for (const seen of [unscoped.run, unscoped.list, posix.list])
+    expect(seen).not.toHaveProperty("CURSOR_CONFIG_DIR");
+  for (const seen of [unscoped.run, unscoped.list, posix.run, posix.list])
+    for (const key of Object.keys(rest)) expect(seen).not.toHaveProperty(key);
+  expect(posix.run).toMatchObject({ ...env, CURSOR_CONFIG_DIR, CURSOR_API_KEY: "fixture-key" });
 });
 
 it("reads a scoped HOME in any Windows spelling, while POSIX names stay exact", async () => {
@@ -175,26 +205,9 @@ it.each(["win32", "linux"] as const)(
     const otherDir = join(scoped ? profileHome : laneHome, ".cursor");
     const command = join(root, "unused-mcp");
     const env = { Home: laneHome };
-    const spec = HarnessRunSpec.parse({
-      session_id: "s-profile",
-      intent: "review",
-      prompt: "fixture",
-      cwd: root,
-      auth_preference: "subscription",
-      credential_profile: {
-        profile_id: "fixture",
-        harness_id: "cursor",
-        display_name: "Fixture",
-        credential_kind: "config_dir_login",
-        isolation_locator: profileHome,
-        secret_ref: null,
-        enabled: true,
-        created_at: null,
-      },
-      env,
+    const spec = loginSpec(root, profileHome, env, {
       extra_mcp_servers: [{ name: "fixture", command }],
     });
-    stampCredentialProfileSelection(spec, { pinned: true });
     const runs: Env[] = [];
     const lists: Env[] = [];
     const args: string[][] = [];
@@ -235,6 +248,28 @@ it.each(["win32", "linux"] as const)(
     expect(existsSync(join(otherDir, "mcp.json"))).toBe(false);
   },
 );
+
+it("gives a thread's Agent its account's Windows folders and its thread's chats (#409)", async () => {
+  const root = lane();
+  vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
+  const profileHome = join(root, "profiles", "cursor-fixture");
+  const laneHome = join(root, "thread-lane");
+  const runs: Env[] = [];
+  const adapter = adapterFor(root, runs, [], [], async () => ({ kind: "authenticated" }));
+  await onPlatform("win32", async () => {
+    const env = adapter.resumeStore!.laneEnv({ HOME: laneHome });
+    for await (const event of adapter.run(loginSpec(root, profileHome, env)))
+      expect(event.type).not.toBe("error");
+  });
+  expect(runs).toEqual([
+    expect.objectContaining({
+      HOME: profileHome,
+      ...owned(profileHome),
+      CURSOR_CONFIG_DIR: expect.stringContaining(join(laneHome, ".cursor-run-")),
+    }),
+  ]);
+  expect(existsSync(join(laneHome, ".cursor", "chats"))).toBe(true);
+});
 
 it("writes MCP servers to the caller's own config dir, under its spelling alone", async () => {
   const home = lane();

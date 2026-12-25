@@ -45,7 +45,7 @@ type PriorRuns = Pick<ThreadContinuityContext, "priorTurns" | "recordedRunDir">;
 
 /** Where a prior run's files are: this project's store, else the one that recorded
  * them (`recordedRunDir`). A run neither holds is named where this store would keep it. */
-function priorRunDir(ctx: PriorRuns, runId: string, store: ArtifactStore): string {
+export function priorRunDir(ctx: PriorRuns, runId: string, store: ArtifactStore): string {
   const { root } = store.runPaths(runId);
   return existsSync(root) ? root : (ctx.recordedRunDir?.(runId) ?? root);
 }
@@ -124,6 +124,7 @@ function activePlanPointer(ctx: PriorRuns, store: ArtifactStore): ContinuityPlan
  * and a turn the lane's native session already holds is never rendered (#405).
  * `otherFolder`: this harness's saved session does not belong to `repoRoot`; a
  * told turn another project's store holds says the same of its work.
+ * `startAnchor`: the anchor a later try keeps from the attempt's start; unset, it is read here.
  */
 export async function threadContinuityRequest(
   ctx: PriorRuns & Pick<ThreadContinuityContext, "laneCheckpoints">,
@@ -132,6 +133,7 @@ export async function threadContinuityRequest(
   store: ArtifactStore,
   repoRoot: string,
   otherFolder = false,
+  startAnchor?: ContinuityAnchor | null,
 ): Promise<ContinuityRequest> {
   const checkpoint = ctx.laneCheckpoints.find(
     (c) => c.harness === lane.harness && (c.profileId ?? null) === lane.profileId,
@@ -179,7 +181,7 @@ export async function threadContinuityRequest(
       ? { harness: headOwner.harness, profileId: headOwner.profileId ?? null }
       : null,
     activePlan: activePlanPointer(ctx, store),
-    anchor: await workspaceAnchor(repoRoot),
+    anchor: startAnchor === undefined ? await workspaceAnchor(repoRoot) : startAnchor,
   };
 }
 

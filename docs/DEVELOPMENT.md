@@ -917,9 +917,10 @@ in the shared runner.
   never the operator's ordinary Codex home or OS Keychain. Claude uses a
   Claudexor-owned `CLAUDE_CONFIG_DIR`; only its disposable child HOME bridges
   the macOS login Keychain so the vendor can read the item keyed by that dir.
-  Cursor uses the vendor's file credential and SQLite state inside its selected
-  Claudexor-owned profile HOME; the ordinary host Keychain login is not a
-  route. Antigravity prepares a private `Library/Keychains/login.keychain-db`
+  Cursor uses the vendor's file credential inside its selected Claudexor-owned
+  profile HOME and keeps a thread's chats in that profile's lane; the ordinary
+  host Keychain login is not a route. Antigravity prepares a private
+  `Library/Keychains/login.keychain-db`
   inside each Darwin profile HOME and leaves the vendor file fallback intact;
   Linux keeps the profile HOME file route, while Windows retains the vendor
   credential at OS-user scope and uses HOME only for relocatable state. Do not
