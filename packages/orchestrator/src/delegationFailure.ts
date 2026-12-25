@@ -28,6 +28,7 @@ import {
   resultSummaryLines,
 } from "./secretDiff.js";
 import { CAPTURE_REFUSED_REASON, captureRefusedFacts } from "./captureRefusal.js";
+import { omittedRecord } from "./producedOmissions.js";
 import { writeFailure } from "./runTerminalResults.js";
 import { withPoolAttempts } from "./pool-attempt-evidence.js";
 import {
@@ -90,12 +91,13 @@ export function dominantRaceCandidateFailure(
 export function raceSummaryDisclosure(
   winner: CandidateRun | undefined,
   runs: CandidateRun[],
+  runDir?: string,
 ): string | null {
   const lines = [
     winner?.errored ? `- Failure: ${candidateCause(winner)}` : null,
     // A winner holds a capture refusal only when its files could not be published.
     winner?.captureRefusal ? `- ${winner.captureRefusal.detail}` : null,
-    resultSummaryLines(winner),
+    resultSummaryLines(winner, runDir),
     ...runs
       .filter((run) => run !== winner && run.captureRefusal)
       .map(
@@ -408,6 +410,7 @@ export async function persistFailedInPlaceWorkProduct(input: FailedCandidateOutp
         capture_recovery: refusal.disposition,
         recovery_detail: refusal.detail,
         capture_failure: refusal.failure,
+        ...omittedRecord(input.run.producedOmitted),
         execution_root: refusal.sourceRoot,
         adopted: manualCleanup,
         apply_state: manualCleanup ? "applied_review_blocked" : "not_applied",

@@ -92,3 +92,19 @@ export async function untrackedNestedRepositories(
 export function nestedRepositoryExcludes(paths: string[]): string[] {
   return paths.map((path) => `:(exclude,top,literal)${path}`);
 }
+
+/** Exclusion pathspecs for folders relative to the one Git runs in: a project may be a
+ * subdirectory of its repository. A folder the ignore rules leave out gets none: `add`
+ * fails on a pathspec that names an ignored path, even to exclude it. */
+export async function folderExcludes(repo: string, paths: readonly string[]): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const checked = await gitEnv(
+    repo,
+    [...SCRATCH_INDEX_CONFIG, "check-ignore", "-z", "--stdin"],
+    {},
+    `${paths.join("\0")}\0`,
+  );
+  // Exit 0 names the ignored ones; any other answer leaves the decision to `add`.
+  const ignored = new Set(checked.code === 0 ? checked.stdout.split("\0") : []);
+  return paths.filter((path) => !ignored.has(path)).map((path) => `:(exclude,literal)${path}`);
+}

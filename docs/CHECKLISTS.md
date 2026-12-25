@@ -468,9 +468,12 @@ pnpm test
   temporary file inside the synthesis envelope, never concatenated into the
   process prompt. Verify the file is recreated on retry and removed before
   diff/gate/review; a race with large/binary diffs must not fail `spawn E2BIG`.
-- For Git patch candidates, when an answer links generated screenshots, verify bounded raster
-  copies survive envelope disposal in the run-artifact plane and the winner's
-  relative markdown links resolve; do not claim dead worktree paths.
+- Verify that files saved through the Browser, and a Git candidate's changed or
+  linked images, survive a rewriting check and envelope disposal within their
+  bounds, that the run's file list has the delivered attempt's copies, those of the
+  Browser files an attempt before it saved included, and no file an earlier run of the
+  same workspace already saved, and that a failed copy names what still holds the file;
+  do not claim dead worktree paths.
 - Cursor parser fixtures must cover `{failure:{exitCode}}` tool results as
   errors and use the last complete assistant message as typed final (not the
   concatenated terminal `result`).

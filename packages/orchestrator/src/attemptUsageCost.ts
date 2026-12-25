@@ -22,7 +22,9 @@ import {
   terminationDisclosure,
   unconfirmedTerminationOf,
 } from "@claudexor/workspace";
+import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import type { AppliedAttemptFacts } from "./delegatedHome.js";
+import { producedRecord, type CollectedOutputs } from "./producedOmissions.js";
 
 export interface AttemptUsageCost {
   cashUsd: number;
@@ -228,6 +230,12 @@ export function attemptFailureCost(
   };
 }
 
+/** What an attempt has already made when it throws, for its caller's record of it. */
+export interface RetainedAttempt {
+  telemetry?: AttemptTelemetry;
+  outputs?: CollectedOutputs;
+}
+
 /** One durable failure shape for race and convergence artifact fallbacks. */
 export function attemptFailureRecord(
   attemptId: string,
@@ -240,6 +248,7 @@ export function attemptFailureRecord(
    * leave a delegated caller unable to tell a confined attempt that crashed
    * from an unconfined one that did. */
   applied: AppliedAttemptFacts,
+  outputs?: CollectedOutputs,
 ): Record<string, unknown> {
   return {
     attempt_id: attemptId,
@@ -249,6 +258,7 @@ export function attemptFailureRecord(
     errored: true,
     phase,
     errors: [message],
+    ...(outputs && producedRecord(outputs)),
     ...applied,
   };
 }

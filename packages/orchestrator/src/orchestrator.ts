@@ -103,10 +103,12 @@ import {
 } from "./runTelemetryWriter.js";
 import {
   buildFileBackedSynthesisInput,
-  materializeWinnerOutputs,
+  collectCandidateOutputs,
+  publishWinnerOutputs,
   stageFileBackedContext,
   writeCandidateAttemptArtifacts,
 } from "./candidateOutputs.js";
+import { openOwnedFolder } from "./ownedOutputs.js";
 import { processAttemptUsage } from "./attemptUsage.js";
 import {
   captureDirectoryCandidate,
@@ -259,7 +261,6 @@ import {
   AnswerAssembly,
   appendHarnessEvent,
   AuxiliaryWritableRootsUnsupportedError,
-  CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR,
   countsAsAgentProgress,
   HarnessUnavailableError,
   ModelSelectionRequiredError,
@@ -2101,7 +2102,7 @@ export class Orchestrator {
     /** The caller's, like `harnessHome`: its catch keeps the tries' accounts.
      * REQUIRED, so no caller can drop them by omission again. */
     poolEvidence: PoolAttemptEvidence,
-    retained?: { telemetry?: ReturnType<typeof createAttemptTelemetry> },
+    retained?: AC.RetainedAttempt,
   ): Promise<CandidateRun> {
     const adapter = routed.adapter;
     const knobs = routeSpecKnobs(routed, contract, modelHint, effortHint);
@@ -2169,12 +2170,9 @@ export class Orchestrator {
           routed,
         )
       : null;
-    const artifactRelativeDir = routed.browserRequirement.effective
-      ? (wsm.ensureArtifactDirectory(envelope), wsm.ownedArtifactRelativeDirectory(envelope))
-      : null;
-    if (routed.browserRequirement.effective && artifactRelativeDir === null) {
-      throw new Error("browser artifact ownership marker was not persisted");
-    }
+    const attemptDir = join(paths.attemptsDir, attemptId);
+    const { effective: browser } = routed.browserRequirement;
+    const browserDir = openOwnedFolder(wsm, envelope, browser, attemptDir);
     // The run's scope marker rides every spec env (plus the host facts when the
     // HOME is scoped), added AFTER the lane/profile home so that patch is kept.
     // An ordinary in-place turn has no scoped home, at most its lane's config.
@@ -2208,14 +2206,9 @@ export class Orchestrator {
       intent,
       prompt: promptWith(laneContinuity),
       attachments: runInput?.attachments ?? [],
-      browser: this.requestRequirements.browserSpec(
-        routed.browserRequirement,
-        // Browser-MCP screenshots land in this envelope's marker-bound child
-        // below the shared root. Only that child is excluded/collected/cleaned.
-        artifactRelativeDir === null
-          ? ""
-          : join(envelope.worktree_path, artifactRelativeDir, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR),
-      ),
+      // Browser-MCP files land in this envelope's marker-bound child
+      // below the shared root. Only that child is excluded/collected/cleaned.
+      browser: this.requestRequirements.browserSpec(routed.browserRequirement, browserDir),
       extra_mcp_servers: delegationBeltFor(runInput, intent, routed, contract.budget.paid_budget),
       cwd: envelope.worktree_path,
       input_file_dir: paths.contextDir,
@@ -2579,6 +2572,11 @@ export class Orchestrator {
           incompleteCapture: currentCapture?.captureIncomplete ? currentCapture : undefined,
         });
     const { captureRefusal } = captured;
+    const outputs = collectCandidateOutputs({
+      ...{ wsm, envelope, attemptDir, captured, answerText },
+      holder: { runId: paths.runId, runDir: paths.root },
+    });
+    if (retained) retained.outputs = outputs;
     const deliverableEvidence =
       secretDiff.hasCandidateChanges(captured) ||
       Boolean(answerText) ||
@@ -2658,7 +2656,6 @@ export class Orchestrator {
       webRequiredUnsatisfied: webBlocked,
       workState: finalized.workState,
     });
-    const attemptDir = join(paths.attemptsDir, attemptId);
     recordCleanAttemptMetrics(globalConfigDir(), adapter.id, {
       costUsd: cost,
       usageCost: telemetry.usageCost,
@@ -2667,16 +2664,14 @@ export class Orchestrator {
       aborted: signal?.aborted === true,
       authMode: telemetry.authMode,
     });
-    const { produced: producedFiles, omitted: producedOmitted } = await AC.withAttemptFailureCost(
+    await AC.withAttemptFailureCost(
       () =>
         writeCandidateAttemptArtifacts({
           store,
           attemptDir,
-          worktreePath: envelope.worktree_path,
-          artifactRelativeDir,
+          outputs,
           ...secretDiff.attemptPatchInput(captured),
           persistPatch: !directory && captureRefusal === undefined && writable,
-          persistProducedMedia: !directory,
           answerText,
           record: {
             attempt_id: attemptId,
@@ -2719,7 +2714,7 @@ export class Orchestrator {
         ),
       },
     );
-    for (const path of producedFiles)
+    for (const path of outputs.producedFiles)
       log?.emit("output.ready", {
         kind: "artifact",
         path: `attempts/${attemptId}/produced/${path}`,
@@ -2734,8 +2729,7 @@ export class Orchestrator {
       answerText,
       reviewCwd: envelope.worktree_path,
       baseSha: envelope.base_sha ?? undefined,
-      producedFiles,
-      ...(producedOmitted.length ? { producedOmitted } : {}),
+      ...outputs,
       gates,
       cost,
       errored,
@@ -3105,7 +3099,7 @@ export class Orchestrator {
       // actually ran under, not merely that it stopped — and on which accounts.
       let harnessHome: ScopedHarnessHome | undefined;
       const tried = new PoolAttemptEvidence(adapter.id, slot.attemptId);
-      const retained: { telemetry?: ReturnType<typeof createAttemptTelemetry> } = {};
+      const retained: AC.RetainedAttempt = {};
       try {
         if (!lease) {
           if (!downgradeModel || downgradeModel === routed.quotaAdmission.model)
@@ -3280,6 +3274,7 @@ export class Orchestrator {
               AC.emitHarnessStarted(log, adapter.id, contAttemptId, knobs, continuationOf);
               const contLeaseId = contLease.lease?.lease_id ?? "";
               const contTried = new PoolAttemptEvidence(adapter.id, contAttemptId);
+              const contRetained: AC.RetainedAttempt = {};
               try {
                 const contRun = await this.runCandidateInEnvelope(
                   nextRoute,
@@ -3329,6 +3324,7 @@ export class Orchestrator {
                   harnessHome,
                   undefined,
                   contTried,
+                  contRetained,
                 );
                 ledger.settle(
                   contLeaseId,
@@ -3353,17 +3349,21 @@ export class Orchestrator {
                     refusal: contRun.captureRefusal,
                   };
               } catch (err) {
-                ledger.settle(
-                  contLeaseId,
-                  AC.attemptFailureCost(err, "continuation-error", 0).settlement,
-                );
-                log.emit("harness.completed", {
-                  harness_id: adapter.id,
-                  attempt_id: contAttemptId,
-                  status: "failed",
-                  error: safeErrorMessage(err),
-                });
+                const cost = AC.attemptFailureCost(err, "continuation-error", 0);
+                const error = safeErrorMessage(err);
+                ledger.settle(contLeaseId, cost.settlement);
+                const ids = { harness_id: adapter.id, attempt_id: contAttemptId };
+                log.emit("harness.completed", { ...ids, status: "failed", error });
+                const account = this.credentials.effectiveProfileId(input, adapter.id);
+                const applied = appliedAttemptFacts(harnessHome, nextRoute.adapterAccess, account);
+                const args = [contAttemptId, adapter.id, cost, "harness", error, applied] as const;
+                const record = AC.attemptFailureRecord(...args, contRetained.outputs);
+                const file = join(paths.attemptsDir, contAttemptId, "attempt.yaml");
+                await store.writeYamlAsync(file, record).catch(() => {}); // The log has the error.
               }
+              // A failed one leads nothing: the original names the files it did not save.
+              if (effectiveRun === run)
+                run.failedContinuation = { attemptId: contAttemptId, ...contRetained.outputs };
               // Whichever attempt speaks names both attempts' failed tries, in order.
               effectiveRun.poolAttempts = [...(run.poolAttempts ?? []), ...contTried.snapshot()];
             } else if (contLease) {
@@ -3406,6 +3406,7 @@ export class Orchestrator {
             infraPhase,
             message,
             applied,
+            retained.outputs,
           ),
         );
         runsBySlot[slotIdx] = {
@@ -3413,6 +3414,7 @@ export class Orchestrator {
           harnessId: adapter.id,
           label: slot.label,
           diff: "",
+          ...retained.outputs,
           gates: [],
           cost: failureCost.totalUsd,
           errored: true,
@@ -3510,7 +3512,7 @@ export class Orchestrator {
       requestedSingleCandidate &&
       needsPostTurnFence(runs)
     ) {
-      earlyPostTurnSha = await rawAwareSnapshot(execRoot).catch(() => null);
+      earlyPostTurnSha = await wsm.turnSnapshot().catch(() => null);
     }
 
     if (input.signal?.aborted) {
@@ -3954,13 +3956,7 @@ export class Orchestrator {
     // still fail the checks); a review or check block is not an account failure.
     const racePool = () => terminalPoolAttempts(facts, history());
     if (winnerRun) {
-      for (const path of materializeWinnerOutputs({
-        attemptDir: join(paths.attemptsDir, winnerRun.attemptId),
-        runRoot: paths.root,
-        paths: winnerRun.producedFiles ?? [],
-      })) {
-        log.emit("output.ready", { kind: "artifact", path });
-      }
+      publishWinnerOutputs(paths, winnerRun, log);
       const winnerAnswer = winnerRun.answerText ?? "";
       if (winnerAnswer.length > 0) {
         await store.writeTextAsync(join(paths.finalDir, "answer.md"), winnerAnswer + "\n");
@@ -4155,7 +4151,7 @@ export class Orchestrator {
             evidences,
             synth.reason,
             actualReviewVerified,
-            delegateFailure.raceSummaryDisclosure(winnerRun, runs),
+            delegateFailure.raceSummaryDisclosure(winnerRun, runs, paths.root),
           ),
           racePool(),
         ),
@@ -4263,7 +4259,7 @@ export class Orchestrator {
       if (!winnerRun) {
         await store.writeTextAsync(
           join(paths.finalDir, "summary.md"),
-          `# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Phase: arbitration\n\n${withPoolAttempts(result.decision.why_winner, pool)}\n`,
+          `# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Phase: arbitration${secretDiff.unsavedOutputLines(runs)}\n\n${withPoolAttempts(result.decision.why_winner, pool)}\n`,
         );
         log.emit("output.ready", {
           kind: "summary",
@@ -4760,7 +4756,7 @@ export class Orchestrator {
         let run: CandidateRun;
         let harnessHome: ScopedHarnessHome | undefined;
         const tried = new PoolAttemptEvidence(adapter.id, attemptId);
-        const retained: { telemetry?: ReturnType<typeof createAttemptTelemetry> } = {};
+        const retained: AC.RetainedAttempt = {};
         try {
           harnessHome = this.harnessHomeFor(wsm, envelope, routed, input);
           AC.emitHarnessStarted(log, adapter.id, attemptId, knobs);
@@ -4860,6 +4856,7 @@ export class Orchestrator {
               "harness",
               message,
               applied,
+              retained.outputs,
             ),
           );
           run = {
@@ -4868,6 +4865,7 @@ export class Orchestrator {
             harnessId: adapter.id,
             label: `Attempt ${attempt}`,
             diff: "",
+            ...retained.outputs,
             gates: [],
             cost: failureCost.totalUsd,
             errored: true,
@@ -4917,7 +4915,7 @@ export class Orchestrator {
         // harness mutated it, before this attempt's review). The last attempt's
         // value is the revert target persisted into work_product.yaml (an unchanged one has none).
         if (input.inPlace && input.workspaceKind !== "directory" && needsPostTurnFence([run])) {
-          lastPostTurnSha = await rawAwareSnapshot(execRoot).catch(() => null);
+          lastPostTurnSha = await wsm.turnSnapshot().catch(() => null);
         }
 
         // Cancellation/deadline keeps priority over a belt failure finalized concurrently.
@@ -4944,7 +4942,7 @@ export class Orchestrator {
         if (candidateFailure) {
           await delegateFailure.persistFailedCandidateOutput({
             ...{ store, log, paths, execRoot, preTurnSha, taskId, mode, run },
-            projectRoot: input.repoRoot,
+            ...{ projectRoot: input.repoRoot, postTurnSha: lastPostTurnSha },
             live: input.inPlace === true && input.workspaceKind !== "directory",
             kind: input.create === true ? "new_repo" : "patch",
             attempts: attempt,
@@ -5266,6 +5264,7 @@ export class Orchestrator {
     }
     // Publication can still fail the run, so it precedes every statement of its lifecycle.
     if (lastRun?.files) {
+      publishWinnerOutputs(paths, lastRun, log); // First: the result records what fails here.
       const publication = { store, paths, taskId, facts, log };
       facts = await publishRunDirectoryCandidate(lastRun, publication);
     }
@@ -5309,6 +5308,7 @@ export class Orchestrator {
     // use it. Directory results retain complete partial files with their actual
     // lifecycle; direct effects are already applied and promise no rollback.
     if (lastRun && (lastRun.files || !interrupted || input.inPlace === true)) {
+      if (!lastRun.files) publishWinnerOutputs(paths, lastRun, log);
       const convAdoptable =
         facts.lifecycle === "succeeded" &&
         reviewAllowsApply(facts) &&
@@ -5372,7 +5372,7 @@ export class Orchestrator {
       }
       await store.writeTextAsync(
         join(paths.finalDir, "summary.md"),
-        `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}\n- Winner: ${lastRun.attemptId}\n- Review verified (cross-family): ${actualReviewVerified}\n- Apply recommendation: ${decision?.apply_recommendation ?? "inspect"}${stuckNoProgressReason ? `\n- No-progress reason: ${stuckNoProgressReason}` : ""}${convCause ? `\n- Failure: ${convCause}` : ""}${secretDiff.resultSummaryDisclosure(lastRun)}${mediaWarning}`, convPool)}\n`,
+        `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}\n- Winner: ${lastRun.attemptId}\n- Review verified (cross-family): ${actualReviewVerified}\n- Apply recommendation: ${decision?.apply_recommendation ?? "inspect"}${stuckNoProgressReason ? `\n- No-progress reason: ${stuckNoProgressReason}` : ""}${convCause ? `\n- Failure: ${convCause}` : ""}${secretDiff.resultSummaryDisclosure(lastRun, paths.root)}${mediaWarning}`, convPool)}\n`,
       );
       // Lifecycle invariant (all modes): output.ready precedes the terminal
       // event so a client that applied the terminal event has the output.
@@ -5426,7 +5426,7 @@ export class Orchestrator {
       if (!lastRun || (interrupted && input.inPlace !== true && !lastRun.files)) {
         await store.writeTextAsync(
           join(paths.finalDir, "summary.md"),
-          `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}${mediaWarning}`, convPool)}\n`,
+          `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}${secretDiff.unsavedOutputLines(convergenceRuns)}${mediaWarning}`, convPool)}\n`,
         );
         log.emit("output.ready", {
           kind: "summary",

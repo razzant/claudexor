@@ -134,8 +134,9 @@ export async function retainForContinuationAsync(
   return custody;
 }
 
-/** Capture-refused source is addressed per envelope attempt, never by overwriting
- * the run's singular continuation pointer. Custody is durable before its address. */
+/** Source kept for inspection (its capture was refused, or an output could not be
+ * copied) is addressed per envelope attempt, never by overwriting the run's singular
+ * continuation pointer. Custody is durable before its address. */
 export function retainForInspection(
   env: WorkspaceEnvelope,
   holder: { runId: string; runDir: string },

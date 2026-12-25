@@ -9,6 +9,7 @@ import type { ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactReadRequest, ArtifactReadResult } from "./artifact-read.js";
+import { contentDisposition } from "./binary-response.js";
 export { expiredRunBody, listArtifacts } from "./artifact-read.js";
 import type { DaemonRunRecord } from "./daemon-server.js";
 import { streamFilesArtifact } from "./files-artifact-stream.js";
@@ -180,6 +181,9 @@ async function serveArtifactRead(
       res.writeHead(200, {
         "content-type": result.contentType,
         "content-length": result.body.byteLength,
+        ...(result.download && {
+          "content-disposition": contentDisposition("attachment", result.download),
+        }),
       });
       res.end(result.body);
     }

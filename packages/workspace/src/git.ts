@@ -400,7 +400,7 @@ function plainText(file: string): string | null {
  * case, links and Unicode normalization, and the names below it are equal.
  * Without a usable identity the spellings must match exactly.
  */
-function samePlace(a: string, b: string): boolean {
+export function samePlace(a: string, b: string): boolean {
   if (resolve(a) === resolve(b)) return true;
   const [x, y] = [existingPart(a), existingPart(b)];
   if (x.rest !== y.rest) return false;

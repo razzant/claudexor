@@ -31,10 +31,12 @@ it("matches complete header normalization/exclusion across UTF-8 chunk boundarie
     relativizePlainDiffHeaders(raw.stdout, baseline, live),
     "owned",
   );
-  const projection = new PlainDiffProjection(baseline, live, "owned");
+  // Every given folder counts, whichever of them the listing names.
+  const excluded = ["another", "owned"];
+  const projection = new PlainDiffProjection(baseline, live, excluded);
   for (const byte of Buffer.from(raw.stdout)) projection.write(Buffer.from([byte]));
   expect(projection.end()).toBe(expected);
-  const result = await capturePlainDiff(baseline, live, "owned");
+  const result = await capturePlainDiff(baseline, live, excluded);
   expect(result.captureIncomplete).toBe(false);
   expect(result.diff).toContain("--- a/text\t");
   expect(result.diff).toContain("+++ b/text\t");
@@ -48,7 +50,7 @@ it("matches complete header normalization/exclusion across UTF-8 chunk boundarie
       "diff -ruN",
     ),
   ).toBe(expected);
-  expect((await capturePlainDiff(join(baseline, "missing"), live, null)).captureIncomplete).toBe(
+  expect((await capturePlainDiff(join(baseline, "missing"), live, [])).captureIncomplete).toBe(
     true,
   );
 });
@@ -86,7 +88,7 @@ it("skips an oversized owned record and truncates the preview before later binar
   writeFileSync(join(live, "text"), "y".repeat(300_000));
   writeFileSync(join(live, "z-secret"), Buffer.from("\0" + ["sk", "s".repeat(24)].join("-")));
   writeFileSync(join(live, "z-clean"), Buffer.from([0, 1, 2]));
-  const result = await capturePlainDiff(baseline, live, "owned");
+  const result = await capturePlainDiff(baseline, live, ["owned"]);
   expect(result.captureIncomplete).toBe(true);
   expect(result.captureFailure).toMatchObject({ code: "capture_preview_truncated" });
   expect(result.diff.length).toBe(200_000 + "\n... [diff truncated]\n".length);

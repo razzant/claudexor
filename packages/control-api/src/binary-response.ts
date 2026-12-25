@@ -1,7 +1,11 @@
 import type { ServerResponse } from "node:http";
 
-/** RFC 6266/RFC 5987 filename projection with an ASCII compatibility fallback. */
 export function inlineContentDisposition(fileName: string): string {
+  return contentDisposition("inline", fileName);
+}
+
+/** RFC 6266/RFC 5987 filename projection with an ASCII compatibility fallback. */
+export function contentDisposition(kind: "inline" | "attachment", fileName: string): string {
   const validUtf8 = Buffer.from(fileName, "utf8")
     .toString("utf8")
     .normalize("NFC")
@@ -16,7 +20,7 @@ export function inlineContentDisposition(fileName: string): string {
     /[!'()*]/g,
     (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
   );
-  return `inline; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+  return `${kind}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
 export function writeBinaryResponse(
