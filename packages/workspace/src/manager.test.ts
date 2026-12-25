@@ -39,6 +39,7 @@ import {
   LEGACY_CLAUDE_BRIDGE_CONTENT,
 } from "./claude-bridge.js";
 import { WorkspaceManager } from "./manager.js";
+import { removeReleasedEnvelope } from "./released-envelope.js";
 import { relativizePlainDiffHeaders } from "./plain-diff.js";
 import { advanceThreadWorktree, ensureThreadWorktree, purgeThreadWorktree } from "./thread-tree.js";
 import { rmSync as __rmSyncReap } from "node:fs";
@@ -1410,25 +1411,29 @@ describe("disposeOrphan (crash GC)", () => {
     expect(existsSync(artifactRoot)).toBe(false);
   });
 
-  it("leaves an in-place artifact child that was kept for its files (#837)", async () => {
-    const repo = await initRepo();
-    const runtimeRoot = reapMk(join(tmpdir(), "claudexor-orphan-kept-"));
-    const wsm = new WorkspaceManager(repo, { runtimeRoot });
-    const env = await wsm.create({ taskId: "task-orph-kept", attemptId: "a01", inPlace: true });
-    // A download may have any name: keeping its folder writes nothing there.
-    const download = join(wsm.ensureArtifactDirectory(env), ".gitignore");
-    writeFileSync(download, "dist/\n");
-    expect(wsm.keepArtifactDirectory(env)).toBeNull();
-    // Recorded once, it needs no second write, and none can fail.
-    const base = join(runtimeRoot, "workspaces", "task-orph-kept", "a01");
-    mkdirSync(join(base, `artifact-created.json.${process.pid}.tmp`));
-    expect(wsm.keepArtifactDirectory(env)).toBeNull();
+  it.each(["disposeOrphan", "releaseOrphan"] as const)(
+    "leaves an in-place artifact child that was kept for its files (#837): %s",
+    async (end) => {
+      const repo = await initRepo();
+      const runtimeRoot = reapMk(join(tmpdir(), "claudexor-orphan-kept-"));
+      const wsm = new WorkspaceManager(repo, { runtimeRoot });
+      const env = await wsm.create({ taskId: "task-orph-kept", attemptId: "a01", inPlace: true });
+      // A download may have any name: keeping its folder writes nothing there.
+      const download = join(wsm.ensureArtifactDirectory(env), ".gitignore");
+      writeFileSync(download, "dist/\n");
+      expect(wsm.keepArtifactDirectory(env)).toBeNull();
+      // Recorded once, it needs no second write, and none can fail.
+      const base = join(runtimeRoot, "workspaces", "task-orph-kept", "a01");
+      mkdirSync(join(base, `artifact-created.json.${process.pid}.tmp`));
+      expect(wsm.keepArtifactDirectory(env)).toBeNull();
 
-    await new WorkspaceManager(repo, { runtimeRoot }).disposeOrphan("task-orph-kept", "a01");
+      await new WorkspaceManager(repo, { runtimeRoot })[end]("task-orph-kept", "a01");
+      await removeReleasedEnvelope(base);
 
-    expect(existsSync(join(runtimeRoot, "workspaces", "task-orph-kept"))).toBe(false);
-    expect(readFileSync(download, "utf8")).toBe("dist/\n");
-  });
+      expect(existsSync(join(runtimeRoot, "workspaces", "task-orph-kept"))).toBe(false);
+      expect(readFileSync(download, "utf8")).toBe("dist/\n");
+    },
+  );
 
   it.each([
     ["invalid", /artifact ownership exists without valid recovery identity/],
