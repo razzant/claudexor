@@ -11,6 +11,9 @@ export interface RemoveTreeOptions {
   /** A root entry a crash recovery reads to recognize the tree (an envelope's
    * `owner.json`): removed after every other entry, just before the root. */
   lastEntry?: string;
+  /** Ends the walk before its next entry: the call rejects with the signal's
+   * reason and leaves the rest, `lastEntry` with it, to a later removal. */
+  signal?: AbortSignal;
 }
 
 /** The path no longer names an entry (ENOTDIR: a parent was replaced meanwhile). */
@@ -39,6 +42,8 @@ export async function removeTree(root: string, options: RemoveTreeOptions = {}):
     ...(options.retryDelay !== undefined ? { retryDelay: options.retryDelay } : {}),
   };
   const remove = async (path: string): Promise<void> => {
+    // Not the root: with its last entry gone, nothing would recognize what stays.
+    if (path !== root) options.signal?.throwIfAborted();
     try {
       await withPoolWriteSlot(undefined, () => rm(path, rmOptions));
     } catch (error) {

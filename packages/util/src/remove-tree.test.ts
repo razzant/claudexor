@@ -162,6 +162,24 @@ describe("removeTree (#688)", () => {
     expect(order.at(-1)).toBe("");
   });
 
+  it("stops before the next entry once its signal ends, and a later call finishes", async () => {
+    const base = envelope();
+    const stop = new AbortController();
+    leaf.afterReaddir = () => {
+      if (leaf.removed.length >= 3) stop.abort(new Error("stopping"));
+    };
+    await expect(
+      removeTree(base, { lastEntry: "owner.json", signal: stop.signal }),
+    ).rejects.toThrow("stopping");
+    const before = leaf.removed.length;
+    expect(before).toBeGreaterThanOrEqual(3);
+    expect(before).toBeLessThan(21);
+    expect(existsSync(join(base, "owner.json"))).toBe(true);
+    leaf.afterReaddir = null;
+    await removeTree(base, { lastEntry: "owner.json" });
+    expect(existsSync(base)).toBe(false);
+  });
+
   it("waits for a pool write slot for each removal, and removes once one is released", async () => {
     const base = envelope();
     let listed = false;

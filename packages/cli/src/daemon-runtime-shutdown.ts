@@ -44,7 +44,8 @@ export interface ProductionDaemonStopOptions {
   abort(): void;
   server(): DaemonStopParticipant;
   closeExecutors(): void;
-  stopRetention(): Promise<void>;
+  /** The retention pass and the deletions a start left for after admission. */
+  stopRetention(): Promise<unknown>;
   opening(): Promise<void> | null;
 }
 

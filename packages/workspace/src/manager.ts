@@ -22,6 +22,7 @@ import {
   readEnvelopeRecoveryRecord,
 } from "./envelope-recovery.js";
 import { isRetainedEnvelope } from "./envelope-custody.js";
+import { markEnvelopeReleased } from "./released-envelope.js";
 import { folderExcludes } from "./git-nested-repositories.js";
 import { rawAcceptedPaths, rawAwareSnapshot } from "./raw-patch.js";
 import { capturePlainDiff } from "./plain-diff-capture.js";
@@ -400,6 +401,23 @@ export class WorkspaceManager {
    * is preserved for manual recovery rather than partially disposed.
    */
   async disposeOrphan(taskId: string, attemptId: string): Promise<void> {
+    await this.dispose(this.orphanEnvelope(taskId, attemptId));
+  }
+
+  /**
+   * The part of an orphan's disposal startup waits for: clear what an in-place run left
+   * in the project and mark the envelope released. Its own files are left to
+   * `removeReleasedEnvelope`. Not for a legacy worktree, which the project's Git knows.
+   */
+  releaseOrphan(taskId: string, attemptId: string): void {
+    const env = this.orphanEnvelope(taskId, attemptId);
+    if (isRetainedEnvelope(env))
+      throw new WorkspaceError(`refusing to release ${taskId}/${attemptId}: it is retained`);
+    if (env.worktree_path === env.repo_root) this.artifactOwnership.removeDirectory(env);
+    markEnvelopeReleased(this.baseOf(env));
+  }
+
+  private orphanEnvelope(taskId: string, attemptId: string): WorkspaceEnvelope {
     const base = this.envelopeBase(taskId, attemptId);
     const recovery = readEnvelopeRecoveryRecord(base);
     const artifactMarkerExists = existsSync(join(base, "artifact-created.json"));
@@ -436,6 +454,6 @@ export class WorkspaceManager {
         `refusing to dispose orphan ${taskId}/${attemptId}: artifact ownership does not match recovery identity`,
       );
     }
-    await this.dispose(envelope);
+    return envelope;
   }
 }

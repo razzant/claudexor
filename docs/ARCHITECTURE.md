@@ -6486,7 +6486,8 @@ continuation at the run end awaits its auth strip, its disk-use walk (one listin
 entry at a time), its custody record and the run's pointer. Deletes go through
 `removeTree`: depth first, one entry at a time, each
 removed with `fs.promises.rm` (keeping the retries a caller had); the envelope
-root's own entries go last and `owner.json` last of all, so a crash mid-delete
+root's own entries go last and `owner.json` (`released.json` for an orphan the
+startup sweep released) last of all, so a crash mid-delete
 leaves an envelope the startup sweeper still recognizes. One entry at a time is the
 synchronous removal's order moved off the thread, not a tuning number. Envelope
 disposal (orphans included), the discard of an envelope whose clone failed, the
@@ -11639,7 +11640,7 @@ code touching one of these areas must honor it or change it explicitly here.
 - Startup crash GC finds orphaned envelopes in Claudexor's own runtime namespaces
   (`projects/*/workspaces` and the one-shot store), also where the command history
   no longer names the project or never did (an in-process run). Admission waits for
-  it, so it does not visit the projects a command history remembers and searches
+  its verdicts, so it does not visit the projects a command history remembers and searches
   them for no refs: an attempt uses a private clone, which leaves no branch in the
   user's repository. An envelope is disposed
   against the execution root its owner record names; for an in-place run that
@@ -11650,11 +11651,21 @@ code touching one of these areas must honor it or change it explicitly here.
   Also kept until a later start: one whose custody record or session capsule cannot be
   read, and an interrupted run's tree that Git cannot compare, for example while the
   project's disk is away. An envelope whose custody record names another place is kept
-  too: its paths are absolute, so in a store that was moved or copied they lead to
-  where it came from, and nothing there is read as this tree's or repaired. Such an
-  envelope is neither repaired nor removed by any later start. None stops the sweep of the others. For a caller-owned
-  `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
-  envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
+  too: its paths are absolute, so in a store that was moved or copied they lead to where
+  it came from, and nothing there is read as this tree's or repaired. Such an envelope
+  is neither repaired nor removed by any later start. None stops the sweep of the
+  others. Admission waits for these verdicts, for the custody repairs and for what an
+  orphan left in the project (an in-place run's marked artifact folder; an old engine's
+  worktree and branch, removed with the whole envelope), not for the orphan's own files.
+  Those, its scoped home among them, are deleted after normal admission, one envelope at
+  a time: nothing adopts an envelope without retained custody. The verdict is durable
+  first, by renaming the envelope's `owner.json` to `released.json`, which the deletion
+  removes last. So what a stop or a crash leaves of a deletion is finished by the next
+  start, also when the project is gone by then, and is never taken for an interrupted
+  run whose edits deleted files. An owner record written beside the mark later takes the
+  envelope back to the ordinary verdict. A stop ends a deletion before its next entry.
+  For a caller-owned `execution.workspaceRoot` of a delegated command it disposes only
+  Claudexor's envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the
   lane, worktree and retention owners, it discloses and keeps a namespace or its
   `workspaces`, an envelope of a thread worktree reached through one, the one-shot

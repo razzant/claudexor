@@ -22,6 +22,7 @@ export * from "./anchor-store.js";
 export * from "./manager.js";
 export type { ArtifactHandover } from "./artifact-ownership.js";
 export * from "./envelope-custody.js";
+export * from "./released-envelope.js";
 export * from "./retained-envelopes.js";
 export * from "./run-files.js";
 export { readEnvelopeRecoveryRecord } from "./envelope-recovery.js";
