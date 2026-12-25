@@ -13,6 +13,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -265,6 +266,10 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
   // Strict: a record that cannot be read may name the only copy, and `null` disposes.
   const custody = readEnvelopeCustodyStrict(base);
   if (!custody) return null;
+  // Its paths are absolute. In a store that was moved or copied they lead to where it came
+  // from: another copy's tree, or nothing, which is no sign that nobody needs this one.
+  if (!samePlace(envelopeBaseOf(custody.envelope), base))
+    throw new Error("its custody record names another place: the store was moved or copied");
   if (custody.state === "retained") {
     stripRouteScopedAuth(custody.envelope);
     writePointer(
@@ -291,6 +296,16 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
   return "retained";
 }
 
+/** One directory, whichever way a linked store is spelled; an absent one is none. */
+function samePlace(recorded: string, base: string): boolean {
+  try {
+    return realpathSync(recorded) === realpathSync(base);
+  } catch (error) {
+    if (absentPath(error)) return false;
+    throw error;
+  }
+}
+
 /** There, or absent for certain; a path that cannot be looked at throws. */
 function present(path: string): boolean {
   try {
@@ -302,19 +317,19 @@ function present(path: string): boolean {
   }
 }
 
+/** Whether an attempt left a session to go on with. A torn capsule is none; one that
+ * cannot be read throws, because `false` lets its envelope go. */
 function holderHasSession(runDir: string): boolean {
   const attempts = join(runDir, "attempts");
-  try {
-    return readdirSync(attempts).some((attempt) => {
-      try {
-        return SessionCapsule.safeParse(
-          JSON.parse(readFileSync(join(attempts, attempt, "session-capsule.json"), "utf8")),
-        ).success;
-      } catch {
-        return false;
-      }
-    });
-  } catch {
-    return false;
-  }
+  if (!present(attempts)) return false;
+  return readdirSync(attempts).some((attempt) => {
+    try {
+      return SessionCapsule.safeParse(
+        JSON.parse(readFileSync(join(attempts, attempt, "session-capsule.json"), "utf8")),
+      ).success;
+    } catch (error) {
+      if (error instanceof SyntaxError || absentPath(error)) return false;
+      throw error;
+    }
+  });
 }

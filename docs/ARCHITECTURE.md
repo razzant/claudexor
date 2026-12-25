@@ -7353,8 +7353,10 @@ isolated worktree. One bounded exception: when the start times do not match
 or one is unavailable (`ps`-less or sandboxed environment, legacy marker), a live
 pid keeps the envelope only while its working dirs are fresh
 (24h window over the newest mtime of the envelope base, owner marker, and
-a bounded recursive walk of tree/home), and not at all when the record predates
-this boot — a recycled pid must not pin a seeded-credential home forever. A second daemon refuses to start while a live daemon
+a bounded recursive walk of tree/home), and not at all when both start times are
+known, differ, and the record predates this boot (the boot time is reckoned from the
+clock, so alone it proves nothing) — a recycled pid must not pin a seeded-credential
+home forever. A second daemon refuses to start while a live daemon
 holds the socket — checked BEFORE crash GC so a racing start can never reap
 the live daemon's children. `claudexor daemon rotate-token` rotates the local
 auth token (refused while the daemon is live; takes effect on next start),
@@ -11553,9 +11555,11 @@ code touching one of these areas must honor it or change it explicitly here.
   the record names no root (an engine older than 5.1.0, or a crash before the record
   was written), or when that root is not there and the envelope is neither a private
   clone, a directory copy nor a one-shot run's; its custody is repaired either way.
-  Also kept until a later start: one whose custody record cannot be read, and an
-  interrupted run's tree that Git cannot compare, for example while the project's
-  disk is away. None stops the sweep of the others. For a caller-owned
+  Also kept until a later start: one whose custody record or session capsule cannot be
+  read, and an interrupted run's tree that Git cannot compare, for example while the
+  project's disk is away. An envelope whose custody record names another place is kept
+  too: its paths are absolute, so in a store that was moved or copied they lead to
+  where it came from, and nothing there is read as this tree's or repaired. None stops the sweep of the others. For a caller-owned
   `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
   envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the
