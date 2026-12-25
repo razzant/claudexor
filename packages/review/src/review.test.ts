@@ -51,6 +51,8 @@ import {
   reviewCandidate,
 } from "./reviewEngine.js";
 import { SEALED_REVIEW_OUTPUT_SCHEMA } from "./reviewPrompt.js";
+import { createClaudeParser } from "../../harness-claude/src/parse.js";
+import { withClaudeApiFailureParser } from "../../harness-claude/src/vendor-failure.js";
 import { createCursorAdapter } from "../../harness-cursor/src/index.js";
 import {
   acceptedModelArgument,
@@ -2496,6 +2498,65 @@ describe("reviewEngine", () => {
       readFileSync(join(artifactsDir, "01-transient-reviewer", "metadata.json"), "utf8"),
     ).toContain("transient_retry");
   });
+
+  // #318: Claude's own frames through its real parser. The final refusal of the
+  // login outweighs an overload on either side of it; a server failure, or a notice
+  // the CLI recovered from, does not.
+  it.each([
+    ["a final HTTP 401", 1, [{ api_error_status: 401 }]],
+    ["a final HTTP 401, then another overload", 1, [{ api_error_status: 401 }, "overloaded"]],
+    [
+      "the organization's exact final denial",
+      1,
+      [{ api_error_status: 403, api_error_code: "oauth_not_allowed_for_organization" }],
+    ],
+    ["a final HTTP 500", 2, [{ api_error_status: 500 }]],
+    [
+      "a 401 notice, then a final HTTP 529",
+      2,
+      ["authentication_failed", { api_error_status: 529 }],
+    ],
+  ] as const)(
+    "after an overload notice, a reviewer that meets %s starts %s time(s)",
+    async (_ending, starts, frames) => {
+      let calls = 0;
+      const reviewer = makeReviewer("claude", "anthropic", async function* (spec) {
+        calls += 1;
+        const parse = withClaudeApiFailureParser(createClaudeParser(), null);
+        const notice = (error: string) => ({ type: "system", subtype: "api_retry", error });
+        for (const frame of [
+          notice("overloaded"),
+          ...frames.map((frame) =>
+            typeof frame === "string"
+              ? notice(frame)
+              : { type: "result", subtype: "success", is_error: true, result: "refused", ...frame },
+          ),
+        ])
+          yield* parse(frame, spec.session_id) ?? [];
+        yield {
+          type: "completed",
+          session_id: spec.session_id,
+          ts: new Date().toISOString(),
+          payload: { exit_code: 1, harness_reported_error: true },
+        };
+      });
+      const res = await reviewCandidate({
+        candidateLabel: "Candidate A",
+        diff: "diff --git a a",
+        ...makeReviewWorkspace(),
+        reviewers: [reviewer],
+        artifactsDir: reapMk(join(tmpdir(), "claudexor-review-refused-login-")),
+        transientRetryPolicy: { maxRetries: 1, initialDelayMs: 0, maxDelayMs: 0 },
+      });
+      expect(calls).toBe(starts);
+      expect(res.findings).toEqual([
+        expect.objectContaining({
+          status: "insufficient_evidence",
+          claim: expect.stringContaining("refused"),
+        }),
+      ]);
+    },
+  );
 
   it("never retries a reviewer on the same profile after a dated AGY third-party quota refusal (#819)", async () => {
     for (const withTransient of [false, true]) {

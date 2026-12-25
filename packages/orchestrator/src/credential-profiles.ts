@@ -405,7 +405,8 @@ export interface ResumableSession {
 
 /** Records a native session for later resume. profileId = the row holding it now: rotation or an
  * accepted move makes it differ from the requested one; movedFrom = holder before that move;
- * originCwd as in `ResumableSession`. */
+ * originCwd as in `ResumableSession`. The session has seen the run's turn unless seenTurnId says
+ * which one it has seen last (INV-137), null when that is not known. */
 export type SessionObserver = (
   harnessId: string,
   nativeSessionId: string,
@@ -413,6 +414,7 @@ export type SessionObserver = (
   profileId?: string | null,
   movedFrom?: string | null,
   originCwd?: string,
+  seenTurnId?: string | null,
 ) => void;
 
 /**
@@ -487,6 +489,7 @@ export function observeNativeSessionEvent(
   ev: HarnessEvent,
   movedFrom?: string | null,
   originCwd?: string,
+  seenTurnId?: string | null,
 ): boolean {
   if (!input?.onSessionObserved || ev.type !== "started") return false;
   const nid = ev.payload?.["native_session_id"];
@@ -497,11 +500,13 @@ export function observeNativeSessionEvent(
         nid,
         ev.observed_model ?? null,
         ev.credential_profile_id ?? null,
-        ...(originCwd !== undefined
-          ? [movedFrom, originCwd]
-          : movedFrom === undefined
-            ? []
-            : [movedFrom]),
+        ...(seenTurnId !== undefined
+          ? [movedFrom, originCwd, seenTurnId]
+          : originCwd !== undefined
+            ? [movedFrom, originCwd]
+            : movedFrom === undefined
+              ? []
+              : [movedFrom]),
       );
       return true;
     } catch {

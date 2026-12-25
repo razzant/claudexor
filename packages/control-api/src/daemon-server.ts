@@ -174,6 +174,7 @@ import {
   ControlThreadTurnRequest,
   ControlThreadUpdateRequest,
   ControlThreadDetail,
+  continuityForReader,
   DecisionRecord,
   needsDecision,
   needsOperatorAttention,
@@ -193,6 +194,7 @@ import {
 } from "@claudexor/util";
 import {
   readFailure,
+  readsContinuityDegraded,
   readsFailureCodes,
   readsRouteReceipt,
   runFactsForReader,
@@ -1051,7 +1053,9 @@ export class DaemonControlApiServer {
           ControlThreadDetail.parse({
             thread: projectThread(detail.thread, headNeedsHuman),
             sessions: detail.sessions.map(projectSession),
-            turns: detail.turns.map((t) => projectTurn(t, cards)),
+            turns: detail.turns.map((t) =>
+              continuityForReader(projectTurn(t, cards), readsContinuityDegraded(req)),
+            ),
           }),
         );
       } catch (err) {

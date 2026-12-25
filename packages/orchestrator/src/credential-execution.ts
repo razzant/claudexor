@@ -5,7 +5,12 @@ import type {
 } from "@claudexor/core";
 import type { CredentialRoute, CredentialUnusableObservation } from "@claudexor/schema";
 import { credentialStreamRefusal } from "./credential-differential.js";
-import { classifyStatusError } from "./transientClassify.js";
+import {
+  classifyStatusError,
+  settleLoginRefusals,
+  speakingRefusal,
+  type TransientFailureObservation,
+} from "./transientClassify.js";
 
 /** Bind before native execution; events cannot choose another account's identity. */
 export function createCredentialExecutionObserver(
@@ -25,7 +30,19 @@ export function createCredentialExecutionObserver(
   let reportedFailure = false;
   let finished = false;
   let observedModel: string | null = null;
-  const pending = new Map<CredentialRoute, CredentialUnusableObservation>();
+  /** The latest refusal of each kind in arrival order: a process with many native
+   * turns repeats kinds, and one refusal may outlive another of the same try. */
+  const refusals = new Map<
+    string,
+    {
+      route: CredentialRoute;
+      refusal: TransientFailureObservation;
+      value: CredentialUnusableObservation;
+      wide: boolean;
+    }
+  >();
+  const standing = (at: CredentialRoute | null) =>
+    [...refusals.values()].filter((r) => r.route === at && !r.refusal.retired);
   const servedEvidence = new Map<CredentialRoute, { model: string | null; at: string }>();
   return {
     observe(event) {
@@ -43,6 +60,7 @@ export function createCredentialExecutionObserver(
       const binding = bindings.get(route);
       if (!binding) return;
       if (event.observed_model) observedModel = event.observed_model;
+      settleLoginRefusals(event, () => standing(route).map((r) => r.refusal));
       const refusal = classifyStatusError(event);
       if (refusal) {
         const value = credentialStreamRefusal({
@@ -54,8 +72,9 @@ export function createCredentialExecutionObserver(
           now: new Date(event.ts),
         });
         if (value) {
-          // A later refusal of one model never narrows a credential-wide one.
-          if (value.model === null || pending.get(route)?.model !== null) pending.set(route, value);
+          const kind = JSON.stringify([route, value.detail, value.model, refusal.final]);
+          refusals.delete(kind);
+          refusals.set(kind, { route, refusal, value, wide: value.model === null });
           cleanTerminal = false;
         }
       }
@@ -80,6 +99,11 @@ export function createCredentialExecutionObserver(
     finish() {
       if (finished) return;
       finished = true;
+      const pending = new Map<CredentialRoute, CredentialUnusableObservation>();
+      for (const at of bindings.keys()) {
+        const speaking = speakingRefusal(standing(at));
+        if (speaking) pending.set(at, speaking.value);
+      }
       for (const [actualRoute, proof] of servedEvidence) {
         const refusal = pending.get(actualRoute);
         // Failed native results can report cumulative usage before their error.

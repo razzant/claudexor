@@ -49,16 +49,19 @@ export function quotaLedgerView(ledger: BudgetLedger, routes: readonly RoutedAda
   };
 }
 
-export function creditPolicyRotation(
+/** The harnesses a stalled repair may move to: outside a credit policy's refusal
+ * and never one whose login the vendor finally refused in this run (`denied`). */
+export function repairRotation(
   quota: ReturnType<typeof quotaLedgerView>,
-  ordinary: readonly string[] | undefined,
+  refusal: { ordinaryHarnesses?: readonly string[] } | undefined,
+  denied: ReadonlySet<string>,
 ) {
-  return ordinary
-    ? {
-        ...quota,
-        cooldownActive: (id: string) => !ordinary.includes(id) || quota.cooldownActive(id),
-      }
-    : quota;
+  const ordinary = refusal?.ordinaryHarnesses;
+  return {
+    ...quota,
+    cooldownActive: (id: string) =>
+      denied.has(id) || ordinary?.includes(id) === false || quota.cooldownActive(id),
+  };
 }
 
 export function laneCostEvidence(route: RoutedAdapter, authRoute: RouteAuthEvidence | undefined) {

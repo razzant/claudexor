@@ -30,6 +30,29 @@ const { requestRefusal: _refusal, ...argumentWithoutRefusal } = argumentFailure;
 const unversionedArgument = { ...argumentWithoutRefusal, code: null };
 const unversionedJournal = { ...journalFailure, code: null };
 
+it("only a reader that opted in is told that a turn ran without earlier messages", () => {
+  const laneSwitchedFrom = { harness: "claude", profileId: "work" };
+  const released = { kind: "fresh", packetTurns: 0, summarized: false, laneSwitchedFrom };
+  // This helper reads each row's disclosure; stub the rest of the bounded-page shape.
+  const page = {
+    header: { headRun: null },
+    turns: [{ continuity: { ...released, degraded: true } }, { continuity: released }, {}],
+  } as unknown as ThreadHistoryPage;
+  const recorded = structuredClone(page);
+  const read = (options: Partial<Parameters<typeof threadHistoryForReader>[1]>) =>
+    threadHistoryForReader(page, { routeReceipt: false, ...options }).turns;
+  expect(read({ readsDegraded: true })).toEqual(recorded.turns);
+  const others = {
+    routeReceipt: true,
+    readsDeadline: true,
+    readsClaudeReplies: true,
+    failureCodes: "2",
+  } as const;
+  for (const options of [{}, { readsDegraded: false }, { readsDeadline: true }, others])
+    expect(read(options)).toEqual([{ continuity: released }, { continuity: released }, {}]);
+  expect(page).toEqual(recorded);
+});
+
 describe("public released failure projection helpers", () => {
   it("maps positional booleans to the unversioned reader and vocabulary 1", () => {
     const run = { failure: argumentFailure };

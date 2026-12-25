@@ -1,3 +1,4 @@
+import { isFinalAccessRefusal } from "@claudexor/core";
 import {
   quotaConstraintAppliesToRequestKind,
   quotaSnapshotAvailability,
@@ -62,15 +63,21 @@ export function hasActiveApplicableRateLimit(
   });
 }
 
-/** Per-try tracker for rate-limit signals observed on one reviewer attempt. */
-export function createReviewerRateLimitTracker() {
+/** What one reviewer try's stream says about running it again: a transient
+ * signal asks for a retry unless the vendor finally refused the login in that
+ * try (#318) or a limit still holds the try's model. */
+export function createReviewerRetryGate() {
   const limits: RateLimitSignal[] = [];
+  let transient = false;
+  let refused = false;
   return {
-    observe(ev: Pick<HarnessEvent, "rate_limit">): void {
+    observe(ev: Pick<HarnessEvent, "rate_limit" | "transient" | "status" | "payload">): void {
       if (ev.rate_limit) limits.push(ev.rate_limit);
+      if (ev.transient) transient = true;
+      if (isFinalAccessRefusal(ev)) refused = true;
     },
-    blocksRetry(model: string | null, now?: Date): boolean {
-      return hasActiveApplicableRateLimit(limits, model, now);
+    allowsRetry(model: string | null, now?: Date): boolean {
+      return transient && !refused && !hasActiveApplicableRateLimit(limits, model, now);
     },
   };
 }

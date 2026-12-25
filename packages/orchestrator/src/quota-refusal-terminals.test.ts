@@ -362,6 +362,7 @@ describe("pinned typed limit terminals carry the quota basis", () => {
       source: "claude_stdout",
       message: expect.stringMatching(/^API Error: 401 /),
     });
+    expect(failure.nextActions).toContainEqual(expect.stringMatching(/^Re-authenticate/));
   });
 
   it("a Plan retry limit ending in Claude's own HTTP 429 stays a typed provider limit", async () => {
@@ -375,6 +376,7 @@ describe("pinned typed limit terminals carry the quota basis", () => {
       nativeEnd(emit, [overload, apiFailure(401)], namedLimit(emit, "weekly", LATER).slice(0, 2)),
     );
     expect(failureOf(o)).toMatchObject(providerLimit("weekly", LATER));
+    expect(failureOf(o).nextActions.join()).not.toContain("Re-authenticate");
   });
 
   it("a pinned Plan limit followed by the vendor's limit prose as a message stays typed", async () => {

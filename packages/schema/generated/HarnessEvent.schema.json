@@ -1771,7 +1771,7 @@
             "kind"
           ],
           "additionalProperties": false,
-          "description": "Typed transient-status detail set by the adapter on status events."
+          "description": "Typed transient-status detail set by the adapter on status or error events."
         },
         "transient": {
           "type": "object",

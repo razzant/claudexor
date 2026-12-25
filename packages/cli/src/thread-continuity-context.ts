@@ -1,5 +1,6 @@
 import type { RunInput, ThreadContinuityContext } from "@claudexor/orchestrator";
 import { reconcileClaudeMove } from "@claudexor/harness-claude";
+import type { ContinuityDisclosure } from "@claudexor/schema";
 
 /** The thread-store reads this projection needs; narrower than the whole store. */
 export interface ThreadContinuitySource {
@@ -10,9 +11,12 @@ export interface ThreadContinuitySource {
     run_id: string | null;
     created_at: string;
   }>;
-  laneCheckpointsForThread(
-    threadId: string,
-  ): ReadonlyArray<{ harness_id: string; profile_id: string | null; turn_id: string }>;
+  laneCheckpointsForThread(threadId: string): ReadonlyArray<{
+    harness_id: string;
+    profile_id: string | null;
+    turn_id: string;
+    updated_at?: string;
+  }>;
 }
 
 type ResumeMap = NonNullable<RunInput["resumeSessions"]>;
@@ -42,6 +46,23 @@ export function threadRunResumeInputs(
   return {
     resumeSessions: threads.resumeMapAuto(threadId),
     threadAccountBindings: threads.accountBindings(threadId),
+  };
+}
+
+/** What the engine disclosed of a turn's lane (INV-137), as the thread store keeps it. */
+export function turnContinuityRecord({
+  kind,
+  packetTurns,
+  summarized,
+  laneSwitchedFrom: from,
+  degraded,
+}: Parameters<NonNullable<RunInput["onContinuityResolved"]>>[1]): ContinuityDisclosure {
+  return {
+    kind,
+    packet_turns: packetTurns,
+    summarized,
+    lane_switched_from: from && { harness_id: from.harness, profile_id: from.profileId },
+    ...(degraded ? { degraded } : {}),
   };
 }
 
@@ -132,10 +153,14 @@ export function threadContinuityContext(input: {
           (!currentCreatedAt || t.created_at < currentCreatedAt),
       )
       .map((t) => ({ id: t.id, prompt: t.prompt, runId: t.run_id })),
-    laneCheckpoints: threads.laneCheckpointsForThread(threadId).map((c) => ({
-      harness: c.harness_id,
-      profileId: c.profile_id ?? null,
-      turnId: c.turn_id,
-    })),
+    // Latest first: a turn that left one account before any work can leave two lanes standing
+    // at it, and the one recorded last answered it.
+    laneCheckpoints: [...threads.laneCheckpointsForThread(threadId)]
+      .sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""))
+      .map((c) => ({
+        harness: c.harness_id,
+        profileId: c.profile_id ?? null,
+        turnId: c.turn_id,
+      })),
   };
 }

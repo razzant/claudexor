@@ -1304,6 +1304,10 @@ export const ControlThreadTurn = z
           .nullable()
           .default(null)
           .describe("The lane this turn switched away from; null for an in-lane continuation."),
+        degraded: z
+          .literal(true)
+          .optional()
+          .describe("Present only when earlier messages could not be passed to the model."),
       })
       .nullable()
       .default(null)

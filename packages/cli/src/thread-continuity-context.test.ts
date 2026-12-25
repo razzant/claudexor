@@ -5,6 +5,7 @@ import { moveClaudeSession } from "../../harness-claude/src/session-move.js";
 import {
   reconcileClaudeThread,
   threadContinuityContext,
+  turnContinuityRecord,
   type ThreadContinuitySource,
 } from "./thread-continuity-context.js";
 
@@ -22,6 +23,7 @@ function source(
     harness_id: string;
     profile_id: string | null;
     turn_id: string;
+    updated_at?: string;
   }> = [],
 ): ThreadContinuitySource {
   return {
@@ -97,6 +99,21 @@ describe("threadContinuityContext", () => {
     ]);
   });
 
+  it("puts the lane recorded last first: of two standing at a turn, that one answered it", () => {
+    const at = (second: number) => `2026-01-01T00:00:0${second}.000Z`;
+    const lane = { harness_id: "claude", turn_id: "t1" };
+    const ctx = threadContinuityContext({
+      threads: source(turns, [
+        { ...lane, profile_id: "left", updated_at: at(1) },
+        { ...lane, profile_id: "answered", updated_at: at(2) },
+      ]),
+      threadId: "th-1",
+      turnId: "t3",
+      profileId: null,
+    });
+    expect(ctx?.laneCheckpoints.map(({ profileId }) => profileId)).toEqual(["answered", "left"]);
+  });
+
   it("has no continuity for an unbound one-shot run", () => {
     const threads = source(turns);
     expect(
@@ -116,6 +133,30 @@ describe("threadContinuityContext", () => {
     });
     expect(ctx).toMatchObject({ turnId: null, recordedRunDir });
     expect(ctx?.priorTurns.map((t) => t.id)).toEqual(["t1", "t3", "t4"]);
+  });
+});
+
+it("records what a turn disclosed, with `degraded` only where the delivery failed", () => {
+  const packet = { kind: "packet", packetTurns: 2, summarized: true } as const;
+  const from = { harness: "claude", profileId: null };
+  expect(turnContinuityRecord({ ...packet, laneSwitchedFrom: from })).toStrictEqual({
+    kind: "packet",
+    packet_turns: 2,
+    summarized: true,
+    lane_switched_from: { harness_id: "claude", profile_id: null },
+  });
+  const fresh = {
+    kind: "fresh",
+    packetTurns: 0,
+    summarized: false,
+    laneSwitchedFrom: null,
+  } as const;
+  expect(turnContinuityRecord({ ...fresh, degraded: true })).toStrictEqual({
+    kind: "fresh",
+    packet_turns: 0,
+    summarized: false,
+    lane_switched_from: null,
+    degraded: true,
   });
 });
 

@@ -311,4 +311,15 @@ describe("continuityLabel (INV-137 disclosure line)", () => {
     expect(continuityLabel({ kind: "native_resume", packetTurns: 3 })).toBeNull();
     expect(continuityLabel({ kind: "fresh" })).toBeNull();
   });
+
+  it("says that earlier messages did not reach the model, whatever else the lane was given", () => {
+    const line = "earlier messages could not be passed to the model";
+    expect(continuityLabel({ kind: "fresh", degraded: true })).toBe(line);
+    const laneSwitchedFrom = { harness: "claude", profileId: "work" };
+    for (const kind of ["fresh", "packet", "native_resume"] as const)
+      expect(continuityLabel({ kind, laneSwitchedFrom, degraded: true })).toBe(
+        `${line} · switched from claude`,
+      );
+    expect(continuityLabel({ kind: "fresh", degraded: false })).toBeNull();
+  });
 });

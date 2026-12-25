@@ -450,6 +450,21 @@ it("hands a turn its session's creation folder across reopen, never an earlier s
   expect(resumes()).toEqual([second, second]);
 });
 
+// SQL only: the frozen reference predates a delivery that failed.
+it("keeps on a turn, across reopen, that earlier messages were not passed to its model", async () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const fresh = {
+    kind: "fresh",
+    packet_turns: 0,
+    summarized: false,
+    lane_switched_from: null,
+  } as const;
+  const stamps = [fresh, { ...fresh, degraded: true as const }];
+  for (const stamp of stamps) sql.setTurnContinuity(sql.createTurn(t.id, "message").id, stamp);
+  await reopen();
+  expect(sql.turnsFor(t.id).map(({ continuity }) => continuity)).toEqual(stamps);
+});
+
 it("atomically transfers a Claude native binding with its checkpoint and only stales the matching source", () => {
   const t = sql.createThread({ repoRoot: "/tmp/proj" });
   const turn = sql.createTurn(t.id, "verified moved session");
@@ -461,4 +476,59 @@ it("atomically transfers a Claude native binding with its checkpoint and only st
   expect(sql.resumeMap(t.id, "b").claude).toEqual({ sessionId: "moved", profileId: "b" });
   expect(sql.resumeMap(t.id, "c").claude?.sessionId).toBe("untouched");
   expect(sql.laneCheckpoint(t.id, "claude", "b")).toBe(turn.id);
+});
+
+// SQL only: in the frozen reference no session moves.
+it("records a moved session, in one write, where it stands and not where its new lane stood", () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const seen = sql.createTurn(t.id, "seen").id;
+  const later = sql.createTurn(t.id, "later").id;
+  const lane = (profileId: string) => [
+    sql.laneCheckpoint(t.id, "claude", profileId),
+    sql.resumeMap(t.id, profileId).claude?.sessionId,
+  ];
+  // a's session has seen the first turn; nothing says what c's has. b and d stand at the second.
+  sql.recordSession(t.id, "claude", "from-a", null, "a", undefined, seen);
+  sql.recordSession(t.id, "claude", "from-c", null, "c");
+  sql.recordSession(t.id, "claude", "b-own", null, "b", undefined, later);
+  sql.recordSession(t.id, "claude", "d-own", null, "d", undefined, later);
+  const revision = sql.revision(t.id);
+  sql.recordSession(t.id, "claude", "from-a", null, "b", "a", seen);
+  expect(sql.revision(t.id)).toBe(revision + 1);
+  // d's next session is told the whole thread: c's would miss what only d's own has seen.
+  sql.recordSession(t.id, "claude", "from-c", null, "d", "c", null);
+  expect(sql.revision(t.id)).toBe(revision + 2);
+  expect(["a", "b", "c", "d"].map(lane)).toEqual([
+    [seen, undefined],
+    [seen, "from-a"],
+    [null, undefined],
+    [later, undefined],
+  ]);
+});
+
+// SQL only: in the frozen reference a turn never leaves a lane.
+it("puts a lane that a turn left before any work back to what it had seen", () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const seen = sql.createTurn(t.id, "seen").id;
+  const leaving = sql.createTurn(t.id, "leaving").id;
+  const leave = (profileId: string, seenTurnId: string | null) =>
+    sql.leaveLane(t.id, { harnessId: "claude", profileId, turnId: leaving, seenTurnId });
+  const lane = (profileId: string) => [
+    sql.laneCheckpoint(t.id, "claude", profileId),
+    sql.resumeMap(t.id, profileId).claude?.sessionId,
+  ];
+  // This turn resumed a's session, opened b's and never started on c.
+  sql.recordSession(t.id, "claude", "resumed", null, "a", undefined, leaving);
+  sql.recordSession(t.id, "claude", "opened", null, "b", undefined, leaving);
+  sql.recordSession(t.id, "claude", "elsewhere", null, "c", undefined, seen);
+  const revision = sql.revision(t.id);
+  leave("c", null);
+  expect(sql.revision(t.id)).toBe(revision);
+  leave("a", seen);
+  leave("b", null);
+  expect(["a", "b", "c"].map(lane)).toEqual([
+    [seen, "resumed"],
+    [leaving, undefined],
+    [seen, "elsewhere"],
+  ]);
 });

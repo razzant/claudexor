@@ -884,7 +884,7 @@
                           "packet",
                           "fresh"
                         ],
-                        "description": "How a turn's lane was continued: native_resume (the lane's own vendor session already held the delta), packet (a continuation packet hydrated a lane switch/gap), or fresh (nothing to carry — the thread's first turn on any lane)."
+                        "description": "How a turn's lane was continued: native_resume (the lane's own vendor session already held the delta), packet (a continuation packet hydrated a lane switch/gap), or fresh (nothing was carried: the thread's first turn on any lane, or a delivery that failed, marked `degraded`)."
                       },
                       "packetTurns": {
                         "type": "integer",
@@ -926,6 +926,11 @@
                         ],
                         "default": null,
                         "description": "The lane this turn switched away from; null for an in-lane continuation."
+                      },
+                      "degraded": {
+                        "type": "boolean",
+                        "const": true,
+                        "description": "Present only when earlier messages could not be passed to the model."
                       }
                     },
                     "required": [

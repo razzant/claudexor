@@ -11,7 +11,6 @@ import type {
   RawContextReceipt,
   RequestRequirementResolution,
   ToolKind,
-  VendorFailureEvidence,
   WorkState,
 } from "@claudexor/schema";
 import {
@@ -29,7 +28,7 @@ import { observePromptCacheTtl, type PromptCacheTelemetry } from "./prompt-cache
 import { observeCommandReport, recoverable, type CommandTelemetry } from "./command-telemetry.js";
 import * as routes from "./routeControls.js";
 import * as evidence from "./webEvidence.js";
-import { observeFailureTelemetry, type TransientFailureObservation } from "./transientClassify.js";
+import { observeFailureTelemetry, type FailureTelemetryState } from "./transientClassify.js";
 
 export { type TransientFailureObservation, classifyAdapterThrow } from "./transientClassify.js";
 
@@ -86,12 +85,12 @@ export interface AttemptTelemetry
     PromptCacheTelemetry,
     ObservedModelTelemetry,
     CommandTelemetry,
+    FailureTelemetryState,
     routes.RouteControlsTelemetry {
   requestRefusal?: HarnessRequestRefusal;
   creditAdmissions?: import("@claudexor/schema").CreditAdmissionRecord[];
   creditContinuationStopped?: true;
   lastCreditSessionId?: string;
-  billingRefused?: true; // A vendor billing refusal ends this operation, not just this try.
   effortResolution?: EffortResolution;
   /** Last raw request-size receipt before dispatch (#147). */
   rawContext?: RawContextReceipt;
@@ -113,16 +112,7 @@ export interface AttemptTelemetry
   profileId: string | null;
   /** Sent model hint, distinct from observedModel. */
   requestedModel: string | null;
-  /** Adapter-declared transients, classified into the GH #31 taxonomy the retry policy gates on. */
-  transientFailures: TransientFailureObservation[];
   transientRetries: number; // same-profile transient retries that actually RAN (observed)
-  /** #414: typed vendor failure from the current try; reset per try. */
-  vendorFailure: VendorFailureEvidence | null;
-  /** TYPED vendor rate-limit signals seen this attempt (W5.4): the rotation predicate's input. */
-  rateLimits: { retryDelayMs: number | null; resetsAt: string | null }[];
-  /** This try observed a quota refusal that names a reset or none (not a bare
-   * backoff); reset per try, so a later try's exit never borrows it. */
-  tryQuotaRefusal?: boolean;
   /** A2: agent-progress / file-change markers for the structural rotation predicate. */
   outputMarkers: marks.AttemptOutputMarkers;
   /** Delegation-belt runtime readiness (QA-024); requested=false on non-delegate attempts. */

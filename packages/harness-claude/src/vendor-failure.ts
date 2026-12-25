@@ -13,6 +13,10 @@ export const CLAUDE_SUBSCRIPTION_DENIED_CODE = "oauth_not_allowed_for_organizati
 export const CLAUDE_VERIFICATION_REQUIRED_CODE = "verification_required";
 /** The API's own code for a model this Claude Code version may not request. */
 export const CLAUDE_VERSION_TOO_OLD_CODE = "claude_code_version_too_old" as const;
+/** What a failed result's HTTP 401 says when it names no more exact cause: the
+ * API refused this login. The category is the fact (the schema has one status
+ * kind), and no other HTTP status implies one. */
+const LOGIN_REFUSED = { kind: "api_retry", error_category: "authentication_failed" } as const;
 
 /** Native stdout result evidence, not a search through model prose. Older
  * CLIs retain the API sentence but omit api_error_code; that remains unknown
@@ -82,13 +86,15 @@ export function withClaudeApiFailureParser(
     // account-wide denial under its own code; only this terminal result
     // carries it, never a retry frame the CLI recovered from. The code alone
     // decides; the words stay the diagnostic and are never read for a cause.
+    const proseDenied = (parsed ?? []).some((event) => isClaudeEntitlementDenial(event));
     const denial =
       code === CLAUDE_VERIFICATION_REQUIRED_CODE
         ? [claudeEntitlementDenial(message ?? code, sessionId, nowIso(), code)]
-        : code === CLAUDE_SUBSCRIPTION_DENIED_CODE &&
-            !(parsed ?? []).some((event) => isClaudeEntitlementDenial(event))
+        : code === CLAUDE_SUBSCRIPTION_DENIED_CODE && !proseDenied
           ? [claudeEntitlementDenial(message ?? code, sessionId, nowIso())]
           : [];
+    const loginRefused =
+      obj.api_error_status === 401 && !refusal && !proseDenied && denial.length === 0;
     return [
       // Replace the result parser's generic subtype error with the native
       // API cause; usage and all non-error evidence keep their order. The
@@ -103,6 +109,7 @@ export function withClaudeApiFailureParser(
         session_id: sessionId,
         ts: nowIso(),
         error: message || `Claude API request failed (HTTP ${obj.api_error_status})`,
+        ...(loginRefused ? { status: LOGIN_REFUSED } : {}),
         ...(refusal ? { request_refusal: refusal } : {}),
         payload: {
           api_error_status: obj.api_error_status,

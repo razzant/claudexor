@@ -10,6 +10,7 @@ import { defaultClaudexorTools, serveClaudexorMcp, type RunnerFn } from "@claude
 import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
   ThreadHistoryPage,
   ThreadPromptPart,
@@ -430,6 +431,45 @@ it("preserves exact deadlines and supplied reply previews independently of route
       header === CLAUDE_TURN_REPLIES_HEADER ? replies : undefined,
     );
   }
+});
+
+it("CLI and MCP history show that a turn ran without earlier messages; a read without that header keeps the released shape", async () => {
+  const validate = releasedPageReader();
+  const laneSwitchedFrom = { harness: "claude", profileId: "work" };
+  const released = { kind: "fresh", packetTurns: 0, summarized: false, laneSwitchedFrom };
+  const continuity = { ...released, degraded: true };
+  const recorded = page();
+  const untold = ThreadHistoryPage.parse({
+    ...recorded,
+    turns: recorded.turns.map((turn) => ({ ...turn, continuity })),
+  });
+  const f = stubDaemon(true, () => untold);
+  const args = { threadId, limit: 2 };
+  const command = await cli("history", threadId, "--limit=2");
+  expect(command.code).toBe(0);
+  const packaged = mcpPage(await mcp(mcpSurfaceRunner(), args));
+  const injected = mcpPage(await mcp(async () => untold, args));
+  for (const shown of [command.data as ThreadHistoryPage, packaged, injected])
+    expect(shown.turns.map((turn) => turn.continuity)).toEqual([continuity, continuity]);
+  expect(validate(command.data)).toBe(false); // the released page forbids the new key
+  // The CLI and packaged MCP each ask with the header; the rest is what a released CLI sends.
+  const requests = f.fetch.mock.calls.map(([, init]) => new Headers(init.headers));
+  expect(requests.map((sent) => sent.get(CONTROL_CONTINUITY_DEGRADED_HEADER))).toEqual(["1", "1"]);
+  const earlierCli = requests[0]!;
+  earlierCli.delete(CONTROL_CONTINUITY_DEGRADED_HEADER);
+  expect(earlierCli.get(CONTROL_CAPABILITIES_HEADER)).toBe("1");
+  const read = async (headers: Record<string, string>) => {
+    const url = `http://127.0.0.1:65432/v2/threads/${threadId}/history?limit=2`;
+    const body = await (await f.fetch(url, { headers })).json();
+    expect(ThreadHistoryPage.parse(body).turns.map((turn) => turn.continuity)).toEqual([
+      released,
+      released,
+    ]);
+    return body;
+  };
+  await read(Object.fromEntries(earlierCli));
+  for (const body of [await read({}), await read({ [CONTROL_CAPABILITIES_HEADER]: "1" })])
+    expect(validate(body), JSON.stringify(validate.errors)).toBe(true);
 });
 
 it("old daemon observations cannot verify a final try at either history reader", async () => {

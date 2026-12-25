@@ -859,6 +859,46 @@ describe("continueFrom successor: first try", () => {
       [1, "native", "transport"],
     ]);
   });
+
+  it("a first try refused before any work hands its brief to the next account, whose session is partial too", async () => {
+    const f = fixture(["a", "b", "c"], function* ({ profile, resume, emit }) {
+      const sid = `sid-${profile}`;
+      yield emit({ type: "started", observed_model: "m1", payload: { native_session_id: sid } });
+      if (profile !== "c") {
+        yield* limit(emit);
+      } else if (resume === null) {
+        yield emit({ type: "tool_call", tool: { name: "Read", kind: "file", target: "a.ts" } });
+        yield* crash(emit);
+      } else {
+        yield emit({ type: "message", text: "Finished the saved work.", final: true });
+        yield emit({ type: "completed" });
+      }
+    });
+    for (const profile of ["a", "c"]) seedSession(f.stores[profile]!, `sid-${profile}`);
+    f.adapter.continuity!.move = async () => ({ ok: false, reason: "scripted move rejection" });
+    const { succ } = await chain(f, {
+      predecessor: { mode: "ask", credentialProfileId: "a" },
+      successor: { mode: "ask" },
+      between: () => {
+        const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+        const config = JSON.parse(readFileSync(file, "utf8"));
+        config.credential_profiles[0].enabled = false;
+        writeFileSync(file, JSON.stringify(config));
+      },
+    });
+    expect(succ.result.lifecycle, succ.result.summary).toBe("succeeded");
+    const tries = f.spawns.filter((s) => s.phase === "successor");
+    expect(tries.map((s) => [s.profile, s.resume])).toEqual([
+      ["b", null],
+      ["c", null],
+      ["c", "sid-c"],
+    ]);
+    expect(tries[1]!.prompt).toBe(tries[0]!.prompt);
+    expect(succ.receipts.map((r) => [r["tryIndex"], r["carrier"], r["memory"]])).toEqual([
+      [0, "fresh", "partial"],
+      [2, "native", "partial"],
+    ]);
+  });
 });
 
 describe("continueFrom successor: kept isolated envelope", () => {

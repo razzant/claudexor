@@ -592,7 +592,7 @@ describe("bound-row A7 unusable ledger (thread stickiness)", () => {
     ).toMatchObject({
       from_profile_id: "a",
       to_profile_id: "b",
-      reason: "this request already found the bound account unable to serve its model",
+      reason: "this request already found the bound account unable to serve it",
     });
   });
 

@@ -56,6 +56,41 @@ export function findLaneCheckpoint(
   return checkpoints.find((c) => c.id === id)?.turn_id ?? null;
 }
 
+/** A lane that has not seen one of its thread's turns: the turn left it before any work, for
+ * another account, or ran there without the thread's record. */
+export interface LaneLeft {
+  harnessId: string;
+  profileId: string | null;
+  /** That turn. */
+  turnId: string | null;
+  /** The last turn that the session it resumed had seen; null when it opened a new one. */
+  seenTurnId: string | null;
+}
+
+/**
+ * The lane has not seen that turn (INV-137), whatever the start of a session recorded there:
+ * its checkpoint goes back to the turn it had seen, so a return to it is told everything since.
+ * A session opened by that turn never held the thread for certain. It goes stale, and the lane's
+ * next session is told the whole thread. A lane standing at any other turn did not start this one.
+ */
+export function leaveLaneMutation(
+  sessions: readonly Session[],
+  checkpoints: readonly LaneCheckpoint[],
+  { harnessId, profileId, turnId, seenTurnId }: LaneLeft,
+): { sessions: Session[]; checkpoints: LaneCheckpoint[] } {
+  const ofLane = (row: Session | LaneCheckpoint): boolean =>
+    row.harness_id === harnessId && (row.profile_id ?? null) === profileId;
+  const checkpoint = checkpoints.find(ofLane);
+  if (!checkpoint || checkpoint.turn_id !== turnId) return { sessions: [], checkpoints: [] };
+  if (!seenTurnId) {
+    const opened = sessions.filter((row) => ofLane(row) && row.state === "live");
+    return { sessions: opened.map(staleSession), checkpoints: [] };
+  }
+  const { thread_id: threadId } = checkpoint;
+  const seen = makeLaneCheckpoint(threadId, harnessId, profileId, seenTurnId);
+  return { sessions: [], checkpoints: [seen] };
+}
+
 /** Stamp a turn's continuity disclosure (validated), returning the next turn. */
 export function stampContinuity(turn: ThreadTurn, disclosure: ContinuityDisclosure): ThreadTurn {
   return ThreadTurnSchema.parse({
