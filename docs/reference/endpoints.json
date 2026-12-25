@@ -723,7 +723,7 @@
             "image"
           ],
           "schema_ref": null,
-          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations."
+          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture, typed refusals and model limits. Absent from this descriptor means the engine has no image operations."
         },
         {
           "name": "captureEffortEvidence",
@@ -772,6 +772,18 @@
           ],
           "schema_ref": null,
           "description": "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence."
+        },
+        {
+          "name": "includeModelLimits",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "For text operations, keep modelLimits (the context window and output limit the source stated for the answering model) in the result. Omitted or false publishes the earlier strict result shape without that key. Bound to idempotency."
         },
         {
           "name": "x-claudexor-account-credits",
@@ -902,7 +914,7 @@
             "image"
           ],
           "schema_ref": null,
-          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations."
+          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture, typed refusals and model limits. Absent from this descriptor means the engine has no image operations."
         },
         {
           "name": "captureEffortEvidence",
@@ -951,6 +963,18 @@
           ],
           "schema_ref": null,
           "description": "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence."
+        },
+        {
+          "name": "includeModelLimits",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "For text operations, keep modelLimits (the context window and output limit the source stated for the answering model) in the result. Omitted or false publishes the earlier strict result shape without that key. Bound to idempotency."
         },
         {
           "name": "x-claudexor-account-credits",
@@ -1049,6 +1073,18 @@
           "enum": null,
           "schema_ref": "CreditApproval#/properties/client",
           "description": "With requestedModel, select using this client's credit consent after ordinary subscriptions. Admits a catalog read, never a generation; cannot combine with account view."
+        },
+        {
+          "name": "includeModelLimits",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "In either view, include the limits this account's last result stated for a listed model, each marked with limitsObservation. Omitted or false reports those numbers as null and omits the mark, whatever includeAdmission says."
         }
       ],
       "response_schema": "ControlModelCatalogQueryResponse",

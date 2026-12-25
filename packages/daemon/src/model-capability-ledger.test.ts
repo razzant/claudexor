@@ -15,6 +15,43 @@ const problem = ControlProblem.parse({
   retryable: false,
   context: { retryOnOtherAccount: true, providerReason: "model unavailable" },
 });
+it("keeps a selected catalog current when only an observed limit is added (never when its own changes)", () => {
+  const credentials = new CredentialGeneration(() => false);
+  const ledger = new ModelCapabilityLedger(credentials);
+  const row = {
+    id: "m",
+    label: null,
+    isDefault: true,
+    contextWindow: null,
+    maxContextWindow: null,
+    maxOutputTokens: null,
+    inputModalities: [],
+    reasoningEfforts: [],
+    defaultReasoningEffort: null,
+    supportedOptions: [],
+  };
+  const observe = (change: Record<string, unknown>) => {
+    const catalog = ControlModelCatalogResponse.parse({
+      source: "claude",
+      credentialProfileId: "a",
+      accountFingerprint: null,
+      observedAt: "2026-12-24T00:00:00.000Z",
+      provenance: "claude_cli_initialize",
+      models: [{ ...row, ...change }],
+    });
+    ledger.observeCatalog("claude", catalog, credentials.generation("claude", "a"));
+    return ledger.bind("claude", catalog, "m");
+  };
+  const limitsObservation = { model: "m", observedAt: "2026-12-24T00:00:00.000Z" };
+  const selected = observe({});
+  for (const contextWindow of [1_000_000, 200_000]) {
+    observe({ contextWindow, maxOutputTokens: 64_000, limitsObservation });
+    expect(ledger.current(selected)).toBe(true);
+  }
+  observe({ contextWindow: 200_000 });
+  expect(ledger.current(selected)).toBe(false);
+});
+
 function fixture() {
   let now = Date.parse("2026-10-20T00:00:00Z");
   const credentials = new CredentialGeneration(() => false);

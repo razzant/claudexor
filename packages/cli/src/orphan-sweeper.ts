@@ -224,11 +224,12 @@ async function sweepEnvelope(
     return `${held === "kept" ? "kept retained" : "retained interrupted"} envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot} ${purpose}`;
   }
   if (!execRoot) return kept("no execution root");
-  // An in-place envelope may still own a folder in a missing root, which may be a disk
-  // that is away. A private clone or a directory copy left nothing there, and a one-shot
-  // run's root was temporary from the start.
+  // An in-place envelope, a live directory's included, may still own a folder in a missing
+  // root, which may be a disk that is away. A private clone or a directory copy left nothing
+  // there, and a one-shot run's root was temporary from the start.
   const selfContained =
-    recovery?.workspaceKind === "directory" || existsSync(join(base, "private-clone-v1"));
+    (recovery?.workspaceKind === "directory" && recovery.workspaceMode === "isolated") ||
+    existsSync(join(base, "private-clone-v1"));
   if (!selfContained && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot))
     return kept("execution root is not there");
   await new WorkspaceManager(execRoot, { runtimeRoot }).disposeOrphan(taskId, attemptId);

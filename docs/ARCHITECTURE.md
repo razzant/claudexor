@@ -1901,7 +1901,13 @@ disabled/deleted/revoked/exhausted moves to a pool sibling with a typed
 the account (`route.account.pool_selected`). Ready means fresh except the bounded
 Cursor rule and Antigravity's ordinary unbound Auto Ask (#785), including new
 daemon requests that retain their own work. The pool probes each eligible row
-once and ranks with current local evidence afterward. Only a confirmed quiet
+once and ranks with current local evidence afterward. Raw-model selection on a
+harness whose login proofs can never be reused (Claude) ranks first and proves
+rows in that order instead (`account-readiness-order.ts`): the comparator reads
+no login, so the first selectable row admitted is the one a proof of the whole
+pool would choose. If none is, the remaining rows are proved too, so the
+terminal is unchanged. A check without a verdict doubles the next batch. Only a
+confirmed quiet
 timeout permits a dated row. Its last vendor-confirmed sign-in must be less
 than 90 seconds old at handoff on the same profile, owned store and executable.
 That one handoff supplies the requested Ask; continuity can use a cached or
@@ -3862,10 +3868,34 @@ gone (`reclaimClaudeModelScratch`). History is stateless (no `--resume`): one
 user frame holds each canonical record as one JSON line (U+0085, U+2028 and
 U+2029 escaped) and each image as a base64 `image` block right after its own
 part, and with unchanged rules and functions the prompt prefix stays identical
-as history grows. The CLI, not Claudexor, places the prompt-cache breakpoints.
-On stock CLI 2.1.353 against a loopback provider the two system-prompt
-breakpoints matched across launches and the history breakpoint moved beyond the
-common prefix. No real cache hit or subscription usage has been measured, and
+as history grows. On stock CLI 2.1.355, 2.1.357 and 2.1.358 against a loopback
+provider the CLI places three of the provider's four prompt-cache breakpoints:
+two on its system blocks and one at the end of the request, behind an
+environment section it appends after the user frame. None falls on the history,
+so growth alone never makes it reusable. `options.cachePrefixMessages` puts the
+fourth on the last block of the last record the caller will repeat, and the CLI
+forwards it unchanged. Leading system and developer records are joined into the
+one system prompt, so no breakpoint falls between them. There is no room for a second one, and each frame would
+be a turn of its own, so the prefix cannot be split into several. The provider
+refuses a one-hour entry after a five-minute one, while the CLI picks its own
+lifetime by login and drops to five minutes inside a launch when usage credits
+start. A step with a cache option therefore states one lifetime for all of them
+(`CLAUDE_CODE_PROMPT_CACHE_TTL`, read since Claude Code 2.1.242), and
+`modelStepCache` in `harness-claude/src/prompt-cache.ts` is its one owner.
+Native controls the daemon inherited stay in force: `FORCE_PROMPT_CACHING_5M`
+outranks the caller's lifetime, as in the CLI, and a caller that names none
+follows an inherited one. `DISABLE_PROMPT_CACHING` also removes the caller's
+breakpoint, and so does `DISABLE_PROMPT_CACHING_<FAMILY>` when the requested
+name, the model it resolves to or another alias of that model names the family,
+or when the selected catalog does not resolve the alias. Only Claude Code
+2.1.355 or later, the first release seen forwarding a breakpoint, is sent one;
+for an older or unidentified CLI the option counts as absent, and the catalog's
+`supportedOptions` lists only what the installed version is proven to honor. A
+later CLI that places a fourth breakpoint of its own would exceed the provider's
+limit, so the loopback case (`model-cache-loopback.test.ts`) is the one to repeat
+on a new release. The caller-side contract is in
+[INTEGRATIONS](INTEGRATIONS.md#claude-code-model-source). No real cache hit or
+subscription usage has been measured, and
 `cacheKey` is accepted and not applied. The CLI can also declare a reserved
 `DeferredToolPlaceholder` beside `StructuredOutput` without listing it in
 `init`; it counts as a tool violation only if it runs.
@@ -3879,11 +3909,47 @@ internal catalog binding even if all public rows stay the same. The catalog carr
 `provenance: "claude_cli_initialize"` and the capture's start
 as `observedAt`. Only `live` picker rows count; hint-only rows answer a
 retryable `catalog_unavailable` and a logout `auth_required`. Entries state no
-context window, output limit or input modality and list the installed CLI's
-`--effort` ladder, unverified for the account. A row shows that the picker lists
+input modality and list the installed CLI's `--effort` ladder, unverified for
+the account. Neither the picker nor `init` states a context window or output
+limit. The CLI's own context-usage control request is not read: before a
+generation it answered the same default window for `opus`, `opus[1m]` and an
+invented model name (2.1.358, loopback provider), and sent token-count requests
+to do so. The answering model's `modelUsage` row states both, and the adapter
+returns them as `modelLimits` when it is the model's only row and carries a list
+price: a model the CLI does not know gets default numbers. `x` and `x[1m]` are
+one model with two windows, so a row naming another selector than the request
+selected is not used; a bare one is, since 2.1.358 names the selector only where
+the windows differ. `firstInputTokens` in it is the provider's input count, cache
+reads and writes included, for the launch's first main-chain response, while
+`usage` totals every internal correction. The adapter states it
+only when no other turn, retry, resume or compaction is visible, all frames of
+each response agree and the visible responses add up exactly to the launch's
+total. It belongs to that one result and is not retained. The daemon removes
+`modelLimits`
+before it publishes the immutable result bytes unless the operation was created
+with `includeModelLimits=true`, a choice bound to its idempotency identity.
+`harness-claude/src/model-limits.ts` keeps the last ones in memory per login,
+exact model (context selector included), credential generation and launcher. A
+catalog read opens a login's next epoch, so a step that ends after its sign-in or
+program changed returns its own limits and replaces none. The
+next read repeats them with `limitsObservation`, which either catalog view shows
+only for the same query flag; without it those numbers are null, whatever
+`includeAdmission` says. They take no part in the
+catalog signature, so learning a window ends no operation selected before it. A
+row shows that the picker lists
 the model for this login, not entitlement or a successful generation, so
 `inventoryAbsence` is advisory: an explicit model the picker omits is still sent
-unchanged, after accounts that list it. Through dispatch, quota checks include
+unchanged, after accounts that list it. A selector the first ready login lists
+costs three login checks: one to admit it, one inside its single catalog read
+and one just before the launch. For a selector it does not list,
+such as `opus` where the picker names `opus[1m]`, each step admits and reads
+the further logins until one lists exactly that name and serves it. If none
+does, the request goes unchanged to the preferred or first ranked one as
+`unlisted_fallback`. Within that selection a login whose check does not admit it
+(signed out, another sign-in method, no verdict) is asked once per credential
+generation, and later picks read that exact status. No admitting answer is kept,
+and a new selection or a check for another account after a failure asks again.
+Through dispatch, quota checks include
 the model the selected picker resolved, so `default` can meet an Opus window.
 The native rate-limit reader reports measurements and refusals to the same
 credential binding even if no terminal follows. Windows are dated as their lines
@@ -3911,7 +3977,16 @@ object arguments and required properties, derives deterministic call ids and
 refuses `strict: true` on an offered function as `unsupported_parameter`. It
 completes on `tool_use`, `end_turn` or `stop_sequence` and is withheld without
 one of them. A compaction boundary makes the answer incomplete; a subsequent
-typed failure takes precedence over `context_overflow`. `usage` is the
+typed failure takes precedence over `context_overflow`. That code also types a
+conversation refused by size: `terminal_reason: "prompt_too_long"` (the
+provider's HTTP 400), or `"blocking_limit"` (the CLI's own check) together with
+`api_error: "prompt_too_long"`, since the terminal name alone proves no size.
+The CLI's own check comes before the next request, whatever the launch sent
+earlier: an attempt that broke mid-stream is resent without an `api_retry`
+frame, and an announced compaction may have sent a summary request.
+`blocking_limit` is therefore `not_started` only if the one result itself states
+zero for every input and output count and an empty `modelUsage`, and the stream
+shows no response, retry, compaction, unreadable line or cut. `usage` is the
 CLI's top-level count, with input, cache-read and cache-write tokens summed
 into `input_tokens`. It can span several requests and omit auxiliary work
 listed only in `modelUsage`. Cost provenance states the responses,

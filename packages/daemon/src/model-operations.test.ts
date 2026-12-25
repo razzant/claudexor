@@ -641,6 +641,65 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(refused.sends).not.toHaveBeenCalled();
   });
 
+  it("publishes the model's limits only for an operation created with them", async () => {
+    const modelLimits = {
+      model: "test-model",
+      contextWindow: 200_000,
+      maxOutputTokens: 64_000,
+      firstInputTokens: 142,
+    };
+    const f = await fixture(async (_input, context) => {
+      await context.onDispatch(route);
+      return ModelCallResult.parse({ ...result(), modelLimits });
+    });
+    const api = new DaemonControlApiServer({
+      token: "fixture-control",
+      daemon: f.client,
+      services: {
+        createModelOperation: f.operations.create.bind(f.operations),
+        lookupModelOperation: async (...args) => f.operations.lookup(...args),
+        readModelResult: async (id) => f.operations.readResult(id),
+      },
+    });
+    const address = await api.start();
+    cleanup.push(() => api.stop());
+    const send = (path: string, key: string, request?: ModelPayloadRef) =>
+      fetch(`http://${address.host}:${address.port}/v2/model-operations${path}`, {
+        method: request ? "POST" : "GET",
+        headers: {
+          Authorization: "Bearer fixture-control",
+          "X-Claudexor-Protocol-Major": "3",
+          "Content-Type": "application/json",
+          "Idempotency-Key": key,
+        },
+        body: request && JSON.stringify({ request }),
+      });
+    const bytes = async (query: string, key: string) => {
+      const created = await send(query, key, await f.upload());
+      expect(created.status).toBe(202);
+      const { id } = ControlModelOperationDetail.parse(await created.json());
+      expect((await f.terminal(id)).state).toBe("succeeded");
+      return { id, text: await (await send(`/${id}/result`, key)).text() };
+    };
+    // Byte for byte what a client with the earlier strict schema always got.
+    const earlier = JSON.stringify(ModelCallResult.parse(result()));
+    for (const [query, key] of [
+      ["", "plain"],
+      ["?includeModelLimits=false", "declined"],
+      ["?captureRoutingEvidence=true&typedRefusals=true", "other-options"],
+    ] as const)
+      expect([key, (await bytes(query, key)).text]).toEqual([key, earlier]);
+    const asked = await bytes("?includeModelLimits=true", "asked");
+    expect(JSON.parse(asked.text)).toEqual({ ...JSON.parse(earlier), modelLimits });
+    // The choice is part of the operation's identity: a repeat gets the same one.
+    const again = await send("?includeModelLimits=true", "asked", await f.upload());
+    expect(await again.json()).toMatchObject({ id: asked.id });
+    const found = await send("/lookup?includeModelLimits=true", "asked", await f.upload());
+    expect(await found.json()).toMatchObject({ id: asked.id });
+    const other = await send("", "asked", await f.upload());
+    expect(await other.json()).toMatchObject({ code: "idempotency_conflict" });
+  });
+
   it.each([false, true])("retains failure bytes through ACK (%s)", async (typedRefusals) => {
     const tail = "received suffix 🦉".repeat(40_000);
     const wire = Buffer.from(

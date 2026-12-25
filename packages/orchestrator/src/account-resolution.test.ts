@@ -718,3 +718,197 @@ describe("model-substitution observations (model operations only)", () => {
     expect(bound.events).toEqual([]);
   });
 });
+
+describe("login proofs in rank order (raw-model selection, INV-135)", () => {
+  const ids = Array.from({ length: 23 }, (_, i) => `login-${String(i + 1).padStart(2, "0")}`);
+  const rows = ids.map((profile_id) => profileRow({ profile_id }));
+  type Login = "ready" | "signed_out" | "stuck";
+  const window = (id: string, used: number): QuotaSnapshot => ({
+    subject: {
+      harness: "claude",
+      credential_route: "vendor_native",
+      plan_label: null,
+      subject_id: id,
+    },
+    source: "claude_oauth_usage",
+    freshness: "fresh",
+    observed_at: new Date().toISOString(),
+    constraints: [
+      {
+        id: "five_hour",
+        label: "5h",
+        used_ratio: used,
+        window_seconds: 18_000,
+        resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+        cooldown_until: null,
+      },
+    ],
+  });
+  /** One decision; `used` null leaves a row's quota unknown. */
+  async function decide(
+    probeInRankOrder: boolean,
+    logins: (id: string) => Login,
+    used: (id: string) => number | null,
+    overrides: Partial<AccountResolutionContext> = {},
+  ) {
+    const asked: string[] = [];
+    let together = 0;
+    let most = 0;
+    const snapshots = ids.flatMap((id) => {
+      const ratio = used(id);
+      return ratio === null ? [] : [window(id, ratio)];
+    });
+    const context = ctx({
+      registry: rows,
+      snapshots,
+      quota: { snapshots, absences: [] },
+      model: "opus",
+      nativeCredentialsDisabled: true,
+      probeInRankOrder,
+      ...overrides,
+      probe: async ({ profile_id, harness_id }) => {
+        asked.push(profile_id);
+        most = Math.max(most, ++together);
+        await Promise.resolve();
+        together--;
+        const login = logins(profile_id);
+        return {
+          profile_id,
+          harness_id,
+          availability:
+            login === "ready" ? "available" : login === "stuck" ? "unknown" : "unavailable",
+          verification: login === "ready" ? "passed" : login === "stuck" ? "not_run" : "failed",
+          verification_source: "local_store",
+          detail: login,
+          last_verified_at: null,
+        };
+      },
+    });
+    const outcome = await resolveAccountForRun(context).then(
+      (row) => ({ chose: row?.profile_id ?? null }),
+      (error: Error & { code?: string; resetsAt?: string | null }) => ({
+        refused: [error.code, error.message.replace(/\d{4}-[\dT:.-]+Z/g, "<time>")],
+      }),
+    );
+    return { outcome, asked, most, events: context.events.map((event) => event.type) };
+  }
+
+  it("asks one login of 23, not every one, and chooses the same account", async () => {
+    // login-07 has the most headroom left.
+    const used = (id: string) => (id === "login-07" ? 0.1 : 0.5);
+    const every = await decide(false, () => "ready", used);
+    const ordered = await decide(true, () => "ready", used);
+    expect([every.asked.length, ordered.asked.length]).toEqual([23, 1]);
+    expect(ordered.asked).toEqual(["login-07"]);
+    expect(ordered.outcome).toEqual({ chose: "login-07" });
+    expect(ordered.outcome).toEqual(every.outcome);
+    expect(ordered.events).toEqual(every.events);
+  });
+
+  it("passes over a login lost meanwhile, and never asks a spent one while another can serve", async () => {
+    const used = (id: string) => (id === "login-01" ? 1 : id === "login-02" ? 0.1 : 0.5);
+    const ordered = await decide(true, (id) => (id === "login-02" ? "signed_out" : "ready"), used);
+    expect(ordered.outcome).toEqual({ chose: "login-03" });
+    expect(ordered.asked).toEqual(["login-02", "login-03"]);
+  });
+
+  it("asks a bound login first and reuses its answer in the pool", async () => {
+    const lost = (id: string) => (id === "login-05" ? "signed_out" : "ready");
+    const kept = await decide(
+      true,
+      () => "ready",
+      () => null,
+      { boundProfileId: "login-05" },
+    );
+    expect(kept.asked).toEqual(["login-05"]);
+    const moved = await decide(true, lost, () => null, { boundProfileId: "login-05" });
+    expect(moved.outcome).toEqual({ chose: "login-01" });
+    expect(moved.asked).toEqual(["login-05", "login-01"]);
+    expect(moved.events).toContain("route.account.lane_switch");
+  });
+
+  it("asks each login once and gives the whole pool's refusal when none serves", async () => {
+    for (const [logins, used] of [
+      [() => "signed_out", () => null],
+      [() => "ready", () => 1],
+      // A signed-out row's reset never dates the pool.
+      [(id: string) => (id > "login-10" ? "ready" : "signed_out"), () => 1],
+    ] as Array<[(id: string) => Login, (id: string) => number | null]>) {
+      const every = await decide(false, logins, used);
+      const ordered = await decide(true, logins, used);
+      expect(ordered.outcome).toHaveProperty("refused");
+      expect(ordered.outcome).toEqual(every.outcome);
+      expect([...ordered.asked].sort()).toEqual(ids);
+    }
+  });
+
+  it("widens after a check that gives no verdict, so a stuck CLI costs few timeouts", async () => {
+    const stuck = await decide(
+      true,
+      () => "stuck",
+      () => null,
+    );
+    expect([...stuck.asked].sort()).toEqual(ids);
+    // 1 + 2 + 4 + 8 + 8: five waits, not 23.
+    expect(stuck.most).toBe(8);
+    const one = await decide(
+      true,
+      (id) => (id === "login-01" ? "stuck" : "ready"),
+      () => null,
+    );
+    expect(one.outcome).toEqual({ chose: "login-02" });
+    expect(one.asked).toEqual(["login-01", "login-02", "login-03"]);
+  });
+
+  it("chooses what a proof of the whole pool chooses, over many mixed pools", async () => {
+    let seed = 7;
+    const random = () => (seed = (seed * 48_271) % 2_147_483_647) / 2_147_483_647;
+    let fewer = 0;
+    for (let round = 0; round < 60; round++) {
+      const share = random();
+      const logins = new Map<string, Login>(
+        ids.map((id) => [id, random() < share ? "ready" : random() < 0.8 ? "signed_out" : "stuck"]),
+      );
+      const usage = new Map(
+        ids.map((id) => [
+          id,
+          random() < 0.3 ? null : random() < 0.3 ? 1 : Math.round(random() * 8) / 10,
+        ]),
+      );
+      const now = new Date().toISOString();
+      const marked = {
+        policy: {
+          limit_action: "fail" as const,
+          rotation_eligible: random() < 0.3 ? ids.filter(() => random() < 0.5) : [],
+          headroom_threshold: 0.9,
+        },
+        excludedProfileIds: new Set(ids.filter(() => random() < 0.1)),
+        refusals: ids
+          .filter(() => random() < 0.2)
+          .map((profile_id) => ({
+            harness_id: "claude",
+            profile_id,
+            requested_model: "opus",
+            observed_at: now,
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+          })),
+        lastService: {
+          orders: () =>
+            new Map([
+              ["login-09", 3],
+              ["login-04", 2],
+            ]),
+        },
+      };
+      const login = (id: string) => logins.get(id)!;
+      const used = (id: string) => usage.get(id) ?? null;
+      const every = await decide(false, login, used, marked);
+      const ordered = await decide(true, login, used, marked);
+      expect(ordered.outcome).toEqual(every.outcome);
+      expect(new Set(ordered.asked).size).toBe(ordered.asked.length);
+      expect(ordered.asked.length).toBeLessThanOrEqual(every.asked.length);
+      if (ordered.asked.length < every.asked.length) fewer++;
+    }
+    expect(fewer).toBeGreaterThan(30);
+  });
+});

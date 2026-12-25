@@ -97,14 +97,19 @@ function modelOperationEnvelope(
   captureRoutingEvidence?: boolean,
   typedRefusals?: boolean,
   creditApproval?: CreditApproval,
+  includeModelLimits?: boolean,
 ): Parameters<ModelOperationServices["enqueue"]>[0] {
   if (
     requestKind !== undefined &&
-    (captureFailureEvidence || captureEffortEvidence || captureRoutingEvidence || typedRefusals)
+    (captureFailureEvidence ||
+      captureEffortEvidence ||
+      captureRoutingEvidence ||
+      typedRefusals ||
+      includeModelLimits)
   ) {
     throw operationError(
       "unsupported_parameter",
-      "requestKind=image cannot be combined with captureFailureEvidence, captureEffortEvidence, captureRoutingEvidence or typedRefusals",
+      "requestKind=image cannot be combined with captureFailureEvidence, captureEffortEvidence, captureRoutingEvidence, typedRefusals or includeModelLimits",
       400,
     );
   }
@@ -120,6 +125,7 @@ function modelOperationEnvelope(
     ...(captureEffortEvidence === true ? { captureEffortEvidence: true as const } : {}),
     ...(captureRoutingEvidence === true ? { captureRoutingEvidence: true as const } : {}),
     ...(typedRefusals === true ? { typedRefusals: true as const } : {}),
+    ...(includeModelLimits === true ? { includeModelLimits: true as const } : {}),
     ...(requestKind !== undefined ? { requestKind } : {}),
     // Approval lives beside the payload and is part of identity, not provider input.
     ...(creditApproval ? { creditApproval: CreditApproval.parse(creditApproval) } : {}),
