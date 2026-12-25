@@ -1,16 +1,18 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { commandScopeRoots } from "@claudexor/daemon";
 import { RawContextPacket, RawGitPatchEnvelope } from "@claudexor/schema";
 import { sha256 } from "@claudexor/util";
 import {
@@ -50,10 +52,17 @@ function initRepo(): string {
 }
 
 /** The previous daemon process is gone: its owner marker names a dead pid. */
-function ownerDied(base: string): void {
+function ownerDied(base: string, facts: object = {}): void {
+  const path = join(base, "owner.json");
+  const record = JSON.parse(readFileSync(path, "utf8")) as object;
   writeFileSync(
-    join(base, "owner.json"),
-    JSON.stringify({ pid: 999_999_990, started: "Thu Jan  1 00:00:00 1970" }) + "\n",
+    path,
+    JSON.stringify({
+      ...record,
+      pid: 999_999_990,
+      started: "Thu Jan  1 00:00:00 1970",
+      ...facts,
+    }) + "\n",
   );
 }
 
@@ -77,9 +86,7 @@ describe("crash GC honors continuation custody", () => {
     retainForContinuation(env, { runId: "run-task-kept", runDir }, "pool_exhausted");
     ownerDied(envelopeBaseOf(env));
 
-    const knownProjectRoots = () =>
-      commandScopeRoots([{ params: { scope: { kind: "project", root: repo } } }]);
-    const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+    const actions = await sweepOrphanWorkspaces();
 
     expect(actions.some((a) => a.startsWith("kept retained envelope task-kept/a01"))).toBe(true);
     expect(actions.find((a) => a.includes("task-kept/a01"))).toMatch(/ for continueFrom$/);
@@ -103,11 +110,10 @@ describe("crash GC honors continuation custody", () => {
     writeFileSync(join(env.worktree_path, "authored.txt"), "authored\n");
     retainForInspection(env, { runId: "run-task-inspect", runDir });
     rmSync(join(runDir, "attempts/a01/retained-envelope.json"));
-    ownerDied(envelopeBaseOf(env));
+    // An older engine's record names no root: custody is repaired all the same.
+    ownerDied(envelopeBaseOf(env), { execution_root: undefined });
 
-    const knownProjectRoots = () =>
-      commandScopeRoots([{ params: { scope: { kind: "project", root: source } } }]);
-    const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+    const actions = await sweepOrphanWorkspaces();
 
     const line = actions.find((a) => a.includes("task-inspect/a01"));
     expect(line).toMatch(/^kept retained envelope task-inspect\/a01 under .* for inspection$/);
@@ -172,10 +178,7 @@ describe("crash GC honors continuation custody", () => {
     ownerDied(envelopeBaseOf(accepted));
     ownerDied(envelopeBaseOf(incidental));
 
-    const actions = await sweepOrphanWorkspaces({
-      knownProjectRoots: () =>
-        commandScopeRoots([{ params: { scope: { kind: "project", root: repo } } }]),
-    });
+    const actions = await sweepOrphanWorkspaces();
 
     expect(actions.some((a) => a.startsWith("retained interrupted envelope task-raw/a01"))).toBe(
       true,
@@ -210,10 +213,7 @@ describe("crash GC honors continuation custody", () => {
     ownerDied(envelopeBaseOf(edited));
     ownerDied(envelopeBaseOf(untouched));
 
-    const actions = await sweepOrphanWorkspaces({
-      knownProjectRoots: () =>
-        commandScopeRoots([{ params: { scope: { kind: "project", root: repo } } }]),
-    });
+    const actions = await sweepOrphanWorkspaces();
 
     expect(actions.some((a) => a.startsWith("retained interrupted envelope task-crash/a01"))).toBe(
       true,
@@ -226,4 +226,41 @@ describe("crash GC honors continuation custody", () => {
     expect(retainedEnvelopeOfRun(runDir, "run-task-crash")?.envelope.id).toBe(edited.id);
     expect(existsSync(envelopeBaseOf(untouched))).toBe(false);
   });
+
+  it("keeps the edits of an interrupted run while the project's disk is away, and retains them once it is back", async () => {
+    const repo = initRepo();
+    const runDir = temp("run");
+    const env = await editedEnvelope(repo, runDir, "task-away");
+    ownerDied(envelopeBaseOf(env));
+    const away = `${repo}-away`;
+    renameSync(repo, away);
+    try {
+      const actions = await sweepOrphanWorkspaces();
+      expect(actions.join("\n")).toMatch(/kept envelope task-away\/a01 .*: Git cannot compare/);
+      expect(existsSync(env.worktree_path)).toBe(true);
+    } finally {
+      renameSync(away, repo);
+    }
+    const actions = await sweepOrphanWorkspaces();
+    expect(actions.some((a) => a.startsWith("retained interrupted envelope task-away/a01"))).toBe(
+      true,
+    );
+    expect(retainedEnvelopeOfRun(runDir, "run-task-away")?.envelope.id).toBe(env.id);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "keeps an interrupted run's edits while its run folder cannot be looked at",
+    async () => {
+      const repo = initRepo();
+      const runs = temp("runs");
+      const runDir = join(runs, "run-task-shut");
+      mkdirSync(runDir);
+      const env = await editedEnvelope(repo, runDir, "task-shut");
+      ownerDied(envelopeBaseOf(env));
+      chmodSync(runs, 0o000);
+      const actions = await sweepOrphanWorkspaces().finally(() => chmodSync(runs, 0o700));
+      expect(actions.join("\n")).toMatch(/kept envelope task-shut\/a01 .*: EACCES/);
+      expect(readFileSync(join(env.worktree_path, "a.txt"), "utf8")).toBe("edited\n");
+    },
+  );
 });

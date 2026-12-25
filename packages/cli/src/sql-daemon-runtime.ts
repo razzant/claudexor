@@ -28,7 +28,7 @@ import { daemonRunScopeIndex } from "./run-scope-index.js";
 import { afterRetention, type RetentionRunner } from "./retention-lifetime.js";
 import { readLastRetention, recordLastRetention } from "./retention-last-pass.js";
 import { heldPreparationServices } from "./held-preparations.js";
-import { sqlActivityRecords, sqlStartupRoots } from "./sql-daemon-queries.js";
+import { sqlActivityRecords, sqlRecordedRoots } from "./sql-daemon-queries.js";
 import { daemonPreparationQuiet } from "./thread-preparation-scope.js";
 
 type SqlServices = ReturnType<typeof createSqlDaemonServices>;
@@ -217,7 +217,7 @@ export function createSqlDaemonExecutors(
       ...models.routes,
       // The crash sweep's reach, read only on an explicit request (#694 r17).
       ...heldPreparationServices({
-        roots: () => sqlStartupRoots(graph.store),
+        roots: () => sqlRecordedRoots(graph.store),
         jobs: () => sqlActivityRecords(graph.store),
         quiet: daemonPreparationQuiet(daemonRunScopeIndex()),
       }),

@@ -7003,7 +7003,7 @@ While running it snapshots its live harness child process groups to
 when the set of children changed; shutdown waits for that write before its final
 synchronous snapshot); the NEXT startup reaps recorded orphans that survived a
 crash (pid liveness + command-name recycling guard) and sweeps workspace
-debris under daemon-known project roots. The reap is not a stop proof: it sends
+debris in Claudexor's own runtime namespaces. The reap is not a stop proof: it sends
 SIGTERM to each recorded group, deletes the record, and only schedules SIGKILL
 three seconds later without awaiting the group's exit, and a child spawned after
 the last two-second snapshot is not recorded at all. A run the restart
@@ -7249,8 +7249,7 @@ nothing may act on it: its warden is done and no record naming it as Delegate
 parent is held or has a warden that may act. Startup reconciles in two passes:
 the terminal state of every earlier generation's retained record, then the
 removal of what nothing needs. The sweep covers orphaned envelopes (with their
-seeded-credential homes), dead per-attempt `claudexor/<task>/<attempt>`
-branches, leaked `claudexor/verify-*` branches, and stale
+seeded-credential homes) in Claudexor's own runtime namespaces and stale
 `claudexor-ro-*`/`claudexor-verify-*` tmp dirs. Envelopes whose creating
 process is STILL ALIVE survive the sweep: `WorkspaceManager.create()` records
 an owner marker (pid + kernel start time — recycling-proof, plus the envelope id
@@ -7258,12 +7257,13 @@ and in-place/isolated recovery mode) that the sweeper honors, so a workspace
 whose owner is still active is never garbage-collected by a daemon starting
 mid-flight. A dead in-place envelope is reconstructed with that exact identity,
 allowing marker-bound Browser cleanup without treating the live project as an
-isolated worktree. One bounded exception: when start-time proof is
-unavailable on either side (`ps`-less or sandboxed environment, legacy
-marker), a live pid keeps the envelope only while its working dirs are fresh
+isolated worktree. One bounded exception: when the start times do not match
+(a recycled pid, but also a creator whose shell has another language or time zone)
+or one is unavailable (`ps`-less or sandboxed environment, legacy marker), a live
+pid keeps the envelope only while its working dirs are fresh
 (24h window over the newest mtime of the envelope base, owner marker, and
-a bounded recursive walk of tree/home) — a recycled pid must not pin a
-seeded-credential home forever. A second daemon refuses to start while a live daemon
+a bounded recursive walk of tree/home), and not at all when the record predates
+this boot — a recycled pid must not pin a seeded-credential home forever. A second daemon refuses to start while a live daemon
 holds the socket — checked BEFORE crash GC so a racing start can never reap
 the live daemon's children. `claudexor daemon rotate-token` rotates the local
 auth token (refused while the daemon is live; takes effect on next start),
@@ -9993,8 +9993,8 @@ lanes, worktrees and purge are per root, so they share that root's unregistered
 project namespace as thread-owned state: retention keeps it while the thread
 references it. After the purge, runs retire, an envelope stays until its own
 owner ends it, and empty containers go. Two limits remain: a retired run's tombstone
-stays, and with it the namespace directory, and crash GC cannot reach an orphan
-envelope once the recorded root no longer exists. A run's
+stays, and with it the namespace directory, and crash GC keeps an orphaned in-place
+envelope while its recorded root is missing. A run's
 recorded `runDir` is the address every reader uses:
 
 ```text
@@ -11438,18 +11438,27 @@ code touching one of these areas must honor it or change it explicitly here.
   keeps the tolerant legacy degradation to free-text/single-choice questions;
   output with no parseable block is an `unverified` readiness. No shape fails
   the plan run.
-- Startup crash GC sweeps orphaned envelopes only under project roots recorded
-  in the command store and retained root metadata; envelopes created by CLI/MCP/ACP runs
-  in roots the daemon never saw are reclaimed only by their own process. For a
-  caller-owned `execution.workspaceRoot` recorded by a delegated command (global
-  or project partition), it disposes only Claudexor's envelope scratch under that
-  root's runtime namespace; it never deletes the caller's tree or its Git refs. The
-  sweep follows no link below the config root, which may itself be a link: like the
-  lane, worktree and retention owners, it discloses and keeps a project namespace,
-  its `workspaces` or `threads`, a thread worktree, the one-shot store or a task or
-  attempt entry that is a link, before anything reads, recovers or disposes through
-  it, because that link may reach another store. A namespace kept this way keeps its
-  project's attempt branches too, since it hides which of them are owned. Moving this
+- Startup crash GC finds orphaned envelopes in Claudexor's own runtime namespaces
+  (`projects/*/workspaces` and the one-shot store), also where the command history
+  no longer names the project or never did (an in-process run). Admission waits for
+  it, so it does not visit the projects a command history remembers and searches
+  them for no refs: an attempt uses a private clone, which leaves no branch in the
+  user's repository. An envelope is disposed
+  against the execution root its owner record names; for an in-place run that
+  includes the run's own marked artifact folder there. It is kept and disclosed when
+  the record names no root (an engine older than 5.1.0, or a crash before the record
+  was written), or when that root is not there and the envelope is neither a private
+  clone, a directory copy nor a one-shot run's; its custody is repaired either way.
+  Also kept until a later start: one whose custody record cannot be read, and an
+  interrupted run's tree that Git cannot compare, for example while the project's
+  disk is away. None stops the sweep of the others. For a caller-owned
+  `execution.workspaceRoot` of a delegated command it disposes only Claudexor's
+  envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
+  follows no link below the config root, which may itself be a link: like the
+  lane, worktree and retention owners, it discloses and keeps a namespace or its
+  `workspaces`, an envelope of a thread worktree reached through one, the one-shot
+  store or a task or attempt entry that is a link, before anything reads, recovers
+  or disposes through it, because that link may reach another store. Moving this
   tree means moving the whole root with `CLAUDEXOR_CONFIG_DIR`.
 - Web use is optional under `auto`, `cached`, and `live`; no
   did-this-task-NEED-web resolver or mandatory evidence gate is inferred from

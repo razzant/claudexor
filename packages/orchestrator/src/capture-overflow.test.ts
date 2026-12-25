@@ -492,7 +492,7 @@ it.each([
         { payload: { manual_cleanup_required: true, capture_refused: true } },
       ]);
     } else {
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [f.root] });
+      const actions = await sweepOrphanWorkspaces();
       const purpose = options.continuation ? "for continueFrom" : "for inspection";
       for (const env of f.envelopes) {
         const key = `kept retained envelope ${env.task_id}/${env.attempt_id} under `;

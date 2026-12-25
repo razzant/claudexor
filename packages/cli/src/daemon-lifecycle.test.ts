@@ -70,7 +70,6 @@ describe("armDaemonLifecycle", () => {
       await runStartupCrashGc({
         daemonDir: root,
         logPath: join(root, "daemon.log"),
-        knownProjectRoots: () => [],
       });
       expect(existsSync(pidsPath)).toBe(false);
     } finally {
@@ -247,7 +246,6 @@ describe("runStartupCrashGc", () => {
             return true;
           },
         },
-        knownProjectRoots: () => [],
       });
       expect(existsSync(crashed)).toBe(false);
       expect(existsSync(join(own, "system-prompt.txt"))).toBe(true);

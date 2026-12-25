@@ -15,6 +15,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
@@ -257,10 +258,12 @@ export async function releaseRetainedEnvelope(custody: EnvelopeCustody): Promise
  * `live` with a dead owner: the holder run was interrupted mid-attempt; a tree
  * that differs from its base, or has a session capsule, is retained (`host_restart`) when the
  * holder run's directory still exists. Anything else (`null`) is an ordinary
- * orphan the sweeper disposes as before.
+ * orphan the sweeper disposes as before. What cannot be read or compared throws:
+ * the sweeper keeps it and asks again at the next start.
  */
 export async function recoverOrphanCustody(base: string): Promise<"kept" | "retained" | null> {
-  const custody = readEnvelopeCustody(base);
+  // Strict: a record that cannot be read may name the only copy, and `null` disposes.
+  const custody = readEnvelopeCustodyStrict(base);
   if (!custody) return null;
   if (custody.state === "retained") {
     stripRouteScopedAuth(custody.envelope);
@@ -271,18 +274,32 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
     );
     return "kept";
   }
-  if (!existsSync(custody.holder_run_dir)) return null;
-  if (
-    !holderHasSession(custody.holder_run_dir) &&
-    (await envelopeTreeChanged(custody.envelope)) !== true
-  )
-    return null;
+  if (!present(custody.holder_run_dir)) return null;
+  if (!holderHasSession(custody.holder_run_dir)) {
+    const changed = await envelopeTreeChanged(custody.envelope);
+    // A clone borrows its objects from the project: with that disk away Git cannot
+    // answer, and a tree nobody could compare may hold the run's only edits.
+    if (changed === null && present(custody.envelope.worktree_path))
+      throw new Error("Git cannot compare its tree with its base");
+    if (changed !== true) return null;
+  }
   retainForContinuation(
     custody.envelope,
     { runId: custody.holder_run_id, runDir: custody.holder_run_dir },
     "host_restart",
   );
   return "retained";
+}
+
+/** There, or absent for certain; a path that cannot be looked at throws. */
+function present(path: string): boolean {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    if (absentPath(error)) return false;
+    throw error;
+  }
 }
 
 function holderHasSession(runDir: string): boolean {
