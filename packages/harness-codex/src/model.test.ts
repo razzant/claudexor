@@ -1368,6 +1368,7 @@ describe("single-generation Codex adapter", () => {
     { maxOutputTokens: 32 },
     { temperature: 0 },
     { cachePrefixMessages: 1 },
+    { cacheSystemMessages: 1 },
     { promptCacheTtl: "1h" as const },
   ])("refuses explicit unsupported %j before all I/O", async (options) => {
     const fixture = setup();

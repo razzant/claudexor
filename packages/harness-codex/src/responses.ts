@@ -123,10 +123,9 @@ function replay(message: ModelMessage, route: ModelRoute): unknown[] | null {
 }
 
 export function validateCodexModelOptions(options: ModelCallOptions): void {
-  const { maxOutputTokens, temperature, cachePrefixMessages, promptCacheTtl } = options;
-  const refused = { maxOutputTokens, temperature, cachePrefixMessages, promptCacheTtl };
-  for (const [parameter, value] of Object.entries(refused)) {
-    if (value === undefined) continue;
+  const caching = ["cachePrefixMessages", "cacheSystemMessages", "promptCacheTtl"] as const;
+  for (const parameter of ["maxOutputTokens", "temperature", ...caching] as const) {
+    if (options[parameter] === undefined) continue;
     const message = `Codex Responses does not support ${parameter}.`;
     throw new CodexModelError("unsupported_parameter", message, { parameter });
   }

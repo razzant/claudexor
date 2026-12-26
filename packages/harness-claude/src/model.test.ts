@@ -31,6 +31,7 @@ import { createClaudeModelAdapter, reclaimClaudeModelScratch } from "./model.js"
 import { rateLimitReceipts } from "./model-frames.js";
 import { renderClaudeModelPrompt } from "./model-prompt.js";
 import type { ClaudeModelSpawnResult } from "./model-stream.js";
+import { SYSTEM_PROMPT_BOUNDARY } from "./prompt-cache.js";
 
 type Deps = NonNullable<Parameters<typeof createClaudeModelAdapter>[0]>;
 type SpawnRequest = Parameters<NonNullable<Deps["spawn"]>>[0];
@@ -97,6 +98,14 @@ function replaceableLauncher(root: string) {
   return { bin, replace };
 }
 
+/** Takes out what a developer's shell may carry and a step with cache options would
+ * follow, in any case: Windows ignores it. `afterEach` puts it back. */
+const clearCacheControls = () => {
+  for (const name of Object.keys(process.env))
+    if (/PROMPT_CACH|DISABLE_EXPERIMENTAL_BETAS|EXTRA_BODY/i.test(name))
+      vi.stubEnv(name, undefined);
+};
+
 const roots: string[] = [];
 /** Adapters subscribe to program observations; each is closed with its test. */
 const adapters: Array<{ close?(): void }> = [];
@@ -152,6 +161,9 @@ const retry = {
   max_retries: 10,
   error: "unknown",
 };
+/** What the CLI says of a compaction of its own: that it began, and that it gave up. */
+const compacting = { type: "system", subtype: "status", status: "compacting" };
+const compactionFailed = { ...compacting, status: null, compact_result: "failed" };
 const usage = {
   input_tokens: 12,
   output_tokens: 7,
@@ -403,8 +415,7 @@ describe("raw Claude native PDF", () => {
     ["2.1.354", undefined],
     ["2.1.355", { type: "ephemeral", ttl: "5m" }],
   ])("with a cache prefix, CLI %s gets the exact PDF and the mark %j", async (version, mark) => {
-    for (const name of Object.keys(process.env))
-      if (/PROMPT_CACH/.test(name)) vi.stubEnv(name, undefined);
+    clearCacheControls();
     const h = harness(hello, { observeProgram: async () => installed(version) });
     const messages = [user, { role: "user", content: "clock" }];
     const result = await h.adapter.invoke(
@@ -1853,6 +1864,87 @@ describe("createClaudeModelAdapter", () => {
       expect(result.outcome).toBe(outcome);
       expect(result.usage).toMatchObject({ output_tokens: 0, reasoning_tokens: null });
     }
+    // Input a result counts shows that a response began, if not that it generated:
+    // the CLI resends a reply that broke off while thinking with no other trace.
+    // Any one count shows it, though the total is unknown while another is missing.
+    // A summary request of the CLI's own may break off with no count at all.
+    const begun = ["unknown", false, "unknown"] as const;
+    const refused = ["failed", true, "not_started"] as const;
+    const written = (five: number, hour: number) => ({
+      cache_creation: { ephemeral_5m_input_tokens: five, ephemeral_1h_input_tokens: hour },
+    });
+    for (const [usage, total, [outcome, retryable, generation], ...before] of [
+      [{ ...noUsage, input_tokens: 7, cache_read_input_tokens: 40 }, 47, begun],
+      [{ input_tokens: 7, output_tokens: 0 }, null, begun],
+      [{ cache_read_input_tokens: 40, output_tokens: 0 }, null, begun],
+      [{ cache_creation_input_tokens: 3, output_tokens: 0 }, null, begun],
+      [{ output_tokens: 0, ...written(3, 0) }, null, begun],
+      [{ output_tokens: 0, ...written(0, 3) }, null, begun],
+      [{ ...noUsage, ...written(0, 3) }, 0, begun],
+      [{ ...noUsage, ...written(0, 0) }, 0, refused],
+      [noUsage, 0, refused],
+      [{ input_tokens: 0, output_tokens: 0 }, null, refused],
+      [undefined, null, refused],
+      [noUsage, 0, begun, compacting],
+      [noUsage, 0, begun, compactionFailed],
+      [noUsage, 0, begun, compacting, compactionFailed],
+      [noUsage, 0, refused, { ...compacting, status: "requesting" }],
+    ] as const) {
+      const h = harness(() =>
+        ok(
+          frames(
+            init(),
+            ...before,
+            success({ is_error: true, api_error_status: 429, result: "API Error", usage }),
+          ),
+        ),
+      );
+      const result = await h.adapter.invoke(request(), context(h));
+      expect(result.outcome).toBe(outcome);
+      expect(result.usage.input_tokens).toBe(total);
+      expect(result.problem).toMatchObject({
+        code: "rate_limited",
+        retryable,
+        context: { failure: { generation } },
+      });
+    }
+    // The totals by model count here too: a raw step starts a session, so they hold its
+    // own requests alone. Output in them may be a helper's, so it proves no reply of the
+    // caller's model; the row's limits, prices and names are there whatever happened.
+    const counters = {
+      inputTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      cacheCreationEphemeral5mInputTokens: 0,
+      cacheCreationEphemeral1hInputTokens: 0,
+    };
+    const row = { ...counters, ...stated(200_000), costUSD: 0.01, webSearchRequests: 0 };
+    const refusedBeside = async (modelUsage: unknown) => {
+      const h = harness(() =>
+        ok(
+          frames(
+            init(),
+            success({ is_error: true, api_error_status: 429, usage: noUsage, modelUsage }),
+          ),
+        ),
+      );
+      return h.adapter.invoke(request(), context(h));
+    };
+    for (const [modelUsage, [outcome, retryable, generation]] of [
+      ...Object.keys(counters).map(
+        (name) => [{ "claude-haiku-5-5": row, helper: { ...row, [name]: 3 } }, begun] as const,
+      ),
+      [{ "claude-haiku-5-5": row }, refused],
+      [{}, refused],
+    ] as const) {
+      const result = await refusedBeside(modelUsage);
+      expect(result.outcome, JSON.stringify(modelUsage)).toBe(outcome);
+      expect(result.problem).toMatchObject({ retryable, context: { failure: { generation } } });
+      // A sign, never an amount: the usage stays what the result itself counted.
+      expect(result.usage).toMatchObject({ input_tokens: 0, output_tokens: 0 });
+    }
     // The CLI's own error turn is not output: a 503 it gave up on may still
     // have generated upstream, so the outcome is unknown, never started or unsent.
     const synthetic = harness(() =>
@@ -2364,8 +2456,10 @@ describe("createClaudeModelAdapter", () => {
         context: { failure: { generation: "unknown" } },
       });
     }
-    // The provider's refusal keeps the verdict it always had.
+    // The provider's refusal needs no such account, but a summary may precede it too.
     expect(await run(provider({ usage: undefined, modelUsage: undefined }))).toEqual(failed);
+    for (const frame of [compacting, compactionFailed])
+      expect(await run(frame, provider())).toEqual(unknown);
     // A refusing window or HTTP 429 outranks either, and 413 names no window.
     for (const refused of [local, provider])
       expect((await run(refused({ api_error_status: 429 })))[1]).toBe("rate_limited");
@@ -2393,17 +2487,19 @@ describe("createClaudeModelAdapter", () => {
       [413, "request_too_large", "failed"],
       [529, "provider_failed", "unknown"],
     ] as const) {
-      const h = harness(() =>
-        ok(
-          frames(
-            init(),
-            success({ is_error: true, api_error_status: status, result: "x", usage: noUsage }),
-          ),
-        ),
-      );
-      const result = await h.adapter.invoke(request(), context(h));
+      const refused = async (...before: unknown[]) => {
+        const end = { is_error: true, api_error_status: status, result: "x", usage: noUsage };
+        const h = harness(() => ok(frames(init(), ...before, success(end))));
+        return h.adapter.invoke(request(), context(h));
+      };
+      const result = await refused();
       expect(result.problem?.code).toBe(code);
       expect(result.outcome).toBe(outcome);
+      // After a compaction the CLI announced, its own summary request may have generated.
+      expect(await refused(compacting)).toMatchObject({
+        outcome: "unknown",
+        problem: { code, retryable: false, context: { failure: { generation: "unknown" } } },
+      });
       // An unrelated 403 claims no subscription denial.
       expect(result.problem?.context.entitlementDenial).toBeUndefined();
       if (status === 404)
@@ -3205,11 +3301,9 @@ describe("createClaudeModelAdapter", () => {
 
   describe("the cache options at the launch", () => {
     const TTL = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+    const BETAS_OFF = "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS";
     const both = { promptCacheTtl: "1h", cachePrefixMessages: 2 };
-    beforeEach(() => {
-      for (const name of Object.keys(process.env))
-        if (/PROMPT_CACH/.test(name)) vi.stubEnv(name, undefined);
-    });
+    beforeEach(clearCacheControls);
     /** The lifetime variable of the child's environment and the breakpoint sent;
      * with `rows`, after the catalog read that resolves its aliases. */
     const launched = async (
@@ -3256,6 +3350,17 @@ describe("createClaudeModelAdapter", () => {
       expect((await launched(both)).sent).toEqual(["5m", "5m"]);
     });
 
+    it("keeps a named lifetime beside an extra body that brings its own breakpoint", async () => {
+      vi.stubEnv("CLAUDE_CODE_EXTRA_BODY", '{"cache_control":{"type":"ephemeral"}}');
+      for (const ttl of ["5m", "1h"]) {
+        expect((await launched({ ...both, promptCacheTtl: ttl })).sent).toEqual([ttl, undefined]);
+        expect((await launched({ promptCacheTtl: ttl })).sent).toEqual([ttl, undefined]);
+      }
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual([undefined, undefined]);
+      vi.stubEnv("FORCE_PROMPT_CACHING_5M", "1");
+      expect((await launched(both)).sent).toEqual(["5m", undefined]);
+    });
+
     it("places no breakpoint where a native control turns caching off", async () => {
       vi.stubEnv("DISABLE_PROMPT_CACHING_OPUS", "1");
       // The selected read says which model an alias stands for (prompt-cache.test.ts).
@@ -3279,6 +3384,50 @@ describe("createClaudeModelAdapter", () => {
       expect((await launched(both, { version: "2.2.0" })).sent).toEqual(["1h", "1h"]);
     });
 
+    it("splits the system prompt only where the CLI is known to, and caching is on", async () => {
+      const messages = [
+        { role: "system", content: "Rules." },
+        { role: "system", content: "Memory." },
+        { role: "user", content: "hi" },
+      ];
+      const prompt = async (
+        options: Record<string, unknown>,
+        version: string | null = "2.1.358",
+        sent = messages,
+      ) => {
+        const h = harness(hello, { observeProgram: vi.fn(async () => installed(version)) });
+        await h.adapter.invoke(request({ options, messages: sent }), context(h));
+        const { env, systemPrompt } = h.calls.at(-1)!;
+        return { ttl: env[TTL], betasOff: env[BETAS_OFF], systemPrompt };
+      };
+      const asked = { cacheSystemMessages: 1 };
+      const plain = await prompt({});
+      expect(plain.systemPrompt).not.toContain(SYSTEM_PROMPT_BOUNDARY);
+      // Nothing but a split turns the CLI's pre-release features off.
+      expect(plain.betasOff).toBeUndefined();
+      expect((await prompt({ cachePrefixMessages: 1 })).betasOff).toBeUndefined();
+      // Alone it leaves the CLI's own lifetime in place.
+      const split = await prompt(asked);
+      expect(split.ttl).toBeUndefined();
+      // Without it a direct connection marks the first part `scope: "global"`.
+      expect(split.betasOff).toBe("1");
+      expect(split.systemPrompt).not.toBe(plain.systemPrompt);
+      expect(split.systemPrompt.replace(`${SYSTEM_PROMPT_BOUNDARY}\n`, "")).toBe(
+        plain.systemPrompt,
+      );
+      expect(await prompt({ ...asked, promptCacheTtl: "1h" })).toEqual({ ...split, ttl: "1h" });
+      for (const version of ["2.1.274", "2.1.354", "development build", null])
+        expect(await prompt(asked, version)).toEqual(plain);
+      // With no instruction after the cut the option is absent, environment included.
+      for (const sent of [messages.slice(1), messages.slice(2)])
+        expect(await prompt(asked, undefined, sent)).toEqual(await prompt({}, undefined, sent));
+      vi.stubEnv(BETAS_OFF, "0");
+      expect(await prompt(asked)).toEqual(split);
+      vi.stubEnv(BETAS_OFF, undefined);
+      vi.stubEnv("DISABLE_PROMPT_CACHING", "1");
+      expect(await prompt(asked)).toEqual(plain);
+    });
+
     it("lists each option only for a version proven to honor it", async () => {
       const signal = new AbortController().signal;
       const listed = async (...versions: Array<string | null>) => {
@@ -3292,9 +3441,10 @@ describe("createClaudeModelAdapter", () => {
       };
       expect(await listed("2.1.241")).toEqual([]);
       expect(await listed("2.1.354")).toEqual(["promptCacheTtl"]);
-      expect(await listed("2.1.355")).toEqual(["cachePrefixMessages", "promptCacheTtl"]);
+      const all = ["cachePrefixMessages", "cacheSystemMessages", "promptCacheTtl"];
+      expect(await listed("2.1.355")).toEqual(all);
       // A version not remembered yet is asked for once; no answer lists nothing.
-      expect(await listed(null, "2.1.358")).toEqual(["cachePrefixMessages", "promptCacheTtl"]);
+      expect(await listed(null, "2.1.358")).toEqual(all);
       expect(await listed(null, null)).toEqual([]);
     });
   });
@@ -3529,13 +3679,17 @@ describe("createClaudeModelAdapter", () => {
     ).rejects.toMatchObject({ problem: { code: "auth_required" } });
   });
 
-  it("proves the login with the very launcher it spawns, from the launch's directory", async () => {
+  it("checks the version and login of the very launcher it spawns, from its directory", async () => {
     const launch = async (given: string) => {
       const resolveBin = vi.fn(() => given);
-      const h = harness(hello, { resolveBin });
-      await h.adapter.invoke(request(), context(h));
+      const observeProgram = vi.fn(async (..._args: unknown[]) => installed("2.1.358"));
+      const h = harness(hello, { resolveBin, observeProgram });
+      await h.adapter.invoke(request({ options: { cachePrefixMessages: 1 } }), context(h));
       const call = h.calls[0]!;
       expect(resolveBin).toHaveBeenCalledTimes(1);
+      expect(observeProgram.mock.calls).toEqual([
+        [expect.anything(), expect.anything(), call.bin, { cwd: call.cwd }],
+      ]);
       expect(h.probeAuthStatus).toHaveBeenCalledTimes(1);
       expect(h.probeAuthStatus).toHaveBeenCalledWith(
         call.bin,
@@ -3640,15 +3794,23 @@ describe("createClaudeModelAdapter", () => {
     expect(h.calls).toHaveLength(0);
   });
 
-  it.each(["login", "dispatch"] as const)(
+  it.each(["version", "login", "dispatch"] as const)(
     "checks physical launcher identity across %s even with no catalog",
     async (at) => {
       const root = mkdtempSync(join(ownedTmp, "launcher-"));
       roots.push(root);
       const { bin, replace } = replaceableLauncher(root);
-      const h = harness(hello, { resolveBin: () => bin });
+      const observeProgram = vi.fn(async () => installed("2.1.358"));
+      const h = harness(hello, { resolveBin: () => bin, observeProgram });
       const ctx = context(h);
-      if (at === "login") {
+      // The answer is the replaced program's: the new one may not split a prompt.
+      const options = at === "version" ? { cacheSystemMessages: 1 } : {};
+      if (at === "version") {
+        observeProgram.mockImplementationOnce(async () => {
+          replace(1);
+          return installed("2.1.358");
+        });
+      } else if (at === "login") {
         h.probeAuthStatus.mockImplementationOnce(async () => {
           replace(1);
           return { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
@@ -3656,22 +3818,53 @@ describe("createClaudeModelAdapter", () => {
       } else {
         ctx.onDispatch.mockImplementationOnce(async () => replace(1));
       }
-      const result = ModelCallResult.parse(await h.adapter.invoke(request(), ctx));
+      const result = ModelCallResult.parse(await h.adapter.invoke(request({ options }), ctx));
       expect(result).toMatchObject({
         outcome: "failed",
         route: { model: null },
         problem:
-          at === "login"
-            ? { code: "auth_changed" }
-            : { code: "transport_not_delivered", context: { generationStarted: false } },
+          at === "dispatch"
+            ? { code: "transport_not_delivered", context: { generationStarted: false } }
+            : { code: "auth_changed" },
       });
-      expect(ctx.onDispatch).toHaveBeenCalledTimes(at === "login" ? 0 : 1);
-      expect(h.probeAuthStatus).toHaveBeenCalledTimes(1);
+      expect(ctx.onDispatch).toHaveBeenCalledTimes(at === "dispatch" ? 1 : 0);
+      expect(h.probeAuthStatus).toHaveBeenCalledTimes(at === "version" ? 0 : 1);
       expect(h.calls).toHaveLength(0);
       expect((await h.adapter.invoke(request(), context(h))).outcome).toBe("completed");
       expect(h.calls).toHaveLength(1);
     },
   );
+
+  it("voids a step whose program changed during the version check, even with no catalog", async () => {
+    const observeProgram = vi.fn(async () => installed("2.1.358"));
+    const h = harness(hello, { observeProgram });
+    const step = async (harnessChanged: string, during: boolean) => {
+      observeProgram.mockImplementationOnce(async () => {
+        if (during) await Promise.resolve();
+        invalidateProgramObservations(harnessChanged);
+        return installed("2.1.358");
+      });
+      const ctx = context(h);
+      const input = request({ options: { cacheSystemMessages: 1 } });
+      return { ctx, result: ModelCallResult.parse(await h.adapter.invoke(input, ctx)) };
+    };
+    // The observer may first report an update that had already ended: its answer is of
+    // the program there now. Another harness's program is no concern of this step.
+    expect((await step("claude", false)).result.outcome).toBe("completed");
+    expect((await step("codex", true)).result.outcome).toBe("completed");
+    // Changed while it was asked, though the file looks the same: the answer may be of
+    // the program before it. No login proof, no dispatch record, no launch, no second ask.
+    const { ctx, result } = await step("claude", true);
+    expect(result).toMatchObject({
+      outcome: "failed",
+      route: { model: null },
+      problem: { code: "auth_changed", retryable: false },
+    });
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
+    expect(h.probeAuthStatus).toHaveBeenCalledTimes(2);
+    expect(h.calls).toHaveLength(2);
+    expect(observeProgram).toHaveBeenCalledTimes(3);
+  });
 
   it("refuses a catalog read a Claude program change outlived, before the launch's proof", async () => {
     const h = harness(hello);

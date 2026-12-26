@@ -187,6 +187,14 @@ export const ModelCallOptions = z
       .describe(
         "How many leading messages (the system and developer ones included) the caller will send again unchanged in its next step. A hint: a source that can puts one prompt-cache breakpoint where they end, and none where its installed client is not proven to forward one or caching is off. Never changes what the model reads.",
       ),
+    cacheSystemMessages: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "How many of the leading system and developer messages, counted from the first, form the part of the system prompt that changes least. A hint: a source that supports it sends the leading ones after them as a second part, and each part ends in a prompt-cache breakpoint of its own. The source asks for no wider sharing of either part than of its other cache entries. The prompt stays whole when no leading message follows them, where the installed client is not proven to split, or when caching is off; a count above the number of messages is refused in every case. The model reads the same text with blank lines between the parts.",
+      ),
     promptCacheTtl: PromptCacheTtl.optional().describe(
       "Requested lifetime of every prompt-cache entry this step writes; a native override in the daemon's environment that forces another one wins. Omitted with cachePrefixMessages, an inherited native lifetime applies, else 5m; omitted alone, the source's native default stands. In appliedOptions: the one lifetime the usage reported for this step's writes.",
     ),
@@ -195,7 +203,7 @@ export const ModelCallOptions = z
   })
   .strict()
   .describe(
-    "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference. Another explicit option the selected source cannot honor refuses before inference, except cacheKey: Codex submits it as its session and prompt-cache key, while Claude Code accepts it and does not apply it.",
+    "Generation options only, not a caller's context/output reserve; reasoningEffort is an adaptive preference. Another explicit option the selected source cannot honor refuses before inference, with two exceptions. cacheKey: Codex submits it as its session and prompt-cache key, while Claude Code accepts it and does not apply it. cachePrefixMessages, cacheSystemMessages and promptCacheTtl: Codex supports none of them and refuses, while Claude Code takes them as hints. A breakpoint is added and the system prompt split only when its installed version is known to support that; an explicit promptCacheTtl is set in its environment on any version, an unknown one included, with no guarantee that it takes effect.",
   );
 export type ModelCallOptions = z.infer<typeof ModelCallOptions>;
 
