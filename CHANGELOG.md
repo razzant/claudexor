@@ -104,27 +104,29 @@ on GitHub Releases.
   - **Switching accounts in a thread:** when an Agent or Ask message moves to
     another account before the first one has started work on it, the new account
     is now told the earlier conversation, shortened if the thread is long. The
-    turn shows the switch if the new account differs from the one that ran the
-    previous turn. If Claudexor fails to prepare the conversation or to pass it
-    on, the CLI and the app say so.
+    turn shows the switch when Claudexor can identify the previous turn’s
+    account and it differs from the new one. If Claudexor fails to prepare the
+    conversation or to pass it on, the CLI and the app say so.
   - **Refused Claude sign-in:** when Claude Code stops because the sign-in was
     refused (HTTP 401), Agent and Ask no longer retry on that account. If you
     picked the account yourself, the run asks you to sign in again. Otherwise
     the message can move to another account, but only if no work on it has been
     done yet.
 
-  **Known issues in 6.11.0 (2026-12-25).** A separate Ask attempt with
-  `fallback_model` can answer on a different account. On a return to the first
-  account, the model may miss the exchange without warning. A handoff after a
-  limit during work can also omit earlier messages. Repeat the missing context
-  in your next message.
+  **Known issues in 6.11.0 (2026-12-25).** When another account or harness
+  gives the final answer to a message, the one that began it can miss that
+  exchange on return, without warning. This can follow a limit during work,
+  a Plan or Council, a later Agent round, or an Ask retry with `fallback_model`.
+  A handoff after a limit during work can also omit earlier messages. Repeat
+  the missing context in your next message.
 
   The startup behavior in item 10 has exceptions. Moving the data folder can
   cause the next start to delete an interrupted run’s isolated edits. Save the
   edits separately before moving it. On Windows or Linux, a forward clock jump
   can put an embedded run’s copy at risk if it shares the daemon’s data folder.
+
   See the [6.11.0 release notes](https://github.com/razzant/claudexor/releases/tag/v6.11.0)
-  for affected cases and recovery steps.
+  for affected cases and recovery steps for all four issues.
 
 - **v6.10.0** (candidate prepared 2026-12-24) — **Less disk work on the thread
   that answers requests:** the hourly cleanup, upload and result files, and the
