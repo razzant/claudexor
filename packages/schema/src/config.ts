@@ -9,6 +9,7 @@ import {
 import { EffortHint } from "./harness.js";
 import { CredentialProfile } from "./credential-profile.js";
 import { PaidBudget, PaidFallback, QualityTierSet, RoutingGoal } from "./budget.js";
+import { ProfileLimitAction, ProfileOrder } from "./profile-policy.js";
 import { TestCommandGrant, TestCommandInvocation } from "./task.js";
 
 /** Largest persisted finite interaction wait. It stays comfortably below the
@@ -406,17 +407,14 @@ export const GlobalConfig = z
              */
             profile_policy: z
               .object({
-                limit_action: z
-                  .enum(["auto", "fail", "ask", "rotate"])
-                  .default("auto")
-                  .describe(
-                    "On a typed vendor limit: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail the attempt, surface a typed ask, or rotate to the next eligible profile.",
-                  ),
+                limit_action: ProfileLimitAction.default("auto").describe(
+                  "On a typed vendor limit: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail the attempt, surface a typed ask, or rotate to the next eligible profile.",
+                ),
                 rotation_eligible: z
                   .array(z.string())
                   .default([])
                   .describe(
-                    "Priority-ordered profile ids eligible for rotation; empty = every enabled profile of this harness in registry order.",
+                    "Priority-ordered profile ids eligible for rotation; empty = every enabled profile of this harness in registry order. Under order weekly_reset_first the list still says which accounts take part, and its own order only breaks ties in a rotation.",
                   ),
                 headroom_threshold: z
                   .number()
@@ -426,6 +424,9 @@ export const GlobalConfig = z
                   .describe(
                     "Preflight headroom bound: a selected profile whose active window is at/over this ratio triggers the limit action BEFORE spawn.",
                   ),
+                // No default on purpose: the parsed value is written back, and
+                // an engine without this key refuses the whole config.
+                order: ProfileOrder.optional(),
               })
               .strict()
               .default({})

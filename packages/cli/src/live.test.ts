@@ -91,6 +91,22 @@ describe("claudexor follow", () => {
     ).toBeNull();
   });
 
+  it.each([
+    [{ usd: 0.25, amount_kind: "cash" }, "spend +$0.2500"],
+    [{ usd: 5, amount_kind: "valuation" }, "list-price valuation, not spend: +$5.0000"],
+    [{ usd: 5, amount_kind: "unknown" }, "reported cost of unknown meaning: +$5.0000"],
+    // An older engine's row does not say what its amount is.
+    [{ usd: 5 }, "reported cost +$5.0000"],
+    [
+      { usd: 3, cash_usd: 1, valuation_usd: 2, unknown_usd: 0 },
+      "review panel: spend +$1.0000; list-price valuation, not spend: +$2.0000",
+    ],
+    [{ usd: 0, cash_usd: 0, valuation_usd: 0, unknown_usd: 0 }, "reported cost +$0.0000"],
+    [{ kind: "cooldown", detail: "hard cap mid-flight abort" }, null],
+  ])("names a reported amount for what it is: %j", (payload, line) => {
+    expect(formatRunEventLine({ type: "budget.observation", payload })).toBe(line);
+  });
+
   it("renders per-lane browser effectiveness from the engine receipt", () => {
     expect(
       formatRunEventLine({

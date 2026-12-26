@@ -63,6 +63,8 @@ interface Scenario {
   /** The saved quota reserve (`profile_policy.headroom_threshold`; default 1). */
   headroomThreshold?: number;
   rotationEligible?: string[];
+  /** The saved account order (`profile_policy.order`; default: the configured order). */
+  profileOrder?: "weekly_reset_first";
   /** Extra settings of the fake harness entry (e.g. `fallback_model`). */
   harnessSettings?: Record<string, unknown>;
   maxRetries?: number;
@@ -186,6 +188,7 @@ export async function run(scenario: Scenario) {
           profile_policy: {
             limit_action: scenario.limitAction ?? "rotate",
             ...(scenario.rotationEligible ? { rotation_eligible: scenario.rotationEligible } : {}),
+            ...(scenario.profileOrder ? { order: scenario.profileOrder } : {}),
             ...(scenario.headroomThreshold
               ? { headroom_threshold: scenario.headroomThreshold }
               : {}),

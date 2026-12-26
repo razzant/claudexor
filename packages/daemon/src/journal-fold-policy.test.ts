@@ -543,6 +543,33 @@ describe("journal fold policy verdicts", () => {
     ).toEqual({});
   });
 
+  it("keeps one undated-poll mark a row, which leaves with the row's readings (INV-135)", () => {
+    const mark = {
+      version: 1,
+      target: { harness: "claude", profile_id: "work" },
+      scope: "any_request",
+      observed_at: T0,
+    };
+    const verdict = (payload: object) => journalFoldVerdict(view("quota.poll.undated", payload));
+    const group = 'q:windows:["claude","work"]';
+    const slot = 'q:undated-poll:["claude","work"]';
+    expect(verdict(mark)).toEqual({ slot, group });
+    // The latest poll speaks for the row, whether it dates the week for some requests, all or none.
+    for (const scope of ["ordinary_usage", null])
+      expect(verdict({ ...mark, scope })).toEqual({ slot, group });
+    for (const unknown of [
+      { version: 2 },
+      { scope: "images" },
+      { scope: undefined },
+      { observed_at: "soon" },
+    ])
+      expect(verdict({ ...mark, ...unknown })).toEqual({});
+    for (const kept of [{}, { preserve_resources: true }]) {
+      const removed = { harness: "claude", subject_id: "work", ...kept };
+      expect(journalFoldVerdict(view("quota.subject.removed", removed)).retire).toContain(group);
+    }
+  });
+
   it("keeps the latest head ping per thread, keeps setup saves and retires terminal logs", () => {
     expect(journalFoldVerdict(view("thread.head.updated", { thread_id: "th-1" }))).toEqual({
       slot: "t:th-1",

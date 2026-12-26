@@ -1,4 +1,7 @@
-import { ControlAccountRoutingEvidenceResponse } from "@claudexor/schema";
+import {
+  ControlAccountRoutingEvidenceResponse,
+  type ControlHarnessAccountPool,
+} from "@claudexor/schema";
 
 /** The additive routing-evidence read joined beside an Accounts listing. */
 export type RoutingEvidenceRead = {
@@ -91,4 +94,11 @@ export function routingEvidenceLines(
       (service) => `last served · ${model(service.requested_model)} · ${service.observed_at}`,
     ),
   ];
+}
+
+/** How the text of an Accounts listing introduces a pool's `next_up`: the first
+ * account for the configured default model, by the order the engine says it used
+ * (INV-135). The default order and an engine that names none add nothing. */
+export function poolOrderLabel({ order }: Pick<ControlHarnessAccountPool, "order">): string {
+  return `pool order (default model${order && order !== "default" ? `, ${order}` : ""})`;
 }

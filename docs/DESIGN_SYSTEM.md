@@ -320,8 +320,8 @@ disciplines call sites kept getting wrong, so they cannot get them wrong again:
   **single-line** (`AlignedRowText.singleLine` collapses all whitespace/newline
   runs) with `.truncationMode(.tail)`, and the full text is always reachable via
   `.help`. The one exception is a call site that bounds a wrap for a fact a single
-  truncated line would hide (`lineLimit`, today only the Accounts refusal details);
-  it wraps inside its own Grid cell. A detail can therefore never wrap into
+  truncated line would hide (`lineLimit`, today only the Accounts refusal details and
+  account-order line); it wraps inside its own Grid cell. A detail can therefore never wrap into
   fragments that interleave the trailing controls. The identity cell absorbs the row's slack
   (`.frame(maxWidth: .infinity, alignment: .leading)` +
   `.gridColumnAlignment(.leading)`).
@@ -743,7 +743,16 @@ frequency and volume are. The contracts:
     a partial cleanup is a typed retryable error, never a half-deleted row; a
     vendor credential for the OS user may be left unchanged); delete also
     clears matching thread pins,
-    native-session caches, and quota rows. The popover adds accounts inline
+    native-session caches, and quota rows. When the pick was made by an **Account
+    order** (Settings → Harnesses) other than `Default`, the next-up row also names
+    it under its quota line, `Account order: Soonest weekly reset first`, in the
+    picker's words and with no control; a narrow host wraps it to a second line.
+    The order comes with the pick in one Accounts answer, never from Settings, so
+    one refresh updates both, whoever changed it. A Settings read that shows
+    another order than the pick's only withdraws it: badge and line stay away
+    until Refresh. The line appears only with the badge: `Default` and an engine
+    that does not report the order show the row as before. The popover adds
+    accounts inline
     (harness + optional name → `POST /v2/credential-profiles`, then that
     account's native login in ONE action — "Add & log in" and every account-row
     login open the AuthSheet already starting the login, no second click) and
@@ -1713,7 +1722,12 @@ views in the shared design-system files; screens compose them.
   with Retry, never editable `.defaults`; app-local Connections and Appearance
   remain usable. A failure stays field-local with Retry and no hot retry loop. An empty
   per-harness override explicitly clears it. Quick-launch and Retry honor saved
-  engine defaults instead of hardcoded portfolio/cap values.
+  engine defaults instead of hardcoded portfolio/cap values. The harness row's
+  **Account order** picker offers exactly the
+  [orders the engine lists for that harness](ARCHITECTURE.md#account-order-weekly-reset-first)
+  (`Default`, `Soonest weekly reset first`). It is absent when the engine lists none.
+  Accounts offers no second control: it only names a non-default order on its
+  next-up row (§4).
 
   The interaction-wait setting is one explicit choice: **15 minutes by default**
   (or another positive finite number of minutes), or **No automatic expiry**.

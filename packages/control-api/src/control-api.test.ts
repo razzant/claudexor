@@ -886,6 +886,12 @@ describe("DaemonControlApiServer", () => {
           location: "header",
           enum: ["1"],
         }),
+        // INV-135: so is the order an account pool's next_up was picked by.
+        expect.objectContaining({
+          name: "x-claudexor-account-order",
+          location: "header",
+          enum: ["1"],
+        }),
       ]);
       expect(credentialProfiles?.responseSchema).toBe("ControlCredentialProfilesQueryResponse");
       const models = ops.find((o) => o.path === "/v2/harnesses/:id/models");
@@ -9325,6 +9331,7 @@ describe("DaemonControlApiServer", () => {
           budget: Record<string, unknown>;
         };
         expect(body.budget).toMatchObject({
+          cashKnowledge: "unknown",
           spendUsd: null,
           controllableSpendUsd: 0.4,
           remainingUsd: 1.6,

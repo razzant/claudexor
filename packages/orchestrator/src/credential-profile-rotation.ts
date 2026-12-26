@@ -4,6 +4,7 @@ import type {
   CreditAdmission,
   CredentialUnusableObservation,
   HarnessRunSpec,
+  ProfileOrder,
   QuotaSnapshot,
 } from "@claudexor/schema";
 import {
@@ -22,7 +23,7 @@ import {
   type QuotaBlock,
 } from "./credential-cooldown.js";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
-import { noteRefusedBeforeProgress } from "./pre-progress-refusal.js";
+import { noteRefusedBeforeProgress, type PoolSoftEvidence } from "./pre-progress-refusal.js";
 import { pinnedTypedLimit } from "./quota-refusal-scope.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
 import { selectCreditAccount, type CreditAccountReader } from "./account-credit-selection.js";
@@ -41,6 +42,8 @@ export interface ProfilePolicy {
   limit_action: "auto" | "fail" | "ask" | "rotate";
   rotation_eligible: string[];
   headroom_threshold: number;
+  /** Opt-in account order; absent = the default order of each selection path. */
+  order?: ProfileOrder;
 }
 
 /** The typed auth route of the subject a limit decision is about: a pinned
@@ -305,6 +308,7 @@ export function planReactiveRotation(args: {
   lastLimit: { retryDelayMs: number | null; resetsAt: string | null } | null;
   unusable?: readonly CredentialUnusableObservation[];
   model?: string | null;
+  softEvidence?: () => PoolSoftEvidence;
   creditAdmission?: CreditAccountReader;
   allowsCreditRotation?: (credit: CreditAdmission) => boolean;
   onCreditSelected?: (credit: CreditAdmission) => void;
@@ -332,6 +336,7 @@ export function planReactiveRotation(args: {
     args.readyProfileIds,
     args.triedProfiles,
     args.model,
+    args.softEvidence,
   );
   const creditCandidate =
     ordinary || !args.creditAdmission
@@ -435,6 +440,9 @@ export async function rotateSpecOnTypedLimit(args: {
   /** #363: remember THIS row's started-then-refused try for later unpinned
    * runs (ordering evidence only; never consulted by this decision). */
   notePreProgressRefusal?: () => void;
+  /** The marks the pool ranks by, read at the decision and only under the
+   * opt-in `weekly_reset_first`; the default rotation order ignores them. */
+  softEvidence?: () => PoolSoftEvidence;
   creditAdmission?: CreditAccountReader;
   allowsCreditRotation?: (credit: CreditAdmission) => boolean;
   triedProfiles: Set<string>;
@@ -515,6 +523,7 @@ export async function rotateSpecOnTypedLimit(args: {
     lastLimit: args.lastLimit,
     unusable: args.liveUnusable,
     model: args.spec.model_hint,
+    softEvidence: args.softEvidence,
     creditAdmission: evidence.sawTypedLimit ? args.creditAdmission : undefined,
     allowsCreditRotation: args.allowsCreditRotation,
     onCreditSelected: (selected) => {

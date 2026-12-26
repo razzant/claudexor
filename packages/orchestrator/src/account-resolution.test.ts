@@ -912,3 +912,90 @@ describe("login proofs in rank order (raw-model selection, INV-135)", () => {
     expect(fewer).toBeGreaterThan(30);
   });
 });
+
+describe("account order weekly_reset_first in the resolver (INV-135)", () => {
+  const DAY = 86_400_000;
+  const registry = ["a", "b", "c"].map((profile_id) => profileRow({ profile_id }));
+  /** One fresh read: how much of the week is used, and in how many days it ends. */
+  const week = (id: string, used_ratio: number, days: number | null): QuotaSnapshot => ({
+    subject: {
+      harness: "claude",
+      credential_route: "vendor_native",
+      plan_label: null,
+      subject_id: id,
+    },
+    source: "claude_oauth_usage",
+    freshness: "fresh",
+    observed_at: new Date().toISOString(),
+    constraints: [
+      {
+        id: "seven_day",
+        label: "7 day",
+        used_ratio,
+        window_seconds: 604_800,
+        resets_at: days === null ? null : new Date(Date.now() + days * DAY).toISOString(),
+        cooldown_until: null,
+      },
+    ],
+  });
+  const weeks = [week("a", 0.1, 6), week("b", 0.5, 4), week("c", 0.8, 1)];
+  const choose = async (
+    order: { order?: "weekly_reset_first" },
+    snapshots: QuotaSnapshot[] = weeks,
+    over: Partial<AccountResolutionContext> = {},
+  ) => {
+    const asked: string[] = [];
+    const answer = ctx().probe!;
+    const context = ctx({
+      registry,
+      snapshots,
+      quota: { snapshots, absences: [] },
+      policy: { limit_action: "auto", rotation_eligible: [], headroom_threshold: 1, ...order },
+      probeInRankOrder: true,
+      probe: (profile) => {
+        asked.push(profile.profile_id);
+        return answer(profile);
+      },
+      ...over,
+    });
+    const chosen = await resolveAccountForRun(context);
+    return { chosen: chosen?.profile_id, asked, events: context.events };
+  };
+  const weekly = { order: "weekly_reset_first" } as const;
+
+  it("checks and takes the login whose week ends first, and the event names the date", async () => {
+    const byDefault = await choose({});
+    expect(byDefault).toMatchObject({ chosen: "a", asked: ["a"] });
+    expect(byDefault.events[0]!.payload).not.toHaveProperty("weekly_resets_at");
+    const opted = await choose(weekly);
+    expect(opted).toMatchObject({ chosen: "c", asked: ["c"] });
+    expect(opted.events).toEqual([
+      {
+        type: "route.account.pool_selected",
+        payload: {
+          ...byDefault.events[0]!.payload,
+          profile_id: "c",
+          headroom: expect.closeTo(0.2),
+          weekly_resets_at: weeks[2]!.constraints[0]!.resets_at,
+        },
+      },
+    ]);
+    const undated = await choose(weekly, [week("a", 0.1, null)]);
+    expect(undated.events[0]!.payload).toMatchObject({ profile_id: "a", weekly_resets_at: null });
+  });
+
+  it("leaves a pin and a healthy bound account alone, and moves a spent one to the soonest week", async () => {
+    expect(await choose(weekly, weeks, { pinnedProfile: registry[0]! })).toMatchObject({
+      chosen: "a",
+      events: [],
+    });
+    expect(await choose(weekly, weeks, { boundProfileId: "a" })).toMatchObject({
+      chosen: "a",
+      asked: ["a"],
+      events: [],
+    });
+    const spent = [week("a", 1, 6), weeks[1]!, weeks[2]!];
+    expect((await choose({}, spent, { boundProfileId: "a" })).chosen).toBe("b");
+    expect((await choose(weekly, spent, { boundProfileId: "a" })).chosen).toBe("c");
+  });
+});

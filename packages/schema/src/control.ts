@@ -16,6 +16,7 @@ import {
 import { CreditApproval } from "./account-credits.js";
 import {
   ControllableSpendUsd,
+  RunCashUsd,
   PaidBudget,
   PaidFallback,
   QualityTierSet,
@@ -58,6 +59,7 @@ export {
 export { ControlRouteControl, ControlWebEvidence } from "./control-web-evidence.js";
 import { DelegatedChildRunIds, RunDelegationInfo } from "./delegation.js";
 import { HARNESS_INACTIVITY_TIMEOUT_DEFAULT_MS, InteractionTimeoutValue } from "./config.js";
+import { ControlProfileOrder, ControlProfileOrders, ProfileLimitAction } from "./profile-policy.js";
 import { RuntimeConcurrencyState } from "./runtime-concurrency.js";
 import { RunContinuityReceipt, RunResumable } from "./run-continuity.js";
 import { ContinueCarrierPreference, ControlRetainedEnvelope } from "./run-continuation.js";
@@ -648,11 +650,13 @@ export const ControlRunSummary = z
       .describe("Per-run protected-path approvals supplied."),
     n: z.number().int().optional().describe("Race width, when the run was a race."),
     paidBudget: PaidBudget.optional().describe("Explicit incremental-cash budget for the run."),
-    spendUsd: z.number().nullable().optional().describe("Settled cash in USD; null when unknown."),
+    spendUsd: RunCashUsd.optional(),
     spendEstimated: z
       .boolean()
       .optional()
-      .describe("True when settled cash is estimated rather than exact."),
+      .describe(
+        "True when cash, settled or not, is not exact: estimated, or unknown beside a null spendUsd. Read spendUsd and the budget's cashKnowledge to tell which.",
+      ),
     /** Legacy totals retain harness-specific input/cache semantics; null is unknown. */
     inputTokens: z
       .number()
@@ -796,7 +800,7 @@ export type ControlRunSummary = z.infer<typeof ControlRunSummary>;
 export const ControlEvidenceIntegrity = z
   .enum(["complete", "incomplete", "unavailable"])
   .describe(
-    "Integrity of the canonical events.jsonl a projection was derived from: complete (every line parsed), incomplete (malformed or non-object lines were skipped and evidence is partial), or unavailable (the file existed but could not be read). Intentional volume/tail bounding is NOT reported here — it carries its own explicit marker.",
+    "Integrity of the canonical events.jsonl a projection was derived from: complete (every line parsed), incomplete (malformed or non-object lines were skipped and evidence is partial), or unavailable (the file existed but could not be read). Intentional volume/tail bounding carries its own explicit marker instead; a budget snapshot reports it here only when the missing start leaves its cash unknown.",
   );
 export type ControlEvidenceIntegrity = z.infer<typeof ControlEvidenceIntegrity>;
 
@@ -806,14 +810,10 @@ export const ControlBudgetSnapshot = z
       .enum(["exact", "estimated", "unknown"])
       .optional()
       .describe(
-        "Cash certainty from the ledger; explicit unknown keeps spendUsd null independently of valuation.",
+        "Cash certainty from the ledger or a decision whose total is unknown or, before cash settles, from what the reported amounts state they are, unknown if a bounded read missed some; explicit unknown keeps spendUsd null independently of valuation. Absent when none states it.",
       ),
     paidBudget: PaidBudget.default({ kind: "unlimited" }),
-    spendUsd: z
-      .number()
-      .nullable()
-      .default(null)
-      .describe("CASH spend so far in USD; null when unknown."),
+    spendUsd: RunCashUsd.default(null),
     controllableSpendUsd: ControllableSpendUsd,
     /** Subscription VALUATION in USD (QA-023c/QA-017b): what this run's
      * native-subscription work would approximately have cost by token valuation,
@@ -832,14 +832,14 @@ export const ControlBudgetSnapshot = z
       .enum(["exact", "estimated", "unknown"])
       .default("unknown")
       .describe(
-        "Confidence of valuationUsd: 'estimated' when token-derived, 'unknown' when no usage was reported (valuationUsd is then null), 'exact' when natively priced.",
+        "Confidence of valuationUsd: 'estimated' when token-derived or not settled yet, whatever its price source, 'unknown' when no usage was reported or an amount's meaning is unknown (valuationUsd is then null), 'exact' when settled at a native price.",
       ),
     remainingUsd: RemainingCapUsd,
     estimated: z
       .boolean()
       .default(false)
       .describe(
-        "True when settled cash is estimated rather than exact; subscription valuation confidence is reported separately.",
+        "True when cash, settled or not, is not exact: estimated, or unknown beside a null spendUsd. Read cashKnowledge and spendUsd to tell which; subscription valuation confidence is reported separately.",
       ),
     source: z
       .enum(["decision", "events", "settings", "unknown"])
@@ -848,7 +848,7 @@ export const ControlBudgetSnapshot = z
         "Where the snapshot came from: the decision record, live events, settings, or unknown.",
       ),
     evidence: ControlEvidenceIntegrity.default("complete").describe(
-      "Integrity of the canonical events this spend fallback read: 'incomplete' when malformed/non-object event lines were skipped, 'unavailable' when the events file was unreadable, else 'complete'. A non-complete value means the projected spend may disagree with disk truth.",
+      "Integrity of the canonical events this spend fallback read: 'incomplete' when malformed/non-object event lines were skipped or a bounded history read missed the start of an unsettled run, 'unavailable' when the events file was unreadable, else 'complete'. A non-complete value means the projected spend may disagree with disk truth.",
     ),
   })
   .describe("Budget snapshot for a run: cap, spend, and provenance.");
@@ -1172,7 +1172,7 @@ export const ControlTurnRunCard = z
       .describe(
         "D8 terminal outcome axes (checks/review/reason/noChanges) for the turn; null while non-terminal.",
       ),
-    spendUsd: z.number().nullable().optional().describe("Settled cash in USD; null when unknown."),
+    spendUsd: RunCashUsd.optional(),
     outputReadyState: OutputReadyState.default("pending"),
     waitingOnUser: z
       .boolean()
@@ -1505,17 +1505,16 @@ export const ControlSettingsSnapshot = z
             /** Profile-selection policy (INV-135): what happens when the
              * selected account hits its quota. Drives the app's auto-switch
              * control read-back (tri-state since `auto` became the default). */
-            profileLimitAction: z
-              .enum(["auto", "fail", "ask", "rotate"])
-              .default("auto")
-              .describe(
-                "Profile-selection limit action: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail (stop), ask (record), rotate (auto-switch to the next eligible account).",
-              ),
+            profileLimitAction: ProfileLimitAction.default("auto").describe(
+              "Profile-selection limit action: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail (stop), ask (record), rotate (auto-switch to the next eligible account).",
+            ),
+            profileOrder: ControlProfileOrder.optional(),
           })
           .describe("Per-harness settings."),
       )
       .default({})
       .describe("Per-harness settings keyed by harness id."),
+    profileOrders: ControlProfileOrders.optional(),
     notes: z.array(z.string()).default([]).describe("Admission notes of this write (INV-104)."),
   })
   .describe("Effective settings snapshot served by GET /settings.");
@@ -1562,10 +1561,10 @@ export const ControlHarnessSettingsPatch = z
     authPreference: AuthPreference.optional().describe("New auth route preference."),
     /** Auto-switch accounts on quota limits (INV-135): rotate forces rotation
      * on, fail forces it off, auto restores the kind-aware default. */
-    profileLimitAction: z
-      .enum(["auto", "fail", "ask", "rotate"])
-      .optional()
-      .describe("New profile-selection limit action (auto | fail | ask | rotate)."),
+    profileLimitAction: ProfileLimitAction.optional().describe(
+      "New profile-selection limit action (auto | fail | ask | rotate).",
+    ),
+    profileOrder: ControlProfileOrder.optional(),
   })
   .strict()
   .describe(

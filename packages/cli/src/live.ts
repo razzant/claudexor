@@ -1,6 +1,6 @@
 import { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
 export { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
-import { laneOf, truncate } from "./live-format.js";
+import { amountLine, laneOf, truncate } from "./live-format.js";
 import { randomUUID } from "node:crypto";
 import { preparationStopSummary } from "@claudexor/workspace";
 import type { RunOutcomeFacts } from "@claudexor/schema";
@@ -170,7 +170,7 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
     case "output.ready":
       return `output ready: ${String(p["path"] ?? "?")}${p["state"] ? ` (${String(p["state"])})` : ""}`;
     case "budget.observation":
-      return typeof p["usd"] === "number" ? `spend +$${(p["usd"] as number).toFixed(4)}` : null;
+      return amountLine(p);
     case "run.completed":
       return `run completed: ${String(p["lifecycle"] ?? "succeeded")}${stopWarning}`;
     case "run.failed": {
@@ -273,6 +273,7 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
 // SSOT: the negotiated major lives in the schema; the re-export keeps the
 // existing CLI/MCP/ACP import path stable.
 import {
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
@@ -309,6 +310,7 @@ export function controlApiFetch(
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
     headers.set(CONTROL_FAILURE_CODES_HEADER, CONTROL_FAILURE_CODES_VERSION);
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
+    headers.set(CONTROL_ACCOUNT_ORDER_HEADER, "1");
     headers.set(CONTROL_CONTINUITY_DEGRADED_HEADER, "1");
   }
   if (

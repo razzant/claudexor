@@ -130,6 +130,7 @@ enum HarnessSettingsLane: String, CaseIterable, Hashable, Sendable {
     case toolsAllow
     case toolsDeny
     case fallbackModel
+    case profileOrder
 }
 
 struct HarnessSettingsScopeKey: Hashable, Sendable {
@@ -156,6 +157,7 @@ enum HarnessSettingsEdit: Equatable, Sendable {
     case toolsAllow(String)
     case toolsDeny(String)
     case fallbackModel(String)
+    case profileOrder(String)
 
     func validation(harnessID: String) -> SettingsEditValidation {
         let patch: HarnessSettingsPatch
@@ -177,6 +179,8 @@ enum HarnessSettingsEdit: Equatable, Sendable {
             patch = HarnessSettingsPatch(toolsDeny: Self.csv(value))
         case .fallbackModel(let value):
             patch = HarnessSettingsPatch(fallbackModel: .some(Self.trimmedOrNil(value)))
+        case .profileOrder(let value):
+            patch = HarnessSettingsPatch(profileOrder: value)
         }
         return .valid(SettingsUpdateRequest(harnesses: [harnessID: patch]))
     }
@@ -201,6 +205,7 @@ struct HarnessSettingsDraft: Equatable, Sendable {
     var fallbackDraft: String
     var toolsAllowDraft: String
     var toolsDenyDraft: String
+    var profileOrder: String
 
     static let defaults = Self(
         enabled: true,
@@ -209,7 +214,8 @@ struct HarnessSettingsDraft: Equatable, Sendable {
         web: "auto",
         fallbackDraft: "",
         toolsAllowDraft: "",
-        toolsDenyDraft: ""
+        toolsDenyDraft: "",
+        profileOrder: "default"
     )
 
     static func from(_ settings: HarnessSettings?) -> Self {
@@ -221,7 +227,8 @@ struct HarnessSettingsDraft: Equatable, Sendable {
             web: settings.web,
             fallbackDraft: settings.fallbackModel ?? "",
             toolsAllowDraft: settings.toolsAllow.joined(separator: ", "),
-            toolsDenyDraft: settings.toolsDeny.joined(separator: ", ")
+            toolsDenyDraft: settings.toolsDeny.joined(separator: ", "),
+            profileOrder: settings.profileOrder ?? "default"
         )
     }
 
@@ -242,6 +249,8 @@ struct HarnessSettingsDraft: Equatable, Sendable {
                 toolsDenyDraft = incoming.toolsDenyDraft
             case .fallbackModel:
                 fallbackDraft = incoming.fallbackDraft
+            case .profileOrder:
+                profileOrder = incoming.profileOrder
             }
         }
     }
@@ -264,6 +273,8 @@ struct HarnessSettingsDraft: Equatable, Sendable {
             .toolsDeny(toolsDenyDraft)
         case .fallbackModel:
             .fallbackModel(fallbackDraft)
+        case .profileOrder:
+            .profileOrder(profileOrder)
         }
     }
 }

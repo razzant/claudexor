@@ -72,6 +72,25 @@ describe("complete event snapshots through bounded read buffers", () => {
     },
   );
 
+  it.each(["\n", ""])("keeps a first tail line only when the tail starts at it (end=%j)", (end) => {
+    const { runDir, path } = fixture();
+    const lines = ["one", "🙂 two", "three"].map((text) => JSON.stringify({ text }));
+    writeFileSync(path, lines.join("\n") + end);
+    const texts = (maxBytes: number) => {
+      const { events, integrity } = readRunEventsWithIntegrity({ runDir }, maxBytes);
+      expect(integrity).toMatchObject({ tailTruncated: true, malformedLines: 0 });
+      return events.map((event) => event["text"]);
+    };
+    const last = Buffer.byteLength(lines[2]! + end);
+    const two = Buffer.byteLength(lines[1]! + "\n") + last;
+    expect(texts(two + 1)).toEqual(["🙂 two", "three"]);
+    expect(texts(two)).toEqual(["🙂 two", "three"]);
+    // Every cut inside the line skips it whole, a cut inside its emoji included.
+    for (let bytes = two - 1; bytes > last; bytes--) expect(texts(bytes)).toEqual(["three"]);
+    expect(texts(last)).toEqual(["three"]);
+    expect(texts(last - 1)).toEqual([]);
+  });
+
   it("shares one parse within a projection and reads fresh outside it", () => {
     const { runDir, path } = fixture();
     writeFileSync(path, '{"seq":1,"type":"first"}\n');

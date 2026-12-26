@@ -29,7 +29,8 @@ import {
   type QuotaSnapshot,
   type QuotaSubject,
 } from "@claudexor/schema";
-import { type ReactiveCooldownReplacementScope } from "./quota-registry-support.js";
+import type { CredentialBindingScope } from "./credential-generation.js";
+import { UndatedPolls } from "./undated-polls.js";
 import {
   applyQuotaSnapshot,
   applyQuotaWindowSupersession,
@@ -78,6 +79,7 @@ export class QuotaRegistry {
   private readonly resourceCutoffs = new Map<string, string>();
   private readonly resources = new Map<string, AccountResourceSnapshot>();
   readonly codexCredits: CodexCreditBindings;
+  private readonly undatedPolls: UndatedPolls;
   private refreshSerial = 0;
   private readonly snapshots = new Map<string, QuotaSnapshot>();
   private readonly cooldownObservedAt = new Map<string, Map<string, number>>();
@@ -109,14 +111,17 @@ export class QuotaRegistry {
       credits,
       journal,
     );
+    this.undatedPolls = new UndatedPolls(journal, this.codexCredits, credits?.log);
     const replay = replayQuotaJournal(journal, {
       apply: (snapshot) => this.apply(snapshot),
-      applyWindowSupersession: (value) => this.applyWindowSupersession(value),
+      applyWindowSupersession: (value) =>
+        applyQuotaWindowSupersession(this.supersededWindows, this.snapshots, value),
       applyResources: (observation) => applyResourceObservation(this.resources, observation),
       invalidateResources: (target, at) => this.retireResourceEvidence(target, at),
       remove: (harness, id, resources) => this.remove(harness, id, resources),
       restoreIncludedUsage: (value) => this.codexCredits.restoreIncludedUsage(value),
       restoreCreditRetirement: (value) => this.codexCredits.restorePendingRetirement(value),
+      restoreUndatedPoll: (value) => this.undatedPolls.set(value),
     });
     this.lastPublishedProjectionSignature = replay.projectionSignature;
     this.validateProjection();
@@ -147,7 +152,8 @@ export class QuotaRegistry {
   /** Admission read: windows age individually at the deciding reader (quotaWindowFreshness). */
   readAdmission(now = this.now().getTime()) {
     const snapshots = withInheritedUnspecifiedModelScope(this.activeSnapshots(now, true));
-    return { snapshots: this.codexCredits.projectAdmission(snapshots, now) };
+    const admitted = this.codexCredits.projectAdmission(snapshots, now);
+    return { snapshots: this.undatedPolls.project(admitted, now) };
   }
 
   /** Opt-in display read, never used for routing, demand, or journal signatures. */
@@ -404,14 +410,15 @@ export class QuotaRegistry {
     return rows.concat(derivePollPacedRows(lanes, subjects, rows, freshCovered, now));
   }
 
-  /** Credential/routability change: drop demand backoff and, when scoped to a
-   * replaced binding, durably retire its reactive cooldowns. */
-  noteCredentialChange(replacementScope?: ReactiveCooldownReplacementScope): void {
+  /** Credential/routability change: drop demand backoff. A `replaced` binding durably loses its
+   * reactive cooldowns; after a `login` its polls keep every block and date no week (INV-135). */
+  noteCredentialChange(replaced?: CredentialBindingScope, login?: CredentialBindingScope): void {
     this.refreshCoordinator.retireCredentialGeneration();
     for (const lane of this.refresherLanes.lanes) lane.pacer.noteCredentialChange();
-    if (!replacementScope) return;
+    if (login) this.undatedPolls.noteLogin(login, this.snapshots.values());
+    if (!replaced) return;
     const at = this.now().toISOString();
-    if (retireReactiveCooldowns(this.journal, this.quotaState(), replacementScope, at)) {
+    if (retireReactiveCooldowns(this.journal, this.quotaState(), replaced, at)) {
       this.appendProjectionMarker("direct_mutation", at);
     }
   }
@@ -509,12 +516,8 @@ export class QuotaRegistry {
   removeSubject(harness: string, subjectId: string | null): number {
     // Fence held official work at the earliest credential-deletion boundary.
     this.noteCredentialChange();
-    const removed = [...this.snapshots.values()].filter(
-      (snapshot) =>
-        snapshot.subject.harness === harness && (snapshot.subject.subject_id ?? null) === subjectId,
-    ).length;
     this.journal.append(REMOVED, { harness, subject_id: subjectId });
-    this.remove(harness, subjectId);
+    const removed = this.remove(harness, subjectId);
     this.appendProjectionMarker("direct_mutation", this.now().toISOString());
     return removed;
   }
@@ -532,6 +535,7 @@ export class QuotaRegistry {
       projection_signature: projectionSignature,
     });
     this.lastPublishedProjectionSignature = projectionSignature;
+    this.undatedPolls.save(); // the journal takes writes again: retry what it did not take before
     return this.journal.cursorFor(marker);
   }
 
@@ -577,10 +581,6 @@ export class QuotaRegistry {
     );
   }
 
-  private applyWindowSupersession(value: QuotaWindowSupersession): void {
-    applyQuotaWindowSupersession(this.supersededWindows, this.snapshots, value);
-  }
-
   private quotaState(): QuotaProjectionState {
     return {
       resources: this.resources,
@@ -588,6 +588,7 @@ export class QuotaRegistry {
       supersededWindows: this.supersededWindows,
       snapshots: this.snapshots,
       cooldownObservedAt: this.cooldownObservedAt,
+      undatedPolls: this.undatedPolls,
     };
   }
 

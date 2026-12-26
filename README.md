@@ -617,7 +617,7 @@ same **Remove** (removal deletes the binding and any Claudexor-owned state or
 managed secret, provably: a partial cleanup is a typed retryable error, never a
 silent half-delete; a vendor credential for the OS user may be left unchanged).
 An UNPINNED run routes through the quota-aware **pool** of enabled,
-signed-in accounts. In ordinary pool order the freshest-headroom account wins,
+signed-in accounts. In the default order the freshest-headroom account wins,
 unknown-quota accounts rank after known headroom but before exhausted ones, and
 ties break deterministically. An unpinned chat thread is **sticky**: it stays on the
 account it started with while that account is ready, and switches to a pool
@@ -656,7 +656,8 @@ Source-specific credential access stays inside the adapter/vendor route;
 Windows agy uses the current OS user's Credential Manager identity while the
 binding HOME scopes vendor state. Each harness may declare a typed
 `profile_policy` (`limit_action: auto|fail|ask|rotate`; the default `auto`
-rotates subscription accounts and fails metered ones): reactive rotation moves
+rotates subscription accounts and fails metered ones; plus the opt-in account
+order below): reactive rotation moves
 pool-selected accounts on typed vendor limits and on a session that died before
 any work. After progress, Agent and Ask can also move saved work past a
 verification or organization subscription refusal from the current attempt's
@@ -670,6 +671,35 @@ migration or lower its serving floor, and an engine below that floor is refused
 at startup; returning to one needs a complete pre-upgrade backup
 ([Upgrade backup and restore](docs/ARCHITECTURE.md#upgrade-backup-and-restore)).
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §5 for the complete contract.
+
+### Use the weekly quota that resets soonest first
+
+When Claude Code, Codex or Antigravity (`claude`, `codex`, `agy`) has several
+accounts, Claudexor can pick the one whose weekly quota resets soonest, so you do
+not have to disable the others to use it up in time. This is off by default:
+
+```bash
+claudexor settings set harness.codex.profile_order weekly_reset_first
+claudexor settings set harness.codex.profile_order default   # back to the default order
+```
+
+In the macOS app it is **Account order** in the harness's row under Settings →
+Harnesses. The setting covers new automatic choices and the switch to another
+account at a limit; it does not turn switching on or off. A pinned account stays
+pinned, a thread keeps its account while that account is ready, and an account
+that is spent, signed out or at its saved reserve is not picked because of its
+date. An account whose five-hour window is nearly used up can still come first,
+because the date is compared before the quota left; a long task may then hit
+that limit, and with `limit_action: fail` it stops there.
+Accounts whose week has not started, or whose reset is unknown, come after
+the dated ones. With the routing goal `auto`, the account picked in each harness
+can also change which harness runs. `claudexor profiles` names the order beside
+the next account for an ordinary run; a single model request can still use
+another one.
+
+Set the order back to `default` before you install an engine version without this
+setting: it refuses a config that contains the key. Details:
+[account order](docs/ARCHITECTURE.md#account-order-weekly-reset-first).
 
 ### Continue with purchased credits
 

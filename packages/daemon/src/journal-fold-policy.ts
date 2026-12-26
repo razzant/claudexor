@@ -59,6 +59,7 @@ import {
 import { legacyV320Snapshot, snapshotKey } from "./quota-registry-support.js";
 import { CODEX_INCLUDED_USAGE, parseCodexIncludedUsage } from "./codex-included-usage.js";
 import { CODEX_CREDIT_RETIREMENT, parseCodexCreditRetirement } from "./codex-credit-retirement.js";
+import { UNDATED_POLL, parseUndatedPoll } from "./undated-polls.js";
 
 const KEEP: FoldVerdict = Object.freeze({});
 const TERMINAL_RUN_EVENTS = new Set(["run.completed", "run.failed", "run.blocked"]);
@@ -115,6 +116,15 @@ function journalFoldVerdict(record: FoldRecord): FoldVerdict {
           parseCodexCreditRetirement(record.payload)?.profileId ?? null,
           (id) => `q:codex:credit-retirement:${id}`,
         );
+      case UNDATED_POLL: {
+        // One mark a row, which goes with the row's readings on every removal.
+        const row = parseUndatedPoll(record.payload)?.target;
+        if (!row) return KEEP;
+        return {
+          slot: `q:undated-poll:${JSON.stringify([row.harness, row.profile_id])}`,
+          group: quotaWindowGroup(row.harness, row.profile_id),
+        };
+      }
       case "quota.window.observed": {
         const observation = QuotaWindowObservation.safeParse(record.payload);
         if (!observation.success) return KEEP;

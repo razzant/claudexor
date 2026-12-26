@@ -6,7 +6,12 @@ import {
   emptyExecutionFold,
   type ExecutionFold,
 } from "@claudexor/workspace";
-import { addBudgetEvent, emptyBudgetFold, type BudgetEventFold } from "./budget-valuation.js";
+import {
+  addBudgetEvent,
+  copyBudgetFold,
+  emptyBudgetFold,
+  type BudgetEventFold,
+} from "./budget-valuation.js";
 import {
   addFinalMessagesEvent,
   emptyFinalMessagesFold,
@@ -116,7 +121,7 @@ function copyFacts(facts: RunEventFacts): RunEventFacts {
     timeline: { ...timeline, rows: [...timeline.rows], sizes: [...timeline.sizes] },
     plans: { last: plans.last, byAttempt: new Map(plans.byAttempt) },
     continuity: [...facts.continuity],
-    budget: { ...facts.budget },
+    budget: copyBudgetFold(facts.budget),
     execution: copyExecutionFold(facts.execution),
     finalMessages: { ...facts.finalMessages },
     ...(facts.earlierAssistantOutputFact
@@ -247,11 +252,12 @@ function bytesAt(fd: number, at: number, length: number): Buffer {
   return out.subarray(0, length ? readSync(fd, out, 0, length, at) : 0);
 }
 
-/** Source bytes of the kept rows, plus the plan, continuity and execution values. */
+/** Source bytes of the kept rows, plus the plan, continuity, budget and execution values. */
 function retainedSize({
   timeline,
   plans,
   continuity,
+  budget,
   execution,
   finalMessages,
 }: RunEventFacts): number {
@@ -264,7 +270,8 @@ function retainedSize({
   ])
     bytes += value ? JSON.stringify(value).length : 0;
   const { starts, receipts, attempts } = execution;
-  return bytes + JSON.stringify([starts, receipts, attempts]).length;
+  const amounts = [[...budget.latestUsage], [...budget.routes], [...budget.attempts]];
+  return bytes + JSON.stringify([starts, receipts, attempts, amounts]).length;
 }
 
 function remember(key: string, entry: Retained): void {

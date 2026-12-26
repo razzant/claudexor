@@ -5,6 +5,7 @@
 import {
   REACTIVE_COOLDOWN_SOURCE,
   REOPENING_UNKNOWN_COOLDOWN_ID,
+  UNDATED_LIMIT_RECHECK_MS,
   isReopeningUnknownCooldownId,
   quotaSnapshotIdentity,
   vendorResetDayCooldownEnd,
@@ -94,7 +95,7 @@ function mergeReactiveCooldown(
   const cooldownUntil =
     reset ??
     vendorResetDayCooldownEnd(event.payload) ??
-    new Date(nowMs + (typeof delay === "number" ? delay : 5 * 60_000)).toISOString();
+    new Date(nowMs + (typeof delay === "number" ? delay : UNDATED_LIMIT_RECHECK_MS)).toISOString();
   // #558 / #819: a usage refusal with no reopening time keeps its provenance in
   // the cooldown's own engine-owned identity: no usage or reset is invented for
   // it. Qualify both unknown-reopening and unnamed timed limits by their model

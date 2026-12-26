@@ -1951,8 +1951,9 @@ mechanical summary but cannot generate a second turn on that basis. Existing
 pins, continuations, durable bindings, non-Ask paths and withheld $0 entitlement
 keep their rules. Logout, unconfirmed process stop, partial output, owner reserve,
 provider cooldown or usage refusal cannot authorize this handoff. An
-inconclusive probe is named as such, without a quota reset promise. Candidates
-rank by fresh model-applicable headroom
+inconclusive probe is named as such, without a quota reset promise. In the
+default order (the opt-in one is [below](#account-order-weekly-reset-first))
+candidates rank by fresh model-applicable headroom
 descending, unknown/stale quota after known-positive headroom but before
 exhausted (stale quota never authorizes routing), deterministic profile-id
 tie-break; a row under an observed live block (a reactive vendor-limit
@@ -2144,7 +2145,8 @@ then adapter-enforced). Each harness
 may declare ONE typed `profile_policy`
 (`limit_action: auto|fail|ask|rotate`, priority-ordered `rotation_eligible`,
 `headroom_threshold`, default `1`: accounts remain eligible until 100% usage;
-explicitly configured lower thresholds remain effective). `auto` is the STORED
+explicitly configured lower thresholds remain effective; the opt-in
+[`order`](#account-order-weekly-reset-first)). `auto` is the STORED
 DEFAULT and resolves by the limit
 subject's credential kind at decision time (`effectiveLimitAction`, ONE
 resolver shared by the engine and every projection): `rotate` for a
@@ -2419,8 +2421,132 @@ resolves to `fail`). The default subject never rotates into an `api_key`
 profile (the cross-kind BLOCK generalized). Explicit `fail`/`ask` leave
 default-user behavior untouched. The per-harness `limit_action` is
 wire-patchable as `profileLimitAction` on `GET/POST /v2/settings` (the app's
-tri-state auto-switch control: Off=`fail` / Auto / On=`rotate`); rotation
-order and headroom keep their stored values.
+tri-state auto-switch control: Off=`fail` / Auto / On=`rotate`), and `order` as
+`profileOrder`; the rotation list and headroom keep their stored values.
+
+#### Account order: weekly reset first
+
+`profile_policy.order: weekly_reset_first` (INV-135, owner decision 2026-12-25)
+is an opt-in per harness: where the engine itself picks an account, the one
+whose seven-day quota window resets soonest goes first, so quota is used before
+it expires. Without the key each path keeps its own order: headroom in the pool,
+the configured list in a rotation.
+
+It only reorders accounts the path already found eligible. An explicit pin and a
+usable thread-bound or preferred account stay on their account. Readiness, live
+blocks, `headroom_threshold`, credential kinds, paid keys, the verified $0
+preference, the choice of a spent account for native credits and every budget
+gate are the same in both orders. With goal `auto` it can also change which
+harness is chosen, because the router compares the quota slack of the account
+already picked in each one.
+
+| Path | Order under `weekly_reset_first` |
+|---|---|
+| Pool: runs, reviewers, model operations, `next_up` | rows without a mark by date, then undated ones, ties in the default order; marked rows, oldest mark first; exhausted rows |
+| Rotation after a typed limit or a structural pre-progress failure | accounts without a mark, then the date, then the configured list; the default order reads no marks |
+
+`rotation_eligible` says which accounts take part in both paths; the pool never
+reads the order inside that list, and here a rotation uses it only to break ties.
+
+A run that named no model goes on after progress with the model its try attested,
+and the continued try names that id when the chosen account's catalog lists it.
+The rotation after progress therefore dates the weeks and reads the marks for
+that model (`continuesOn`). The run's original model selection still determines
+eligibility. Under the weekly order, an otherwise eligible target with a known
+quota block or reserve breach for the attested model gets no date and follows
+even the marked targets. If all targets are in that group, list order decides.
+There is no extra usage or catalog read: if the chosen account turns out not to
+list the id, its try names no model although the accounts were compared for it.
+Before progress, a rotation compares each account by its own default model.
+
+One owner (`weekly-reset-order.ts`) derives the date from the account's latest
+full usage poll: the soonest reset still ahead, compared as an instant, among
+measured windows whose declared `window_seconds` is exactly 604800 (no name or
+plan is consulted) and that apply to the request's kind and to the model id it
+sends. A week counts only when its reset lies less than seven days after the
+poll's `observed_at`; when the vendor names whole seconds, that time drops its
+fraction too. Codex answers "a week from now" on every poll of an unused account
+(#343), and every poll stamps `observed_at` before it asks, so that answer is a
+full week away; Antigravity sends no reset for such a week. What a run reports on
+the way (stream events, Codex rollouts, the Claude statusline) gives no date: it
+is stamped on arrival, seconds after the vendor named the reset, and would make
+an unused week look started.
+
+A poll past the five-minute freshness limit still gives this date and nothing
+else, since the end of a started week does not move. It proves no headroom. An
+account has no date, and waits behind the dated ones,
+
+- when the poll's freshness is `unknown`, which in the admission read marks every
+  reading from before a reset the engine recorded for the account
+  (`quota.resources.invalidated`): a reset made through the engine, also one
+  whose outcome was not confirmed, or a Codex login on a row that held a credit
+  balance;
+- when the registry says the poll dates no week for this request (`datesNoWeek`,
+  a field of the in-process admission read that reaches neither storage nor the
+  wire). There are two cases, and neither changes Enabled, admission, blocks,
+  credit consent or the balance. When a login window of the engine opens or
+  closes, on any harness and also for a cancelled login, the polls stored so far
+  date no week for any request, since they may show the previous user's. That
+  covers the account the login names, every account of the harness when it names
+  none, and on Windows every Antigravity account, since those share one store. A
+  Codex poll that denied ordinary usage dates no week for a text request once that
+  denial is too old to block, and also when the poll was recorded too late to block
+  at all; an image request keeps the date, because its windows are its own;
+- while the poll, or a later reading from a run, shows an applicable window at or
+  over `headroom_threshold` whose reset is still ahead or unknown: usage only
+  grows inside a window, and once that reading is stale the pool no longer holds
+  the account back for it;
+- while the registry holds an applicable typed refusal with no reopening time
+  (`rate_limit.reopening: unknown`, #558) that was met no earlier than the poll.
+  The refusal's own block shows nothing about the usage. Every producer of such a
+  refusal names neither a reset nor a delay, so the block ends five minutes after
+  it was recorded, which is how the engine knows when that was. The record stays
+  as evidence after that, since no read retires it. It goes when its snapshot is
+  a day old and holds no window whose end is still ahead, sooner only when an
+  Antigravity row's binding is replaced, and the poll from before the refusal
+  then dates the week again.
+
+A later poll lifts each of these. A limit that names no reset without that type,
+as Claude's do, leaves an ordinary cooldown: the account is paused, and when the
+pause ends its last poll dates the week as before. A reset or sign-in made outside
+the engine is seen from the account's next poll. So is one made with
+`claudexor profiles login claude`, which runs Claude's own login in the terminal
+without telling the daemon (BACKLOG W-f).
+
+The weekly order never makes the registry write a full poll again. After a
+restart, admission ages the last journaled reading as before. For ordering alone,
+`quota.poll.undated` records a poll time and which requests must ignore its date
+(`any_request`, `ordinary_usage`, or null to restore it). The registry marks polls
+it holds at either end of a login and Codex denials recorded too late to block.
+When figures repeat, it saves a mark only for a withheld or restored date or to
+record the first poll after a refusal with no reopening time. Only the weekly
+comparison uses that time after restart. Without a saved repeat, a week just
+started in the original poll's second or a reserve breach reported between polls
+can leave the account undated until the next poll. A failed mark-only write is
+logged and retried at the next login, mark or successful projection marker;
+stopping sooner can lose it. Marks fold to one per account, leave with its
+readings and are skipped by engines that do not know them.
+
+`next_up` shows the pick of an ordinary run of the default model, and the text of
+`claudexor profiles` and `claudexor accounts` names the order beside it.
+`GET /v2/account-pools` and every `GET /v2/credential-profiles` return that order as
+`accountPools[].order`, from the same calculation, only to a request with
+`X-Claudexor-Account-Order: 1`; without the field the order is unknown. A model
+operation can still take another account, because its catalog and capability
+marks also decide. `route.account.pool_selected` adds `weekly_resets_at`, the
+picked account's date or null, only under this order and only for an ordinary
+pick: a spent account taken for approved native credits was not ranked by a date
+and its event carries no such field.
+
+The CLI key is `harness.<id>.profile_order`; `GET/POST /v2/settings` carries
+`profileOrder` (`default` | `weekly_reset_first`) per harness. `profileOrders`
+lists the accepted values for each harness with a usage poll (`agy`, `claude`,
+`codex`), which is what the app offers in the harness's Settings row; a write to
+another harness is refused, since nothing there could date a week, and a key
+written into its config by hand changes nothing. An engine without the setting
+omits both fields. Writing `default` deletes the stored key. Do that before
+installing such an engine: its strict config parser refuses a file that still has
+the key.
 
 ### Exact working content
 
@@ -8984,17 +9110,18 @@ leaves an unpriced try of the same attempt, earlier or later, unknown. Each
 lane's `budget.observation` spend row reports one usage amount and names its
 meaning in `amount_kind`; a review panel writes one aggregate row after its
 settlement, with separate cash, valuation and unknown totals and no
-`amount_kind`. A zero row is evidence of that amount only. Before the first
-settlement the budget projection reads as it did before zero rows existed: spend
-is the sum of nonzero spend rows, or else of reported usage costs, and is always
-estimated, with `remainingUsd` derived from that estimate; valuation is the
-estimated sum of nonzero rows; `cashKnowledge` is absent. A zero row adds no
-total, certainty or valuation there, because the attempt's other tries may still
-be unpriced. An exact total, an exact `$0` included, comes only from the ledger's
-`budget.cash` and the decision record. From the first settlement on, the reading
-is the latest settlement's cumulative disclosure, as before: an attempt still
-running when another settles shows at its own settlement, and that now includes
-a settled zero valuation.
+`amount_kind`. Before the first settlement the budget projection counts each amount
+once, from its row or, if it has none, its harness event, by stated origin:
+`amount_kind`, `usage.cost_basis`, or the route its try declared (an API key's is
+cash, a `vendor_native` one `unknown`). All-cash amounts, zeros included, make an
+`estimated` total; any other leaves cash `unknown` and `spendUsd` null. If none
+has an origin, the old estimate stays, without `cashKnowledge`. After a settlement
+the latest cumulative `budget.cash` is read; an attempt cut before its own
+settlement never shows. An authoritative decision comes before all of these: one
+with an amount, or with a null total beside a present `controllable_cash_usd`
+(itself null or not), which is `unknown`. An older null total without that key
+falls back to the settlement. Without an authoritative decision or a settlement, a
+truncated history tail reads `unknown` and `incomplete`.
 Persisted routing cost averages carry a cost-evidence generation in the existing
 metrics file. Older unclassified costs are read as unknown while duration,
 sample counts and auth routing survive. A new explicitly unpriced attempt
@@ -10282,12 +10409,17 @@ intent/submission/observation, prospective billing, and observed cash/valuation/
 unknown amounts with independent knowledge. The optional
 `attemptExecution` array on `ControlRunDetail`, also projected by MCP run reads,
 contains `attemptId`, `harnessId`, and optional `processing`,
-`processingCostBasis` and `usageCost` from those existing attempt records.
+`processingCostBasis` and `usageCost` from those records. A terminal run with no
+settlement, decision amount or telemetry file, even an unreadable or refused one,
+lists its started attempts from events once any amount states its meaning: never
+`exact`, with no `usageCost` if none was reported and without a review panel's
+cash. There, cash beside a nonzero `unknownUsd` keeps `cashKnowledge: estimated`,
+and `cashUsd` is only the known part; a settled record says `unknown` for the same
+mix unless the unknown amount is proven included.
 `usageCost` carries `cashUsd`, `valuationUsd`, `unknownUsd`, `cashKnowledge`
 and `valuationKnowledge`. `unknownUsd` is a reported amount whose meaning is
-unknown, not an estimate of all unobserved spending; zero components with
-unknown knowledge do not prove zero cost. Clients can consume these facts
-without fetching raw telemetry or reconstructing receipts.
+unknown, not an estimate of unobserved spending; zeros with unknown knowledge
+do not prove zero cost.
 
 Attempt `usage` and run `usage_totals` optionally include `input_token_usage`:
 complete input `total_tokens`, `cache_read_tokens`, and `cache_write_tokens`, each

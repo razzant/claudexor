@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   renameSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -16,17 +17,20 @@ import {
   DecisionRecord,
   RunTelemetry,
   SCHEMA_VERSION,
+  THREAD_HISTORY_EVENT_BYTES,
   TaskContract,
   makeOutcomeFacts,
   requiredActionsFor,
   validateRunFactsInvariants,
 } from "@claudexor/schema";
+import { budgetValuation } from "./budget-valuation.js";
 import { projectBulkJob } from "./bulk-worker.js";
 import { detailForReader } from "./run-card-facts.js";
 import { readRunEventFacts, retainedRunEventFactsForTests } from "./run-event-facts.js";
 import { inRunProjection } from "./projection-context.js";
 import { detailFor } from "./run-projection.js";
 import type { DaemonRunRecord } from "./run-record.js";
+import { projectHistoryRun } from "./thread-history-run.js";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -404,14 +408,17 @@ describe("folded run event facts at the detail job", () => {
         cash_knowledge: cash,
         controllable_cash_knowledge: cash,
       });
-    /** The pre-#171 reading of a zero usage report: an estimate with its derived headroom. */
+    /** Reported cash zeros alone: an estimate with its derived headroom. */
     const ESTIMATE = {
+      cashKnowledge: "estimated",
       spendUsd: 0,
       estimated: true,
       remainingUsd: 10,
       valuationUsd: null,
       valuationKnowledge: "unknown",
     };
+    /** Any other zero: what cash the work took was not reported. */
+    const UNKNOWN = { ...ESTIMATE, cashKnowledge: "unknown", spendUsd: null, remainingUsd: null };
 
     it.each([
       [
@@ -435,21 +442,20 @@ describe("folded run event facts at the detail job", () => {
           ["a02", "valuation"],
         ],
       ],
-    ] as const)("%s reads as the usage estimate after every append", async (name, rows) => {
+    ] as const)("%s reads by its own meaning after every append", async (name, rows) => {
       const r = run(`estimate-${name.replace(/[^a-z0-9]+/g, "-")}`);
       writeFileSync(r.path, "");
       for (const [attempt, kind] of rows) {
         appendFileSync(r.path, usageZero(r, attempt) + zeroRow(r, attempt, kind));
         const detail = await bothLanes(r.record);
-        expect(detail.budget).toMatchObject(ESTIMATE);
-        expect(detail.budget.cashKnowledge).toBeUndefined();
+        expect(detail.budget).toMatchObject(kind === "cash" ? ESTIMATE : UNKNOWN);
       }
     });
 
     it("then reads a clean settlement's exact $0 cash and valuation, which a later zero leaves alone", async () => {
       const r = run("clean-zero");
       writeFileSync(r.path, usageZero(r, "a01") + zeroRow(r, "a01", "valuation"));
-      expect((await bothLanes(r.record)).budget).toMatchObject(ESTIMATE);
+      expect((await bothLanes(r.record)).budget).toMatchObject(UNKNOWN);
 
       appendFileSync(r.path, settle(r, "exact", "exact"));
       const settled = {
@@ -482,28 +488,630 @@ describe("folded run event facts at the detail job", () => {
         valuationKnowledge: "unknown",
       });
     });
+  });
 
-    it("leaves a positive amount's legacy estimate untouched beside zero rows", async () => {
-      const r = run("positive-beside-zero");
-      writeFileSync(
-        r.path,
-        zeroRow(r, "a01", "cash") +
-          r.line("budget.observation", {
-            harness_id: "raw-api",
-            attempt_id: "a02",
-            kind: "spend",
-            usd: 0.25,
-            estimated: false,
-            amount_kind: "cash",
-          }) +
-          zeroRow(r, "a03", "valuation"),
+  describe("amounts read by their origin until they settle", () => {
+    type Fixture = ReturnType<typeof run>;
+    type Amount = { usd: number; basis?: string; route?: string; attempt?: string };
+    /** A run its daemon stopped writing: events, and no decision, telemetry or facts. */
+    const unfinished = (id: string, state = "interrupted") => {
+      const r = run(id);
+      r.record.state = state as DaemonRunRecord["state"];
+      for (const rel of ["final", "arbitration"]) {
+        rmSync(join(r.runDir, rel), { recursive: true });
+        mkdirSync(join(r.runDir, rel));
+      }
+      return r;
+    };
+    const started = (r: Fixture, attempt = "a01") =>
+      r.line("harness.started", { harness_id: "fixture", attempt_id: attempt });
+    /** A usage event as the lane journals it, before its spend row. */
+    const used = (r: Fixture, { usd, basis, route, attempt = "a01" }: Amount) =>
+      r.line("harness.event", {
+        harness_id: "fixture",
+        attempt_id: attempt,
+        type: "usage",
+        ...(route ? { credential_route: route } : {}),
+        usage: {
+          cost_usd: usd,
+          ...(basis ? { cost_basis: { kind: basis, source: "fixture" } } : {}),
+        },
+      });
+    const row = (r: Fixture, { usd, basis, attempt = "a01" }: Amount) =>
+      r.line("budget.observation", {
+        harness_id: "fixture",
+        attempt_id: attempt,
+        kind: "spend",
+        usd,
+        estimated: false,
+        ...(basis ? { amount_kind: basis } : {}),
+      });
+    /** The panel's aggregate names the attempt it reviewed and its own harness. */
+    const panelRow = (r: Fixture, cash_usd: number, attempt: string) =>
+      r.line("budget.observation", {
+        harness_id: "review-panel",
+        attempt_id: attempt,
+        kind: "spend",
+        usd: cash_usd,
+        cash_usd,
+        valuation_usd: 0,
+        unknown_usd: 0,
+        estimated: false,
+      });
+    const settled = (r: Fixture, usd: number, valuation = 0) =>
+      r.line("budget.cash", {
+        cash_spend_usd: usd,
+        valuation_usd: valuation,
+        estimated: false,
+        valuation_knowledge: "exact",
+        cash_knowledge: "exact",
+        controllable_cash_knowledge: "exact",
+      });
+    /** Append one line at a time, so every prefix is compared with a fresh fold. */
+    const details = async (r: Fixture, lines: string[]) => {
+      writeFileSync(r.path, "");
+      const read: ControlRunDetail[] = [];
+      for (const line of lines) {
+        appendFileSync(r.path, line);
+        const detail = await bothLanes(r.record);
+        expect(detail.summary.spendUsd).toBe(detail.budget.spendUsd);
+        expect(detail.summary.spendEstimated).toBe(detail.budget.estimated);
+        read.push(detail);
+      }
+      return read;
+    };
+    const readings = async (r: Fixture, lines: string[]) =>
+      (await details(r, lines)).map((detail) => detail.budget);
+    const last = async (r: Fixture, lines: string[]) => (await details(r, lines)).at(-1)!;
+    const unknown = (valuationUsd: number | null) => ({
+      cashKnowledge: "unknown",
+      spendUsd: null,
+      controllableSpendUsd: null,
+      remainingUsd: null,
+      estimated: true,
+      source: "events",
+      valuationUsd,
+      valuationKnowledge: valuationUsd === null ? "unknown" : "estimated",
+    });
+    const cash = (usd: number) => ({
+      cashKnowledge: "estimated",
+      spendUsd: usd,
+      controllableSpendUsd: usd,
+      remainingUsd: 10 - usd,
+      estimated: true,
+      source: "events",
+      valuationUsd: null,
+      valuationKnowledge: "unknown",
+    });
+    const exact = (usd: number, valuationUsd = 0) => ({
+      cashKnowledge: "exact",
+      spendUsd: usd,
+      controllableSpendUsd: usd,
+      remainingUsd: 10 - usd,
+      estimated: false,
+      valuationUsd,
+      valuationKnowledge: "exact",
+    });
+    /** One attempt's disclosure; an omitted component was not reported. */
+    const spent = (
+      attemptId: string,
+      amounts?: { cash?: number; valuation?: number; unknown?: number },
+    ) => ({
+      attemptId,
+      harnessId: "fixture",
+      ...(amounts
+        ? {
+            usageCost: {
+              cashUsd: amounts.cash ?? 0,
+              valuationUsd: amounts.valuation ?? 0,
+              unknownUsd: amounts.unknown ?? 0,
+              cashKnowledge: amounts.cash === undefined ? "unknown" : "estimated",
+              valuationKnowledge:
+                amounts.valuation === undefined || amounts.unknown !== undefined
+                  ? "unknown"
+                  : "estimated",
+            },
+          }
+        : {}),
+    });
+    const LIST = { basis: "valuation" };
+    const PAID = { basis: "cash" };
+    const UNCLEAR = { basis: "unknown" };
+
+    describe.each(["with its row", "cut before its row"])("an interrupted amount %s", (ending) => {
+      const mirrored = ending === "with its row";
+      it.each([
+        ["valuation 5", [{ usd: 5, ...LIST }], unknown(5), { valuation: 5 }],
+        ["cash 2", [{ usd: 2, ...PAID }], cash(2), { cash: 2 }],
+        ["cash 0", [{ usd: 0, ...PAID }], cash(0), { cash: 0 }],
+        [
+          "cash 0.25 and valuation 0.5",
+          [
+            { usd: 0.25, ...PAID },
+            { usd: 0.5, ...LIST },
+          ],
+          unknown(0.5),
+          { cash: 0.25, valuation: 0.5 },
+        ],
+        [
+          "cash 0.25 and unknown 0.5",
+          [
+            { usd: 0.25, ...PAID },
+            { usd: 0.5, ...UNCLEAR },
+          ],
+          unknown(null),
+          { cash: 0.25, unknown: 0.5 },
+        ],
+        [
+          "valuation 0.25 and unknown 0.5",
+          [
+            { usd: 0.25, ...LIST },
+            { usd: 0.5, ...UNCLEAR },
+          ],
+          unknown(null),
+          { valuation: 0.25, unknown: 0.5 },
+        ],
+        ["unknown 0.5 only", [{ usd: 0.5, ...UNCLEAR }], unknown(null), { unknown: 0.5 }],
+        [
+          "a vendor login's 0.5 without a basis",
+          [{ usd: 0.5, route: "vendor_native" }],
+          unknown(null),
+          { unknown: 0.5 },
+        ],
+        [
+          "an API key's 0.5 without a basis",
+          [{ usd: 0.5, route: "managed_api_key" }],
+          cash(0.5),
+          { cash: 0.5 },
+        ],
+      ] as [string, Amount[], object, Parameters<typeof spent>[1]][])(
+        "%s",
+        async (name, amounts, budget, usage) => {
+          const r = unfinished(`${ending}-${name}`.replace(/[^a-z0-9]+/g, "-"));
+          const lines = [started(r)];
+          amounts.forEach((amount, index) => {
+            lines.push(used(r, amount));
+            if (mirrored || index < amounts.length - 1) lines.push(row(r, amount));
+          });
+          lines.push(started(r, "a02"));
+          const detail = await last(r, lines);
+          expect(detail.budget).toMatchObject(budget);
+          expect(detail.attemptExecution).toEqual([spent("a01", usage), spent("a02")]);
+        },
       );
-      expect((await bothLanes(r.record)).budget).toMatchObject({
-        spendUsd: 0.25,
-        estimated: true,
-        remainingUsd: 9.75,
-        valuationUsd: 0.25,
-        valuationKnowledge: "estimated",
+
+      it("amounts of no recorded meaning keep the old estimate and disclose no attempt", async () => {
+        const r = unfinished(`no-origin-${mirrored}`);
+        const amount = { usd: 0.25 };
+        const detail = await last(r, [
+          started(r),
+          used(r, amount),
+          ...(mirrored ? [row(r, amount)] : []),
+        ]);
+        expect(detail.budget).toMatchObject({
+          spendUsd: 0.25,
+          remainingUsd: 9.75,
+          estimated: true,
+          valuationUsd: mirrored ? 0.25 : null,
+        });
+        expect(detail.budget.cashKnowledge).toBeUndefined();
+        expect(detail.attemptExecution).toBeUndefined();
+      });
+
+      it("one of no recorded meaning beside a paid one counts as unknown", async () => {
+        const r = unfinished(`no-origin-beside-${mirrored}`);
+        const other = { usd: 0.5, attempt: "a02" };
+        const detail = await last(r, [
+          started(r),
+          used(r, { usd: 0.25, ...PAID }),
+          row(r, { usd: 0.25, ...PAID }),
+          started(r, "a02"),
+          used(r, other),
+          ...(mirrored ? [row(r, other)] : []),
+        ]);
+        expect(detail.budget).toMatchObject(unknown(null));
+        expect(detail.attemptExecution).toEqual([
+          spent("a01", { cash: 0.25 }),
+          spent("a02", { unknown: 0.5 }),
+        ]);
+      });
+    });
+
+    it("counts each amount once around its row, per attempt, whatever the order", async () => {
+      const r = unfinished("interleaved");
+      const read = await details(r, [
+        used(r, { usd: 0.25, attempt: "a01", ...LIST }),
+        used(r, { usd: 0.25, attempt: "a02", ...LIST }),
+        row(r, { usd: 0.25, attempt: "a02", ...LIST }),
+        row(r, { usd: 0.25, attempt: "a01", ...LIST }),
+        // The same amount again in one attempt is a second amount.
+        used(r, { usd: 0.25, attempt: "a01", ...LIST }),
+      ]);
+      expect(read.map(({ budget }) => budget.valuationUsd)).toEqual([0.25, 0.5, 0.5, 0.5, 0.75]);
+      expect(read.at(-1)!.attemptExecution).toEqual([
+        spent("a01", { valuation: 0.5 }),
+        spent("a02", { valuation: 0.25 }),
+      ]);
+    });
+
+    it("gives an older row without a kind the meaning of its usage event", async () => {
+      const r = unfinished("untyped-row");
+      const vendor = { usd: 0.5, route: "vendor_native" };
+      const read = await readings(r, [
+        used(r, { usd: 0.25, ...LIST }),
+        row(r, { usd: 0.25 }),
+        // A row that names the meaning adds what its event did not carry.
+        used(r, vendor),
+        row(r, { ...vendor, ...LIST }),
+        used(r, vendor),
+        row(r, vendor),
+      ]);
+      expect(read).toMatchObject(
+        [0.25, 0.25, null, 0.75, null, null].map((valuation) => unknown(valuation)),
+      );
+    });
+
+    it.each([
+      ["a paid amount of the next attempt", { usd: 2, ...PAID }],
+      ["one of unknown meaning", { usd: 2, ...UNCLEAR }],
+      ["a list price", { usd: 2, ...LIST }],
+    ])("the last settlement stays in charge beside %s", async (name, amount) => {
+      // The settled valuation and cash include Delegate children the events never state.
+      for (const [usd, valuation] of [
+        [0, 10],
+        [2, 0],
+      ] as const) {
+        const r = unfinished(`after-settlement-${usd}-${name.replace(/[^a-z]+/g, "-")}`);
+        const next = { ...amount, attempt: "a02" };
+        const read = await details(r, [
+          started(r),
+          settled(r, usd, valuation),
+          started(r, "a02"),
+          used(r, next),
+          row(r, next),
+          panelRow(r, 3, "a02"),
+        ]);
+        for (const detail of read.slice(1)) {
+          expect(detail.budget).toMatchObject(exact(usd, valuation));
+          expect(detail.attemptExecution).toBeUndefined();
+        }
+      }
+    });
+
+    it("a live run discloses no attempt from its events", async () => {
+      const r = unfinished("live", "running");
+      const read = await details(r, [started(r), used(r, { usd: 2, ...PAID })]);
+      expect(read.at(-1)!.budget).toMatchObject(cash(2));
+      for (const detail of read) expect(detail.attemptExecution).toBeUndefined();
+    });
+
+    it("leaves a decision's amount and any telemetry file in charge", async () => {
+      const r = unfinished("accounted");
+      const log = [started(r), used(r, { usd: 2, ...PAID })];
+      r.write("final/telemetry.yaml", "attempts: [\n");
+      expect((await last(r, log)).attemptExecution).toBeUndefined();
+      r.telemetry(1);
+      expect((await bothLanes(r.record)).attemptExecution).toEqual([]);
+      unlinkSync(join(r.runDir, "final/telemetry.yaml"));
+      expect((await bothLanes(r.record)).attemptExecution).toEqual([spent("a01", { cash: 2 })]);
+      r.write(
+        "arbitration/decision.yaml",
+        DecisionRecord.parse({
+          winner: "a01",
+          facts: makeOutcomeFacts("succeeded"),
+          budget_summary: { spend_usd: 0, controllable_cash_usd: 0 },
+        }),
+      );
+      const decided = await bothLanes(r.record);
+      expect(decided.budget).toMatchObject({ spendUsd: 0, source: "decision" });
+      expect(decided.attemptExecution).toBeUndefined();
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "rebuilds attempts only where telemetry is absent, not where its link is refused",
+      async () => {
+        const r = unfinished("telemetry-link");
+        const telemetry = join(r.runDir, "final/telemetry.yaml");
+        const target = join(r.runDir, "target.yaml");
+        r.telemetry(1);
+        renameSync(telemetry, target);
+        const log = [started(r), used(r, { usd: 2, ...PAID })];
+        const rebuilt = [spent("a01", { cash: 2 })];
+        expect((await last(r, log)).attemptExecution).toEqual(rebuilt);
+        for (const to of [target, join(r.runDir, "missing.yaml")]) {
+          symlinkSync(to, telemetry);
+          expect((await bothLanes(r.record)).attemptExecution).toBeUndefined();
+          unlinkSync(telemetry);
+        }
+        expect((await bothLanes(r.record)).attemptExecution).toEqual(rebuilt);
+      },
+    );
+
+    it("never gives a review panel's cash to an attempt", async () => {
+      const r = unfinished("panel-unsettled");
+      const detail = await last(r, [
+        started(r),
+        used(r, { usd: 1, ...PAID }),
+        row(r, { usd: 1, ...PAID }),
+        panelRow(r, 2, "a01"),
+      ]);
+      expect(detail.budget).toMatchObject(cash(3));
+      expect(detail.attemptExecution).toEqual([spent("a01", { cash: 1 })]);
+    });
+
+    it("does not take a row of another meaning for the same amount's mirror", async () => {
+      const r = unfinished("other-kind");
+      const read = await details(r, [
+        started(r),
+        used(r, { usd: 0.25, ...LIST }),
+        row(r, { usd: 0.25, ...PAID }),
+        row(r, { usd: 0.25, ...LIST }),
+      ]);
+      expect(read.map(({ budget }) => budget)).toMatchObject([
+        { spendUsd: null },
+        ...Array(3).fill(unknown(0.25)),
+      ]);
+      expect(read.at(-1)!.attemptExecution).toEqual([
+        spent("a01", { cash: 0.25, valuation: 0.25 }),
+      ]);
+    });
+
+    /** A harness event of any type, with or without a price of its own. */
+    const frame = (r: Fixture, type: string, more: Record<string, unknown> = {}) =>
+      r.line("harness.event", { harness_id: "fixture", attempt_id: "a01", type, ...more });
+    const KEY = { credential_route: "managed_api_key" };
+    const LOGIN = { credential_route: "vendor_native" };
+    const switchedTo = (r: Fixture, to_auth_mode: string) =>
+      frame(r, "message", { payload: { auth_switched: true, to_auth_mode } });
+
+    it.each([
+      ["cut before the second row", true],
+      ["cut before any row", false],
+    ])("carries the API-key route an ACP attempt declares at its start: %s", async (_, withRow) => {
+      // The ACP adapter names its route once, then sends bare cumulative-cost deltas.
+      const r = unfinished(`acp-${withRow}`);
+      const delta = { usd: 0.25 };
+      const detail = await last(r, [
+        started(r),
+        frame(r, "started", KEY),
+        used(r, delta),
+        ...(withRow ? [row(r, { ...delta, ...PAID })] : []),
+        used(r, delta),
+      ]);
+      expect(detail.budget).toMatchObject(cash(0.5));
+      expect(detail.attemptExecution).toEqual([spent("a01", { cash: 0.5 })]);
+    });
+
+    it.each([
+      ["a login's try", (r: Fixture) => [frame(r, "started", LOGIN)]],
+      ["a try that names no route", (r: Fixture) => [frame(r, "started")]],
+      ["an auth switch to the login", (r: Fixture) => [switchedTo(r, "subscription")]],
+    ])("drops the API key's route at %s", async (name, next) => {
+      const r = unfinished(`route-${name.replace(/[^a-z]+/g, "-")}`);
+      const read = await details(r, [
+        started(r),
+        frame(r, "started", KEY),
+        used(r, { usd: 0.25 }),
+        ...next(r),
+        used(r, { usd: 0.5 }),
+      ]);
+      expect(read[2]!.budget).toMatchObject(cash(0.25));
+      expect(read.at(-1)!.budget).toMatchObject(unknown(null));
+      expect(read.at(-1)!.attemptExecution).toEqual([spent("a01", { cash: 0.25, unknown: 0.5 })]);
+    });
+
+    it("lets a stated basis and an amount's own route outrank the carried one", async () => {
+      const r = unfinished("route-outranked");
+      const read = await readings(r, [
+        started(r),
+        frame(r, "started", LOGIN),
+        used(r, { usd: 1, route: "managed_api_key" }),
+        used(r, { usd: 2, ...PAID }),
+        // Another attempt has a route of its own.
+        used(r, { usd: 3, attempt: "a02", route: "managed_api_key" }),
+        switchedTo(r, "api_key"),
+        used(r, { usd: 1 }),
+        used(r, { usd: 5, ...LIST }),
+      ]);
+      expect(read.slice(4)).toMatchObject([cash(6), cash(6), cash(7), unknown(5)]);
+    });
+
+    it("counts a price on any event once, as the settlement does", async () => {
+      const r = unfinished("price-elsewhere");
+      const paid = { cost_basis: { kind: "cash", source: "fixture" } };
+      const elsewhere = frame(r, "completed", { usage: { cost_usd: 3, ...paid } });
+      const read = await details(r, [
+        started(r),
+        elsewhere,
+        used(r, { usd: 2, ...PAID }),
+        elsewhere,
+        row(r, { usd: 2, ...PAID }),
+      ]);
+      expect(read.slice(1).map(({ budget }) => budget)).toMatchObject([
+        cash(3),
+        cash(5),
+        cash(8),
+        cash(8),
+      ]);
+      expect(read.at(-1)!.attemptExecution).toEqual([spent("a01", { cash: 8 })]);
+
+      // The only charge of a log without origins keeps its old estimate.
+      const old = unfinished("price-elsewhere-old");
+      const { budget } = await last(old, [
+        started(old),
+        frame(old, "completed", { usage: { cost_usd: 9 } }),
+      ]);
+      expect(budget).toMatchObject({ spendUsd: 9, remainingUsd: 1, estimated: true });
+      expect(budget.cashKnowledge).toBeUndefined();
+    });
+
+    it("ignores an amount the settlement would refuse", async () => {
+      const r = unfinished("negative");
+      const read = await readings(r, [
+        started(r),
+        used(r, { usd: 2, ...PAID }),
+        used(r, { usd: -1, ...PAID }),
+        row(r, { usd: -1, ...PAID }),
+      ]);
+      expect(read.slice(1)).toMatchObject([cash(2), cash(2), cash(2)]);
+    });
+
+    describe("in a thread's bounded history", () => {
+      const history = (r: Fixture) =>
+        projectHistoryRun(r.record, {
+          waitingOnUser: false,
+          asyncQuestionsOnly: false,
+          operator: null,
+          childRunIds: [],
+        }).run;
+      const list = { usd: 5, ...LIST };
+      const paid = { usd: 2, ...PAID };
+      const filler = (r: Fixture) =>
+        frame(r, "message", { text: "x".repeat(1_000) }).repeat(
+          Math.ceil(THREAD_HISTORY_EVENT_BYTES / 1_000),
+        );
+
+      it("reads a tail without a settlement as unknown and incomplete", async () => {
+        const cases: [string, (r: Fixture) => [string, string]][] = [
+          ["paid", (r) => [used(r, list) + row(r, list), used(r, paid) + row(r, paid)]],
+          // An older engine's row names nothing; the frame that did is cut off.
+          ["untyped", (r) => [used(r, list), row(r, { usd: 5 })]],
+          ["silent", (r) => [used(r, paid) + row(r, paid), ""]],
+        ];
+        for (const [name, log] of cases) {
+          const r = unfinished(`history-${name}`);
+          const [early, late] = log(r);
+          writeFileSync(r.path, started(r) + early + late);
+          const complete = history(r);
+          expect(complete.budget).toEqual((await bothLanes(r.record)).budget);
+          expect(complete.budget.evidence).toBe("complete");
+
+          writeFileSync(r.path, started(r) + early + filler(r) + late);
+          const cut = history(r);
+          expect(cut.budget).toMatchObject({ ...unknown(null), evidence: "incomplete" });
+          expect(cut.spendUsd).toBeNull();
+        }
+      });
+
+      it("reads a lone settlement the tail starts at, but not one it cuts into", () => {
+        const r = unfinished("history-boundary");
+        const settlement = settled(r, 0.25, 5);
+        const message = frame(r, "message", { text: "" });
+        const tail = (bytes: number) => {
+          const pad = "x".repeat(bytes - Buffer.byteLength(settlement + message));
+          return settlement + message.replace('"text":""', `"text":"${pad}"`);
+        };
+        writeFileSync(r.path, started(r) + used(r, list) + tail(THREAD_HISTORY_EVENT_BYTES));
+        expect(history(r).budget).toMatchObject({ ...exact(0.25, 5), evidence: "complete" });
+
+        writeFileSync(r.path, started(r) + used(r, list) + tail(THREAD_HISTORY_EVENT_BYTES + 1));
+        expect(history(r).budget).toMatchObject({ ...unknown(null), evidence: "incomplete" });
+      });
+
+      it("keeps a settlement in the tail, or a decision, in charge", () => {
+        const r = unfinished("history-settled");
+        writeFileSync(r.path, started(r) + used(r, list) + filler(r) + settled(r, 0.25, 5));
+        expect(history(r).budget).toMatchObject({ ...exact(0.25, 5), evidence: "complete" });
+
+        writeFileSync(r.path, started(r) + used(r, list) + filler(r) + row(r, paid));
+        r.write(
+          "arbitration/decision.yaml",
+          DecisionRecord.parse({
+            winner: "a01",
+            facts: makeOutcomeFacts("succeeded"),
+            budget_summary: { spend_usd: 1, valuation_usd: 5, valuation_knowledge: "exact" },
+          }),
+        );
+        expect(history(r).budget).toMatchObject({
+          spendUsd: 1,
+          remainingUsd: 9,
+          valuationUsd: 5,
+          source: "decision",
+          evidence: "complete",
+        });
+      });
+    });
+
+    it("keeps every amount but a bounded record of usages that never get a row", async () => {
+      const r = unfinished("rowless");
+      const usage = used(r, { usd: 0.25, ...LIST });
+      const kept: number[] = [];
+      for (const count of [100, 1_000]) {
+        writeFileSync(r.path, started(r) + usage.repeat(count));
+        const { budget } = readRunEventFacts(r.record);
+        expect(budgetValuation(budget).valuationUsd).toBe(count / 4);
+        kept.push(JSON.stringify([...budget.latestUsage, ...budget.attempts]).length);
+      }
+      expect(kept[1]! - kept[0]!).toBeLessThan(10);
+    });
+
+    it("leaves an older settlement without knowledge in charge", async () => {
+      const r = unfinished("legacy-cash");
+      const read = await details(r, [
+        started(r),
+        used(r, { usd: 0.25 }),
+        r.line("budget.cash", { cash_spend_usd: 0.25, estimated: false }),
+        used(r, { usd: 0.5, ...LIST }),
+      ]);
+      for (const { budget, attemptExecution } of read.slice(2)) {
+        expect(budget).toMatchObject({ spendUsd: 0.25, estimated: false, remainingUsd: 9.75 });
+        expect(budget.cashKnowledge).toBeUndefined();
+        expect(attemptExecution).toBeUndefined();
+      }
+    });
+
+    describe("beside a decision", () => {
+      const decided = (id: string, budget_summary: Record<string, unknown>) => {
+        const r = run(id);
+        r.write(
+          "arbitration/decision.yaml",
+          DecisionRecord.parse({
+            winner: "a01",
+            facts: makeOutcomeFacts("succeeded"),
+            budget_summary,
+          }),
+        );
+        return r;
+      };
+
+      it("a stated unknown total is unknown, whatever certainty the events carry", async () => {
+        const r = decided("decision-unknown", { spend_usd: null, controllable_cash_usd: 0.5 });
+        const read = await readings(r, [
+          started(r),
+          used(r, { usd: 0.25, ...PAID }),
+          r.line("budget.cash", { cash_spend_usd: 0.25, estimated: false }),
+          settled(r, 0.25),
+        ]);
+        for (const budget of read)
+          expect(budget).toMatchObject({
+            cashKnowledge: "unknown",
+            spendUsd: null,
+            controllableSpendUsd: 0.5,
+            remainingUsd: 9.5,
+            estimated: true,
+            source: "decision",
+          });
+      });
+
+      it("a stated unknown cap-governed part leaves neither a total nor a remainder", async () => {
+        const r = decided("decision-all-unknown", { spend_usd: null, controllable_cash_usd: null });
+        for (const budget of await readings(r, [started(r), settled(r, 0.25)]))
+          expect(budget).toMatchObject({
+            cashKnowledge: "unknown",
+            spendUsd: null,
+            controllableSpendUsd: null,
+            remainingUsd: null,
+            estimated: true,
+            source: "decision",
+          });
+      });
+
+      it("one from before the split states nothing by its null total", async () => {
+        const r = decided("decision-old", { spend_usd: null });
+        const [before, after] = await readings(r, [started(r), settled(r, 0.25)]);
+        expect(before).toMatchObject({ spendUsd: null, estimated: false, source: "unknown" });
+        expect(before!.cashKnowledge).toBeUndefined();
+        expect(after).toMatchObject({ ...exact(0.25), source: "events" });
       });
     });
   });

@@ -342,6 +342,78 @@ describe("account resources inside quota owner", () => {
     }
   });
 
+  it.each([
+    ["in the reset's own millisecond", 0],
+    ["a second before the reset", 1000],
+  ])(
+    "calls quota read %s stale on display and unknown to routing, including replay",
+    (_when, ms) => {
+      const j = journal();
+      let now = at;
+      const registry = new QuotaRegistry(j, [], () => now);
+      registry.upsert(snapshot(target));
+      registry.upsert(snapshot(sibling));
+      now = new Date(at.getTime() + ms);
+      registry.invalidateAccountResources(target);
+      const freshness = (snapshots: readonly QuotaSnapshot[]) =>
+        Object.fromEntries(snapshots.map((s) => [s.subject.subject_id, s.freshness]));
+      for (const view of [registry, new QuotaRegistry(j, [], () => now)]) {
+        expect(freshness(view.read().snapshots)).toEqual({
+          "codex-default": "stale",
+          other: "fresh",
+        });
+        // A stale poll may still date a started week (INV-135); this one may not.
+        const admission = view.readAdmission().snapshots;
+        expect(freshness(admission)).toEqual({ "codex-default": "unknown", other: "fresh" });
+        // What it saw spent keeps blocking the account until its own reset.
+        expect(admission.find((s) => s.subject.subject_id === target.profile_id)).toMatchObject({
+          constraints: snapshot(target).constraints,
+        });
+      }
+    },
+  );
+
+  it("lets the Codex poll that denied ordinary usage date no week for it, and nothing else", async () => {
+    let now = at;
+    const poll = snapshot(target);
+    poll.constraints[0]!.used_ratio = 0.9;
+    const payerId = "a".repeat(64);
+    const registry = new QuotaRegistry(
+      journal(),
+      [
+        async () => ({
+          snapshots: [poll],
+          codexCreditPayers: [
+            {
+              profileId: target.profile_id,
+              payerId,
+              observedAt: poll.observed_at,
+              ordinaryUsageAllowed: false,
+            },
+          ],
+        }),
+      ],
+      () => now,
+      undefined,
+      undefined,
+      { currentPayer: () => payerId },
+    );
+    await registry.refresh();
+    // While the denial blocks, the row carries that fact alone and stays a plain reading besides.
+    const [denied] = registry.readAdmission().snapshots;
+    expect(denied).toMatchObject({ freshness: "fresh", includedUsageDenied: true });
+    expect(denied).not.toHaveProperty("datesNoWeek");
+    now = new Date(at.getTime() + 300_001);
+    // The denial no longer blocks. The poll has only aged, like any other: the order alone
+    // reads that it still dates no week for ordinary usage (INV-135).
+    const [lapsed] = registry.readAdmission().snapshots;
+    expect(lapsed).toMatchObject({ freshness: "stale", datesNoWeek: "ordinary_usage" });
+    expect(lapsed).not.toHaveProperty("includedUsageDenied");
+    const [shown] = registry.read().snapshots;
+    expect(shown!.freshness).toBe("stale");
+    expect(shown).not.toHaveProperty("datesNoWeek");
+  });
+
   it("preserves fresh admission evidence after a confirmed no-effect reset and a failed source read", async () => {
     const j = journal();
     const registry = new QuotaRegistry(

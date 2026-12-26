@@ -16,6 +16,7 @@ export const poolRankArgs = (
   readyProfileIds: ready,
   excludedProfileIds: ctx.excludedProfileIds,
   headroomThreshold: ctx.policy.headroom_threshold,
+  order: ctx.policy.order,
   requestKind: ctx.requestKind,
   model: ctx.model,
   observations: ctx.observations,

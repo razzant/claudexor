@@ -456,13 +456,33 @@ extension AppModel {
         }
     }
 
-    /// The pool `next_up` verdict is a separately expiring slice of the
-    /// accounts projection (unified account model: routing facts ride ONLY the
-    /// `accountPools` carrier). Invalidating it never fabricates `.none` and
-    /// never touches the profile rows' Enabled/identity facts.
-    func authoritativeNextUp(for harnessId: String) -> ControlPoolNextUp? {
+    /// The pool verdict, `next_up` with the order it was picked by, is a separately
+    /// expiring slice of the accounts projection (unified account model: routing
+    /// facts ride ONLY the `accountPools` carrier). Invalidating it never fabricates
+    /// `.none` and never touches the profile rows' Enabled/identity facts.
+    func authoritativePool(for harnessId: String) -> HarnessAccountPool? {
         guard accountsNextUpAuthorityFresh[activeExecutionLocation] == true else { return nil }
-        return activeAccountPools.first { $0.harnessId == harnessId }?.nextUp
+        return activeAccountPools.first { $0.harnessId == harnessId }
+    }
+
+    func authoritativeNextUp(for harnessId: String) -> ControlPoolNextUp? {
+        authoritativePool(for: harnessId)?.nextUp
+    }
+
+    /// Call with each settings read: an order other than the one a held pool was
+    /// picked by (another client changed it) expires that location's verdict,
+    /// until the next full refresh. Settings never supply a verdict or its order.
+    /// An unreported order, or a harness settings lists none for, decides nothing.
+    func expireNextUpPickedByAnotherOrder(
+        _ settings: SettingsSnapshot, at locationID: ExecutionLocationID
+    ) {
+        let pools = locationID == .local ? accountPools : remoteAccountPools[locationID] ?? []
+        let outdated = pools.contains { pool in
+            guard let order = pool.order, settings.profileOrders?[pool.harnessId] != nil
+            else { return false }
+            return order != settings.harnesses?[pool.harnessId]?.profileOrder ?? "default"
+        }
+        if outdated { accountsNextUpAuthorityFresh[locationID] = false }
     }
 
 }
