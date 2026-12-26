@@ -4039,7 +4039,8 @@ config dir's OAuth token transiently (see Design constraints). Right before the
 launch `claude auth status` runs again with the same launcher, working directory
 and environment as inference. `harness-claude/src/model-launch.ts` owns passive
 executable identity and raw inference capture. The adapter compares that identity
-across discovery, login and the dispatch write; a change invalidates the proof.
+across discovery, the version check a cache option or a PDF needs, login and the
+dispatch write; a change invalidates the proof.
 Use an absolute path for overrides: a relative path may resolve differently in
 the daemon and the launch directory. A logout or
 a login other than claude.ai stops it as `auth_required`, an unreadable or only
@@ -4066,29 +4067,84 @@ part, and with unchanged rules and functions the prompt prefix stays identical
 as history grows. On stock CLI 2.1.355, 2.1.357 and 2.1.358 against a loopback
 provider the CLI places three of the provider's four prompt-cache breakpoints:
 two on its system blocks and one at the end of the request, behind an
-environment section it appends after the user frame. None falls on the history,
-so growth alone never makes it reusable. `options.cachePrefixMessages` puts the
-fourth on the last block of the last record the caller will repeat, and the CLI
-forwards it unchanged. Leading system and developer records are joined into the
-one system prompt, so no breakpoint falls between them. There is no room for a second one, and each frame would
-be a turn of its own, so the prefix cannot be split into several. The provider
-refuses a one-hour entry after a five-minute one, while the CLI picks its own
-lifetime by login and drops to five minutes inside a launch when usage credits
-start. A step with a cache option therefore states one lifetime for all of them
-(`CLAUDE_CODE_PROMPT_CACHE_TTL`, read since Claude Code 2.1.242), and
-`modelStepCache` in `harness-claude/src/prompt-cache.ts` is its one owner.
-Native controls the daemon inherited stay in force: `FORCE_PROMPT_CACHING_5M`
-outranks the caller's lifetime, as in the CLI, and a caller that names none
-follows an inherited one. `DISABLE_PROMPT_CACHING` also removes the caller's
-breakpoint, and so does `DISABLE_PROMPT_CACHING_<FAMILY>` when the requested
-name, the model it resolves to or another alias of that model names the family,
-or when the selected catalog does not resolve the alias. Only Claude Code
-2.1.355 or later, the first release seen forwarding a breakpoint, is sent one;
-for an older or unidentified CLI the option counts as absent, and the catalog's
-`supportedOptions` lists only what the installed version is proven to honor. A
-later CLI that places a fourth breakpoint of its own would exceed the provider's
-limit, so the loopback case (`model-cache-loopback.test.ts`) is the one to repeat
-on a new release. The caller-side contract is in
+environment section it appends after the user frame. While the system prompt is
+whole, none falls on the history, so growth alone never makes it reusable.
+`options.cachePrefixMessages` puts the fourth on the last block of the last record
+the caller will repeat, and the CLI forwards it unchanged. There is no room for a
+second one, and each frame would be a turn of its own, so the prefix cannot be
+split into several.
+
+Leading system and developer records are joined into the one system prompt.
+`options.cacheSystemMessages` cuts it after that many of them with the line
+`__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`, at which
+[the CLI splits the file](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts#cache-the-static-part-of-a-custom-prompt)
+and which it removes. The CLI then marks the end of each part and no longer its
+own identity block, so its breakpoints stay three. Ahead of them all comes its
+[attribution line](https://code.claude.com/docs/en/llm-gateway-protocol#system-prompt-attribution-block),
+a block of its own that changes in every launch. Anthropic documents that its
+endpoint drops it before it reads the prompt, and a step inherits no other
+endpoint. JSON escapes every line break in a record, so caller text cannot form
+the boundary line. That line is documented from 2.1.275, but the count of
+breakpoints was seen from 2.1.355, so only that version or a later one is sent it,
+never with caching turned off and never without a record after it, since there
+would be no second part to mark.
+
+On a direct connection the CLI marks the first part `scope: "global"`. That part
+is the caller's own text, so every split launch also sets the documented
+[`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`](https://code.claude.com/docs/en/llm-gateway-protocol),
+over an inherited value too. On a stand that answered as `api.anthropic.com`
+neither part then had a scope, and the `ttl` of every breakpoint, effort, adaptive
+thinking and the limits the CLI states stayed the same. The request loses the
+field that manages earlier thinking (there is none to manage), the one that asks
+for diagnostics, the display setting of thinking, the effort repeated on the
+environment section, the `DeferredToolPlaceholder` tool and eleven of its fifteen
+`anthropic-beta` values. Tools or system prompt thus differ from an unsplit
+step's, so a conversation that starts or stops splitting writes its whole prompt
+again once. One of those values is `extended-cache-ttl-2025-04-11`. Anthropic
+[has not required it](https://platform.claude.com/docs/en/release-notes/overview)
+for a one-hour `ttl` since August 2025, but Claude Code's
+[gateway page](https://code.claude.com/docs/en/llm-gateway-protocol#requests-and-defaults-by-connection-method)
+still names it. A `ttl` is only a request: whether a subscription then writes for
+an hour has not been measured, and `promptCacheTtl` in `appliedOptions` returns
+what its usage reported. The last breakpoint moves from the environment section to
+the caller's last block. There the next step can find a history that only grew, by
+up to 19 blocks, even without `cachePrefixMessages`, which still ends the repeated
+records ahead of a tail that changes. The CLI also stops reporting thinking
+estimates; a reply that breaks off while thinking is then known only by the tokens
+its result counts.
+
+The provider refuses a one-hour entry after a five-minute one, while the CLI picks
+its own lifetime by login and drops to five minutes inside a launch when usage
+credits start. A step with `cachePrefixMessages` or `promptCacheTtl` therefore
+states one lifetime for all breakpoints (`CLAUDE_CODE_PROMPT_CACHE_TTL`, read since
+Claude Code 2.1.242). `cacheSystemMessages` alone adds no breakpoint to the CLI's
+own, which agree, so it leaves their lifetime to the CLI. `modelStepCache` in
+`harness-claude/src/prompt-cache.ts` is the one owner of these choices.
+
+Native controls the daemon inherited stay in force, on Windows in any spelling of
+their names. `FORCE_PROMPT_CACHING_5M` outranks the caller's lifetime, as in the
+CLI, and a caller that names none follows an inherited one. `DISABLE_PROMPT_CACHING`
+also removes the caller's breakpoint, and so does `DISABLE_PROMPT_CACHING_<FAMILY>`
+when the requested name, the model it resolves to or another alias of that model
+names the family, or when the selected catalog does not resolve the alias. Beside a
+`CLAUDE_CODE_EXTRA_BODY` with a `cache_control` of its own a step places no
+breakpoint and does not cut the prompt, since the provider refuses a fifth; the
+lifetime a caller names still governs the CLI's own. An administrator's
+[managed policy](https://code.claude.com/docs/en/managed-settings) outranks the
+environment of a launch, also with an empty `--setting-sources`, and the adapter
+neither reads one nor works around it. On the stand a policy that set
+`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` to `0` or to an empty string brought the
+global scope back, one that forced five minutes left the caller's one-hour
+breakpoint behind five-minute ones, which the provider refuses, and one that turned
+caching off left only the caller's breakpoint. INTEGRATIONS says which options to
+leave out under one.
+
+Only Claude Code 2.1.355 or later, the first release seen forwarding a breakpoint,
+is sent one; an older or unidentified CLI gets the request it would get without the
+option, and the catalog's `supportedOptions` lists only what the installed version
+is proven to honor. A later CLI that places a fourth breakpoint of its own would
+exceed the provider's limit, so the loopback case (`model-cache-loopback.test.ts`)
+is the one to repeat on a new release. The caller-side contract is in
 [INTEGRATIONS](INTEGRATIONS.md#claude-code-model-source). No real cache hit or
 subscription usage has been measured, and
 `cacheKey` is accepted and not applied. The CLI can also declare a reserved
@@ -4176,9 +4232,10 @@ typed failure takes precedence over `context_overflow`. That code also types a
 conversation refused by size: `terminal_reason: "prompt_too_long"` (the
 provider's HTTP 400), or `"blocking_limit"` (the CLI's own check) together with
 `api_error: "prompt_too_long"`, since the terminal name alone proves no size.
-The CLI's own check comes before the next request, whatever the launch sent
-earlier: an attempt that broke mid-stream is resent without an `api_retry`
-frame, and an announced compaction may have sent a summary request.
+The CLI's own check does not count the system prompt. It comes before the next
+request, whatever the launch sent earlier: an attempt that broke mid-stream is
+resent without an `api_retry` frame, and an announced compaction may have sent a
+summary request.
 `blocking_limit` is therefore `not_started` only if the one result itself states
 zero for every input and output count and an empty `modelUsage`, and the stream
 shows no response, retry, compaction, unreadable line or cut. `usage` is the
@@ -4191,10 +4248,16 @@ models when they differ. `total_cost_usd` is an estimated valuation only if all
 reported `modelUsage` rows give `costBasis: list`. Cash is unknown. A launch that
 never started is `transport_not_delivered` with no generation; an API error or a
 missing result after any output is `incomplete` with generation `started`, never
-retryable. A failed retry without output, a truncated capture or conflicting
-results cannot establish that no generation started. Remote URLs,
-non-`auto` detail, files, other part types and images outside the CLI's declared
-types and limits are typed `unsupported_input`, never stripped;
+retryable. A failed retry without output, an announced compaction, a truncated
+capture, conflicting results or a result that counts tokens cannot establish that no
+generation started. Tokens are counted by any input above zero in `usage`, cache
+writes of either lifetime included, or by any token in a `modelUsage` row; those rows
+total the session, and a raw step is all of its session. A content refusal read in
+full (`stop_reason: "refusal"`) is no API error: it is `failed` under its own code
+and never retryable, whatever its result counts. Remote URLs, non-`auto` image
+detail, any file but an [inline PDF](INTEGRATIONS.md#claude-code-model-source) in a
+user or tool message, other part types and images outside the CLI's declared types
+and limits are typed `unsupported_input`, never stripped;
 `processingPreference`, `maxOutputTokens`, `temperature` and `serviceTier` are
 refused as `unsupported_parameter`.
 
@@ -9952,9 +10015,11 @@ and a Claude Code turn with an inline PDF (`source: claude_stream_json`) that ma
 have reached the model without a usable answer are the same refusal, so the PDF
 does not go to another Claude account. A Claude HTTP 4xx answer other than 408
 and 421 is an ordinary failure when the CLI's whole output was read and shows no
-model work (output, thinking, a tool call, a compaction it began or counted input):
+model work (output, thinking, a tool call, a compaction it began or input counted in
+`usage`, cache writes of either lifetime included):
 account rotation and the quota reset time still apply. An earlier turn's result in
-a resumed session is no such sign. An image alone has no such
+a resumed session is no such sign, nor are the session totals in `modelUsage`, which
+still count that turn. An image alone has no such
 refusal and is retried together with the text. `delivery_unknown` also stops the
 solo Plan fallback to the next harness; `vendor_not_retryable` alone does not.
 A Stop or run deadline

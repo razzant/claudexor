@@ -9,7 +9,7 @@ import {
 } from "./capability-profile.js";
 import { isSuccessResultFrame } from "./interactive.js";
 import { FOREIGN_RESULT } from "./live-input.js";
-import { announcesCompaction, counter, record, showsGeneration } from "./model-frames.js";
+import { announcesCompaction, countsInput, record, showsGeneration } from "./model-frames.js";
 
 type Attachment = HarnessRunSpec["attachments"][number];
 type Unavailable = Extract<HarnessRequestRefusal, { kind: "native_attachment_unavailable" }>;
@@ -114,14 +114,6 @@ type PdfResult = {
  * reads it (harness-raw-api, `httpFailure`): 408, 421 and 5xx prove nothing about the file. */
 const refusedUnread = (status: unknown): boolean =>
   typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 421;
-
-/** A result whose account counts input, new or cached: the provider took in what was sent. */
-function countsInput(frame: Record<string, unknown>): boolean {
-  const usage = record(frame.usage);
-  return ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].some(
-    (name) => (counter(usage?.[name]) ?? 0) > 0,
-  );
-}
 
 /** A frame after which the model may have read the file: a sign of its work, as the direct model
  * call reads one, a compaction the CLI began, input a result counted, a tool's result, or a

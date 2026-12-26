@@ -23,6 +23,21 @@ const FIRST_READING_CLI = [2, 1, 242] as const;
  * unchanged beside exactly three of its own, one below the provider's limit of
  * four (also seen on 2.1.357 and 2.1.358; model-cache-loopback.test.ts). */
 const FIRST_FORWARDING_CLI = [2, 1, 355] as const;
+/** Claude Code splits a `--system-prompt-file` at the first line that holds only
+ * this, removes the line and ends each part in a cache breakpoint:
+ * https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts */
+export const SYSTEM_PROMPT_BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
+/** The first release seen to split there and still place exactly three breakpoints.
+ * The line is documented from 2.1.275; an older CLI would hand it to the model as text. */
+const FIRST_SPLITTING_CLI = FIRST_FORWARDING_CLI;
+/** Goes with every split prompt, and with no other. On a direct connection the
+ * CLI otherwise marks the first part `scope: "global"`, and that part holds the
+ * caller's own text. This documented control leaves both breakpoints without a
+ * scope, unless a managed policy turns it off: a policy outranks the launch's
+ * environment, and nothing here reads one. What else it takes from the request
+ * is in docs/ARCHITECTURE.md; a raw step misses only the CLI's thinking
+ * estimates, for which `generationOf` reads the counted tokens. */
+export const SPLIT_PROMPT_ENV = { CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" };
 
 /** An explicit lifetime governs both buckets. Default adds and removes nothing,
  * so native defaults, profile settings and inherited variables stay in effect. */
@@ -38,16 +53,26 @@ export function withClaudePromptCacheTtl(spec: HarnessRunSpec): HarnessRunSpec {
  * proves nothing, so it lists none. */
 export function modelStepCacheOptions(
   version: unknown,
-): Array<"cachePrefixMessages" | "promptCacheTtl"> {
+): Array<"cachePrefixMessages" | "cacheSystemMessages" | "promptCacheTtl"> {
   const from = (first: readonly number[]) => (compareVersion(version, first) ?? -1) >= 0;
   return [
     ...(from(FIRST_FORWARDING_CLI) ? (["cachePrefixMessages"] as const) : []),
+    ...(from(FIRST_SPLITTING_CLI) ? (["cacheSystemMessages"] as const) : []),
     ...(from(FIRST_READING_CLI) ? (["promptCacheTtl"] as const) : []),
   ];
 }
 
 export const asksForCache = (options: ModelCallOptions): boolean =>
-  options.cachePrefixMessages !== undefined || options.promptCacheTtl !== undefined;
+  options.cachePrefixMessages !== undefined ||
+  options.cacheSystemMessages !== undefined ||
+  options.promptCacheTtl !== undefined;
+
+/** The child's environment by the names the CLI looks up. Windows ignores their
+ * case, so a control inherited there in another spelling is in force too. */
+const asRead = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+  process.platform === "win32"
+    ? Object.fromEntries(Object.entries(env).map(([name, value]) => [name.toUpperCase(), value]))
+    : env;
 
 /** Whether a native control turns caching off for this model. The CLI applies
  * `DISABLE_PROMPT_CACHING_<FAMILY>` to the model that family's alias stands for,
@@ -75,30 +100,60 @@ function cachingDisabled(
   return off.some((family) => names.includes(family));
 }
 
+/** Whether an extra request body has a `cache_control` key at any depth, however
+ * JSON spells it. The body is read as the CLI reads it: a byte-order mark is
+ * skipped, and text that is no JSON object adds nothing to the request. A parse
+ * error stays here, because its message can quote the value. */
+function bringsBreakpoint(extraBody: string | undefined): boolean {
+  if (!extraBody) return false;
+  let found = false;
+  try {
+    const body: unknown = JSON.parse(extraBody.replace(/^\uFEFF/, ""), (key, value: unknown) => {
+      found ||= key === "cache_control";
+      return value;
+    });
+    return found && !Array.isArray(body);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * What a raw model step does about the prompt cache: the lifetime its own
- * breakpoint carries (null places none) and the variable that gives the CLI's
- * breakpoints the same one. They must agree: the provider refuses a one-hour
- * entry after a five-minute one, and the CLI's default depends on the login and
- * its usage credits. `env` is the composed child environment. Its native
- * controls stay as they are and are followed in the CLI's own order:
+ * breakpoint carries (null places none), whether the system prompt may go out
+ * in two parts, and the variable that gives the CLI's breakpoints that lifetime.
+ * Lifetimes must agree: the provider refuses a one-hour entry after a
+ * five-minute one, and the CLI's default depends on the login and its usage
+ * credits. `childEnv` is the composed child environment. Its native controls
+ * stay as they are and are followed in the CLI's own order:
  * `FORCE_PROMPT_CACHING_5M` over the caller's lifetime, that over an inherited
  * one. `resolutions` are those of the catalog read the operation selected. A
- * request that asks for nothing, or only for a breakpoint this CLI is not known
- * to forward, launches exactly as before.
+ * request that asks for nothing, or only for a breakpoint or a split this CLI is
+ * not known to support, launches exactly as before. A lifetime the caller names
+ * is set on any version, also on one that may not read it. A split alone names
+ * none: both parts carry the CLI's own breakpoints, which agree without one.
  */
 export function modelStepCache(
   options: ModelCallOptions,
   model: string,
   resolutions: ReadonlyMap<string, string> | undefined,
-  env: NodeJS.ProcessEnv,
+  childEnv: NodeJS.ProcessEnv,
   version: unknown,
-): { breakpoint: PromptCacheTtl | null; env: Record<string, string> } {
-  const marks =
-    options.cachePrefixMessages !== undefined &&
-    modelStepCacheOptions(version).includes("cachePrefixMessages") &&
-    !cachingDisabled(model, resolutions, env);
-  if (!marks && options.promptCacheTtl === undefined) return { breakpoint: null, env: {} };
+): { breakpoint: PromptCacheTtl | null; splitSystem: boolean; env: Record<string, string> } {
+  const env = asRead(childEnv);
+  // An extra request body with a breakpoint of its own could make a fifth, which the
+  // provider refuses: beside it the step places none and splits nothing. A lifetime the
+  // caller names still governs the CLI's own breakpoints.
+  const honored =
+    cachingDisabled(model, resolutions, env) || bringsBreakpoint(env.CLAUDE_CODE_EXTRA_BODY)
+      ? []
+      : modelStepCacheOptions(version);
+  const takes = (option: "cachePrefixMessages" | "cacheSystemMessages") =>
+    options[option] !== undefined && honored.includes(option);
+  const marks = takes("cachePrefixMessages");
+  const splitSystem = takes("cacheSystemMessages");
+  if (!marks && options.promptCacheTtl === undefined)
+    return { breakpoint: null, splitSystem, env: {} };
   const variable = CLAUDE_PROMPT_CACHE_TTL_ENV[0];
   const inherited = PromptCacheTtl.safeParse(env[variable]).data;
   const ttl = envFlag(env.FORCE_PROMPT_CACHING_5M)
@@ -106,7 +161,7 @@ export function modelStepCache(
     : (options.promptCacheTtl ??
       inherited ??
       (envFlag(env.ENABLE_PROMPT_CACHING_1H) ? "1h" : "5m"));
-  return { breakpoint: marks ? ttl : null, env: { [variable]: ttl } };
+  return { breakpoint: marks ? ttl : null, splitSystem, env: { [variable]: ttl } };
 }
 
 /** The lifetime one result's usage reports for its writes; null when it
@@ -187,7 +242,7 @@ export function claudePromptCacheObserver(spec: HarnessRunSpec) {
     ? claudePromptCacheOverrides(
         submitted,
         spec.model_hint,
-        composeSpawnEnv(spec.env_inheritance, spec.env),
+        asRead(composeSpawnEnv(spec.env_inheritance, spec.env)),
       )
     : [];
   let split: WriteSplit | null | undefined;

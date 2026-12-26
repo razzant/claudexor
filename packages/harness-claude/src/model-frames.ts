@@ -178,6 +178,42 @@ export const announcesCompaction = (frame: Record<string, unknown>): boolean =>
   frame.subtype === "status" &&
   (frame.status === "compacting" || nonBlank(frame.compact_result) !== null);
 
+const anyAboveZero = (counts: unknown, names: readonly string[]): boolean =>
+  names.some((name) => (counter(record(counts)?.[name]) ?? 0) > 0);
+
+/** A result whose usage counts input, new or cached, the writes of either lifetime included:
+ * the provider took in what was sent. One positive count shows it, though a missing one leaves
+ * the total (claudeUsage) unknown. The model call and an agent's PDF turn share this rule. */
+export function countsInput(frame: Record<string, unknown>): boolean {
+  const usage = record(frame.usage);
+  return (
+    anyAboveZero(usage, [
+      "input_tokens",
+      "cache_read_input_tokens",
+      "cache_creation_input_tokens",
+    ]) ||
+    anyAboveZero(usage?.cache_creation, ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"])
+  );
+}
+
+/** What a `modelUsage` row counts. Its limits, prices and names are no sign of work. */
+const MODEL_TOKENS = [
+  "inputTokens",
+  "cacheReadInputTokens",
+  "cacheCreationInputTokens",
+  "cacheCreationEphemeral5mInputTokens",
+  "cacheCreationEphemeral1hInputTokens",
+  "outputTokens",
+  "thinkingTokens",
+];
+
+/** A result whose `modelUsage` counts a token of any model. These are the session's totals:
+ * Claude Code repeats earlier turns in them beside a turn refused at once, also in a process
+ * that only resumed the session (seen on 2.1.355, 2.1.357 and 2.1.358). They are the launch's
+ * own only for a raw step, which starts a session; a PDF turn reads `countsInput` alone. */
+const countsModelTokens = (frame: Record<string, unknown>): boolean =>
+  Object.values(record(frame.modelUsage) ?? {}).some((row) => anyAboveZero(row, MODEL_TOKENS));
+
 /** A frame line must be valid UTF-8; a byte order mark stays and is not JSON. */
 const FRAME_TEXT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -352,11 +388,18 @@ export function rateLimitReceipts(now: () => number) {
 }
 
 /** Started once any frame shows it (a later result never takes it back).
- * Without one, a retry or an unreadable line may still hide a generation;
- * only a clean, fully read first request did not start one. */
+ * Without one, a retry, an unreadable line, a compaction the CLI announced or
+ * tokens a result counts may still hide a generation: a summary request that broke
+ * off leaves no count, and a count may be all that is left of a reply that broke
+ * off while thinking. Only a clean, fully read first request that was refused did
+ * not start one. */
 export function generationOf(stream: ParsedStream): Generation {
   if (stream.generated) return "started";
-  return stream.apiRetries.length > 0 || stream.unreadable > 0 || stream.refusal !== null
+  return stream.apiRetries.length > 0 ||
+    stream.unreadable > 0 ||
+    stream.refusal !== null ||
+    stream.compacting ||
+    stream.results.some((frame) => countsInput(frame) || countsModelTokens(frame))
     ? "unknown"
     : "not_started";
 }

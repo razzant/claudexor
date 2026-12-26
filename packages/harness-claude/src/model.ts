@@ -62,7 +62,7 @@ import {
   spawnClaude,
   type ClaudeModelSpawnRequest,
 } from "./model-launch.js";
-import { claudeModelScratchRoot, openCallDir, releaseCallDir } from "./model-scratch.js";
+import { claudeModelScratchRoot, openCallDir, releaseCallDir, stepCwd } from "./model-scratch.js";
 import { emptyResult, mapClaudeRun, type ClaudeModelSpawnResult } from "./model-stream.js";
 import { resolvedSelector } from "./model-verdict.js";
 import { CLAUDE_PROGRAM } from "./program.js";
@@ -384,18 +384,30 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           );
         const effort = effortResolution.submitted;
         const env = modelStepEnv(context.profile);
+        // One launcher for the version and login checks and the launch, found from
+        // where the child runs and identified first: a change since voids the step.
+        const cwd = stepCwd(scratchRoot());
+        const bin = launcherIn(resolveBin(), cwd);
+        const launchIdentity = launcherIdentity(bin, env);
+        const launchChanged = () => launcherIdentity(bin, env) !== launchIdentity;
+        const asked =
+          asksForCache(request.options) && observeProgram(CLAUDE_PROGRAM, env, bin, { cwd });
+        // As in catalog(): the observer may first report an update already completed.
+        const begun = revision;
+        const cliVersion = asked ? (await asked).program?.version : null;
+        context.signal.throwIfAborted();
+        if (begun !== revision || launchChanged())
+          throw programChanged("during the version check; nothing was sent");
         const cache = modelStepCache(
           request.options,
           request.model,
           // A read a program change outlived is refused below, before the launch.
           resolutionsOf(context),
           composeSpawnEnv("mirror_native", env),
-          asksForCache(request.options) ? await installedVersion(env, resolveBin()) : null,
+          cliVersion,
         );
-        context.signal.throwIfAborted();
-        const rendered = renderClaudeModelPrompt(request, cache.breakpoint);
-        // The stable working directory and this step's own prompt file.
-        const { cwd, dir, systemPromptPath } = openCallDir(scratchRoot(), rendered.systemPrompt);
+        const rendered = renderClaudeModelPrompt(request, cache.breakpoint, cache.splitSystem);
+        const { dir, systemPromptPath } = openCallDir(scratchRoot(), rendered.systemPrompt);
         scratch = dir;
         const args = [
           "-p",
@@ -435,13 +447,9 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           parent_tool_use_id: null,
           uuid: newId(),
         })}\n`;
-        // One launcher for the proof and the launch, found from where the child runs.
-        const bin = launcherIn(resolveBin(), cwd);
         // The catalog read proved the login for selection, on the program then
         // installed (a change since voids it); the launch needs the vendor's verdict
         // again, just before it, with that launcher there. A change meanwhile voids it.
-        const launchIdentity = launcherIdentity(bin, env);
-        const launchChanged = () => launcherIdentity(bin, env) !== launchIdentity;
         const resolutions = resolutionsFor(context, launchIdentity);
         const proof = new AbortController();
         proofs.add(proof);
@@ -509,7 +517,7 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
             bin,
             args,
             cwd,
-            env: { ...env, ...cache.env },
+            env: { ...env, ...cache.env, ...rendered.env },
             input,
             abortSignal: context.signal,
           });

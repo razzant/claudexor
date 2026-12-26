@@ -28,6 +28,7 @@ const cli = process.env.CLAUDEXOR_TEST_CLAUDE_CLI;
 interface Mark {
   type: string;
   ttl?: string;
+  scope?: string;
 }
 interface Block {
   type: string;
@@ -69,11 +70,18 @@ interface Step {
   /** Set false when the test expects a typed non-completed outcome (e.g. content refusal). */
   expectCompleted?: boolean;
   onContentRefusal?: () => void;
+  /** Over the adapter's own environment. */
+  env?: Record<string, string>;
 }
 
 const LOGGED_IN = { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
 /** The input the provider counts for every response, a corrected one included. */
 const INPUT = { input_tokens: 7, cache_read_input_tokens: 40, cache_creation_input_tokens: 3 };
+/** The CLI's own line about itself; a direct connection gets a new one in every
+ * launch. Anthropic drops it before it reads a prompt only if it comes first, in
+ * an entry of its own:
+ * https://code.claude.com/docs/en/llm-gateway-protocol#system-prompt-attribution-block */
+const ATTRIBUTION = /^x-anthropic-billing-header: [^\n]+$/;
 /** How far back from its own mark a step finds the previous one (INTEGRATIONS). */
 const LOOKBACK = 19;
 
@@ -168,12 +176,19 @@ const lifetimes = (value: unknown): string[] =>
     : Object.entries(value).flatMap(([key, item]) =>
         key === "cache_control" ? [(item as Mark).ttl ?? "5m"] : lifetimes(item),
       );
+/** The scope of every breakpoint at any depth that names one. */
+const scopes = (value: unknown): string[] =>
+  value === null || typeof value !== "object"
+    ? []
+    : Object.entries(value).flatMap(([key, item]) =>
+        key === "cache_control" ? ((item as Mark).scope ?? []) : scopes(item),
+      );
 /** `cache_control` places a mark and is not content. */
 const unmarked = (value: unknown) =>
   JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : item));
 /** The bytes a breakpoint covers: `launch` proves that a request is exactly the
- * JSON of its parsed body. Block 0 of the system prompt is the CLI's own
- * billing line. */
+ * JSON of its parsed body, and that block 0 of the system prompt is only the
+ * CLI's `ATTRIBUTION`. */
 const through = (body: Body, end: number) =>
   unmarked([body.tools, body.system.slice(1), caller(body).slice(0, end + 1)]);
 /** All that the model reads. The CLI may write a lone text block as a string. */
@@ -191,7 +206,9 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
   let profile: CredentialProfile;
   /** Per launch, by its number in the URL: its raw requests, and the structured
    * replies it still gets before the valid default one. */
-  const launches: { raw: string[]; replies: unknown[] }[] = [];
+  const launches: { raw: { text: string; beta: string }[]; replies: unknown[] }[] = [];
+  /** The `anthropic-beta` values a request named beside its body. */
+  const betas = new WeakMap<Body, string[]>();
   /** Requests for anything but the loopback Messages API; each is refused. */
   const strays: string[] = [];
 
@@ -224,8 +241,10 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
         }
         const text = Buffer.concat(chunks).toString("utf8");
         const reply = launch.replies.shift() ?? { content: "ok", tool_calls: [] };
+        const beta = String(request.headers["anthropic-beta"] ?? "");
+        const nth = launch.raw.push({ text, beta });
         response.writeHead(200, { "content-type": "text/event-stream" });
-        for (const event of events(JSON.parse(text) as Body, reply, launch.raw.push(text)))
+        for (const event of events(JSON.parse(text) as Body, reply, nth))
           response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         response.end();
       });
@@ -239,9 +258,11 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
   beforeEach(() => {
-    // Native cache controls a developer's shell may carry.
+    // What a developer's shell may carry, in any case Windows takes: native cache
+    // controls and the switch a step has to ask for with `direct`.
     for (const name of Object.keys(process.env))
-      if (/PROMPT_CACH/.test(name)) vi.stubEnv(name, undefined);
+      if (/PROMPT_CACH|DISABLE_EXPERIMENTAL_BETAS|EXTRA_BODY|ASSUME_FIRST_PARTY/i.test(name))
+        vi.stubEnv(name, undefined);
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -265,6 +286,7 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
       picker,
       expectCompleted = true,
       onContentRefusal,
+      env,
     }: Partial<Step> = {},
   ): Promise<Launch> => {
     const id = launches.push({ raw: [], replies: [...replies] }) - 1;
@@ -306,6 +328,7 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
             CLAUDE_CODE_OAUTH_TOKEN: "dummy",
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
             DISABLE_AUTOUPDATER: "1",
+            ...env,
           },
         });
         stdout = exit.stdout.toString("utf8");
@@ -330,9 +353,13 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
       if (expectCompleted) expect(result).toMatchObject({ outcome: "completed", problem: null });
       const frames = stdout.split("\n").flatMap((line) => (line ? [JSON.parse(line)] : []));
       const { modelUsage } = frames.find((frame) => frame.type === "result") as Launch;
-      const bodies = launches[id]!.raw.map((text) => {
+      const bodies = launches[id]!.raw.map(({ text, beta }) => {
         const body = JSON.parse(text) as Body;
         expect(JSON.stringify(body)).toBe(text);
+        betas.set(body, beta.split(","));
+        const [own, ...rest] = body.system;
+        expect(own).toEqual({ type: "text", text: expect.stringMatching(ATTRIBUTION) });
+        expect(JSON.stringify([body.tools, rest])).not.toContain("x-anthropic-billing-header");
         return body;
       });
       return { bodies, result, modelUsage, models: picker ? (await read()).models : [] };
@@ -352,12 +379,21 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
     function: { name: "read", parameters: { type: "object", properties: {} } },
   };
   const system = { role: "system", content: "Be brief." };
+  const note = { role: "system", content: "Memory.\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nMore." };
   const first = [
     { role: "user", content: "Read \u2028 both files." },
     { role: "assistant", content: "One done.\nTwo next." },
   ];
   const clock = (time: string) => ({ role: "user", content: time });
   const history = [system, ...first, clock("12:01")];
+  const noted = [system, note, ...first, clock("12:01")];
+  /** The CLI's own switch to treat this base URL as Anthropic's. Undocumented, so
+   * the `shared` step proves that it still does. */
+  const direct = { _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: "1" };
+  /** That switch also has it ask Anthropic for account settings; the proxy refuses. */
+  const refusedAccountReads = () => {
+    for (const stray of strays.splice(0)) expect(stray).toBe("CONNECT api.anthropic.com:443");
+  };
 
   it.each([
     { step: "text", ttl: "5m", tools: [], grown: 1 },
@@ -418,6 +454,34 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
     for (const body of [asked, alone]) expect(reads(body)).toBe(reads(plain));
   });
 
+  it.each(["5m", "1h"] as const)(
+    "adds no mark to a request that an extra body already marks, and keeps %s",
+    async (ttl) => {
+      const own = { cache_control: { type: "ephemeral", ttl } };
+      vi.stubEnv("CLAUDE_CODE_EXTRA_BODY", JSON.stringify(own));
+      const hints = { cachePrefixMessages: 4, cacheSystemMessages: 1 };
+      const [plain, unnamed, named, alone] = await Promise.all([
+        step(noted),
+        step(noted, hints),
+        step(noted, { ...hints, promptCacheTtl: ttl }),
+        step(noted, { promptCacheTtl: ttl }),
+      ]);
+      // It lies on the request itself, beside the CLI's own three: the provider's four.
+      for (const [body, three] of [
+        [plain, "1h"],
+        [unnamed, "1h"],
+        [named, ttl],
+        [alone, ttl],
+      ] as const) {
+        expect(body).toMatchObject(own);
+        expect(lifetimes(body).sort()).toEqual([three, three, three, ttl].sort());
+        expect(marked(body.system)).toEqual([1, 2]);
+        expect(marked(caller(body))).toEqual([]);
+        expect(reads(body)).toBe(reads(plain));
+      }
+    },
+  );
+
   it("places no mark on a model whose family's caching the environment turns off", async () => {
     const both = { cachePrefixMessages: 3, promptCacheTtl: "1h" } as const;
     const names = ["opus", "fable"];
@@ -440,16 +504,34 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
   });
 
   it("keeps the breakpoint and its lifetime when the CLI corrects a structured reply", async () => {
+    const whole = { messages: history, hints: { cachePrefixMessages: 3 }, env: {} };
+    const hints = { cachePrefixMessages: 4, cacheSystemMessages: 1 };
+    // Per step: the marks on the system prompt and on the first request's records.
+    const steps = [
+      { ...whole, ttl: "5m", marks: [[1, 2], [1]] },
+      { ...whole, ttl: "1h", marks: [[1, 2], [1]] },
+      {
+        messages: noted,
+        hints,
+        env: direct,
+        ttl: "1h",
+        marks: [
+          [2, 3],
+          [1, 2],
+        ],
+      },
+    ] as const;
     const corrected = await Promise.all(
-      (["5m", "1h"] as const).map((ttl) =>
+      steps.map(({ messages, hints, env, ttl }) =>
         launch(
-          history,
-          { cachePrefixMessages: 3, promptCacheTtl: ttl },
-          { tools: [tool], replies: [{ content: 5 }, { content: "fixed", tool_calls: [] }] },
+          messages,
+          { ...hints, promptCacheTtl: ttl },
+          { tools: [tool], replies: [{ content: 5 }, { content: "fixed", tool_calls: [] }], env },
         ),
       ),
     );
-    for (const [index, ttl] of ["5m", "1h"].entries()) {
+    refusedAccountReads();
+    for (const [index, { ttl, marks }] of steps.entries()) {
       const { bodies, result, modelUsage } = corrected[index]!;
       expect(result.message).toEqual({ role: "assistant", content: "fixed" });
       expect(bodies).toHaveLength(2);
@@ -463,10 +545,17 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
       expect(blocks(repeated.messages.at(-1)!.content)[0]).toMatchObject({
         type: "tool_result",
         is_error: true,
+        // The CLI's last mark moves on to it, away from the caller's records.
+        cache_control: { type: "ephemeral" },
       });
+      expect(marked(caller(refused))).toEqual(marks[1]);
       expect(marked(caller(repeated))).toEqual([1]);
       expect(through(repeated, 2)).toBe(through(refused, 2));
-      for (const body of bodies) expect(lifetimes(body)).toEqual([ttl, ttl, ttl, ttl]);
+      for (const body of bodies) {
+        expect(marked(body.system)).toEqual(marks[0]);
+        expect(lifetimes(body)).toEqual([ttl, ttl, ttl, ttl]);
+        expect(scopes(body)).toEqual([]);
+      }
     }
   });
 
@@ -521,9 +610,10 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
     }
   });
 
+  const png =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
   it("carries the breakpoint past an image and shares the bytes before it", async () => {
-    const png =
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     const seen = {
       role: "user",
       content: [
@@ -547,6 +637,102 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
     expect(marked(caller(one))).toEqual([3]);
     expect(marked(caller(two))).toEqual([4]);
     expect(through(two, 3)).toBe(through(one, 3));
+  });
+
+  it.each([{ tools: [] }, { tools: [tool] }])(
+    "gives each part of a split system prompt its own mark: $tools.length functions",
+    async ({ tools }) => {
+      const options = { cachePrefixMessages: 4, promptCacheTtl: "1h" } as const;
+      const asked = { ...options, cacheSystemMessages: 1 };
+      const alike = { tools, env: direct };
+      const [plain, before, grown, folded, moved, shared] = await Promise.all([
+        step(noted, options, alike),
+        step(noted, asked, alike),
+        step([...noted, clock("12:02")], { cacheSystemMessages: 1 }, alike),
+        // A fold: the history starts anew behind the same instructions.
+        step([system, note, clock("Folded."), clock("On."), clock("12:02")], asked, alike),
+        step([system, { ...note, content: "New." }, ...first, clock("12:01")], asked, alike),
+        // What the CLI would send if the adapter left its pre-release features on.
+        step(noted, asked, {
+          tools,
+          env: { ...direct, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "0" },
+        }),
+      ]);
+      refusedAccountReads();
+      expect(scopes(shared)).toEqual(["global"]);
+      // The scope goes with its header, and so does the header the one-hour
+      // lifetime once needed; the lifetime itself stays (docs/ARCHITECTURE.md).
+      const named = (body: Body) =>
+        betas
+          .get(body)!
+          .filter((beta) => /^(?:prompt-caching-scope|extended-cache-ttl)-/.test(beta));
+      expect(named(shared)).toHaveLength(2);
+      // The CLI's own identity block gives up its mark, so four stay four. The one
+      // at the end moves from the CLI's environment section to the caller's last record.
+      expect(marked(plain.system)).toEqual([1, 2]);
+      expect(marked(caller(plain))).toEqual([1]);
+      for (const body of [before, folded, moved]) {
+        expect(marked(body.system)).toEqual([2, 3]);
+        expect(lifetimes(body)).toEqual(["1h", "1h", "1h", "1h"]);
+        expect(marked(caller(body))).toEqual([1, 2]);
+        expect(scopes(body)).toEqual([]);
+        expect(named(body)).toEqual([]);
+      }
+      // There it serves a history that only grew, without `cachePrefixMessages`: the
+      // next step holds all that this mark covers, and its own is one block on. The
+      // CLI gives its three one lifetime by itself.
+      expect(marked(grown.system)).toEqual([2, 3]);
+      expect(marked(caller(grown))).toEqual([3]);
+      expect(lifetimes(grown)).toEqual(["1h", "1h", "1h"]);
+      expect(scopes(grown)).toEqual([]);
+      expect(through(grown, 2)).toBe(through(before, 2));
+      const upTo = (body: Body, end: number) => unmarked([body.tools, body.system.slice(1, end)]);
+      expect(upTo(folded, 4)).toBe(upTo(before, 4));
+      expect(caller(folded)[0]!.text).not.toBe(caller(before)[0]!.text);
+      expect(upTo(moved, 3)).toBe(upTo(before, 3));
+      expect(upTo(moved, 4)).not.toBe(upTo(before, 4));
+      // The model reads the same lines; the CLI adds blank ones at the cut.
+      const text = (body: Body) =>
+        body.system
+          .slice(1)
+          .map((block) => block.text)
+          .join("\n")
+          .split("\n")
+          .filter(Boolean);
+      expect(text(before)).toEqual(text(plain));
+      expect(before.system[3]!.text!.trim()).toBe(JSON.stringify(note));
+    },
+  );
+
+  it("delivers an image and a PDF unchanged beside a split system prompt", async () => {
+    const pdf = Buffer.from("%PDF-1.7\nfixture\n").toString("base64");
+    const seen = {
+      role: "user",
+      content: [
+        { type: "image_url", image_url: { url: `data:image/png;base64,${png}` } },
+        { type: "input_file", file_data: `data:application/pdf;base64,${pdf}` },
+      ],
+    };
+    const messages = [system, { role: "system", content: "Memory." }, seen, clock("12:01")];
+    const options = { cachePrefixMessages: 3 };
+    const [whole, split] = await Promise.all([
+      step(messages, options),
+      step(messages, { ...options, cacheSystemMessages: 1 }),
+    ]);
+    expect(marked(whole.system)).toEqual([1, 2]);
+    expect(marked(split.system)).toEqual([2, 3]);
+    const source = (media_type: string, data: string) => ({ type: "base64", media_type, data });
+    for (const body of [whole, split]) {
+      expect(caller(body).filter(({ type }) => type !== "text")).toEqual([
+        { type: "image", source: source("image/png", png) },
+        { type: "document", source: source("application/pdf", pdf) },
+      ]);
+      expect(lifetimes(body)).toHaveLength(4);
+    }
+    // The caller's mark closes the record; a split one ends in the CLI's own there.
+    expect(marked(caller(whole))).toEqual([4]);
+    expect(marked(caller(split))).toEqual([4, 5]);
+    expect(unmarked(caller(split))).toBe(unmarked(caller(whole)));
   });
 
   it("shares nothing of the history once an early record changed", async () => {

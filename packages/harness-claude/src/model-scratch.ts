@@ -22,14 +22,19 @@ export function claudeModelScratchRoot(): string {
   return join(nativeHarnessStateRoot(), "claude", "model-call");
 }
 
-/** Create this step's call directory under `root`, with its system prompt
- * file (owner-only), beside the stable working directory. */
+/** The stable working directory under `root`, created when missing. */
+export function stepCwd(root: string): string {
+  const cwd = join(root, "cwd");
+  ensureDir(cwd);
+  return cwd;
+}
+
+/** Create this step's call directory beside the stable working directory, with
+ * its system prompt file (owner-only). */
 export function openCallDir(
   root: string,
   systemPrompt: string,
-): { cwd: string; dir: string; systemPromptPath: string } {
-  const cwd = join(root, "cwd");
-  ensureDir(cwd);
+): { dir: string; systemPromptPath: string } {
   const dir = mkdtempSync(join(root, `call-${process.pid}-`));
   const systemPromptPath = join(dir, SYSTEM_PROMPT_FILE);
   try {
@@ -38,7 +43,7 @@ export function openCallDir(
     removeCallDir(dir);
     throw error;
   }
-  return { cwd, dir, systemPromptPath };
+  return { dir, systemPromptPath };
 }
 
 /** Remove one call directory: its prompt file, then the directory once empty.

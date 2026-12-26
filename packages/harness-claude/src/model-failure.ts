@@ -178,11 +178,10 @@ const isSizeRefusal = (frame: Record<string, unknown>): boolean =>
  * attempt that broke mid-stream and was sent again, a summary of the CLI's own.
  * The result's account must therefore say zero itself, count by count, and name
  * no model; a missing or malformed count proves nothing. */
-function sentNothingBefore(frame: Record<string, unknown>, stream: ParsedStream): boolean {
+function sentNothingBefore(frame: Record<string, unknown>): boolean {
   const usage = claudeUsage(frame.usage);
   const models = record(frame.modelUsage);
   return (
-    !stream.compacting &&
     // A sum of the uncached, read and written input: null unless all are stated.
     usage.input_tokens === 0 &&
     usage.output_tokens === 0 &&
@@ -214,7 +213,7 @@ export function apiFailureProblem(
         cause: "context_overflow",
         scope: "request",
         generation:
-          local && generation === "not_started" && !sentNothingBefore(frame, stream)
+          local && generation === "not_started" && !sentNothingBefore(frame)
             ? "unknown"
             : generation,
       },
