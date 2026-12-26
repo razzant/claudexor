@@ -60,6 +60,8 @@ import {
   runScopeIndexBody,
   RunScopeIndexPublisher,
 } from "./run-scope-index-file.js";
+import { RunScopeOwner } from "./run-scope-owner.js";
+import { settleRowsAtStart } from "./run-scope-start.js";
 import { LateScopeSettlement, type LaterSettlementListener } from "./run-scope-late-settlement.js";
 import { daemonDir, logPath } from "@claudexor/daemon";
 import { logLine } from "./log-line.js";
@@ -68,7 +70,7 @@ export const RUN_SCOPE_INDEX_FILE = "run-scopes.json";
 
 export interface DaemonRunScopeIndexOptions {
   path: string;
-  /** The daemon's own measured identity (memoised; read asynchronously once). */
+  /** The daemon's own measured identity (memoised once known; null is asked again). */
   owner?: () => Promise<KnownProcessIdentity | null>;
   identity?: AsyncProcessIdentityReader;
   table?: ProcessTableReader;
@@ -91,7 +93,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   private unrecognized: Array<{ index: number; value: unknown }> = [];
   private readonly publisher: RunScopeIndexPublisher;
   private readonly late: LateScopeSettlement;
-  private ownerIdentity: Promise<KnownProcessIdentity | null> | null = null;
+  private readonly owner: RunScopeOwner;
   private capturing: Promise<void> | null = null;
   private readonly identity: AsyncProcessIdentityReader;
   private readonly table: ProcessTableReader | null;
@@ -128,9 +130,10 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       () => runScopeIndexBody({ entries: this.load(), unrecognized: this.unrecognized }),
       this.log,
     );
+    this.owner = new RunScopeOwner(this.identity, () => this.load(), options.owner);
     this.late = new LateScopeSettlement({
       entries: () => this.load(),
-      owner: () => this.owner(),
+      owner: () => this.owner.self(),
       reap: (opts) => this.reap(opts),
       table: this.table,
       deadlineMs: this.deadlineMs,
@@ -355,8 +358,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     options: { requireDurable?: boolean } = {},
   ): Promise<{ marker: string }> {
     const marker = mintRunScopeMarker();
-    const owner = await this.owner();
-    this.load().push({
+    const owner = await this.owner.self();
+    const entry = this.owner.own({
       marker,
       run_id: runId,
       owner,
@@ -366,6 +369,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       root_groups: [],
       captured: [],
     });
+    this.load().push(entry);
     // Durable BEFORE the first launch. A persistence failure degrades to
     // in-process custody for this run (the barrier still reaps) and is
     // disclosed in the daemon log; it never fails the run.
@@ -506,37 +510,22 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
    * unreadable or unrecorded owner is not proof of life either — a root
    * authority lease admits one daemon per root, so a previous generation's
    * run cannot still be running). Markers absent from the index are never
-   * touched. Returns the disclosed actions for the startup diagnostics.
+   * touched (`run-scope-start.ts`). Returns the disclosed actions for the
+   * startup diagnostics.
    */
   async settleDeadOwners(): Promise<string[]> {
     const actions: string[] = [];
     const entries = this.load();
     if (this.unreadableNotice) actions.push(this.unreadableNotice);
     if (entries.length === 0) return actions;
-    for (const entry of [...entries]) {
-      if (await this.ownerLive(entry)) {
-        actions.push(
-          `scope ${entry.marker.slice(-8)} of run ${entry.run_id}: owner ${entry.owner?.pid} is live; untouched`,
-        );
-        continue;
-      }
-      let outcome: ScopeReapOutcome;
-      try {
-        outcome = await this.reap({
-          marker: entry.marker,
-          ...reapSources(entry),
-          ...(this.table ? { table: this.table } : {}),
-        });
-      } catch (error) {
-        actions.push(
-          `scope ${entry.marker.slice(-8)} of run ${entry.run_id}: reap failed (${
-            error instanceof Error ? error.message : String(error)
-          }); kept`,
-        );
-        continue;
-      }
-      actions.push(this.retireOrKeep(entry, outcome));
-    }
+    actions.push(
+      ...(await settleRowsAtStart([...entries], {
+        ownerLive: this.owner.liveness(),
+        reap: (opts) => this.reap(opts),
+        table: this.table,
+        record: (entry, outcome) => this.retireOrKeep(entry, outcome),
+      })),
+    );
     try {
       await this.persist();
     } catch (error) {
@@ -547,24 +536,9 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return actions;
   }
 
-  private async ownerLive(entry: RunScopeEntry): Promise<boolean> {
-    if (!entry.owner) return false;
-    const observed = await this.identity.read(entry.owner.pid);
-    return compareProcessIdentity(entry.owner, observed) === "same";
-  }
-
   /** Retire or keep the entry (`retireOrKeepRow`); returns the disclosure. */
   private retireOrKeep(entry: RunScopeEntry, outcome: ScopeReapOutcome): string {
     return retireOrKeepRow(this.load(), entry, outcome, this.now, this.retiredListeners);
-  }
-
-  private owner(): Promise<KnownProcessIdentity | null> {
-    this.ownerIdentity ??= (async () => {
-      if (this.options.owner) return this.options.owner();
-      const self = await this.identity.read(process.pid);
-      return self.status === "known" ? self : null;
-    })();
-    return this.ownerIdentity;
   }
 
   private load(): RunScopeEntry[] {

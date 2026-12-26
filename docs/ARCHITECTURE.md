@@ -7394,6 +7394,9 @@ without delaying capture; their number is not capped. A later attempt never exte
 resumes or signals for the
 expired terminal attempt and never touches an open run, another or an unreadable
 owner's entry, or a host without a census; it retires the entry only when settled.
+A daemon that could not measure its own identity (on a loaded Mac the helper can outlast
+its budget) asks again at the next open or tick, and then owns the entries it opened
+meanwhile, so they get their later attempts too; the file says so from its next write on.
 Each attempt is recorded beside the unchanged terminal record as
 `final/process_scope_later.yaml` (the latest attempt, JSON text) and projected as
 `summary.processScopeLater`; a settled one returns a next message held only for that
@@ -7419,7 +7422,12 @@ write failed), or it is unreadable or invalid. The run list leaves it a constant
 equally unknown; the generated JSON Schema lists the property as optional (it
 declares a default of `null`), although this engine always sends it. The reap
 never changes the verdict. The next start settles or discloses entries whose owning daemon is no
-longer live BEFORE this sweep and never touches a marker absent from the index.
+longer live BEFORE this sweep and never touches a marker absent from the index
+(`run-scope-start.ts`). Admission waits for it, so one look at the processes, which signals
+nobody, first answers for all these entries at once: the ones with nothing alive are retired by
+it, however many a life left. Only an entry the look found somebody alive for is reaped, one
+after another, each with its own settlement deadline. Where the look failed or ran out of its
+30 s and saw nobody, the entry stays `unresolved` for the start after it.
 Limits are disclosed, never failures: Windows has no environment census
 (`tree_only`, and such entries are retired after disclosure); on macOS SIP
 hides Apple platform-binary environments, so a system binary started in the

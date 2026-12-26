@@ -552,6 +552,82 @@ function reapCaptured(
   });
 }
 
+describe("one look instead of a reap", () => {
+  it("lists what is alive after a single scan, measures and signals nothing, and never joins a reap", async () => {
+    const world = fakeWorld({ procs: [{ pid: 10, marker: A }], immortal: [10] });
+    const row: ProcessTableRow = { pid: 20, ppid: 1, pgid: 20, birth: "x" };
+    // Another process got the number of a recorded group whose leader has no known birth.
+    const reused: ProcessTableRow = { pid: 40, ppid: 1, pgid: 40, birth: "x" };
+    const leader = (token: string) =>
+      ({
+        status: "known",
+        pid: 40,
+        platform: "linux",
+        source: "procfs_stat",
+        startToken: `linux:${token}`,
+        processGroupId: 40,
+      }) as const;
+    let confirms = 0;
+    let tableRows = 0;
+    const reaper = new ScopeReaper();
+    const look = (marker: string, captured: CapturedProcess[]) =>
+      reaper.reap({
+        marker,
+        captured,
+        rootGroups: [{ pgid: 40, leaderPid: 40, leaderBirth: null, leaderIdentity: leader("1") }],
+        lookOnly: true,
+        census: {
+          ...world.census,
+          confirm: async () => {
+            confirms += 1;
+            return true;
+          },
+        },
+        identity: {
+          read: async (pid) => {
+            if (pid !== 40) throw new Error("a look measures no member");
+            return leader("2");
+          },
+        },
+        table: {
+          snapshot: async () => [row, reused],
+          row: async () => {
+            tableRows += 1;
+            return row;
+          },
+        },
+        signal: () => {
+          throw new Error("a look signals nobody");
+        },
+        platform: "linux",
+        sleep: async () => {
+          throw new Error("a look waits for nobody");
+        },
+      });
+    // A reap of the same scope is under way: its answer is not the look's.
+    const reap = reaper.reap({
+      marker: A,
+      census: world.census,
+      identity: world.identity,
+      signal: world.signal,
+      sleep: world.sleep,
+      now: world.now,
+      platform: "linux",
+    });
+    const seen = await look(A, [{ pid: 20, pgid: 20, birth: "x" }]);
+    expect(seen).toMatchObject({ settled: false, incomplete: false, survivors: [], ended: [] });
+    expect(seen.unreadable.map((u) => u.pid)).toEqual([10, 20]);
+    expect((await reap).survivors.map((m) => m.pid)).toEqual([10]);
+    // Nothing alive: that is an answer too, and here it is the whole of it.
+    expect(await look(B, [{ pid: 30, pgid: 30, birth: "x" }])).toMatchObject({
+      settled: true,
+      unreadable: [],
+      reusedGroups: [40],
+    });
+    expect([confirms, tableRows]).toEqual([0, 0]);
+  });
+});
+
 describe("capturedCandidates (DIRECTIVE 1 rule 2, pure)", () => {
   // Harness root 100 (own group), its setsid shell 200 (pgid 200), the shell's
   // child 210 (pgid 200). Captured while the chain was intact.

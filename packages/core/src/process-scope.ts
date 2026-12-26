@@ -21,6 +21,8 @@ import { randomBytes } from "node:crypto";
 /** The one shared marker grammar; the value is always exactly `1`. */
 export const SCOPE_MARKER_NAME = /^[A-Z][A-Z0-9_]*_SCOPE_[0-9a-f]{32}$/;
 export const SCOPE_MARKER_VALUE = "1";
+/** What every name of the grammar contains: text without it carries no marker. */
+export const SCOPE_MARKER_INFIX = "_SCOPE_";
 
 /** Prefix of a Claudexor per-run marker (one per run, minted before the first launch). */
 export const RUN_SCOPE_MARKER_PREFIX = "CLAUDEXOR_RUN_SCOPE_";

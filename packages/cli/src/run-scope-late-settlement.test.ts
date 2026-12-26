@@ -289,6 +289,71 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
     await vi.waitFor(() => expect(readIndex(path).entries).toEqual([]));
   });
 
+  it("asks for its own identity again after a failed read: rows opened meanwhile get their owner and later attempts, an earlier life's never", async () => {
+    const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
+    const inherited = {
+      marker: mintRunScopeMarker(),
+      run_id: "run-inherited",
+      owner: null,
+      state: "unresolved",
+      opened_at: "2026-11-03T00:00:00.000Z",
+      settled_at: "2026-11-03T00:00:00.000Z",
+      root_groups: [],
+      captured: [],
+    };
+    writeFileSync(path, JSON.stringify({ schema_version: 1, entries: [inherited] }));
+    let readable = false;
+    let reads = 0;
+    const reaped: string[] = [];
+    let result = expired;
+    const subject = new DaemonRunScopeIndex({
+      path,
+      identity: {
+        read: async (pid) => {
+          reads += 1;
+          return readable
+            ? self
+            : { status: "unknown", pid, platform: "linux", reason: "helper_failed" };
+        },
+      },
+      reap: async (opts) => {
+        reaped.push(opts.marker);
+        return result;
+      },
+      table,
+      roots: () => [],
+      deadlineMs: 1,
+      now: () => "2026-11-04T00:00:00.000Z",
+      laterAttempts: true,
+    });
+    const reports: LaterScopeSettlement[] = [];
+    subject.onLaterSettlement((settlement) => void reports.push(settlement));
+    const { marker } = await subject.open("run-unmeasured");
+    await subject.settle("run-unmeasured", marker);
+    await ticks(subject, 3);
+    expect(readIndex(path).entries).toHaveLength(2);
+    expect(reaped).toEqual([marker]); // nothing is provably owned yet
+    readable = true;
+    result = outcome();
+    await vi.waitFor(async () => {
+      await ticks(subject, 1);
+      expect(reports).toHaveLength(1);
+    });
+    expect(reports[0]).toMatchObject({ runId: "run-unmeasured", marker, attempt: 1 });
+    expect(reaped).toEqual([marker, marker]);
+    await vi.waitFor(() =>
+      expect(readIndex(path).entries).toEqual([
+        expect.objectContaining({ run_id: "run-inherited", owner: null }),
+      ]),
+    );
+    // Known once, it is not read again.
+    const known = reads;
+    await subject.open("run-after");
+    await ticks(subject, 2);
+    expect(reads).toBe(known);
+    expect(readIndex(path).entries.at(-1)).toMatchObject({ run_id: "run-after", owner: self });
+  });
+
   it("keeps the first settlement through later and startup attempts and logs only changed outcomes", async () => {
     const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
     const calls: ScopeReapOptions[] = [];
@@ -617,9 +682,12 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
           expect.objectContaining({ marker, state: "unresolved" }),
         ]),
       );
+      // Said when the write is acknowledged, on a busy disk well after its rename.
+      const landed = () => logs.filter((line) => line.includes("have now landed"));
+      await eventually(subject, () => expect(landed()).toHaveLength(1));
       await ticks(subject, 3);
       expect(logs.filter((line) => line.includes("stay unpublished"))).toHaveLength(1);
-      expect(logs.filter((line) => line.includes("have now landed"))).toHaveLength(1);
+      expect(landed()).toHaveLength(1);
       // No listener is bound, so nothing here started a reap of its own.
       expect(calls).toHaveLength(1);
     });

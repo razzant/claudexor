@@ -11,7 +11,7 @@
 import { spawn } from "node:child_process";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { SCOPE_MARKER_VALUE } from "./process-scope.js";
+import { SCOPE_MARKER_INFIX, SCOPE_MARKER_VALUE } from "./process-scope.js";
 
 export type ScopeCensusResult =
   /** Every requested marker mapped to the pids that carry it right now. */
@@ -116,6 +116,24 @@ export function environCarriesMarker(environ: string, marker: string): boolean {
   const entry = markerEntry(marker);
   for (const item of environ.split("\0")) if (item === entry) return true;
   return false;
+}
+
+/** The markers looked for, by the whole entry `NAME=1` that carries each. */
+const markersByEntry = (markers: readonly string[]): ReadonlyMap<string, string> =>
+  new Map(markers.map((marker) => [markerEntry(marker), marker]));
+
+/** Add `pid` to every marker one of its environment `items` carries: one pass, however
+ * many markers a scan looks for. */
+function enrol(
+  pid: number,
+  items: readonly string[],
+  wanted: ReadonlyMap<string, string>,
+  members: Map<string, number[]>,
+): void {
+  for (const item of new Set(items)) {
+    const marker = wanted.get(item);
+    if (marker !== undefined) members.get(marker)!.push(pid);
+  }
 }
 
 /** The answer of a scan whose every caller's deadline passed first: unknown, never empty. */
@@ -333,13 +351,12 @@ export function createDarwinScopeCensusReader(deps: { ps?: PsRunner } = {}): Sco
     // The listing (or its failure) came after every caller's deadline.
     if (!live()) return EXPIRED;
     let sawRow = false;
+    const wanted = markersByEntry(markers);
     const failure = await ps(args, (line) => {
       const pid = parseDarwinCensusLine(line, markers);
       if (pid === null) return;
       sawRow = true;
-      for (const marker of markers) {
-        if (darwinLineCarriesMarker(line, marker)) members.get(marker)!.push(pid);
-      }
+      if (line.includes(SCOPE_MARKER_INFIX)) enrol(pid, line.split(/\s+/), wanted, members);
     });
     // Every listed pid vanished meanwhile (exit 1, no row, nothing on stderr):
     // a complete, empty answer; a partly vanished list still exits 0.
@@ -424,6 +441,7 @@ export function createLinuxScopeCensusReader(
     }
     const pids = names.filter((name) => /^[1-9][0-9]*$/.test(name)).map(Number);
     const members = new Map<string, number[]>(markers.map((marker) => [marker, []]));
+    const wanted = markersByEntry(markers);
     let unreadable = 0;
     // Past every caller's deadline no further /proc read starts, and what was
     // read is not passed off as the whole table.
@@ -446,9 +464,7 @@ export function createLinuxScopeCensusReader(
         if (uid === null || selfUid === null || uid === selfUid) unreadable += 1;
         return;
       }
-      for (const marker of markers) {
-        if (environCarriesMarker(environ, marker)) members.get(marker)!.push(pid);
-      }
+      if (environ.includes(SCOPE_MARKER_INFIX)) enrol(pid, environ.split("\0"), wanted, members);
     });
     return cut ? EXPIRED : { status: "ok", members, unreadable };
   });
