@@ -113,6 +113,19 @@ on GitHub Releases.
     the message can move to another account, but only if no work on it has been
     done yet.
 
+  **Known issues in 6.11.0 (2026-12-25).** A separate Ask attempt with
+  `fallback_model` can answer on a different account. On a return to the first
+  account, the model may miss the exchange without warning. A handoff after a
+  limit during work can also omit earlier messages. Repeat the missing context
+  in your next message.
+
+  The startup behavior in item 10 has exceptions. Moving the data folder can
+  cause the next start to delete an interrupted run’s isolated edits. Save the
+  edits separately before moving it. On Windows or Linux, a forward clock jump
+  can put an embedded run’s copy at risk if it shares the daemon’s data folder.
+  See the [6.11.0 release notes](https://github.com/razzant/claudexor/releases/tag/v6.11.0)
+  for affected cases and recovery steps.
+
 - **v6.10.0** (candidate prepared 2026-12-24) — **Less disk work on the thread
   that answers requests:** the hourly cleanup, upload and result files, and the
   store's log (`#866`).
