@@ -559,6 +559,10 @@ export async function rotateAttemptProfile(input: {
   const { deps, facts, triedProfiles, limit, poolEvidence, forceEligible } = input;
   if (!deps.rotationEnabled) return null;
   const { runSpec } = facts;
+  const observed = deps.rotationObservations(runSpec, facts.newTransients, facts.refusal);
+  // INV-135: a continued try goes on with the model this one attested (composeContinuedTry).
+  const continuesOn =
+    (forceEligible && runSpec.model_hint == null && facts.telemetry.observedModel) || undefined;
   return rotateSpecOnTypedLimit({
     spec: runSpec,
     harnessId: deps.adapter.id,
@@ -567,7 +571,8 @@ export async function rotateAttemptProfile(input: {
     registry: deps.registry,
     quotaSnapshots: deps.quotaSnapshots,
     probeReadyProfiles: () => deps.probeReadyProfiles(runSpec, triedProfiles),
-    ...deps.rotationObservations(runSpec, facts.newTransients, facts.refusal),
+    ...observed,
+    softEvidence: () => ({ ...observed.softEvidence?.(), continuesOn }),
     creditAdmission:
       (runSpec.model_hint ?? null) === deps.route?.quotaAdmission.model
         ? deps.route?.readAccountCredits

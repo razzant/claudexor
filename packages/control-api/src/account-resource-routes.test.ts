@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
   QuotaSource,
@@ -338,8 +339,15 @@ describe("typed vendor reason negotiation (#793)", () => {
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
       expect(response.status).toBe(200);
-      const vary = method === "GET" ? `${CONTROL_QUOTA_SOURCES_HEADER}, ` : "";
-      expect(response.headers.get("vary")).toBe(`${vary}${CONTROL_PROFILE_REASONS_HEADER}`);
+      expect(response.headers.get("vary")?.split(", ").sort()).toEqual(
+        method === "GET"
+          ? [
+              CONTROL_ACCOUNT_ORDER_HEADER,
+              CONTROL_PROFILE_REASONS_HEADER,
+              CONTROL_QUOTA_SOURCES_HEADER,
+            ]
+          : [CONTROL_PROFILE_REASONS_HEADER],
+      );
       return (await response.json()) as { status?: unknown; profiles?: { status: unknown }[] };
     };
     for (const optIn of [false, true]) {
@@ -377,5 +385,67 @@ describe("typed vendor reason negotiation (#793)", () => {
         }),
       );
     }
+  });
+});
+
+describe("account order negotiation (INV-135)", () => {
+  it("answers the order of a pool only to a reader that asks, varying on the header", async () => {
+    const pool = { harness_id: "codex", next_up: { kind: "profile", profileId: "work" } };
+    const accountPools = [{ ...pool, order: "weekly_reset_first" }];
+    const listing = { profiles: [], harnessAccounts: [], accountPools };
+    const git = { status: "available", version: null, detail: null, remediation: null };
+    const server = new DaemonControlApiServer({
+      token: "fixture",
+      daemon: {} as unknown as DaemonFacadeClient,
+      services: {
+        accountPools: async () => ({ accountPools }),
+        credentialProfiles: async (input) =>
+          input?.snapshot
+            ? {
+                ...listing,
+                harnesses: [],
+                git,
+                quota: input.view === "resources" ? { ...raw, resources: [] } : raw,
+                quotaEventCursor: "fixture-cursor",
+              }
+            : listing,
+      },
+    });
+    servers.push(server);
+    const { host, port } = await server.start();
+    const read = async (path: string, order: Record<string, string>) => {
+      const response = await fetch(`http://${host}:${port}/v2${path}`, {
+        headers: {
+          Authorization: "Bearer fixture",
+          "X-Claudexor-Protocol-Major": "3",
+          // Released clients already ask for these and read a pool by its exact earlier shape.
+          [CONTROL_PROFILE_REASONS_HEADER]: "1",
+          [CONTROL_QUOTA_SOURCES_HEADER]: "1",
+          ...order,
+        },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("vary")?.split(", ")).toContain(CONTROL_ACCOUNT_ORDER_HEADER);
+      return ((await response.json()) as typeof listing).accountPools;
+    };
+    for (const path of [
+      "/account-pools",
+      "/credential-profiles",
+      "/credential-profiles?snapshot=true",
+      "/credential-profiles?snapshot=true&view=resources",
+    ]) {
+      expect(await read(path, {}), path).toEqual([pool]);
+      expect(await read(path, { [CONTROL_ACCOUNT_ORDER_HEADER]: "1" }), path).toEqual(accountPools);
+    }
+    for (const path of ["/v2/account-pools", "/v2/credential-profiles"])
+      expect(
+        OPERATION_CATALOG.operations.find((o) => o.method === "GET" && o.path === path)?.parameters,
+      ).toContainEqual(
+        expect.objectContaining({
+          name: CONTROL_ACCOUNT_ORDER_HEADER,
+          location: "header",
+          enum: ["1"],
+        }),
+      );
   });
 });

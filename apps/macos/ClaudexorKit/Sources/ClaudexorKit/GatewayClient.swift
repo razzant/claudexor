@@ -42,6 +42,7 @@ public final class GatewayClient: Sendable {
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Route-Receipt")
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Quota-Sources")
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Profile-Reasons") // #793 verification_reason
+            req.setValue("1", forHTTPHeaderField: "X-Claudexor-Account-Order") // accountPools[].order
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Failure-Codes") // post-6.6.4 failure codes; else code null
             req.setValue("1", forHTTPHeaderField: "X-Claudexor-Continuity-Degraded") // a turn's continuity.degraded
         }

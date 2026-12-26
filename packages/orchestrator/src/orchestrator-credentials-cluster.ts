@@ -229,6 +229,7 @@ export class OrchestratorCredentials {
       }),
       liveUnusable: [...this.host.credentialUnusable(), ...pollerCredentialRejections(quota)],
       notePreProgressRefusal: () => refusal?.note(),
+      softEvidence: () => preProgressPoolEvidence(this.host.preProgressRefusals(), adapter.id),
     };
   }
 

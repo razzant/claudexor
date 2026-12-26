@@ -383,6 +383,25 @@ struct SettingsLocationSaveTests {
     }
 
     @MainActor
+    @Test func aFailedSaveShowsTheEnginesOwnMessage() async {
+        defer { SettingsLocationURLProtocol.handler = nil }
+        let (model, remote, _) = makeRemoteModel()
+        SettingsLocationURLProtocol.handler = { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1",
+                             headerFields: ["Content-Type": "application/json"])!,
+             Data(#"{"code":"internal_error","message":"config.yaml is not writable","retryable":false,"fieldErrors":{},"requiredActions":[]}"#.utf8))
+        }
+
+        let result = await model.writeSettings(
+            SettingsUpdateRequest(harnesses: ["claude": HarnessSettingsPatch(profileOrder: "weekly_reset_first")]),
+            at: remote,
+            admittedGeneration: model.executionLocationGeneration(for: remote))
+
+        #expect(result == .failed(
+            "Could not save settings: Request failed (HTTP 500, internal_error): config.yaml is not writable"))
+    }
+
+    @MainActor
     @Test func acknowledgedSaveStillRefreshesHarnessesForTheCurrentContext() async throws {
         defer { SettingsLocationURLProtocol.handler = nil }
         let (model, remote, _) = makeRemoteModel()

@@ -1,5 +1,6 @@
 import {
   CLAUDE_TURN_REPLIES_HEADER,
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_STORE_IDENTITY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
@@ -122,6 +123,13 @@ export const PROFILE_REASONS_HEADER = headerParam({
   enum: ["1"],
   description:
     "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode.",
+});
+
+export const ACCOUNT_ORDER_HEADER = headerParam({
+  name: CONTROL_ACCOUNT_ORDER_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`.",
 });
 
 export const FAILURE_CODES_HEADER = headerParam({

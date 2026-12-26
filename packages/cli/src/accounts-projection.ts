@@ -37,6 +37,7 @@ import {
 } from "./account-observations.js";
 import { seedProfileFingerprints } from "./model-clean-sibling.js";
 import { buildGateway, buildRegistry } from "./registry.js";
+import { WEEKLY_ORDER_HARNESSES } from "./settings-service.js";
 
 /**
  * Doctor readiness projection for one credential profile (INV-135) — the ONE
@@ -186,9 +187,13 @@ export async function accountPoolsProjection(
   seedProfileFingerprints(accounts.observations, cfg.credential_profiles);
   return harnessIds.map((harnessId): ControlHarnessAccountPool => {
     const h = cfg.harnesses[harnessId];
+    // One value picks the account and is reported beside it, so a reader never
+    // has to join next_up with settings of another moment (INV-135).
+    const order = WEEKLY_ORDER_HARNESSES.has(harnessId) ? h?.profile_policy?.order : undefined;
+    const pool = { harness_id: harnessId, order: order ?? "default" } as const;
     if (h?.enabled === false) {
       return {
-        harness_id: harnessId,
+        ...pool,
         next_up: {
           kind: "none",
           reason: `harness is disabled in settings (harnesses.${harnessId}.enabled=false)`,
@@ -201,7 +206,7 @@ export async function accountPoolsProjection(
     });
     if (cardinality.ambiguous) {
       return {
-        harness_id: harnessId,
+        ...pool,
         next_up: {
           kind: "none",
           reason: `${harnessId} has an ambiguous enabled profile set; disable extra profiles before routing`,
@@ -223,6 +228,7 @@ export async function accountPoolsProjection(
       snapshots: quotaSnapshots,
       readyProfileIds: eligibleReady,
       headroomThreshold: h?.profile_policy?.headroom_threshold ?? 1,
+      order,
       model: h?.default_model ?? null,
       // Same pool owner as run admission, so a row with a live refusal or
       // overload mark is not advertised ahead of its clean siblings, and the
@@ -233,7 +239,7 @@ export async function accountPoolsProjection(
     });
     if (selection.outcome === "selected") {
       return {
-        harness_id: harnessId,
+        ...pool,
         next_up: { kind: "profile", profileId: selection.candidate.profile.profile_id },
       };
     }
@@ -248,7 +254,7 @@ export async function accountPoolsProjection(
       status !== undefined &&
       estimateEffectiveAuthRoute("api_key", status.authSources) === "api_key";
     if (keyRouteReady) {
-      return { harness_id: harnessId, next_up: { kind: "api_key_route" } };
+      return { ...pool, next_up: { kind: "api_key_route" } };
     }
     // Enabled rows that are registered but not ready are named with what their
     // probe observed: an unanswered probe is unknown, never "not signed in".
@@ -260,7 +266,7 @@ export async function accountPoolsProjection(
         !profileStatusAdmits(entry.profile, entry.status, { unpinned: true }),
     );
     return {
-      harness_id: harnessId,
+      ...pool,
       next_up: {
         kind: "none",
         reason:

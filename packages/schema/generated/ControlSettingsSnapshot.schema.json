@@ -456,6 +456,14 @@
                 ],
                 "default": "auto",
                 "description": "Profile-selection limit action: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail (stop), ask (record), rotate (auto-switch to the next eligible account)."
+              },
+              "profileOrder": {
+                "type": "string",
+                "enum": [
+                  "default",
+                  "weekly_reset_first"
+                ],
+                "description": "Account order of this harness's automatic choices: default, or weekly_reset_first (the account whose current seven-day quota window resets soonest goes first). Writing default removes the stored setting. Absent on a read = an engine without this setting."
               }
             },
             "additionalProperties": false,
@@ -463,6 +471,16 @@
           },
           "default": {},
           "description": "Per-harness settings keyed by harness id."
+        },
+        "profileOrders": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Values `harnesses.<id>.profileOrder` accepts, by harness id. A harness without an entry reports no weekly usage to order its accounts by: a value stored by hand is shown there as stored and has no effect. Absent = an engine without this setting."
         },
         "notes": {
           "type": "array",

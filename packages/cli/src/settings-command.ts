@@ -45,6 +45,7 @@ export const HARNESS_SETTING_FIELDS = {
   web: "web",
   auth_preference: "authPreference",
   profile_limit_action: "profileLimitAction",
+  profile_order: "profileOrder",
 } as const;
 
 const HARNESS_KEY_RE = new RegExp(
@@ -167,6 +168,8 @@ function harnessFieldPatch(field: keyof typeof HARNESS_SETTING_FIELDS, value: st
       return { authPreference: value };
     case "profile_limit_action":
       return { profileLimitAction: value };
+    case "profile_order":
+      return { profileOrder: value };
   }
 }
 
@@ -278,9 +281,21 @@ function printSettings(settings: ReturnType<typeof ControlSettingsSnapshot.parse
   print("harnesses:");
   for (const [id, harness] of harnesses) {
     print(
-      `  ${id}: enabled=${harness.enabled} cli_login=${harness.nativeCredentialsEnabled ? "on" : "off"} model=${harness.defaultModel ?? "(native)"} fallback=${harness.fallbackModel ?? "(none)"} effort=${harness.effort ?? "(native)"} web=${harness.web} max_turns=${harness.maxTurns ?? "(none)"} max_rounds=${harness.maxRounds ?? "(default)"} auth=${harness.authPreference} limit_action=${harness.profileLimitAction}`,
+      `  ${id}: enabled=${harness.enabled} cli_login=${harness.nativeCredentialsEnabled ? "on" : "off"} model=${harness.defaultModel ?? "(native)"} fallback=${harness.fallbackModel ?? "(none)"} effort=${harness.effort ?? "(native)"} web=${harness.web} max_turns=${harness.maxTurns ?? "(none)"} max_rounds=${harness.maxRounds ?? "(default)"} auth=${harness.authPreference} limit_action=${harness.profileLimitAction} order=${formatAccountOrderSetting(settings, id)}`,
     );
   }
+}
+
+/** The stored account order. A value written into the file by hand can sit on a
+ * harness that has none to apply (INV-135): it stays visible, named as such. */
+export function formatAccountOrderSetting(
+  { harnesses, profileOrders }: Pick<ControlSettingsSnapshot, "harnesses" | "profileOrders">,
+  id: string,
+): string {
+  const order = harnesses[id]?.profileOrder;
+  if (!order) return "(not disclosed by this engine)";
+  if (order === "default" || !profileOrders || profileOrders[id]?.includes(order)) return order;
+  return `${order} (stored, not in effect: this harness reports no weekly usage)`;
 }
 
 export function formatInteractionTimeoutSetting(value: number | null): string {

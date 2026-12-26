@@ -38,6 +38,22 @@ struct HarnessDefaultsRow: View {
         return levels
     }
 
+    static let accountOrderTitle = "Account order"
+
+    /// The account orders the engine accepts for a harness. None hides the
+    /// control: an engine without the setting, or a harness it cannot order.
+    static func accountOrders(harnessID: String, snapshot: SettingsSnapshot?) -> [String] {
+        snapshot?.profileOrders?[harnessID] ?? []
+    }
+
+    static func accountOrderLabel(_ order: String) -> String {
+        switch order {
+        case "default": "Default"
+        case "weekly_reset_first": "Soonest weekly reset first"
+        default: order
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             AlignedList {
@@ -92,6 +108,24 @@ struct HarnessDefaultsRow: View {
                 .fixedSize()
                 .help("Default external web/search policy for this harness.")
                 laneStatus(.web)
+            }
+
+            let accountOrders = Self.accountOrders(
+                harnessID: family.rawValue, snapshot: model.activeSettingsSnapshot)
+            if !accountOrders.isEmpty {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Picker(
+                        Self.accountOrderTitle,
+                        selection: draftBinding(\.profileOrder, lane: .profileOrder)
+                    ) {
+                        ForEach(accountOrders, id: \.self) {
+                            Text(Self.accountOrderLabel($0)).tag($0)
+                        }
+                    }
+                    .fixedSize()
+                    .help("Which \(family.label) account Claudexor picks on its own. Soonest weekly reset first uses the weekly quota that renews next; accounts without a known date follow. Pinned accounts and threads already on an account stay on it.")
+                    laneStatus(.profileOrder)
+                }
             }
 
             HStack(spacing: Theme.Spacing.sm) {

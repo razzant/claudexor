@@ -1311,6 +1311,24 @@ invariant or operator decision before proceeding.
   Rationale: deterministic headroom and lexical-id ranking otherwise pins every
   later unpinned call and bound retry onto an overloaded or duplicate account
   while clean siblings sit idle.
+  **CONCEPT-CHANGE(INV-135), owner decision 2026-12-25:** to use quota before
+  it expires without disabling other accounts, a harness can opt into
+  `profile_policy.order: weekly_reset_first`. Without the key the orders above
+  stand. Among eligible, unmarked subscriptions, prefer the soonest future reset
+  of a started seven-day window for this request, then undated accounts. Break
+  ties as before. Live refusal marks also defer a target in a rotation. After
+  progress on an unnamed model, rank for the attested model, putting targets
+  with a known block or reserve breach for it last. Pins, usable bindings,
+  admission, reserves, credential kinds, paid routes and budgets do not change.
+  Only the latest full usage poll can date a week. The sole exception to D3 is
+  that its date can outlive its freshness; the date never proves headroom or
+  admits work. Disregard unstarted weeks (#343), unknown polls, polls invalidated
+  by a recorded reset or login, and denials of the usage in question. Withhold
+  priority while a reported reserve breach still applies or the registry retains
+  a `reopening: unknown` refusal (#558) unanswered by a later poll. Ordinary
+  cooldowns only pause use; changes outside the engine await the next poll.
+  See [Account order](docs/ARCHITECTURE.md#account-order-weekly-reset-first)
+  for window scope, refusal lifetime and restart behavior.
   **CONCEPT-CHANGE(INV-135), owner decision 2026-11-12:** raw-model
   selection may reuse a dated positive raw login probe within the existing
   positive doctor TTL (90 seconds by default, `CLAUDEXOR_DOCTOR_TTL_MS`).
@@ -1423,6 +1441,11 @@ invariant or operator decision before proceeding.
   credential-profile.ts + accounts-migration.ts; orchestrator
   preflightProfile/account-pool tests; the accounts-unified-migration
   battery; threads binding/resume-isolation tests; profile-delete tests;
+  `packages/orchestrator/src/weekly-reset-order.test.ts` +
+  `packages/orchestrator/src/inrun-continuity-weekly-order.test.ts` +
+  `packages/cli/src/weekly-reset-order.test.ts` +
+  `packages/cli/src/account-pool-order.test.ts` +
+  `packages/daemon/src/sql-quota.test.ts` (opt-in account order);
   `packages/harness-cursor/src/status-cache.test.ts` +
   `packages/orchestrator/src/rowAdmission.test.ts` (#363 stale admission);
   `packages/daemon/src/store/account-service.test.ts` +

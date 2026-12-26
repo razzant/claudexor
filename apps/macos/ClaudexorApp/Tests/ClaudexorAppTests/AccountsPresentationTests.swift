@@ -484,6 +484,131 @@ import Testing
     }
 
     @MainActor
+    @Test func theNextUpRowNamesTheAccountOrderItWasPickedBy() throws {
+        let model = AppModel(client: nil, requestNotificationAuthorization: false)
+        let profiles = try JSONDecoder().decode([CredentialProfileEntry].self, from: Data(#"""
+        [{"profile":{"profile_id":"work","harness_id":"claude","display_name":"Work",
+          "credential_kind":"config_dir_login","enabled":true},
+          "status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}},
+         {"profile":{"profile_id":"spare","harness_id":"claude","display_name":"Spare",
+          "credential_kind":"config_dir_login","enabled":true},
+          "status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}}]
+        """#.utf8))
+        /// nil stands for an engine that does not report the order.
+        func pools(_ order: String?) throws -> [HarnessAccountPool] {
+            let field = order.map { #","order":"\#($0)""# } ?? ""
+            return try JSONDecoder().decode([HarnessAccountPool].self, from: Data(
+                #"[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"spare"}\#(field)}]"#.utf8))
+        }
+        func lines() -> [String?] { AccountsPresentation.rows(model: model).map { $0.accountOrderLine } }
+        let weekly = "Account order: Soonest weekly reset first"
+        model.credentialProfiles = profiles
+        model.accountsNextUpAuthorityFresh[.local] = true
+
+        for (order, line) in [(nil, nil), ("default", nil), ("weekly_reset_first", weekly), ("newer", "Account order: newer")] {
+            model.accountPools = try pools(order)
+            #expect(AccountsPresentation.rows(model: model).map(\.nextUp) == [false, true])
+            #expect(lines() == [nil, line])
+        }
+
+        // Held settings read before another client's change have no say in it.
+        model.accountPools = try pools("weekly_reset_first")
+        model.settingsSnapshot = try JSONDecoder().decode(SettingsSnapshot.self, from: Data(#"""
+        {"sources":[],"routing":{"goal":"auto","paidFallback":"when_unavailable","qualityTiers":{},"primaryHarness":null,"eligibleHarnesses":[],"envInheritance":"mirror_native","authPreference":"auto"},
+         "budget":{"paidBudgetPerRun":{"kind":"unlimited"}},"runtime":null,"interactionTimeoutMs":900000,
+         "harnesses":{"claude":{"enabled":true,"nativeCredentialsEnabled":true,"defaultModel":null,"effort":null,"maxTurns":null,"maxRounds":null,"toolsAllow":[],"toolsDeny":[],"fallbackModel":null,"web":"auto","authPreference":"auto","profileLimitAction":"auto","profileOrder":"default"}}}
+        """#.utf8))
+        #expect(lines() == [nil, weekly])
+
+        // No badge, no order: an expired verdict has nothing to explain.
+        model.accountsNextUpAuthorityFresh[.local] = false
+        #expect(lines() == [nil, nil])
+
+        // A remote location shows its own pools, never the local ones.
+        let remote = ExecutionLocationID.remote(UUID())
+        model.remoteCredentialProfiles[remote] = profiles
+        model.remoteAccountPools[remote] = try pools("default")
+        model.accountsNextUpAuthorityFresh = [.local: true, remote: true]
+        model.draftExecutionLocation = remote
+        #expect(AccountsPresentation.rows(model: model).map(\.nextUp) == [false, true])
+        #expect(lines() == [nil, nil])
+    }
+
+    /// Refresh, a change of order from the CLI, Accounts reopened: the settings
+    /// read sees the new order while the ensure keeps the held pool.
+    @MainActor
+    @Test func aSettingsReadExpiresANextUpPickedByAnotherOrder() async throws {
+        let profiles = try JSONDecoder().decode([CredentialProfileEntry].self, from: Data(#"""
+        [{"profile":{"profile_id":"spare","harness_id":"claude","display_name":"Spare",
+          "credential_kind":"config_dir_login","enabled":true},
+          "status":{"availability":"available","verification":"passed","detail":null,"last_verified_at":null}}]
+        """#.utf8))
+        /// One held pool, then one successful or failed settings read at its location.
+        func nextUpSurvives(
+            held: String?, stored: String?, listed: Bool = true, status: Int = 200,
+            remoteRead: Bool = false
+        ) async throws -> Bool {
+            let entry = stored.map {
+                #""claude":{"enabled":true,"nativeCredentialsEnabled":true,"defaultModel":null,"effort":null,"maxTurns":null,"maxRounds":null,"toolsAllow":[],"toolsDeny":[],"fallbackModel":null,"web":"auto","authPreference":"auto","profileLimitAction":"auto","profileOrder":"\#($0)"}"#
+            } ?? ""
+            let orders = listed ? #","profileOrders":{"claude":["default","weekly_reset_first"]}"# : ""
+            let body = Data(#"""
+            {"sources":[],"routing":{"goal":"auto","paidFallback":"when_unavailable","qualityTiers":{},"primaryHarness":null,"eligibleHarnesses":[],"envInheritance":"mirror_native","authPreference":"auto"},
+             "budget":{"paidBudgetPerRun":{"kind":"unlimited"}},"runtime":null,"interactionTimeoutMs":900000,
+             "harnesses":{\#(entry)}\#(orders)}
+            """#.utf8)
+            let local = ResourceAppFixture()
+            let remoteFixture = ResourceAppFixture()
+            defer { local.handler = nil; remoteFixture.handler = nil }
+            let recorder = ResourceAppRecorder()
+            let handler: ResourceAppProtocol.Handler = { request in
+                await recorder.record(request)
+                return (status, body)
+            }
+            local.handler = handler
+            remoteFixture.handler = handler
+            let model = AppModel(client: local.gateway(), requestNotificationAuthorization: false)
+            let remote = ExecutionLocationID.remote(UUID())
+            model.remoteClients[remote] = remoteFixture.gateway()
+            let field = held.map { #","order":"\#($0)""# } ?? ""
+            let pools = try JSONDecoder().decode([HarnessAccountPool].self, from: Data(
+                #"[{"harness_id":"claude","next_up":{"kind":"profile","profileId":"spare"}\#(field)}]"#.utf8))
+            model.storeCredentialProfiles(profiles, accountPools: pools, at: .local)
+            model.storeCredentialProfiles(profiles, accountPools: pools, at: remote)
+            model.accountsNextUpAuthorityFresh = [.local: true, remote: true]
+            model.accountsRegistryLoadStates[.local] = .loaded
+
+            let location = remoteRead ? remote : .local
+            #expect((await model.refreshSettings(locationID: location) == nil) == (status == 200))
+            await model.ensureCredentialProfilesLoaded()
+            // The read expires, it never fetches or relabels.
+            #expect(await recorder.requests.map(\.url.path) == ["/v2/settings"])
+            #expect(model.accountPools == pools)
+            // The other location's verdict is never this read's to judge.
+            #expect(model.accountsNextUpAuthorityFresh[remoteRead ? .local : remote] == true)
+
+            model.draftExecutionLocation = location
+            let row = try #require(AccountsPresentation.rows(model: model).first)
+            if !row.nextUp { #expect(row.accountOrderLine == nil) }
+            return row.nextUp
+        }
+
+        for remoteRead in [false, true] {
+            #expect(try await !nextUpSurvives(held: "default", stored: "weekly_reset_first", remoteRead: remoteRead))
+            #expect(try await !nextUpSurvives(held: "weekly_reset_first", stored: "default", remoteRead: remoteRead))
+        }
+        // A supported harness with nothing stored is in the default order.
+        #expect(try await !nextUpSurvives(held: "weekly_reset_first", stored: nil))
+        #expect(try await nextUpSurvives(held: "default", stored: nil))
+        #expect(try await nextUpSurvives(held: "weekly_reset_first", stored: "weekly_reset_first"))
+        // An engine that reports no order, or lists none for this harness.
+        #expect(try await nextUpSurvives(held: nil, stored: "weekly_reset_first"))
+        #expect(try await nextUpSurvives(held: "default", stored: "weekly_reset_first", listed: false))
+        // A failed read says nothing about the order.
+        #expect(try await nextUpSurvives(held: "default", stored: "weekly_reset_first", status: 503))
+    }
+
+    @MainActor
     @Test func unknownNextUpKindIsToleratedAndMarksNoRow() throws {
         // Forward compatibility: a newer engine's pool kind decodes as
         // `.unknown` — the accounts response survives and no row shows the

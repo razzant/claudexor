@@ -64,7 +64,19 @@
       "summary": "Read the per-harness account-pool verdict under the unified account model: the informational first candidate in ordinary pool order for the configured default model.",
       "auth": "loopback_bearer",
       "request_schema": null,
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-account-order",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`."
+        }
+      ],
       "response_schema": "ControlAccountPoolsResponse",
       "error_schema": "ControlProblem"
     },
@@ -254,6 +266,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode."
+        },
+        {
+          "name": "x-claudexor-account-order",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`."
         }
       ],
       "response_schema": "ControlCredentialProfilesQueryResponse",

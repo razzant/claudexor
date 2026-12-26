@@ -166,6 +166,7 @@ struct AccountResourceTests {
         let requests = recorder.requests
         #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Claudexor-Quota-Sources") == "1" })
         #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Claudexor-Profile-Reasons") == "1" })
+        #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Claudexor-Account-Order") == "1" })
         #expect(requests.filter { $0.url?.path == "/v2/operations" }.count == 1)
         let refresh = try #require(requests.first { $0.url?.path == "/v2/quota" })
         #expect(refresh.httpMethod == "POST")

@@ -187,14 +187,18 @@ afterEach(async () => {
 });
 
 /** A current daemon: the legacy listing plus the additive read (or its failure). */
-async function currentDaemon(read: () => Promise<unknown> = async () => evidence) {
-  const credentialProfiles = vi.fn(async (input?: { snapshot?: boolean }) =>
-    input?.snapshot ? snapshot : listing,
-  );
+async function currentDaemon(
+  read: () => Promise<unknown> = async () => evidence,
+  { accountPools, settings }: { accountPools?: unknown; settings?: () => Promise<unknown> } = {},
+) {
+  const credentialProfiles = vi.fn(async (input?: { snapshot?: boolean }) => {
+    const answer = input?.snapshot ? snapshot : listing;
+    return accountPools ? { ...answer, accountPools } : answer;
+  });
   const server = new DaemonControlApiServer({
     token: "fixture",
     daemon: {} as DaemonFacadeClient,
-    services: { credentialProfiles, accountRoutingEvidence: vi.fn(read) },
+    services: { credentialProfiles, accountRoutingEvidence: vi.fn(read), settings },
   });
   const { host, port } = await server.start();
   closers.push(() => server.stop());
@@ -411,6 +415,37 @@ describe("CLI and MCP consumers of the additive read", () => {
     expect(validate(await catalogQuery("__accounts", false, { fresh: true }))).toBe(true);
     // Still strict: an invented key is not part of the contract.
     expect(validate({ ...joined, invented: true })).toBe(false);
+  });
+
+  it("names the order each next account was picked by, not what Settings says since (INV-135)", async () => {
+    const accountPools = [
+      { ...pools[0], order: "weekly_reset_first" },
+      { ...pools[1], order: "default" },
+    ];
+    // Another client has turned both orders around since the listing was computed.
+    const settings = vi.fn(async () => ({
+      harnesses: {
+        claude: { profileOrder: "default" },
+        codex: { profileOrder: "weekly_reset_first" },
+      },
+      profileOrders: { claude: ["weekly_reset_first"], codex: ["weekly_reset_first"] },
+    }));
+    await currentDaemon(async () => evidence, { accountPools, settings });
+    let out = capture();
+    expect(await profilesCommandWithDeps(parseArgs(["profiles"]), false)).toBe(0);
+    expect(out()).toContain("  pool order (default model, weekly_reset_first): nothing routable (");
+    expect(out()).toContain("  pool order (default model): API key (paid route)");
+    vi.restoreAllMocks();
+    out = capture();
+    expect(await accountsCommandWithDeps(parseArgs(["accounts"]), false)).toBe(0);
+    expect(out()).toContain("  pool order (default model, weekly_reset_first) claude: none (");
+    expect(out()).toContain("  pool order (default model) codex: API key route");
+    expect(settings).not.toHaveBeenCalled();
+    // The structured outputs carry it too, and stay valid by the MCP tool's own schema.
+    const joined = await catalogQuery("__accounts");
+    expect(joined["accountPools"]).toEqual(accountPools);
+    const validate = new Ajv({ strict: false, allErrors: true }).compile(accountsOutput());
+    expect(validate(joined), JSON.stringify(validate.errors)).toBe(true);
   });
 
   it("a current daemon: a model-scoped credential refusal is one dated recent-refusal line", async () => {

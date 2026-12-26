@@ -80,6 +80,7 @@ extension AppModel {
                 } else {
                     self.remoteSettingsSnapshots[locationID] = answer
                 }
+                self.expireNextUpPickedByAnotherOrder(answer, at: locationID)
                 return nil
             } catch {
                 guard self.executionLocationGeneration(for: locationID) == generation,
@@ -174,7 +175,7 @@ extension AppModel {
                 _ = self.scheduleHarnessRefresh(locationID: locationID)
                 return .saved
             } catch {
-                let message = "Could not save settings: \(error)"
+                let message = "Could not save settings: \(self.userMessage(for: error))"
                 guard self.executionLocationGeneration(for: locationID) == generation,
                       self.isCurrentGateway(requestClient, at: locationID)
                 else {
