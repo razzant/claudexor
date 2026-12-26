@@ -169,6 +169,12 @@ export interface ScopeReapOptions {
   deadlineTimer?: (ms: number) => Promise<void>;
   /** Never signalled whatever the census says (default pid 1 and this process). */
   excludePids?: readonly number[];
+  /**
+   * One look instead of a reap: a single scan, and nothing it finds is measured,
+   * signalled or waited for. `settled` then says that nothing of the scope is alive;
+   * whatever was found is listed as `unreadable`, for a real reap to prove and end.
+   */
+  lookOnly?: boolean;
   platform?: string;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -302,10 +308,17 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
     }
   };
 
+  /** Whether this pid is to be admitted now; to a look its sight alone is the answer. */
+  const firstSight = (pid: number): boolean => {
+    if (excluded.has(pid) || seen.has(pid)) return false;
+    seen.add(pid);
+    if (opts.lookOnly) unreadable.set(pid, "seen_not_measured");
+    return !opts.lookOnly;
+  };
+
   /** Admit a censused pid: confirm membership + measure identity, then signal. */
   const admitMarker = async (pid: number, signal: NodeJS.Signals): Promise<void> => {
-    if (excluded.has(pid) || seen.has(pid)) return;
-    seen.add(pid);
+    if (!firstSight(pid)) return;
     // Bracket the membership read with two identity reads: the marker is
     // accepted only for the ONE process that was alive under the same birth
     // before and after `confirm`, so a pid that was freed and reused between
@@ -345,8 +358,7 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
     expectedBirth: string,
     signal: NodeJS.Signals,
   ): Promise<void> => {
-    if (!table || excluded.has(pid) || seen.has(pid) || pastDeadline()) return;
-    seen.add(pid);
+    if (!table || pastDeadline() || !firstSight(pid)) return;
     const row = await bounded(() => table.row(pid));
     if (row === DEADLINE || row === null) return; // gone (or out of time)
     if (row === "unreadable") {
@@ -514,6 +526,8 @@ export class ScopeReaper {
     if (!isScopeMarkerName(opts.marker)) {
       return Promise.reject(new Error("scope marker name does not match the grammar"));
     }
+    // A look ends nothing: it neither joins a ladder nor stands in for one.
+    if (opts.lookOnly) return reapOnce(opts);
     const pending = this.inflight.get(opts.marker);
     if (pending) return pending;
     const job = reapOnce(opts).finally(() => {

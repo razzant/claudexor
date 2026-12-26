@@ -682,7 +682,7 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
           expect.objectContaining({ marker, state: "unresolved" }),
         ]),
       );
-      // Said once the write is durable, which a busy disk makes later than its rename.
+      // Said when the write is acknowledged, on a busy disk well after its rename.
       const landed = () => logs.filter((line) => line.includes("have now landed"));
       await eventually(subject, () => expect(landed()).toHaveLength(1));
       await ticks(subject, 3);

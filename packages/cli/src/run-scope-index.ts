@@ -12,9 +12,9 @@
  * retired only after a verified settlement (every census source succeeded,
  * nothing survived or stayed unreadable) and is otherwise kept as
  * `unresolved` with its outcome. Daemon start settles or discloses every
- * entry whose owner is not provably live, all of them together, BEFORE the
- * workspace sweep, and never touches a grammar-shaped marker that is not in this
- * index (the embedding host carries its own installation marker). Cooperative shutdown never
+ * entry whose owner is not provably live BEFORE the workspace sweep, and never
+ * touches a grammar-shaped marker that is not in this index (the embedding
+ * host carries its own installation marker). Cooperative shutdown never
  * erases the file: unresolved entries are the next start's duty. While this
  * daemon stays live, a FINISHED run's unresolved entry it opened gets a few
  * separately bounded later attempts (`run-scope-late-settlement.ts`). Writes
@@ -39,7 +39,6 @@ import {
   onChildProcessRegistered,
   reapScopeMembers,
   scopeReapDeadlineMs,
-  withSharedSnapshots,
   type AsyncProcessIdentityReader,
   type KnownProcessIdentity,
   type LiveChildProcess,
@@ -62,6 +61,7 @@ import {
   RunScopeIndexPublisher,
 } from "./run-scope-index-file.js";
 import { RunScopeOwner } from "./run-scope-owner.js";
+import { settleRowsAtStart } from "./run-scope-start.js";
 import { LateScopeSettlement, type LaterSettlementListener } from "./run-scope-late-settlement.js";
 import { daemonDir, logPath } from "@claudexor/daemon";
 import { logLine } from "./log-line.js";
@@ -510,35 +510,22 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
    * unreadable or unrecorded owner is not proof of life either — a root
    * authority lease admits one daemon per root, so a previous generation's
    * run cannot still be running). Markers absent from the index are never
-   * touched. Admission waits for this, so the rows are settled together, over
-   * shared reads of the processes: one settlement deadline bounds them all,
-   * however many a life left. Returns the disclosed actions for the startup
-   * diagnostics, in the order of the rows.
+   * touched (`run-scope-start.ts`). Returns the disclosed actions for the
+   * startup diagnostics.
    */
   async settleDeadOwners(): Promise<string[]> {
     const actions: string[] = [];
     const entries = this.load();
     if (this.unreadableNotice) actions.push(this.unreadableNotice);
     if (entries.length === 0) return actions;
-    const table = this.table && withSharedSnapshots(this.table);
-    const ownerLive = this.owner.liveness();
-    const settle = async (entry: RunScopeEntry): Promise<string> => {
-      const scope = `scope ${entry.marker.slice(-8)} of run ${entry.run_id}`;
-      if (await ownerLive(entry.owner))
-        return `${scope}: owner ${entry.owner?.pid} is live; untouched`;
-      let outcome: ScopeReapOutcome;
-      try {
-        outcome = await this.reap({
-          marker: entry.marker,
-          ...reapSources(entry),
-          ...(table ? { table } : {}),
-        });
-      } catch (error) {
-        return `${scope}: reap failed (${error instanceof Error ? error.message : String(error)}); kept`;
-      }
-      return this.retireOrKeep(entry, outcome);
-    };
-    actions.push(...(await Promise.all([...entries].map(settle))));
+    actions.push(
+      ...(await settleRowsAtStart([...entries], {
+        ownerLive: this.owner.liveness(),
+        reap: (opts) => this.reap(opts),
+        table: this.table,
+        record: (entry, outcome) => this.retireOrKeep(entry, outcome),
+      })),
+    );
     try {
       await this.persist();
     } catch (error) {

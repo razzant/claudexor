@@ -661,7 +661,7 @@ describe("DaemonRunScopeIndex", () => {
     expect(readIndex(root).entries).toEqual([]);
   });
 
-  it("start: settles a long list over shared reads of the processes, and still ends what one row left running", async () => {
+  it("start: one look at the processes settles a long list, and only a row with somebody alive is reaped, on its own", async () => {
     const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
     const markers = Array.from({ length: 120 }, () => mintRunScopeMarker());
     const busy = markers[70]!;
@@ -687,6 +687,8 @@ describe("DaemonRunScopeIndex", () => {
     );
     const reads = { scans: 0, tables: 0, owner: 0 };
     const signalled: number[] = [];
+    const reaps: string[] = [];
+    let running = 0;
     const census = createLinuxScopeCensusReader({
       listProc: async () => {
         reads.scans += 1;
@@ -717,19 +719,28 @@ describe("DaemonRunScopeIndex", () => {
         },
         row: async (pid) => rows.find((row) => row.pid === pid) ?? null,
       },
-      reap: (opts) =>
-        reapScopeMembers({
+      reap: async (opts) => {
+        if (!opts.lookOnly) {
+          reaps.push(opts.marker);
+          expect(running++).toBe(0); // one ladder at a time, each with its own deadline
+          expect(opts.deadlineMs).toBeUndefined();
+        }
+        const outcome = await reapScopeMembers({
           ...opts,
           census,
           identity,
           platform: "linux",
           probeIntervalMs: 1,
           signal: (pid) => {
+            expect(opts.lookOnly).toBeUndefined();
             signalled.push(pid);
             delete environs[pid];
             rows.splice(0, rows.length, ...rows.filter((row) => row.pid !== pid));
           },
-        }),
+        });
+        if (!opts.lookOnly) running -= 1;
+        return outcome;
+      },
       roots: () => [],
     });
 
@@ -740,13 +751,62 @@ describe("DaemonRunScopeIndex", () => {
       const ended = marker === busy || marker === captured ? 1 : 0;
       expect(actions[i]).toMatch(new RegExp(`of run run-${i}: settled .*ended ${ended},`));
     });
-    expect(signalled.sort()).toEqual([800, 900]);
+    expect(reaps).toEqual([busy, captured]);
+    expect(signalled).toEqual([800, 900]);
     expect(index.list()).toEqual([]);
-    // A few reads for all of them (the first scan, the shared one, the busy rows' own
-    // looks for forks), where each row used to take its own.
+    // The look's few reads and the two ladders' own, where each row used to take its own.
     expect(reads.owner).toBe(1);
     expect(reads.scans).toBeLessThan(12);
     expect(reads.tables).toBeLessThan(12);
+  });
+
+  it("start: a look that could not finish leaves its rows to the next start, and is not repeated row by row", async () => {
+    const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
+    const cut = settledOutcome({ settled: false, incomplete: true });
+    const failed = settledOutcome({ settled: false, census: "failed", censusFailure: "ps failed" });
+    const marked = Array.from({ length: 3 }, () => mintRunScopeMarker()) as [
+      string,
+      string,
+      string,
+    ];
+    const reaper = fakeReaper({ [marked[0]]: cut, [marked[1]]: failed });
+    const make = () =>
+      new DaemonRunScopeIndex({
+        path,
+        identity: fakeIdentity({}),
+        reap: reaper.reap,
+        table: fakeTable([]),
+        roots: () => [],
+      });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        schema_version: 1,
+        entries: marked.map((marker, i) => ({
+          marker,
+          run_id: `run-${i}`,
+          owner: null,
+          state: "open",
+          opened_at: "2026-10-12T00:00:00.000Z",
+          scope_start: null,
+          root_groups: [],
+          captured: [],
+        })),
+      }),
+    );
+    const actions = await make().settleDeadOwners();
+    expect(actions.map((action) => /settled|UNRESOLVED/.exec(action)?.[0])).toEqual([
+      "UNRESOLVED",
+      "UNRESOLVED",
+      "settled",
+    ]);
+    expect(reaper.calls.map((call) => [call.marker, call.lookOnly])).toEqual(
+      marked.map((marker) => [marker, true]),
+    );
+    expect(make().list()).toMatchObject([
+      { run_id: "run-0", state: "unresolved", outcome: { incomplete: true } },
+      { run_id: "run-1", state: "unresolved", outcome: { census: "failed" } },
+    ]);
   });
 
   it("start: retiring a census-less (Windows) entry says so: unresolved, retired without proof", async () => {
