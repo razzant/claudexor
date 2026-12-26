@@ -1,6 +1,8 @@
 import { HarnessProgramIdentity } from "./harness-program.js";
 import { EffortResolution } from "./effort.js";
 import { HarnessCapabilities } from "./harness.js";
+import { AttachmentInputClass } from "./attachment.js";
+import { AudioFormat } from "./audio-media.js";
 import { z } from "zod/v3";
 import { CostEvidence } from "./budget.js";
 import { CostKnowledge } from "./auth.js";
@@ -38,6 +40,39 @@ export const ImageGenerationCapability = z
     "Structural image facet declared by one model source; absent means no image operations.",
   );
 export type ImageGenerationCapability = z.infer<typeof ImageGenerationCapability>;
+
+/** An optional user or tool content block on the existing ModelCallRequest wire;
+ * `format` names the recording's container (audio-media.ts). */
+export const ModelAudioInput = z
+  .object({
+    type: z.literal("input_audio"),
+    input_audio: z.object({ format: AudioFormat, data: z.string().min(1) }).strict(),
+  })
+  .strict();
+
+/** The two inline PDF spellings supported by the Claude raw transport. */
+export const ModelPdfInput = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("file"),
+      file: z.object({ filename: z.string(), file_data: z.string().min(1) }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("input_file"),
+      filename: z.string().optional(),
+      file_data: z.string().min(1),
+    })
+    .strict(),
+]);
+
+export const ModelInputClass = AttachmentInputClass.extend({
+  roles: z.array(z.enum(["user", "tool"])).min(1),
+}).describe(
+  "Inline content a raw model adapter verifies and forwards: decoded bytes per block (max_bytes), blocks of the class in the whole request including history (max_count), and the message roles that may carry them. Transport only, not a model or account entitlement.",
+);
+export type ModelInputClass = z.infer<typeof ModelInputClass>;
 
 /** The query value that selects the image schema on the existing model-operation POST. */
 export const MODEL_OPERATION_IMAGE_KIND = "image" as const;
@@ -164,11 +199,32 @@ export const ModelCallOptions = z
   );
 export type ModelCallOptions = z.infer<typeof ModelCallOptions>;
 
-export const ModelCallRequest = z
+export const ModelInputRequirements = z
+  .object({
+    modalities: z
+      .array(NonBlankString)
+      .min(1)
+      .describe(
+        "Input kinds the requested model must declare in the selected account's catalog, each compared verbatim with its inputModalities.",
+      ),
+    accountFingerprint: NonBlankString.optional().describe(
+      "Required with a pinned account and absent with Auto: the accountFingerprint the caller discovered for that profile. A different account answering for it fails auth_changed.",
+    ),
+  })
+  .strict()
+  .describe(
+    "Client-requested proof before generation: a provider_http catalog read for this operation on the account actually selected must list the requested model once and declare every modality. Otherwise input_requirements_unmet with nothing sent; Auto passes over such accounts in its usual order. Absent keeps catalog absence advisory.",
+  );
+export type ModelInputRequirements = z.infer<typeof ModelInputRequirements>;
+
+const FINGERPRINT_REQUIRED_MODE = "pin";
+
+const ModelCallRequestObject = z
   .object({
     source: Id,
     model: NonBlankString,
     account: ModelAccountChoice,
+    inputRequirements: ModelInputRequirements.optional(),
     retryOfOperationId: Id.optional().describe(
       "One host-owned capability retry of a failed auto operation with otherwise identical generation input. No engine re-dispatch; unavailable after daemon restart or four hours.",
     ),
@@ -186,7 +242,45 @@ export const ModelCallRequest = z
   .describe(
     "Request for one model generation, or for one Claude Code launch when the opt-in claude source serves it, stored only in a model-purpose payload outside the command journal.",
   );
+
+/** Every parse keeps the cross-field account rule. A refinement wraps the object, so
+ * its unchanged `shape` stays readable for TypeScript consumers of the earlier plain
+ * object schema (`ModelCallRequest.shape.model`); it validates nothing by itself. */
+export const ModelCallRequest = Object.assign(
+  ModelCallRequestObject.superRefine((request, ctx) => {
+    const fingerprint = request.inputRequirements?.accountFingerprint;
+    if (
+      request.inputRequirements &&
+      (request.account.mode === FINGERPRINT_REQUIRED_MODE) !== (fingerprint !== undefined)
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["inputRequirements", "accountFingerprint"],
+        message:
+          request.account.mode === FINGERPRINT_REQUIRED_MODE
+            ? "Required with a pinned account."
+            : "Absent with Auto: the selected account is not known in advance.",
+      });
+  }),
+  { shape: ModelCallRequestObject.shape },
+);
 export type ModelCallRequest = z.infer<typeof ModelCallRequest>;
+
+/** Draft-07 projection of the refinement, which Zod's JSON generator omits. */
+export const ModelCallRequestFingerprintCondition = {
+  if: {
+    required: ["inputRequirements"],
+    properties: {
+      account: { type: "object", properties: { mode: { const: FINGERPRINT_REQUIRED_MODE } } },
+    },
+  },
+  then: { properties: { inputRequirements: { type: "object", required: ["accountFingerprint"] } } },
+  else: {
+    properties: {
+      inputRequirements: { type: "object", not: { required: ["accountFingerprint"] } },
+    },
+  },
+} as const;
 
 export const ModelUsage = TokenUsage.extend({
   cache_write_tokens: z.number().int().nonnegative().nullable().default(null),
@@ -326,7 +420,7 @@ export const ModelCatalogEntry = z
     inputModalities: z
       .array(z.string())
       .describe(
-        "Input kinds the provider declared, verbatim and open-vocabulary. Empty means unknown, never none: a missing, empty or partly invalid provider list is not a negative claim. Declared metadata only; it neither gates a request nor proves a model understood content.",
+        "Input kinds the provider declared, verbatim and open-vocabulary. A missing, empty or partly invalid list is unknown, not none. Used for admission only when the caller explicitly requires proof with inputRequirements. It does not prove the model understood content.",
       ),
     reasoningEfforts: z.array(z.string()),
     reasoningEffortPreferenceOrder: z
@@ -373,6 +467,12 @@ export const ControlModelSourcesAccountsResponse = z
       ControlModelSourcesResponse.shape.sources.element.extend({
         processingPreferences: z.array(ProcessingPreference),
         accountCatalog: z.literal(true),
+        inputClasses: z
+          .array(ModelInputClass)
+          .optional()
+          .describe(
+            "Only with includeInputClasses=true, on every source: the inline input classes its raw model adapter declares, empty when it declares none.",
+          ),
         imageGeneration: ImageGenerationCapability.optional().describe(
           "Add-only: present when this source declares image generation/edit operations.",
         ),

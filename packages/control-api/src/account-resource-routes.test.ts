@@ -2,12 +2,20 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTROL_ACCOUNT_ORDER_HEADER,
+  CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
+  ControlCredentialProfilesResourcesResponse,
+  ControlCredentialProfilesSnapshotResponse,
+  HarnessManifest,
   QuotaSource,
   withQuotaAvailability,
   type ControlQuotaResponse,
 } from "@claudexor/schema";
+import {
+  ControlCredentialProfilesResourcesResponse as ReleasedResources,
+  ControlCredentialProfilesSnapshotResponse as ReleasedSnapshot,
+} from "../../daemon/src/store/test-support/fixtures/legacy/schema/credential-profile-snapshot.js";
 import {
   forCredentialProfilesQuotaReader,
   forProfileReasonReader,
@@ -335,19 +343,16 @@ describe("typed vendor reason negotiation (#793)", () => {
           "Content-Type": "application/json",
           ...(method === "POST" ? { "Idempotency-Key": `fixture-${optIn}` } : {}),
           [optIn ? CONTROL_PROFILE_REASONS_HEADER : CONTROL_QUOTA_SOURCES_HEADER]: "1",
+          [CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER]: "1",
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
       expect(response.status).toBe(200);
-      expect(response.headers.get("vary")?.split(", ").sort()).toEqual(
-        method === "GET"
-          ? [
-              CONTROL_ACCOUNT_ORDER_HEADER,
-              CONTROL_PROFILE_REASONS_HEADER,
-              CONTROL_QUOTA_SOURCES_HEADER,
-            ]
-          : [CONTROL_PROFILE_REASONS_HEADER],
-      );
+      const vary = method === "GET" ? [CONTROL_QUOTA_SOURCES_HEADER] : [];
+      vary.push(CONTROL_PROFILE_REASONS_HEADER);
+      if (method === "GET") vary.push(CONTROL_ACCOUNT_ORDER_HEADER);
+      if (path.includes("snapshot=true")) vary.push(CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER);
+      expect(response.headers.get("vary")).toBe(vary.join(", "));
       return (await response.json()) as { status?: unknown; profiles?: { status: unknown }[] };
     };
     for (const optIn of [false, true]) {
@@ -366,6 +371,125 @@ describe("typed vendor reason negotiation (#793)", () => {
       });
       expect(updated.status).toEqual(expected);
     }
+  });
+
+  it.each([false, true])("negotiates Accounts attachment limits (%s)", async (resources) => {
+    const attachment = {
+      kind: "file",
+      mime_types: ["application/pdf"],
+      max_bytes: 100,
+      max_count: 10,
+      transport: "base64_stream",
+    };
+    const extended = { ...attachment, max_total_bytes: 400, max_turn_bytes: 500 };
+    const manifest = HarnessManifest.parse({
+      id: "agy",
+      display_name: "Fixture",
+      kind: "local_cli",
+      provider_family: "local",
+      capabilities: { explain: true },
+      capability_profile: { attachment_inputs: [extended] },
+    });
+    const quota = withQuotaAvailability({
+      ...raw,
+      snapshots: [
+        {
+          subject: {
+            harness: "agy",
+            credential_route: "vendor_native",
+            plan_label: null,
+            subject_id: "fixture",
+          },
+          source: "agy_rate_limit",
+          observed_at: "2099-01-01T12:00:00Z",
+          freshness: "fresh",
+          constraints: [],
+        },
+      ],
+    });
+    const snapshot = {
+      profiles: [{ profile, status, identity: null }],
+      harnessAccounts: [],
+      accountPools: [],
+      harnesses: [
+        { id: "agy", status: "ok", manifest },
+        { id: "absent", status: "unavailable", manifest: null },
+      ],
+      git: { status: "available", version: "git version test", detail: null, remediation: null },
+      quota: resources ? { ...quota, resources: [] } : quota,
+      quotaEventCursor: "fixture-cursor",
+    };
+    const credentialProfiles = vi.fn(async () => snapshot);
+    const server = new DaemonControlApiServer({
+      token: "fixture",
+      daemon: {} as DaemonFacadeClient,
+      services: { credentialProfiles },
+    });
+    servers.push(server);
+    const { host, port } = await server.start();
+    const query = resources ? "snapshot=true&view=resources&includeApiKeys=true" : "snapshot=true";
+    const read = async (headers: Record<string, string>) => {
+      const response = await fetch(`http://${host}:${port}/v2/credential-profiles?${query}`, {
+        headers: {
+          Authorization: "Bearer fixture",
+          "X-Claudexor-Protocol-Major": "3",
+          ...headers,
+        },
+      });
+      const payload: unknown = await response.json();
+      expect(response.status, JSON.stringify(payload)).toBe(200);
+      expect(response.headers.get("vary")).toBe(
+        [
+          CONTROL_QUOTA_SOURCES_HEADER,
+          CONTROL_PROFILE_REASONS_HEADER,
+          CONTROL_ACCOUNT_ORDER_HEADER,
+          CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER,
+        ].join(", "),
+      );
+      expect(credentialProfiles).toHaveBeenLastCalledWith(
+        resources
+          ? { snapshot: true, view: "resources", includeApiKeys: true }
+          : { snapshot: true },
+      );
+      return payload;
+    };
+    const oldSchema = resources ? ReleasedResources : ReleasedSnapshot;
+    const newSchema = resources
+      ? ControlCredentialProfilesResourcesResponse
+      : ControlCredentialProfilesSnapshotResponse;
+    const limitsOnly = await read({ [CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER]: "1" });
+    const oldWire = await read({});
+    expect(await read({ [CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER]: "2" })).toEqual(oldWire);
+    const old = oldSchema.parse(oldWire);
+    expect(old.harnesses[0]?.manifest?.capability_profile.attachment_inputs).toEqual([attachment]);
+    expect(old.harnesses[1]?.manifest).toBeNull();
+    expect(oldSchema.safeParse(limitsOnly).success).toBe(false);
+    const optedIn = newSchema.parse(limitsOnly);
+    expect(optedIn.harnesses[0]?.manifest?.capability_profile.attachment_inputs).toEqual([
+      extended,
+    ]);
+    expect(optedIn.profiles[0]?.status).toEqual(legacyStatus);
+    expect(optedIn.quota.snapshots[0]?.source).toBe("claude_api_retry");
+
+    const otherOptIns = {
+      [CONTROL_PROFILE_REASONS_HEADER]: "1",
+      [CONTROL_QUOTA_SOURCES_HEADER]: "1",
+    };
+    for (const withLimits of [false, true]) {
+      const reply = newSchema.parse(
+        await read({
+          ...otherOptIns,
+          ...(withLimits ? { [CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER]: "1" } : {}),
+        }),
+      );
+      expect(reply.profiles[0]?.status).toEqual(status);
+      expect(reply.quota.snapshots[0]?.source).toBe("agy_rate_limit");
+      expect(reply.quotaEventCursor).toBe("fixture-cursor");
+      expect(reply.harnesses[0]?.manifest?.capability_profile.attachment_inputs).toEqual([
+        withLimits ? extended : attachment,
+      ]);
+    }
+    expect(manifest.capability_profile.attachment_inputs).toEqual([extended]);
   });
 
   it("advertises the opt-in header on every operation that returns a profile status", () => {
@@ -436,6 +560,12 @@ describe("account order negotiation (INV-135)", () => {
     ]) {
       expect(await read(path, {}), path).toEqual([pool]);
       expect(await read(path, { [CONTROL_ACCOUNT_ORDER_HEADER]: "1" }), path).toEqual(accountPools);
+      // The attachment-limits opt-in picks another response schema; the order keeps its own answer.
+      const limits = { [CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER]: "1" };
+      expect(await read(path, limits), path).toEqual([pool]);
+      expect(await read(path, { ...limits, [CONTROL_ACCOUNT_ORDER_HEADER]: "1" }), path).toEqual(
+        accountPools,
+      );
     }
     for (const path of ["/v2/account-pools", "/v2/credential-profiles"])
       expect(

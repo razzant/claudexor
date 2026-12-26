@@ -7,16 +7,21 @@ import {
   type Writable as NodeWritableStream,
 } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
-import { acpStopReason, FinalMessagesOutcome, RunOutcomeFacts } from "@claudexor/schema";
 import {
-  extractPromptText,
+  acpStopReason,
+  FinalMessagesOutcome,
+  RunOutcomeFacts,
+  type ControlThreadAttachments,
+} from "@claudexor/schema";
+import {
+  promptRequestError,
   renderPlanQuestions,
   summarizeResult,
   type AcpPlanQuestion,
 } from "./prompt.js";
 import { runControlsFromMeta, validateRunControls } from "./validate.js";
 import { terminalAuth, type AcpAuthOptions } from "./auth.js";
-import { attachmentInputs } from "./attachments.js";
+import { projectPrompt, promptCapabilities } from "./attachments.js";
 import { AcpClosedHandoffs, acpToolCallId, acpToolOwner, toolResultUpdate } from "./tool-update.js";
 import { requestInteractionAnswers } from "./interaction-answers.js";
 
@@ -54,6 +59,7 @@ type AcpSessionRecord = {
   // a runless refusal). Absent for resume, which never replays.
   turns?: Array<{
     prompt?: string;
+    attachments?: ControlThreadAttachments;
     output?: { kind?: string; text?: string; truncated?: boolean } | null;
     /** #307: a run-backed turn's final-messages address, for a client that asked. */
     run?: { runId: string; finalMessages: unknown };
@@ -90,7 +96,7 @@ export class AcpServer {
         agentInfo: { name: this.opts.name ?? "claudexor", version: this.opts.version ?? "dev" },
         agentCapabilities: {
           loadSession: true,
-          promptCapabilities: { image: true, audio: false, embeddedContext: true },
+          promptCapabilities,
           sessionCapabilities: { list: {}, resume: {}, close: {} },
         },
         authMethods: terminalAuth(params.clientCapabilities, this.opts.terminalAuthMethods),
@@ -131,8 +137,19 @@ export class AcpServer {
         // silently — a runless turn still shows its prompt, and its disclosed
         // failure text rides the agent half.
         for (const turn of record.turns ?? []) {
-          if (turn.prompt?.trim()) {
-            await this.userMessage(client, record.sessionId, turn.prompt.trim());
+          if (turn.prompt) {
+            await this.userMessage(client, record.sessionId, turn.prompt);
+          }
+          if (turn.attachments?.length) {
+            const labels = turn.attachments.map(
+              ({ name, mime, sizeBytes }) =>
+                `${name ? JSON.stringify(name) + " " : ""}(${mime}, ${sizeBytes} B)`,
+            );
+            await this.userMessage(
+              client,
+              record.sessionId,
+              `${turn.prompt ? "\n\n" : ""}Attached to this turn: ${labels.join(", ")}`,
+            );
           }
           if (turn.output?.text?.trim()) {
             await this.agentMessage(client, record.sessionId, turn.output.text.trim());
@@ -176,6 +193,7 @@ export class AcpServer {
           throw new Error(`session ${params.sessionId} already has an active prompt`);
         }
         const controller = new AbortController();
+        if (signal.aborted) return { stopReason: "cancelled" as const };
         // The SDK aborts an open request for `$/cancel_request` and for a lost
         // connection alike; only the first one asks to stop the run.
         const abort = () => {
@@ -193,8 +211,7 @@ export class AcpServer {
               ...(includeFinalMessages === true ? { includeFinalMessages: true } : {}),
               ...(requestedMode !== undefined ? { runMode: requestedMode } : {}),
               sessionId: params.sessionId,
-              prompt: extractPromptText(params.prompt),
-              attachments: attachmentInputs(params.prompt),
+              ...projectPrompt(params.prompt),
             },
             {
               signal: controller.signal,
@@ -256,8 +273,11 @@ export class AcpServer {
               },
             },
           };
+        } catch (error) {
+          throw promptRequestError(error);
         } finally {
           this.prompts.delete(controller);
+          signal.removeEventListener("abort", abort);
           if (this.activeRuns.get(params.sessionId) === controller)
             this.activeRuns.delete(params.sessionId);
           // The turn's run is over: its calls are never closed or refined later.

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   directDelegatedChildrenFromRecords,
   type DeferredMessageProjection,
 } from "@claudexor/schema";
@@ -11,6 +12,7 @@ import {
   queryParam,
   ROUTE_RECEIPT_HEADER,
   RUN_DEADLINE_FACTS_HEADER,
+  THREAD_ATTACHMENTS_HEADER,
 } from "./operation-parameters.js";
 import { requestGone } from "./request-liveness.js";
 import { optionalBooleanQuery } from "./query.js";
@@ -46,18 +48,20 @@ export const RUN_DETAIL_OPERATION = jsonOperation(
       ROUTE_RECEIPT_HEADER,
       FAILURE_CODES_HEADER,
       ACCOUNT_CREDITS_HEADER_PARAM,
+      THREAD_ATTACHMENTS_HEADER,
     ],
   },
 );
 
 /** The read parameters of one run-detail request: its strict query filters and
- * the account-credits opt-in header. */
+ * the account-credits and thread-attachments opt-in headers. */
 export function runDetailReadOptions(url: URL, req: IncomingMessage) {
   return {
     includeFinalMessages: optionalBooleanQuery(url, "includeFinalMessages"),
     includeEarlierAssistantOutput: optionalBooleanQuery(url, "includeEarlierAssistantOutput"),
     includeTimelineFacts: optionalBooleanQuery(url, "includeTimelineFacts"),
     ...(readsAccountCredits(req) ? { accountCredits: true } : {}),
+    ...(req.headers[CONTROL_THREAD_ATTACHMENTS_HEADER] === "1" ? { attachmentReads: true } : {}),
   };
 }
 

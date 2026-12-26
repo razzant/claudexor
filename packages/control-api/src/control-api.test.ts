@@ -851,8 +851,20 @@ describe("DaemonControlApiServer", () => {
 
       // QA-055: located query/header parameter metadata on the descriptors.
       const harnesses = ops.find((o) => o.method === "GET" && o.path === "/v2/harnesses");
-      expect(harnesses?.parameters.map((p) => p.name)).toEqual(["fresh", "all", "harness"]);
-      expect(harnesses?.parameters.every((p) => p.location === "query")).toBe(true);
+      expect(
+        harnesses?.parameters.filter((p) => p.location === "query").map((p) => p.name),
+      ).toEqual(["fresh", "all", "harness"]);
+      const attachmentLimitsHeader = expect.objectContaining({
+        name: "x-claudexor-attachment-input-limits",
+        location: "header",
+        enum: ["1"],
+      });
+      expect(harnesses?.parameters.filter((p) => p.location === "header")).toEqual([
+        attachmentLimitsHeader,
+      ]);
+      expect(ops.find((o) => o.path === "/v2/agent-capabilities")?.parameters).toContainEqual(
+        attachmentLimitsHeader,
+      );
       const credentialProfiles = ops.find(
         (o) => o.method === "GET" && o.path === "/v2/credential-profiles",
       );
@@ -892,6 +904,7 @@ describe("DaemonControlApiServer", () => {
           location: "header",
           enum: ["1"],
         }),
+        attachmentLimitsHeader,
       ]);
       expect(credentialProfiles?.responseSchema).toBe("ControlCredentialProfilesQueryResponse");
       const models = ops.find((o) => o.path === "/v2/harnesses/:id/models");

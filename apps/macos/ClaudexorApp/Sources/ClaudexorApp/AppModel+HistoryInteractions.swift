@@ -89,7 +89,10 @@ extension AppModel {
         }
         guard var task = task(runID, at: location) else { return }
         let payload = event.event["payload"] ?? event.event
-        if type == "interaction.requested", let question = Self.pendingInteraction(from: payload, runId: runID) {
+        if let count = AttachmentReadWarning.count(in: event) {
+            guard count > (task.agyUnconfirmedAttachmentReadCount ?? 0) else { return }
+            task.agyUnconfirmedAttachmentReadCount = count
+        } else if type == "interaction.requested", let question = Self.pendingInteraction(from: payload, runId: runID) {
             recordHistoryInteractionRequest(runID: runID, interactionID: question.interactionId, seq: event.seq, at: location)
             task.pendingInteractions.removeAll { $0.interactionId == question.interactionId }
             task.pendingInteractions.append(question)

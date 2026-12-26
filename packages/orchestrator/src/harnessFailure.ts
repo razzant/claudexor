@@ -24,6 +24,15 @@ export function inputFailureActions(
   failure: Partial<Pick<RunFailure, "code" | "requestRefusal">>,
 ): string[] | undefined {
   const refusal = failure.requestRefusal;
+  if (refusal?.kind === "native_attachment_unavailable") {
+    if (refusal.reason === "invalid_input" || refusal.reason === "integrity")
+      return [
+        "Review the file format and attachment limits, or select the original file again before retrying",
+      ];
+    return [
+      "Check the selected harness version and model for this attachment type, or explicitly choose a compatible route",
+    ];
+  }
   if (refusal?.kind === "process_argument_too_large") {
     return [
       refusal.argument === "--rules"
@@ -212,6 +221,14 @@ export function attemptCauseLines(
     const cause = withVendorCause(attempt.error ?? "failed", own?.telemetry.vendorFailure);
     return `${attempt.attemptId}/${attempt.harnessId}: ${cause}`;
   });
+}
+
+/** The vendor's own "not retryable", as the whole refusal or beside an unknown delivery. */
+export function notRetryableActions(refusal: { error_id: string | null }): string[] {
+  return [
+    `The vendor marked this request not retryable${refusal.error_id ? ` (error id ${refusal.error_id})` : ""}; it was not retried, continued or moved to another account`,
+    "Read the vendor's error and final/retained-output.md before changing the request or running it again",
+  ];
 }
 
 /** The record's own vendor evidence as an inspection step: attributed, the same for every code. */

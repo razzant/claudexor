@@ -14,6 +14,7 @@ import {
   claudeTurnReply,
   outcomeBanner,
   requiredActionsFor,
+  unconfirmedAttachmentReads,
 } from "@claudexor/schema";
 import {
   paramsRecord,
@@ -47,6 +48,7 @@ export function projectHistoryRun(
     childRunIds: string[];
   },
   includeClaudeReplies = false,
+  includeAttachments = false,
 ) {
   const coverageState = { apply: "complete" as "complete" | "unavailable" };
   let operatorDecisionCoverage: "complete" | "unavailable" = "complete";
@@ -134,10 +136,20 @@ export function projectHistoryRun(
     (record.state !== "queued" && (!record.runDir || integrity.absent));
   let tools = 0,
     files = 0;
+  let agyUnconfirmedAttachmentReadCount = 0;
   const seen = new Set<string>();
   for (const [index, event] of events.entries()) {
     const payload = eventPayload(event);
     if (event.type !== "harness.event") continue;
+    if (
+      includeAttachments &&
+      index !== journal.unterminatedEventIndex &&
+      event.run_id === (record.runId ?? record.id)
+    )
+      agyUnconfirmedAttachmentReadCount = Math.max(
+        agyUnconfirmedAttachmentReadCount,
+        unconfirmedAttachmentReads(payload),
+      );
     const reply = includeClaudeReplies ? claudeTurnReply(payload) : null;
     if (reply && reply.source.afterStop !== true) {
       const seq = event.seq ?? journal.legacySequences?.get(index);
@@ -226,6 +238,7 @@ export function projectHistoryRun(
     ...(includeClaudeReplies
       ? { claudeTurnReplies: { rows: replies, partial: partialReplies } }
       : {}),
+    ...(agyUnconfirmedAttachmentReadCount > 0 ? { agyUnconfirmedAttachmentReadCount } : {}),
     toolCount: { value: coverage === "unavailable" ? null : tools, coverage },
     fileCount: { value: coverage === "unavailable" ? null : files, coverage },
     applyEligibilityCoverage: coverageState.apply,

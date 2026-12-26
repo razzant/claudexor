@@ -2,13 +2,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BudgetLedger } from "@claudexor/budget";
+import { BudgetLedger, recordHarnessMetric } from "@claudexor/budget";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { readRunEvents } from "@claudexor/event-log";
-import type { HarnessAdapter } from "@claudexor/core";
+import type { HarnessAdapter, HarnessRunContext } from "@claudexor/core";
 import type {
   CredentialProfile,
   CredentialProfileStatus,
+  HarnessRunSpec,
   QuotaSnapshot,
   QuotaAbsence,
   RouteRankingRationale,
@@ -180,7 +181,10 @@ function planLane() {
   const discover = lane.adapter.discover.bind(lane.adapter);
   lane.adapter.discover = async () => {
     const m = await discover();
-    return HarnessManifest.parse({ ...m, capabilities: { ...m.capabilities, plan: true } });
+    return HarnessManifest.parse({
+      ...m,
+      capabilities: { ...m.capabilities, plan: true, synthesize: true },
+    });
   };
   return lane;
 }
@@ -213,7 +217,7 @@ function writeConfig(
     [
       "routing:",
       `  paid_fallback: ${paidFallback}`,
-      "credential_profiles:",
+      rows.length > 0 ? "credential_profiles:" : "credential_profiles: []",
       ...rows.flatMap((row) => {
         const api = typeof row !== "string";
         const id = api ? row.apiKey : row;
@@ -921,6 +925,79 @@ it.each([false, true])(
     expect(billingOf(result)).toBe(api ? "metered" : "unknown");
   },
 );
+
+// The admitted source decides billing for an Auto lane without a row, even when the last attempt
+// used the opposite payer. At $0 a verified native send names subscription at the adapter boundary.
+describe.each([
+  { name: "Agent", sends: 1, request: { mode: "agent", inPlace: true } },
+  { name: "Plan", sends: 1, request: { mode: "plan" } },
+  // Two scouts and the reducer.
+  { name: "Deep Scan", sends: 3, request: { mode: "ask", deepScan: true, n: 2 } },
+] as const)("$name on Auto after a different credential route", ({ sends, request }) => {
+  it.each([
+    { source: "api_key_env", cap: 0 },
+    { source: "api_key_env", cap: 2 },
+    { source: "native_session", cap: 0 },
+  ] as const)("is billed by the admitted $source at cap=$cap", async ({ source, cap }) => {
+    const keyed = source === "api_key_env";
+    const lane = planLane();
+    lane.adapter.doctor = async () =>
+      ConformanceReport.parse({
+        harness_id: "codex",
+        status: "ok",
+        enabled_intents: ["explain", "audit", "plan", "implement", "synthesize"],
+        auth_sources: [{ source, availability: "available", verification: "passed" }],
+      });
+    const sent: unknown[] = [];
+    const run = lane.adapter.run.bind(lane.adapter);
+    async function* observeSend(spec: HarnessRunSpec, context?: HarnessRunContext) {
+      sent.push([
+        context ? "runWithContext" : "run",
+        spec.auth_preference,
+        context?.admittedAuthSource,
+        spec.extra["routeBillingKnowledge"],
+      ]);
+      for await (const event of run(spec))
+        yield event.type === "started" && keyed
+          ? { ...event, credential_route: "managed_api_key" as const }
+          : event;
+    }
+    lane.adapter.run = observeSend;
+    lane.adapter.runWithContext = observeSend;
+    const reprice = vi.spyOn(BudgetLedger.prototype, "repriceReservedLease");
+    const result = await withConfig("when_unavailable", [], () => {
+      recordHarnessMetric(process.env.CLAUDEXOR_CONFIG_DIR!, "codex", {
+        authMode: keyed ? "local_session" : "api_key",
+      });
+      return ask(lane, [], undefined, {
+        ...request,
+        review: false,
+        paidBudget: { kind: "finite", maxUsd: cap },
+      });
+    });
+    const refused = keyed && cap === 0;
+    const billing = keyed ? "metered" : "subscription_entitlement";
+    const expectedSend = keyed
+      ? ["runWithContext", "auto", "api_key_env", billing]
+      : ["run", "subscription", undefined, billing];
+    expect(sent, result.summary).toEqual(
+      Array.from({ length: refused ? 0 : sends }, () => expectedSend),
+    );
+    // Each send rechecks its lease against its actual credential, including the native pin at $0.
+    expect(reprice.mock.calls.map(([, cost]) => cost.billing)).toEqual(
+      Array.from({ length: refused ? 0 : sends }, () => billing),
+    );
+    expect(result.lifecycle, result.summary).toBe(refused ? "failed" : "succeeded");
+    if (refused) {
+      // Refused at the reservation, before any preparation of the send.
+      const leases = recordedEvents(result).filter((e) => e.type === "budget.lease.created");
+      expect(new Set(leases.map((e) => e.payload["granted"]))).toEqual(new Set([false]));
+      expect(
+        new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final", "failure.yaml")),
+      ).toMatchObject({ category: "budget", code: "finite_zero" });
+    }
+  });
+});
 
 describe.each(["ask", "plan", "agent"] as const)(
   "current billing for inline continuity in %s",

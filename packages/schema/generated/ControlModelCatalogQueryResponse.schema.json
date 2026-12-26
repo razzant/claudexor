@@ -188,7 +188,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Input kinds the provider declared, verbatim and open-vocabulary. Empty means unknown, never none: a missing, empty or partly invalid provider list is not a negative claim. Declared metadata only; it neither gates a request nor proves a model understood content."
+                    "description": "Input kinds the provider declared, verbatim and open-vocabulary. A missing, empty or partly invalid list is unknown, not none. Used for admission only when the caller explicitly requires proof with inputRequirements. It does not prove the model understood content."
                   },
                   "reasoningEfforts": {
                     "type": "array",

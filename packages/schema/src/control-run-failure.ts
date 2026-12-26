@@ -71,13 +71,10 @@ export const RunFailureCode = z
      * retryable (Antigravity's stderr `AGY_ERROR` line, `retryable: false`):
      * no retry, continuation or account rotation follows. */
     "vendor_not_retryable",
-    /* A raw API request carrying native media whose POST was attempted and may
-     * have reached the provider ended without a usable answer (timeout, engine
-     * cancellation, dropped connection, unreadable answer, server error status or
-     * a provider error inside HTTP 200): it may have been processed and billed,
-     * so it is not re-sent automatically or on another account. Failure-code
-     * vocabularies 1 and 2 expose the code and refusal; older readers get
-     * code null and no refusal. */
+    /* Required native media refused before the run's media request. */
+    "native_attachment_unavailable",
+    /* Attempted delivery of native media without a usable answer; may have been
+     * processed and billed. It is not re-sent automatically. */
     "delivery_unknown",
     /* A raw API answer that is the provider's explicit refusal (its `refusal`
      * field or part, or a content filter) where a patch was requested: an
@@ -108,8 +105,14 @@ export type RunFailureCode = z.infer<typeof RunFailureCode>;
 
 /** Request header declaring the failure vocabulary the reader decodes. */
 export const CONTROL_FAILURE_CODES_HEADER = "x-claudexor-failure-codes";
-export const CONTROL_FAILURE_CODES_VERSION = "2";
-export type FailureCodesVersion = "1" | "2";
+export const CONTROL_FAILURE_CODES_VERSION = "3";
+export type FailureCodesVersion = "1" | "2" | "3";
+
+export function readFailureCodesVersion(value: unknown): FailureCodesVersion | undefined {
+  return value === "1" || value === "2" || value === CONTROL_FAILURE_CODES_VERSION
+    ? value
+    : undefined;
+}
 
 /** The failure codes, each also a `requestRefusal` kind, a reader without
  * `CONTROL_FAILURE_CODES_HEADER: 1` or later is answered as code null and no refusal. */
@@ -121,7 +124,8 @@ export const POST_6_6_4_FAILURE_CODES: ReadonlySet<string> = new Set([
 
 /** Run detail, history and route health use the same closed-vocabulary projection. */
 export function knowsFailureCode(code: string, version?: FailureCodesVersion): boolean {
-  if (code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE) return version === "2";
+  if (code === "native_attachment_unavailable") return version === CONTROL_FAILURE_CODES_VERSION;
+  if (code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE) return version === "2" || version === "3";
   return version !== undefined || !POST_6_6_4_FAILURE_CODES.has(code);
 }
 

@@ -20,7 +20,7 @@ import {
 } from "@claudexor/schema";
 import { orderedAppender, redactSecrets } from "@claudexor/util";
 import { poolFailure, redactVendorFailure, lastVendorSentence } from "./pool-attempt-evidence.js";
-import { inputFailureActions, vendorFailureAction } from "./harnessFailure.js";
+import { inputFailureActions, notRetryableActions, vendorFailureAction } from "./harnessFailure.js";
 import type { OrchestratorResult } from "./orchestrator.js";
 import { resumableTerminal, type ContinuityTerminalFacts } from "./continuity-terminal.js";
 import { terminalOutcomeFacts } from "./terminalOutcome.js";
@@ -28,7 +28,7 @@ import { captureInventorySummary } from "./captureRefusal.js";
 import { unsavedOutputLines } from "./producedOmissions.js";
 
 export const MEDIA_DELIVERY_WARNING =
-  "The POST with native media was attempted and may have reached the provider, but no usable answer came back; it may have been processed and billed, so it was not re-sent automatically or on another account";
+  "The request with native media was attempted and may have reached the provider, but no usable answer came back; it may have been processed and billed, so it was not re-sent automatically or on another account";
 
 /** A cancelled attempt may only have drained this into telemetry, not its error result. */
 export function lastUnknownMediaDelivery(
@@ -144,14 +144,14 @@ export function writeFailure(
                   "Retry once the vendor reports session login, or choose another model or account",
                 ]
               : failure.requestRefusal?.kind === "vendor_not_retryable"
-                ? [
-                    `The vendor marked this request not retryable${failure.requestRefusal.error_id ? ` (error id ${failure.requestRefusal.error_id})` : ""}; it was not retried, continued or moved to another account`,
-                    "Read the vendor's error and final/retained-output.md before changing the request or running it again",
-                  ]
+                ? notRetryableActions(failure.requestRefusal)
                 : failure.requestRefusal?.kind === "delivery_unknown"
                   ? [
                       MEDIA_DELIVERY_WARNING,
-                      "Check the provider's activity log before running it again; a retry is a new paid request",
+                      ...(failure.requestRefusal.vendor_refusal
+                        ? notRetryableActions(failure.requestRefusal.vendor_refusal)
+                        : []),
+                      "Check the provider's activity log before running it again; a retry is a new request and may consume quota or credits",
                     ]
                   : failure.requestRefusal?.kind === "provider_refused"
                     ? [

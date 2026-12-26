@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { McpRunToolResult, readDecidingRoute } from "@claudexor/schema";
-import { formatRunResult, structuredRunResult } from "./run-result-format.js";
+import { formatRunResult, mcpRunForReader, structuredRunResult } from "./run-result-format.js";
 
 describe("launch handle mirrors", () => {
   it.each([
@@ -77,6 +77,17 @@ describe("launch handle mirrors", () => {
     const structured = structuredRunResult(run);
     expect(structured["objectResult"]).toEqual(objectResult);
     expect(McpRunToolResult.parse(structured).objectResult).toEqual(objectResult);
+  });
+
+  it("warns about unread attachments in text and keeps the released structured shape", () => {
+    const run = { summary: "answered", runId: "run-1", status: "succeeded" };
+    const unread = { ...run, agyUnconfirmedAttachmentReadCount: 2 };
+    expect(formatRunResult(unread)).toBe(
+      `${formatRunResult(run)}\nWARNING: no read output observed for 2 attachment(s); the answer may omit them.`,
+    );
+    for (const receipt of [false, true])
+      expect(mcpRunForReader(unread, receipt)).toEqual(mcpRunForReader(run, receipt));
+    expect(structuredRunResult(unread)).toEqual(structuredRunResult(run));
   });
 
   it("states a run without an object result as null, never as an absent fact", () => {

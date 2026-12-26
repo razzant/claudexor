@@ -31,7 +31,12 @@ export interface DelegationLaneRequirementInput {
 }
 
 export type AttachmentAdmissionReason =
-  "admitted" | "unsupported_input" | "max_bytes_exceeded" | "max_count_exceeded";
+  | "admitted"
+  | "unsupported_input"
+  | "max_bytes_exceeded"
+  | "max_count_exceeded"
+  | "max_total_bytes_exceeded"
+  | "max_turn_bytes_exceeded";
 
 export interface AttachmentLaneAdmission {
   harnessId: string;
@@ -144,56 +149,76 @@ export class RequestRequirementsResolver {
     attachments: Attachment[],
     declarations: AttachmentInputClass[],
   ): AttachmentLaneAdmission {
-    for (const attachment of attachments) {
-      const matching = declarations.filter(
-        (candidate) =>
-          candidate.kind === attachment.kind && candidate.mime_types.includes(attachment.mime),
-      );
-      if (matching.length === 0) {
-        return {
-          harnessId,
-          admitted: false,
-          reason: "unsupported_input",
-          attachmentResourceId: attachment.resource_id,
-          message: `${harnessId} cannot receive every mandatory attachment: ${attachment.kind} ${attachment.mime} is unsupported; choose a compatible harness pool or remove the attachment`,
-        };
+    const total = attachments.reduce((bytes, a) => bytes + a.size_bytes, 0);
+    const classes = declarations.map((declaration) => {
+      const matches = (a: Attachment) =>
+        a.kind === declaration.kind && declaration.mime_types.includes(a.mime);
+      let count = 0;
+      let bytes = 0;
+      for (const attachment of attachments) {
+        if (!matches(attachment)) continue;
+        count += 1;
+        bytes += attachment.size_bytes;
       }
+      return { declaration, matches, count, bytes };
+    });
+    for (const attachment of attachments) {
+      const matching = classes.filter(({ matches }) => matches(attachment));
+      const refused = (
+        reason: AttachmentAdmissionReason,
+        detail: string,
+      ): AttachmentLaneAdmission => ({
+        harnessId,
+        admitted: false,
+        reason,
+        attachmentResourceId: attachment.resource_id,
+        message: `${harnessId} cannot receive every mandatory attachment: ${detail}; choose a compatible harness pool or remove the attachment`,
+      });
+      if (matching.length === 0)
+        return refused("unsupported_input", `${attachment.kind} ${attachment.mime} is unsupported`);
 
       const sizeCompatible = matching.filter(
-        (declaration) => attachment.size_bytes <= declaration.max_bytes,
+        ({ declaration }) => attachment.size_bytes <= declaration.max_bytes,
       );
       if (sizeCompatible.length === 0) {
-        const maxBytes = Math.max(...matching.map((declaration) => declaration.max_bytes));
-        return {
-          harnessId,
-          admitted: false,
-          reason: "max_bytes_exceeded",
-          attachmentResourceId: attachment.resource_id,
-          message: `${harnessId} cannot receive every mandatory attachment: ${attachment.name || attachment.resource_id} is ${attachment.size_bytes} bytes (max ${maxBytes} for ${attachment.mime}); choose a compatible harness pool or remove the attachment`,
-        };
-      }
-
-      const countCompatible = sizeCompatible.find((declaration) => {
-        const count = attachments.filter(
-          (item) => item.kind === declaration.kind && declaration.mime_types.includes(item.mime),
-        ).length;
-        return count <= declaration.max_count;
-      });
-      if (!countCompatible) {
-        const declaration = sizeCompatible.reduce((best, candidate) =>
-          candidate.max_count > best.max_count ? candidate : best,
+        const maxBytes = Math.max(...matching.map(({ declaration }) => declaration.max_bytes));
+        return refused(
+          "max_bytes_exceeded",
+          `${attachment.name || attachment.resource_id} is ${attachment.size_bytes} bytes (max ${maxBytes} for ${attachment.mime})`,
         );
-        const count = attachments.filter(
-          (item) => item.kind === declaration.kind && declaration.mime_types.includes(item.mime),
-        ).length;
-        return {
-          harnessId,
-          admitted: false,
-          reason: "max_count_exceeded",
-          attachmentResourceId: attachment.resource_id,
-          message: `${harnessId} cannot receive every mandatory attachment: ${count} ${declaration.kind} attachments exceed max_count ${declaration.max_count}; choose a compatible harness pool or remove the attachment`,
-        };
       }
+      const countCompatible = sizeCompatible.filter(
+        ({ count, declaration }) => count <= declaration.max_count,
+      );
+      if (countCompatible.length === 0) {
+        const { declaration, count } = sizeCompatible.reduce((best, candidate) =>
+          candidate.declaration.max_count > best.declaration.max_count ? candidate : best,
+        );
+        return refused(
+          "max_count_exceeded",
+          `${count} ${declaration.kind} attachments exceed max_count ${declaration.max_count}`,
+        );
+      }
+      const classCompatible = countCompatible.filter(
+        ({ bytes, declaration }) =>
+          declaration.max_total_bytes === undefined || bytes <= declaration.max_total_bytes,
+      );
+      if (classCompatible.length === 0) {
+        const { bytes, declaration } = countCompatible[0]!;
+        return refused(
+          "max_total_bytes_exceeded",
+          `${attachment.mime} class is ${bytes} bytes combined (max ${declaration.max_total_bytes})`,
+        );
+      }
+      const turnCompatible = classCompatible.filter(
+        ({ declaration }) =>
+          declaration.max_turn_bytes === undefined || total <= declaration.max_turn_bytes,
+      );
+      if (turnCompatible.length === 0)
+        return refused(
+          "max_turn_bytes_exceeded",
+          `the attachment turn with ${attachment.mime} is ${total} bytes combined (max ${classCompatible[0]!.declaration.max_turn_bytes})`,
+        );
     }
     return { harnessId, admitted: true, reason: "admitted", message: null };
   }

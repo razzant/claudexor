@@ -8,6 +8,7 @@ import {
   ControlAccountCreditsUpdateRequest,
   ControlAccountResourcesResponse,
   ControlAccountRoutingEvidenceResponse,
+  ControlCredentialProfilesResponse,
   ControlQuotaFreshnessResponse,
   ControlAccountResourcesFreshnessResponse,
   ControlQuotaResponse,
@@ -21,11 +22,17 @@ import {
 } from "@claudexor/schema";
 import type { DaemonControlApiOptions } from "./daemon-server.js";
 import type { OperationDraft } from "./operation-draft.js";
-import { quotaReadViewQuery, resourceViewQuery } from "./catalog-query.js";
+import { attachmentInputSchemas } from "./attachment-input-projection.js";
+import {
+  parseCredentialProfilesSnapshotQuery,
+  quotaReadViewQuery,
+  resourceViewQuery,
+} from "./catalog-query.js";
 import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./query.js";
 import { requiredIdempotencyKey } from "./run-start.js";
 import {
   ACCOUNT_ORDER_HEADER,
+  ATTACHMENT_INPUT_LIMITS_HEADER,
   PROFILE_REASONS_HEADER,
   queryParam,
   QUOTA_READ_PARAMETERS,
@@ -33,7 +40,7 @@ import {
 } from "./operation-parameters.js";
 
 /** Whether the caller opted into post-6.6.4 `QuotaSource` names (`agy_rate_limit`). */
-export function wantsQuotaSources(req: IncomingMessage): boolean {
+function wantsQuotaSources(req: IncomingMessage): boolean {
   return req.headers[CONTROL_QUOTA_SOURCES_HEADER] === "1";
 }
 
@@ -116,6 +123,24 @@ export function accountOrderView(
     const response = parsed as { accountPools: ControlHarnessAccountPool[] };
     const accountPools = response.accountPools.map(({ order: _order, ...pool }) => pool);
     return { ...response, accountPools };
+  };
+}
+
+export function credentialProfilesReadView(req: IncomingMessage, res: ServerResponse, url: URL) {
+  const input = parseCredentialProfilesSnapshotQuery(url);
+  const reasons = profileReasonsView(req, res, CONTROL_QUOTA_SOURCES_HEADER);
+  const order = accountOrderView(req, res);
+  const limits = input.snapshot ? attachmentInputSchemas(req, res) : undefined;
+  const quotaSources = wantsQuotaSources(req);
+  return {
+    input,
+    schema: limits
+      ? input.view
+        ? limits.resources
+        : limits.snapshot
+      : ControlCredentialProfilesResponse,
+    transform: (parsed: unknown) =>
+      order(reasons(forCredentialProfilesQuotaReader(parsed, quotaSources))),
   };
 }
 
@@ -258,6 +283,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
       QUOTA_SOURCES_HEADER,
       PROFILE_REASONS_HEADER,
       ACCOUNT_ORDER_HEADER,
+      ATTACHMENT_INPUT_LIMITS_HEADER,
     ],
   },
   {

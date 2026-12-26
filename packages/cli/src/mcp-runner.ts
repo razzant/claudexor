@@ -1,6 +1,7 @@
 import { threadHistoryQuery } from "./thread-history.js";
 import { accountResourceQuery } from "./account-resource-query.js";
 import {
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   ControlProblem,
   ControlRunControlResponse,
   ModeKind,
@@ -296,7 +297,9 @@ async function recoveryQuery(
   if (!conn) return absentDaemonRecovery(mode, context.beltContext);
   const { addr } = conn;
   const get = async (path: string, runDetail = false): Promise<Record<string, unknown>> => {
-    const res = await controlApiFetch(addr, path);
+    const res = runDetail
+      ? await controlApiFetch(addr, path, { headers: { [CONTROL_THREAD_ATTACHMENTS_HEADER]: "1" } })
+      : await controlApiFetch(addr, path);
     if (res.ok) {
       return runDetail
         ? readRunDetailResponse(res)

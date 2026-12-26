@@ -429,10 +429,10 @@ export const CONTINUITY_PROFILE_LOCATOR_ENV = "CLAUDEXOR_PROFILE_LOCATOR";
 export const CONTINUITY_PROFILE_KIND_ENV = "CLAUDEXOR_CONTINUITY_PROFILE_KIND";
 export const CONTINUITY_HELD_FILE_ENV = "CLAUDEXOR_CONTINUITY_HELD_FILE";
 
-/** The typed `payload.code` of the error event an adapter yields when the vendor's session
- * is NOT the one `resume_session_id` asked for, at the handshake or in a later frame. The
- * engine reads only this code (never prose) and records `mismatch_before_effects`, or
- * `mismatch_after_possible_effects` once the try had shown agent work. */
+/** The typed `payload.code` of the error event an adapter yields when the vendor's session is
+ * NOT the one `resume_session_id` asked for, at the handshake or in a later frame. From typed
+ * fields only, the engine records `mismatch_before_effects`, or `mismatch_after_possible_effects`
+ * after agent work or with a `delivery_unknown` refusal on this event. */
 export const CONTINUITY_IDENTITY_MISMATCH_CODE = "resume_identity_mismatch";
 
 /** A native session the adapter located: the concrete history file (the holder) plus sidecars. */

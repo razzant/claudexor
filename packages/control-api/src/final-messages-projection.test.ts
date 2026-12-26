@@ -283,11 +283,9 @@ describe("final-messages discovery and bytes over HTTP", () => {
             location: "header",
             required: false,
             repeatable: false,
-            enum: ["1", "2"],
+            enum: ["1", "2", "3"],
             schemaRef: null,
-            description: expect.stringContaining(
-              "Send `2` for the failure vocabulary including `claude_native_resume_journal_unavailable`.",
-            ),
+            description: expect.stringContaining("Send `3` for native attachment refusal"),
           },
           {
             name: "x-claudexor-account-credits",
@@ -297,6 +295,15 @@ describe("final-messages discovery and bytes over HTTP", () => {
             enum: ["1"],
             schemaRef: null,
             description: expect.stringContaining("credit admissions an attempt actually selected"),
+          },
+          {
+            name: "x-claudexor-thread-attachments",
+            location: "header",
+            required: false,
+            repeatable: false,
+            enum: ["1"],
+            schemaRef: null,
+            description: expect.stringContaining("offered to Antigravity without observed read"),
           },
         ],
       });

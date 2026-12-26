@@ -17,6 +17,7 @@ import {
   type CodexModelAuthDeps,
 } from "./model-auth.js";
 import { RequestDelivery } from "./request-delivery.js";
+import { decodeStrictBase64 } from "./response-content.js";
 import { CodexModelError, providerProblem, record, responseUsage, text } from "./responses.js";
 
 const ENDPOINT = "https://chatgpt.com/backend-api/codex";
@@ -127,19 +128,6 @@ export function sniffImageMime(bytes: Uint8Array): ImageMime | null {
   return null;
 }
 
-/** Strict standard base64: a decode that would silently drop characters is a refusal. */
-function decodeBase64(value: string): Buffer | null {
-  if (
-    !value.length ||
-    value.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 ||
-    value.length % 4 !== 0 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(value)
-  )
-    return null;
-  const bytes = Buffer.from(value, "base64");
-  return bytes.length <= MAX_IMAGE_BYTES && bytes.toString("base64") === value ? bytes : null;
-}
-
 function digest(bytes: Uint8Array): string {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
@@ -157,7 +145,7 @@ export function validateImageInputs(
     );
   }
   request.images.forEach((image, index) => {
-    const bytes = decodeBase64(image.dataBase64);
+    const bytes = decodeStrictBase64(image.dataBase64, MAX_IMAGE_BYTES);
     if (!bytes || bytes.length === 0)
       throw new CodexModelError("invalid_request", "An edit reference image is not valid base64.", {
         parameter: `images[${index}].dataBase64`,
@@ -266,7 +254,7 @@ export function parseImageResponse(body: unknown): {
   response.data.forEach((item, index) => {
     const entry = record(item);
     const b64 = text(entry?.b64_json);
-    const bytes = b64 ? decodeBase64(b64) : null;
+    const bytes = b64 ? decodeStrictBase64(b64, MAX_IMAGE_BYTES) : null;
     const mime = bytes && bytes.length > 0 ? sniffImageMime(bytes) : null;
     if (!entry || !b64 || !bytes || !mime) {
       rejectedIndexes.push(index);

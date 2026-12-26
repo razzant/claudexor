@@ -360,6 +360,43 @@
                 "default": "",
                 "description": "The user's message for this turn."
               },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "image",
+                        "file"
+                      ],
+                      "description": "Kind of attached resource: image input or generic file bytes."
+                    },
+                    "mime": {
+                      "type": "string",
+                      "pattern": "^[\\w!#$%&'*+.^`|~-]+\\/[\\w!#$%&'*+.^`|~-]+(?![\\s\\S])"
+                    },
+                    "name": {
+                      "type": "string",
+                      "pattern": "^(?!\\.{1,2}$)[^\\\\/:\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]*(?![\\s\\S])"
+                    },
+                    "sizeBytes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "mime",
+                    "name",
+                    "sizeBytes"
+                  ],
+                  "additionalProperties": false
+                },
+                "description": "Recorded attachments in request order; not proof of delivery or model access. A blank name is unavailable. Omitted without opt-in or when metadata is unavailable or does not fit."
+              },
               "run": {
                 "anyOf": [
                   {

@@ -84,8 +84,6 @@ export interface ParsedStream {
   /** Lines that were not a JSON object: a frame the parse cannot account for. */
   unreadable: number;
   messages: ProviderMessage[];
-  /** Every non-synthetic assistant frame, side chains included. */
-  providerFrames: number;
   /** tool_use id -> tool name, for every tool call the model emitted. */
   toolUses: Map<string, string>;
   /** Names of tools whose call came back as a non-error result (it ran). */
@@ -100,9 +98,8 @@ export interface ParsedStream {
   compaction: Record<string, unknown> | null;
   /** The CLI announced its own compaction, whatever became of it. */
   compacting: boolean;
-  /** A positive `system/thinking_tokens` estimate: the model was generating.
-   * Progress only; the estimate never becomes a usage total. */
-  thinking: boolean;
+  /** Some frame shows the model generating (showsGeneration). */
+  generated: boolean;
 }
 
 /** The plain text of a user turn: a string or text blocks only. */
@@ -117,6 +114,41 @@ function userText(message: Record<string, unknown> | null): string | null {
   }
   return text;
 }
+
+/** The CLI asked the model to resume a reply that was cut. */
+function resumesCutReply(frame: Record<string, unknown>): boolean {
+  return (
+    frame.type === "user" &&
+    frame.isSynthetic === true &&
+    userText(record(frame.message))?.trim() === RESUME_AFTER_CUT
+  );
+}
+
+/** A frame that shows the model generating: a provider response (side chains
+ * included, the CLI's own `<synthetic>` turn not), a resume turn (it follows a
+ * cut reply), a compaction (the CLI's own summary request), a positive thinking
+ * estimate (progress only, it never becomes a usage total) or an output token
+ * any result reported. The model call and an agent's PDF turn share this rule. */
+export function showsGeneration(frame: Record<string, unknown>): boolean {
+  if (frame.type === "assistant") return record(frame.message)?.model !== "<synthetic>";
+  if (frame.type === "result") {
+    const usage = claudeUsage(frame.usage);
+    return (usage.output_tokens ?? 0) > 0 || (usage.reasoning_tokens ?? 0) > 0;
+  }
+  if (frame.type !== "system") return resumesCutReply(frame);
+  return (
+    frame.subtype === "compact_boundary" ||
+    (frame.subtype === "thinking_tokens" &&
+      ((counter(frame.estimated_tokens) ?? 0) > 0 ||
+        (counter(frame.estimated_tokens_delta) ?? 0) > 0))
+  );
+}
+
+/** The CLI announced its own compaction, a summary request, whatever became of it. */
+export const announcesCompaction = (frame: Record<string, unknown>): boolean =>
+  frame.type === "system" &&
+  frame.subtype === "status" &&
+  (frame.status === "compacting" || nonBlank(frame.compact_result) !== null);
 
 /** A frame line must be valid UTF-8; a byte order mark stays and is not JSON. */
 const FRAME_TEXT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -134,7 +166,6 @@ export function parseStream(
     results: [],
     unreadable: 0,
     messages: [],
-    providerFrames: 0,
     toolUses: new Map(),
     executedTools: [],
     rateLimits: [],
@@ -143,7 +174,7 @@ export function parseStream(
     resumes: 0,
     compaction: null,
     compacting: false,
-    thinking: false,
+    generated: false,
   };
   let gap: Marker[] = [];
   let open: ProviderMessage | null = null;
@@ -171,6 +202,7 @@ export function parseStream(
       parsed.unreadable += 1;
       continue;
     }
+    parsed.generated ||= showsGeneration(frame);
     if (frame.type === "system") {
       if (frame.subtype === "init") parsed.inits.push(frame);
       else if (frame.subtype === "api_retry") {
@@ -178,17 +210,7 @@ export function parseStream(
         gap.push("retry");
       } else if (frame.subtype === "compact_boundary")
         parsed.compaction = record(frame.compact_metadata) ?? {};
-      else if (
-        frame.subtype === "status" &&
-        (frame.status === "compacting" || nonBlank(frame.compact_result) !== null)
-      )
-        parsed.compacting = true;
-      else if (
-        frame.subtype === "thinking_tokens" &&
-        ((counter(frame.estimated_tokens) ?? 0) > 0 ||
-          (counter(frame.estimated_tokens_delta) ?? 0) > 0)
-      )
-        parsed.thinking = true;
+      else if (announcesCompaction(frame)) parsed.compacting = true;
     } else if (frame.type === "result") {
       parsed.results.push(frame);
     } else if (frame.type === "rate_limit_event") {
@@ -209,7 +231,6 @@ export function parseStream(
       answering = true;
       // The CLI's own error turn, never a provider response.
       if (model === "<synthetic>") continue;
-      parsed.providerFrames += 1;
       if (frame.parent_tool_use_id) continue;
       // A response's blocks arrive as consecutive frames under its id; the
       // same id after a retry or another turn is a new attempt, and a frame
@@ -237,7 +258,7 @@ export function parseStream(
         }
     } else if (frame.type === "user") {
       const message = record(frame.message);
-      if (frame.isSynthetic === true && userText(message)?.trim() === RESUME_AFTER_CUT) {
+      if (resumesCutReply(frame)) {
         parsed.resumes += 1;
         gap.push("resume");
         continue;
@@ -280,23 +301,11 @@ export function rateLimitReceipts(now: () => number) {
   return { write, times };
 }
 
-/** Started on any provider response, resume turn (it follows a cut reply),
- * compaction (the CLI's own summary request), positive thinking estimate or
- * output token any result reported (a later result never takes it back).
+/** Started once any frame shows it (a later result never takes it back).
  * Without one, a retry or an unreadable line may still hide a generation;
  * only a clean, fully read first request did not start one. */
 export function generationOf(stream: ParsedStream): Generation {
-  if (
-    stream.providerFrames > 0 ||
-    stream.resumes > 0 ||
-    stream.compaction !== null ||
-    stream.thinking ||
-    stream.results.some((frame) => {
-      const usage = claudeUsage(frame.usage);
-      return (usage.output_tokens ?? 0) > 0 || (usage.reasoning_tokens ?? 0) > 0;
-    })
-  )
-    return "started";
+  if (stream.generated) return "started";
   return stream.apiRetries.length > 0 || stream.unreadable > 0 ? "unknown" : "not_started";
 }
 

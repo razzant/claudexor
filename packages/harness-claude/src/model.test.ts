@@ -312,11 +312,217 @@ const weatherTool = {
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const pngUrl = `data:image/png;base64,${PNG.toString("base64")}`;
 
+describe("raw Claude native PDF", () => {
+  const mime = "application/pdf";
+  const a = Buffer.from("%PDF-1.7\nfixture-a\n").toString("base64");
+  const b = Buffer.from("%PDF-1.7\nfixture-b\n").toString("base64");
+  const url = (data: string) => `data:${mime};base64,${data}`;
+  const nested = { type: "file", file: { filename: "a\n\u2028.pdf", file_data: url(a) } };
+  const flat = { type: "input_file", file_data: url(b) };
+  const user = { role: "user", content: [nested] };
+
+  it.each(["pin", "auto"] as const)("carries byte-exact user and tool PDFs in %s", async (mode) => {
+    const observeProgram = vi.fn(async () => installed("2.1.353"));
+    const h = harness(hello, { observeProgram });
+    const ctx = context(h);
+    const account = mode === "pin" ? { mode, profileId: profile.profile_id } : { mode };
+    const messages = [
+      { role: "system", content: "Keep order." },
+      {
+        ...user,
+        content: [
+          { type: "text", text: '{"type":"document","document":1}' },
+          nested,
+          { type: "image_url", image_url: { url: pngUrl } },
+          { type: "text", text: "After image." },
+        ],
+      },
+      {
+        role: "assistant",
+        content: "I'll inspect it.",
+        tool_calls: [
+          { id: "call-1", type: "function", function: { name: "get_pdf", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "call-1", content: [flat] },
+      { role: "user", content: "What did the two PDFs show?" },
+    ];
+    const result = await h.adapter.invoke(request({ account, messages }), ctx);
+    expect(result.outcome).toBe("completed");
+    expect(result.route).toMatchObject({
+      credentialProfileId: "claude-a",
+      accountFingerprint: null,
+    });
+    expect(ctx.onDispatch).toHaveBeenCalledOnce();
+    expect(h.calls).toHaveLength(1);
+    const [call] = h.calls;
+    expect(observeProgram).toHaveBeenCalledWith(expect.anything(), call!.env, call!.bin, {
+      cwd: call!.cwd,
+    });
+    expect(call!.frame.type).toBe("user");
+    const blocks = call!.frame.message.content as Array<{ type: string; text?: string }>;
+    expect(blocks.filter(({ type }) => type !== "text")).toEqual([
+      { type: "document", source: { type: "base64", media_type: mime, data: a } },
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: PNG.toString("base64") },
+      },
+      { type: "document", source: { type: "base64", media_type: mime, data: b } },
+    ]);
+    expect(blocks[0]?.text).toMatch(/"filename":"a\\n\\u2028\.pdf"}$/);
+    expect(blocks[2]?.text).toBe(',{"type":"image","image":1}');
+    expect(blocks[6]?.text).toBe(
+      '{"role":"tool","tool_call_id":"call-1","content":[{"type":"document","document":2}',
+    );
+    expect(blocks[9]?.text).toBe('{"role":"user","content":"What did the two PDFs show?"}\n');
+    expect(call!.input).not.toContain("data:application/pdf");
+    expect(call!.args).toContain("--no-session-persistence");
+  });
+
+  it.each([
+    ["2.1.352", {}],
+    ["2.1.352", { cachePrefixMessages: 1 }],
+    [null, {}],
+  ])("refuses before launch with CLI version %s and options %j", async (version, options) => {
+    const h = harness(hello, { observeProgram: async () => installed(version) });
+    const ctx = context(h);
+    const result = await h.adapter.invoke(request({ messages: [user], options }), ctx);
+    expect(result.problem).toMatchObject({
+      code: "unsupported_input",
+      context: {
+        reason: "pdf_cli_version",
+        installedVersion: version,
+        modelInput: "source_undeclared",
+      },
+    });
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["2.1.354", undefined],
+    ["2.1.355", { type: "ephemeral", ttl: "5m" }],
+  ])("with a cache prefix, CLI %s gets the exact PDF and the mark %j", async (version, mark) => {
+    for (const name of Object.keys(process.env))
+      if (/PROMPT_CACH/.test(name)) vi.stubEnv(name, undefined);
+    const h = harness(hello, { observeProgram: async () => installed(version) });
+    const messages = [user, { role: "user", content: "clock" }];
+    const result = await h.adapter.invoke(
+      request({ messages, options: { cachePrefixMessages: 1 } }),
+      context(h),
+    );
+    expect(result.outcome).toBe("completed");
+    expect(h.calls).toHaveLength(1);
+    const blocks = h.calls[0]!.frame.message.content as Array<Record<string, unknown>>;
+    expect(blocks.map(({ type }) => type)).toEqual(["text", "document", "text", "text"]);
+    expect(blocks[1]).toEqual({
+      type: "document",
+      source: { type: "base64", media_type: mime, data: a },
+    });
+    expect(blocks.map((block) => block.cache_control)).toEqual([
+      undefined,
+      undefined,
+      mark,
+      undefined,
+    ]);
+  });
+
+  it.each(["pin", "auto"] as const)("refuses missing account/model proof in %s", async (mode) => {
+    const h = harness(hello, { observeProgram: async () => installed("2.1.353") });
+    const ctx = context(h);
+    ctx.catalog = await h.adapter.catalog({ profile, signal: ctx.signal });
+    expect(ctx.catalog).toMatchObject({
+      provenance: "claude_cli_initialize",
+      accountFingerprint: null,
+    });
+    expect(ctx.catalog.models.every((model) => model.inputModalities.length === 0)).toBe(true);
+    const pin = mode === "pin";
+    const result = await h.adapter.invoke(
+      request({
+        account: pin ? { mode, profileId: profile.profile_id } : { mode },
+        inputRequirements: {
+          modalities: ["file"],
+          ...(pin ? { accountFingerprint: "witness" } : {}),
+        },
+        messages: [user],
+      }),
+      ctx,
+    );
+    expect(result.problem).toMatchObject({
+      code: "input_requirements_unmet",
+      context: { inputRequirement: pin ? "account_unknown" : "catalog_unverified" },
+    });
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("refuses an old version observation when the actual launcher changed", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cx-claude-pdf-launcher-"));
+    roots.push(root);
+    const { bin, replace } = replaceableLauncher(root);
+    const h = harness(hello, {
+      resolveBin: () => bin,
+      observeProgram: async () => {
+        replace(1);
+        return installed("2.1.353");
+      },
+    });
+    const ctx = context(h);
+    const result = await h.adapter.invoke(request({ messages: [user] }), ctx);
+    expect(result.problem?.code).toBe("auth_changed");
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
+    expect(h.calls).toHaveLength(0);
+  });
+});
+
 describe("createClaudeModelAdapter", () => {
   it("declares the claude source with advisory inventory absence", () => {
     const { adapter } = harness(() => ok(""));
     expect(adapter.id).toBe("claude");
     expect(adapter.inventoryAbsence).toBe("advisory");
+    expect(adapter.inputClasses).toEqual([
+      {
+        kind: "image",
+        mime_types: ["image/png", "image/jpeg", "image/gif", "image/webp"],
+        max_bytes: 5 * 1024 * 1024,
+        max_count: 20,
+        transport: "base64_stream",
+        roles: ["user", "tool"],
+      },
+      {
+        kind: "file",
+        mime_types: ["application/pdf"],
+        max_bytes: 20 * 1024 * 1024,
+        max_count: 10,
+        max_turn_bytes: 20 * 1024 * 1024,
+        transport: "base64_stream",
+        roles: ["user", "tool"],
+      },
+    ]);
+  });
+
+  it.each(["auto", "pin"] as const)("refuses unproved %s inputs before launch", async (mode) => {
+    const h = harness(hello);
+    const ctx = context(h);
+    const pin = mode === "pin";
+    const result = await h.adapter.invoke(
+      request({
+        account: pin ? { mode, profileId: profile.profile_id } : { mode },
+        inputRequirements: {
+          modalities: ["image"],
+          ...(pin ? { accountFingerprint: "account-A" } : {}),
+        },
+      }),
+      ctx,
+    );
+    expect(result.problem).toMatchObject({
+      code: "input_requirements_unmet",
+      retryable: false,
+      context: { inputRequirement: pin ? "account_unknown" : "catalog_unverified" },
+    });
+    expect(h.calls).toHaveLength(0);
+    expect(h.probeAuthStatus).not.toHaveBeenCalled();
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
   });
 
   it("answers a text step with one locked-down launch and one stdin user frame", async () => {
@@ -790,44 +996,53 @@ describe("createClaudeModelAdapter", () => {
   it("refuses an image it cannot carry exactly before dispatch, never stripping it", async () => {
     const cases: Array<[unknown, string, string]> = [
       [
+        { type: "input_file", file_data: "data:application/pdf;base64,AAAA" },
+        "pdf_encoding",
+        "encoding_invalid",
+      ],
+      [
         { type: "image_url", image_url: { url: "https://example.com/a.png" } },
-        "unsupported_input",
         "image_url_not_data",
+        "source_undeclared",
       ],
       [
         { type: "image_url", image_url: { url: pngUrl, detail: "high" } },
-        "unsupported_input",
         "image_detail",
+        "source_undeclared",
       ],
       [
         { type: "input_image", image_url: `data:image/jpeg;base64,${PNG.toString("base64")}` },
-        "invalid_request",
-        "",
+        "image_encoding",
+        "encoding_invalid",
       ],
       [
         {
           type: "image_url",
           image_url: { url: `data:image/svg+xml;base64,${PNG.toString("base64")}` },
         },
-        "unsupported_input",
         "image_type",
+        "source_undeclared",
       ],
       [
-        { type: "input_file", file_data: "data:application/pdf;base64,AAAA" },
-        "unsupported_input",
-        "content_type",
+        { type: "input_file", file_url: "https://example.invalid/document.pdf" },
+        "pdf_form",
+        "source_undeclared",
       ],
     ];
-    for (const [block, code, reason] of cases) {
+    for (const [block, reason, modelInput] of cases) {
       const h = harness(hello);
       const ctx = context(h);
       const result = await h.adapter.invoke(
         request({ messages: [{ role: "user", content: [{ type: "text", text: "Look" }, block] }] }),
         ctx,
       );
-      expect(result.problem?.code).toBe(code);
-      if (reason)
-        expect(result.problem?.context).toMatchObject({ reason, messageIndex: 0, partIndex: 1 });
+      expect(result.problem?.code).toBe("unsupported_input");
+      expect(result.problem?.context).toMatchObject({
+        reason,
+        modelInput,
+        messageIndex: 0,
+        partIndex: 1,
+      });
       expect(ctx.onDispatch).not.toHaveBeenCalled();
     }
     const h = harness(hello);
@@ -839,7 +1054,10 @@ describe("createClaudeModelAdapter", () => {
       }),
       context(h),
     );
-    expect(assistantImage.problem?.code).toBe("invalid_request");
+    expect(assistantImage.problem).toMatchObject({
+      code: "unsupported_input",
+      context: { reason: "image_role", modelInput: "role_unsupported" },
+    });
     expect(h.calls).toHaveLength(0);
   });
 
@@ -870,7 +1088,7 @@ describe("createClaudeModelAdapter", () => {
     ] as const) {
       const { result, h, ctx } = await run([...messages]);
       expect(result.problem?.code).toBe("unsupported_input");
-      expect(result.problem?.context).toMatchObject({ reason });
+      expect(result.problem?.context).toMatchObject({ reason, modelInput: "limit_exceeded" });
       expect(h.calls).toHaveLength(0);
       expect(ctx.onDispatch).not.toHaveBeenCalled();
     }

@@ -2,7 +2,7 @@ import type { CredentialProfile } from "@claudexor/schema";
 import { measureModelPreparation, redactSecrets } from "@claudexor/util";
 import type { ClaudeAuthStatusProbe } from "./auth-status.js";
 import type { probeAuthStatus } from "./index.js";
-import { ClaudeModelError } from "./model-prompt.js";
+import { ClaudeModelError } from "./model-refusal.js";
 import { claudeNativeEnv, selectorFreeEnv } from "./native-home.js";
 import { canonicalProfileConfigDir, probeClaudeCredentialProfile } from "./profile.js";
 

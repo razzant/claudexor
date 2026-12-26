@@ -435,6 +435,8 @@ detail and history add a turn's `continuity.degraded` only for its own header,
 reject a new key.
 Run, thread-history and route-health reads negotiate failure vocabulary separately:
 `X-Claudexor-Failure-Codes: 2` adds the Claude journal refusal to vocabulary `1`.
+Version `3` adds native attachment refusals and the delivery-unknown sources
+for native sessions. The CLI and Mac app read the version at handshake.
 Unknown codes become `null` and unknown request refusals are omitted for that
 reader; the surrounding failure facts stay intact.
 
@@ -595,16 +597,14 @@ thread's durable account binding), and omission inherits it. Admission checks
 static facts only. Missing, disabled or wrong-harness pins and unavailable lanes
 refuse with 400 `harness_unavailable`, including an empty Auto candidate pool.
 Every explicit-pool lane must accept each mandatory attachment; Auto may drop
-incompatible lanes. A model's catalog input modalities never join this harness
-admission, as for the model-operation catalogs below (#435): a raw-api request
-sends an attached image, and on the OpenRouter instance's media wire a video
-(`video_url`), audio (`input_audio`) or PDF (`file`, parser pinned to `native`)
-unchanged; when a successful catalog lists the selected model's modalities
-without the matching `image`, `video`, `audio` or `file` the run says so once and
-the provider decides; missing, empty or malformed metadata is unknown and says
-nothing. That catalog is the per-spawn gate's own read when it made one (an
-explicit model or a raw packet); its failure stays unknown and nothing reads
-the catalog again. Remaining lanes with ambiguous platform bindings refuse with
+incompatible lanes. This uses the declared harness input classes. Raw HTTP
+attachments keep their native wire on the selected endpoint; known modality
+omissions are advisory from the per-spawn catalog read without an extra lookup.
+The serving Codex app-server proves the effective model and media modalities
+before writing a native audio turn, in addition to that static pool admission.
+The [run attachment contract](INTEGRATIONS.md#document-ingress-and-resource-references)
+describes the separate forms and their receipts. Remaining lanes with ambiguous
+platform bindings refuse with
 409 `credential_profile_ambiguous`; Browser needs one effective remaining lane
 under its access and web declarations. One bounded asymmetry remains: Browser-only
 Auto on Windows can reject ambiguous AGY rows that execution would have dropped
@@ -1439,6 +1439,20 @@ evidence with reason `readiness_preferred`, preventing a silent paid-route
 switch. Native/subscription runs scrub provider API-key, token, cloud-route, and
 endpoint-override env vars unless the selected route explicitly needs one,
 preventing accidental API billing or source substitution.
+
+A Codex lane with audio, under Auto and without an account row, may not use the
+API-key fallback for any of its sends. The adapter refuses the key for a send
+that carries the recording. The lane's sends without it, a long thread's summary
+and the Deep Scan reducer, spawn with strict `subscription`, because Codex elects
+a payer again on every `run`. A zero remaining paid budget also holds ordinary
+Auto sends on a native Codex lane to that login, without changing the diagnostic
+policy. Only a fresh verified login on the native route proves entitlement at
+reservation and dispatch. Without it the price is unknown, regardless of history. When
+the login is gone, the summary falls back to the mechanical collapse and Deep
+Scan reports stay unmerged. A built-in review is a separate request without
+the recording. When paid fallback is disabled, profile-less Codex Auto checks
+that policy again at credential selection, before reading a key. Explicit API
+routes and named profiles keep their selected transport.
 
 Set `CODEX_CA_CERTIFICATE` to an absolute path on the host that runs the
 daemon, in the environment that starts it. Native Codex inherits this extra CA
@@ -3851,9 +3865,10 @@ legacy queries keep their strict response shape.
 
 The operation descriptor's `view` parameter is the negotiation marker. Raw
 `/v2/model-sources` metadata is enriched only with `view=accounts`, including
-`processingPreferences`, `accountCatalog` and a source's structural
-`imageGeneration` facet (absent means no image operations); Agent capability rows
-expose their contract separately. Account model responses carry `source` or
+`processingPreferences`, `accountCatalog`, a source's structural
+`imageGeneration` facet (absent means no image operations) and, with
+`includeInputClasses=true`, its `inputClasses` (empty when none are declared);
+Agent capability rows expose their contract separately. Account model responses carry `source` or
 `harnessId`, `accounts` and `partial`; each row keeps `credentialProfileId`,
 `availability`, `problem` and a nullable catalog. A missing catalog sets
 `partial:true`, and a quota-blocked account may still have a readable inventory.
@@ -4045,7 +4060,7 @@ on-disk copy of caller content outside the model request resource; a crashed
 daemon's leftovers are removed at the next start once their owning process is
 gone (`reclaimClaudeModelScratch`). History is stateless (no `--resume`): one
 user frame holds each canonical record as one JSON line (U+0085, U+2028 and
-U+2029 escaped) and each image as a base64 `image` block right after its own
+U+2029 escaped) and each image or PDF as a base64 `image` or `document` block right after its own
 part, and with unchanged rules and functions the prompt prefix stays identical
 as history grows. On stock CLI 2.1.355, 2.1.357 and 2.1.358 against a loopback
 provider the CLI places three of the provider's four prompt-cache breakpoints:
@@ -4477,13 +4492,47 @@ do not reduce catalog capacity. Outside Codex and the opt-in Claude Code
 source, installed harnesses expose only Agent capabilities.
 
 Catalog `inputModalities` is declared metadata (the `ModelCatalogEntry` field
-states its semantics), not an admission gate: a text-only list or a missing model
-row never stops a request on modality grounds. User and tool image blocks and
-replayable native continuations are serialized and sent exactly as for any model, and the
-provider's own answer decides; the Claude Code transport also refuses what it cannot
-carry (files, PDFs, remote image URLs and over-limit images) as `unsupported_input`
-before dispatch. The declaration does not prove that a given image
-reached or was understood by the model.
+states its semantics), not an admission gate: unless the caller asks for proof
+with `inputRequirements`, a text-only list or a missing model row never stops a
+request on modality grounds. The provider decides whether to accept input the
+selected transport can carry. Catalog metadata does not prove that the model
+received or understood a particular input.
+
+The optional `inputClasses` field on `ModelAdapter` lists the inline content the
+adapter verifies and forwards: the attachment input-class shape plus the message
+roles that may carry it, with `max_count` counted across the whole request,
+history included. It is negotiated on the account view of `model-sources`
+([caller instructions](INTEGRATIONS.md#caller-owned-model-operations)), and the
+adapter enforces that same object. Codex validates inline user and tool audio in
+`response-content.ts` and forwards it in place as Responses `input_audio` with
+the canonical data URL of the recording, in message content or a
+`function_call_output`. No path lookup, remote audio fetch, transcoding or tool
+execution is involved. The supported formats and limits are in the caller
+instructions; they bound decoding in this adapter rather than the size of a
+provider request or the cost of parsing the model-purpose resource. Claude
+`model-prompt.ts` emits native image and PDF blocks immediately after each
+numbered part in the caller's ordered records. Its PDF version floor comes from
+the Agent declaration and is checked on the launcher bound to the model step.
+
+`ModelCallRequest.inputRequirements` is the caller's explicit demand for
+positive proof before generation, negotiated by the same descriptor. One core
+function, `inputRequirementsShortfall`, owns the comparison: the catalog must be
+a `provider_http` read listing the requested model exactly once and declaring
+every requested modality verbatim. Unknown (`[]`) is not proof, and a pinned
+profile must still answer for the caller's `accountFingerprint` (`auth_changed`
+otherwise). Selection asks it for each candidate after the recheck, credit and
+listing checks, on a catalog read without dated-positive reuse: Pin refuses,
+Auto passes over the account in its usual order, and the pool refusal is
+`input_requirements_unmet` with `unmetAccounts` only when no other cause
+remains. The Codex adapter asks the same function of the catalog it dispatches
+with, so a direct `invoke` enforces the requirement too; the account and
+generation recheck before dispatch is unchanged. The capability alternative scan
+carries the modalities, so `retryOnOtherAccount` names only an account that
+proves them, and the retry digest binds the requirement. Without the field
+INV-104's advisory absence and unknown metadata apply and no catalog read is
+added. The Claude Code picker is not `provider_http` and gives no account
+fingerprint: it cannot prove requirements, even for images. Proof does not
+change the dispatch bound above (INV-014).
 
 The optional top-level `nativeContinuation` carries live transport state in the
 same private request/result resources, apart from historical assistant
@@ -9430,13 +9479,14 @@ Numeric quota expiry does not erase the fact or time of that contact; a newer
 applicable refusal still overrides it. Local store presence, stale local
 readiness and passive window notifications alone do not prove subscription
 entitlement, and default-store doctor evidence applies only to a profile-less
-route. The admission probe is reused for ranking and the initial reservation.
+route. A profile-less `auto` lane admitted on the API key is paid work at the
+reservation and at every dispatch, whatever route the harness last used. The
+admission probe is reused for ranking and the initial reservation.
 Each physical dispatch rereads its actual account's current verification, even
 for an unchanged account ID, and re-admits it against the budget lease and
 paid-fallback policy, including inline continuity summaries, rotation and runs
-without Processing controls. A newer vendor observation is not frozen to the
-initial selection; a valid positive reservation estimate stays independent of
-billing verification. A Plan refused before any physical send releases its lease
+without Processing controls. A valid positive reservation estimate stays independent
+of billing verification. A Plan refused before any physical send releases its lease
 and keeps the typed policy cause; started work without cost evidence stays
 unknown. A policy refusal is a configuration failure, separate from a
 monetary-cap or provider failure. The ranking rationale stays the original
@@ -9885,7 +9935,20 @@ opaque evidence and the record does not establish the failure's cause. A raw API
 POST carrying native media that got no usable answer is the `delivery_unknown`
 request refusal (`source: raw_api_post`, `reason` `timeout`, `aborted`,
 `network`, `unreadable_response`, `http_status` or `provider_error`): the
-provider may have billed it, so it stops the same paths. A Stop or run deadline
+provider may have billed it, so it stops the same paths. An Antigravity try
+whose model may have opened an offered copy and gave no usable answer is the
+same refusal (`source: agy_print`), with the vendor's own `vendor_not_retryable`
+beside it in `vendor_refusal`. A Codex audio turn (`source: codex_app_server`)
+and a Claude Code turn with an inline PDF (`source: claude_stream_json`) that may
+have reached the model without a usable answer are the same refusal, so the PDF
+does not go to another Claude account. A Claude HTTP 4xx answer other than 408
+and 421 is an ordinary failure when the CLI's whole output was read and shows no
+model work (output, thinking, a tool call, a compaction it began or counted input):
+account rotation and the quota reset time still apply. An earlier turn's result in
+a resumed session is no such sign. An image alone has no such
+refusal and is retried together with the text. `delivery_unknown` also stops the
+solo Plan fallback to the next harness; `vendor_not_retryable` alone does not.
+A Stop or run deadline
 retains its cancellation reason and the media warning when dispatch was attempted,
 also when it lands after that result was recorded. A raw API answer that is the
 provider's explicit refusal of a patch request is the `provider_refused` request
@@ -10620,9 +10683,14 @@ macOS UI/UX SSOT. This section keeps only the engine-facing facts.
   hashes and publishes immutable digest-bound bytes through the engine store's
   publication obligation, and returns the resource ID. `/v2/runs` and
   thread turns accept only resource IDs. Each adapter declares exact MIME classes,
-  finite byte/count limits and a native transport in
+  finite byte/count limits and its transport in
   `capability_profile.attachment_inputs`; every explicitly selected lane must
-  support every mandatory attachment. The daemon revalidates finalized bytes at
+  support every mandatory attachment. The shared resolver counts all matching
+  files per class and checks any aggregate bound on the class or the whole turn.
+  HTTP readers opt into those bounds with `X-Claudexor-Attachment-Input-Limits: 1`.
+  A file offered for a tool to read has separate read observations. The attachment-aware
+  history reader folds the largest missing-output count from one Antigravity status
+  into the turn, so event replay never doubles a warning. The daemon revalidates finalized bytes at
   enqueue and adapters recheck the digest immediately before vendor serialization.
   The macOS staging owner applies that same pool admission to file metadata
   before allocation. One nonblocking descriptor owns the regular-file check,

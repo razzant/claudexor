@@ -1117,6 +1117,43 @@
                 "default": "",
                 "description": "The user's message for this turn."
               },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "image",
+                        "file"
+                      ],
+                      "description": "Kind of attached resource: image input or generic file bytes."
+                    },
+                    "mime": {
+                      "type": "string",
+                      "pattern": "^[\\w!#$%&'*+.^`|~-]+\\/[\\w!#$%&'*+.^`|~-]+(?![\\s\\S])"
+                    },
+                    "name": {
+                      "type": "string",
+                      "pattern": "^(?!\\.{1,2}$)[^\\\\/:\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]*(?![\\s\\S])"
+                    },
+                    "sizeBytes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "mime",
+                    "name",
+                    "sizeBytes"
+                  ],
+                  "additionalProperties": false
+                },
+                "description": "Recorded attachments in request order; not proof of delivery or model access. A blank name is unavailable. Omitted without opt-in or when metadata is unavailable or does not fit."
+              },
               "enqueueError": {
                 "$ref": "#/definitions/ThreadHistoryPage/properties/header/properties/latestAdmission/anyOf/0/properties/enqueueError"
               },
@@ -1789,11 +1826,44 @@
                                     "properties": {
                                       "kind": {
                                         "type": "string",
+                                        "const": "native_attachment_unavailable"
+                                      },
+                                      "source": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 128
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "transport",
+                                          "version",
+                                          "model",
+                                          "catalog",
+                                          "invalid_input",
+                                          "integrity"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "source",
+                                      "reason"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
                                         "const": "delivery_unknown"
                                       },
                                       "source": {
                                         "type": "string",
-                                        "const": "raw_api_post"
+                                        "minLength": 1,
+                                        "maxLength": 128,
+                                        "description": "Physical request path, e.g. raw_api_post or codex_app_server."
                                       },
                                       "reason": {
                                         "type": "string",
@@ -1805,11 +1875,15 @@
                                           "http_status",
                                           "provider_error"
                                         ],
-                                        "description": "How the attempted POST ended without a usable answer: a timeout, a cancellation by the engine (inactivity watchdog, deadline; a Stop keeps its stopped outcome), a dropped connection, an unreadable answer or one without a choice, a gateway timeout/server error status, or a provider error inside an HTTP 200 answer."
+                                        "description": "How an attempted request carrying native media ended without a usable answer. A Stop keeps its stopped outcome."
                                       },
                                       "http_status": {
                                         "type": "integer",
                                         "description": "The HTTP status when `reason` is `http_status`."
+                                      },
+                                      "vendor_refusal": {
+                                        "$ref": "#/definitions/ThreadHistoryPage/properties/turns/items/properties/run/anyOf/0/properties/failure/anyOf/0/properties/requestRefusal/anyOf/4",
+                                        "description": "The vendor's own refusal of the same request, kept beside the unknown delivery."
                                       }
                                     },
                                     "required": [
@@ -1847,7 +1921,7 @@
                                     "additionalProperties": false
                                   }
                                 ],
-                                "description": "Request refusal that stops retries and account rotation on its harness: a proved local process-argument overflow before launch, vendor-attested input, executable and credential-source causes and an explicit vendor not-retryable verdict, a raw API request carrying native media whose POST was attempted and may have reached the provider without a usable answer (it may have been processed and billed), or a raw API answer that is the provider's explicit refusal instead of the requested patch (its words are the attempt's final message and its usage is kept), each with its own evidence."
+                                "description": "Request refusal that stops retries and account rotation on its harness: local input or transport inability, vendor-attested causes, a request carrying native media whose delivery may have reached the provider without a usable answer, or an explicit raw API patch refusal. Each carries its own evidence."
                               },
                               "rawContextShortfall": {
                                 "type": "object",
@@ -2114,6 +2188,7 @@
                                       "vendor_cli_too_old",
                                       "credential_source_unconfirmed",
                                       "vendor_not_retryable",
+                                      "native_attachment_unavailable",
                                       "delivery_unknown",
                                       "provider_refused",
                                       "delegated_home_unavailable",
@@ -3124,6 +3199,13 @@
                           "partial"
                         ],
                         "additionalProperties": false
+                      },
+                      "agyUnconfirmedAttachmentReadCount": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991,
+                        "exclusiveMinimum": 0,
+                        "description": "Largest single retained Antigravity status count for offered files without observed read output. Omitted without evidence or attachment projection opt-in."
                       },
                       "toolCount": {
                         "type": "object",

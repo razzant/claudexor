@@ -90,6 +90,71 @@ describe("ACP live time-limit feed", () => {
     expect(forwarded.at(-1)).toEqual(timer);
   });
 
+  const observed = (unconfirmed_read_count: number) => ({
+    type: "harness.event",
+    payload: {
+      harness_id: "agy",
+      type: "status",
+      text: "Warning: /engine/private/input.mp4",
+      payload: {
+        code: "agy_attachment_read_observation",
+        unconfirmed_read_count,
+        attachments: [{ path: "/engine/private/input.mp4" }],
+      },
+    },
+  });
+  const unread = (count: number) => ({
+    type: "surface.warning",
+    payload: {
+      message: `WARNING: no read output observed for ${count} attachment(s); the answer may omit them.\n\n`,
+    },
+  });
+  const unavailable = {
+    type: "surface.warning",
+    payload: { message: expect.stringMatching(/updates unavailable.*\n\n$/s) },
+  };
+
+  // The run's own count is the highest one its attempts reported, so it repeats what a whole
+  // stream has already shown and fills in for a stream that broke first.
+  it.each<[string, number[], boolean, number | undefined, unknown[]]>([
+    ["one attempt", [0, 2], true, 2, [unread(2)]],
+    ["two attempts alike", [2, 2], true, 2, [unread(2)]],
+    ["a later attempt with more", [1, 2], true, 2, [unread(1), unread(2)]],
+    ["a later attempt with fewer", [2, 1], true, 2, [unread(2)]],
+    ["every file read", [0], true, undefined, []],
+    ["a stream that broke before the warning", [], false, 2, [unavailable, unread(2)]],
+    ["a stream that broke after the warning", [2], false, 2, [unread(2), unavailable]],
+    ["a broken stream and no known count", [], false, undefined, [unavailable]],
+  ])(
+    "warns once about files without observed read output: %s",
+    async (_case, counts, whole, final, expected) => {
+      const frames = counts.map(
+        (count) => `event: harness.event\ndata: ${JSON.stringify(observed(count))}\n\n`,
+      );
+      const body = `${frames.join("")}${whole ? "event: end\ndata: {}\n\n" : ""}`;
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+      const emit = vi.fn(),
+        feed = new AcpTimeLimitFeed(addr, emit);
+      feed.start("run-1");
+      await feed.close(true, final);
+      expect(emit.mock.calls.map(([event]) => event)).toEqual(expected);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("warns about unread files when the stream's end comes too late to carry it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(new ReadableStream())));
+    const emit = vi.fn(),
+      feed = new AcpTimeLimitFeed(addr, emit);
+    feed.start("run-1");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const closing = feed.close(true, 2);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await closing;
+    expect(emit.mock.calls.map(([event]) => event)).toEqual([unavailable, unread(2)]);
+  });
+
   it("releases a quiet stream on owner teardown without a warning", async () => {
     let cancelled = false;
     const stream = new ReadableStream({

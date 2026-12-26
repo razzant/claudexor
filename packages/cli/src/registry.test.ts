@@ -126,6 +126,8 @@ describe("native media admission on the built-in registry", () => {
   const ORIGINAL_ENV = { ...process.env };
 
   beforeEach(() => {
+    delete process.env.CLAUDEXOR_RAWAPI_KEY;
+    process.env.CLAUDEXOR_RAWAPI_BASE_URL = "https://api.openai.com/v1";
     process.env.OPENAI_API_KEY = "sk-test";
     process.env.OPENROUTER_API_KEY = "sk-test";
   });
@@ -145,34 +147,64 @@ describe("native media admission on the built-in registry", () => {
     path: `/blobs/${path}`,
   });
 
-  it("admits MP4, Ogg voice and PDF only on the OpenRouter lane, as uploaded by the CLI or the macOS picker", async () => {
-    const registry = buildRegistry({ includeFakes: false });
-    const declarations = async (id: string) =>
-      (await registry.get(id)!.discover()).capability_profile?.attachment_inputs ?? [];
+  it("admits only the media declared by each HTTP wire, including macOS picker aliases", async () => {
+    const declarations = async (id: string) => {
+      const manifest = await buildRegistry({ includeFakes: false }).get(id)!.discover();
+      return manifest.capability_profile?.attachment_inputs ?? [];
+    };
     const resolver = new RequestRequirementsResolver();
-    const media = [
+    const openRouterOnly = [
       fromCli("clip.mp4"),
       // .mov is video/quicktime in both the CLI table and the macOS picker.
       fromCli("cut.mov"),
       fromCli("voice.ogg"),
-      fromCli("scan.pdf"),
-      // The macOS picker's UTType names for .wav and .m4a.
-      fromCli("tone.wav", "audio/vnd.wave"),
       fromCli("memo.m4a", "audio/x-m4a"),
     ];
-    expect(
-      resolver.resolveAttachmentLane("openrouter", media, await declarations("openrouter")),
-    ).toMatchObject({ admitted: true });
+    const openAiMedia = [
+      fromCli("scan.pdf"),
+      fromCli("tone.wav", "audio/vnd.wave"),
+      fromCli("voice.mp3"),
+    ];
+    const media = [...openRouterOnly, ...openAiMedia];
+    const openRouter = await declarations("openrouter");
+    const openAi = await declarations("raw-api");
+    expect(resolver.resolveAttachmentLane("openrouter", media, openRouter)).toMatchObject({
+      admitted: true,
+    });
+    expect(resolver.resolveAttachmentLane("raw-api", openAiMedia, openAi)).toMatchObject({
+      admitted: true,
+    });
+    for (const attachment of openRouterOnly)
+      expect(resolver.resolveAttachmentLane("raw-api", [attachment], openAi)).toMatchObject({
+        admitted: false,
+        reason: "unsupported_input",
+      });
+
+    process.env.CLAUDEXOR_RAWAPI_BASE_URL = "https://api.openai.com.relay.test/v1";
+    const compatible = await declarations("raw-api");
     for (const attachment of media)
-      expect(
-        resolver.resolveAttachmentLane("raw-api", [attachment], await declarations("raw-api")),
-      ).toMatchObject({ admitted: false, reason: "unsupported_input" });
-    // Size and count stay finite: no silent truncation, an honest refusal instead.
+      expect(resolver.resolveAttachmentLane("raw-api", [attachment], compatible)).toMatchObject({
+        admitted: false,
+        reason: "unsupported_input",
+      });
+
+    const pdfs = [20_000_000, 20_000_000, 10_000_000].map((size_bytes, i) => ({
+      ...fromCli(`scan-${i}.pdf`),
+      size_bytes,
+    }));
+    expect(resolver.resolveAttachmentLane("raw-api", pdfs, openAi)).toMatchObject({
+      admitted: true,
+    });
+    const extra = { ...fromCli("extra.pdf"), size_bytes: 1 };
+    expect(resolver.resolveAttachmentLane("raw-api", [...pdfs, extra], openAi)).toMatchObject({
+      admitted: false,
+      reason: "max_total_bytes_exceeded",
+    });
     expect(
       resolver.resolveAttachmentLane(
         "openrouter",
         [{ ...fromCli("clip.mp4"), size_bytes: 21 * 1024 * 1024 }],
-        await declarations("openrouter"),
+        openRouter,
       ),
     ).toMatchObject({ admitted: false, reason: "max_bytes_exceeded" });
   });

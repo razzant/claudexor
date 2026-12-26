@@ -4,6 +4,7 @@ import {
   CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   ControlThreadDetail,
 } from "@claudexor/schema";
 import { expect, it, vi } from "vitest";
@@ -26,6 +27,59 @@ type Probe = {
   handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
   runNeedsAttention(record: DaemonRunRecord): boolean;
 };
+
+it("GET detail retains the released shape and opts into metadata on a runless turn", async () => {
+  const createdAt = "2026-12-20T12:00:00Z";
+  const file = { kind: "file", mime: "audio/wav", name: "clip.wav", size_bytes: 44, path: "/blob" };
+  const server = new DaemonControlApiServer({
+    token: "detail-test",
+    daemon: {
+      list: async () => [],
+      status: async () => ({ id: "unused", state: "queued" }),
+      enqueue: async () => ({ id: "unused", state: "queued" }),
+      cancel: async () => ({}),
+    },
+    services: {
+      threadDetail: async () => ({
+        thread: { id: "thread", created_at: createdAt, updated_at: createdAt },
+        sessions: [],
+        turns: [{ id: "turn", thread_id: "thread", created_at: createdAt, attachments: [file] }],
+      }),
+    },
+  });
+  try {
+    const { host, port } = await server.start();
+    const handshake = await fetch(`http://${host}:${port}/v2/handshake`, {
+      method: "POST",
+      headers: { authorization: "Bearer detail-test", "content-type": "application/json" },
+      body: JSON.stringify({ client: "fixture", protocolMajor: 3 }),
+    });
+    expect(handshake.status).toBe(200);
+    expect(handshake.headers.get("x-claudexor-failure-codes")).toBe("3");
+    await handshake.json();
+    for (const value of ["0", "1"]) {
+      const response = await fetch(`http://${host}:${port}/v2/threads/thread`, {
+        headers: {
+          authorization: "Bearer detail-test",
+          "X-Claudexor-Protocol-Major": "3",
+          [CONTROL_THREAD_ATTACHMENTS_HEADER]: value,
+        },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("vary")).toContain(CONTROL_THREAD_ATTACHMENTS_HEADER);
+      const valueOnWire = (await response.json()) as { turns: unknown[] };
+      const turn = ControlThreadDetail.parse(valueOnWire).turns[0];
+      expect(turn?.run).toBeNull();
+      if (value === "1") {
+        expect(turn?.attachments).toEqual([
+          { kind: "file", mime: "audio/wav", name: "clip.wav", sizeBytes: 44 },
+        ]);
+      } else expect(valueOnWire.turns[0]).not.toHaveProperty("attachments");
+    }
+  } finally {
+    await server.stop();
+  }
+});
 
 it.each(["connected", "list", "summary"] as const)(
   "thread detail stops scheduling on close and completes connected cards (%s)",
@@ -193,7 +247,7 @@ it("thread detail tells only a client that opted in that a turn ran without earl
       });
       expect(response.status).toBe(200);
       expect(response.headers.get("vary")).toBe(
-        "x-claudexor-capabilities, x-claudexor-continuity-degraded",
+        "x-claudexor-capabilities, x-claudexor-continuity-degraded, x-claudexor-thread-attachments",
       );
       return ControlThreadDetail.parse(await response.json()).turns.map((t) => t.continuity);
     };

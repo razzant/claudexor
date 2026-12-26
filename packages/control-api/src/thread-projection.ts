@@ -7,8 +7,10 @@ import {
   ControlSession,
   ControlThread,
   ControlThreadListResponse,
+  ControlThreadAttachments,
   ControlThreadTurn,
   ControlTurnRunCard,
+  THREAD_HISTORY_METADATA_BYTES,
   directDelegatedChildrenFromRecords,
   type ControlRunSummary,
 } from "@claudexor/schema";
@@ -135,12 +137,38 @@ export async function projectTurnRunCards(
   return cards;
 }
 
+/** Read the already persisted turn, never the resource store or source path.
+ * Return a whole list or omit it; missing/malformed facts are not zero. */
+function turnAttachments(raw: unknown): ControlThreadAttachments | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const entries: ControlThreadAttachments = [];
+  let bytes = 2;
+  const entry = ControlThreadAttachments.element;
+  for (const stored of raw) {
+    if (!stored || typeof stored !== "object") return undefined;
+    const { kind, mime, name, size_bytes: sizeBytes } = stored as Record<string, unknown>;
+    if (typeof mime !== "string" || mime.length > THREAD_HISTORY_METADATA_BYTES) return undefined;
+    const safeName =
+      typeof name === "string" && name.length <= THREAD_HISTORY_METADATA_BYTES
+        ? (entry.shape.name.safeParse(name).data ?? "")
+        : "";
+    const parsed = entry.safeParse({ kind, mime, name: safeName, sizeBytes });
+    if (!parsed.success) return undefined;
+    bytes += Buffer.byteLength(JSON.stringify(parsed.data)) + (entries.length ? 1 : 0);
+    if (bytes > THREAD_HISTORY_METADATA_BYTES) return undefined;
+    entries.push(parsed.data);
+  }
+  return entries;
+}
+
 export function projectTurn(
   raw: unknown,
   cards: Map<string, ControlTurnRunCard>,
+  includeAttachments = false,
 ): ControlThreadTurn {
   const t = raw as Record<string, unknown>;
   const runId = (t["run_id"] as string | null) ?? null;
+  const attachments = includeAttachments ? turnAttachments(t["attachments"]) : undefined;
   const enqueueError = t["enqueue_error"] as
     | {
         message?: unknown;
@@ -177,6 +205,7 @@ export function projectTurn(
     planReadinessOverridden: t["plan_readiness_overridden"] === true,
     kind: t["kind"] ?? "followup",
     prompt: t["prompt"] ?? "",
+    ...(attachments === undefined ? {} : { attachments }),
     // Embedded run card so the chat renders the whole conversation (state +
     // honest outcome) from this one response — no N+1 run-detail fetch per turn.
     run: runId ? (cards.get(runId) ?? null) : null,

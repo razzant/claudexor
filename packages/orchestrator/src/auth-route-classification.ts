@@ -1,15 +1,17 @@
 import type { RouteAuthEvidence } from "@claudexor/budget";
 import type { DiagnosticGeneration, HarnessAdapter, HarnessRunContext } from "@claudexor/core";
-import type {
-  AuthPreference,
-  AuthSourceKind,
-  AuthSourceReadiness,
-  AuthVerification,
-  CredentialProfile,
-  CredentialProfileStatus,
-  HarnessEvent,
-  HarnessRunSpec,
-  ProcessingCostBasis,
+import {
+  AUDIO_MIME_TYPES,
+  type Attachment,
+  type AuthPreference,
+  type AuthSourceKind,
+  type AuthSourceReadiness,
+  type AuthVerification,
+  type CredentialProfile,
+  type CredentialProfileStatus,
+  type HarnessEvent,
+  type HarnessRunSpec,
+  type ProcessingCostBasis,
 } from "@claudexor/schema";
 
 /**
@@ -90,12 +92,9 @@ export function authRouteEvidenceFor(
 }
 
 /**
- * The lane an ordinary read-only Ask may pin to its vendor-verified native session
- * when no paid budget remains and paid diagnostics are withheld: no pinned account, the route resolved
- * to the vendor's own login, and that login proven by the vendor in the run's own
- * environment. A setup-token, an API key and every source this probe did not
- * verify never qualify: a token's presence proves nothing and its proof is a
- * generation request. The spawn then carries the route its billing was read from.
+ * When diagnostic generation is forbidden, pin a profileless lane only to its
+ * verified native login in the run's environment. Setup tokens and API keys
+ * do not qualify. Codex Auto's zero-budget or audio hold is recorded separately.
  */
 export function pinnedNativeAdmission(
   mode: DiagnosticGeneration,
@@ -103,15 +102,21 @@ export function pinnedNativeAdmission(
   route: "vendor_native" | "managed_api_key" | null,
   sources: readonly AuthSourceReadiness[],
 ): { pinnedNative?: true } {
-  const verified = sources.some(
+  return mode === "forbidden" &&
+    profile === null &&
+    route === "vendor_native" &&
+    verifiedLogin(sources)
+    ? { pinnedNative: true }
+    : {};
+}
+
+export function verifiedLogin(sources: readonly AuthSourceReadiness[]): boolean {
+  return sources.some(
     (s) =>
       s.source === "native_session" &&
       s.availability === "available" &&
       s.verification === "passed",
   );
-  return mode === "forbidden" && profile === null && route === "vendor_native" && verified
-    ? { pinnedNative: true }
-    : {};
 }
 
 /** A profileless send keeps its admission's verified native pin only while it still spawns
@@ -126,6 +131,28 @@ export function pinnedNativeSpawn(
     !spec.credential_profile &&
     spec.auth_preference === "subscription"
   );
+}
+
+/** Whether a request carries a recording the native audio transport would send. */
+export function carriesAudio(attachments: readonly Attachment[] | undefined): boolean {
+  return attachments?.some((a) => a.kind === "file" && AUDIO_MIME_TYPES.includes(a.mime)) ?? false;
+}
+
+/**
+ * Hold a default Auto send to the login. This prevents a paid fallback but cannot prove the
+ * login's entitlement. The adapter refuses an API key itself for a send that carries the recording,
+ * with its own Auto refusal. It cannot recognize the lane's sends without one (a long thread's
+ * summary, the Deep Scan reducer) and would elect a payer again, so those name `subscription`.
+ * A send moved onto an account row is that row's.
+ */
+export function holdNativeOnlySend(
+  admission: { autoNativeOnly?: "verified" | "unknown" } | undefined,
+  spec: Pick<HarnessRunSpec, "credential_profile" | "auth_preference" | "attachments">,
+): boolean {
+  if (!admission?.autoNativeOnly || spec.credential_profile || spec.auth_preference === "api_key")
+    return false;
+  if (!carriesAudio(spec.attachments)) spec.auth_preference = "subscription";
+  return true;
 }
 
 /**
@@ -158,9 +185,10 @@ type LaneAdmission =
  * Auto, even on a model override (fallback or budget downgrade), but the lane's store and session
  * belong to this source, so its launch may use no other. Undefined where nothing is left to elect
  * (an explicit preference, a row) or admission proved no route. Read from the send itself: a hop
- * that moved it onto a row leaves nothing stale.
+ * that moved it onto a row leaves nothing stale. The API key also makes the send metered
+ * (admitCurrentProfileDispatch).
  */
-function admittedAuthSource(
+export function admittedAuthSource(
   admission: LaneAdmission,
   send: Pick<HarnessRunSpec, "auth_preference" | "credential_profile">,
 ): AuthSourceKind | undefined {

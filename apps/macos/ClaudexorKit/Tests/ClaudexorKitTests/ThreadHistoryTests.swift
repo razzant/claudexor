@@ -127,6 +127,81 @@ struct ThreadHistoryTests {
         #expect(naked.harnessId == nil && naked.observedModel == nil && naked.verified == false)
     }
 
+    @Test(arguments: ["3", "2", "1"])
+    func historyReadsAttachmentMetadataReadWarningAndOptInFailureVocabulary(_ supported: String) async throws {
+        let modern = supported == "3"
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HistoryURLProtocol.self]
+        let client = GatewayClient(baseURL: URL(string: "http://history.invalid")!, token: "fixture",
+                                   session: URLSession(configuration: config))
+        defer { HistoryURLProtocol.handler = nil }
+        var body = try #require(JSONSerialization.jsonObject(with: fixture("thread-history-receipts")) as? [String: Any])
+        var turns = try #require(body["turns"] as? [[String: Any]])
+        if modern {
+            turns[0]["attachments"] = [
+                ["kind": "file", "mime": "application/pdf", "name": "scan.pdf", "sizeBytes": 12],
+                ["kind": "file", "mime": "audio/wav", "name": "", "sizeBytes": 0],
+            ]
+            turns[1]["attachments"] = [] as [[String: Any]]
+            var run = try #require(turns[1]["run"] as? [String: Any])
+            run["agyUnconfirmedAttachmentReadCount"] = 2
+            turns[1]["run"] = run
+        }
+        body["turns"] = turns
+        let history = try JSONSerialization.data(withJSONObject: body)
+        let versions = modern ? #"["1","2","3"]"# : supported == "2" ? #"["1","2"]"# : #"["1"]"#
+        let catalog = Data(#"{"operations":[{"id":"get:runs","method":"GET","path":"/v2/runs","parameters":[{"name":"x-claudexor-failure-codes","location":"header","enum":\#(versions)}]}]}"#.utf8)
+        HistoryURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v2/operations" { return (response, catalog) }
+            #expect(url.path == "/v2/threads/th-history/history")
+            #expect(request.value(forHTTPHeaderField: "X-Claudexor-Failure-Codes") == supported)
+            #expect(request.value(forHTTPHeaderField: "X-Claudexor-Thread-Attachments") == "1")
+            return (response, history)
+        }
+        _ = try await client.accountResourceCapabilities()
+        let page = try await client.threadHistory(id: "th-history")
+        #expect(page.turns[0].turnInfo.attachments?.map(\.name) == (modern ? ["scan.pdf", ""] : nil))
+        #expect(page.turns[0].turnInfo.attachments?.map(\.sizeBytes) == (modern ? [12, 0] : nil))
+        #expect(page.turns[1].turnInfo.attachments == (modern ? [] : nil))
+        #expect(page.turns[1].run?.agyUnconfirmedAttachmentReadCount == (modern ? 2 : nil))
+    }
+
+    @Test(arguments: ["3", "2", "1", "3, 2", "unknown", "absent"])
+    func freshHistoryNegotiatesFailureVocabularyOnHandshake(_ advertised: String) async throws {
+        let expected: String? = ["3", "2", "1"].contains(advertised) ? advertised : nil
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HistoryURLProtocol.self]
+        let client = GatewayClient(baseURL: URL(string: "http://history.invalid")!, token: "fixture",
+                                   session: URLSession(configuration: config))
+        defer { HistoryURLProtocol.handler = nil }
+        let history = try fixture("thread-history-receipts")
+        var paths: [String] = []
+        HistoryURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            paths.append(url.path)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/healthz":
+                return (response, Data(#"{"ok":true}"#.utf8))
+            case "/v2/handshake":
+                let headers = advertised == "absent" ? nil : ["x-claudexor-failure-codes": advertised]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!,
+                        Data(#"{"protocolMajor":3}"#.utf8))
+            default:
+                #expect(url.path == "/v2/threads/th-history/history")
+                #expect(request.value(forHTTPHeaderField: "X-Claudexor-Failure-Codes") == (expected ?? "1"))
+                return (response, history)
+            }
+        }
+        let outcome = try await client.handshake()
+        #expect(outcome.ok)
+        #expect(outcome.failureCodesVersion == expected)
+        _ = try await client.threadHistory(id: "th-history")
+        #expect(paths == ["/healthz", "/v2/handshake", "/v2/threads/th-history/history"])
+    }
+
     @Test func copyUsesOneMatchingReplayForALargeReply() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HistoryURLProtocol.self]

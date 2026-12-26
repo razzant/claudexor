@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
-import type { RunContinuityReceipt } from "@claudexor/schema";
+import { unconfirmedAttachmentReads, type RunContinuityReceipt } from "@claudexor/schema";
 import {
   addExecutionEvent,
   copyExecutionFold,
@@ -52,6 +52,8 @@ export interface RunEventFacts {
   /** #307: the final-messages outcome the run's first terminal recorded. */
   finalMessages: FinalMessagesFold;
   earlierAssistantOutputFact?: "saved" | "source_gap" | "publication_failed";
+  /** Largest single Antigravity count of offered files without observed read output. */
+  agyUnconfirmedAttachmentReadCount: number;
 }
 
 const CHUNK_BYTES = 64 * 1024;
@@ -111,6 +113,7 @@ function emptyFacts(integrity: RunEventsIntegrity): RunEventFacts {
     budget: emptyBudgetFold(),
     execution: emptyExecutionFold(),
     finalMessages: emptyFinalMessagesFold(),
+    agyUnconfirmedAttachmentReadCount: 0,
   };
 }
 
@@ -124,6 +127,7 @@ function copyFacts(facts: RunEventFacts): RunEventFacts {
     budget: copyBudgetFold(facts.budget),
     execution: copyExecutionFold(facts.execution),
     finalMessages: { ...facts.finalMessages },
+    agyUnconfirmedAttachmentReadCount: facts.agyUnconfirmedAttachmentReadCount,
     ...(facts.earlierAssistantOutputFact
       ? { earlierAssistantOutputFact: facts.earlierAssistantOutputFact }
       : {}),
@@ -139,6 +143,11 @@ function addRunEvent(facts: RunEventFacts, ev: Record<string, unknown>, size: nu
   addExecutionEvent(facts.execution, ev);
   addFinalMessagesEvent(facts.finalMessages, ev);
   const outer = ev["payload"] as Record<string, unknown> | undefined;
+  if (ev["type"] === "harness.event")
+    facts.agyUnconfirmedAttachmentReadCount = Math.max(
+      facts.agyUnconfirmedAttachmentReadCount,
+      unconfirmedAttachmentReads(outer),
+    );
   if (
     ev["type"] === "harness.event" &&
     outer?.["type"] === "status" &&

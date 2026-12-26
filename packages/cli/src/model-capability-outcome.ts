@@ -135,7 +135,8 @@ export async function modelCapabilityOutcome(args: {
     }
     if (retry) routing.differentialOutcome = "inconclusive";
     if (!eligible) return { ...result, routing };
-    const otherClean = await args.otherCleanAccounts?.();
+    // The ordinary sibling snapshot checks readiness, not the requested input proof.
+    const otherClean = request.inputRequirements ? undefined : await args.otherCleanAccounts?.();
     if (otherClean === undefined) return { ...result, routing };
     return {
       ...result,
@@ -347,6 +348,7 @@ function definiteProviderRefusal(problem: ControlProblem): boolean {
     !NOT_ACCOUNT_REFUSALS.has(problem.code) &&
     vendorCode !== "context_length_exceeded" &&
     vendorCode !== "string_above_max_length" &&
+    vendorCode !== "audio_too_large" &&
     (parameter === undefined || parameter === "model")
   );
 }

@@ -1,4 +1,5 @@
 import {
+  AUDIO_MIME_TYPES,
   HarnessCapabilityProfile as HarnessCapabilityProfileSchema,
   type HarnessCapabilityProfile,
   type HarnessInputLimit,
@@ -15,6 +16,42 @@ export const CODEX_TURN_INPUT_LIMIT: HarnessInputLimit = {
 
 /** One manifest-owned declaration of the managed login's stdin contract. */
 export const CODEX_MANAGED_LOGIN = { stdin: "none" } as const;
+
+/** Claudexor bounds on materializing native audio into one stdio turn: every
+ * spelling the app-server canonicalizes (audio-media.ts), sent as its canonical type. */
+export const CODEX_TURN_AUDIO_INPUT = {
+  kind: "file" as const,
+  mime_types: [...AUDIO_MIME_TYPES],
+  max_bytes: 20 * 1024 * 1024,
+  max_count: 20,
+  max_total_bytes: 20 * 1024 * 1024,
+  transport: "base64_inline" as const,
+};
+
+function codexMinorAtLeast(version: string | undefined, minor: number): boolean {
+  const release = /^(?:codex-cli )?(\d+)\.(\d+)\.(\d+)(?:\+[\w.-]+)?$/.exec(version ?? "");
+  return release !== null && (Number(release[1]) > 0 || Number(release[2]) >= minor);
+}
+
+/** The first release whose app-server v2 UserInput includes `audio.url`. */
+export function codexAudioWireAvailable(version: string | undefined): boolean {
+  return codexMinorAtLeast(version, 145);
+}
+
+/** rust-v0.155.0 is the first release whose core lowers `detail: "original"` to its
+ * default for a model without original-detail support (codex-rs/core/src/client_common.rs
+ * `normalize_image_detail`; 0.154.0 forwards it unchanged). Older servers keep the
+ * omitted detail and their own resize. */
+export function codexOriginalImageDetailAvailable(version: string | undefined): boolean {
+  return codexMinorAtLeast(version, 155);
+}
+
+export function codexAttachmentInputs(version: string) {
+  const inputs = CODEX_CAPABILITY_PROFILE.attachment_inputs;
+  return codexAudioWireAvailable(version)
+    ? inputs
+    : inputs.filter(({ mime_types }) => !mime_types.includes("audio/wav"));
+}
 
 export const CODEX_CAPABILITY_PROFILE: HarnessCapabilityProfile =
   HarnessCapabilityProfileSchema.parse({
@@ -67,6 +104,7 @@ export const CODEX_CAPABILITY_PROFILE: HarnessCapabilityProfile =
         max_count: 20,
         transport: "file_path",
       },
+      CODEX_TURN_AUDIO_INPUT,
     ],
     // Requested exactly on the app-server transport, and admitted only after the
     // serving app-server lists the model with it and the thread echoes it

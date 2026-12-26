@@ -1,47 +1,30 @@
 /**
- * ACP prompt/result projection helpers — pure functions, no server state.
+ * ACP result projection helpers — pure functions, no server state.
  */
+import { RequestError } from "@agentclientprotocol/sdk";
+import { ControlProblem } from "@claudexor/schema";
 
-/**
- * Flatten ACP prompt content blocks into the engine prompt. The declared
- * `embeddedContext: true` capability is honored here: `resource` blocks
- * (embedded file text) are inlined as fenced context sections and
- * `resource_link` blocks surface as references — editor-supplied context is
- * never silently dropped.
- */
-export function extractPromptText(prompt: unknown): string {
-  if (typeof prompt === "string") return prompt;
-  const blockText = (p: any): string => {
-    if (typeof p === "string") return p;
-    if (!p || typeof p !== "object") return "";
-    if (typeof p.text === "string" && p.type !== "resource") return p.text;
-    if (p.type === "resource" && p.resource && typeof p.resource === "object") {
-      const res = p.resource as Record<string, unknown>;
-      if (typeof res["text"] === "string" && res["text"].trim()) {
-        const uri = typeof res["uri"] === "string" ? res["uri"] : "embedded resource";
-        return `Context from ${uri}:\n\`\`\`\n${res["text"]}\n\`\`\``;
-      }
-      // Binary blobs have no text channel into a CLI prompt — reference only.
-      const uri = typeof res["uri"] === "string" ? res["uri"] : "";
-      return uri ? `Context resource (binary, not inlined): ${uri}` : "";
-    }
-    if (p.type === "resource_link") {
-      const uri = typeof p.uri === "string" ? p.uri : "";
-      const name = typeof p.name === "string" && p.name ? ` (${p.name})` : "";
-      return uri ? `Referenced resource: ${uri}${name}` : "";
-    }
-    return "";
-  };
-  if (Array.isArray(prompt)) {
-    return prompt.map(blockText).filter(Boolean).join("\n\n");
-  }
-  return blockText(prompt);
+const promptProblem = ControlProblem.pick({
+  code: true,
+  message: true,
+  retryable: true,
+  fieldErrors: true,
+  requiredActions: true,
+}).strip();
+
+/** Preserve a validated daemon problem carried by the CLI bridge. An ordinary
+ * throw keeps the SDK's existing error treatment rather than guessing a code. */
+export function promptRequestError(error: unknown): unknown {
+  if (!(error instanceof Error) || error instanceof RequestError) return error;
+  const parsed = promptProblem.safeParse({ ...error, message: error.message });
+  return parsed.success
+    ? new RequestError(-32000, parsed.data.message, { claudexor: parsed.data })
+    : error;
 }
 
 /**
  * One engine-parsed plan question (mirror of schema PlanQuestion — the ACP
- * package stays schema-light, so the shape is declared locally rather than
- * imported to avoid a dependency edge for one projection helper).
+ * projection needs only the fields rendered in the editor).
  */
 export interface AcpPlanQuestion {
   id: string;

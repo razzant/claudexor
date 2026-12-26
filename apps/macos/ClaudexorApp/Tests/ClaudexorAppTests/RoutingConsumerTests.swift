@@ -115,6 +115,42 @@ struct RoutingConsumerTests {
     }
 
     @MainActor
+    @Test func noProjectComposerCanSelectDoctorEnabledRawApiWithoutIncludingItInAuto() throws {
+        let payload = #"""
+        [{"id":"raw-api","status":"degraded","manifest":{"capabilities":{"read_files":false},
+          "capability_profile":{"attachment_inputs":[{"kind":"file","mime_types":["audio/wav","audio/mpeg","application/pdf"],"max_bytes":100,"max_count":4,"transport":"base64_inline"}]}},
+          "enabledIntents":["explain"],"routableIntents":[],"reasons":["key present but route unproven (no isolated smoke)"]},
+         {"id":"codex","status":"ok","enabledIntents":["explain"],"routableIntents":["explain"]}]
+        """#
+        let model = AppModel(client: nil, requestNotificationAuthorization: false, loadPersistedState: false)
+        model.liveHarnesses = AppModel.mapHarnessStatuses(
+            try JSONDecoder().decode([HarnessStatus].self, from: Data(payload.utf8)))
+        let entries = model.composerPoolEntries(mode: .ask, projectScoped: false)
+        #expect(Self.lane(.raw, entries) == .manualOnly(reason: Self.degradedReason))
+        let available = HarnessPoolSection.autoAvailable(entries)
+        #expect(available == ["codex"])
+        let chosen = HarnessPoolPresentation.toggling("raw-api", pool: [], available: available)
+        let explicit = HarnessPoolPresentation.toggling("codex", pool: chosen, available: available)
+        #expect(explicit == ["raw-api"])
+        let inputs = try #require(model.harnessInfo(for: .raw)?.attachmentInputs)
+        let attachment = ComposerAttachmentDescriptor(id: "a1", kind: "file", mime: "audio/wav", name: "voice.wav", sizeBytes: 15)
+        // Chosen explicitly it is a selected lane like any other: admitted, and
+        // the composer previews how it would receive the file.
+        let selected = HarnessPoolPresentation.includedFamilies(pool: explicit, available: available).compactMap {
+            ComposerAttachmentAdmission.projectLane(id: $0, inputs: inputs, available: false, poolMode: .explicit)
+        }
+        let decision = ComposerAttachmentAdmission.resolve(
+            poolMode: .explicit, attachments: [attachment], lanes: selected)
+        #expect(decision.canSend && decision.admittedLaneIDs == ["raw-api"])
+        #expect(ComposerAttachmentDisclosure.preview(
+            [attachment], lanes: selected, admittedIDs: decision.admittedLaneIDs)
+            == "Attachment routes: raw-api: inline attachment. The engine resolves the actual recipient when you send.")
+        #expect(Self.lane(.raw, model.composerPoolEntries(mode: .ask, projectScoped: true)) == .cannotReadProjectFiles)
+        model.harnessReadinessFresh = false
+        #expect(Self.lane(.raw, model.composerPoolEntries(mode: .ask, projectScoped: false))?.isManualOnly == false)
+    }
+
+    @MainActor
     @Test func harnessStatusCarriesTheDeclaredReadFilesCapability() throws {
         let json = #"""
         [{"id":"openrouter","status":"degraded","manifest":{"capabilities":{"read_files":false}},

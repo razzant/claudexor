@@ -76,6 +76,22 @@ function finalDirWithReceipt(value: unknown = terminalReceipt): string {
   return finalDir;
 }
 
+it("carries the unread-attachment count in JSON and NDJSON terminal receipts only when observed", () => {
+  const out = { runId: "run-u", runDir: "/fixture/run", jobId: "job-u", status: "succeeded" };
+  for (const options of [{}, { frame: "run.terminal" as const }]) {
+    const project = (count?: unknown) =>
+      projectTerminalRunOutput(
+        out,
+        "ask",
+        { agyUnconfirmedAttachmentReadCount: count, summary: {} },
+        options,
+      );
+    expect(project(2)).toMatchObject({ agyUnconfirmedAttachmentReadCount: 2 });
+    for (const count of [undefined, 0, "2", 1.5])
+      expect(project(count)).not.toHaveProperty("agyUnconfirmedAttachmentReadCount");
+  }
+});
+
 describe("RunFacts CLI projections (GH #29)", () => {
   it("keeps accepted group/store metadata in JSON and NDJSON terminal receipts without inheriting detail fields", () => {
     const metadata = {

@@ -93,6 +93,7 @@ export function projectBulkJob(
             includeEarlierAssistantOutput: job.input.includeEarlierAssistantOutput,
             includeTimelineFacts: job.input.includeTimelineFacts,
             includeCreditAdmissions: job.input.accountCredits === true,
+            includeAttachmentReads: job.input.attachmentReads === true,
           },
         );
         return JSON.stringify({

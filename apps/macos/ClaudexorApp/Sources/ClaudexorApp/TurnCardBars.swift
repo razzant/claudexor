@@ -282,7 +282,8 @@ extension TurnFailureCard {
             },
             reason: reason,
             shortfall: shortfall,
-            nextActions: shortfall != nil || RunFacts.unknownDeliveryTitle(code: run.failureCode) != nil
+            nextActions: shortfall != nil || run.failureCode == "native_attachment_unavailable"
+                || RunFacts.unknownDeliveryTitle(code: run.failureCode) != nil
                 ? record?.nextActions ?? [] : [],
             openRun: openRun)
     }

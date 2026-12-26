@@ -4,8 +4,11 @@ import { SHORT_ID_LENGTH } from "@claudexor/util";
 import type { CatalogInputLimit, HarnessInputLimit, HarnessRunSpec } from "@claudexor/schema";
 import type { ContinuityAnchor, ContinuityResult } from "./continuity.js";
 
+const EARLIER_FILES =
+  "Files attached to earlier turns are not attached again; only this text record of those turns is.";
+
 export function threadContextPointer(path: string): string {
-  return `Earlier conversation context for this thread is at: ${path} — read it before answering.`;
+  return `Earlier conversation context for this thread is at: ${path} — read it before answering. ${EARLIER_FILES}`;
 }
 
 /** A turn's thread record (INV-137): a pointer line that follows the question, or
@@ -52,7 +55,7 @@ export function threadContinuity(
   return {
     pointerLine: null,
     lead: [
-      "Earlier conversation context for this thread follows. Files attached to earlier turns are not attached again; only this text record of those turns is.",
+      `Earlier conversation context for this thread follows. ${EARLIER_FILES}`,
       inlineMarkdown.trim(),
       "## The question to answer now",
     ].join("\n\n"),

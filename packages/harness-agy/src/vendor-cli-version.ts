@@ -49,6 +49,16 @@ export const AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION = "1.5.7";
  */
 export const AGY_WORKSPACE_WRITE_MIN_CLI_VERSION = "1.5.8";
 
+/**
+ * The oldest agy that is offered attachments (attachments.ts). Print mode has
+ * no native media input (its stdin, `--input-format stream-json` included,
+ * carries text only), so an attachment reaches the model only through its own
+ * tools. Its `read_file` route was qualified live on 1.6.1 for the declared
+ * classes (program.ts); a WAV or OGG read there ended the turn with an ERROR
+ * result, which is why audio is not declared.
+ */
+export const AGY_ATTACHMENT_MIN_CLI_VERSION = "1.6.1";
+
 /** The version token of `--version` output, with its prerelease tag when it has one. */
 export function extractAgySemver(raw: string | null): string | null {
   return raw?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/)?.[0] ?? null;

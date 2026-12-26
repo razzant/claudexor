@@ -1,6 +1,8 @@
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { CLAUDEXOR_VERSION, nowIso } from "@claudexor/util";
 import { codexAppServerInput } from "./attachments.js";
+import { admitCodexAudioModel, assertCodexAudioVersion } from "./app-server-audio.js";
+import { codexOriginalImageDetailAvailable } from "./capability-profile.js";
 import { asObject, type JsonObject, type CodexAppServerRunInput } from "./app-server-protocol.js";
 import { codexAppServerThreadRequest, codexTurnParams } from "./app-server-session.js";
 import { codexDefaultContextWindow } from "./app-server-context-window.js";
@@ -32,6 +34,8 @@ export async function startCodexTurn(input: {
   firstSendBoundary?(): number;
   /** Whether the tracker admitted a root start; only the windowed fallback consults it. */
   admittedStart?(notification: JsonObject): boolean;
+  /** The serving app-server's answer to codexOriginalImageDetailAvailable. */
+  originalImageDetail?: boolean;
   request(method: string, params: JsonObject): Promise<JsonObject>;
   nextNotification: ReturnType<typeof codexNotificationReaders>["nextNotification"];
 }): Promise<{ event: HarnessEvent; proven: boolean }> {
@@ -43,7 +47,7 @@ export async function startCodexTurn(input: {
   const turnResult = await request("turn/start", {
     threadId,
     ...codexTurnParams(spec, input.sandboxPolicy),
-    input: codexAppServerInput(spec),
+    input: codexAppServerInput(spec, { originalImageDetail: input.originalImageDetail }),
     ...(spec.output_schema != null ? { outputSchema: spec.output_schema } : {}),
   });
   const named = asObject(turnResult["turn"])?.["id"];
@@ -96,7 +100,7 @@ export async function startCodexThread(
   signal: AbortSignal,
   live: () => boolean,
   unconfirmed: Parameters<typeof codexDefaultContextWindow>[4],
-): Promise<{ threadResult: JsonObject; threadId: string }> {
+): Promise<{ threadResult: JsonObject; threadId: string; originalImageDetail: boolean }> {
   const request: typeof send = (method, params, taint) =>
     send(method, params, taint).catch((error: unknown) => {
       throw codexPreTurnFailure(input.spec, error);
@@ -106,12 +110,13 @@ export async function startCodexThread(
     capabilities: { experimentalApi: true },
   });
   // The leading server-built token is authoritative; the parenthesized client version is ours.
-  const userAgent = initialized["userAgent"];
-  observeVersion(codexAppServerVersion(userAgent));
+  const version = codexAppServerVersion(initialized["userAgent"]);
+  observeVersion(version);
+  assertCodexAudioVersion(input.spec, version);
   await notify("initialized", null);
   const [method, params] = codexAppServerThreadRequest(input.spec, input.effort);
   const config = asObject(params["config"]);
-  await admitCodexReasoningMode(input, request);
+  const exactEntry = await admitCodexReasoningMode(input, request);
   const window = await codexDefaultContextWindow(input, request, signal, live, unconfirmed);
   if (!live()) throw new Error("Codex did not dispatch the thread");
   if (window !== null && config) config["model_context_window"] = window;
@@ -119,7 +124,13 @@ export async function startCodexThread(
   const threadResult = await confirmCodexReasoningMode(input.spec, method, request(method, params));
   const threadId = asObject(threadResult["thread"])?.["id"];
   if (typeof threadId !== "string") throw new Error("Codex app-server omitted thread id");
-  return { threadResult, threadId };
+  if (!input.spec.resume_session_id || input.spec.resume_session_id === threadId)
+    await admitCodexAudioModel(input.spec, threadResult, request, exactEntry);
+  return {
+    threadResult,
+    threadId,
+    originalImageDetail: codexOriginalImageDetailAvailable(version),
+  };
 }
 
 /** Read the same arrival queue for startup matches and the subsequent ordered stream. */

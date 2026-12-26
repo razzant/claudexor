@@ -1428,6 +1428,17 @@ describe("model operations over the existing daemon command substrate", () => {
       ...request(),
       messages: [{ role: "assistant", content: "private", stop_reason: "end_turn" }],
     }),
+    // A pinned requirement names its account; Auto cannot know one in advance.
+    JSON.stringify({ ...request(), inputRequirements: { modalities: ["audio"] } }),
+    JSON.stringify({
+      ...request(),
+      account: { mode: "auto" },
+      inputRequirements: { modalities: ["audio"], accountFingerprint: "account-A" },
+    }),
+    JSON.stringify({
+      ...request(),
+      inputRequirements: { modalities: [], accountFingerprint: "A" },
+    }),
   ])("rejects invalid request bytes before command acceptance", async (body) => {
     const f = await fixture();
     const ref = await f.resources.publishModel(Buffer.from(body));

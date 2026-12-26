@@ -152,6 +152,7 @@ export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> 
     model?: string | null;
     route?: "vendor_native" | "managed_api_key" | null;
     pinnedNative?: true;
+    autoNativeOnly?: "verified" | "unknown";
     setupToken?: true;
     recentTimeout?: true;
     credit?: import("@claudexor/schema").CreditAdmission;

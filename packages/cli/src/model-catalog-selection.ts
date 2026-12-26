@@ -1,5 +1,5 @@
 import { modelCredentialRead } from "./model-credential-read.js";
-import type { ModelAdapter } from "@claudexor/core";
+import { inputRequirementsShortfall, type ModelAdapter } from "@claudexor/core";
 import type {
   ModelCapabilityLedger,
   CredentialUnusableLedger,
@@ -11,6 +11,7 @@ import {
   type CreditAdmission,
   type CredentialProfile,
   type ModelAccountChoice,
+  type ModelInputRequirements,
   type ModelRoutingEvidence,
 } from "@claudexor/schema";
 import { describeCodexClientVersion } from "@claudexor/harness-codex";
@@ -85,6 +86,8 @@ export async function selectModelCatalog(args: {
   harnessId: string;
   account: ModelAccountChoice;
   model: string | null;
+  /** A client's explicit requirement, proved on each candidate by its own fresh catalog. */
+  inputRequirements?: ModelInputRequirements;
   signal: AbortSignal;
   capabilities: ModelCapabilityLedger;
   unusable: CredentialUnusableLedger;
@@ -302,6 +305,23 @@ export async function selectModelCatalog(args: {
       refusals.set(profile.profile_id, refusal);
       continue;
     }
+    const shortfall = inputRequirementsShortfall(args.inputRequirements, args.model ?? "", catalog);
+    if (shortfall) {
+      const refusal = ControlProblem.parse({
+        code: shortfall.code,
+        message: shortfall.message,
+        retryable: false,
+        context: {
+          source: args.adapter.id,
+          credentialProfileId: profile.profile_id,
+          requestedModel: args.model,
+          ...shortfall.context,
+        },
+      });
+      if (args.account.mode === "pin") throw modelRefusal(refusal);
+      refusals.set(profile.profile_id, refusal);
+      continue;
+    }
     if (args.account.mode === "pin")
       return fresh({ profile, catalog, catalogRead, binding, creditAdmission, reason: "pinned" });
     const state = args.capabilities.state(args.harnessId, profile.profile_id, args.model);
@@ -433,7 +453,8 @@ async function readCatalog(
           profile,
           signal,
           credentialGeneration,
-          reuseCatalog: args.reuseCatalog,
+          // A requirement is proved only by a catalog read for this operation.
+          reuseCatalog: args.inputRequirements ? false : args.reuseCatalog,
         });
       },
     );

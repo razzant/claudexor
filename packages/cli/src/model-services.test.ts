@@ -59,6 +59,9 @@ import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { createModelServices, defaultModelSources } from "./model-services.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 import { requestBodyText } from "../../harness-codex/src/test-support/request-body.js";
+import { wav } from "../../harness-codex/src/test-support/wav.js";
+import { computeCodexAccountFingerprint } from "../../harness-codex/src/model-auth.js";
+import { chunks } from "../../daemon/src/store/test-support/resource-fixture.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 const removals: Array<() => void> = [];
@@ -666,6 +669,151 @@ describe("production model service composition", () => {
     });
   });
 
+  async function codexFixture(provider: typeof fetch) {
+    const adapter = createCodexModelAdapter({
+      fetch: provider,
+      now: () => 1900000000000,
+      clientVersion: async () => ({ version: "0.156.1", source: "verified_transport" }),
+      readAuthFile: async () =>
+        JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: {
+            account_id: "fixture",
+            id_token: `fixture.${Buffer.from('{"sub":"fixture"}').toString("base64url")}.signature`,
+            access_token: `fixture.${Buffer.from('{"exp":2100000000}').toString("base64url")}.signature`,
+          },
+        }),
+    });
+    const f = await fixture({ adapter });
+    // The real adapter validates its managed home, unlike the fixture's fake
+    // adapter. Keep both profile and auth resolution under this test's root.
+    process.env.CLAUDEXOR_CONFIG_DIR = f.root;
+    return f;
+  }
+
+  it("carries WAV in user content and tool outputs with frames in order through a streamed model resource", async () => {
+    // Two minutes at 48 kHz: more base64 than a control request body may carry.
+    const data = wav(48_000 * 120, { rate: 48_000 }).toString("base64");
+    const clip = wav(4).toString("base64");
+    const frame = "data:image/jpeg;base64,AABB";
+    const call = { name: "video_read", arguments: '{"start":3}' };
+    let posted;
+    const provider = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method !== "POST")
+        return Response.json({
+          models: [{ slug: "test-model", input_modalities: ["text", "image"] }],
+        });
+      const { input, tools } = JSON.parse(await requestBodyText(init));
+      // Avoid retaining or diffing a 15 MB string on assertion failure.
+      const audio = input[2].content[2];
+      audio.audio_url = audio.audio_url === `data:audio/wav;base64,${data}`;
+      posted = { input, tools };
+      return new Response(
+        `data: ${JSON.stringify({ type: "response.completed", response: { model: "test-model", output: [] } })}\n\n`,
+      );
+    });
+    const f = await codexFixture(provider);
+    expect((await f.services.routes.modelSources()).sources[0]).not.toHaveProperty("inputClasses");
+    expect((await f.services.routes.modelSources("accounts")).sources[0]).toMatchObject({
+      id: "codex",
+      inputClasses: [
+        {
+          kind: "file",
+          mime_types: ["audio/wav", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg"],
+          max_bytes: 52_428_800,
+          max_count: 128,
+          transport: "base64_inline",
+          roles: ["user", "tool"],
+        },
+      ],
+    });
+    expect(provider).not.toHaveBeenCalled();
+    const request = ModelCallRequest.parse({
+      source: "codex",
+      model: "test-model",
+      account: { mode: "pin", profileId: "a" },
+      messages: [
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "c1", type: "function", function: call }],
+        },
+        {
+          role: "tool",
+          tool_call_id: "c1",
+          content: [
+            { type: "text", text: "3 s" },
+            { type: "input_audio", input_audio: { format: "wav", data: clip } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "start" },
+            { type: "image_url", image_url: { url: frame, detail: "low" } },
+            { type: "input_audio", input_audio: { format: "wav", data } },
+            { type: "text", text: "end" },
+          ],
+        },
+      ],
+      tools: [
+        { type: "function", function: { name: "video_read", parameters: { type: "object" } } },
+      ],
+    });
+    const bytes = Buffer.from(JSON.stringify(request));
+    const store = f.resources();
+    const { uploadId } = store.create(
+      {
+        purpose: "model",
+        kind: "file",
+        mime: "application/json",
+        name: "input.json",
+        sizeBytes: bytes.length,
+      },
+      randomUUID(),
+    );
+    await store.write(uploadId, chunks(bytes));
+    const finalized = await store.finalize(uploadId, undefined, randomUUID());
+    const { resourceId, sha256, sizeBytes } = finalized;
+    const started = await f.services.routes.createModelOperation(
+      { resourceId, sha256, sizeBytes },
+      randomUUID(),
+    );
+    await vi.waitFor(
+      async () =>
+        expect((await f.services.routes.getModelOperation(started.id)).state).toBe("succeeded"),
+      { timeout: 10000 },
+    );
+    expect(posted).toEqual({
+      input: [
+        { type: "function_call", call_id: "c1", ...call },
+        {
+          type: "function_call_output",
+          call_id: "c1",
+          output: [
+            { type: "input_text", text: "3 s" },
+            { type: "input_audio", audio_url: `data:audio/wav;base64,${clip}` },
+          ],
+        },
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "start" },
+            { type: "input_image", image_url: frame, detail: "low" },
+            { type: "input_audio", audio_url: true },
+            { type: "input_text", text: "end" },
+          ],
+        },
+      ],
+      tools: [
+        { type: "function", name: "video_read", parameters: { type: "object" }, strict: false },
+      ],
+    });
+    expect(provider.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(f.agentRunner).not.toHaveBeenCalled();
+  });
+
   it("preserves raw Ultra preference order through catalog parsing into the only generation", async () => {
     const provider = vi.fn<typeof fetch>(async (_url, init) => {
       if (init?.method !== "POST")
@@ -692,24 +840,7 @@ describe("production model service composition", () => {
         })}\n\n`,
       );
     });
-    const adapter = createCodexModelAdapter({
-      fetch: provider,
-      now: () => 1900000000000,
-      clientVersion: async () => ({ version: "0.156.1", source: "verified_transport" }),
-      readAuthFile: async () =>
-        JSON.stringify({
-          auth_mode: "chatgpt",
-          tokens: {
-            account_id: "fixture",
-            id_token: `fixture.${Buffer.from('{"sub":"fixture"}').toString("base64url")}.signature`,
-            access_token: `fixture.${Buffer.from('{"exp":2100000000}').toString("base64url")}.signature`,
-          },
-        }),
-    });
-    const f = await fixture({ adapter });
-    // The real adapter validates its managed home, unlike the fixture's fake
-    // adapter. Keep both profile and auth resolution under this test's root.
-    process.env.CLAUDEXOR_CONFIG_DIR = f.root;
+    const f = await codexFixture(provider);
     const request = ModelCallRequest.parse({
       source: "codex",
       model: "test-model",
@@ -5122,6 +5253,349 @@ function holdReadinessProbe(f: Awaited<ReturnType<typeof readinessFixture>>) {
     },
   };
 }
+
+describe("explicit input requirements through model services and the real Codex adapter", () => {
+  const fingerprint = (account: string) => computeCodexAccountFingerprint(account, account);
+  const listing = (modalities?: string[], slug = "test-model") => ({
+    models: [{ slug, ...(modalities ? { input_modalities: modalities } : {}) }],
+  });
+  const completed = () =>
+    new Response(
+      `data: ${JSON.stringify({
+        type: "response.completed",
+        response: { model: "test-model", output: [], usage: { input_tokens: 3, output_tokens: 1 } },
+      })}\n\n`,
+    );
+  async function requirementFixture(catalog: Record<string, unknown>) {
+    const posts = vi.fn((_account: string) => completed());
+    const catalogs = vi.fn((account: string): Response | Promise<Response> =>
+      Response.json(catalog[account]),
+    );
+    const adapter = createCodexModelAdapter({
+      now: () => 1900000000000,
+      clientVersion: async () => ({
+        version: "0.156.1",
+        source: "verified_transport",
+        program: { path: "/fixture/codex", version: "0.156.1" },
+        programKey: "program-1",
+      }),
+      // Known file versions let a successful read be remembered, as installed.
+      profileIdentity: async (profile) => `files-${profile.profile_id}`,
+      readAuthFile: async (path) => {
+        const id = basename(dirname(path));
+        const token = (claims: object) =>
+          `fixture.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+        return JSON.stringify({
+          tokens: {
+            account_id: id,
+            access_token: token({ exp: 2100000000 }),
+            id_token: token({ sub: id }),
+          },
+        });
+      },
+      fetch: async (_url, init) => {
+        const id = new Headers(init?.headers).get("chatgpt-account-id")!;
+        return init?.method === "POST" ? posts(id) : catalogs(id);
+      },
+      refresh: async () => {
+        throw new Error("No refresh in the synthetic response fixture.");
+      },
+    });
+    const f = await fixture({ adapter });
+    process.env.CLAUDEXOR_CONFIG_DIR = f.root;
+    updateGlobalConfig(() => f.cfg);
+    return { ...f, posts, catalogs };
+  }
+  const audio = (pinned?: string, modalities = ["audio"]) => ({
+    inputRequirements: {
+      modalities,
+      ...(pinned ? { accountFingerprint: fingerprint(pinned) } : {}),
+    },
+  });
+
+  it("Auto passes over an account whose fresh catalog does not prove the input and sends once", async () => {
+    const f = await requirementFixture({
+      a: listing(["text", "image"]),
+      b: listing(["text", "image", "audio"]),
+    });
+    const result = await f.run({ mode: "auto", preferredProfileId: "a" }, audio());
+    expect(result).toMatchObject({
+      state: "succeeded",
+      dispatch: { state: "response_received", route: { credentialProfileId: "b" } },
+      problem: null,
+    });
+    expect(f.catalogs.mock.calls).toEqual([["a"], ["b"]]);
+    expect(f.posts.mock.calls).toEqual([["b"]]);
+  });
+
+  it("Auto names each account's reason and sends nothing when no account proves the input", async () => {
+    const f = await requirementFixture({ a: listing(), b: listing(["text"]) });
+    const result = await f.run({ mode: "auto", preferredProfileId: "a" }, audio());
+    expect(result).toMatchObject({
+      state: "failed",
+      dispatch: { state: "not_started" },
+      problem: { code: "input_requirements_unmet", retryable: false },
+    });
+    expect(result.problem!.context.unmetAccounts).toEqual([
+      { credentialProfileId: "a", inputRequirement: "modalities_unknown" },
+      { credentialProfileId: "b", inputRequirement: "modalities_missing" },
+    ]);
+    expect(f.posts).not.toHaveBeenCalled();
+  });
+
+  it("keeps both a withdrawn account and a separate modality shortfall before dispatch", async () => {
+    const f = await requirementFixture({});
+    f.catalogs.mockImplementation((account) => {
+      if (account === "a") f.cfg.credential_profiles[0]!.enabled = false;
+      return Response.json(listing(account === "a" ? ["audio"] : ["text"]));
+    });
+    const result = await f.run({ mode: "auto", preferredProfileId: "a" }, audio());
+    expect(result).toMatchObject({
+      dispatch: { state: "not_started" },
+      problem: {
+        code: "credential_pool_exhausted",
+        context: {
+          poolCause: "unavailable",
+          unavailableAccounts: ["a"],
+          unmetAccounts: [{ credentialProfileId: "b", inputRequirement: "modalities_missing" }],
+        },
+      },
+    });
+    expect(f.catalogs.mock.calls).toEqual([["a"], ["b"]]);
+    expect(f.posts).not.toHaveBeenCalled();
+  });
+
+  it("keeps a failed catalog's reason when the other account cannot prove the input", async () => {
+    const f = await requirementFixture({ a: listing(["text"]) });
+    f.catalogs.mockImplementation((account) =>
+      account === "b" ? new Response("{}", { status: 500 }) : Response.json(listing(["text"])),
+    );
+    const failed = await f.run({ mode: "auto", preferredProfileId: "a" }, audio());
+    expect(failed).toMatchObject({
+      dispatch: { state: "not_started" },
+      problem: { code: "credential_pool_exhausted" },
+    });
+    expect(f.posts).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unreachable provider's reason when the other account cannot prove the input", async () => {
+    const f = await requirementFixture({ a: listing(["text"]) });
+    f.catalogs.mockImplementation((account) => {
+      if (account === "a") return Response.json(listing(["text"]));
+      const cause = Object.assign(new Error("connect"), {
+        code: "ECONNREFUSED",
+        syscall: "connect",
+      });
+      throw Object.assign(new TypeError("fetch failed"), { cause });
+    });
+    const unreachable = await f.run({ mode: "auto", preferredProfileId: "a" }, audio());
+    expect(unreachable).toMatchObject({
+      dispatch: { state: "not_started" },
+      problem: {
+        code: "catalog_unavailable",
+        retryable: true,
+        context: { poolCause: "network", errorCode: "ECONNREFUSED" },
+      },
+    });
+    expect(unreachable.problem!.message).toContain(
+      "except accounts whose catalogs do not prove the requested input",
+    );
+    expect(f.posts).not.toHaveBeenCalled();
+  });
+
+  it("preserves a provider overload without implying a text-only sibling can serve the audio", async () => {
+    const f = await requirementFixture({ a: listing(["text"]), b: listing(["audio"]) });
+    f.posts.mockImplementation(() =>
+      Response.json(
+        { error: { code: "server_error" } },
+        { status: 503, headers: { "retry-after": "60" } },
+      ),
+    );
+    const result = await f.run({ mode: "auto", preferredProfileId: "a" }, audio(), true, true);
+    expect(result.problem).toMatchObject({
+      code: "provider_failed",
+      retryable: true,
+      context: { httpStatus: 503, failure: { cause: "overload", retryAfterMs: 60_000 } },
+    });
+    expect(result.problem?.context.failure).not.toHaveProperty("otherCleanAccountsAvailable");
+    expect(f.observations.liveOverloads()).toMatchObject([{ profile_id: "b", cause: "overload" }]);
+    expect(f.catalogs.mock.calls).toEqual([["a"], ["b"]]);
+    expect(f.posts.mock.calls).toEqual([["b"]]);
+  });
+
+  it.each([
+    ["audio_too_large", false],
+    [undefined, true],
+  ] as const)(
+    "routes a parameterless HTTP 400 (%s) by the vendor code, not the message",
+    async (code, retry) => {
+      const f = await requirementFixture({ a: listing(["audio"]), b: listing(["audio"]) });
+      f.posts.mockImplementationOnce(() =>
+        Response.json(
+          { error: { code, message: "The combined audio input is too large." } },
+          { status: 400 },
+        ),
+      );
+      const bytes = Buffer.from(
+        "524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000",
+        "hex",
+      );
+      const account = { mode: "auto", preferredProfileId: "a" } as const;
+      const first = await f.run(account, {
+        ...audio(),
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "input_audio",
+                input_audio: { format: "wav", data: bytes.toString("base64") },
+              },
+            ],
+          },
+        ],
+      });
+      expect(first.problem).toMatchObject({
+        code: "invalid_request",
+        context: { httpStatus: 400 },
+      });
+      expect(first.problem?.context.vendorCode).toBe(code);
+      if (retry) expect(first.problem?.context.retryOnOtherAccount).toBe(true);
+      else expect(first.problem?.context).not.toHaveProperty("retryOnOtherAccount");
+      expect(f.refusals.live().map((row) => row.profile_id)).toEqual(retry ? ["a"] : []);
+      expect(f.posts.mock.calls).toEqual([["a"]]);
+      const next = await f.run(account);
+      expect(next.dispatch.route?.credentialProfileId).toBe(retry ? "b" : "a");
+    },
+  );
+
+  it("a pin proves its own account: met sends once, a missing input or another account sends nothing", async () => {
+    const f = await requirementFixture({
+      a: listing(["text", "audio"]),
+      b: listing(["text", "image"]),
+    });
+    const served = await f.run({ mode: "pin", profileId: "a" }, audio("a"));
+    expect(served).toMatchObject({
+      state: "succeeded",
+      dispatch: { route: { credentialProfileId: "a" } },
+    });
+    const missing = await f.run({ mode: "pin", profileId: "b" }, audio("b"));
+    expect(missing).toMatchObject({
+      state: "failed",
+      dispatch: { state: "not_started" },
+      problem: {
+        code: "input_requirements_unmet",
+        context: {
+          credentialProfileId: "b",
+          requestedModel: "test-model",
+          inputRequirement: "modalities_missing",
+          missingModalities: ["audio"],
+          declaredModalities: ["text", "image"],
+        },
+      },
+    });
+    const foreign = await f.run({ mode: "pin", profileId: "a" }, audio("b"));
+    expect(foreign).toMatchObject({
+      dispatch: { state: "not_started" },
+      problem: { code: "auth_changed", context: { inputRequirement: "account_changed" } },
+    });
+    expect(f.posts.mock.calls).toEqual([["a"]]);
+  });
+
+  it("only the explicit requirement makes an unlisted model a refusal (INV-104 stays advisory)", async () => {
+    const f = await requirementFixture({ a: listing(["text", "audio"], "other-model") });
+    const ordinary = await f.run({ mode: "pin", profileId: "a" });
+    expect(ordinary).toMatchObject({
+      state: "succeeded",
+      dispatch: { state: "response_received" },
+    });
+    const required = await f.run({ mode: "pin", profileId: "a" }, audio("a"));
+    expect(required).toMatchObject({
+      dispatch: { state: "not_started" },
+      problem: {
+        code: "input_requirements_unmet",
+        context: { inputRequirement: "model_unlisted" },
+      },
+    });
+    expect(f.posts.mock.calls).toEqual([["a"]]);
+  });
+
+  it("ordinary Auto keeps its remembered catalog; only a request with requirements reads again", async () => {
+    const f = await requirementFixture({ a: listing(["text", "audio"]), b: listing(["text"]) });
+    const auto = { mode: "auto", preferredProfileId: "a" } as const;
+    expect((await f.run(auto)).state).toBe("succeeded");
+    expect((await f.run(auto)).state).toBe("succeeded");
+    expect(f.catalogs.mock.calls).toEqual([["a"]]);
+    expect((await f.run(auto, audio())).state).toBe("succeeded");
+    expect(f.catalogs.mock.calls).toEqual([["a"], ["a"]]);
+    expect(f.posts.mock.calls).toEqual([["a"], ["a"], ["a"]]);
+  });
+
+  it("an account change during discovery still fails auth_changed before any send", async () => {
+    const f = await requirementFixture({ a: listing(["audio"]) });
+    f.catalogs.mockImplementation((account) => {
+      f.capabilities.credentials.clearSubject("codex", account);
+      return Response.json(listing(["audio"]));
+    });
+    const result = await f.run({ mode: "pin", profileId: "a" }, audio("a"));
+    expect(result).toMatchObject({
+      dispatch: { state: "not_started" },
+      problem: { code: "auth_changed" },
+    });
+    expect(f.posts).not.toHaveBeenCalled();
+  });
+
+  it("offers a capability retry only where another account also proves the input", async () => {
+    const refuse = () =>
+      Response.json(
+        { error: { code: "model_not_supported", message: "Not served for this account." } },
+        { status: 400 },
+      );
+    const auto = { mode: "auto", preferredProfileId: "a" } as const;
+    const ordinary = await requirementFixture({ a: listing(["audio"]), b: listing(["text"]) });
+    ordinary.posts.mockImplementation(refuse);
+    expect((await ordinary.run(auto)).problem?.context.retryOnOtherAccount).toBe(true);
+    const required = await requirementFixture({ a: listing(["audio"]), b: listing(["text"]) });
+    required.posts.mockImplementation(refuse);
+    const refused = await required.run(auto, audio());
+    expect(refused.problem?.context.retryOnOtherAccount).toBe(false);
+    expect(required.posts.mock.calls).toEqual([["a"]]);
+  });
+
+  it("a capability retry carries the same requirements, bound by the retry digest", async () => {
+    const f = await requirementFixture({ a: listing(["audio"]), b: listing(["audio"]) });
+    f.posts.mockImplementation((account) =>
+      account === "a"
+        ? Response.json(
+            {
+              error: {
+                code: "model_not_supported",
+                message: "The 'test-model' model is not supported for this account.",
+              },
+            },
+            { status: 400 },
+          )
+        : completed(),
+    );
+    const auto = { mode: "auto", preferredProfileId: "a" } as const;
+    const first = await f.run(auto, audio());
+    expect(first.problem?.context.retryOnOtherAccount).toBe(true);
+    const changed = await f.run(auto, {
+      ...audio(undefined, ["audio", "image"]),
+      retryOfOperationId: first.id,
+    });
+    expect(changed).toMatchObject({
+      dispatch: { state: "not_started" },
+      problem: { code: "model_retry_invalid" },
+    });
+    const retry = await f.run(auto, { ...audio(), retryOfOperationId: first.id });
+    expect(retry).toMatchObject({
+      state: "succeeded",
+      dispatch: { route: { credentialProfileId: "b" } },
+    });
+    expect(f.posts.mock.calls).toEqual([["a"], ["b"]]);
+  });
+});
 
 describe("admission-grade login readiness", () => {
   it.each(["auth.json", "config.toml", "program", "profile", "generation", "login_window"])(

@@ -129,6 +129,12 @@ export const ThreadHistoryRun = ControlTurnRunCard.extend({
       partial: z.boolean(),
     })
     .optional(),
+  agyUnconfirmedAttachmentReadCount: ordinal
+    .positive()
+    .optional()
+    .describe(
+      "Largest single retained Antigravity status count for offered files without observed read output. Omitted without evidence or attachment projection opt-in.",
+    ),
   toolCount: count,
   fileCount: count.describe(
     "File-kind tool calls, not distinct paths or the WorkProduct diffstat.",

@@ -3,7 +3,7 @@
  * sessions, and a launch must not take the other one's store or session id (INV-034, INV-137).
  * Two ways a turn planned on one credential can reach the CLI with the other: an Auto thread turn
  * whose send elects a different credential than its admission, and a `continueFrom` successor of
- * an API-key run.
+ * an API-key run. The budget reads the same admission: Auto on the API key is paid work (INV-061).
  *
  * Real: the Orchestrator, public Continue admission, Claude's route choice (`createClaudeAdapter`)
  * and session custody (`claudeContinuity`). Synthetic: the auth readers and their smokes, the
@@ -24,6 +24,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ArtifactStore } from "@claudexor/artifact-store";
+import { recordHarnessMetric } from "@claudexor/budget";
 import {
   invalidateDoctorCache,
   type CliRunLoopOptions,
@@ -478,5 +480,36 @@ it.each(["api_key", "auto"] as const)(
       expect(next.launches[0]!.prompt).toContain("ORCHID");
     }
     expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+  },
+);
+
+// Auto stays on the wire of a lane admitted on the API key, so only that admission says who pays:
+// here the harness's last attempt ran on a subscription.
+it.each([
+  { token: false, maxUsd: 0, launched: [] },
+  { token: false, maxUsd: 5, launched: ["api_key"] },
+  { token: true, maxUsd: 0, launched: ["setup_token"] },
+])(
+  "budgets an Auto Agent run by its admitted credential (setup token=$token, cap=$maxUsd)",
+  async ({ token, maxUsd, launched }) => {
+    const harness = claudeHarness();
+    harness.auth.token = token;
+    const run = oneShots(harness, project());
+    recordHarnessMetric(process.env.CLAUDEXOR_CONFIG_DIR!, "claude", { authMode: "local_session" });
+
+    const { result, launches } = await run({
+      prompt: "Say hello.",
+      paidBudget: { kind: "finite", maxUsd },
+    });
+
+    expect(
+      launches.map((launch) => launch.credential),
+      result.summary,
+    ).toEqual(launched);
+    if (token) expect(result.lifecycle, result.summary).toBe("succeeded");
+    if (launched.length === 0)
+      expect(
+        new ArtifactStore(result.runDir).readYaml(join(result.runDir, "final", "failure.yaml")),
+      ).toMatchObject({ category: "budget", code: "finite_zero" });
   },
 );

@@ -113,6 +113,15 @@
             "enum": ["1"],
             "schemaRef": null,
             "description": "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`."
+          },
+          {
+            "name": "x-claudexor-attachment-input-limits",
+            "location": "header",
+            "required": false,
+            "repeatable": false,
+            "enum": ["1"],
+            "schemaRef": null,
+            "description": "Send `1` for optional aggregate byte bounds on declared attachment input classes. Omission keeps the released class shape."
           }
         ],
         "responseSchema": "ControlCredentialProfilesQueryResponse",

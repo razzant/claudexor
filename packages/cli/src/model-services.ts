@@ -11,6 +11,7 @@ import {
   type CreditApproval,
   type ImageCallRequest,
   type ModelAccountChoice,
+  type ModelInputRequirements,
   type ModelRoutingEvidence,
 } from "@claudexor/schema";
 import {
@@ -122,6 +123,7 @@ export function createModelServices(deps: Dependencies) {
     signal: AbortSignal,
     options: {
       reuseCatalog?: boolean;
+      inputRequirements?: ModelInputRequirements;
       excluded?: Set<string>;
       excludedFingerprint?: string | null;
       requireBoundFallbackOnOutage?: boolean;
@@ -244,6 +246,7 @@ export function createModelServices(deps: Dependencies) {
       let reserved: ReturnType<typeof bindingOf> | undefined;
       const selected = await resolve(source, request.account, request.model, signal, {
         reuseCatalog: true,
+        inputRequirements: request.inputRequirements,
         excluded: retry ? new Set([retry.binding.profileId]) : undefined,
         excludedFingerprint: retry?.binding.fingerprint,
         requireBoundFallbackOnOutage: true,
@@ -397,6 +400,10 @@ export function createModelServices(deps: Dependencies) {
                     try {
                       await resolve(source, { mode: "auto" }, input.model, signal, {
                         reuseCatalog: true,
+                        // A clean alternative must also prove the input this request requires.
+                        inputRequirements: input.inputRequirements && {
+                          modalities: input.inputRequirements.modalities,
+                        },
                         excluded: new Set([profile.profile_id]),
                         excludedFingerprint: binding.fingerprint,
                         unmarkedOnly: true,
@@ -449,6 +456,8 @@ export function createModelServices(deps: Dependencies) {
                   "economy",
                 ],
                 accountCatalog: true,
+                // Every source; an empty list declares none. The route returns it only on request.
+                inputClasses: [...(adapter.inputClasses ?? [])],
                 // Structural declaration from the adapter; absent means no image operations.
                 ...(adapter.image ? { imageGeneration: adapter.image.capability } : {}),
               }

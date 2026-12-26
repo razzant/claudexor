@@ -347,6 +347,7 @@ extension AppModel {
         // The transcript has its own replay cursor. A detail snapshot covers the
         // activity/spend below, but cannot substitute for a delivered Claude reply.
         let box = ensureLiveBox(runId)
+        box.observeAttachmentRead(env)
         let isReply = ClaudeTurnReplies.journalReply(in: env) != nil
         let owner = isReply ? replyRunID(runId, at: .local) : nil
         let belongs = !isReply || ClaudeTurnReplies.matchesAddress(env, runID: owner)

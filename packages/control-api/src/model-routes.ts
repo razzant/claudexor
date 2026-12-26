@@ -81,24 +81,30 @@ export async function handleModelRoute(
     if (!services?.modelSources) return false;
     const input = await routeValue(ctx, res, 400, () => {
       const query = new URL(req.url ?? "/", "http://localhost");
-      assertOnlyQueryParams(query, ["view"]);
-      return catalogView(query);
+      assertOnlyQueryParams(query, ["view", "includeInputClasses"]);
+      const view = catalogView(query);
+      const inputClasses = optionalBooleanQuery(query, "includeInputClasses") === true;
+      if (inputClasses && view !== "accounts")
+        throw new Error("includeInputClasses requires view=accounts");
+      return { view, inputClasses };
     });
     if (!input.ok) return true;
     const value = await routeValue(ctx, res, 500, () =>
-      input.value === "accounts" ? services.modelSources!("accounts") : services.modelSources!(),
+      input.value.view === "accounts"
+        ? services.modelSources!("accounts")
+        : services.modelSources!(),
     );
     if (!value.ok) return true;
-    return serviceResponse(ctx, res, "modelSources", () =>
-      ctx.json(
-        res,
-        200,
-        (input.value === "accounts"
-          ? ControlModelSourcesAccountsResponse
-          : ControlModelSourcesResponse
-        ).parse(value.value),
-      ),
-    );
+    return serviceResponse(ctx, res, "modelSources", () => {
+      if (input.value.view !== "accounts")
+        return ctx.json(res, 200, ControlModelSourcesResponse.parse(value.value));
+      const { sources } = ControlModelSourcesAccountsResponse.parse(value.value);
+      return ctx.json(res, 200, {
+        sources: input.value.inputClasses
+          ? sources
+          : sources.map(({ inputClasses: _, ...row }) => row),
+      });
+    });
   }
   const catalogMatch = /^\/model-sources\/([^/]+)\/models$/.exec(path);
   if (method === "GET" && catalogMatch) {
@@ -453,6 +459,12 @@ export const MODEL_OPERATION_DRAFTS: OperationDraft[] = [
         enum: ["accounts"],
         description:
           "Opt in to account catalog and processing transport capabilities; omitted preserves the legacy source shape.",
+      }),
+      queryParam({
+        name: "includeInputClasses",
+        enum: ["true", "false"],
+        description:
+          "With view=accounts, include on every source the inline input classes (MIME, decoded bytes per block, blocks per request including history, roles) its raw model adapter verifies and forwards. Transport only, not model or account entitlement. Omitted or false preserves the existing source shape. An engine listing this parameter also accepts ModelCallRequest.inputRequirements, which must be proved on the selected account's fresh catalog before generation.",
       }),
     ],
   },

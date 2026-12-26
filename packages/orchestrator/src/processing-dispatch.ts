@@ -22,7 +22,12 @@ import type { ReviewerSpec } from "@claudexor/review";
 import type { AttemptUsageCost } from "./attemptUsageCost.js";
 import type { BudgetDenial } from "./budgetFailure.js";
 import { processingCostEvidence } from "./processing-routing.js";
-import { pinnedNativeSpawn, withheldCostBasis } from "./auth-route-classification.js";
+import {
+  admittedAuthSource,
+  holdNativeOnlySend,
+  pinnedNativeSpawn,
+  withheldCostBasis,
+} from "./auth-route-classification.js";
 import type { ModelGovernedRoute } from "./modelGovernance.js";
 import { AccountCreditDispatchRefusal, creditCostEvidence } from "./run-credit-dispatch.js";
 
@@ -91,9 +96,10 @@ function preparedCost(spec: HarnessRunSpec, harnessId: string): CostEvidence | u
           provenance,
         )
       : undefined;
-  // Ordinary dispatches also re-admit the exact row after a rotation, and a withheld $0 send its
-  // own concrete profileless verdict (admitCurrentProfileDispatch), so no earlier lease stands for
-  // it. No processing controls are required to consume account billing evidence.
+  // Ordinary dispatches also re-admit the exact row after a rotation. A withheld $0 send, an Auto
+  // send admitted on the API key and one held to the login carry their own profileless verdict
+  // (admitCurrentProfileDispatch), so no earlier lease stands for them. No processing controls are
+  // required to consume account billing evidence.
   return (
     processing ??
     (resolver !== undefined && (spec.credential_profile || typeof resolver !== "function")
@@ -102,7 +108,9 @@ function preparedCost(spec: HarnessRunSpec, harnessId: string): CostEvidence | u
           knowledge: ordinary === "subscription_entitlement" ? "exact" : "unknown",
           source: spec.credential_profile
             ? "credential-profile-verification"
-            : "native-pin-verification",
+            : ordinary === "metered"
+              ? "api-key-admission"
+              : "native-pin-verification",
           provenance,
         })
       : undefined)
@@ -297,21 +305,28 @@ export async function admitCurrentProfileDispatch(
       verification: await routed.billingVerificationForProfile(spec.credential_profile),
     });
   }
+  const nativeOnly = holdNativeOnlySend(routed.quotaAdmission, spec);
   // A withheld $0 Ask (readiness-probe.ts) prices THIS send by its own proof only: a named row by
   // its fresh verification above, a profileless one by the verified native pin while it still
   // spawns strictly on that login. Neither preference, history nor a receipt's "included" class
   // stands for anything else, and preparedCost reprices even a send that carries no receipt.
-  if (routed.diagnosticGeneration === "forbidden") {
+  if (routed.diagnosticGeneration === "forbidden" || nativeOnly) {
     if (!spec.credential_profile)
-      spec.extra["routeBillingKnowledge"] = pinnedNativeSpawn(routed.quotaAdmission, spec)
-        ? "subscription_entitlement"
-        : "unknown";
+      spec.extra["routeBillingKnowledge"] =
+        pinnedNativeSpawn(routed.quotaAdmission, spec) ||
+        (nativeOnly && routed.quotaAdmission?.autoNativeOnly === "verified")
+          ? "subscription_entitlement"
+          : "unknown";
     if (spec.processing_cost_basis)
       spec.processing_cost_basis = withheldCostBasis(
         "forbidden",
         spec.extra["routeBillingKnowledge"] === "subscription_entitlement",
         spec.processing_cost_basis,
       );
+  } else if (admittedAuthSource(routed.quotaAdmission, spec) === "api_key_env") {
+    // This Auto send was admitted on the API key, so it is metered whatever route the harness's
+    // last attempt settled on, receipt or none.
+    spec.extra["routeBillingKnowledge"] = "metered";
   }
   spec.extra["paidFallback"] = routed.paidFallback;
   // A readiness-timeout or single-send admission spends its one native send here (agy continuation, #818).

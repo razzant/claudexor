@@ -110,6 +110,7 @@ struct TurnCard: View {
             // W-C5: the user's message is a right-aligned BUBBLE above the
             // assistant card — the feed reads as a conversation.
             PromptBubble(prompt: turn.prompt, turnID: turn.id, promptInfo: historyRow?.promptInfo,
+                attachments: turn.attachments ?? [],
                 fullPrompt: { try await model.fullHistoryPrompt(turnID: turn.id,
                     locationID: target.locationID, threadID: turn.threadId) })
             assistantSection
@@ -166,6 +167,14 @@ struct TurnCard: View {
                     onOpenWorkspace: { model.openRun(run.id) }, historyRun: historyRow?.run)
                 if let warning = DelegationPresentation.warning(run.delegation, phase: run.phase) {
                     DelegationWarningRow(warning: warning)
+                }
+                if let warning = AttachmentReadWarning.message(
+                    count: AttachmentReadWarning.merge(
+                        model.attachmentReadWarningCount(runId, at: target.locationID),
+                        historyRow?.run?.agyUnconfirmedAttachmentReadCount)) {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2).foregroundStyle(Theme.status(.caution))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 // Delegate children remain ordinary FLAT run rows. The narrow
                 // server-owned `delegatedFromRunId` field is the only admission

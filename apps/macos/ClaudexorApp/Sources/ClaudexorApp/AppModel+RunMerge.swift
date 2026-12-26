@@ -71,6 +71,7 @@ extension AppModel {
         // is the W-C2 api_retry note — transient, carried only while the run is still
         // ACTIVE (a run that has gone terminal is no longer retrying, so it clears).
         task.attentionNote = task.attentionNote ?? existing.attentionNote
+        task.agyUnconfirmedAttachmentReadCount = existing.agyUnconfirmedAttachmentReadCount
         if task.phase.isActive { task.retryStatus = task.retryStatus ?? existing.retryStatus }
         if task.planQuestions.isEmpty { task.planQuestions = existing.planQuestions }
         if task.candidates.isEmpty { task.candidates = existing.candidates }

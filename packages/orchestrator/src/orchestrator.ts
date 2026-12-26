@@ -211,6 +211,7 @@ import type {
 } from "@claudexor/schema";
 import {
   type PlanRunDeps,
+  cancelPlanRun,
   finalizePlanRun,
   runCouncilPlan,
   writePlanHarnessFailure,
@@ -836,6 +837,8 @@ export interface RoutedAdapter {
     /** Set when a withheld $0 mode admitted this profileless read-only lane on its
      * vendor-verified native session: its spawn is pinned to that same route. */
     pinnedNative?: true;
+    /** Codex Auto held to the login: only fresh verification proves its billing. */
+    autoNativeOnly?: "verified" | "unknown";
     /** This profileless lane was admitted on the stored setup token, not on a login. */
     setupToken?: true;
     /** The first native attempt was chosen on a dated login after a local timeout. */
@@ -1127,6 +1130,8 @@ export class Orchestrator {
       lane,
     );
     const pinned = profile === null && quotaAdmission?.pinnedNative === true;
+    // The admitted route can be an estimate from readiness, rather than
+    // an election. laneSendAuthPreference keeps that distinction on the wire.
     const auth_preference = laneSendAuthPreference(
       { forcedApiKeyRoute, pinnedNative: pinned },
       input.authPreference,
@@ -1556,12 +1561,19 @@ export class Orchestrator {
     );
     // Quota admission resolves the spawning account before budget routing;
     // the first spec build reuses that exact profile.
+    const processingConfig = this.config(input.repoRoot).global;
+    const paidBudget = effectivePaidBudget(input, this.deps, processingConfig);
     const laneAdmission: LaneAdmissionContext = {
       input,
       credentials: this.credentials,
       probes: admissionProbes,
       diagnosticGeneration,
+      noPaidBudget: ledger
+        ? ledger.remainingUsd() === 0
+        : paidBudget.kind === "finite" && paidBudget.maxUsd === 0,
       authSources: (id) => statusById.get(id)?.authSources ?? [],
+      authPreference: (id) =>
+        this.authPreferenceForHarness(input.repoRoot, id, input.authPreference),
       paidFallback: this.config(input.repoRoot).global.routing.paid_fallback,
       readAccountCredits: runCreditReader(
         this.deps,
@@ -1590,7 +1602,6 @@ export class Orchestrator {
     const admittedPool = quotaPrepared.flatMap((result) =>
       result.prepared ? [result.prepared] : [],
     );
-    const processingConfig = this.config(input.repoRoot).global;
     // A family lane no account can serve for quota is refused here exactly
     // like the ordinary preflight above: omitted from an implicit pool, else thrown.
     const familyRefusals = await prepareRoutedProcessing(
@@ -1598,7 +1609,7 @@ export class Orchestrator {
       input,
       this.execRootOf(input),
       processingConfig,
-      effectivePaidBudget(input, this.deps, processingConfig),
+      paidBudget,
       (id) => (routeContext ? (routeContext.envForHarness?.(id) ?? routeContext.env) : undefined),
       diagnosticGeneration,
       {
@@ -2248,8 +2259,8 @@ export class Orchestrator {
       processingLease.onDenied,
       processingAdmission,
     );
-    // Profile-less processing keeps its existing route estimate. Named rows
-    // receive their own verification at the shared physical-dispatch gate.
+    // Profile-less processing keeps its existing route estimate. A named row and an Auto send
+    // admitted on the API key receive their own verdict at the shared physical-dispatch gate.
     spec.extra["routeBillingKnowledge"] = (actual: HarnessRunSpec) =>
       actual.credential_profile
         ? "unknown"
@@ -5646,6 +5657,23 @@ export class Orchestrator {
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
     log.emit("task.contract.created", { task_contract_hash: hashJson(contract) });
 
+    const planAttempts: ReturnType<typeof plannerAttemptSummary>[] = [];
+    const attemptTelemetries: TelemetryAttempt[] = [];
+    const cancelPlan = () =>
+      cancelPlanRun(this.planRunDeps(), {
+        input,
+        contract,
+        taskId,
+        runId,
+        store,
+        paths,
+        log,
+        ledger,
+        planAttempts,
+        attemptTelemetries,
+      });
+    if (input.signal?.aborted) return cancelPlan();
+
     // W3.3: ONE resolved read-only context — the routing point-probe and every
     // planner spawn consume the SAME scoped env (see routeContext.ts).
     // A thread PLAN turn is a chat turn (INV-034): plan candidates are distinct
@@ -5671,6 +5699,7 @@ export class Orchestrator {
       );
     } catch (err) {
       await roHome.dispose();
+      if (input.signal?.aborted) return cancelPlan();
       const message = safeErrorMessage(err);
       writeRoutingFailureTerminal(store, paths, log, {
         runId,
@@ -5697,6 +5726,7 @@ export class Orchestrator {
       contextSection = await this.lazyContextSection(input, contract, store, paths, log);
     } catch (err) {
       await roHome.dispose();
+      if (input.signal?.aborted) return cancelPlan();
       const message = safeErrorMessage(err);
       await store.writeTextAsync(
         join(paths.contextDir, "context_error.md"),
@@ -5735,6 +5765,10 @@ export class Orchestrator {
       };
     }
 
+    if (input.signal?.aborted) {
+      await roHome.dispose();
+      return cancelPlan();
+    }
     const readmit = (routed: RoutedAdapter, alternatives: RoutedAdapter[]) =>
       this.readmitCreditLane(input, routed, ledger, log, alternatives, roHome);
     // Council owns parallel drafts, synthesis and roHome disposal (INV-031).
@@ -5759,8 +5793,6 @@ export class Orchestrator {
 
     const plans: { id: string; text: string }[] = [];
     let fallbackFrom: string | null = null;
-    const planAttempts: ReturnType<typeof plannerAttemptSummary>[] = [];
-    const attemptTelemetries: TelemetryAttempt[] = [];
     // QA-050: the ledger's typed denial when a planner slot was refused
     // pre-spawn, so the terminal is a budget failure (not "all planners failed").
     let planBudgetDenial: BudgetDenial | null = null;
@@ -5860,34 +5892,7 @@ export class Orchestrator {
       await roHome.dispose();
     }
 
-    if (input.signal?.aborted) {
-      return cancelledResult(
-        log,
-        runId,
-        taskId,
-        "plan",
-        paths.root,
-        planAttempts.map((p) => ({
-          attemptId: p.attemptId,
-          harnessId: p.harnessId,
-          status: p.status,
-        })),
-        () =>
-          this.writeRunTelemetry(
-            store,
-            paths,
-            contract,
-            runId,
-            taskId,
-            "plan",
-            attemptTelemetries,
-            null,
-          ),
-        ledger.spend(),
-        input.signal,
-        store,
-      );
-    }
+    if (input.signal?.aborted) return cancelPlan();
 
     if (plans.length === 0) {
       return writePlanHarnessFailure(
@@ -5905,35 +5910,6 @@ export class Orchestrator {
           budgetDenial: planBudgetDenial,
         },
         "all planners failed",
-      );
-    }
-
-    if (input.signal?.aborted) {
-      return cancelledResult(
-        log,
-        runId,
-        taskId,
-        "plan",
-        paths.root,
-        planAttempts.map((p) => ({
-          attemptId: p.attemptId,
-          harnessId: p.harnessId,
-          status: p.status,
-        })),
-        () =>
-          this.writeRunTelemetry(
-            store,
-            paths,
-            contract,
-            runId,
-            taskId,
-            "plan",
-            attemptTelemetries,
-            null,
-          ),
-        ledger.spend(),
-        input.signal,
-        store,
       );
     }
 
@@ -6073,6 +6049,12 @@ export class Orchestrator {
     // profileless lane there has no verified route, so never preference or history.
     if (routed?.quotaAdmission.pinnedNative) return "subscription_entitlement";
     if (routed?.diagnosticGeneration === "forbidden") return "unknown";
+    // The lane's own admission outranks history: on the API key it is metered.
+    if (routed?.quotaAdmission.route === "managed_api_key") return "metered";
+    if (routed?.quotaAdmission.autoNativeOnly)
+      return routed.quotaAdmission.autoNativeOnly === "verified"
+        ? "subscription_entitlement"
+        : "unknown";
     // A selected profile's credential_kind decides billing (round-18 #2).
     const profileRoute = this.credentials.profileAuthRoute(input, harnessId);
     if (profileRoute) return profileRoute === "api_key" ? "metered" : "subscription_entitlement";

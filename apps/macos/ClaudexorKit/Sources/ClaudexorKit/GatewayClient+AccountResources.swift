@@ -15,6 +15,7 @@ public struct AccountResourceCapabilities: Sendable, Equatable {
     public var apiKeys: Bool = false
     /// Both client-specific credit consent operations are advertised.
     public var accountCredits: Bool = false
+    var failureCodesVersion: String = "1"
 }
 
 /// Only the declaration slice needed by this consumer. No version guesses or
@@ -60,13 +61,17 @@ struct AccountResourceOperationCatalog: Decodable, Sendable {
         let accountCredits = ["GET", "PATCH"].allSatisfy { method in
             operations.contains { $0.method == method && $0.path == "/v2/account-credits" }
         }
+        let failureCodes = operations.first { $0.method == "GET" && $0.path == "/v2/runs" }?
+            .parameters.first { $0.name.lowercased() == "x-claudexor-failure-codes" && $0.location == "header" }?.enum ?? []
+        let failureCodesVersion = ["3", "2", "1"].first { failureCodes.contains($0) } ?? "1"
         return AccountResourceCapabilities(
             read: rich("get:quota"), refresh: rich("post:quota"),
             accountsSnapshot: rich("get:credential-profiles"),
             reset: operations.contains { $0.id == "post:account-resets" },
             resetStatus: operations.contains { $0.id == "get:account-resets.id" },
             routingEvidence: operations.contains { $0.id == "get:accounts.routing-evidence" },
-            apiKeys: apiKeys, accountCredits: accountCredits)
+            apiKeys: apiKeys, accountCredits: accountCredits,
+            failureCodesVersion: failureCodesVersion)
     }
 }
 
@@ -74,12 +79,37 @@ struct AccountResourceOperationCatalog: Decodable, Sendable {
 /// negotiation can be retried; simultaneous consumers share one catalog read.
 actor AccountResourceCapabilityCache {
     private var task: Task<AccountResourceCapabilities, Error>?
+    private var handshakeEngine: EngineBuildIdentity?
+    private var handshakeVersion: String?
+    private var catalogVersion = "1"
+    private var generation = 0
+    // The latest handshake is authoritative; on older engines the operation
+    // catalog may still upgrade us when another action already requested it.
+    var failureCodesVersion: String { handshakeVersion ?? catalogVersion }
+
+    func updateHandshake(_ outcome: GatewayHandshakeOutcome) {
+        guard handshakeEngine != outcome.engine || handshakeVersion != outcome.failureCodesVersion else { return }
+        handshakeEngine = outcome.engine
+        handshakeVersion = outcome.failureCodesVersion
+        catalogVersion = "1"
+        generation += 1
+        task = nil
+    }
+
     func value(load: @escaping @Sendable () async throws -> AccountResourceCapabilities) async throws -> AccountResourceCapabilities {
         if let task { return try await task.value }
+        let requestedGeneration = generation
         let task = Task { try await load() }
         self.task = task
-        do { return try await task.value }
-        catch { self.task = nil; throw error }
+        do {
+            let capabilities = try await task.value
+            if generation == requestedGeneration { catalogVersion = capabilities.failureCodesVersion }
+            return capabilities
+        }
+        catch {
+            if generation == requestedGeneration { self.task = nil }
+            throw error
+        }
     }
 }
 

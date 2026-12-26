@@ -8,7 +8,7 @@ import {
   type Generation,
   type ParsedStream,
 } from "./model-frames.js";
-import { ClaudeModelError } from "./model-prompt.js";
+import { ClaudeModelError } from "./model-refusal.js";
 import {
   claudeApiRetryEvents,
   claudeEntitlementEvents,

@@ -483,11 +483,44 @@
                     "properties": {
                       "kind": {
                         "type": "string",
+                        "const": "native_attachment_unavailable"
+                      },
+                      "source": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "reason": {
+                        "type": "string",
+                        "enum": [
+                          "transport",
+                          "version",
+                          "model",
+                          "catalog",
+                          "invalid_input",
+                          "integrity"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "source",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
                         "const": "delivery_unknown"
                       },
                       "source": {
                         "type": "string",
-                        "const": "raw_api_post"
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Physical request path, e.g. raw_api_post or codex_app_server."
                       },
                       "reason": {
                         "type": "string",
@@ -499,11 +532,15 @@
                           "http_status",
                           "provider_error"
                         ],
-                        "description": "How the attempted POST ended without a usable answer: a timeout, a cancellation by the engine (inactivity watchdog, deadline; a Stop keeps its stopped outcome), a dropped connection, an unreadable answer or one without a choice, a gateway timeout/server error status, or a provider error inside an HTTP 200 answer."
+                        "description": "How an attempted request carrying native media ended without a usable answer. A Stop keeps its stopped outcome."
                       },
                       "http_status": {
                         "type": "integer",
                         "description": "The HTTP status when `reason` is `http_status`."
+                      },
+                      "vendor_refusal": {
+                        "$ref": "#/definitions/RunTelemetry/properties/attempts/items/properties/request_refusal/anyOf/4",
+                        "description": "The vendor's own refusal of the same request, kept beside the unknown delivery."
                       }
                     },
                     "required": [
@@ -541,7 +578,7 @@
                     "additionalProperties": false
                   }
                 ],
-                "description": "Request refusal that stops retries and account rotation on its harness: a proved local process-argument overflow before launch, vendor-attested input, executable and credential-source causes and an explicit vendor not-retryable verdict, a raw API request carrying native media whose POST was attempted and may have reached the provider without a usable answer (it may have been processed and billed), or a raw API answer that is the provider's explicit refusal instead of the requested patch (its words are the attempt's final message and its usage is kept), each with its own evidence."
+                "description": "Request refusal that stops retries and account rotation on its harness: local input or transport inability, vendor-attested causes, a request carrying native media whose delivery may have reached the provider without a usable answer, or an explicit raw API patch refusal. Each carries its own evidence."
               },
               "effort_resolution": {
                 "type": "object",

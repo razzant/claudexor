@@ -40,6 +40,7 @@ import {
   projectRunFactsForDetail,
 } from "./run-facts-projection.js";
 import {
+  attachmentReadFact,
   CouncilProjection,
   AccessProfile,
   ControlReviewerPanelEntry,
@@ -285,6 +286,7 @@ export function detailFor(
     includeEarlierAssistantOutput,
     includeTimelineFacts,
     includeCreditAdmissions,
+    includeAttachmentReads,
   }: {
     retentionProblem?: string | null;
     includeFinalMessages?: boolean | undefined;
@@ -295,6 +297,9 @@ export function detailFor(
      * header, so each attempt also reports the credit admissions it actually
      * selected. Omitted readers keep the released strict shape. */
     includeCreditAdmissions?: boolean | undefined;
+    /** The reader sent the thread-attachments header: the count of files offered
+     * to Antigravity without observed read output. */
+    includeAttachmentReads?: boolean | undefined;
   } = {},
 ): ControlRunDetail {
   // Capture the resume fence before projection. Events arriving during queued
@@ -367,6 +372,7 @@ export function detailFor(
         }),
     // #307: the terminal's recorded outcome; a pointer only while its document has that size.
     ...(includeFinalMessages ? { finalMessages: readRunFinalMessages(rec, facts) } : {}),
+    ...(includeAttachmentReads ? attachmentReadFact(facts) : {}),
     timeline: timelineEvents(rec, facts.timeline, facts.integrity, {
       includeTimelineFacts: includeTimelineFacts === true,
     }),

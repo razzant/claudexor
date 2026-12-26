@@ -9,6 +9,8 @@ import type {
   ModelUsage,
 } from "@claudexor/schema";
 import { ModelMessage as ModelMessageSchema } from "@claudexor/schema";
+import { createContentProjection, record, replayHasInputAudio } from "./response-content.js";
+export { record } from "./response-content.js";
 import { ResponseFailureCapture } from "./failure-evidence.js";
 import {
   incompleteReason,
@@ -50,11 +52,6 @@ export class CodexModelError extends Error {
   }
 }
 
-export function record(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 export function text(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
@@ -96,38 +93,6 @@ export function emptyModelResult(route: ModelRoute): ModelCallResult {
 
 function invalid(message: string): never {
   throw new CodexModelError("invalid_request", message);
-}
-
-/** Blocks are translated structurally; caller text and JSON schemas are never rewritten. */
-function content(value: ModelMessage["content"], role: string): unknown[] {
-  if (value === null) return [];
-  if (typeof value === "string")
-    return [{ type: role === "assistant" ? "output_text" : "input_text", text: value }];
-  return value.map((block) => {
-    if (block.type === "text" || block.type === "input_text" || block.type === "output_text") {
-      if (typeof block.text !== "string") invalid("Text content requires a string.");
-      return { type: role === "assistant" ? "output_text" : "input_text", text: block.text };
-    }
-    if (block.type === "refusal") {
-      if (role !== "assistant" || typeof block.refusal !== "string")
-        invalid("A refusal must be an assistant content part with a string refusal.");
-      return { type: "refusal", refusal: block.refusal };
-    }
-    if (block.type === "image_url" || block.type === "input_image") {
-      if (role !== "user" && role !== "tool")
-        invalid("Images are supported in user messages and tool results.");
-      const image = record(block.image_url);
-      const url = typeof block.image_url === "string" ? block.image_url : image?.url;
-      const detail = image?.detail ?? block.detail;
-      if (typeof url !== "string" || !url)
-        invalid("Image content requires an image URL or data URL.");
-      if (detail !== undefined && !["auto", "low", "high", "original"].includes(String(detail))) {
-        invalid("Image detail is not supported.");
-      }
-      return { type: "input_image", image_url: url, ...(detail !== undefined ? { detail } : {}) };
-    }
-    invalid("This content block is not supported by the Codex model transport.");
-  });
 }
 
 function replay(message: ModelMessage, route: ModelRoute): unknown[] | null {
@@ -173,14 +138,17 @@ export function buildResponsesRequest(
   route: ModelRoute,
 ): Record<string, unknown> {
   validateCodexModelOptions(request.options);
+  const content = createContentProjection(CodexModelError);
   const input: unknown[] = [];
-  for (const message of request.messages) {
+  for (const [index, message] of request.messages.entries()) {
     if (message.tool_calls?.length && message.role !== "assistant")
       invalid("Only assistant messages can contain tool calls.");
     if (message.name !== undefined && message.role !== "tool")
       invalid("Named conversation messages are not supported by Codex Responses.");
     const native = replay(message, route);
     if (native) {
+      if (replayHasInputAudio(message, native))
+        invalid("Native replay cannot contain input audio.");
       input.push(...native);
       continue;
     }
@@ -189,13 +157,12 @@ export function buildResponsesRequest(
       input.push({
         type: "function_call_output",
         call_id: message.tool_call_id,
-        output:
-          typeof message.content === "string" ? message.content : content(message.content, "tool"),
+        output: typeof message.content === "string" ? message.content : content(message, index),
         ...(message.name !== undefined ? { name: message.name } : {}),
       });
       continue;
     }
-    const parts = content(message.content, message.role);
+    const parts = content(message, index);
     if (parts.length > 0) {
       // The Codex subscription backend rejects `system` roles in `input`.
       // Keep the caller's canonical role untouched and project only this

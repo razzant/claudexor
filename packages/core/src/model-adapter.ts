@@ -8,6 +8,7 @@ import type {
   ModelCallRequest,
   ModelCallResult,
   ModelFailureEvidence,
+  ModelInputClass,
   ModelRoute,
   QuotaSnapshot,
   ModelInventoryAbsence,
@@ -126,5 +127,9 @@ export interface ModelAdapter {
     >,
   ): Promise<ControlModelCatalogResponse>;
   invoke(request: ModelCallRequest, context: ModelAdapterContext): Promise<ModelCallResult>;
+  /** Inline content `invoke` verifies and forwards, enforced from this same
+   * declaration. Structural transport only; never inferred from a model's
+   * advertised modalities. Absent means none is declared. */
+  readonly inputClasses?: readonly ModelInputClass[];
   readonly image?: ModelImageFacet;
 }

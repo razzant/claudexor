@@ -89,6 +89,59 @@ async function fixture(count = 0, prompt = "hello") {
 }
 
 describe("bounded SQL thread history", () => {
+  it("loads recorded attachments only for emitted rows without reading attachment bytes", async () => {
+    const f = await fixture(1);
+    const attachment = (name: string, size_bytes: number) => ({
+      kind: "file" as const,
+      mime: "audio/wav",
+      name,
+      size_bytes,
+      resource_id: "synthetic-resource",
+      sha256: "a".repeat(64),
+      path: "/missing/immutable/bytes",
+    });
+    // Write the bounded turn body directly: the read must not resolve a resource or access its path.
+    const update = f.store.prepare(`UPDATE turn SET body=CAST(
+      json_set(CAST(body AS TEXT),'$.attachments',json(?)) AS BLOB) WHERE id=?`);
+    update.run(
+      JSON.stringify([attachment("one.wav", 0), attachment("/private/two.wav", 44)]),
+      f.ids[0]!,
+    );
+    const read = vi.spyOn(SqlThreadHistoryRead.prototype, "turn");
+    const fullBlobRead = vi.spyOn(f.graph.blobs, "read");
+    const legacy = f.read({ limit: 1 });
+    const input = ThreadHistoryInput.parse({
+      threadId: f.thread.id,
+      limit: 1,
+      cursor: legacy.replayCursor,
+    });
+    const current = f.reads.threadHistory(input, false, true);
+    expect(legacy.turns[0]).not.toHaveProperty("attachments");
+    expect(current.turns[0]!.attachments).toEqual([
+      { kind: "file", mime: "audio/wav", name: "one.wav", sizeBytes: 0 },
+      { kind: "file", mime: "audio/wav", name: "", sizeBytes: 44 },
+    ]);
+    expect(current.replayCursor).toBe(legacy.replayCursor);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(fullBlobRead).not.toHaveBeenCalled();
+    expect(Buffer.byteLength(JSON.stringify(current))).toBeLessThanOrEqual(
+      THREAD_HISTORY_PAGE_BYTES,
+    );
+    // The same projection keeps its prompt and latest turn even when the full
+    // attachment record is larger than the bounded display budget.
+    const largeName = "label".repeat(7_000);
+    const stored = [attachment(largeName, 44)];
+    update.run(JSON.stringify(stored), f.ids[0]!);
+    const plain = f.read({ limit: 1 });
+    const optedIn = f.reads.threadHistory(input, false, true);
+    expect(plain.header.latestTurnId).toBe(f.ids[0]);
+    expect(plain.turns[0]?.prompt).toBe("hello");
+    expect(optedIn.turns[0]?.prompt).toBe("hello");
+    expect(optedIn.turns[0]).not.toHaveProperty("attachments");
+    expect(fullBlobRead).not.toHaveBeenCalled();
+    expect(f.graph.threads.getTurn(f.ids[0]!)?.attachments).toEqual(stored);
+  });
+
   it.each([0, 1, 20, 21, 3000])(
     "selects indexed keys and decodes only emitted bodies (%s turns)",
     async (count) => {

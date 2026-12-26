@@ -273,7 +273,8 @@ public extension GatewayClient {
         var query = snapshot ? [URLQueryItem(name: "snapshot", value: "true")] : []
         if snapshot && resources { query.append(URLQueryItem(name: "view", value: "resources")) }
         if snapshot && resources && apiKeys { query.append(URLQueryItem(name: "includeApiKeys", value: "true")) }
-        let req = request("credential-profiles", method: "GET", queryItems: query)
+        var req = request("credential-profiles", method: "GET", queryItems: query)
+        if snapshot { req.setValue("1", forHTTPHeaderField: Self.attachmentInputLimitsHeader) }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1

@@ -43,6 +43,29 @@ export const CLAUDE_KNOWN_MODELS: readonly string[] = [
  */
 export const CLAUDE_KNOWN_MODELS_VERIFIED_AGAINST: string = "2.1.261";
 
+export const CLAUDE_PDF_INPUT = {
+  kind: "file",
+  mime_types: ["application/pdf"],
+  max_bytes: 20 * 1024 * 1024,
+  max_count: 10,
+  max_turn_bytes: 20 * 1024 * 1024,
+  transport: "base64_stream",
+} as const;
+
+const PDF_MINIMUM = [2, 1, 353] as const;
+export const CLAUDE_PDF_MINIMUM_VERSION = PDF_MINIMUM.join(".");
+
+/** Oldest verified native stream-json document carrier. */
+export function claudeDocumentVersionSupported(version: string | null): boolean {
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:\s|$)/.exec(version ?? "");
+  if (!parts) return false;
+  for (const [index, minimum] of PDF_MINIMUM.entries()) {
+    const actual = Number(parts[index + 1]);
+    if (actual !== minimum) return actual > minimum;
+  }
+  return true;
+}
+
 export const CLAUDE_CAPABILITY_PROFILE: HarnessCapabilityProfile =
   HarnessCapabilityProfileSchema.parse({
     auth: {
@@ -92,5 +115,6 @@ export const CLAUDE_CAPABILITY_PROFILE: HarnessCapabilityProfile =
         max_count: 10,
         transport: "text_inline",
       },
+      CLAUDE_PDF_INPUT,
     ],
   });

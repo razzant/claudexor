@@ -2,6 +2,45 @@ import { describe, expect, it } from "vitest";
 import { ControlRunSummary, ControlTurnRunCard, makeOutcomeFacts } from "@claudexor/schema";
 import { projectSession, projectThread, projectTurn, turnRunCard } from "./thread-projection.js";
 
+describe("recorded turn attachments", () => {
+  const turn = { id: "turn", thread_id: "thread", created_at: "2026-12-20T12:00:00Z" };
+  const file = { kind: "file", mime: "audio/wav", name: "声.wav", size_bytes: 0 };
+  const read = (attachments: unknown) => projectTurn({ ...turn, attachments }, new Map(), true);
+
+  it("separates a genuine empty list and a zero-byte file from unavailable facts", () => {
+    expect(read(undefined)).not.toHaveProperty("attachments");
+    expect(read([{ ...file, size_bytes: undefined }])).not.toHaveProperty("attachments");
+    expect(read([file, { ...file, mime: "audio/wav\n" }])).not.toHaveProperty("attachments");
+    expect(read([]).attachments).toEqual([]);
+    expect(read([file]).attachments).toEqual([
+      { kind: "file", mime: "audio/wav", name: "声.wav", sizeBytes: 0 },
+    ]);
+    expect(projectTurn({ ...turn, attachments: [file] }, new Map())).not.toHaveProperty(
+      "attachments",
+    );
+  });
+
+  it("preserves order and provides no paths, content or unsafe display names", () => {
+    const names = ["/local/a.wav", "..", "C:\\private\\a.wav", "a\u202e.exe", "a\u001b.wav"];
+    const attachments = names.map((name, n) => ({
+      ...file,
+      name,
+      size_bytes: n,
+      path: "/store/blob",
+      resource_id: "internal",
+      sha256: "digest",
+      bytes: "original",
+    }));
+    expect(read(attachments).attachments).toEqual(
+      names.map((_, sizeBytes) => ({ kind: "file", mime: "audio/wav", name: "", sizeBytes })),
+    );
+  });
+
+  it("omits the whole list when its metadata exceeds the existing metadata budget", () => {
+    expect(read(Array.from({ length: 600 }, () => file))).not.toHaveProperty("attachments");
+  });
+});
+
 describe("Delegate thread-card projection", () => {
   it("defaults legacy cards to no outcome and no children", () => {
     const card = ControlTurnRunCard.parse({ state: "succeeded" });

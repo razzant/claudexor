@@ -143,9 +143,12 @@ export class NativeTry {
       ev.type === "error" &&
       ev.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE
     ) {
-      // An adapter may learn the real id only from a late frame, after agent work.
+      // An adapter may learn the real id only from a late frame, after agent work. Work in frames
+      // it withheld can show here only as this event's own `delivery_unknown` refusal.
       this.identity =
-        this.sawEffects || markers.sawAgentProgress
+        this.sawEffects ||
+        markers.sawAgentProgress ||
+        ev.request_refusal?.kind === "delivery_unknown"
           ? "mismatch_after_possible_effects"
           : "mismatch_before_effects";
       return {

@@ -506,7 +506,13 @@ describe("AcpServer official SDK projection", () => {
         sessionId: "thread-h",
         cwd,
         turns: [
-          { prompt: "create counter lab", output: { kind: "answer", text: "created 7 files" } },
+          {
+            prompt: "  create counter lab\n\n",
+            attachments: [
+              { kind: "file", mime: "application/pdf", name: "counter.pdf", sizeBytes: 18 },
+            ],
+            output: { kind: "answer", text: "created 7 files" },
+          },
           { prompt: "what is the project name?", output: { kind: "answer", text: "Counter Lab" } },
         ],
       };
@@ -524,7 +530,8 @@ describe("AcpServer official SDK projection", () => {
         (u.update as { content?: { text?: string } }).content?.text,
       ]);
       expect(replay).toEqual([
-        ["user_message_chunk", "create counter lab"],
+        ["user_message_chunk", "  create counter lab\n\n"],
+        ["user_message_chunk", '\n\nAttached to this turn: "counter.pdf" (application/pdf, 18 B)'],
         ["agent_message_chunk", "created 7 files"],
         ["user_message_chunk", "what is the project name?"],
         ["agent_message_chunk", "Counter Lab"],
@@ -1596,37 +1603,173 @@ describe("AcpServer official SDK projection", () => {
     );
   });
 
-  it("routes Plan images and embedded resources through attachment descriptors, never inline paths", async () => {
+  it("advertises ACP media and preserves block references and attachment order on one turn", async () => {
     const cwd = project();
-    let promptCall: any;
+    const calls: Record<string, unknown>[] = [];
+    // The bytes stay opaque at this surface. Format checks belong to the lane.
+    const wav = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==";
     await withClient(
       async (params) => {
         if (params.mode === "__acp_session_new") return { sessionId: "thread-files", cwd };
-        promptCall = params;
+        calls.push(params);
         return { runId: "run-files", status: "succeeded", summary: "ok" };
       },
       async (agent) => {
+        const initialized = await agent.request(acp.methods.agent.initialize, {
+          protocolVersion: ACP_PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+        expect(initialized.agentCapabilities?.promptCapabilities).toEqual({
+          image: true,
+          audio: true,
+          embeddedContext: true,
+        });
         const session = await agent.request(acp.methods.agent.session.new, { cwd, mcpServers: [] });
+        expect(
+          await agent.request(acp.methods.agent.session.prompt, {
+            sessionId: session.sessionId,
+            prompt: [
+              { type: "text", text: "First image" },
+              { type: "image", mimeType: "image/png", data: "aGVsbG8=" },
+              { type: "text", text: "Then sound" },
+              { type: "audio", mimeType: "audio/wav", data: wav },
+              {
+                type: "resource",
+                resource: { uri: "memory://note", mimeType: "text/plain", text: "α\n```\n " },
+              },
+              {
+                type: "resource",
+                resource: {
+                  uri: "file:///editor/report.pdf",
+                  mimeType: "application/pdf",
+                  blob: "JVBERg==",
+                },
+              },
+              { type: "resource_link", uri: "file:///editor/reference", name: "reference" },
+              {
+                type: "resource",
+                resource: { uri: "memory://image", mimeType: "image/png", blob: "AAEC" },
+              },
+              {
+                type: "resource",
+                resource: {
+                  uri: "file:///editor/clip.mp4",
+                  mimeType: "video/mp4",
+                  blob: "AAAAHGZ0eXA=",
+                },
+              },
+            ],
+            _meta: { claudexor: { mode: "plan" } },
+          }),
+        ).toMatchObject({ stopReason: "end_turn" });
         await agent.request(acp.methods.agent.session.prompt, {
           sessionId: session.sessionId,
-          prompt: [
-            { type: "text", text: "inspect" },
-            { type: "image", mimeType: "image/png", data: "aGVsbG8=" },
-            {
-              type: "resource",
-              resource: { uri: "memory://note", mimeType: "text/plain", text: "context" },
-            },
-          ],
-          _meta: { claudexor: { mode: "plan" } },
+          prompt: [{ type: "text", text: "Do they agree?" }],
         });
       },
+      { initialize: false },
     );
-    expect(promptCall.attachments).toEqual([
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.attachments).toEqual([
       { kind: "image", mime: "image/png", name: "acp-image-2", data: "aGVsbG8=" },
-      { kind: "file", mime: "text/plain", name: "acp-resource-3", data: "Y29udGV4dA==" },
+      { kind: "file", mime: "audio/wav", name: "acp-audio-4", data: wav },
+      {
+        kind: "file",
+        mime: "text/plain",
+        name: "acp-resource-5",
+        data: Buffer.from("α\n```\n ", "utf8").toString("base64"),
+      },
+      { kind: "file", mime: "application/pdf", name: "acp-resource-6", data: "JVBERg==" },
+      { kind: "image", mime: "image/png", name: "acp-resource-8", data: "AAEC" },
+      { kind: "file", mime: "video/mp4", name: "acp-resource-9", data: "AAAAHGZ0eXA=" },
     ]);
-    expect(promptCall.runMode).toBe("plan");
-    expect(JSON.stringify(promptCall.attachments)).not.toContain("/tmp/");
+    expect(calls[0]).toMatchObject({
+      sessionId: "thread-files",
+      runMode: "plan",
+      prompt: [
+        "First image",
+        "Attachment: acp-image-2 (image/png)",
+        "Then sound",
+        "Attachment: acp-audio-4 (audio/wav)",
+        "Attachment: acp-resource-5 (text/plain)\nContext from memory://note:\n````\nα\n```\n \n````",
+        "Attachment: acp-resource-6 (application/pdf)",
+        "Referenced resource: file:///editor/reference (reference)",
+        "Attachment: acp-resource-8 (image/png)",
+        "Attachment: acp-resource-9 (video/mp4)",
+      ].join("\n\n"),
+    });
+    expect(calls[1]).toMatchObject({
+      sessionId: "thread-files",
+      prompt: "Do they agree?",
+      attachments: [],
+    });
+  });
+
+  it("rejects malformed media as invalid ACP params before an earlier valid block can upload", async () => {
+    const cwd = project();
+    const runner = vi.fn<RunnerFn>().mockResolvedValue({ sessionId: "thread-invalid-media", cwd });
+    await withClient(runner, async (agent) => {
+      const session = await agent.request(acp.methods.agent.session.new, { cwd, mcpServers: [] });
+      for (const data of ["a", "UklG?RiY=", "UklG\nRiY=", "Zh==", "Zg===", ""]) {
+        await expect(
+          agent.request(acp.methods.agent.session.prompt, {
+            sessionId: session.sessionId,
+            prompt: [
+              { type: "image", mimeType: "image/png", data: "aGVsbG8=" },
+              { type: "audio", mimeType: "audio/wav", data },
+            ],
+          }),
+        ).rejects.toMatchObject({ code: -32602, data: { blockIndex: 1, blockType: "audio" } });
+      }
+    });
+    expect(runner).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the daemon's attachment admission refusal and leaves the next prompt usable", async () => {
+    const cwd = project();
+    const calls: Record<string, unknown>[] = [];
+    const failure = {
+      code: "attachment_pool_unsupported",
+      retryable: false,
+      requiredActions: ["Choose a harness that supports audio/wav."],
+      fieldErrors: { attachments: ["The selected harness does not accept audio/wav."] },
+    };
+    await withClient(
+      async (params) => {
+        if (params.mode === "__acp_session_new") return { sessionId: "thread-audio-refused", cwd };
+        calls.push(params);
+        if (calls.length === 1) {
+          // controlProblemError carries these daemon fields on the bridge Error.
+          throw Object.assign(new Error("Audio unsupported on the selected route."), failure);
+        }
+        return { runId: "run-text-only", status: "succeeded", summary: "ok" };
+      },
+      async (agent) => {
+        const { sessionId } = await agent.request(acp.methods.agent.session.new, {
+          cwd,
+          mcpServers: [],
+        });
+        await expect(
+          agent.request(acp.methods.agent.session.prompt, {
+            sessionId,
+            prompt: [{ type: "audio", mimeType: "audio/wav", data: "AAEC" }],
+          }),
+        ).rejects.toMatchObject({
+          code: -32000,
+          message: "Audio unsupported on the selected route.",
+          data: { claudexor: failure },
+        });
+        expect(
+          await agent.request(acp.methods.agent.session.prompt, {
+            sessionId,
+            prompt: [{ type: "text", text: "Text instead" }],
+          }),
+        ).toMatchObject({ stopReason: "end_turn" });
+      },
+    );
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ prompt: "Attachment: acp-audio-1 (audio/wav)" });
+    expect(calls[1]).toMatchObject({ prompt: "Text instead", attachments: [] });
   });
 
   it("propagates session/cancel to the active daemon prompt", async () => {

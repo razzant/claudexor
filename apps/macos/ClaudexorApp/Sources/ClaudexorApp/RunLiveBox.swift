@@ -36,6 +36,7 @@ final class RunLiveBox: Identifiable {
     var activityDropped = 0
     /// Live chat transcript (thinking/tools/messages; self-capped at 200 blocks).
     var transcript = TranscriptReducer()
+    var agyUnconfirmedAttachmentReadCount: Int?
     /// Live spend rebuilt from budget.observation increments (or seeded by the
     /// latest snapshot). `spendKnown=false` until any spend evidence arrives.
     var spendUsd: Double = 0
@@ -82,6 +83,12 @@ final class RunLiveBox: Identifiable {
             activityDropped += drop
         }
     }
+
+    func observeAttachmentRead(_ event: BusEnvelope) {
+        if let count = AttachmentReadWarning.count(in: event), count > (agyUnconfirmedAttachmentReadCount ?? 0) {
+            agyUnconfirmedAttachmentReadCount = count
+        }
+    }
 }
 
 // MARK: - AppModel: box lifecycle + live-first read overlays
@@ -90,6 +97,12 @@ extension AppModel {
     /// The live box for a streaming run; nil once the run folded to terminal.
     func liveBox(_ runId: String) -> RunLiveBox? {
         liveBoxes[runId]
+    }
+
+    func attachmentReadWarningCount(_ runId: String, at location: ExecutionLocationID) -> Int? {
+        AttachmentReadWarning.merge(
+            task(runId, at: location)?.agyUnconfirmedAttachmentReadCount,
+            location == .local ? liveBoxes[runId]?.agyUnconfirmedAttachmentReadCount : nil)
     }
 
     /// Get-or-create the box (stream attach / first live event). A NEW box is
@@ -203,6 +216,8 @@ extension AppModel {
             // (authoritative, truncation-marked). Only an EMPTY snapshot falls
             // back to the SSE-accumulated feed.
             if t.activity.isEmpty, !box.activity.isEmpty { t.activity = box.activity }
+            t.agyUnconfirmedAttachmentReadCount = AttachmentReadWarning.merge(
+                t.agyUnconfirmedAttachmentReadCount, box.agyUnconfirmedAttachmentReadCount)
             // The box mirrored the terminal snapshot's budget (`adopt`) and then
             // took every later disclosure, so a disclosed box is the latest word
             // on cash, an unknown total included. A box that never heard cash

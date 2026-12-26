@@ -1,9 +1,13 @@
 import { usageError } from "./cli-error.js";
 import { BOOLEAN_FLAGS } from "./command-registry.js";
 
+const ATTACHMENT_FLAGS = ["attach", "image", "attach-resource"] as const;
+type AttachmentFlag = (typeof ATTACHMENT_FLAGS)[number];
+
 export interface ParsedArgs {
   _: string[];
   flags: Record<string, string | boolean | Array<string | boolean>>;
+  attachmentFlagOrder?: readonly AttachmentFlag[];
 }
 
 // Flags that never take a value (`--flag token` must leave `token` a
@@ -17,7 +21,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
   const flags: Record<string, string | boolean | Array<string | boolean>> = Object.create(
     null,
   ) as Record<string, string | boolean | Array<string | boolean>>;
+  let attachmentFlagOrder: AttachmentFlag[] | undefined;
   const setFlag = (key: string, value: string | boolean): void => {
+    const attachment = ATTACHMENT_FLAGS.find((flag) => flag === key);
+    if (attachment) (attachmentFlagOrder ??= []).push(attachment);
     const existing = flags[key];
     if (Array.isArray(existing)) {
       existing.push(value);
@@ -47,7 +54,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       _.push(a);
     }
   }
-  return { _, flags };
+  return attachmentFlagOrder ? { _, flags, attachmentFlagOrder } : { _, flags };
 }
 
 export function flagValues(args: ParsedArgs, key: string): Array<string | boolean> {
@@ -63,14 +70,42 @@ export function flagStr(args: ParsedArgs, key: string): string | undefined {
 }
 
 export function flagStringList(args: ParsedArgs, key: string): string[] {
+  return stringListEntries(key, flagValues(args, key));
+}
+
+function stringListEntries(key: string, values: Array<string | boolean | undefined>): string[] {
   const out: string[] = [];
-  for (const value of flagValues(args, key)) {
+  for (const value of values) {
     if (typeof value !== "string") continue;
     for (const part of value.split(",")) {
       const token = part.trim();
       if (!token) throw new Error(`invalid --${key} value (empty comma-separated entry)`);
       out.push(token);
     }
+  }
+  return out;
+}
+
+/** Same comma/value grammar as flagStringList, unless the caller recognizes a whole value. */
+export function orderedAttachmentFlags(
+  args: ParsedArgs,
+  preferWhole: (key: AttachmentFlag, value: string) => boolean,
+) {
+  const lists = new Map(ATTACHMENT_FLAGS.map((key) => [key, flagValues(args, key).values()]));
+  const order =
+    args.attachmentFlagOrder ??
+    ATTACHMENT_FLAGS.flatMap((key) => flagValues(args, key).map(() => key));
+  const out: Array<{ key: AttachmentFlag; value: string }> = [];
+  for (const key of order) {
+    const raw = lists.get(key)?.next().value;
+    if (typeof raw === "string" && raw.includes(",")) {
+      const trimmed = raw.trim();
+      if (preferWhole(key, trimmed)) {
+        out.push({ key, value: trimmed });
+        continue;
+      }
+    }
+    for (const value of stringListEntries(key, [raw])) out.push({ key, value });
   }
   return out;
 }

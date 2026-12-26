@@ -1,6 +1,10 @@
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
-import { COMMAND_OUTCOME_REFINED } from "@claudexor/schema";
+import {
+  attachmentReadWarning,
+  COMMAND_OUTCOME_REFINED,
+  unconfirmedAttachmentReads,
+} from "@claudexor/schema";
 import { controlApiFetch, type ControlApiAddress } from "./live.js";
 
 /**
@@ -28,11 +32,13 @@ function storedRow(data: string): unknown {
   }
 }
 
-/** Replay the engine's timer notices and the run's tool activity to ACP, from the
- * run's own event stream, without inventing ACP-local timer or tool state. */
+/** Replay the engine's timer notices, the run's tool activity and its warning about unread
+ * attachments to ACP, from the run's own event stream, without inventing ACP-local timer or tool state. */
 export class AcpTimeLimitFeed {
   private readonly abort = new AbortController();
   private task: Promise<void> | undefined;
+  /** The highest count of unread attachments the client was warned about. */
+  private unread = 0;
 
   constructor(
     private readonly addr: ControlApiAddress,
@@ -46,7 +52,9 @@ export class AcpTimeLimitFeed {
     });
   }
 
-  async close(drain: boolean): Promise<void> {
+  /** `unread` is the finished run's own count of offered files without observed read output: it
+   * reaches the client here when the stream broke or its end came too late to carry it. */
+  async close(drain: boolean, unread = 0): Promise<void> {
     if (!this.task) return;
     if (drain) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -64,16 +72,26 @@ export class AcpTimeLimitFeed {
     }
     this.abort.abort();
     await this.task;
+    this.warnUnread(unread);
+  }
+
+  /** Each attempt of a run may report the same files, so only a higher count is news. */
+  private warnUnread(count: number): void {
+    const warning = count > this.unread && attachmentReadWarning(count);
+    if (!warning) return;
+    this.unread = count;
+    this.notice(warning);
   }
 
   private warn(): void {
-    this.emit({
-      type: "surface.warning",
-      payload: {
-        message:
-          "Live tool and time-limit updates unavailable; inspect the run's events with claudexor follow.",
-      },
-    });
+    this.notice(
+      "Live tool and time-limit updates unavailable; inspect the run's events with claudexor follow.",
+    );
+  }
+
+  /** The blank line keeps a notice apart from what follows it in the same client message. */
+  private notice(text: string): void {
+    this.emit({ type: "surface.warning", payload: { message: `${text}\n\n` } });
   }
 
   private async consume(runId: string): Promise<void> {
@@ -106,6 +124,9 @@ export class AcpTimeLimitFeed {
               this.emit(event);
           } else if (type === "harness.event" && data) {
             const row = storedRow(data);
+            this.warnUnread(
+              unconfirmedAttachmentReads((row as { payload?: unknown } | null)?.payload),
+            );
             if (acpToolActivity(row)) this.emit(row);
           }
           type = "";

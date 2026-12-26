@@ -304,15 +304,17 @@ describe("Vary names only the headers that change each read", () => {
     return headers["Vary"];
   };
 
-  it("run reads vary on the route receipt; thread detail, which has no route, does not", () => {
+  it("varies run reads by route facts and thread detail by its own opt-ins", () => {
     const runReads =
       "x-claudexor-capabilities, x-claudexor-route-receipt, x-claudexor-failure-codes";
     expect(vary("GET", "/runs")).toBe(runReads);
-    // Only the run detail carries attempt evidence, so only it varies on the
-    // account-credits read header.
-    expect(vary("GET", "/runs/run-1")).toBe(`${runReads}, x-claudexor-account-credits`);
+    // Only the run detail carries attempt evidence and the unread-attachment count, so
+    // it also varies on the account-credits and thread-attachments read headers.
+    expect(vary("GET", "/runs/run-1")).toBe(
+      `${runReads}, x-claudexor-account-credits, x-claudexor-thread-attachments`,
+    );
     expect(vary("GET", "/threads/thread-1")).toBe(
-      "x-claudexor-capabilities, x-claudexor-continuity-degraded",
+      "x-claudexor-capabilities, x-claudexor-continuity-degraded, x-claudexor-thread-attachments",
     );
     expect(vary("POST", "/runs")).toBeUndefined();
   });

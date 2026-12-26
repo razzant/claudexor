@@ -8,6 +8,7 @@ import type {
 import {
   captureTerminationOf,
   composeSpawnEnv,
+  inputRequirementsShortfall,
   modelFailureErrors,
   observeHarnessProgram,
   onProgramObservationChange,
@@ -25,6 +26,10 @@ import type {
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import {
+  CLAUDE_PDF_MINIMUM_VERSION,
+  claudeDocumentVersionSupported,
+} from "./capability-profile.js";
+import {
   claudeAdvertisedEffortsForRun,
   claudeRunEffortResolution,
   detectClaudeVersion,
@@ -40,12 +45,14 @@ import {
 } from "./model-catalog-read.js";
 import { checkModelLogin, modelStepEnv, refuseUnadmitted } from "./model-login.js";
 import {
+  CLAUDE_MODEL_INPUT_CLASSES,
   CLAUDE_TOOL_REPLY_SCHEMA,
-  ClaudeModelError,
   renderClaudeModelPrompt,
   usesToolReply,
+  validateClaudeModelOptions,
   validateClaudeToolChoice,
 } from "./model-prompt.js";
+import { ClaudeModelError, unsupported } from "./model-refusal.js";
 import { captureClaudeModelObservation } from "./model-probe.js";
 import { problem } from "./model-failure.js";
 import { ObservedModelLimits } from "./model-limits.js";
@@ -72,7 +79,7 @@ interface ClaudeModelAdapterDeps {
   probeAuthStatus?: typeof probeAuthStatus;
   /** The account's picker, captured by the one catalog read that owns it. */
   probeModels?: typeof captureClaudeModelObservation;
-  /** The installed program a catalog read is keyed by and attributed to (passive). */
+  /** Installed program identity for catalog attribution and PDF version admission. */
   observeProgram?: typeof observeHarnessProgram;
   /** The installed binary's `--effort` ladder and version (INV-105). */
   probeEffortLevels?: typeof probeClaudeEffortLevels;
@@ -100,23 +107,6 @@ function terminationDisclosure(termination: CaptureTermination | undefined) {
 function neverStarted(error: unknown): boolean {
   const syscall = (error as { syscall?: unknown } | null)?.syscall;
   return typeof syscall === "string" && syscall.startsWith("spawn");
-}
-
-/** Refuse unsupported explicit options before auth, catalog or spawn. */
-function validateOptions(options: ModelCallOptions): void {
-  for (const option of [
-    "maxOutputTokens",
-    "temperature",
-    "serviceTier",
-    "processingPreference",
-  ] as const) {
-    if (options[option] !== undefined)
-      throw new ClaudeModelError(
-        "unsupported_parameter",
-        `The Claude Code model transport does not support ${option}.`,
-        { parameter: option },
-      );
-  }
 }
 
 /**
@@ -244,6 +234,7 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
 
   return {
     id: "claude",
+    inputClasses: CLAUDE_MODEL_INPUT_CLASSES,
     // The picker proves presence, never absence (model-probe.ts, INV-104).
     inventoryAbsence: "advisory",
     // model-verdict.ts: an unproven answering model stays unknown.
@@ -359,7 +350,11 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
             "auth_changed",
             "The model catalog does not belong to the selected Claude account.",
           );
-        validateOptions(request.options);
+        // The CLI picker proves no provider modalities or verified account fingerprint.
+        const shortfall = inputRequirementsShortfall(request.inputRequirements, request.model);
+        if (shortfall)
+          throw new ClaudeModelError(shortfall.code, shortfall.message, shortfall.context);
+        validateClaudeModelOptions(request.options);
         validateClaudeToolChoice(request);
         // `--model` carries the id as given; Node refuses an argument with a NUL
         // only at spawn, after the dispatch mark.
@@ -451,6 +446,19 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
         const proof = new AbortController();
         proofs.add(proof);
         try {
+          if (rendered.requiresPdf) {
+            const installed = await observeProgram(CLAUDE_PROGRAM, env, bin, { cwd });
+            proof.signal.throwIfAborted();
+            context.signal.throwIfAborted();
+            if (launchChanged())
+              throw programChanged("during the PDF version check; nothing was sent");
+            const version = installed.program?.version ?? null;
+            if (!claudeDocumentVersionSupported(version))
+              unsupported(
+                `Native PDF requires a verified Claude Code ${CLAUDE_PDF_MINIMUM_VERSION} or newer.`,
+                { reason: "pdf_cli_version", installedVersion: version },
+              );
+          }
           await checkModelLogin(
             context.profile,
             AbortSignal.any([context.signal, proof.signal]),

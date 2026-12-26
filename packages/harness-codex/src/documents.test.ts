@@ -272,7 +272,9 @@ describe("Codex finite document admission", () => {
   it("declares exactly the five document MIME types with engine byte/count limits", async () => {
     const manifest = await createCodexAdapter(probes).discover();
     expect(manifest.capability_profile.attachment_inputs).toEqual(declarations);
-    expect(declarations.filter((input) => input.kind === "file")).toEqual([
+    expect(
+      declarations.filter((input) => input.kind === "file" && input.transport === "file_path"),
+    ).toEqual([
       {
         kind: "file",
         mime_types: mimes,

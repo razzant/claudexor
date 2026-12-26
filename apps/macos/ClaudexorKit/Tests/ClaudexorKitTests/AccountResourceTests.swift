@@ -176,6 +176,7 @@ struct AccountResourceTests {
         let atomic = try #require(requests.first { $0.url?.path == "/v2/credential-profiles" })
         #expect(atomic.httpMethod == "GET")
         #expect(atomic.url?.query == "snapshot=true&view=resources")
+        #expect(atomic.value(forHTTPHeaderField: "X-Claudexor-Attachment-Input-Limits") == "1")
         let posts = requests.filter { $0.url?.path == "/v2/account-resets" }
         #expect(posts.count == 2)
         for request in posts {

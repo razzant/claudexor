@@ -141,7 +141,7 @@ export function agyInputDelivery(args: {
     };
   }
   try {
-    publish(directory, files);
+    publishInputFiles(directory, files);
   } catch (error) {
     const detail = redactSecrets(error instanceof Error ? error.message : String(error));
     return {
@@ -195,11 +195,14 @@ export function splitParts(bytes: Buffer, max: number): Buffer[] {
   return parts;
 }
 
-/** Write the parts once, atomically: a same-directory temp dir renamed into
- * place. The name is the digest of the sections, so a retry, another
+/** Write the parts once, atomically: a same-directory private temp dir renamed
+ * into place. The name is the digest of the contents, so a retry, another
  * candidate or a concurrent writer of the same input reuses the published
  * copy after checking its bytes; a differing copy is refused, never reused. */
-function publish(directory: string, files: { name: string; bytes: Buffer }[]): void {
+export function publishInputFiles(
+  directory: string,
+  files: { name: string; bytes: Buffer }[],
+): void {
   if (matches(directory, files)) return;
   const parent = join(directory, "..");
   mkdirSync(parent, { recursive: true });
@@ -218,9 +221,14 @@ function publish(directory: string, files: { name: string; bytes: Buffer }[]): v
 }
 
 function matches(directory: string, files: { name: string; bytes: Buffer }[]): boolean {
-  try {
-    return files.every((file) => readFileSync(join(directory, file.name)).equals(file.bytes));
-  } catch {
-    return false;
-  }
+  return files.every((file) => {
+    let existing: Buffer;
+    try {
+      existing = readFileSync(join(directory, file.name));
+    } catch {
+      return false;
+    }
+    // A lazy verification failure is about the source, not the cached file.
+    return existing.equals(file.bytes);
+  });
 }

@@ -7,3 +7,9 @@ import type { VendorCliVersionStamp } from "@claudexor/util";
  * Bump only while recording those fixtures against the same vendor build.
  */
 export const CLAUDE_VENDOR_CLI_VERSION: VendorCliVersionStamp = "2.1.281";
+
+/** The running program reports its own version on stream-json init. */
+export function claudeStartupVersion(raw: unknown) {
+  const frame = raw as { type?: string; subtype?: string; claude_code_version?: unknown };
+  return frame?.type === "system" && frame.subtype === "init" ? frame.claude_code_version : null;
+}

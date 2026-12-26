@@ -1,13 +1,19 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { InteractionChannel, spawnProcess } from "@claudexor/core";
 import { AnswerAssembly, acceptedTryOutput } from "@claudexor/core";
 import {
   HarnessRunSpec,
+  type Attachment,
   type HarnessEvent,
   type InteractionAnswerSet,
   type InteractionRequest,
 } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
 import { runCodexAppServer } from "./app-server-run.js";
+import { ogg } from "./test-support/audio.js";
 
 type Frame = Record<string, unknown>;
 type Turn = {
@@ -98,9 +104,20 @@ function peer(turns: Turn[], authorizationError?: { code: number; message: strin
         const frame = JSON.parse(line) as Frame;
         writes.push(frame);
         const method = frame["method"];
-        if (method === "initialize") push({ id: frame["id"], result: {} });
+        if (method === "initialize")
+          push({ id: frame["id"], result: { userAgent: "codex_app_server/0.179.0" } });
         if (method === "thread/start")
-          push({ id: frame["id"], result: { thread: { id: "root" } } });
+          push({ id: frame["id"], result: { thread: { id: "root" }, model: "fixture-model" } });
+        if (method === "model/list")
+          push({
+            id: frame["id"],
+            result: {
+              data: [
+                { id: "fixture-model", model: "fixture-model", inputModalities: ["text", "audio"] },
+              ],
+              nextCursor: null,
+            },
+          });
         if (method === "turn/start") playTurn(frame["id"]);
         if (method === "thread/approveGuardianDeniedAction")
           push(
@@ -157,6 +174,7 @@ function start(
     channel?: boolean;
     outputSchema?: boolean;
     abort?: AbortController;
+    attachments?: Attachment[];
     reply?: (request: InteractionRequest) => InteractionAnswerSet | null | "wait";
   } = {},
 ) {
@@ -178,6 +196,7 @@ function start(
     prompt: "Make a safe change",
     cwd: process.cwd(),
     access: "workspace_write",
+    attachments: options.attachments,
     ...(options.outputSchema ? { output_schema: { type: "object" } } : {}),
   });
   if (options.channel !== false) spec.extra["interactionChannel"] = channel;
@@ -410,4 +429,58 @@ describe("completed Codex output survives native-denial handback", () => {
     expect(finals(events).map((event) => event.text)).toEqual(["Done except the denied check"]);
     expect(events.at(-1)?.aborted).toBe(true);
   });
+
+  it.each(["Stop", "authorization failure"])(
+    "keeps the already answered audio turn separate from %s",
+    async (cause) => {
+      const dir = mkdtempSync(join(tmpdir(), "codex-audio-handback-"));
+      try {
+        const bytes = ogg(87);
+        const path = join(dir, "fixture");
+        writeFileSync(path, bytes);
+        const attachments: Attachment[] = [
+          {
+            path,
+            resource_id: "synthetic-ogg",
+            kind: "file",
+            name: "sample.ogg",
+            mime: "audio/ogg",
+            sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+            size_bytes: bytes.length,
+          },
+        ];
+        const abort = new AbortController();
+        const scripted = peer(
+          [{ text: "Already analyzed the recording", denial: {} }],
+          cause === "authorization failure"
+            ? { code: -32603, message: "Fixture authorization failed" }
+            : undefined,
+        );
+        const run = start(scripted, {
+          abort,
+          attachments,
+          reply: (request) => (cause === "Stop" ? "wait" : choose(request, "Authorize one retry")),
+        });
+        await run.firstAsk;
+        if (cause === "Stop") abort.abort();
+        const events = await run.done;
+        expect(scripted.turnStarts()).toBe(1);
+        const first = scripted.writes.find((frame) => frame["method"] === "turn/start") as {
+          params: { input: Frame[] };
+        };
+        expect(first.params.input.map((part) => part["type"])).toEqual(["text", "audio"]);
+        expect(keptOutput(events)).toBe("Already analyzed the recording");
+        expect(events.some((event) => event.request_refusal?.kind === "delivery_unknown")).toBe(
+          false,
+        );
+        if (cause === "Stop") expect(events.at(-1)?.aborted).toBe(true);
+        else
+          expect(
+            events.some((event) => event.error?.includes("Fixture authorization failed")),
+          ).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -9,6 +9,7 @@ export * from "./model-contexts.js";
 export * from "./processing.js";
 export * from "./model.js";
 export * from "./model-adapter.js";
+export * from "./model-input-requirements.js";
 export * from "./proc.js";
 export * from "./runloop.js";
 export * from "./inactivity.js";

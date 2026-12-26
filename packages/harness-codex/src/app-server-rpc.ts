@@ -7,6 +7,7 @@ interface PendingRequest {
   method: string;
   taint: boolean;
   sent?: () => void;
+  onErrorReply?: (error: Error) => void;
 }
 
 /** One app-server stream's client request ids and correlated delivery evidence. */
@@ -30,11 +31,12 @@ export class CodexRpcRequests {
     params: JsonObject,
     taint: boolean,
     sent?: () => void,
+    onErrorReply?: (error: Error) => void,
   ): Promise<JsonObject> {
     const id = this.nextId++;
     const frame = `${JSON.stringify({ id, method, params })}\n`;
     return new Promise<JsonObject>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method, taint, sent });
+      this.pending.set(id, { resolve, reject, method, taint, sent, onErrorReply });
       if (sent && io.send) {
         void io.send(frame).then((receipt) => {
           if (receipt.outcome === "written") sent();
@@ -55,7 +57,11 @@ export class CodexRpcRequests {
       this.optionalThreadReadError = reply.error;
     if (reply.kind !== "malformed") request.sent?.();
     if (reply.kind === "result") request.resolve(reply.result);
-    else request.reject(reply.error);
+    else {
+      // Bulk shutdown can reject with a typed RPC error from a different request.
+      if (reply.kind === "rpc_error") request.onErrorReply?.(reply.error);
+      request.reject(reply.error);
+    }
     return reply.kind === "rpc_error" && request.taint;
   }
 

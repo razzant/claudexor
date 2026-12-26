@@ -6,11 +6,13 @@ import { preparationStopSummary } from "@claudexor/workspace";
 import type { RunOutcomeFacts } from "@claudexor/schema";
 import {
   RunOutcomeFacts as RunOutcomeFactsSchema,
+  attachmentReadWarning,
   continuityLabel,
   laneSwitchedFromPayload,
   outcomeExitCode,
   processExitCode,
   runOutcomeLabel,
+  unconfirmedAttachmentReads,
   WorkspacePreparedPayload,
   workspacePreparationSummary,
 } from "@claudexor/schema";
@@ -75,6 +77,8 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
       const sub = String(p["type"] ?? "");
       const detail = p["payload"] as Record<string, unknown> | undefined;
       if (sub === "message" && detail?.["buffered"] === true) return null;
+      const unread = attachmentReadWarning(unconfirmedAttachmentReads(p));
+      if (unread) return `[${who}] ${unread}`;
       if (
         sub === "status" &&
         p["source"] === "claudexor" &&
@@ -277,13 +281,17 @@ import {
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
-  CONTROL_FAILURE_CODES_VERSION,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_PROTOCOL_MAJOR,
   CONTROL_QUOTA_SOURCES_HEADER,
   CONTROL_ROUTE_RECEIPT_HEADER,
+  readFailureCodesVersion,
+  type FailureCodesVersion,
 } from "@claudexor/schema";
 export { CONTROL_PROTOCOL_MAJOR };
+
+// Only the handshake of this concrete connection can expand its vocabulary.
+const failureCodesByConnection = new WeakMap<ControlApiAddress, FailureCodesVersion>();
 
 /** One control-plane transport boundary for CLI, MCP and ACP projections.
  * It owns the Authorization bearer: a caller-supplied value is overwritten, so
@@ -308,7 +316,7 @@ export function controlApiFetch(
     headers.set(CONTROL_CAPABILITIES_HEADER, "1");
     headers.set(CONTROL_ROUTE_RECEIPT_HEADER, "1");
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
-    headers.set(CONTROL_FAILURE_CODES_HEADER, CONTROL_FAILURE_CODES_VERSION);
+    headers.set(CONTROL_FAILURE_CODES_HEADER, failureCodesByConnection.get(addr) ?? "2");
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
     headers.set(CONTROL_ACCOUNT_ORDER_HEADER, "1");
     headers.set(CONTROL_CONTINUITY_DEGRADED_HEADER, "1");
@@ -336,6 +344,7 @@ export async function handshakeControlApi(
   addr: ControlApiAddress,
   client = "claudexor-cli",
 ): Promise<EngineIdentity> {
+  failureCodesByConnection.delete(addr);
   const response = await controlApiFetch(addr, "/v2/handshake", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -358,6 +367,8 @@ export async function handshakeControlApi(
   // A same-major skew stays ADVISORY — the protocol major gate above is the
   // only hard fence — and is disclosed once per handshake with the remedy.
   const identity = consumeHandshakeIdentity(await response.json().catch(() => null));
+  const failureCodes = readFailureCodesVersion(response.headers.get(CONTROL_FAILURE_CODES_HEADER));
+  if (failureCodes) failureCodesByConnection.set(addr, failureCodes);
   if (identity.skewAdvisory) process.stderr.write(identity.skewAdvisory);
   return identity.engine;
 }

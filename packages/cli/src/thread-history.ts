@@ -1,6 +1,7 @@
 import { subcommandFlagScopeError } from "./command-scope.js";
 import {
   CONTROL_FAILURE_CODES_VERSION,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   ControlProblem,
   ThreadHistoryInput,
   ThreadHistoryPage,
@@ -21,6 +22,7 @@ export async function threadHistoryQuery(
   prompt = false,
   beltContext = false,
   signal?: AbortSignal,
+  includeAttachments = false,
 ): Promise<ThreadHistoryPage | ThreadPromptPart> {
   if (beltContext)
     throw Object.assign(new Error("the delegation belt cannot inspect threads"), {
@@ -44,6 +46,9 @@ export async function threadHistoryQuery(
   const timeout = AbortSignal.timeout(5000);
   const response = await controlApiFetch(connection.addr, path, {
     method: "GET",
+    ...(!prompt && includeAttachments
+      ? { headers: { [CONTROL_THREAD_ATTACHMENTS_HEADER]: "1" } }
+      : {}),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   const body: unknown = await response.json();
@@ -100,7 +105,7 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
     if (error || args._.length !== (prompt ? 4 : 3) || (!prompt && args._[1] !== "history"))
       throw usageError(
         error ??
-          "usage: claudexor thread history <id> [--limit N] [--cursor C | --before ID | --after ID | --around ID] [--include-route-receipt] [--json]",
+          "usage: claudexor thread history <id> [--limit N] [--cursor C | --before ID | --after ID | --around ID] [--include-route-receipt] [--include-attachments] [--json]",
       );
     const input: Record<string, unknown> = { threadId: args._[2] };
     if (prompt) input.turnId = args._[3];
@@ -119,7 +124,8 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
         throw usageError(`--${flag} must be an integer`);
       input[names[flag] ?? flag] = numeric ? Number(value) : value;
     }
-    const result = await threadHistoryQuery(input, prompt);
+    const readsAttachments = flagBool(args, "include-attachments");
+    const result = await threadHistoryQuery(input, prompt, false, undefined, readsAttachments);
     printJson(
       "turns" in result
         ? threadHistoryForReader(result, {
@@ -127,6 +133,7 @@ export async function threadHistoryCommand(args: ParsedArgs, json: boolean): Pro
             readsDeadline: true,
             readsDegraded: true,
             readsClaudeReplies: true,
+            readsAttachments,
             failureCodes: CONTROL_FAILURE_CODES_VERSION,
           })
         : result,

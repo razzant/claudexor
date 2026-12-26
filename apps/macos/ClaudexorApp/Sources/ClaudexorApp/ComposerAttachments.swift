@@ -19,11 +19,18 @@ extension ThreadsScreen {
     var composerAttachmentLanes: [ComposerAttachmentLane] {
         let poolMode = composerAttachmentPoolMode
         let included = effectiveIncludedFamilies
-        let selected = included.compactMap { family in
+        let pin = composerPinnedProfileId
+        let pinnedAuto = poolMode == .auto && pin != nil
+        let pinnedFamilies = model.activeCredentialProfiles.filter {
+            $0.profile.enabled && $0.profile.profileId == pin
+        }.map { HarnessFamily(rawValue: $0.profile.harnessId) }
+        let selected = (pinnedAuto ? pinnedFamilies : included).compactMap { family in
             ComposerAttachmentAdmission.projectLane(
                 id: family.rawValue,
                 inputs: model.harnessInfo(for: family)?.attachmentInputs,
-                available: model.availability(for: family, mode: composerMode).available,
+                available: pinnedAuto ? model.activeHarnessReadinessFresh
+                    && model.activeSettingsSnapshot?.harnesses?[family.rawValue]?.enabled != false
+                    : model.availability(for: family, mode: composerMode).available,
                 poolMode: poolMode
             )
         }
@@ -107,9 +114,12 @@ extension ThreadsScreen {
 
     private var attachButtonHelp: String {
         guard fileAttachmentsAllowed else {
-            if composerAttachmentPoolMode == .auto,
-               composerAttachmentLanes.contains(where: { $0.manualOnly && $0.id == "openrouter" && !$0.inputs.isEmpty }) {
-                return "In More options, select OpenRouter under Manual only and choose its model, then attach files."
+            let alternatives = composerAttachmentLanes.filter { $0.manualOnly && !$0.inputs.isEmpty }
+            if composerPinnedProfileId == nil, !alternatives.isEmpty {
+                return "In More options, select an attachment-capable lane under Manual only (\(alternatives.map(\.id).joined(separator: ", ")))."
+            }
+            if composerPinnedProfileId != nil, composerAttachmentPoolMode == .auto {
+                return "The pinned account has no attachment-capable lane in this snapshot. Check the account and refresh Harness Doctor."
             }
             return composerAttachmentPoolMode == .explicit
                 ? "Every explicitly selected harness must declare an attachment input. Change the pool first."
@@ -222,13 +232,19 @@ extension ThreadsScreen {
                 .foregroundStyle(Theme.status(.caution))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        if !composerAttachments.isEmpty,
-           composerAttachmentAdmission.outcome == .degraded,
-           let message = composerAttachmentAdmission.message {
+        let admission = composerAttachmentAdmission
+        if !composerAttachments.isEmpty, admission.outcome == .degraded, let message = admission.message {
             Label(message, systemImage: "arrow.triangle.branch")
                 .font(.caption2)
                 .foregroundStyle(Theme.status(.caution))
                 .fixedSize(horizontal: false, vertical: true)
+        }
+        if !composerAttachments.isEmpty, admission.canSend,
+           let note = ComposerAttachmentDisclosure.preview(
+               composerAttachmentDescriptors, lanes: composerAttachmentLanes,
+               admittedIDs: admission.admittedLaneIDs) {
+            Label(note, systemImage: "paperclip").font(.caption2)
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         if let note = composerImageInputNote {
             ComposerImageInputNoteView(message: note)

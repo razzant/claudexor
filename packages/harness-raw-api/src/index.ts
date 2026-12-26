@@ -55,6 +55,7 @@ export type { RawApiMediaWire } from "./request.js";
 /** A stalled remote endpoint must not hang a run forever: from the POST to the
  * whole answer, uploads with native media included. */
 const RAW_API_TIMEOUT_MS = 180_000;
+const OPENAI_BASE_URL = "https://api.openai.com/v1";
 // A remote endpoint reads no files, so no change review (INV-042): `plan`/`spec`
 // stay for work that claims no project; run admission refuses a project (#137).
 const RAW_API_ENABLED_INTENTS = ["implement", "plan", "spec", "synthesize", "explain"] as const;
@@ -137,8 +138,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
   const id = config.id ?? "raw-api";
   const providerFamily = config.providerFamily ?? "openai";
   const providerUsageCostUnit = config.providerUsageCostUnit;
-  const baseUrl =
-    config.baseUrl ?? process.env.CLAUDEXOR_RAWAPI_BASE_URL ?? "https://api.openai.com/v1";
+  const baseUrl = config.baseUrl ?? process.env.CLAUDEXOR_RAWAPI_BASE_URL ?? OPENAI_BASE_URL;
   const keyEnv =
     config.keyEnv ?? (process.env.CLAUDEXOR_RAWAPI_KEY ? "CLAUDEXOR_RAWAPI_KEY" : "OPENAI_API_KEY");
   const modelEnv = config.modelEnv ?? (id === "raw-api" ? "CLAUDEXOR_RAWAPI_MODEL" : undefined);
@@ -153,7 +153,10 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
     chosenModel(spec.model_hint) ?? instanceChoice?.model ?? null;
   const routingVariants = config.routingVariants ?? [];
   const refusedVariants = config.refusedVariants ?? [];
-  const mediaWire = config.mediaWire;
+  // A compatible URL or a provider-family label says nothing about its media
+  // request shape. Enable the OpenAI wire only at its official endpoint.
+  const mediaWire =
+    config.mediaWire ?? (baseUrl.replace(/\/$/, "") === OPENAI_BASE_URL ? "openai" : undefined);
   const instance = { id, baseUrl, keyEnv };
   const apiKey = (env?: Record<string, string | null | undefined>) => instanceApiKey(instance, env);
 
@@ -320,14 +323,10 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
       // The key this spawn's dispatch read checked is the one sent.
       const profile = spec.credential_profile;
       const credential = requestKeyFor(instance, profile, spec.env, dispatchModelCatalog(spec));
+      const stamp = () => ({ session_id: spec.session_id, ts: nowIso() });
       if ("refusal" in credential) {
-        yield {
-          type: "error",
-          session_id: spec.session_id,
-          ts: nowIso(),
-          error: credential.refusal,
-        };
-        yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+        yield { type: "error", ...stamp(), error: credential.refusal };
+        yield { type: "completed", ...stamp() };
         return;
       }
       const { key } = credential;
@@ -335,8 +334,17 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
       if (unsupported) {
         // Before any request: a class this wire cannot carry is never decoded,
         // described or replaced, and no other route or payer stands in.
-        yield { type: "error", session_id: spec.session_id, ts: nowIso(), error: unsupported };
-        yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+        yield {
+          type: "error",
+          ...stamp(),
+          error: unsupported,
+          request_refusal: {
+            kind: "native_attachment_unavailable",
+            source: "raw_api",
+            reason: "invalid_input",
+          },
+        };
+        yield { type: "completed", ...stamp() };
         return;
       }
       const model = requestModel(spec);
@@ -348,7 +356,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
           ts: nowIso(),
           error: missingRouteModel(adapter, null) ?? `${id} needs a model`,
         };
-        yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+        yield { type: "completed", ...stamp() };
         return;
       }
       // The model is only REQUESTED here; the observed model comes from the response.
@@ -371,7 +379,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
           error: `${id} ${spec.intent} requires a RawContextPacket`,
           refusal_code: "raw_patch_missing_evidence",
         };
-        yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+        yield { type: "completed", ...stamp() };
         return;
       }
       // How far the POST got: a media request that began may have been billed (post-failure.ts).
@@ -395,7 +403,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
               error: refusal,
               refusal_code: "raw_context_exceeds_window",
             };
-            yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+            yield { type: "completed", ...stamp() };
             return;
           }
           const text = rawContextDisclosure(budget, model, estimated);
@@ -424,7 +432,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
             ts: nowIso(),
             text: "Native media upload cancelled before dispatch; no POST was sent.",
           };
-          yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+          yield { type: "completed", ...stamp() };
           return;
         }
         posted = "sent";
@@ -442,7 +450,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
         if (!res.ok) {
           const failure = await httpFailure(id, res, media, key);
           yield { type: "error", session_id: spec.session_id, ts: nowIso(), ...failure };
-          yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+          yield { type: "completed", ...stamp() };
           return;
         }
         const json = await res.json();
@@ -554,7 +562,7 @@ export function createRawApiAdapter(config: RawApiConfig = {}): HarnessAdapter {
             byCaller: specSignal?.aborted === true,
           }),
         };
-        yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
+        yield { type: "completed", ...stamp() };
       }
     },
   };

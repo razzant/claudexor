@@ -379,9 +379,7 @@ extension ThreadsScreen {
 
     /// One lane per pool harness for the current intent and project scope (#133).
     var poolEntries: [HarnessPoolSection.Entry] {
-        poolFamilies.map {
-            .init(family: $0, lane: model.poolLane(for: $0, mode: composerMode, projectScoped: threadHasProject))
-        }
+        model.composerPoolEntries(mode: composerMode, projectScoped: threadHasProject)
     }
 
     /// The Auto-eligible harness ids in canonical order — the "all" set Auto
