@@ -307,14 +307,15 @@ architecture reference. For a caller this means:
 - A conversation that is too long returns `context_overflow` (`failure.cause`
   `context_overflow`, scope `request`), so shorten it before the next
   operation; `terminalReason` tells the two refusals apart. `blocking_limit` is
-  the CLI's own size check, normally before it sends anything.
+  the CLI's own size check, normally before it sends anything. It does not count
+  the system prompt, so leading system messages reach the provider at any size.
   `prompt_too_long` is the provider's HTTP 400. Read the code whatever the
   `outcome` is. The outcome is `failed`, with generation `not_started`, when
   nothing in the stream points to an earlier request. After an attempt that the
-  CLI repeated or a line that could not be read it is `unknown`, as it is for a
-  `blocking_limit` whose result does not itself count zero use, and after
-  output `incomplete`: the size refusal stands, but an earlier request may have
-  used quota.
+  CLI repeated, a compaction it began, a line that could not be read or a result
+  that counts input or any model's tokens it is `unknown`, as it is for a
+  `blocking_limit` whose result does not itself count zero use, and after output
+  `incomplete`: the size refusal stands, but an earlier request may have used quota.
 - If `post:model-operations` in `GET /v2/operations` advertises
   `includeModelLimits`, create the operation with `includeModelLimits=true` to
   receive `modelLimits` in its result; without it the result keeps its earlier
@@ -373,13 +374,14 @@ architecture reference. For a caller this means:
   many leading messages (system and developer ones included) you will send again
   unchanged in the next step. Put a clock, cost facts or anything else that
   changes per step after them. One cache breakpoint goes where they end, except
-  among the leading system and developer messages: those become one system
-  prompt, sent ahead of the history, and no separate mark fits between them. With
-  `[system rules, developer "cost: $1", user, …]`, a new cost in the second
-  message changes that prompt, and the whole history is written again even with
-  `cachePrefixMessages: 1`. Send such a message after the unchanged ones. Without
-  the option only the system prompt is reusable and each step writes the whole
-  history again, even if it only grew. The next step can read that prefix when:
+  among the leading system and developer messages: those become the system
+  prompt, sent ahead of the history, and only `cacheSystemMessages` can place a
+  mark between them. With `[system rules, developer "cost: $1", user, …]`, a new
+  cost in the second message changes that prompt, and the whole history is
+  written again even with `cachePrefixMessages: 1`. Send such a message after the
+  unchanged ones. Without the option, and without `cacheSystemMessages`, only the
+  system prompt is reusable: each step writes the whole history again, even if it
+  only grew. The next step can read the prefix you marked when:
   - it runs on the same account with the same model, functions, `toolChoice`,
     `parallelToolCalls` and `reasoningEffort`, and starts after the previous
     reply began;
@@ -389,31 +391,76 @@ architecture reference. For a caller this means:
     back, and the history is written again once;
   - no image or PDF was added or removed anywhere in the conversation, the tail
     included.
-- `options.promptCacheTtl` (`5m` or `1h`) sets the lifetime of every cache
-  entry the step writes, the CLI's own included. Omitted beside
+- To keep long instructions cached when you shorten or replace the history, send
+  them as leading system messages: the system prompt is reusable without its
+  history. If some of them change more often than others, put those last and send
+  `options.cacheSystemMessages`: how many of the leading ones, counted from the
+  first, change least. The system prompt is then cut after them and each part ends
+  in a breakpoint of its own, so a change in the second part leaves the first
+  reusable. With `[rules, shared notes, this task's notes, user, …]` and
+  `cacheSystemMessages: 2`, another task reads the first two from the cache, and a
+  step with a new history reads all three. The model reads the same text with
+  blank lines at the cut. The prompt stays whole when no leading message follows
+  the named ones. Decide on the option when a conversation starts: a step that
+  adds or drops it writes the whole prompt again once. After a cut Claude Code's
+  own last breakpoint ends your last message, so a next step that adds at most 19
+  content blocks can read a history that only grew. Send `cachePrefixMessages` too
+  when your last messages change in every step: its breakpoint goes before them.
+  On a direct connection to Anthropic, Claude Code would mark the first part with
+  `scope: "global"`. Claudexor turns that off for such a step, so both parts are
+  ordinary cache entries, unless a managed policy (below) turns it on again.
+- `options.promptCacheTtl` (`5m` or `1h`) is the lifetime the step asks for on
+  every cache entry it writes, the CLI's own included. Omitted beside
   `cachePrefixMessages`, a lifetime set in the daemon's own environment
-  applies, else `5m`; with both options omitted the CLI's default stands (one
-  hour on a subscription within its included usage, otherwise five minutes). At
+  applies, else `5m`; with both of them omitted the CLI's default stands, for a
+  cut prompt too (one hour on a subscription within its included usage, otherwise
+  five minutes). At
   [list
   prices](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing)
   a five-minute write costs 1.25 times and a one-hour write 2 times uncached
   input, and a read 0.1 times or less, so an hour pays when steps are often
   more than five minutes apart. How a subscription weighs them is not
   published. `promptCacheTtl` in the result's `appliedOptions` returns the
-  lifetime the usage reported when all writes had the same one;
+  lifetime the usage reported when all writes had the same one. A step that sent
+  any of the three options gets it, even if the option changed nothing in the
+  request. Check it when you ask for an hour with a cut prompt: Claude Code sends
+  that request without its `extended-cache-ttl` beta header, and whether a
+  subscription still writes for an hour has not been measured.
   `usage.cached_input_tokens` and `usage.cache_write_tokens` show the effect.
-- Send either cache option only if the model's `supportedOptions` lists it. An
+- Send a cache option only if the model's `supportedOptions` lists it. An
   older engine rejects the unknown field, and Codex, which caches prefixes by
-  itself, refuses both as `unsupported_parameter`. Claude Code lists them by
-  its installed version: `promptCacheTtl` from 2.1.242, `cachePrefixMessages`
-  from 2.1.355. On an older one the step is served without the breakpoint.
-  Native controls in the daemon's environment still apply:
-  `FORCE_PROMPT_CACHING_5M` makes every entry five minutes, and
-  `DISABLE_PROMPT_CACHING` removes the breakpoint too, as does
+  itself, refuses all three as `unsupported_parameter`. Claude Code lists them by
+  its installed version: `promptCacheTtl` from 2.1.242, `cachePrefixMessages` and
+  `cacheSystemMessages` from 2.1.355. On an older one the step is served without
+  the breakpoint or the cut. A count above the number of messages is refused as
+  `invalid_request` on any version. Native controls in the daemon's environment
+  still apply: `FORCE_PROMPT_CACHING_5M` makes every entry five minutes, and
+  `DISABLE_PROMPT_CACHING` removes the breakpoint and the cut too, as does
   `DISABLE_PROMPT_CACHING_<FAMILY>` for a model of that family and for an alias
-  the selected catalog does not resolve. The breakpoint and its shared prefix are
-  proven with the stock CLI against a loopback provider; real cache hits and
-  subscription usage have not been measured.
+  the selected catalog does not resolve. A `CLAUDE_CODE_EXTRA_BODY` that sets
+  `cache_control` itself leaves no room for the breakpoint or the cut, so the step is
+  sent without them; remove it there to use them. `promptCacheTtl` still applies to
+  Claude Code's own entries, while that body goes out as it is, so give both one
+  lifetime: send the body's as `promptCacheTtl` in every step, and where
+  `FORCE_PROMPT_CACHING_5M` is set, make the body's five minutes too. A
+  `cache_control` at the top level of that body is [automatic
+  caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#automatic-caching),
+  five minutes unless it has a `ttl`. It falls on the request's last block, which
+  Claude Code normally marks as well, and Anthropic answers HTTP 400 when the two
+  lifetimes there differ, whichever is longer. The [rule for separate
+  blocks](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#mixing-different-ttls)
+  is looser: an hour may come before five minutes, but not after. The breakpoint and
+  its shared prefix are proven with the stock CLI against a loopback provider; real
+  cache hits and subscription usage have not been measured.
+- An administrator's [managed policy](https://code.claude.com/docs/en/managed-settings)
+  outranks the daemon's environment and everything Claudexor sets for the launch,
+  and Claudexor does not read it. Where a policy turns
+  `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` off, for example with `0` or an empty
+  string, do not send `cacheSystemMessages`: its first part would be marked
+  `scope: "global"`. Where one turns caching off, do not send
+  `cachePrefixMessages`: its breakpoint would still go out. Where one fixes a cache
+  lifetime, send `cachePrefixMessages` only with that lifetime as
+  `promptCacheTtl`: the provider refuses the request when they differ.
 - Three views list Claude models and answer different questions. A selected-account
   read of the `claude` source catalog captures the CLI picker afresh (identical
   reads in flight share one capture) and shows its live rows only, with

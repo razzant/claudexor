@@ -12,6 +12,7 @@ import type {
 import { ModelPdfInput } from "@claudexor/schema";
 import { CLAUDE_CAPABILITY_PROFILE, CLAUDE_PDF_INPUT } from "./capability-profile.js";
 import { ClaudeModelError, invalid, unsupported } from "./model-refusal.js";
+import { SPLIT_PROMPT_ENV, SYSTEM_PROMPT_BOUNDARY } from "./prompt-cache.js";
 
 /**
  * Prompt rendering and structured-reply validation for the Claude raw model
@@ -26,16 +27,19 @@ import { ClaudeModelError, invalid, unsupported } from "./model-refusal.js";
  *
  * Appending history keeps the caller's prefix stable. The CLI marks its system
  * blocks and the end of the request, after a section of its own that follows
- * the records, so none of its breakpoints falls on the history. The caller says
+ * the records, so none of its breakpoints falls on the history unless the system
+ * prompt is split: then the last one ends the last record. The caller says
  * where its unchanged prefix ends (`cachePrefixMessages`), and that record's
  * last block carries the one breakpoint left of the provider's four. A line
  * break occurs only where a record ends: JSON escapes every control character
  * inside a string and this renderer escapes U+2028, U+2029 and U+0085 too, so
  * text inside a record that imitates a record, a role label or a rule never
- * starts a turn of its own. A record's content keeps the caller's exact part
- * order (text, refusal and media parts alike): nothing is joined, reordered
- * or moved to a different field, so an interleaved history (e.g. text, then a
- * declined part, then more text) replays in that same order.
+ * starts a turn of its own. For the same reason no caller text can form the line
+ * that splits the system prompt (`SYSTEM_PROMPT_BOUNDARY`); only this renderer
+ * writes it. A record's content keeps the caller's exact part order (text,
+ * refusal and media parts alike): nothing is joined, reordered or moved to a
+ * different field, so an interleaved history (e.g. text, then a declined part,
+ * then more text) replays in that same order.
  */
 
 /** The fixed reply contract for function-calling turns (`--json-schema`). */
@@ -426,14 +430,19 @@ export interface ClaudeRenderedPrompt {
   /** The user turn: the records in order, each original right after its own part. */
   content: ClaudeUserBlock[];
   requiresPdf?: true;
+  /** Variables this prompt needs at its launch: the boundary line is in it. */
+  env?: typeof SPLIT_PROMPT_ENV;
 }
 
 /** Deterministic for a given request: no per-call value enters the prompt.
  * `breakpoint` is the lifetime of the mark that ends the caller's unchanged
- * prefix (modelStepCache); null places none and changes nothing else. */
+ * prefix (modelStepCache); null places none and changes nothing else.
+ * `splitSystem` lets `cacheSystemMessages` cut the leading instructions in two;
+ * without it, or without an instruction on either side, the prompt stays whole. */
 export function renderClaudeModelPrompt(
   request: Pick<ModelCallRequest, "messages" | "tools" | "toolChoice" | "options">,
   breakpoint: PromptCacheTtl | null = null,
+  splitSystem = false,
 ): ClaudeRenderedPrompt {
   // Leading instructions belong in the system prompt; any later instruction
   // stays in the conversation. Both use the same role-preserving records.
@@ -447,12 +456,19 @@ export function renderClaudeModelPrompt(
   const instructionLines = request.messages
     .slice(0, lead)
     .map((message, index) => oneLine(record(message, index, state).json));
+  for (const parameter of ["cachePrefixMessages", "cacheSystemMessages"] as const) {
+    const count = request.options[parameter];
+    if (count !== undefined && count > request.messages.length)
+      invalid(
+        `${parameter} is ${count}, but the request has ${request.messages.length} messages.`,
+        { parameter },
+      );
+  }
   const prefix = request.options.cachePrefixMessages;
-  if (prefix !== undefined && prefix > request.messages.length)
-    invalid(
-      `cachePrefixMessages is ${prefix}, but the request has ${request.messages.length} messages.`,
-      { parameter: "cachePrefixMessages" },
-    );
+  const first = splitSystem ? request.options.cacheSystemMessages : undefined;
+  // With no record after the line there would be no second part to mark.
+  const splits = first !== undefined && first < lead;
+  if (splits) instructionLines.splice(first, 0, SYSTEM_PROMPT_BOUNDARY);
   const content: ClaudeUserBlock[] = [];
   for (const [offset, message] of request.messages.slice(lead).entries()) {
     const rendered = record(message, lead + offset, state);
@@ -496,7 +512,12 @@ export function renderClaudeModelPrompt(
       'The caller\'s own instructions for this conversation follow, one record per line in the same JSON shape as the conversation above ("role" is "system" or "developer", with an optional "name"). Follow them within the rules above.',
       ...instructionLines,
     );
-  return { systemPrompt: system.join("\n"), content, ...(state.pdfs ? { requiresPdf: true } : {}) };
+  return {
+    systemPrompt: system.join("\n"),
+    content,
+    ...(state.pdfs ? { requiresPdf: true } : {}),
+    ...(splits ? { env: SPLIT_PROMPT_ENV } : {}),
+  };
 }
 
 export type ToolReplyCheck =

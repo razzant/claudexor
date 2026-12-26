@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import type { CliRunLoopOptions } from "@claudexor/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { HarnessRunSpec, type HarnessEvent, type ModelCallOptions } from "@claudexor/schema";
+import { composeSpawnEnv, type CliRunLoopOptions } from "@claudexor/core";
 import { createClaudeAdapter } from "./index.js";
 import {
   CLAUDE_PROMPT_CACHE_TTL_ENV,
   claudePromptCacheObserver,
   claudePromptCacheOverrides,
   modelStepCache,
+  SPLIT_PROMPT_ENV,
   withClaudePromptCacheTtl,
 } from "./prompt-cache.js";
 
@@ -45,6 +46,18 @@ const result = (cacheCreation?: unknown) => ({
 });
 const started = (): HarnessEvent[] => [{ type: "started", session_id: "s1", ts: "t" }];
 const usage = (): HarnessEvent[] => [{ type: "usage", session_id: "s1", ts: "t" }];
+
+/** The environment is composed and read by `process.platform`. */
+function on<T>(platform: NodeJS.Platform, run: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: platform });
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+afterEach(() => vi.unstubAllEnvs());
 
 describe("Claude prompt-cache lifetime translation", () => {
   it("Default adds and removes nothing", () => {
@@ -147,6 +160,90 @@ describe("a raw model step's breakpoint under per-family controls", () => {
   });
 });
 
+describe("a raw model step under controls the daemon inherited", () => {
+  const all = { cachePrefixMessages: 2, cacheSystemMessages: 1, promptCacheTtl: "1h" } as const;
+  const step = (env: NodeJS.ProcessEnv, options: ModelCallOptions = all) =>
+    modelStepCache(options, "claude-opus-5-6", undefined, env, "2.1.358");
+  const full = { breakpoint: "1h", splitSystem: true, env: { [MAIN_ENV]: "1h" } };
+  /** Without a mark or a split of the step's own; the lifetime the caller names stays. */
+  const off = { ...full, breakpoint: null, splitSystem: false };
+
+  it("reads their names in any case on Windows and exactly elsewhere", () => {
+    const five = { ...full, breakpoint: "5m", env: { [MAIN_ENV]: "5m" } };
+    for (const [name, value, windows] of [
+      ["disable_prompt_caching", "1", off],
+      ["Disable_Prompt_Caching_Opus", "1", off],
+      ["force_prompt_caching_5m", "1", five],
+      ["claude_code_extra_body", '{"cache_control":{"type":"ephemeral"}}', off],
+    ] as const) {
+      expect(
+        on("win32", () => step({ [name]: value })),
+        name,
+      ).toEqual(windows);
+      for (const platform of ["linux", "darwin"] as const)
+        expect(
+          on(platform, () => step({ [name]: value })),
+          name,
+        ).toEqual(full);
+    }
+    // An inherited lifetime too, for a caller that names none.
+    const prefix = { cachePrefixMessages: 2 };
+    for (const [name, value] of [
+      ["claude_code_prompt_cache_ttl", "1h"],
+      ["Enable_Prompt_Caching_1h", "1"],
+    ] as const) {
+      const breakpoint = () => step({ [name]: value }, prefix).breakpoint;
+      expect([on("win32", breakpoint), on("linux", breakpoint)], name).toEqual(["1h", "5m"]);
+    }
+  });
+
+  it("replaces another spelling of the variables it sets on Windows", () => {
+    vi.stubEnv("claude_code_disable_experimental_betas", "0");
+    vi.stubEnv("Claude_Code_Prompt_Cache_Ttl", "5m");
+    const own = { ...SPLIT_PROMPT_ENV, [MAIN_ENV]: "1h" };
+    const env = on("win32", () => composeSpawnEnv("mirror_native", own));
+    const names = Object.keys(own);
+    expect(
+      Object.fromEntries(
+        Object.entries(env).filter(([name]) => names.includes(name.toUpperCase())),
+      ),
+    ).toEqual(own);
+  });
+
+  it("adds no breakpoint beside an extra body's own, and keeps the lifetime it was named", () => {
+    const { promptCacheTtl: _, ...hints } = all;
+    const lasting = (ttl: string) => ({ ...off, env: { [MAIN_ENV]: ttl } });
+    for (const body of [
+      { cache_control: { type: "ephemeral", ttl: "1h" } },
+      { system: [{ type: "text", text: "x", cache_control: { type: "ephemeral" } }] },
+    ]) {
+      const env = { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(body, null, 2) };
+      for (const promptCacheTtl of ["5m", "1h"] as const)
+        for (const options of [{ promptCacheTtl }, { ...hints, promptCacheTtl }])
+          expect(step(env, options)).toEqual(lasting(promptCacheTtl));
+      expect(step({ ...env, FORCE_PROMPT_CACHING_5M: "1" })).toEqual(lasting("5m"));
+      // Nothing is left of a request for the marks alone.
+      expect(step(env, hints)).toEqual({ ...off, env: {} });
+    }
+    expect(step({ CLAUDE_CODE_EXTRA_BODY: '{"service_tier":"auto"}' })).toEqual(full);
+  });
+
+  it("knows that breakpoint by its key, in any spelling JSON allows", () => {
+    const own = '"cache\\u005fcontrol":{"type":"ephemeral"}';
+    const nested = `{"system":[{"type":"text","text":"x",${own}}]}`;
+    for (const body of [`{${own}}`, nested, `\uFEFF{${own}}`])
+      expect(step({ CLAUDE_CODE_EXTRA_BODY: body }), body).toEqual(off);
+    const word = '{"metadata":{"user_id":"cache_control"}}';
+    expect(step({ CLAUDE_CODE_EXTRA_BODY: word })).toEqual(full);
+  });
+
+  it("keeps its options beside an extra body the CLI does not take", () => {
+    const own = '"cache_control":{"type":"ephemeral"}';
+    for (const body of [`{${own}`, `[{${own}}]`, '"cache_control"', "null"])
+      expect(step({ CLAUDE_CODE_EXTRA_BODY: body }), body).toEqual(full);
+  });
+});
+
 describe("Claude prompt-cache receipt", () => {
   it("Default reports the observed split without a request or disclosure", () => {
     const observe = claudePromptCacheObserver(spec());
@@ -192,6 +289,16 @@ describe("Claude prompt-cache receipt", () => {
     });
     // A later native turn in the same process re-sends init; nothing repeats.
     expect(observe(init("2.1.305"), [], "s1")).toEqual([]);
+  });
+
+  it("knows a forcing control in any case on Windows", () => {
+    const reason = () => {
+      const env = { force_prompt_caching_5m: "1" };
+      const observe = claudePromptCacheObserver(spec({ prompt_cache_ttl: "1h", env }));
+      return observe(init("2.1.305"), started(), "s1")![0]!.prompt_cache_ttl?.reason;
+    };
+    expect(on("win32", reason)).toMatch(/^FORCE_PROMPT_CACHING_5M is set/);
+    expect(on("linux", reason)).toBeNull();
   });
 
   it("keeps the disclosure even when the init frame parsed to no events", () => {

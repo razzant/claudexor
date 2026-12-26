@@ -358,6 +358,25 @@ describe("Claude native PDF attachment turns", () => {
       ...counts,
     },
   });
+  const written = (five: number, hour: number): Frame => ({
+    cache_creation: { ephemeral_5m_input_tokens: five, ephemeral_1h_input_tokens: hour },
+  });
+  /** The session's totals by model. The CLI repeats them beside a resumed turn that was
+   * refused at once (seen on 2.1.358). A turn that opens its session has none to repeat. */
+  const sessionTotals = {
+    ...counted(written(0, 0)),
+    modelUsage: {
+      "claude-opus-5-6": {
+        inputTokens: 900,
+        outputTokens: 70,
+        cacheReadInputTokens: 40,
+        cacheCreationInputTokens: 3,
+        cacheCreationEphemeral1hInputTokens: 3,
+        contextWindow: 1_000_000,
+        maxOutputTokens: 128_000,
+      },
+    },
+  };
   const resumeAfterCut = user(
     "Your response above was cut off mid-stream. Resume directly from where it stops \u2014 no apology, no recap. If none of it survived, answer the request from the start.",
     { isSynthetic: true },
@@ -413,7 +432,9 @@ describe("Claude native PDF attachment turns", () => {
       true,
       counted({ cache_creation_input_tokens: 9 }),
     ],
-    ["a limit beside zero counts", 429, [], false, counted({})],
+    ["a limit beside five-minute writes alone", 429, [], true, { usage: written(9, 0) }],
+    ["a limit beside one-hour writes alone", 429, [], true, counted(written(0, 9))],
+    ["a limit beside zero counts", 429, [], false, counted(written(0, 0))],
   ])(
     "reads %s (HTTP %i) by whether the model could have the PDF",
     async (_case, status, lead, open, extra = {}) =>
@@ -458,6 +479,7 @@ describe("Claude native PDF attachment turns", () => {
   });
   it.each<[string, Frame[], boolean, Frame?]>([
     ["nothing else", [], false],
+    ["nothing else, beside the session's totals", [], false, sessionTotals],
     ["an earlier turn's result without text", [earlier({})], false],
     ["an earlier turn's answer", [earlier({ result: "The earlier answer" })], false],
     [

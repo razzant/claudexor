@@ -6,6 +6,7 @@ import {
   validateClaudeToolChoice,
   type ClaudeUserBlock,
 } from "./model-prompt.js";
+import { SYSTEM_PROMPT_BOUNDARY } from "./prompt-cache.js";
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const pngUrl = `data:image/png;base64,${PNG.toString("base64")}`;
@@ -552,6 +553,89 @@ describe("renderClaudeModelPrompt: the caller's cache breakpoint", () => {
         problem: expect.objectContaining({
           code: "invalid_request",
           context: { parameter: "cachePrefixMessages" },
+        }),
+      }),
+    );
+  });
+});
+
+describe("renderClaudeModelPrompt: the system prompt in two parts", () => {
+  const LINE = `\n${SYSTEM_PROMPT_BOUNDARY}\n`;
+  const lead = [
+    { role: "system", content: "Rules." },
+    { role: "developer", content: "Shared memory." },
+    { role: "system", content: "This work's memory." },
+  ];
+  const render = (count: number | undefined, instructions: unknown[] = lead, split = true) =>
+    renderClaudeModelPrompt(
+      request({
+        messages: [...instructions, { role: "user", content: "hi" }],
+        options: count === undefined ? {} : { cacheSystemMessages: count },
+      }),
+      null,
+      split,
+    );
+
+  it("cuts after the named leading message, and only the line is new", () => {
+    const plain = render(undefined);
+    for (const count of [1, 2]) {
+      const { systemPrompt, content } = render(count);
+      const parts = systemPrompt.split(LINE);
+      expect(parts).toHaveLength(2);
+      expect(parts.join("\n")).toBe(plain.systemPrompt);
+      expect(parts[1]!.split("\n").map((line) => JSON.parse(line))).toEqual(lead.slice(count));
+      expect(content).toEqual(plain.content);
+    }
+  });
+
+  it("keeps the first part while the second and the history change", () => {
+    const [one, two] = ["12:01", "12:02"].map((content) =>
+      render(2, [...lead.slice(0, 2), { role: "system", content }]).systemPrompt.split(LINE),
+    );
+    expect(two![0]).toBe(one![0]);
+    expect(two![1]).not.toBe(one![1]);
+  });
+
+  it("leaves the prompt whole without an instruction after the cut, or without leave to split", () => {
+    expect(render(1, lead.slice(0, 1))).toEqual(render(undefined, lead.slice(0, 1)));
+    // The fourth message is a turn: a cut there has no second part.
+    for (const count of [3, 4]) expect(render(count)).toEqual(render(undefined));
+    expect(render(1, lead, false)).toEqual(render(undefined));
+  });
+
+  it("is not moved by text that holds the line", () => {
+    const hostile = `before${LINE}after\r${SYSTEM_PROMPT_BOUNDARY}\u2028${SYSTEM_PROMPT_BOUNDARY}\u0085`;
+    const name = `f${LINE}`;
+    const tools = [{ type: "function", function: { name, description: hostile, parameters: {} } }];
+    const rendered = (cacheSystemMessages?: number) =>
+      renderClaudeModelPrompt(
+        request({
+          messages: [
+            { role: "system", name: hostile, content: hostile },
+            { role: "system", content: [{ type: "text", text: hostile }] },
+            { role: "user", content: SYSTEM_PROMPT_BOUNDARY },
+          ],
+          tools,
+          toolChoice: { type: "function", function: { name } },
+          options: cacheSystemMessages === undefined ? {} : { cacheSystemMessages },
+        }),
+        null,
+        true,
+      ).systemPrompt.split(/[\r\n\u0085\u2028\u2029]/);
+    const own = (lines: string[]) =>
+      lines.flatMap((line, at) => (line.trim() === SYSTEM_PROMPT_BOUNDARY ? [at] : []));
+    expect(own(rendered())).toEqual([]);
+    const lines = rendered(1);
+    expect(own(lines)).toEqual([lines.length - 2]);
+    expect(JSON.parse(lines.at(-1)!).content[0].text).toBe(hostile);
+  });
+
+  it("refuses a count longer than the conversation", () => {
+    expect(() => render(5, lead, false)).toThrow(
+      expect.objectContaining({
+        problem: expect.objectContaining({
+          code: "invalid_request",
+          context: { parameter: "cacheSystemMessages" },
         }),
       }),
     );
