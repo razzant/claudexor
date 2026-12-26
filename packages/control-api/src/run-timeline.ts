@@ -182,8 +182,10 @@ function readEventsSnapshot(rec: RunDirCarrier, maxBytes?: number): RunEventsRea
       let carry = "";
       const startOffset = maxBytes === undefined ? 0 : Math.max(0, end - maxBytes);
       if (maxBytes !== undefined) integrity.tailTruncated = startOffset > 0;
+      // From one byte earlier, the skip ends at the LF before a line the tail starts
+      // at, and otherwise drops the line it cuts into.
       let skipPartialLine = startOffset > 0;
-      for (let offset = startOffset; offset < end;) {
+      for (let offset = Math.max(0, startOffset - 1); offset < end;) {
         const read = readSync(fd, buf, 0, Math.min(buf.length, end - offset), offset);
         if (read === 0) throw new Error("Run events changed while reading");
         offset += read;

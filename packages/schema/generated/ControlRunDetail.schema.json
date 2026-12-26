@@ -219,7 +219,7 @@
                   "valuationKnowledge"
                 ],
                 "additionalProperties": false,
-                "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit."
+                "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit. In an attempt list built from an unsettled run's events, cash beside a nonzero unknownUsd keeps cashKnowledge 'estimated', and cashUsd is then only the known part; a settled record says 'unknown' for the same mix unless the unknown amount is proven included."
               },
               "creditAdmissions": {
                 "type": "array",
@@ -1902,11 +1902,11 @@
                 "number",
                 "null"
               ],
-              "description": "Settled cash in USD; null when unknown."
+              "description": "Cash in USD: settled or, before anything settles, the estimated sum of reported amounts that are all cash; null when unknown."
             },
             "spendEstimated": {
               "type": "boolean",
-              "description": "True when settled cash is estimated rather than exact."
+              "description": "True when cash, settled or not, is not exact: estimated, or unknown beside a null spendUsd. Read spendUsd and the budget's cashKnowledge to tell which."
             },
             "inputTokens": {
               "anyOf": [
@@ -4427,7 +4427,7 @@
                 "estimated",
                 "unknown"
               ],
-              "description": "Cash certainty from the ledger; explicit unknown keeps spendUsd null independently of valuation."
+              "description": "Cash certainty from the ledger or a decision whose total is unknown or, before cash settles, from what the reported amounts state they are, unknown if a bounded read missed some; explicit unknown keeps spendUsd null independently of valuation. Absent when none states it."
             },
             "paidBudget": {
               "$ref": "#/definitions/ControlRunDetail/properties/summary/properties/paidBudget",
@@ -4437,12 +4437,9 @@
               "description": "Incremental-cash budget: explicitly unlimited or a finite non-negative USD cap."
             },
             "spendUsd": {
-              "type": [
-                "number",
-                "null"
-              ],
+              "$ref": "#/definitions/ControlRunDetail/properties/summary/properties/spendUsd",
               "default": null,
-              "description": "CASH spend so far in USD; null when unknown."
+              "description": "Cash in USD: settled or, before anything settles, the estimated sum of reported amounts that are all cash; null when unknown."
             },
             "controllableSpendUsd": {
               "type": [
@@ -4450,7 +4447,7 @@
                 "null"
               ],
               "default": null,
-              "description": "Cash governed by the finite cap: settled amounts on routes Claudexor controls; null when that cash is unknown. spendUsd can still be null when an included subscription reports no actual debit."
+              "description": "Cash governed by the finite cap: settled amounts on routes Claudexor controls or, before anything settles, the estimated sum of reported amounts that are all cash; null when that cash is unknown. spendUsd can still be null when an included subscription reports no actual debit."
             },
             "valuationUsd": {
               "type": [
@@ -4468,7 +4465,7 @@
                 "unknown"
               ],
               "default": "unknown",
-              "description": "Confidence of valuationUsd: 'estimated' when token-derived, 'unknown' when no usage was reported (valuationUsd is then null), 'exact' when natively priced."
+              "description": "Confidence of valuationUsd: 'estimated' when token-derived or not settled yet, whatever its price source, 'unknown' when no usage was reported or an amount's meaning is unknown (valuationUsd is then null), 'exact' when settled at a native price."
             },
             "remainingUsd": {
               "type": [
@@ -4481,7 +4478,7 @@
             "estimated": {
               "type": "boolean",
               "default": false,
-              "description": "True when settled cash is estimated rather than exact; subscription valuation confidence is reported separately."
+              "description": "True when cash, settled or not, is not exact: estimated, or unknown beside a null spendUsd. Read cashKnowledge and spendUsd to tell which; subscription valuation confidence is reported separately."
             },
             "source": {
               "type": "string",
@@ -4501,7 +4498,7 @@
                 "incomplete",
                 "unavailable"
               ],
-              "description": "Integrity of the canonical events this spend fallback read: 'incomplete' when malformed/non-object event lines were skipped, 'unavailable' when the events file was unreadable, else 'complete'. A non-complete value means the projected spend may disagree with disk truth.",
+              "description": "Integrity of the canonical events this spend fallback read: 'incomplete' when malformed/non-object event lines were skipped or a bounded history read missed the start of an unsettled run, 'unavailable' when the events file was unreadable, else 'complete'. A non-complete value means the projected spend may disagree with disk truth.",
               "default": "complete"
             }
           },

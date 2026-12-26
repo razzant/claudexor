@@ -706,7 +706,7 @@
                           "number",
                           "null"
                         ],
-                        "description": "Settled cash in USD; null when unknown."
+                        "description": "Cash in USD: settled or, before anything settles, the estimated sum of reported amounts that are all cash; null when unknown."
                       },
                       "outputReadyState": {
                         "type": "string",

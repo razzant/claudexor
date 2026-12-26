@@ -8976,17 +8976,18 @@ leaves an unpriced try of the same attempt, earlier or later, unknown. Each
 lane's `budget.observation` spend row reports one usage amount and names its
 meaning in `amount_kind`; a review panel writes one aggregate row after its
 settlement, with separate cash, valuation and unknown totals and no
-`amount_kind`. A zero row is evidence of that amount only. Before the first
-settlement the budget projection reads as it did before zero rows existed: spend
-is the sum of nonzero spend rows, or else of reported usage costs, and is always
-estimated, with `remainingUsd` derived from that estimate; valuation is the
-estimated sum of nonzero rows; `cashKnowledge` is absent. A zero row adds no
-total, certainty or valuation there, because the attempt's other tries may still
-be unpriced. An exact total, an exact `$0` included, comes only from the ledger's
-`budget.cash` and the decision record. From the first settlement on, the reading
-is the latest settlement's cumulative disclosure, as before: an attempt still
-running when another settles shows at its own settlement, and that now includes
-a settled zero valuation.
+`amount_kind`. Before the first settlement the budget projection counts each amount
+once, from its row or, if it has none, its harness event, by stated origin:
+`amount_kind`, `usage.cost_basis`, or the route its try declared (an API key's is
+cash, a `vendor_native` one `unknown`). All-cash amounts, zeros included, make an
+`estimated` total; any other leaves cash `unknown` and `spendUsd` null. If none
+has an origin, the old estimate stays, without `cashKnowledge`. After a settlement
+the latest cumulative `budget.cash` is read; an attempt cut before its own
+settlement never shows. An authoritative decision comes before all of these: one
+with an amount, or with a null total beside a present `controllable_cash_usd`
+(itself null or not), which is `unknown`. An older null total without that key
+falls back to the settlement. Without an authoritative decision or a settlement, a
+truncated history tail reads `unknown` and `incomplete`.
 Persisted routing cost averages carry a cost-evidence generation in the existing
 metrics file. Older unclassified costs are read as unknown while duration,
 sample counts and auth routing survive. A new explicitly unpriced attempt
@@ -10274,12 +10275,17 @@ intent/submission/observation, prospective billing, and observed cash/valuation/
 unknown amounts with independent knowledge. The optional
 `attemptExecution` array on `ControlRunDetail`, also projected by MCP run reads,
 contains `attemptId`, `harnessId`, and optional `processing`,
-`processingCostBasis` and `usageCost` from those existing attempt records.
+`processingCostBasis` and `usageCost` from those records. A terminal run with no
+settlement, decision amount or telemetry file, even an unreadable or refused one,
+lists its started attempts from events once any amount states its meaning: never
+`exact`, with no `usageCost` if none was reported and without a review panel's
+cash. There, cash beside a nonzero `unknownUsd` keeps `cashKnowledge: estimated`,
+and `cashUsd` is only the known part; a settled record says `unknown` for the same
+mix unless the unknown amount is proven included.
 `usageCost` carries `cashUsd`, `valuationUsd`, `unknownUsd`, `cashKnowledge`
 and `valuationKnowledge`. `unknownUsd` is a reported amount whose meaning is
-unknown, not an estimate of all unobserved spending; zero components with
-unknown knowledge do not prove zero cost. Clients can consume these facts
-without fetching raw telemetry or reconstructing receipts.
+unknown, not an estimate of unobserved spending; zeros with unknown knowledge
+do not prove zero cost.
 
 Attempt `usage` and run `usage_totals` optionally include `input_token_usage`:
 complete input `total_tokens`, `cache_read_tokens`, and `cache_write_tokens`, each

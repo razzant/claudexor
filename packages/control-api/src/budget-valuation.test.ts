@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { budgetValuation, foldBudgetEvents } from "./budget-valuation.js";
+import { budgetValuation, foldBudgetEvents, reportedCash } from "./budget-valuation.js";
 
 const budgetValuationFromEvents = (events: Record<string, unknown>[]) =>
   budgetValuation(foldBudgetEvents(events));
@@ -127,16 +127,15 @@ describe("budgetValuationFromEvents (QA-023c)", () => {
     },
   );
 
-  it("still reads a positive spend row as the legacy estimated valuation", () => {
-    expect(
-      budgetValuationFromEvents([
-        {
-          type: "budget.observation",
-          payload: { kind: "spend", usd: 0, amount_kind: "valuation" },
-        },
-        { type: "budget.observation", payload: { kind: "spend", usd: 0.5, amount_kind: "cash" } },
-      ]),
-    ).toEqual({ valuationUsd: 0.5, valuationKnowledge: "estimated" });
+  it("reads a paid amount as cash, never as a valuation", () => {
+    const events = [
+      { type: "budget.observation", payload: { kind: "spend", usd: 0.5, amount_kind: "cash" } },
+    ];
+    expect(budgetValuationFromEvents(events)).toEqual({
+      valuationUsd: null,
+      valuationKnowledge: "unknown",
+    });
+    expect(reportedCash(foldBudgetEvents(events))).toEqual({ usd: 0.5, knowledge: "estimated" });
   });
 
   it("falls back to summed budget.observation for runs predating budget.cash", () => {
@@ -146,5 +145,34 @@ describe("budgetValuationFromEvents (QA-023c)", () => {
     ]);
     expect(v.valuationUsd).toBeCloseTo(0.03, 6);
     expect(v.valuationKnowledge).toBe("estimated");
+  });
+});
+
+describe("a panel aggregate read without its settlement", () => {
+  const panel = (cash_usd: number, valuation_usd: number, unknown_usd: number) =>
+    foldBudgetEvents([
+      {
+        type: "budget.observation",
+        payload: {
+          harness_id: "review-panel",
+          kind: "spend",
+          usd: cash_usd + valuation_usd + unknown_usd,
+          cash_usd,
+          valuation_usd,
+          unknown_usd,
+          estimated: false,
+        },
+      },
+    ]);
+
+  it.each([
+    ["cash", panel(0.2, 0, 0), { usd: 0.2, knowledge: "estimated" }, null],
+    ["valuation", panel(0, 0.3, 0), { usd: null, knowledge: "unknown" }, 0.3],
+    ["cash beside valuation", panel(0.2, 0.3, 0), { usd: null, knowledge: "unknown" }, 0.3],
+    ["valuation beside unknown", panel(0, 0.3, 0.1), { usd: null, knowledge: "unknown" }, null],
+    ["zeros of unstated meaning", panel(0, 0, 0), { usd: null, knowledge: "unknown" }, null],
+  ])("keeps its components apart: %s", (_name, fold, cash, valuationUsd) => {
+    expect(reportedCash(fold)).toEqual(cash);
+    expect(budgetValuation(fold).valuationUsd).toBe(valuationUsd);
   });
 });

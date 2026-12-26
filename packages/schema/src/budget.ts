@@ -36,18 +36,24 @@ export const UsageCostSummary = z
   })
   .strict()
   .describe(
-    "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit.",
+    "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit. In an attempt list built from an unsettled run's events, cash beside a nonzero unknownUsd keeps cashKnowledge 'estimated', and cashUsd is then only the known part; a settled record says 'unknown' for the same mix unless the unknown amount is proven included.",
   );
 export type UsageCostSummary = z.infer<typeof UsageCostSummary>;
 
-/** Run budget projection fields: the part of cash a finite cap governs and what
- * remains of that cap. */
+/** Run budget projection fields: the run's cash, the part of it a finite cap governs
+ * and what remains of that cap. */
+export const RunCashUsd = z
+  .number()
+  .nullable()
+  .describe(
+    "Cash in USD: settled or, before anything settles, the estimated sum of reported amounts that are all cash; null when unknown.",
+  );
 export const ControllableSpendUsd = z
   .number()
   .nullable()
   .default(null)
   .describe(
-    "Cash governed by the finite cap: settled amounts on routes Claudexor controls; null when that cash is unknown. spendUsd can still be null when an included subscription reports no actual debit.",
+    "Cash governed by the finite cap: settled amounts on routes Claudexor controls or, before anything settles, the estimated sum of reported amounts that are all cash; null when that cash is unknown. spendUsd can still be null when an included subscription reports no actual debit.",
   );
 export const RemainingCapUsd = z
   .number()

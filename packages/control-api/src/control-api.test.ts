@@ -9325,6 +9325,7 @@ describe("DaemonControlApiServer", () => {
           budget: Record<string, unknown>;
         };
         expect(body.budget).toMatchObject({
+          cashKnowledge: "unknown",
           spendUsd: null,
           controllableSpendUsd: 0.4,
           remainingUsd: 1.6,
