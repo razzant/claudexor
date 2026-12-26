@@ -760,21 +760,24 @@ describe("DaemonRunScopeIndex", () => {
     expect(reads.tables).toBeLessThan(12);
   });
 
-  it("start: a look that could not finish leaves its rows to the next start, and is not repeated row by row", async () => {
+  it("start: a look that could not finish leaves the rows it saw nobody for to the next start, and only a row with somebody is reaped", async () => {
     const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
     const cut = settledOutcome({ settled: false, incomplete: true });
     const failed = settledOutcome({ settled: false, census: "failed", censusFailure: "ps failed" });
-    const marked = Array.from({ length: 3 }, () => mintRunScopeMarker()) as [
-      string,
-      string,
-      string,
-    ];
-    const reaper = fakeReaper({ [marked[0]]: cut, [marked[1]]: failed });
+    const marked = Array.from({ length: 4 }, () => mintRunScopeMarker());
+    const [first, second, , seen] = marked as [string, string, string, string];
+    const reaper = fakeReaper({ [first]: cut, [second]: failed });
+    const reap = async (opts: ScopeReapOptions) => {
+      const outcome = await reaper.reap(opts);
+      return opts.marker === seen && opts.lookOnly
+        ? { ...cut, unreadable: [{ pid: 7, reason: "seen_not_measured" }] }
+        : outcome;
+    };
     const make = () =>
       new DaemonRunScopeIndex({
         path,
         identity: fakeIdentity({}),
-        reap: reaper.reap,
+        reap,
         table: fakeTable([]),
         roots: () => [],
       });
@@ -799,10 +802,12 @@ describe("DaemonRunScopeIndex", () => {
       "UNRESOLVED",
       "UNRESOLVED",
       "settled",
+      "settled",
     ]);
-    expect(reaper.calls.map((call) => [call.marker, call.lookOnly])).toEqual(
-      marked.map((marker) => [marker, true]),
-    );
+    expect(reaper.calls.map((call) => [call.marker, call.lookOnly])).toEqual([
+      ...marked.map((marker) => [marker, true]),
+      [seen, undefined],
+    ]);
     expect(make().list()).toMatchObject([
       { run_id: "run-0", state: "unresolved", outcome: { incomplete: true } },
       { run_id: "run-1", state: "unresolved", outcome: { census: "failed" } },

@@ -4,8 +4,8 @@
  *
  * A life may leave hundreds of rows with nothing running any more. One look at the
  * processes answers for all of them; only a row it finds somebody alive for is reaped,
- * one after another, each with a settlement deadline of its own. A look that could not
- * finish leaves its rows for the next start.
+ * one after another, each with a settlement deadline of its own. Where the look could
+ * not finish and saw nobody, the row is left for the next start.
  */
 import type {
   KnownProcessIdentity,
@@ -15,7 +15,7 @@ import type {
 } from "@claudexor/core";
 import { reapSources, type RunScopeEntry } from "./run-scope-index-rows.js";
 
-/** The one look's budget, for every row at once; its reads end sooner by their own limits. */
+/** The look's budget: the rows share its few reads, which end sooner by their own limits. */
 const LOOK_DEADLINE_MS = 30_000;
 
 export interface StartSettlementDeps {

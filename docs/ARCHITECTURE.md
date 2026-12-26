@@ -7251,8 +7251,8 @@ longer live BEFORE this sweep and never touches a marker absent from the index
 (`run-scope-start.ts`). Admission waits for it, so one look at the processes, which signals
 nobody, first answers for all these entries at once: the ones with nothing alive are retired by
 it, however many a life left. Only an entry the look found somebody alive for is reaped, one
-after another, each with its own settlement deadline. A look that failed or ran out of its 30 s
-leaves its entries `unresolved` for the start after it.
+after another, each with its own settlement deadline. Where the look failed or ran out of its
+30 s and saw nobody, the entry stays `unresolved` for the start after it.
 Limits are disclosed, never failures: Windows has no environment census
 (`tree_only`, and such entries are retired after disclosure); on macOS SIP
 hides Apple platform-binary environments, so a system binary started in the

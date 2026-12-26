@@ -556,6 +556,17 @@ describe("one look instead of a reap", () => {
   it("lists what is alive after a single scan, measures and signals nothing, and never joins a reap", async () => {
     const world = fakeWorld({ procs: [{ pid: 10, marker: A }], immortal: [10] });
     const row: ProcessTableRow = { pid: 20, ppid: 1, pgid: 20, birth: "x" };
+    // Another process got the number of a recorded group whose leader has no known birth.
+    const reused: ProcessTableRow = { pid: 40, ppid: 1, pgid: 40, birth: "x" };
+    const leader = (token: string) =>
+      ({
+        status: "known",
+        pid: 40,
+        platform: "linux",
+        source: "procfs_stat",
+        startToken: `linux:${token}`,
+        processGroupId: 40,
+      }) as const;
     let confirms = 0;
     let tableRows = 0;
     const reaper = new ScopeReaper();
@@ -563,6 +574,7 @@ describe("one look instead of a reap", () => {
       reaper.reap({
         marker,
         captured,
+        rootGroups: [{ pgid: 40, leaderPid: 40, leaderBirth: null, leaderIdentity: leader("1") }],
         lookOnly: true,
         census: {
           ...world.census,
@@ -572,12 +584,13 @@ describe("one look instead of a reap", () => {
           },
         },
         identity: {
-          read: async () => {
-            throw new Error("a look measures nobody");
+          read: async (pid) => {
+            if (pid !== 40) throw new Error("a look measures no member");
+            return leader("2");
           },
         },
         table: {
-          snapshot: async () => [row],
+          snapshot: async () => [row, reused],
           row: async () => {
             tableRows += 1;
             return row;
@@ -609,6 +622,7 @@ describe("one look instead of a reap", () => {
     expect(await look(B, [{ pid: 30, pgid: 30, birth: "x" }])).toMatchObject({
       settled: true,
       unreadable: [],
+      reusedGroups: [40],
     });
     expect([confirms, tableRows]).toEqual([0, 0]);
   });

@@ -170,9 +170,10 @@ export interface ScopeReapOptions {
   /** Never signalled whatever the census says (default pid 1 and this process). */
   excludePids?: readonly number[];
   /**
-   * One look instead of a reap: a single scan, and nothing it finds is measured,
-   * signalled or waited for. `settled` then says that nothing of the scope is alive;
-   * whatever was found is listed as `unreadable`, for a real reap to prove and end.
+   * One look instead of a reap: a single scan, and no member it finds is measured,
+   * signalled or waited for (only who now leads a recorded group is read, as in any
+   * scan). `settled` then says that nothing of the scope is alive; whatever was found
+   * is listed as `unreadable`, for a real reap to prove and end.
    */
   lookOnly?: boolean;
   platform?: string;
