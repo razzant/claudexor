@@ -1,44 +1,59 @@
-import { spawnProcess } from "@claudexor/core";
+import { join } from "node:path";
+import { observeHarnessProgram, spawnProcess } from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { asObject, type CodexAppServerRunInput, type JsonObject } from "./app-server-protocol.js";
 import type { CodexCleanupEvidence } from "./app-server-threads.js";
+import {
+  contextWindowTokens,
+  openCodexCatalogWindows,
+  readCodexCatalogWindows,
+  type CodexCatalogWindows,
+} from "./catalog-windows.js";
+import { codexCatalogCacheKey } from "./effort-probe.js";
+import { probeEnv } from "./missing-cli.js";
+import { codexFileVersion } from "./profile-login-identity.js";
+import { CODEX_PROGRAM } from "./program.js";
+import { readingDeadline } from "./reading-deadline.js";
 import { CodexReasoningModeRefusal } from "./reasoning-mode.js";
 
-const CONFIG_READ_MS = 1_500;
-const CATALOG_READ_MS = 5_000;
+/** Readable time (reading-deadline.ts) for one app-server answer. */
+const RPC_READ_MS = 10_000;
+/** Readable time for the whole model list, a separate process with a large answer. */
+const CATALOG_READ_MS = 20_000;
+/** After this time by the clock a longer window from an earlier list is enough. */
+const CATALOG_RECALL_MS = 5_000;
 const CATALOG_BYTES = 4 * 1024 * 1024;
 
+type DefaultReason = NonNullable<HarnessEvent["native_context_window_default_reason"]>;
 type Request = (method: string, params: JsonObject, taint?: boolean) => Promise<JsonObject>;
-
-export function contextWindowTokens(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
-}
 
 async function probe(
   request: Request,
   method: string,
   params: JsonObject,
-): Promise<JsonObject | null> {
-  let timer: NodeJS.Timeout | undefined;
+): Promise<JsonObject | "late" | null> {
+  let disarm: (() => void) | undefined;
   try {
     return await Promise.race([
       request(method, params, false),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), CONFIG_READ_MS);
+      new Promise<"late">((resolve) => {
+        disarm = readingDeadline(RPC_READ_MS, () => resolve("late"));
       }),
     ]);
   } catch (error) {
     if (error instanceof CodexReasoningModeRefusal) throw error;
     return null; // Optional discovery must not taint or disclose the normal run.
   } finally {
-    clearTimeout(timer);
+    disarm?.();
   }
 }
 
+/** `signal` is the run's Stop, `late` this read's own deadline. */
 async function readNativeCatalog(
   input: CodexAppServerRunInput,
   signal: AbortSignal,
+  late: AbortSignal,
   unconfirmed: (event: CodexCleanupEvidence) => void,
 ): Promise<unknown> {
   // Let Codex own authenticated freshness/identity and native defaults. No browser,
@@ -59,8 +74,11 @@ async function readNativeCatalog(
       cwd: input.spec.cwd,
       env: input.env,
       inheritEnv: input.spec.env_inheritance,
-      abortSignal: AbortSignal.any([signal, oversized.signal]),
-      timeoutMs: CATALOG_READ_MS,
+      // No `timeoutMs`: that clock also runs while this process cannot read.
+      abortSignal: AbortSignal.any([signal, late, oversized.signal]),
+      // A prompt-free read has nothing to wind down: end its tree at once.
+      cancelSignal: "SIGKILL",
+      cancelKillDelayMs: 0,
       allowUnconfirmedReadEnd: true,
       stdoutFraming: "lf",
       streamLimits: { stdoutFrameBytes: CATALOG_BYTES, queuedFrames: 1, stderrBytes: 8_192 },
@@ -81,36 +99,102 @@ async function readNativeCatalog(
     : null;
 }
 
-/** Use only an unambiguous exact slug from the same native binary/profile/cwd. */
+/** Whose list this is: the effort cache's identity, the version of the login file and
+ * the service addresses in effect. These sizes have no age limit, so a login made
+ * outside the daemon must change their key. Null when any part cannot be established:
+ * such a list is read as usual, but neither remembered nor replaced by an earlier one. */
+async function catalogIdentity(
+  { bin, env }: CodexAppServerRunInput,
+  addresses: unknown[],
+): Promise<string | null> {
+  try {
+    const login = await codexFileVersion(join(env["CODEX_HOME"]!, "auth.json"));
+    const observed = await observeHarnessProgram(CODEX_PROGRAM, env, bin, { probe: false });
+    return login && observed.program
+      ? JSON.stringify([codexCatalogCacheKey(bin, probeEnv(env), observed.key), login, addresses])
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `model`'s longer window from the list read now, or from an earlier list once this
+ * read is late. Without a longer window there the read goes on up to its own bound. */
+async function catalogWindow(
+  input: CodexAppServerRunInput,
+  addresses: unknown[],
+  model: string,
+  signal: AbortSignal,
+  live: () => boolean,
+  unconfirmed: (event: CodexCleanupEvidence) => void,
+): Promise<number | DefaultReason> {
+  const cache = openCodexCatalogWindows();
+  const identity = await catalogIdentity(input, addresses);
+  if (!live()) return "not_established"; // Stopped meanwhile: launch nothing.
+  const unchanged = async () =>
+    identity !== null && (await catalogIdentity(input, addresses)) === identity ? identity : null;
+  const earlier = async () => {
+    const key = await unchanged();
+    return key === null ? undefined : cache.longer(key, model);
+  };
+  const late = new AbortController();
+  const recall = (): void =>
+    void earlier().then((window) => {
+      if (window !== undefined) late.abort();
+    });
+  const disarmRecall = readingDeadline(CATALOG_RECALL_MS, recall, CATALOG_RECALL_MS);
+  const disarm = readingDeadline(CATALOG_READ_MS, () => late.abort());
+  let windows: CodexCatalogWindows | null = null;
+  try {
+    windows = readCodexCatalogWindows(
+      await readNativeCatalog(input, signal, late.signal, unconfirmed),
+    );
+  } catch {
+    // An older CLI, a failed read, an unrecognized reply, or a list this read cut off.
+  } finally {
+    disarmRecall();
+    disarm();
+  }
+  if (!windows) {
+    if (!late.signal.aborted) return "not_established";
+    return (await earlier()) ?? "model_list_late";
+  }
+  // A login that changed during the read leaves unknown whose list this is.
+  const key = await unchanged();
+  if (key !== null) cache.remember(key, windows);
+  const longer = windows.get(model);
+  return longer === undefined ? "not_established" : (longer ?? "no_longer_window");
+}
+
+/** The longer window to request, or why the native default stays. Use only an
+ * unambiguous exact slug from the same native binary/profile/cwd. Once the run is
+ * no longer live the caller dispatches nothing, and the answer means nothing. */
 export async function codexDefaultContextWindow(
   input: CodexAppServerRunInput,
   request: Request,
   signal: AbortSignal,
   live: () => boolean,
   unconfirmed: (event: CodexCleanupEvidence) => void,
-): Promise<number | null> {
+): Promise<number | DefaultReason> {
   const { spec, env } = input;
-  if (!input.managedSubscription || !env["CODEX_HOME"] || !live()) return null;
+  if (!input.managedSubscription || !env["CODEX_HOME"] || !live()) return "not_established";
   // Reading the current config tells us nothing about the saved model of a model-less resume.
-  if (spec.resume_session_id && !spec.model_hint) return null;
-  const config = asObject(
-    (
-      await probe(request, "config/read", {
-        cwd: spec.cwd,
-        includeLayers: false,
-      })
-    )?.["config"],
-  );
-  if (!config || !live() || config["model_context_window"] !== null) return null;
+  if (spec.resume_session_id && !spec.model_hint) return "not_established";
+  const settings = await probe(request, "config/read", { cwd: spec.cwd, includeLayers: false });
+  if (settings === "late") return "settings_late";
+  const config = asObject(settings?.["config"]);
+  if (!config || !live()) return "not_established";
+  if (contextWindowTokens(config["model_context_window"]) !== null) return "explicit_window";
+  if (config["model_context_window"] !== null) return "not_established";
   // Legacy config/read reports the selected profile separately from the top-level
   // model and provider. Leave the merge to Codex rather than guessing its result.
-  if (config["profile"] != null) return null;
+  if (config["profile"] != null) return "not_established";
   const provider = config["model_provider"];
-  if (provider !== null && provider !== "openai") return null;
+  if (provider !== null && provider !== "openai") return "not_established";
   // The built-in provider ID survives an explicit catalog URL override.
   const openaiProvider = asObject(asObject(config["model_providers"])?.["openai"]);
   if (config["model_catalog_json"] != null || openaiProvider?.["model_catalog_url"] != null)
-    return null;
+    return "not_established";
   if (spec.resume_session_id) {
     // Confirm the persisted provider without loading turns. Resume may retain it
     // even when supplied a new model, so the effective cwd config alone is not proof.
@@ -118,35 +202,34 @@ export async function codexDefaultContextWindow(
       threadId: spec.resume_session_id,
       includeTurns: false,
     });
+    if (result === "late") return "session_late";
     const thread = asObject(result?.["thread"]);
     if (thread?.["id"] !== spec.resume_session_id || thread["modelProvider"] !== "openai")
-      return null;
+      return "not_established";
   }
   let model = spec.model_hint ?? config["model"];
   if (model === null && live()) {
     const reply = await probe(request, "model/list", {});
+    if (reply === "late") return "default_model_late";
     const data = reply?.["data"];
-    if (reply?.["nextCursor"] !== null || !Array.isArray(data)) return null;
+    if (reply?.["nextCursor"] !== null || !Array.isArray(data)) return "not_established";
     const rows = data.map(asObject);
-    if (rows.some((row) => typeof row?.["isDefault"] !== "boolean")) return null;
+    if (rows.some((row) => typeof row?.["isDefault"] !== "boolean")) return "not_established";
     const defaults = rows.filter((row) => row?.["isDefault"] === true);
-    if (defaults.length !== 1) return null;
+    if (defaults.length !== 1) return "not_established";
     model = defaults[0]?.["model"];
   }
-  if (typeof model !== "string" || !model.trim() || !live()) return null;
-  try {
-    const rows = asObject(await readNativeCatalog(input, signal, unconfirmed))?.["models"];
-    if (!Array.isArray(rows) || !live()) return null;
-    const matches = rows.map(asObject).filter((row) => row?.["slug"] === model);
-    if (matches.length !== 1) return null;
-    const ordinary = contextWindowTokens(matches[0]?.["context_window"]);
-    const maximum = contextWindowTokens(matches[0]?.["max_context_window"]);
-    return ordinary !== null && maximum !== null && maximum > ordinary ? maximum : null;
-  } catch {
-    return null; // An older CLI, failed catalog read or unrecognized reply changes nothing.
-  }
+  if (typeof model !== "string" || !model.trim() || !live()) return "not_established";
+  // Another address can serve another list to the same login.
+  const addresses = [
+    config["chatgpt_base_url"],
+    config["openai_base_url"],
+    openaiProvider?.["base_url"],
+  ];
+  return await catalogWindow(input, addresses, model, signal, live, unconfirmed);
 }
 
+type Receipt = Pick<HarnessEvent, "native_context_window" | "native_context_window_default_reason">;
 type RootFrame = { notification: JsonObject; turn: string | null; value?: number };
 
 /**
@@ -159,6 +242,8 @@ type RootFrame = { notification: JsonObject; turn: string | null; value?: number
  */
 export class CodexContextWindow {
   requested: number | null = null;
+  /** Why no longer window is requested; unset before that choice and when one is. */
+  defaultReason?: DefaultReason;
   private observed: number | null = null;
   /** Latest root turn started, in arrival order and in applied order. */
   private latestArrived: string | null = null;
@@ -168,10 +253,7 @@ export class CodexContextWindow {
   private ownsLater = false;
   private pending: RootFrame[] = [];
   // The arrival reader can advance past several turns before the stream drains.
-  private readonly updates = new WeakMap<
-    JsonObject,
-    NonNullable<HarnessEvent["native_context_window"]>
-  >();
+  private readonly updates = new WeakMap<JsonObject, Receipt>();
 
   requestSentHandler(params: JsonObject): (() => void) | undefined {
     const window = contextWindowTokens(asObject(params["config"])?.["model_context_window"]);
@@ -196,10 +278,7 @@ export class CodexContextWindow {
         this.owned.add(frame.turn);
     this.pending = [];
     for (const frame of frames) this.apply(frame);
-    return {
-      ...event,
-      native_context_window: { requested_tokens: this.requested, observed_tokens: null },
-    };
+    return { ...event, ...this.receipt(null) };
   }
 
   /** A root `turn/started`, on arrival. */
@@ -246,15 +325,16 @@ export class CodexContextWindow {
         session_id,
         ts: nowIso(),
         payload: { buffered: true },
-        native_context_window: receipt,
+        ...receipt,
       }
     );
   }
 
-  receipt(): NonNullable<HarnessEvent["native_context_window"]> {
+  /** Both fields together: a later receipt replaces an earlier one whole. */
+  receipt(observed_tokens = this.observed): Receipt {
     return {
-      requested_tokens: this.requested,
-      observed_tokens: this.observed,
+      native_context_window: { requested_tokens: this.requested, observed_tokens },
+      ...(this.defaultReason ? { native_context_window_default_reason: this.defaultReason } : {}),
     };
   }
 }

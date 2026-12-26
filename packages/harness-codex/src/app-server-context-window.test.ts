@@ -411,7 +411,7 @@ describe("managed native Codex context window", () => {
   });
 
   it.each([
-    ["explicit window", { config: { model_context_window: 64_000 } }, false],
+    ["explicit window", { config: { model_context_window: 64_000 } }, false, "explicit_window"],
     ["unknown window setting", { config: { model_context_window: undefined } }, false],
     ["custom provider", { config: { model_provider: "elsewhere" } }, false],
     ["custom catalog", { config: { model_catalog_json: "custom.json" } }, false],
@@ -483,10 +483,21 @@ describe("managed native Codex context window", () => {
     ["bad catalog JSON", { catalogLines: ["[broken"] }, true],
     ["catalog from other model", { models: [{ ...ROW, slug: "different" }] }, true],
     ["ambiguous model", { models: [ROW, ROW] }, true],
-    ["missing maximum", { models: [{ ...ROW, max_context_window: null }] }, true],
-    ["unextended model", { models: [{ ...ROW, max_context_window: ROW.context_window }] }, true],
+    [
+      "missing maximum",
+      { models: [{ ...ROW, max_context_window: null }] },
+      true,
+      "no_longer_window",
+    ],
+    [
+      "unextended model",
+      { models: [{ ...ROW, max_context_window: ROW.context_window }] },
+      true,
+      "no_longer_window",
+    ],
+    ["unreadable maximum", { models: [{ ...ROW, max_context_window: "872000" }] }, true],
     ["failed catalog process", { catalogFails: true }, true],
-  ] as const)("keeps native defaults: %s", async (_label, raw, probed) => {
+  ] as const)("keeps native defaults: %s", async (_label, raw, probed, reason?: string) => {
     const options = raw as Parameters<typeof runFixture>[0];
     const { launches, thread, completed } = await runFixture({ ...options, observed: null });
     expect(launches).toHaveLength(probed ? 2 : 1);
@@ -495,6 +506,15 @@ describe("managed native Codex context window", () => {
       requested_tokens: null,
       observed_tokens: null,
     });
+    expect(completed.native_context_window_default_reason).toBe(reason ?? "not_established");
+  });
+
+  it("carries the reason beside every receipt of the run", async () => {
+    const { events } = await runFixture({ config: { model_context_window: 64_000 } });
+    const receipts = events.filter(({ native_context_window }) => native_context_window);
+    expect(receipts.map(({ type }) => type)).toEqual(["started", "status", "completed"]);
+    for (const event of receipts)
+      expect(event.native_context_window_default_reason).toBe("explicit_window");
   });
 
   it.each([-1, 1])("honors the aggregate catalog byte limit (offset %i)", async (delta) => {

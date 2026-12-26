@@ -5,7 +5,7 @@ import {
   createAttemptTelemetry,
   observeAttemptTelemetry,
 } from "./attemptTelemetry.js";
-import { RunTelemetry, type HarnessEvent } from "@claudexor/schema";
+import { AttemptTelemetryRecord, RunTelemetry, type HarnessEvent } from "@claudexor/schema";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
 import { dominantHarnessFailureCategory } from "./harnessFailure.js";
 
@@ -35,6 +35,31 @@ it("retains the two native context numbers and clears the receipt before a retry
   const next = { requested_tokens: 500_000, observed_tokens: null };
   observeAttemptTelemetry(t, ev({ type: "completed", native_context_window: next }));
   expect(attemptTelemetryRecord("a01", "codex", t).native_context_window).toEqual(next);
+});
+
+it("records why the ordinary window was kept until a later try asks for a longer one", () => {
+  const t = fresh();
+  const kept = { requested_tokens: null, observed_tokens: 258_400 };
+  const reason = "model_list_late";
+  observeAttemptTelemetry(
+    t,
+    ev({
+      type: "completed",
+      native_context_window: kept,
+      native_context_window_default_reason: reason,
+    }),
+  );
+  const record = attemptTelemetryRecord("a01", "codex", t);
+  expect(record.native_context_window).toEqual(kept);
+  expect(record.native_context_window_default_reason).toBe(reason);
+  expect(AttemptTelemetryRecord.parse(record).native_context_window_default_reason).toBe(reason);
+
+  beginNativeRetry(t);
+  const long = { requested_tokens: 872_000, observed_tokens: 828_400 };
+  observeAttemptTelemetry(t, ev({ type: "completed", native_context_window: long }));
+  expect(
+    attemptTelemetryRecord("a01", "codex", t).native_context_window_default_reason,
+  ).toBeUndefined();
 });
 
 describe("transient failure taxonomy (GH #31)", () => {

@@ -94,7 +94,10 @@ export interface AttemptTelemetry
   effortResolution?: EffortResolution;
   /** Last raw request-size receipt before dispatch (#147). */
   rawContext?: RawContextReceipt;
-  nativeContextWindow?: HarnessEvent["native_context_window"];
+  nativeContextWindow?: Pick<
+    HarnessEvent,
+    "native_context_window" | "native_context_window_default_reason"
+  >;
   requestRequirements: RequestRequirementResolution[];
   toolErrors: ToolErrorRecord[];
   /** tool_result events without a status field: never silently treated as ok. */
@@ -237,7 +240,12 @@ export function browserUnused(t: AttemptTelemetry): boolean {
 
 /** On Stop retain physical context/effort receipts and unknown delivery, not drained output. */
 export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, stopped = false) {
-  if (ev.native_context_window) t.nativeContextWindow = ev.native_context_window;
+  // Every receipt carries the reason with it, so one event replaces both.
+  if (ev.native_context_window)
+    t.nativeContextWindow = {
+      native_context_window: ev.native_context_window,
+      native_context_window_default_reason: ev.native_context_window_default_reason,
+    };
   if (ev.effort_resolution) t.effortResolution = ev.effort_resolution;
   // A rotated try's receipt needs its own profile even if Stop preceded the fold.
   if (ev.credential_profile_id && (!stopped || ev.effort_resolution))
@@ -612,7 +620,7 @@ export function attemptTelemetryRecord(
     effort_resolution: t.effortResolution,
     request_refusal: t.requestRefusal,
     raw_context: t.rawContext,
-    native_context_window: t.nativeContextWindow,
+    ...t.nativeContextWindow,
     processing: t.processing,
     processing_cost_basis: t.processingCostBasis,
     prompt_cache_ttl: t.promptCacheTtl,

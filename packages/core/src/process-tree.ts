@@ -309,7 +309,8 @@ export interface ReapProcessTreeOptions {
   cooperativeSignal?: NodeJS.Signals;
   /** Grace before SIGKILL escalation (default 1000ms). */
   graceMs?: number;
-  /** Overall bound before returning `unconfirmed` (default graceMs + 4000). */
+  /** Overall bound before returning `unconfirmed` (default graceMs + 4000). Reads that
+   * block this process can overrun it; up to LAST_PROBES short probes then follow. */
   deadlineMs?: number;
   /** Probe/re-scan cadence (default 100ms). */
   probeIntervalMs?: number;
@@ -400,6 +401,18 @@ async function reapProcessTreeWindows(
 }
 
 /**
+ * The identity and `ps` reads below are synchronous. On a loaded host they can use up
+ * the whole deadline before the event loop turns once, and until it does a killed
+ * child stays a zombie whose group still answers signal 0. The ladder then ends with
+ * this many probes, each after a turn of the loop: half a second in all.
+ */
+const LAST_PROBES = 10;
+const LAST_PROBE_MS = 50;
+
+/** Let the event loop poll: Node collects dead children only there. */
+const loopTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+/**
  * Reap `rootPid`'s whole process tree and PROVE it dead. Cooperative signal ->
  * bounded grace -> SIGKILL, re-scanning for groups that fork/re-group during
  * the race (fixed point) until every group probes empty or the deadline lapses.
@@ -429,6 +442,8 @@ export async function reapProcessTree(
   const probeGroupAlive = opts.probeGroupAlive ?? defaultProbeGroupAlive;
 
   const start = now();
+  /** When this ladder last gave the event loop time. */
+  let resumedAt = start;
   const handles = new Map<number, ProcessGroupHandle>();
   const unresolved = new Map<number, string>();
 
@@ -477,15 +492,23 @@ export async function reapProcessTree(
     }
   }
 
-  const done = (): ProcessTreeTerminationOutcome => {
-    // Re-probe every captured group so a group we signalled but never re-probed
-    // is not falsely reported alive.
-    for (const [pgid, handle] of [...handles]) {
-      if (groups.probeEmpty(handle).status === "empty") handles.delete(pgid);
-    }
-    pruneDeadUnresolved();
-    if (handles.size === 0 && unresolved.size === 0) {
-      return { state: "confirmed", pgids: [] };
+  // Past the deadline: probes only, no identity or `ps` read and no signal. Yielding
+  // also lets the caller's own identity-proven signal follow (proc.ts, `killTree`).
+  const done = async (): Promise<ProcessTreeTerminationOutcome> => {
+    const blocked = now() - resumedAt > probeIntervalMs;
+    for (let left = blocked ? LAST_PROBES : 0; ; left -= 1) {
+      await loopTurn();
+      // Re-probe every captured group so a group we signalled but never re-probed
+      // is not falsely reported alive.
+      for (const [pgid, handle] of [...handles]) {
+        if (groups.probeEmpty(handle).status === "empty") handles.delete(pgid);
+      }
+      pruneDeadUnresolved();
+      if (handles.size === 0 && unresolved.size === 0) {
+        return { state: "confirmed", pgids: [] };
+      }
+      if (left === 0) break;
+      await sleep(LAST_PROBE_MS);
     }
     return {
       state: "unconfirmed",
@@ -495,6 +518,13 @@ export async function reapProcessTree(
   };
 
   pruneDeadUnresolved();
+  // Nothing captured is no proof of death: `ps` may have been unreadable. Wait for the
+  // root's group, but never look the bare pid up again: it may have a new owner by then.
+  const captured = handles.size > 0 || unresolved.size > 0;
+  if (!captured) {
+    unresolved.set(opts.rootPid, "group_not_captured");
+    pruneDeadUnresolved();
+  }
   if (handles.size === 0 && unresolved.size === 0) return { state: "confirmed", pgids: [] };
 
   // Cooperative signal to every proven group.
@@ -506,7 +536,7 @@ export async function reapProcessTree(
       if (groups.probeEmpty(handle).status === "empty") handles.delete(pgid);
     }
     // Fixed point: catch a descendant that forked/re-grouped during the race.
-    capture();
+    if (captured) capture();
     pruneDeadUnresolved();
     if (handles.size === 0 && unresolved.size === 0) return { state: "confirmed", pgids: [] };
 
@@ -519,6 +549,7 @@ export async function reapProcessTree(
       for (const handle of handles.values()) groups.signal(handle, "SIGKILL");
     }
     await sleep(probeIntervalMs);
+    resumedAt = now();
   }
 }
 

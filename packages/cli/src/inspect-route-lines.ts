@@ -8,13 +8,14 @@ export function nativeRouteLines(telemetry: RunTelemetry | null): string[] {
 }
 
 function nativeContextWindowLines(telemetry: RunTelemetry | null): string[] {
-  return (telemetry?.attempts ?? []).flatMap(({ attempt_id, native_context_window }) =>
-    native_context_window
-      ? [
-          `context window: attempt=${attempt_id} requested_raw=${native_context_window.requested_tokens ?? "unconfirmed"} observed_usable=${native_context_window.observed_tokens ?? "unknown"}`,
-        ]
-      : [],
-  );
+  return (telemetry?.attempts ?? []).flatMap((attempt) => {
+    const window = attempt.native_context_window;
+    if (!window) return [];
+    const reason = attempt.native_context_window_default_reason;
+    return [
+      `context window: attempt=${attempt.attempt_id} requested_raw=${window.requested_tokens ?? "unconfirmed"} observed_usable=${window.observed_tokens ?? "unknown"}${reason ? ` default_reason=${reason}` : ""}`,
+    ];
+  });
 }
 
 /** Distinct values in first-seen order: one line per route, not per spawn. */

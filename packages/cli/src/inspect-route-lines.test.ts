@@ -103,6 +103,25 @@ describe("inspect route lines", () => {
     ]);
   });
 
+  it("says why a Codex attempt kept the ordinary window, and nothing when it did not", () => {
+    const line = (fields: Record<string, unknown>) =>
+      nativeRouteLines(
+        telemetry([{ attempt_id: "a02", harness_id: "codex", web: offWeb, ...fields }]),
+      );
+    const kept = { requested_tokens: null, observed_tokens: 258_400 };
+    expect(
+      line({
+        native_context_window: kept,
+        native_context_window_default_reason: "model_list_late",
+      }),
+    ).toEqual([
+      "context window: attempt=a02 requested_raw=unconfirmed observed_usable=258400 default_reason=model_list_late",
+    ]);
+    expect(line({ native_context_window: kept })).toEqual([
+      "context window: attempt=a02 requested_raw=unconfirmed observed_usable=258400",
+    ]);
+  });
+
   it("states the selected Browser's reported startup beside the route, never inferring one", () => {
     const route = (startup?: Record<string, unknown>) => ({
       ...codex,

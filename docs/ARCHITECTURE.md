@@ -1291,7 +1291,18 @@ interrupts the exact stored turn id, terminates only background terminals whose
 item ids were observed in that run, verifies quiescence, then reaps app-server.
 The managed Codex app-server preamble uses an optional `config/read` for the
 effective window override, followed by a bounded, same-environment native catalog
-read for the selected model (`app-server-context-window.ts`). The thread RPC
+read for the selected model (`app-server-context-window.ts`). Their limits
+(`reading-deadline.ts`) count a stretch in which the daemon's event loop is blocked
+as one 100 ms tick and poll the pipes once before each tick ends, because Node runs
+expired timers before it reads what arrived meanwhile. A second bound on the clock,
+twice as long and checked at the same point, ends the wait when every turn of the loop
+is slow. The catalog's window sizes (`catalog-windows.ts`) stay in memory under the
+effort cache's key, bound and clear, plus the version of the login file (`stat` only)
+and the service addresses in the effective settings. They serve only a later read that
+is late, only a longer window, and only while that whole identity is known and the same
+as before the read. The
+reason for keeping the native default travels beside the strict receipt as
+`native_context_window_default_reason`, where released readers drop it. The thread RPC
 owns the raw override, with a write or reply as evidence. The root lifecycle
 owns the turn; numeric `modelContextWindow` requires both explicit IDs. The
 adapter carries that receipt into the
@@ -1339,7 +1350,10 @@ An inherited pipe has a bounded post-exit drain: complete frames already read
 are delivered, while forced closure is disclosed as `payload.output_drain:
 "truncated"` on the terminal event of Codex, the shared CLI loop and ACP (a
 gate marks its stored output `output_truncated`); output written after the
-closure is never read. The bounded reader then suppresses only that closure
+closure is never read. The drain counts quiet in checks of at most 500 ms, each run
+right after the event loop has polled its I/O: a stretch in which the loop was blocked
+adds one step, and output that arrived meanwhile counts as progress. The absolute bound
+stays on the clock. The bounded reader then suppresses only that closure
 (`ERR_STREAM_PREMATURE_CLOSE`): a frame that breaks its size or UTF-8 limits,
 any other stream error and a callback failure stay failures. Pipe closure
 proves no descendant death; whole-run scope settlement and its separate
@@ -7407,7 +7421,12 @@ that workspace keeps it and reconciles quiescence itself before refreshing or
 reusing it. An in-run cancel reaps its own process tree and discloses any
 unconfirmed death as `termination_unconfirmed` on the harness's completion
 event: `{survivors, unresolved}` (groups proven alive; `{pgid, reason}` it could
-not read); a stopped preparation uses the same shape plus its own `reason`.
+not read); a stopped preparation uses the same shape plus its own `reason`. That reap
+(`process-tree.ts`) reads identities and `ps` synchronously. When those reads used up
+its deadline, it probes for up to half a second more, each time after a turn of the
+event loop, because Node collects a dead child only there; it reads and signals nothing
+then. When it could capture no group at all, it waits for the root's group without
+signalling it or looking the pid up again, and names it `group_not_captured` if it stays.
 Independently of that cancel ladder, every run owns a process SCOPE
 (INV-144): `run()` mints a `CLAUDEXOR_RUN_SCOPE_<id>=1` marker and records it in
 `daemon/run-scopes.json` before the first launch; every harness spec env of the
