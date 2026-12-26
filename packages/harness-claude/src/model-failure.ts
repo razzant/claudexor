@@ -1,8 +1,14 @@
 import type { ControlProblem, HarnessEvent } from "@claudexor/schema";
 import { claudeRateLimitEvents, isClaudeRateLimitRefusal } from "./context-signals.js";
 import { isSuccessResultFrame } from "./interactive.js";
-import { nonBlank, type Generation, type ParsedStream } from "./model-frames.js";
-import { ClaudeModelError } from "./model-prompt.js";
+import {
+  claudeUsage,
+  nonBlank,
+  record,
+  type Generation,
+  type ParsedStream,
+} from "./model-frames.js";
+import { ClaudeModelError } from "./model-refusal.js";
 import {
   claudeApiRetryEvents,
   claudeEntitlementEvents,
@@ -159,9 +165,35 @@ const ENTITLEMENT_DENIALS = new Map<string, "oauth_org_not_allowed" | "verificat
   [CLAUDE_VERIFICATION_REQUIRED_CODE, "verification_required"],
 ]);
 
+/** The conversation was refused by its size. `prompt_too_long` is the
+ * provider's refusal. `blocking_limit` is Claude Code's own check, made before
+ * it sends the next request; that name alone says only that a limit blocked
+ * the turn, and the vendor's typed `api_error` says it was the prompt. */
+const isSizeRefusal = (frame: Record<string, unknown>): boolean =>
+  frame.terminal_reason === "prompt_too_long" ||
+  (frame.terminal_reason === "blocking_limit" && frame.api_error === "prompt_too_long");
+
+/** Whether the CLI's own size check shows that the launch sent nothing before
+ * it. An earlier request can go unreported: a structured reply's correction, an
+ * attempt that broke mid-stream and was sent again, a summary of the CLI's own.
+ * The result's account must therefore say zero itself, count by count, and name
+ * no model; a missing or malformed count proves nothing. */
+function sentNothingBefore(frame: Record<string, unknown>, stream: ParsedStream): boolean {
+  const usage = claudeUsage(frame.usage);
+  const models = record(frame.modelUsage);
+  return (
+    !stream.compacting &&
+    // A sum of the uncached, read and written input: null unless all are stated.
+    usage.input_tokens === 0 &&
+    usage.output_tokens === 0 &&
+    models !== null &&
+    Object.keys(models).length === 0
+  );
+}
+
 /** Native `api_error_status` / `api_error_code`, a refusing window, a
- * prompt-too-long terminal or the org-disabled denial the native route types
- * on a failed result (retry-signals.ts) decide; other result text never does. */
+ * size refusal or the org-disabled denial the native route types on a failed
+ * result (retry-signals.ts) decide; other result text never does. */
 export function apiFailureProblem(
   frame: Record<string, unknown>,
   stream: ParsedStream,
@@ -173,11 +205,21 @@ export function apiFailureProblem(
   const base = { ...(status ? { httpStatus: status } : {}), ...(vendorCode ? { vendorCode } : {}) };
   if (status === 429 || stream.rateLimits.some(refusingWindow))
     return quotaProblem(stream, base, generation, nowMs);
-  if (frame.terminal_reason === "prompt_too_long")
+  if (isSizeRefusal(frame)) {
+    const local = frame.terminal_reason === "blocking_limit";
     return problem("context_overflow", "The conversation exceeds the model's context window.", {
       ...base,
-      failure: { cause: "context_overflow", scope: "request", generation },
+      terminalReason: frame.terminal_reason,
+      failure: {
+        cause: "context_overflow",
+        scope: "request",
+        generation:
+          local && generation === "not_started" && !sentNothingBefore(frame, stream)
+            ? "unknown"
+            : generation,
+      },
     });
+  }
   // A body the API refused by size, not a context window the model measured.
   if (status === 413)
     return problem("request_too_large", "Claude rejected the request as too large (HTTP 413).", {

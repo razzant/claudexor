@@ -190,7 +190,7 @@ describe("Q2 model dispatch", () => {
         account: { mode: "pin", profileId: "fixture" },
         messages: [{ role: "user", content: "One generation only" }],
       });
-      const ref = payloads.publishModel(Buffer.from(JSON.stringify(request)));
+      const ref = await payloads.publishModel(Buffer.from(JSON.stringify(request)));
       const detail = await operations.create(ref, "q2-key");
       f.commands.update(detail.id, { state: "running" });
       let early: unknown;
@@ -323,7 +323,7 @@ describe("model dispatch attempt identity", () => {
       }),
     });
     cleanup.push(() => operations.close());
-    const ref = payloads.publishModel(
+    const ref = await payloads.publishModel(
       Buffer.from(
         JSON.stringify(
           ModelCallRequest.parse({

@@ -14,7 +14,7 @@ import {
 } from "@claudexor/daemon";
 import type { Thread } from "@claudexor/schema";
 import { noProjectRepoRoot, ownedProjectRuntimeDir } from "@claudexor/util";
-import { threadWorktreeDirExists } from "@claudexor/workspace";
+import { isHarnessLane, threadWorktreeDirExists } from "@claudexor/workspace";
 import { buildRegistry } from "./registry.js";
 
 const NO_PROJECT_ROOT = noProjectRepoRoot();
@@ -23,11 +23,11 @@ const NO_PROJECT_ROOT = noProjectRepoRoot();
 let registry: ReturnType<typeof buildRegistry> | undefined;
 const adapters = () => (registry ??= buildRegistry({ includeFakes: true }));
 
-/** A lane is `<harness>-<profile>`; its adapter names the lane's credential stores. */
+/** A lane is named after its harness, whose adapter names the lane's credential stores. */
 export function laneCredentialStores(laneSegment: string): readonly string[] | null {
   let found: { id: string; stores: readonly string[] | null } | null = null;
   for (const [id, adapter] of adapters())
-    if (laneSegment.startsWith(`${id}-`) && (!found || id.length > found.id.length))
+    if (isHarnessLane(laneSegment, id) && (!found || id.length > found.id.length))
       found = { id, stores: adapter.nativeSessionExport?.laneCredentialStores ?? null };
   return found?.stores ?? null;
 }

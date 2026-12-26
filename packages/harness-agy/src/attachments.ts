@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { readVerifiedAttachmentBytes } from "@claudexor/core";
-import type { Attachment, HarnessEvent } from "@claudexor/schema";
+import { CONTINUITY_IDENTITY_MISMATCH_CODE, readVerifiedAttachmentBytes } from "@claudexor/core";
+import type { Attachment, HarnessEvent, HarnessRequestRefusal } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
 import { publishInputFiles } from "./input-file.js";
 import { AGY_CAPABILITY_PROFILE } from "./program.js";
@@ -306,10 +306,10 @@ export type AgyAttachmentWatch = {
  * delivery is uncertain and no usable answer came back, fails `delivery_unknown`,
  * which stops a replay, a rotation to another account and a continuation; its
  * own failure evidence and usage stay as they were (a quota error keeps its
- * limit). The same fact stops the adapter's own permission continuation
- * (`exposed`). Without it the run's ordinary rules apply: nothing was read. A
- * refusal the vendor already typed keeps its own outcome; a Stop keeps its
- * stopped outcome.
+ * limit), and the vendor's own not-retryable refusal travels inside it. The same
+ * fact stops the adapter's own permission continuation (`exposed`). Without it
+ * the run's ordinary rules apply: nothing was read, and a typed refusal stands
+ * alone. A Stop keeps its stopped outcome.
  */
 export function watchAgyAttachments(offered: readonly AgyOfferedAttachment[]): AgyAttachmentWatch {
   const seen = offered.map(() => ({ calls: 0, with_output: 0, without_output: 0, errors: 0 }));
@@ -385,12 +385,36 @@ export function watchAgyAttachments(offered: readonly AgyOfferedAttachment[]): A
     exposed: () => ran,
     delivery: async function* (events) {
       let answered = false;
-      let typed = false;
+      let stated = false;
       let vendorEnded = false;
+      let vendorRefusal:
+        Extract<HarnessRequestRefusal, { kind: "vendor_not_retryable" }> | undefined;
       for await (const event of events) {
-        if (event.type === "completed" && launched) {
+        // The continuity consumer stops at this error. Attach the delivery fact
+        // to the mismatch itself, after the raw launch has settled, so closing
+        // the iterator cannot drop the no-replay evidence or the read counts.
+        if (
+          event.type === "error" &&
+          ran &&
+          !answered &&
+          !stated &&
+          event.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE
+        ) {
+          stated = true;
           yield observation(event.session_id, offered, seen, ran);
-          if (ran && !answered && !typed)
+          yield {
+            ...event,
+            request_refusal: {
+              kind: "delivery_unknown",
+              source: AGY_PRINT_ATTACHMENT_SOURCE,
+              reason: "unreadable_response",
+            },
+          };
+          continue;
+        }
+        if (event.type === "completed" && launched && !stated) {
+          yield observation(event.session_id, offered, seen, ran);
+          if (ran && !answered)
             yield {
               type: "error",
               session_id: event.session_id,
@@ -406,14 +430,17 @@ export function watchAgyAttachments(offered: readonly AgyOfferedAttachment[]): A
                     : vendorEnded
                       ? "provider_error"
                       : "unreadable_response",
+                ...(vendorRefusal ? { vendor_refusal: vendorRefusal } : {}),
               },
               payload: { code: "agy_attachment_delivery_unknown" },
             };
         } else if (event.type === "message" && event.final) {
           answered = true;
         } else if (event.type === "error") {
-          if (event.request_refusal) typed = true;
-          if (event.payload?.["vendor_failure"] || event.permission_denial) vendorEnded = true;
+          if (event.request_refusal?.kind === "vendor_not_retryable")
+            vendorRefusal = event.request_refusal;
+          if (vendorRefusal || event.payload?.["vendor_failure"] || event.permission_denial)
+            vendorEnded = true;
         }
         yield event;
       }

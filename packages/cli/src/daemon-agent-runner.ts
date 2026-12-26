@@ -35,6 +35,7 @@ import {
   reconcileClaudeThread,
   threadRunResumeInputs,
   threadContinuityContext,
+  turnContinuityRecord,
 } from "./thread-continuity-context.js";
 import { continuationForRun } from "./continue-from-run.js";
 import { createRunTimeLimit } from "./run-time-limit.js";
@@ -56,7 +57,7 @@ export function createDaemonAgentRunner(deps: {
   /** The store's account evidence graph: every run binds and reads the same one. */
   accounts: AccountEvidence;
   threads: ProjectThreadPort;
-  commands: Pick<CommandQueries, "getByRunId">;
+  commands: Pick<CommandQueries, "getByRunId" | "select">;
   interactions: InteractionRegistry;
   liveInputs: LiveInputRegistry;
   resources: () => ResourceStorePort;
@@ -211,6 +212,8 @@ export function createDaemonAgentRunner(deps: {
       threadId,
       turnId,
       profileId: requestedProfileId,
+      // Asked again for every lane and earlier turn: the compact row, never the full record.
+      recordedRunDir: (runId) => deps.commands.select({ ids: [runId] })[0]?.runDir,
     });
     const delegationBelt = delegationBeltForRun(p.delegate === true, p.paidBudget);
     const timeLimit = createRunTimeLimit(p, ctx);
@@ -247,7 +250,7 @@ export function createDaemonAgentRunner(deps: {
         projectGitInitialization,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),
         onSessionObserved: threadId
-          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom) => {
+          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom, originCwd, seen) => {
               // The EVENT's profile is the cache truth (INV-135): the
               // effective account can differ from the requested one.
               threads.recordSession(
@@ -257,8 +260,15 @@ export function createDaemonAgentRunner(deps: {
                 observedModel,
                 profileId ?? null,
                 movedFrom,
-                threadTurnBinding.turnId,
+                seen === undefined ? threadTurnBinding.turnId : seen,
+                originCwd,
               );
+            }
+          : undefined,
+        onLaneLeft: threadId
+          ? (harnessId, profileId, seenTurnId) => {
+              const { turnId: leaving } = threadTurnBinding;
+              threads.leaveLane(threadId, { harnessId, profileId, turnId: leaving, seenTurnId });
             }
           : undefined,
         // Continuity facts (INV-137): cheap thread-store data; the engine
@@ -266,18 +276,7 @@ export function createDaemonAgentRunner(deps: {
         threadContinuity: continuityContext,
         threadTurnBinding,
         onContinuityResolved: threadId
-          ? (tid, disclosure) =>
-              threads.setTurnContinuity(tid, {
-                kind: disclosure.kind,
-                packet_turns: disclosure.packetTurns,
-                summarized: disclosure.summarized,
-                lane_switched_from: disclosure.laneSwitchedFrom
-                  ? {
-                      harness_id: disclosure.laneSwitchedFrom.harness,
-                      profile_id: disclosure.laneSwitchedFrom.profileId,
-                    }
-                  : null,
-              })
+          ? (tid, disclosure) => threads.setTurnContinuity(tid, turnContinuityRecord(disclosure))
           : undefined,
         credentialProfileId: requestedProfileId,
         parentRunId: p.parentRunId ?? null,

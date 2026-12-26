@@ -82,6 +82,17 @@ describe("raw model operation HTTP surface", () => {
       repeated: "false&typedRefusals=true",
     },
     {
+      name: "includeModelLimits",
+      key: "limits",
+      cases: [
+        [
+          "?includeModelLimits=true&typedRefusals=true",
+          [undefined, undefined, undefined, undefined, true, undefined, true],
+        ],
+      ],
+      repeated: "false&includeModelLimits=true",
+    },
+    {
       name: "captureFailureEvidence",
       key: "capture",
       cases: [
@@ -724,6 +735,80 @@ describe("raw model operation HTTP surface", () => {
     );
     expect(mismatch.status).toBe(500);
     expect(await mismatch.json()).toMatchObject({ code: "invalid_service_response" });
+  });
+
+  it("shows observed limits only to a read that asked for them, in every catalog view", async () => {
+    const row = {
+      id: "opus",
+      label: "Opus",
+      isDefault: false,
+      contextWindow: 1_000_000,
+      maxContextWindow: null,
+      maxOutputTokens: 128_000,
+      inputModalities: [],
+      reasoningEfforts: [],
+      defaultReasoningEffort: null,
+      supportedOptions: [],
+    };
+    const mark = { model: "claude-opus-5-6", observedAt: "2026-12-24T00:00:00.000Z" };
+    const catalog = {
+      source: "claude",
+      credentialProfileId: "a",
+      sourceProgram: null,
+      accountFingerprint: null,
+      observedAt: "2026-12-24T01:00:00.000Z",
+      provenance: "claude_cli_initialize",
+      clientVersion: null,
+      clientVersionSource: null,
+      models: [{ ...row, limitsObservation: mark }],
+      admission: { requestedModel: "opus", inventoryAbsence: "advisory" },
+    };
+    const accounts = {
+      source: "claude",
+      accounts: [{ credentialProfileId: "a", availability: "available", problem: null, catalog }],
+      partial: false,
+    };
+    const f = await fixture({
+      modelCatalog: vi.fn(async () => catalog),
+      modelAccountCatalog: vi.fn(async () => accounts),
+    });
+    const models = async (query: string) =>
+      (await (await f.request(`/model-sources/claude/models?${query}`)).json()) as {
+        models?: unknown[];
+        accounts?: Array<{ catalog: { models: unknown[] } }>;
+      };
+    const unknown = { ...row, contextWindow: null, maxOutputTokens: null };
+    const observed = { ...row, limitsObservation: mark };
+    // An earlier client keeps the row shape it knows, admission or not.
+    const selected = "credentialProfileId=a&requestedModel=opus";
+    for (const query of [
+      "credentialProfileId=a",
+      selected,
+      `${selected}&includeAdmission=true`,
+      `${selected}&includeAdmission=true&includeModelLimits=false`,
+    ]) {
+      expect([query, (await models(query)).models]).toEqual([query, [unknown]]);
+      const asked = `${query.replace("&includeModelLimits=false", "")}&includeModelLimits=true`;
+      expect([asked, (await models(asked)).models]).toEqual([asked, [observed]]);
+    }
+    const accountRows = async (query: string) =>
+      (await models(query)).accounts?.[0]?.catalog.models;
+    expect(await accountRows("view=accounts")).toEqual([unknown]);
+    expect(await accountRows("view=accounts&includeModelLimits=true")).toEqual([observed]);
+    // Numbers the read itself states were always shown and need no choice.
+    catalog.models = [row as (typeof catalog.models)[number]];
+    expect((await models(selected)).models).toEqual([row]);
+    const wrong = await f.request(`/model-sources/claude/models?${selected}&includeModelLimits=1`);
+    expect(wrong.status).toBe(400);
+    const operations = ControlOperationCatalog.parse(
+      await (await f.request("/operations")).json(),
+    ).operations;
+    for (const path of ["/v2/model-sources/:id/models", "/v2/model-operations"])
+      expect(
+        operations
+          .find((operation) => operation.path === path)
+          ?.parameters?.map((parameter) => parameter.name),
+      ).toContain("includeModelLimits");
   });
 
   it("refuses malformed service output and protects all model routes in recovery mode", async () => {

@@ -238,7 +238,12 @@ const BOOLEAN_FLAG_MAP = {
   },
   yes: {
     mcp: null,
-    reason: "harness install confirmation (subcommand plumbing, not a run control)",
+    reason: "harness install/update confirmation (subcommand plumbing, not a run control)",
+  },
+  "accept-installer-effects": {
+    mcp: null,
+    reason:
+      "harness install/update consent to an installer's declared effects, taken on that machine; not a run control",
   },
   "purge-trashed-threads": {
     mcp: null,

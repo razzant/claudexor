@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import {
+  readCliReceipt,
   runProofNpm,
   inspectProgramSelection,
   assertNativeRunSelection,
@@ -31,26 +32,110 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0);
 
+const update = ["harness", "update", "fixture", "--yes"];
+test.each([
+  ["a success", { ok: true, exitCode: 0 }, 0],
+  ["a success after winget's own exit", { ok: true, exitCode: 2316632107 }, 0],
+  ["an inspection", { harnesses: [] }, 0],
+  ["a failed inspection, which states no exit", { ok: false, error: "unknown harness" }, 1],
+  ["a refusal before any vendor command", { ok: false, exitCode: null }, 1],
+  ["a refusal after a vendor command that exited 0", { ok: false, exitCode: 0 }, 1],
+  ["a refusal with the vendor's exit", { ok: false, exitCode: 17 }, 17],
+  ["a refusal with winget's exit", { ok: false, exitCode: 2316632107 }, 2316632107],
+  ["the same exit read as signed", { ok: false, exitCode: 2316632107 }, -1978335189],
+  ["the same exit stated as signed", { ok: false, exitCode: -1978335189 }, 2316632107],
+  ["a refusal with the largest exit", { ok: false, exitCode: 4294967295 }, -1],
+])("the smoke reads a receipt when its CLI exits as the receipt says (%s)", (_, answer, status) => {
+  const child = { status, signal: null, stdout: JSON.stringify(answer), stderr: "" };
+  expect(readCliReceipt(child, update, { refusal: true })).toEqual(answer);
+});
+
+const success = { ok: true, exitCode: 0 };
+const refusal = { ok: false, exitCode: 17 };
+const spawnError = (code) => ({ error: Object.assign(new Error(`spawnSync ${code}`), { code }) });
+test.each([
+  ["never started", success, { status: null, ...spawnError("ENOENT") }],
+  ["timed out and then exited 0", success, { status: 0, ...spawnError("ETIMEDOUT") }],
+  ["timed out and then exited as refused", refusal, { status: 17, ...spawnError("ETIMEDOUT") }],
+  ["printed too much", success, { status: null, signal: "SIGTERM", ...spawnError("ENOBUFS") }],
+  ["was killed after a success", success, { status: null, signal: "SIGKILL" }],
+  ["was killed after a refusal", refusal, { status: null, signal: "SIGKILL" }],
+  ["crashed after a success", success, { status: 3221226505 }],
+  ["crashed after a refusal", refusal, { status: 3221226505 }],
+  ["exited 0 after a refusal", refusal, { status: 0 }],
+])("the smoke rejects a complete receipt when its CLI %s", (_, answer, ending) => {
+  const stdout = JSON.stringify(answer);
+  const child = { signal: null, stdout, stderr: "engine stderr", ...ending };
+  const read = () => readCliReceipt(child, update, { refusal: true });
+  expect(read).toThrow(/^harness update fixture --yes failed \(exit /);
+  const ended = String(ending.error ?? ending.signal ?? ending.status);
+  for (const kept of [ended, stdout, "engine stderr"]) expect(read).toThrow(kept);
+});
+
+test.each(["null", "true", "0", '"text"', "[]", '[{"ok":true,"exitCode":0}]'])(
+  "the smoke rejects a CLI answer that is not one JSON object (%s)",
+  (stdout) => {
+    const child = { status: 0, signal: null, stdout, stderr: "engine stderr" };
+    const read = () => readCliReceipt(child, update, { refusal: true });
+    expect(read).toThrow("its stdout is not one JSON object");
+    for (const kept of [`--- stdout\n${stdout}\n`, "engine stderr"]) expect(read).toThrow(kept);
+  },
+);
+
+// A plain 32-bit comparison would accept every one of these.
+test.each([
+  [{ ok: false, exitCode: "17" }, 17],
+  [{ ok: false, exitCode: [17] }, 17],
+  [{ ok: false, exitCode: 17.5 }, 17],
+  [{ ok: false, exitCode: 4294967313 }, 17],
+  [{ ok: false, exitCode: 4294967296 }, 0],
+  [{ ok: false, exitCode: {} }, 0],
+  [{ ok: false, exitCode: true }, 1],
+  [{ ok: true, exitCode: "0" }, 0],
+])("the smoke rejects a receipt whose exitCode is not an exit status (%j)", (answer, status) => {
+  const child = { status, signal: null, stdout: JSON.stringify(answer), stderr: "" };
+  expect(() => readCliReceipt(child, update, { refusal: true })).toThrow(
+    "its exitCode is not an exit status",
+  );
+});
+
+test("the smoke hands a refusal only to a route that allows one, and only as JSON", () => {
+  const child = { status: 17, signal: null, stdout: JSON.stringify(refusal), stderr: "" };
+  expect(() => readCliReceipt(child, update)).toThrow("the operation was refused");
+  expect(() => readCliReceipt({ ...child, stdout: "{" }, update, { refusal: true })).toThrow(
+    "its stdout is not one JSON answer",
+  );
+});
+
 const installed = { path: "/vendor/program", version: "1.2.3" };
 const missing = { ...installed, version: null };
 const newer = { ...installed, version: "2.0.0" };
 const other = { ...installed, path: "/another/program" };
+const inspection = (selection, reason) => ({
+  harness: "fixture",
+  selection: { ...selection },
+  actions: { install: { reason } },
+});
 test.each([
-  ["first version", installed, newer, 1, installed],
-  ["second version", missing, installed, 2, installed],
-  ["no version", missing, missing, 2, missing],
-  ["different version", newer, installed, 1, newer],
-  ["different path", other, installed, 1, other],
+  ["first version", installed, newer, 1, installed, []],
+  ["second version", missing, installed, 2, installed, ["first reason"]],
+  ["no version", missing, missing, 2, missing, ["first reason", "second reason"]],
+  ["different version", newer, installed, 1, newer, []],
+  ["different path", other, installed, 1, other, []],
 ])(
-  "inspection retries only a missing answer and preserves the selection (%s)",
-  (_, first, second, asks, expected) => {
+  "inspection retries only a missing answer, logs each reason and preserves the selection (%s)",
+  (_, first, second, asks, expected, reasons) => {
     const inspect = vi
       .fn()
-      .mockReturnValueOnce({ selection: { ...first } })
-      .mockReturnValue({ selection: { ...second } });
-    const row = inspectProgramSelection(inspect);
+      .mockReturnValueOnce(inspection(first, "first reason"))
+      .mockReturnValue(inspection(second, "second reason"));
+    const log = vi.fn();
+    const row = inspectProgramSelection(inspect, log);
     expect(inspect).toHaveBeenCalledTimes(asks);
     expect(row.selection).toEqual(expected);
+    expect(log.mock.calls.flat()).toEqual(
+      reasons.map((reason) => `fixture gave no version: ${reason}`),
+    );
   },
 );
 

@@ -1,7 +1,8 @@
 import { Thread, type GcHold } from "@claudexor/schema";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { access } from "node:fs/promises";
-import { measureSync, measureWork, oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
+import { measureSection, oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
+import type { RunFilesReader } from "@claudexor/workspace";
 import type { EngineStore } from "./store.js";
 import type { MaintenanceController } from "./maintenance.js";
 import { decodeBody } from "./thread-rows.js";
@@ -23,7 +24,10 @@ import {
   type UnsettledDeliveryHold,
 } from "./retention-inventory-slices.js";
 
-export type RetentionInventoryWorker = Pick<MaintenanceController, "retentionInventoryStep">;
+export type RetentionInventoryWorker = Pick<
+  MaintenanceController,
+  "retentionInventoryStep" | "runFiles"
+>;
 
 export interface DiskRetentionReferences {
   /** Legacy exact inventory witness; current retirement rechecks changed owners. */
@@ -46,6 +50,8 @@ export interface DiskRetentionReferences {
   deferredRuntimes?: () => ReadonlySet<string>;
   /** Runtime namespaces held from the start of the pass by unsettled non-message deliveries. */
   heldRuntimes?: () => ReadonlySet<string>;
+  /** Reads run files on the maintenance worker, when the caller has one. */
+  readRunFiles?: RunFilesReader;
   /** Caller releases the observation after all deletions, including error paths. */
   close?: () => void;
   /** Recovery holds are receipt facts; completed quarantine is not a hold. */
@@ -63,9 +69,7 @@ export interface DiskRetentionReferences {
   records: Array<{ runId: string; state: string; finishedAt?: string }>;
 }
 
-function measureInventory<T>(body: () => T): T {
-  return measureWork("retention.inventory", () => measureSync("retention.inventory", body));
-}
+const measureInventory = <T>(body: () => T): T => measureSection("retention.inventory", body);
 
 /** Maintenance's served thread listing, including unfinished purges. Unlike
  * public synchronous listing it does not stat every registered project root. */
@@ -316,6 +320,7 @@ export async function diskRetentionReferences(
       hasActiveCommands: commands.hasActiveCommands,
       deferredRuntimes: () => deferred,
       heldRuntimes: () => heldRuntimes,
+      ...(worker ? { readRunFiles: worker.runFiles } : {}),
       close: changesObserved.close,
       get blocked() {
         return activeBlock();

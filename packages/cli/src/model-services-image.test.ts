@@ -229,7 +229,7 @@ async function fixture(imageDeps?: Parameters<typeof createCodexModelAdapter>[0]
             account,
             messages: [{ role: "user", content: "hello" }],
           });
-    const ref = resources.publishModel(Buffer.from(JSON.stringify(request)));
+    const ref = await resources.publishModel(Buffer.from(JSON.stringify(request)));
     const started = await services.routes.createModelOperation(
       ref,
       randomUUID(),
@@ -323,7 +323,7 @@ describe("image account resolution through the composed model service", () => {
       prompt: "a fox",
       options: { n: 4 },
     });
-    const ref = f.resources.publishModel(Buffer.from(JSON.stringify(request)));
+    const ref = await f.resources.publishModel(Buffer.from(JSON.stringify(request)));
     const create = () =>
       f.services.routes.createModelOperation(ref, "mixed", undefined, undefined, "image");
     const started = await create();

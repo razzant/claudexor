@@ -372,8 +372,9 @@ async function holdPoolWrites(count: number): Promise<HeldWrites> {
   return {
     readyCount: () => ready,
     writes,
+    // Each holder is released once: writing again to one that has exited raises EPIPE on its stdin.
     release: () => {
-      for (const holder of holders) {
+      for (const holder of holders.splice(0)) {
         try {
           holder.stdin?.write("\n");
         } catch {
@@ -491,6 +492,8 @@ describe("libuv pool under blocked upload writes", () => {
           state: "cancelled",
           receivedBytes: 0,
         });
+        // Removing the part is a pool operation of its own: it takes the next free slot.
+        held.release();
         await f.resources.drainCleanup();
         expect(existsSync(join(f.store.paths.uploads, `${initial.uploadId}.part`))).toBe(false);
       } finally {

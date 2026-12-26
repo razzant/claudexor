@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { ModelCallRequest, type ModelPayloadRef } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
 import { ModelOperations } from "../model-operations.js";
@@ -108,7 +109,9 @@ async function fixture() {
         `${key}:create`,
       );
       await graph.resources.write(created.uploadId, chunks(bytes));
-      return payloadRef(graph.resources.finalize(created.uploadId, undefined, `${key}:finalize`));
+      return payloadRef(
+        await graph.resources.finalize(created.uploadId, undefined, `${key}:finalize`),
+      );
     },
     async completed(key: string, response?: ModelPayloadRef, expiresAt = EXPIRES) {
       const reqBytes = Buffer.from(
@@ -133,11 +136,11 @@ async function fixture() {
       );
       await graph.resources.write(createdReq.uploadId, chunks(reqBytes));
       const request = payloadRef(
-        graph.resources.finalize(createdReq.uploadId, undefined, `${key}:req-finalize`),
+        await graph.resources.finalize(createdReq.uploadId, undefined, `${key}:req-finalize`),
       );
       const detail = await operations.create(request, key);
       // Internal publishModel creates 0 unreachable idempotency rows!
-      response ??= graph.resources.publishModel(Buffer.from('{"answer":"done"}'));
+      response ??= await graph.resources.publishModel(Buffer.from('{"answer":"done"}'));
       const readyAt = new Date(Date.parse(expiresAt) - 30 * 24 * 60 * 60 * 1000).toISOString();
       graph.commands.current().update(detail.id, {
         state: "succeeded",
@@ -213,6 +216,7 @@ describe("model response expiry through the SQL composition", () => {
       op.id,
     ]);
     await f.store.flushed();
+    await nextTurn(); // the proof clears its obligations one turn after its waiters
     expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
       [],
     );
@@ -254,6 +258,7 @@ describe("model response expiry through the SQL composition", () => {
       op.id,
     ]);
     await f.store.flushed();
+    await nextTurn(); // the proof clears its obligations one turn after its waiters
     expect(f.graph.commands.pruneHistory(500, 0, Date.parse("2026-04-02T01:00:00.000Z"))).toEqual(
       [],
     );
@@ -300,7 +305,7 @@ describe("model response expiry through the SQL composition", () => {
     f.setNow(LATE);
     const second = await f.completed("second-owner", first.response, laterExpiry);
     // Another resource with the same bytes independently owns the physical blob.
-    const sibling = f.graph.resources.publishModel(Buffer.from('{"answer":"done"}'));
+    const sibling = await f.graph.resources.publishModel(Buffer.from('{"answer":"done"}'));
     f.setNow(LATE);
     expect(f.operations.reconcileResources().errors).toEqual([]);
     expect(f.operations.inspect(first.id).response.state).toBe("expired");

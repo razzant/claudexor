@@ -8,13 +8,13 @@ import {
 } from "./run-credit-dispatch.js";
 import type { CreditAdmission } from "@claudexor/schema";
 import {
-  creditPolicyRotation,
+  repairRotation,
   laneRankingCandidates,
   quotaLedgerView,
 } from "./orchestrator-route-ranking.js";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
 import { emitPrimaryDivergence } from "./primary-divergence.js";
-import { applyWorkEnvelope, ledBy, threadContinuity, turnPrompt } from "./prompt-framing.js";
+import { applyWorkEnvelope, ledBy, turnPrompt, type TurnContinuity } from "./prompt-framing.js";
 import {
   lastUnknownMediaDelivery,
   MEDIA_DELIVERY_WARNING,
@@ -62,17 +62,23 @@ import {
   effectiveAuthPreference,
   laneSendAuthPreference,
   resumeReadySessionForProfile,
+  type ResumableSession,
+  type SessionObserver,
 } from "./credential-profiles.js";
 import {
   AdmissionProfileProbes,
   OrchestratorCredentials,
   reviewerProfileResolver,
+  chainLane,
+  laneAccount,
+  synthesisLane,
+  type AdmittedLane,
   type CredentialResolutionHost,
 } from "./orchestrator-credentials.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import type { InRunContinuity } from "./inrun-continuity.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
-import { continuityThreadServices } from "./inrun-continuity-thread.js";
+import { continuityThreadServices, tellLane } from "./inrun-continuity-thread.js";
 import {
   continuityWorkspace,
   carryingAttempts,
@@ -97,10 +103,12 @@ import {
 } from "./runTelemetryWriter.js";
 import {
   buildFileBackedSynthesisInput,
-  materializeWinnerOutputs,
+  collectCandidateOutputs,
+  publishWinnerOutputs,
   stageFileBackedContext,
   writeCandidateAttemptArtifacts,
 } from "./candidateOutputs.js";
+import { openOwnedFolder } from "./ownedOutputs.js";
 import { processAttemptUsage } from "./attemptUsage.js";
 import {
   captureDirectoryCandidate,
@@ -114,13 +122,19 @@ import {
 import {
   appliedAttemptFacts,
   assertDelegatedEvidence,
+  hopLaneEnv,
   isMutatingAccess,
+  laneConfigEnv,
   outerBoundaryNotice,
   scopedHarnessHome,
   selectLaneHome,
   followSpecHome,
+  threadLaneEnv,
+  claudeResumeScope,
+  type LaneSession,
   type ScopedHarnessHome,
 } from "./delegatedHome.js";
+import { heldThreadSession } from "./native-session-store.js";
 import * as AC from "./attemptUsageCost.js";
 import * as custody from "./continuation-custody.js";
 import {
@@ -249,7 +263,6 @@ import {
   AnswerAssembly,
   appendHarnessEvent,
   AuxiliaryWritableRootsUnsupportedError,
-  CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR,
   countsAsAgentProgress,
   HarnessUnavailableError,
   ModelSelectionRequiredError,
@@ -262,7 +275,7 @@ import {
   type DispatchRefusal,
 } from "./modelGovernance.js";
 import * as familyAccount from "./family-account-admission.js";
-import { authModeForPreference } from "./auth-route-classification.js";
+import { authModeForPreference, laneStorePreference } from "./auth-route-classification.js";
 import {
   admitLaneAccount,
   canReadmitCreditLane,
@@ -276,7 +289,7 @@ import { isFullAccess, RequestRequirementsResolver } from "./requestRequirements
 import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { activateDelegationParent } from "./delegation-parent-activation.js";
 import { writeReviewerPreflightFailure, writeRoutingFailureTerminal } from "./routing-failure.js";
-import { dispatchFallbackStopped } from "./routing-failure.js";
+import { dispatchFallbackStopped, loginEndsFallback, loginEndsRepair } from "./routing-failure.js";
 export { routingFailureClassification } from "./routing-failure.js";
 import {
   parallelCandidateLimit,
@@ -340,9 +353,13 @@ import {
 } from "./routeContext.js";
 import { resolveAutoReviewerPanel, resolveExplicitReviewerPanel } from "./reviewerPanel.js";
 import { ensureWriteModeGitBoundary, preTurnSnapshot } from "./git-precondition.js";
-import { buildContinuation, type ContinuityDisclosureResult } from "./continuity.js";
-import { resolveContinuitySummary, threadContinuityRequest } from "./continuity-facts.js";
-import { continuitySummaryModel, summaryRouteFacts } from "./continuity-facts.js";
+import type { ContinuityDisclosureResult } from "./continuity.js";
+import {
+  continuitySummaryModel,
+  priorRunDirs,
+  resolveContinuitySummary,
+  summaryRouteFacts,
+} from "./continuity-facts.js";
 import { runDiffReview, type DiffReviewInput, type DiffReviewResult } from "./diffReview.js";
 import {
   type DeepScanReducerDeps,
@@ -360,6 +377,7 @@ import {
   webUnsatisfied,
 } from "./attemptTelemetry.js";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
+import { retryableTry, sawTryLimit, tryFailures } from "./transientClassify.js";
 import * as delegateFailure from "./delegationFailure.js";
 import * as secretDiff from "./secretDiff.js";
 import {
@@ -637,17 +655,12 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    * session cache). A routed harness with an entry continues its own native
    * conversation (`codex exec resume` / `claude --resume`) instead of starting fresh.
    */
-  resumeSessions?: Record<string, { sessionId: string; profileId: string | null }>;
-  /** Called when a harness emits its native session id (recorded for future resume). */
-  /** profileId = the EFFECTIVE profile the session was created under
-   * (adapter-stamped; rotation makes it differ from the requested id). */
-  onSessionObserved?: (
-    harnessId: string,
-    nativeSessionId: string,
-    observedModel?: string | null,
-    profileId?: string | null,
-    movedFrom?: string | null,
-  ) => void;
+  resumeSessions?: Record<string, ResumableSession>;
+  onSessionObserved?: SessionObserver;
+  /** A lane has not seen this thread turn (INV-137): the turn left it before any work, for another
+   * account, or ran there without the thread's record. `seenTurnId` is the last turn that the
+   * session it resumed there had seen; null when it opened a new one. */
+  onLaneLeft?: (harnessId: string, profileId: string | null, seenTurnId: string | null) => void;
   /**
    * Continuity facts for this thread turn (INV-137), supplied by the daemon
    * which owns the thread store. The engine computes the per-lane continuation
@@ -786,6 +799,8 @@ export interface RoutedAdapter {
   processingAllowPaid?: boolean;
   /** The probe mode this lane was admitted under (see ModelGovernedRoute). */
   diagnosticGeneration?: "allowed" | "forbidden";
+  /** The logins the vendor refused in this lane's chain of attempts (`chainLane`). */
+  refusedLogins?: Set<string>;
   adapter: HarnessAdapter;
   adapterAccess: AccessProfile;
   /** Canonical auxiliary writable roots THIS lane applies; [] on read-only lanes. */
@@ -822,6 +837,10 @@ export interface RoutedAdapter {
     /** Set when a withheld $0 mode admitted this profileless read-only lane on its
      * vendor-verified native session: its spawn is pinned to that same route. */
     pinnedNative?: true;
+    /** Codex Auto held to the login: only fresh verification proves its billing. */
+    autoNativeOnly?: "verified" | "unknown";
+    /** This profileless lane was admitted on the stored setup token, not on a login. */
+    setupToken?: true;
     /** The first native attempt was chosen on a dated login after a local timeout. */
     recentTimeout?: true;
     credit?: CreditAdmission;
@@ -1101,59 +1120,46 @@ export class Orchestrator {
     model: string | null,
     log?: EventLog,
     defaultRoute: "local_session" | "api_key" | null = null,
-    quotaAdmission?: RoutedAdapter["quotaAdmission"] & Pick<RoutedAdapter, "diagnosticGeneration">,
-  ): Promise<Pick<HarnessRunSpec, "auth_preference" | "resume_session_id" | "credential_profile">> {
-    const cfg = this.config(input.repoRoot)?.global;
-    const mode = quotaAdmission?.diagnosticGeneration;
-    const profile =
-      quotaAdmission?.model === model
-        ? quotaAdmission.profile
-        : await this.credentials.preflightProfile(input, harnessId, model, log, defaultRoute, mode);
+    quotaAdmission?: AdmittedLane,
+    resumable = true, // not in an isolated attempt: its own copy never holds the thread's session
+  ): Promise<LaneSession> {
+    const lane = { input, harnessId, model, log, defaultRoute };
+    const { profile, forcedApiKeyRoute } = await laneAccount(
+      this.credentials,
+      quotaAdmission,
+      lane,
+    );
+    const pinned = profile === null && quotaAdmission?.pinnedNative === true;
     // The admitted route can be an estimate from readiness, rather than
     // an election. laneSendAuthPreference keeps that distinction on the wire.
-    const forcedApiKeyRoute =
-      profile === null &&
-      (quotaAdmission?.model === model
-        ? quotaAdmission.route === "managed_api_key"
-        : this.credentials.poolApiKeyRoute(input, harnessId));
-    const pinned = profile === null && quotaAdmission?.pinnedNative === true;
+    const auth_preference = laneSendAuthPreference(
+      { forcedApiKeyRoute, pinnedNative: pinned },
+      input.authPreference,
+      this.config(input.repoRoot)?.global,
+      harnessId,
+    );
+    const send = { auth_preference, credential_profile: profile };
+    const account = { ...send, storePreference: laneStorePreference(quotaAdmission, send) };
+    const adapter = this.deps.registry.get(harnessId);
+    const saved = await resumeReadySessionForProfile(
+      resumable ? input.resumeSessions?.[harnessId] : undefined,
+      profile,
+      adapter,
+      log,
+      this.execRootOf(input),
+      harnessId === "claude" ? claudeResumeScope(input, account) : undefined,
+    );
+    const store = this.artifactStore(input);
     return {
-      auth_preference: laneSendAuthPreference(
-        { forcedApiKeyRoute, pinnedNative: pinned },
-        input.authPreference,
-        cfg,
-        harnessId,
-      ),
-      resume_session_id: await resumeReadySessionForProfile(
-        input.resumeSessions?.[harnessId],
-        profile,
-        this.deps.registry.get(harnessId),
-        log,
-        harnessId === "claude"
-          ? {
-              cwd: input.executionRoot ?? input.repoRoot,
-              env: this.laneHomeEnvFor(input, harnessId, profile?.profile_id ?? null),
-            }
-          : undefined,
-      ),
-      credential_profile: profile,
+      ...account,
+      resume_session_id: await heldThreadSession(input, adapter, profile, saved, store, log),
     };
   }
 
-  /** Durable thread HOME lives under the project partition, not the turn's worktree. */
-  private laneHomeEnvFor(
-    input: RunInput,
-    harnessId: string,
-    // Keyed by the RESOLVED account (INV-135/137): the same key the recorded
-    // native session carries, so record and resume share one home.
-    resolvedProfileId: string | null,
-  ): Record<string, string> | null {
-    if (!input.threadId) return null;
-    return new WorkspaceManager(input.repoRoot).laneHomeEnv(
-      input.threadId,
-      harnessId,
-      resolvedProfileId,
-    ).env;
+  /** The lane an Ask or Plan probes in before its account is chosen. */
+  private preflightLaneEnv(input: RunInput, id: string) {
+    const preference = this.authPreferenceForHarness(input.repoRoot, id, input.authPreference);
+    return threadLaneEnv(input, id, input.credentialProfileId ?? null, preference);
   }
 
   /** Credential-resolution cluster (INV-135), split to orchestrator-credentials.ts. */
@@ -1555,11 +1561,16 @@ export class Orchestrator {
     );
     // Quota admission resolves the spawning account before budget routing;
     // the first spec build reuses that exact profile.
+    const processingConfig = this.config(input.repoRoot).global;
+    const paidBudget = effectivePaidBudget(input, this.deps, processingConfig);
     const laneAdmission: LaneAdmissionContext = {
       input,
       credentials: this.credentials,
       probes: admissionProbes,
       diagnosticGeneration,
+      noPaidBudget: ledger
+        ? ledger.remainingUsd() === 0
+        : paidBudget.kind === "finite" && paidBudget.maxUsd === 0,
       authSources: (id) => statusById.get(id)?.authSources ?? [],
       authPreference: (id) =>
         this.authPreferenceForHarness(input.repoRoot, id, input.authPreference),
@@ -1591,7 +1602,6 @@ export class Orchestrator {
     const admittedPool = quotaPrepared.flatMap((result) =>
       result.prepared ? [result.prepared] : [],
     );
-    const processingConfig = this.config(input.repoRoot).global;
     // A family lane no account can serve for quota is refused here exactly
     // like the ordinary preflight above: omitted from an implicit pool, else thrown.
     const familyRefusals = await prepareRoutedProcessing(
@@ -1599,7 +1609,7 @@ export class Orchestrator {
       input,
       this.execRootOf(input),
       processingConfig,
-      effectivePaidBudget(input, this.deps, processingConfig),
+      paidBudget,
       (id) => (routeContext ? (routeContext.envForHarness?.(id) ?? routeContext.env) : undefined),
       diagnosticGeneration,
       {
@@ -1965,24 +1975,15 @@ export class Orchestrator {
     });
   }
 
-  /**
-   * Build the per-lane continuation packet for a thread turn (INV-137).
-   * Resolves the lane (harness + effective profile), computes the delta since
-   * the lane's checkpoint, reads prior outputs + the git anchor, and — for a
-   * lane switch or gap — materializes `context/THREAD.md` and returns the
-   * one-line prompt pointer. Emits `session.continuity` and stamps the turn.
-   * Returns null (no packet, no pointer) for native resume, a fresh thread, or
-   * a non-thread run. Never throws: continuity failure degrades to no packet.
-   */
+  /** Tell the resolved lane (harness + effective profile) of a thread turn what it has not
+   * seen; see `tellLane` (INV-137). Null for a run outside a thread. */
   private async resolveContinuity(
     runInput: RunInput,
     harnessId: string,
+    attemptId: string,
     resolvedProfileId: string | null,
     nativeResumeAvailable: boolean,
-    sessionFields: Pick<
-      HarnessRunSpec,
-      "auth_preference" | "resume_session_id" | "credential_profile"
-    >,
+    sessionFields: LaneSession,
     store: ArtifactStore,
     paths: RunPaths,
     repoRoot: string,
@@ -1996,102 +1997,60 @@ export class Orchestrator {
      * declared modes, so the summary send is prepared, judged and priced like the lane's own. */
     route?: Parameters<typeof summaryRouteFacts>[0] &
       Pick<RoutedAdapter, "implementationTransport">,
-  ): Promise<{ pointerLine: string | null; lead?: string } | null> {
-    const ctx = runInput.threadContinuity;
-    if (!runInput.threadId || !ctx) return null;
-    try {
-      const profileId = resolvedProfileId ?? ctx.profileId ?? null;
-      const req = await threadContinuityRequest(
-        ctx,
-        { harness: harnessId, profileId },
-        nativeResumeAvailable,
-        store,
-        repoRoot,
-      );
+  ): Promise<TurnContinuity | null> {
+    const adapter = this.deps.registry.get(harnessId);
+    const profileId = resolvedProfileId ?? runInput.threadContinuity?.profileId ?? null;
+    return tellLane({
+      input: runInput,
+      harnessId,
+      adapter,
+      profileId,
+      attemptId,
+      resumes: nativeResumeAvailable,
+      store,
+      contextDir: paths.contextDir,
+      repoRoot,
+      route,
+      emit: (type, payload) => log?.emit(type, payload),
       // V9c: when the packet would collapse an older prefix, replace the
       // mechanical one-liners with a cached (or freshly summarized) prose
       // summary. Same credential route + scoped lane home a real read-only
       // thread turn uses (INV-034/135). Best-effort in its OWN guard — a summary
       // failure keeps the full mechanical packet, never drops it.
-      req.cachedSummary = await resolveContinuitySummary({
-        req,
-        threadId: runInput.threadId,
-        projectRoot: runInput.repoRoot,
-        cwd: repoRoot,
-        inputFileDir: paths.contextDir,
-        // A dated login serves the requested Ask once. Without an adapter the
-        // continuity owner still reads its cache, or uses the mechanical collapse.
-        adapter:
-          route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
-            ? undefined
-            : this.deps.registry.get(harnessId),
-        ...continuitySummaryModel(
-          this.deps.registry.get(harnessId),
-          runInput,
-          harnessId,
+      summary: (req) =>
+        resolveContinuitySummary({
+          req,
+          threadId: runInput.threadId,
+          projectRoot: runInput.repoRoot,
+          cwd: repoRoot,
+          inputFileDir: paths.contextDir,
+          // A dated login serves the requested Ask once, and parallel Deep Scan explorers
+          // would each pay for the same summary. Without an adapter the continuity
+          // owner still reads its cache, or uses the mechanical collapse.
+          adapter:
+            runInput.deepScan || route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
+              ? undefined
+              : adapter,
+          ...continuitySummaryModel(adapter, runInput, harnessId, processing),
+          credentialProfile: sessionFields.credential_profile,
+          authPreference: sessionFields.auth_preference ?? "auto",
+          laneEnv:
+            scopedSpecEnv(
+              runInput.runScopeMarker,
+              threadLaneEnv(runInput, harnessId, profileId, sessionFields.storePreference) ?? {},
+            ) ?? {},
+          envInheritance: envInheritance(this.config(runInput.repoRoot)),
+          signal: runInput.signal,
           processing,
-        ),
-        credentialProfile: sessionFields.credential_profile,
-        authPreference: sessionFields.auth_preference ?? "auto",
-        laneEnv:
-          scopedSpecEnv(
-            runInput.runScopeMarker,
-            this.laneHomeEnvFor(runInput, harnessId, profileId) ?? {},
-          ) ?? {},
-        envInheritance: envInheritance(this.config(runInput.repoRoot)),
-        signal: runInput.signal,
-        processing,
-        processingAdmission,
-        physicalDispatchStarted,
-        credentialObserverFactory: this.deps.credentialObserverFactory,
-        billingVerificationForProfile: (profile) =>
-          this.credentials.selectedProfileBillingVerification(profile),
-        paidFallback: this.config(runInput.repoRoot).global.routing.paid_fallback,
-        ...summaryRouteFacts(route, this.deps.quotaSnapshots),
-      });
-      const result = buildContinuation(
-        req,
-        route?.implementationTransport === "git_patch_envelope",
-      );
-      // Disclose on every lane and stamp the turn (INV-137: never silent).
-      log?.emit("session.continuity", {
-        thread_id: runInput.threadId,
-        harness_id: harnessId,
-        kind: result.disclosure.kind,
-        packet_turns: result.disclosure.packetTurns,
-        summarized: result.disclosure.summarized,
-        lane_switched_from: result.disclosure.laneSwitchedFrom,
-      });
-      runInput.onContinuityResolved?.(ctx.turnId, result.disclosure);
-      if (!result.packetMarkdown) return { pointerLine: null };
-      const briefPath = join(paths.contextDir, "THREAD.md");
-      await store.writeTextAsync(briefPath, result.packetMarkdown);
-      return threadContinuity(briefPath, result.inlineMarkdown, route);
-    } catch (err) {
-      // Continuity is best-effort — a packet-build failure must never fail the
-      // run — but it is NEVER silent (INV-137). Disclose the degradation: emit
-      // the session.continuity event carrying the reason (so the failure is in
-      // the run log), and stamp the turn as fresh — it honestly ran WITHOUT the
-      // thread packet. Absent this, a summarization/anchor/read failure vanished.
-      const reason = err instanceof Error ? err.message : String(err);
-      log?.emit("session.continuity", {
-        thread_id: runInput.threadId,
-        harness_id: harnessId,
-        kind: "fresh",
-        packet_turns: 0,
-        summarized: false,
-        lane_switched_from: null,
-        degraded: true,
-        reason,
-      });
-      runInput.onContinuityResolved?.(ctx.turnId, {
-        kind: "fresh",
-        packetTurns: 0,
-        summarized: false,
-        laneSwitchedFrom: null,
-      });
-      return { pointerLine: null };
-    }
+          processingAdmission,
+          physicalDispatchStarted,
+          credentialObserverFactory: this.deps.credentialObserverFactory,
+          billingVerificationForProfile: (profile) =>
+            this.credentials.selectedProfileBillingVerification(profile),
+          paidFallback: this.config(runInput.repoRoot).global.routing.paid_fallback,
+          ...summaryRouteFacts(route, this.deps.quotaSnapshots),
+        }),
+    });
   }
 
   /**
@@ -2114,7 +2073,9 @@ export class Orchestrator {
       envelope.worktree_path === envelope.repo_root,
       runInput?.delegated === true,
       routed.adapterAccess,
-      runInput?.threadId ? (id) => this.laneHomeEnvFor(runInput, routed.adapter.id, id) : null,
+      runInput?.threadId
+        ? (id, preference) => threadLaneEnv(runInput, routed.adapter.id, id, preference)
+        : null,
     );
   }
 
@@ -2157,7 +2118,7 @@ export class Orchestrator {
     /** The caller's, like `harnessHome`: its catch keeps the tries' accounts.
      * REQUIRED, so no caller can drop them by omission again. */
     poolEvidence: PoolAttemptEvidence,
-    retained?: { telemetry?: ReturnType<typeof createAttemptTelemetry> },
+    retained?: AC.RetainedAttempt,
   ): Promise<CandidateRun> {
     const adapter = routed.adapter;
     const knobs = routeSpecKnobs(routed, contract, modelHint, effortHint);
@@ -2182,13 +2143,15 @@ export class Orchestrator {
           knobs.model,
           log,
           routed.authRouteEstimate,
-          routed.quotaAdmission,
+          { ...routed.quotaAdmission, refusedLogins: routed.refusedLogins },
+          inPlaceEnvelope,
         )
       : undefined;
     // A delegated thread's in-place lane home is keyed by the RESOLVED account.
     selectLaneHome(
       harnessHome,
       sessionFields?.credential_profile?.profile_id ?? runInput?.credentialProfileId ?? null,
+      sessionFields?.storePreference,
     );
     const processingAdmission = processingAdmissionForLease(
       ledger,
@@ -2210,8 +2173,9 @@ export class Orchestrator {
       ? await this.resolveContinuity(
           runInput,
           adapter.id,
+          attemptId,
           sessionFields?.credential_profile?.profile_id ?? runInput.credentialProfileId ?? null,
-          inPlaceEnvelope && !!sessionFields?.resume_session_id,
+          !!sessionFields?.resume_session_id,
           sessionFields!,
           store,
           paths,
@@ -2223,28 +2187,28 @@ export class Orchestrator {
           routed,
         )
       : null;
-    const artifactRelativeDir = routed.browserRequirement.effective
-      ? (wsm.ensureArtifactDirectory(envelope), wsm.ownedArtifactRelativeDirectory(envelope))
-      : null;
-    if (routed.browserRequirement.effective && artifactRelativeDir === null) {
-      throw new Error("browser artifact ownership marker was not persisted");
-    }
+    const attemptDir = join(paths.attemptsDir, attemptId);
+    const { effective: browser } = routed.browserRequirement;
+    const browserDir = openOwnedFolder(wsm, envelope, browser, attemptDir);
     // The run's scope marker rides every spec env (plus the host facts when the
     // HOME is scoped), added AFTER the lane/profile home so that patch is kept.
-    const scopedEnv = scopedSpecEnv(runInput?.runScopeMarker, harnessHome.env);
-    let spec = HarnessRunSpec.parse({
-      session_id: newId("ses"),
-      intent,
-      // Engine-derived read-only prompt constraints: protected/auto-protected
-      // paths PLUS the exact typed gate argv the run will execute (QA-022 FIX B).
-      prompt: promptWithEngineConstraints(
+    // An ordinary in-place turn has no scoped home, at most its lane's config.
+    const scopedEnv = scopedSpecEnv(
+      runInput?.runScopeMarker,
+      harnessHome.env ?? laneConfigEnv(runInput, adapter, sessionFields),
+    );
+    const preparationNotice = await directoryPreparationNotice(envelope, attemptId, log);
+    // Engine-derived read-only prompt constraints: protected/auto-protected
+    // paths PLUS the exact typed gate argv the run will execute (QA-022 FIX B).
+    const promptWith = (record: TurnContinuity | null) =>
+      promptWithEngineConstraints(
         // The child is told that Claudexor adds no outer OS boundary (disclosure 2 of 3)
         // and which explicit service directories it may write besides its tree.
         [
-          ledBy(laneContinuity, prompt),
+          ledBy(record, prompt),
           outerBoundaryNotice(harnessHome, routed.auxiliaryWritableRoots),
-          await directoryPreparationNotice(envelope, attemptId, log),
-          laneContinuity?.pointerLine,
+          preparationNotice,
+          record?.pointerLine,
           continuationPointer,
         ]
           .filter((s): s is string => typeof s === "string" && s.length > 0)
@@ -2253,16 +2217,15 @@ export class Orchestrator {
         contract.constraints.auto_protected_paths,
         contract.constraints.protected_path_approvals,
         contract.tests.commands,
-      ),
+      );
+    let spec = HarnessRunSpec.parse({
+      session_id: newId("ses"),
+      intent,
+      prompt: promptWith(laneContinuity),
       attachments: runInput?.attachments ?? [],
-      browser: this.requestRequirements.browserSpec(
-        routed.browserRequirement,
-        // Browser-MCP screenshots land in this envelope's marker-bound child
-        // below the shared root. Only that child is excluded/collected/cleaned.
-        artifactRelativeDir === null
-          ? ""
-          : join(envelope.worktree_path, artifactRelativeDir, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR),
-      ),
+      // Browser-MCP files land in this envelope's marker-bound child
+      // below the shared root. Only that child is excluded/collected/cleaned.
+      browser: this.requestRequirements.browserSpec(routed.browserRequirement, browserDir),
       extra_mcp_servers: delegationBeltFor(runInput, intent, routed, contract.budget.paid_budget),
       cwd: envelope.worktree_path,
       input_file_dir: paths.contextDir,
@@ -2275,10 +2238,8 @@ export class Orchestrator {
         ? {
             auth_preference: sessionFields.auth_preference,
             credential_profile: sessionFields.credential_profile,
+            resume_session_id: sessionFields.resume_session_id,
           }
-        : {}),
-      ...(inPlaceEnvelope && sessionFields?.resume_session_id
-        ? { resume_session_id: sessionFields.resume_session_id }
         : {}),
       ...(scopedEnv ? { env: scopedEnv } : {}),
       stream_deltas: streamDeltas,
@@ -2298,8 +2259,8 @@ export class Orchestrator {
       processingLease.onDenied,
       processingAdmission,
     );
-    // Profile-less processing keeps its existing route estimate. Named rows
-    // receive their own verification at the shared physical-dispatch gate.
+    // Profile-less processing keeps its existing route estimate. A named row and an Auto send
+    // admitted on the API key receive their own verdict at the shared physical-dispatch gate.
     spec.extra["routeBillingKnowledge"] = (actual: HarnessRunSpec) =>
       actual.credential_profile
         ? "unknown"
@@ -2370,8 +2331,10 @@ export class Orchestrator {
       this.continuityDeps(adapter, routed, contract, attemptId, paths, runInput, log, {
         envelope,
         harnessHome,
+        store,
         workOrder: prompt,
         firstPrompt: spec.prompt,
+        framing: { record: laneContinuity, promptWith },
         poolEvidence,
         publish: inPlaceEnvelope,
         later: continuationPointer ? "checkpoint" : undefined, // repair/synthesis never re-plan
@@ -2403,7 +2366,6 @@ export class Orchestrator {
         activeSessionId = runSpec.session_id;
         // #363: bound before the spawn — a credential change mid-try voids it.
         const refusal = continuity.beginTry(runSpec, nativeTry, attemptAbort);
-        const transientStart = telemetry.transientFailures.length;
         const rateLimitStart = telemetry.rateLimits.length;
         rawLane.beginTry();
         try {
@@ -2523,9 +2485,9 @@ export class Orchestrator {
           clearFileBackedContext();
         }
 
-        const newTransients = telemetry.transientFailures.slice(transientStart);
-        const sawRetryable = newTransients.some((f) => f.retryable);
-        const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
+        const newTransients = tryFailures(telemetry);
+        const sawRetryable = retryableTry(newTransients);
+        const sawTypedLimit = sawTryLimit(telemetry, rateLimitStart);
         const tryFacts = {
           harnessErrored,
           originalError: errors[0],
@@ -2535,7 +2497,7 @@ export class Orchestrator {
           newTransients,
           markers: telemetry.outputMarkers,
         };
-        continuity.settleTry(tryFacts);
+        poolEvidence.settle(tryFacts);
         if (directory) await captureDirectory();
         currentCapture = directory
           ? undefined
@@ -2625,6 +2587,11 @@ export class Orchestrator {
           incompleteCapture: currentCapture?.captureIncomplete ? currentCapture : undefined,
         });
     const { captureRefusal } = captured;
+    const outputs = collectCandidateOutputs({
+      ...{ wsm, envelope, attemptDir, captured, answerText },
+      holder: { runId: paths.runId, runDir: paths.root },
+    });
+    if (retained) retained.outputs = outputs;
     const deliverableEvidence =
       secretDiff.hasCandidateChanges(captured) ||
       Boolean(answerText) ||
@@ -2704,7 +2671,6 @@ export class Orchestrator {
       webRequiredUnsatisfied: webBlocked,
       workState: finalized.workState,
     });
-    const attemptDir = join(paths.attemptsDir, attemptId);
     recordCleanAttemptMetrics(globalConfigDir(), adapter.id, {
       costUsd: cost,
       usageCost: telemetry.usageCost,
@@ -2713,16 +2679,14 @@ export class Orchestrator {
       aborted: signal?.aborted === true,
       authMode: telemetry.authMode,
     });
-    const { produced: producedFiles, omitted: producedOmitted } = await AC.withAttemptFailureCost(
+    await AC.withAttemptFailureCost(
       () =>
         writeCandidateAttemptArtifacts({
           store,
           attemptDir,
-          worktreePath: envelope.worktree_path,
-          artifactRelativeDir,
+          outputs,
           ...secretDiff.attemptPatchInput(captured),
           persistPatch: !directory && captureRefusal === undefined && writable,
-          persistProducedMedia: !directory,
           answerText,
           record: {
             attempt_id: attemptId,
@@ -2765,7 +2729,7 @@ export class Orchestrator {
         ),
       },
     );
-    for (const path of producedFiles)
+    for (const path of outputs.producedFiles)
       log?.emit("output.ready", {
         kind: "artifact",
         path: `attempts/${attemptId}/produced/${path}`,
@@ -2780,8 +2744,7 @@ export class Orchestrator {
       answerText,
       reviewCwd: envelope.worktree_path,
       baseSha: envelope.base_sha ?? undefined,
-      producedFiles,
-      ...(producedOmitted.length ? { producedOmitted } : {}),
+      ...outputs,
       gates,
       cost,
       errored,
@@ -2812,9 +2775,13 @@ export class Orchestrator {
     paths: RunPaths,
     runInput: RunInput | undefined,
     log: EventLog,
-    lane: Pick<InRunContinuityDeps, "workOrder" | "firstPrompt" | "later" | "explicitModel"> & {
+    lane: Pick<
+      InRunContinuityDeps,
+      "workOrder" | "firstPrompt" | "framing" | "later" | "explicitModel"
+    > & {
       envelope: WorkspaceEnvelope | null;
       harnessHome: ScopedHarnessHome | null;
+      store: ArtifactStore;
       poolEvidence?: PoolAttemptEvidence;
       publish: boolean;
     },
@@ -2822,6 +2789,9 @@ export class Orchestrator {
     const repoRoot = contract.repo.root;
     const cwd = lane.envelope?.worktree_path ?? (runInput ? this.execRootOf(runInput) : repoRoot);
     const liveConfig = () => this.config(repoRoot)?.global;
+    const registry = liveConfig()?.credential_profiles ?? [];
+    const emit: InRunContinuityDeps["emit"] = (type, payload, publish) =>
+      log.emit(type, payload, publish);
     return {
       adapter,
       runId: paths.runId,
@@ -2832,9 +2802,10 @@ export class Orchestrator {
       ...continuityWorkspace(lane.envelope, cwd, lane.harnessHome),
       workOrder: lane.workOrder,
       firstPrompt: lane.firstPrompt,
+      framing: lane.framing,
       later: lane.later,
       explicitModel: contract.strict_model === true || lane.explicitModel,
-      registry: this.config(repoRoot)?.global.credential_profiles ?? [],
+      registry,
       policy: this.credentials.profilePolicy(repoRoot, adapter.id),
       quotaSnapshots: () => this.deps.quotaSnapshots?.() ?? [],
       retryPolicy: transientRetryPolicy(this.config(repoRoot)),
@@ -2842,7 +2813,7 @@ export class Orchestrator {
       defaultRouteWasVendorNative: routed.authRouteEstimate === "local_session",
       requestedProfileId: runInput?.credentialProfileId ?? null,
       rotationEnabled: runInput !== undefined,
-      laneEnvFor: (id) => (runInput ? this.laneHomeEnvFor(runInput, adapter.id, id) : null),
+      laneEnvFor: hopLaneEnv(runInput, adapter, lane.harnessHome, registry),
       probeReadyProfiles: (spec, tried) =>
         runInput
           ? this.credentials.readyProfileIdsForRotation(
@@ -2857,16 +2828,21 @@ export class Orchestrator {
         this.credentials.bindPreProgressRefusal(adapter.id, spec, producer),
       rotationObservations: (spec, transients, refusal) =>
         this.credentials.rotationObservations(adapter, spec, transients, refusal),
-      emit: (type, payload, publish) => log.emit(type, payload, publish),
+      emit,
       landWriterOpening: bindWriterOpening(log, paths.eventsPath),
       route: routed,
       poolEvidence: lane.poolEvidence,
       newSessionId: () => newId("ses"),
-      ...continuityThreadServices(runInput, adapter.id, lane.publish, liveConfig),
+      ...continuityThreadServices(runInput, adapter, lane.publish, liveConfig, {
+        attemptId,
+        store: lane.store,
+        contextDir: paths.contextDir,
+        repoRoot: lane.envelope?.repo_root ?? cwd,
+        route: routed,
+        emit,
+      }),
       priorClaudeWriterRuns: () =>
-        runInput?.threadContinuity?.priorTurns.flatMap(({ runId }) =>
-          runId ? [this.artifactStore(runInput).runPaths(runId).root] : [],
-        ) ?? [],
+        runInput ? priorRunDirs(runInput.threadContinuity, this.artifactStore(runInput)) : [],
     };
   }
 
@@ -3067,7 +3043,7 @@ export class Orchestrator {
     };
     const slots: CandidateSlot[] = [];
     for (let i = 0; i < adapters.length; i++) {
-      const routed = adapters[i] as RoutedAdapter;
+      const routed = (adapters[i] = chainLane(adapters[i] as RoutedAdapter));
       const attemptId = `a${String(i + 1).padStart(2, "0")}`;
       // This slot will get its own funding and lease when a worker frees up.
       // An unstarted slot cannot hold the finite budget's unknown-paid unit.
@@ -3138,7 +3114,7 @@ export class Orchestrator {
       // actually ran under, not merely that it stopped — and on which accounts.
       let harnessHome: ScopedHarnessHome | undefined;
       const tried = new PoolAttemptEvidence(adapter.id, slot.attemptId);
-      const retained: { telemetry?: ReturnType<typeof createAttemptTelemetry> } = {};
+      const retained: AC.RetainedAttempt = {};
       try {
         if (!lease) {
           if (!downgradeModel || downgradeModel === routed.quotaAdmission.model)
@@ -3313,6 +3289,7 @@ export class Orchestrator {
               AC.emitHarnessStarted(log, adapter.id, contAttemptId, knobs, continuationOf);
               const contLeaseId = contLease.lease?.lease_id ?? "";
               const contTried = new PoolAttemptEvidence(adapter.id, contAttemptId);
+              const contRetained: AC.RetainedAttempt = {};
               try {
                 const contRun = await this.runCandidateInEnvelope(
                   nextRoute,
@@ -3362,6 +3339,7 @@ export class Orchestrator {
                   harnessHome,
                   undefined,
                   contTried,
+                  contRetained,
                 );
                 ledger.settle(
                   contLeaseId,
@@ -3386,17 +3364,21 @@ export class Orchestrator {
                     refusal: contRun.captureRefusal,
                   };
               } catch (err) {
-                ledger.settle(
-                  contLeaseId,
-                  AC.attemptFailureCost(err, "continuation-error", 0).settlement,
-                );
-                log.emit("harness.completed", {
-                  harness_id: adapter.id,
-                  attempt_id: contAttemptId,
-                  status: "failed",
-                  error: safeErrorMessage(err),
-                });
+                const cost = AC.attemptFailureCost(err, "continuation-error", 0);
+                const error = safeErrorMessage(err);
+                ledger.settle(contLeaseId, cost.settlement);
+                const ids = { harness_id: adapter.id, attempt_id: contAttemptId };
+                log.emit("harness.completed", { ...ids, status: "failed", error });
+                const account = this.credentials.effectiveProfileId(input, adapter.id);
+                const applied = appliedAttemptFacts(harnessHome, nextRoute.adapterAccess, account);
+                const args = [contAttemptId, adapter.id, cost, "harness", error, applied] as const;
+                const record = AC.attemptFailureRecord(...args, contRetained.outputs);
+                const file = join(paths.attemptsDir, contAttemptId, "attempt.yaml");
+                await store.writeYamlAsync(file, record).catch(() => {}); // The log has the error.
               }
+              // A failed one leads nothing: the original names the files it did not save.
+              if (effectiveRun === run)
+                run.failedContinuation = { attemptId: contAttemptId, ...contRetained.outputs };
               // Whichever attempt speaks names both attempts' failed tries, in order.
               effectiveRun.poolAttempts = [...(run.poolAttempts ?? []), ...contTried.snapshot()];
             } else if (contLease) {
@@ -3439,6 +3421,7 @@ export class Orchestrator {
             infraPhase,
             message,
             applied,
+            retained.outputs,
           ),
         );
         runsBySlot[slotIdx] = {
@@ -3446,6 +3429,7 @@ export class Orchestrator {
           harnessId: adapter.id,
           label: slot.label,
           diff: "",
+          ...retained.outputs,
           gates: [],
           cost: failureCost.totalUsd,
           errored: true,
@@ -3543,7 +3527,7 @@ export class Orchestrator {
       requestedSingleCandidate &&
       needsPostTurnFence(runs)
     ) {
-      earlyPostTurnSha = await rawAwareSnapshot(execRoot).catch(() => null);
+      earlyPostTurnSha = await wsm.turnSnapshot().catch(() => null);
     }
 
     if (input.signal?.aborted) {
@@ -3694,7 +3678,7 @@ export class Orchestrator {
     try {
       await store.writeYamlAsync(join(paths.arbitrationDir, "synthesis.yaml"), synth);
       log.emit("synthesis.started", { synthesize: synth.synthesize, reason: synth.reason });
-      const primary = adapters[0]!;
+      const primary = synthesisLane(adapters[0]!, this.credentials, this.deps);
       const synthRouted =
         synth.synthesize && !budgetStopped
           ? await readmit(
@@ -3987,13 +3971,7 @@ export class Orchestrator {
     // still fail the checks); a review or check block is not an account failure.
     const racePool = () => terminalPoolAttempts(facts, history());
     if (winnerRun) {
-      for (const path of materializeWinnerOutputs({
-        attemptDir: join(paths.attemptsDir, winnerRun.attemptId),
-        runRoot: paths.root,
-        paths: winnerRun.producedFiles ?? [],
-      })) {
-        log.emit("output.ready", { kind: "artifact", path });
-      }
+      publishWinnerOutputs(paths, winnerRun, log);
       const winnerAnswer = winnerRun.answerText ?? "";
       if (winnerAnswer.length > 0) {
         await store.writeTextAsync(join(paths.finalDir, "answer.md"), winnerAnswer + "\n");
@@ -4188,7 +4166,7 @@ export class Orchestrator {
             evidences,
             synth.reason,
             actualReviewVerified,
-            delegateFailure.raceSummaryDisclosure(winnerRun, runs),
+            delegateFailure.raceSummaryDisclosure(winnerRun, runs, paths.root),
           ),
           racePool(),
         ),
@@ -4296,7 +4274,7 @@ export class Orchestrator {
       if (!winnerRun) {
         await store.writeTextAsync(
           join(paths.finalDir, "summary.md"),
-          `# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Phase: arbitration\n\n${withPoolAttempts(result.decision.why_winner, pool)}\n`,
+          `# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Phase: arbitration${secretDiff.unsavedOutputLines(runs)}\n\n${withPoolAttempts(result.decision.why_winner, pool)}\n`,
         );
         log.emit("output.ready", {
           kind: "summary",
@@ -4566,6 +4544,7 @@ export class Orchestrator {
         runId,
       );
       this.requestRequirements.assertConvergenceWorkspace(input.inPlace === true, adapterPool);
+      adapterPool = adapterPool.map(chainLane);
     } catch (err) {
       const message = safeErrorMessage(err);
       writeRoutingFailureTerminal(store, paths, log, {
@@ -4674,6 +4653,7 @@ export class Orchestrator {
     let preTurnSha: string | null = null;
     let lastPostTurnSha: string | null = null;
     let triedSinceProgress = new Set<string>();
+    const denied = new Set<string>(); // harnesses whose refused login repairs nothing more
     let lastSig = "";
     let lastFailingGateDiffHash = "";
     let sameFailingGateDiffs = 0;
@@ -4791,7 +4771,7 @@ export class Orchestrator {
         let run: CandidateRun;
         let harnessHome: ScopedHarnessHome | undefined;
         const tried = new PoolAttemptEvidence(adapter.id, attemptId);
-        const retained: { telemetry?: ReturnType<typeof createAttemptTelemetry> } = {};
+        const retained: AC.RetainedAttempt = {};
         try {
           harnessHome = this.harnessHomeFor(wsm, envelope, routed, input);
           AC.emitHarnessStarted(log, adapter.id, attemptId, knobs);
@@ -4891,6 +4871,7 @@ export class Orchestrator {
               "harness",
               message,
               applied,
+              retained.outputs,
             ),
           );
           run = {
@@ -4899,6 +4880,7 @@ export class Orchestrator {
             harnessId: adapter.id,
             label: `Attempt ${attempt}`,
             diff: "",
+            ...retained.outputs,
             gates: [],
             cost: failureCost.totalUsd,
             errored: true,
@@ -4948,7 +4930,7 @@ export class Orchestrator {
         // harness mutated it, before this attempt's review). The last attempt's
         // value is the revert target persisted into work_product.yaml (an unchanged one has none).
         if (input.inPlace && input.workspaceKind !== "directory" && needsPostTurnFence([run])) {
-          lastPostTurnSha = await rawAwareSnapshot(execRoot).catch(() => null);
+          lastPostTurnSha = await wsm.turnSnapshot().catch(() => null);
         }
 
         // Cancellation/deadline keeps priority over a belt failure finalized concurrently.
@@ -4975,7 +4957,7 @@ export class Orchestrator {
         if (candidateFailure) {
           await delegateFailure.persistFailedCandidateOutput({
             ...{ store, log, paths, execRoot, preTurnSha, taskId, mode, run },
-            projectRoot: input.repoRoot,
+            ...{ projectRoot: input.repoRoot, postTurnSha: lastPostTurnSha },
             live: input.inPlace === true && input.workspaceKind !== "directory",
             kind: input.create === true ? "new_repo" : "patch",
             attempts: attempt,
@@ -5116,20 +5098,17 @@ export class Orchestrator {
           break;
         }
 
+        if (loginEndsRepair(run, convergenceRuns.at(-2), denied)) break;
         const refusal = correctableRefusal(run); // INV-047: a refused patch has no result
         const requiredGateFailing = !refusal && run.gates.length > 0 && !gatesPassed(run.gates);
-        const diffHash = run.files
-          ? run.files.manifestSha256
-          : input.workspaceKind === "directory"
-            ? null
-            : secretDiff.captureIdentity(run);
+        const diffHash = secretDiff.roundIdentity(run, input.workspaceKind === "directory");
         if (requiredGateFailing && diffHash !== null && diffHash === lastFailingGateDiffHash) {
           sameFailingGateDiffs += 1;
         } else if (!refusal) {
           sameFailingGateDiffs = requiredGateFailing ? 1 : 0;
           lastFailingGateDiffHash = requiredGateFailing ? (diffHash ?? "") : "";
         }
-        if (sameFailingGateDiffs >= 2) {
+        if (sameFailingGateDiffs >= 2 && !denied.has(adapter.id)) {
           stuckNoProgress = true;
           const failedGateIds = run.gates
             .filter((g) => g.required && g.status !== "passed")
@@ -5148,7 +5127,7 @@ export class Orchestrator {
         const sig = refusal ?? failureSignature([...conv.reasons, ...manifest]);
         readiness.recordRound(sig, refusal ?? conv.reasons.join("; "));
         if (sig !== lastSig) {
-          triedSinceProgress = new Set();
+          triedSinceProgress = new Set(denied);
           lastSig = sig;
         }
         triedSinceProgress.add(adapter.id);
@@ -5161,12 +5140,12 @@ export class Orchestrator {
         const roundCap = maxAttempts ?? routed.settings?.maxRounds ?? null;
         if (run.moveStopped || (roundCap !== null && attempt >= roundCap)) break;
 
-        const stalled = readiness.isStalled(sig, stallThreshold);
+        const stalled = denied.has(adapter.id) || readiness.isStalled(sig, stallThreshold);
         if (!stalled && this.canReadmitCreditLane(routed))
           repairRouteRefusal = await readmitRepair();
         if (input.signal?.aborted) break;
         if (allCooledDown()) {
-          if (!repairRouteRefusal) exhausted = true;
+          if (!repairRouteRefusal && !denied.has(adapter.id)) exhausted = true;
           break;
         }
         if (repairRouteRefusal || stalled) {
@@ -5176,12 +5155,12 @@ export class Orchestrator {
             const nextIdx = rotateOnStall(
               adapterPool.map((a) => a.adapter.id),
               adapterIdx,
-              creditPolicyRotation(convergenceQuotaLedger, repairRouteRefusal?.ordinaryHarnesses),
+              repairRotation(convergenceQuotaLedger, repairRouteRefusal, denied),
               triedSinceProgress,
               log,
               lastRun?.harnessId ?? null,
             );
-            if (repairRouteRefusal && nextIdx === adapterIdx) break;
+            if ((repairRouteRefusal || denied.has(adapter.id)) && nextIdx === adapterIdx) break;
             adapterIdx = nextIdx;
             routed = adapterPool[adapterIdx] as RoutedAdapter;
             if (routed.adapter.id !== adapter.id) replaced = adapter.id;
@@ -5300,6 +5279,7 @@ export class Orchestrator {
     }
     // Publication can still fail the run, so it precedes every statement of its lifecycle.
     if (lastRun?.files) {
+      publishWinnerOutputs(paths, lastRun, log); // First: the result records what fails here.
       const publication = { store, paths, taskId, facts, log };
       facts = await publishRunDirectoryCandidate(lastRun, publication);
     }
@@ -5343,6 +5323,7 @@ export class Orchestrator {
     // use it. Directory results retain complete partial files with their actual
     // lifecycle; direct effects are already applied and promise no rollback.
     if (lastRun && (lastRun.files || !interrupted || input.inPlace === true)) {
+      if (!lastRun.files) publishWinnerOutputs(paths, lastRun, log);
       const convAdoptable =
         facts.lifecycle === "succeeded" &&
         reviewAllowsApply(facts) &&
@@ -5406,7 +5387,7 @@ export class Orchestrator {
       }
       await store.writeTextAsync(
         join(paths.finalDir, "summary.md"),
-        `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}\n- Winner: ${lastRun.attemptId}\n- Review verified (cross-family): ${actualReviewVerified}\n- Apply recommendation: ${decision?.apply_recommendation ?? "inspect"}${stuckNoProgressReason ? `\n- No-progress reason: ${stuckNoProgressReason}` : ""}${convCause ? `\n- Failure: ${convCause}` : ""}${secretDiff.resultSummaryDisclosure(lastRun)}${mediaWarning}`, convPool)}\n`,
+        `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}\n- Winner: ${lastRun.attemptId}\n- Review verified (cross-family): ${actualReviewVerified}\n- Apply recommendation: ${decision?.apply_recommendation ?? "inspect"}${stuckNoProgressReason ? `\n- No-progress reason: ${stuckNoProgressReason}` : ""}${convCause ? `\n- Failure: ${convCause}` : ""}${secretDiff.resultSummaryDisclosure(lastRun, paths.root)}${mediaWarning}`, convPool)}\n`,
       );
       // Lifecycle invariant (all modes): output.ready precedes the terminal
       // event so a client that applied the terminal event has the output.
@@ -5460,7 +5441,7 @@ export class Orchestrator {
       if (!lastRun || (interrupted && input.inPlace !== true && !lastRun.files)) {
         await store.writeTextAsync(
           join(paths.finalDir, "summary.md"),
-          `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}${mediaWarning}`, convPool)}\n`,
+          `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}${secretDiff.unsavedOutputLines(convergenceRuns)}${mediaWarning}`, convPool)}\n`,
         );
         log.emit("output.ready", {
           kind: "summary",
@@ -5573,6 +5554,7 @@ export class Orchestrator {
           ? await this.resolveContinuity(
               input,
               adapter.id,
+              attemptId,
               sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
               sessionFields.resume_session_id !== null,
               sessionFields,
@@ -5594,16 +5576,19 @@ export class Orchestrator {
           input_file_dir: paths.contextDir,
           access: "readonly",
           attachments: input.attachments ?? [],
-          ...sessionFields,
+          auth_preference: sessionFields.auth_preference,
+          credential_profile: sessionFields.credential_profile,
+          resume_session_id: sessionFields.resume_session_id,
           ...this.harnessSpecKnobs(contract, knobs, args.intent),
           env_inheritance: envInheritance(this.config(input.repoRoot)),
           env: scopedSpecEnv(
             input.runScopeMarker,
             (args.laneRun
-              ? this.laneHomeEnvFor(
+              ? threadLaneEnv(
                   input,
                   adapter.id,
                   sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
+                  sessionFields.storePreference,
                 )
               : null) ?? args.fallbackHome,
           ),
@@ -5634,6 +5619,7 @@ export class Orchestrator {
           plannerAbort,
           planInteraction,
           planWorkMode,
+          untold: laneContinuity?.degraded === true,
         };
       },
     };
@@ -5697,9 +5683,7 @@ export class Orchestrator {
     const roHome = scopedRouteContext(
       resolveReadOnlyRouteContext(
         this.execRootOf(input),
-        laneRun
-          ? (id) => this.laneHomeEnvFor(input, id, input.credentialProfileId ?? null)
-          : undefined,
+        laneRun ? (id) => this.preflightLaneEnv(input, id) : undefined,
       ),
       input.runScopeMarker,
     );
@@ -5986,7 +5970,7 @@ export class Orchestrator {
       envForProfile:
         context &&
         ((profile) =>
-          (context.envForHarness && this.laneHomeEnvFor(input, id, profile?.profile_id ?? null)) ??
+          (context.envForHarness && threadLaneEnv(input, id, profile?.profile_id ?? null)) ??
           context.env),
     });
   }
@@ -6042,9 +6026,10 @@ export class Orchestrator {
   }
 
   private quotaSnapshotPreflight(): QuotaSnapshot[] {
-    // The denial is admission evidence, not a measurement for the budget journal.
+    // Admission and ordering evidence is not a measurement for the budget journal.
     return (this.deps.quotaSnapshots?.() ?? []).map(
-      ({ includedUsageDenied: _denied, ...measured }) => QuotaSnapshotSchema.parse(measured),
+      ({ includedUsageDenied: _denied, datesNoWeek: _undated, ...measured }) =>
+        QuotaSnapshotSchema.parse(measured),
     );
   }
 
@@ -6064,6 +6049,12 @@ export class Orchestrator {
     // profileless lane there has no verified route, so never preference or history.
     if (routed?.quotaAdmission.pinnedNative) return "subscription_entitlement";
     if (routed?.diagnosticGeneration === "forbidden") return "unknown";
+    // The lane's own admission outranks history: on the API key it is metered.
+    if (routed?.quotaAdmission.route === "managed_api_key") return "metered";
+    if (routed?.quotaAdmission.autoNativeOnly)
+      return routed.quotaAdmission.autoNativeOnly === "verified"
+        ? "subscription_entitlement"
+        : "unknown";
     // A selected profile's credential_kind decides billing (round-18 #2).
     const profileRoute = this.credentials.profileAuthRoute(input, harnessId);
     if (profileRoute) return profileRoute === "api_key" ? "metered" : "subscription_entitlement";
@@ -6211,9 +6202,7 @@ export class Orchestrator {
     const roHome = scopedRouteContext(
       resolveReadOnlyRouteContext(
         this.execRootOf(input),
-        laneRun
-          ? (id) => this.laneHomeEnvFor(input, id, input.credentialProfileId ?? null)
-          : undefined,
+        laneRun ? (id) => this.preflightLaneEnv(input, id) : undefined,
       ),
       input.runScopeMarker,
     );
@@ -6411,39 +6400,44 @@ export class Orchestrator {
           knobs.model,
           log,
           routed.authRouteEstimate,
-          { ...routed.quotaAdmission, diagnosticGeneration: routed.diagnosticGeneration },
+          {
+            ...routed.quotaAdmission,
+            diagnosticGeneration: routed.diagnosticGeneration,
+            refusedLogins: routed.refusedLogins,
+          },
         );
         const grantResume =
           sessionFields.resume_session_id !== null && !resumeGranted.has(adapter.id);
         if (grantResume) resumeGranted.add(adapter.id);
         // Continuity (INV-137): a thread ASK turn is a chat turn — hydrate a lane
-        // switch/gap with a packet and disclose it. Gated on laneRun (deep-scan
-        // scouts are excluded from laneRun); native resume is available only when
-        // this slot was granted the lane's recorded session.
-        const laneContinuity = laneRun
-          ? await this.resolveContinuity(
-              input,
-              adapter.id,
-              sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
-              grantResume,
-              sessionFields,
-              store,
-              paths,
-              this.execRootOf(input),
-              log,
-              this.harnessSpecKnobs(contract, knobs, opts.intent),
-              processingAdmission,
-              () => ledger.markPhysicalDispatchStarted(lease.lease!.lease_id),
-              routed,
-            )
-          : null;
+        // switch/gap with a packet and disclose it. Native resume is available only
+        // when this slot was granted the lane's recorded session. A Deep Scan
+        // explorer publishes no session, yet it is told what it lacks: the turns the
+        // granted session missed, or without that session the whole conversation.
+        const laneContinuity = await this.resolveContinuity(
+          input,
+          adapter.id,
+          attemptId,
+          sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
+          grantResume,
+          sessionFields,
+          store,
+          paths,
+          this.execRootOf(input),
+          log,
+          this.harnessSpecKnobs(contract, knobs, opts.intent),
+          processingAdmission,
+          () => ledger.markPhysicalDispatchStarted(lease.lease!.lease_id),
+          routed,
+        );
         // D-16d: the continuation packet pointer rides after the lane pointer so
         // the fresh session is re-grounded in the exhausted attempt's work.
-        const promptWithPointers = turnPrompt(laneContinuity, explorerPrompt, continuationPointer);
+        const promptWith = (record: TurnContinuity | null) =>
+          turnPrompt(record, explorerPrompt, continuationPointer);
         const spec = HarnessRunSpec.parse({
           session_id: newId("ses"),
           intent: opts.intent,
-          prompt: promptWithPointers,
+          prompt: promptWith(laneContinuity),
           cwd: this.execRootOf(input),
           input_file_dir: paths.contextDir,
           access: "readonly",
@@ -6462,10 +6456,11 @@ export class Orchestrator {
           env: scopedSpecEnv(
             input.runScopeMarker,
             (laneRun
-              ? this.laneHomeEnvFor(
+              ? threadLaneEnv(
                   input,
                   adapter.id,
                   sessionFields.credential_profile?.profile_id ?? input.credentialProfileId ?? null,
+                  sessionFields.storePreference,
                 )
               : null) ?? roHome.env,
           ),
@@ -6505,6 +6500,7 @@ export class Orchestrator {
         return {
           knobs,
           spec,
+          framing: { record: laneContinuity, promptWith },
           reportInteraction,
           readonlyWorkMode,
           attemptEventsPath,
@@ -6531,6 +6527,7 @@ export class Orchestrator {
       const {
         knobs,
         spec: preparedSpec,
+        framing,
         reportInteraction,
         readonlyWorkMode,
         attemptEventsPath,
@@ -6557,8 +6554,10 @@ export class Orchestrator {
         this.continuityDeps(adapter, routed, contract, attemptId, paths, input, log, {
           envelope: null,
           harnessHome: null,
+          store,
           workOrder: input.prompt,
           firstPrompt: spec.prompt,
+          framing,
           poolEvidence: tried,
           publish: laneRun,
           later: continuationPointer ? "checkpoint" : "fallback",
@@ -6599,7 +6598,6 @@ export class Orchestrator {
             ? AbortSignal.any([input.signal, tryAbort.signal])
             : tryAbort.signal;
           const refusal = continuity.beginTry(runSpec, nativeTry, tryAbort);
-          const transientStart = telemetry.transientFailures.length;
           const rateLimitStart = telemetry.rateLimits.length;
           log.emit("harness.started", {
             harness_id: adapter.id,
@@ -6690,9 +6688,9 @@ export class Orchestrator {
             if (!failure.settle) break;
           }
 
-          const newTransients = telemetry.transientFailures.slice(transientStart);
-          const sawRetryable = newTransients.some((f) => f.retryable);
-          const sawTypedLimit = telemetry.rateLimits.length > rateLimitStart;
+          const newTransients = tryFailures(telemetry);
+          const sawRetryable = retryableTry(newTransients);
+          const sawTypedLimit = sawTryLimit(telemetry, rateLimitStart);
           const reportSoFar = answer.text();
           const delivered = !harnessError && reportSoFar.length > 0 && !input.signal?.aborted;
           const moving = continuity.hasPendingMove();
@@ -6909,7 +6907,7 @@ export class Orchestrator {
       } else {
         // ask/audit: first success wins; a blocked attempt falls back to the next harness.
         let continuationCount = 0; // D-16d: one-shot budget across the chain
-        for (const [idx, routed] of adapters.entries()) {
+        for (const [idx, routed] of adapters.map(chainLane).entries()) {
           if (input.signal?.aborted) break;
           const first = await runReadonlyAttempt(routed, idx);
           let last = attempts[attempts.length - 1];
@@ -6998,6 +6996,7 @@ export class Orchestrator {
             last.status === "failed" &&
             !last.telemetry.requestRefusal &&
             !last.telemetry.turnLimitReached &&
+            !loginEndsFallback(last, routed, input, this.config(input.repoRoot).global) &&
             fallbackModel &&
             fallbackModel !== firstModel &&
             !budgetStopped &&

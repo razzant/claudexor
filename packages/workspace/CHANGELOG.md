@@ -1,5 +1,63 @@
 # @claudexor/workspace
 
+## 6.11.0
+
+### Patch Changes
+
+- e9b86b2: Fix Antigravity running shell commands in the previous, possibly deleted, folder after Continue or a thread turn moved the work to another one (#839). The CLI binds a conversation to the folder it was created in, so Claudexor now records that folder and resumes the conversation only there; a link put in its place later is another folder, whichever harness continues the work. Anywhere else, or when the folder was never recorded, it starts a new conversation from the recorded work and says why; the account and model are chosen as for any other run.
+
+  After Continue, a new session that continues work which was, or may have been, done in another folder is told which folder to work in and, when known, where that work's saved patch is. This holds for every harness and also when a fallback model or another account takes over; neither its notice nor its evidence index calls the workspace unchanged.
+
+  Threads keep their earlier work in more cases. Turns after a project was relinked still get the earlier answers, unfinished output and plan while those runs are retained. A run sent to the daemon socket with only a thread ID gets the conversation and records how it continued. Council, Deep Scan and best-of participants no longer share one history file: each reads its own, with the turns its session missed or, when it starts a new one, the whole conversation. In a long thread the saved summary of the oldest turns is reused only for exactly the turns it was made from, so a new session is not given one that leaves out the beginning. An earlier turn that stopped without any text names its event log, where any commands it ran are.
+
+  Antigravity conversations saved before this version are handed over this way once, and a long thread's saved summary is made anew when next needed. Resuming in the same folder works as before.
+
+- d1d9134: Start the daemon without rereading its history. On an install with 183,000 stored events and 98,000 commands, startup walked every event twice to find about 2,000 quota and setup rows, read 59,000 commands to look for turns that never started, and ran Git in each of about 2,000 project folders before it accepted work. Quota and setup rows now come through their index, unstarted turns are looked up from the turns, and the crash cleanup walks Claudexor's own workspace folders instead of the projects.
+
+  The cleanup now also finds workspaces whose project the history no longer names. A live run whose start time was recorded in another shell language or time zone is no longer taken for a dead one while its files are less than a day old. In return, an interrupted run whose process number another program took without a restart of the machine can be continued only after a daemon start a day later. One workspace that cannot be read or repaired no longer stops the cleanup of the others. A workspace is kept, and named in the log, when its record does not say which folder it belongs to (an engine older than 5.1.0, or a crash before the record was written), when an in-place run's project folder is missing (one-shot runs excepted), and when Git cannot tell whether an interrupted run left edits, for example because the project's disk is not connected.
+
+  The cleanup no longer searches your repositories for leftover `claudexor/` branches. One can remain from an engine older than 3.1.2, or from a crash while an old text patch was being verified.
+
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+  - @claudexor/schema@6.11.0
+  - @claudexor/core@6.11.0
+  - @claudexor/event-log@6.11.0
+  - @claudexor/util@6.11.0
+
+## 6.10.0
+
+### Minor Changes
+
+- 5514062: The hourly retention pass reads the files of kept runs on the store's maintenance worker instead of the request thread. On an install with 41,000 kept runs a recorded pass took 19 minutes and held that thread for most of them, to delete tens of runs. The request thread still decides, and it still reads a run again, completely, in the turn that deletes it.
+
+### Patch Changes
+
+- Updated dependencies [d014b6c]
+  - @claudexor/util@6.10.0
+  - @claudexor/core@6.10.0
+  - @claudexor/event-log@6.10.0
+  - @claudexor/schema@6.10.0
+
+## 6.9.0
+
+### Patch Changes
+
+- 905cdd8: Keep Claude session transfers reversible and recover interrupted moves without overwriting either account's work. When enabled, an engine-selected subscription move uses the native CLI's advertised account-switch consent and records the actual launch.
+
+  Keep the original holder and its reset time if the target cannot continue. Move to another ready account only after a definite quota refusal before work and verified restoration. A finished target answer stays delivered if custody still needs recovery.
+
+- Updated dependencies [3dcc31c]
+- Updated dependencies
+- Updated dependencies [905cdd8]
+- Updated dependencies [4b540c4]
+  - @claudexor/core@6.9.0
+  - @claudexor/schema@6.9.0
+  - @claudexor/event-log@6.9.0
+  - @claudexor/util@6.9.0
+
 ## 6.8.0
 
 ### Patch Changes

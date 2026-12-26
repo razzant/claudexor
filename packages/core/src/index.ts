@@ -49,6 +49,7 @@ export * from "./credential-mutation-window.js";
 export * from "./credential-execution.js";
 
 export type * from "./native-home-lifetime.js";
+export type * from "./resume-store.js";
 
 export * from "./program-registry.js";
 export * from "./selected-program.js";

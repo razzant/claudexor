@@ -4,6 +4,219 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.11.0** (candidate prepared 2026-12-25) — **Before upgrading:** Stop all
+  writers and back up the full data root, caches and external stores, also before
+  macOS **Install**. No backup is automatic. Once 6.11.0 has served a data root,
+  older engines refuse it, 6.10.0 included. To roll back, set the newer data
+  aside and restore the backup to its original paths with the matching engine.
+  Store schema stays 9. From 6.7.0 or older, data migrates.
+
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.11.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore):
+  stop the daemon and every other writer before copying or restoring data. Keep
+  the newer state untouched, because the backup holds no later work. Restored
+  credentials may need a new sign-in. An upgrade from 6.7.0 or older crosses the
+  one-way 6.8.0 store migration.
+
+  1. **Antigravity after a folder change (`#839`):** after Continue or a thread
+     turn moved the work, Antigravity could run shell commands in the previous,
+     possibly deleted, folder. Its conversation is now resumed only in the folder
+     it was created in. Elsewhere, or when that folder was never recorded,
+     Claudexor starts a new conversation from the recorded work and says why.
+     Conversations saved by an older version are handed over this way once.
+  2. **Continued work and threads:** on every harness, a new session that
+     continues work which was, or may have been, done in another folder is told
+     which folder to use and, when known, where the saved patch is. Threads keep
+     earlier answers, unfinished output and plans after a project is relinked,
+     while those runs are retained. A socket run that names only a thread ID gets
+     the conversation. Council, Deep Scan and best-of participants each read
+     their own history. A long thread's saved summary is reused only for exactly
+     the turns it was made from, so existing ones are made anew when next needed.
+  3. **Claude Code model source, history caching:** `options.cachePrefixMessages`
+     says how many leading messages you will send again unchanged, so the
+     provider can reuse them. `options.promptCacheTtl` (`5m` or `1h`) sets the
+     lifetime of the step's cache entries; at list prices a one-hour write costs
+     more than a five-minute one. Check the model's `supportedOptions` before
+     sending either: older engines and Codex refuse them. The extra breakpoint on the history
+     needs Claude Code 2.1.355 or later, and cache variables in the daemon's
+     environment still apply. This was checked with the stock CLI against a
+     loopback provider; real cache hits and subscription usage have not been
+     measured.
+  4. **Claude Code model source, long conversations and accounts:**
+     - A `blocking_limit` with `api_error: prompt_too_long` now returns
+       `context_overflow`. A previous request in the same launch may have used
+       quota. Check `problem.context.failure.generation` before retrying.
+     - A step no longer checks every connected account first. Send the model name
+       exactly as the catalog shows it: for a name such as `opus` where the row is
+       `opus[1m]`, the search can still reach every account.
+     - `includeModelLimits=true` returns the context window and output limit that
+       Claude Code states for the model that answered, and, when the launch
+       proves it, `modelLimits.firstInputTokens`. Before the first answer the
+       limits are unknown.
+
+     The source is still off by default, for your own local use. See the
+     [opt-in, terms and limits](https://github.com/razzant/claudexor/blob/v6.11.0/docs/INTEGRATIONS.md#claude-code-model-source).
+  5. **ACP disconnects:** a client that disconnects during a prompt now leaves
+     the run to the daemon on every platform. A broken connection could send an
+     unintended cancellation before. Explicit cancel and close requests still
+     ask the daemon to stop the run; the bridge may stay up to 35 seconds to pass one on, and
+     reports an error if time runs out.
+  6. **Cursor CLI on Windows (`#667`):** `claudexor harness install cursor` and
+     `claudexor harness update cursor` now run Cursor's own installer. Read the
+     effects first: it puts its folder first on the user `PATH` before
+     downloading, replaces the `agent` and `cursor-agent` commands (also where
+     Grok had taken `agent`) and lets Cursor remove older builds. Claudexor may
+     also start `cursor-agent` once, which can activate a staged update. Without
+     a terminal, pass `--accept-installer-effects` with `--yes`. The Control API
+     does not offer or queue this action. Overrides, other selected copies and
+     linked, incomplete or ambiguous builds are left as they are.
+  7. **Stop in the queue:** stopping a thread turn that has not started now
+     records why, and the turn can be retried unless its job held a deadline.
+     Turns that an older engine left blank are not changed.
+  8. **CLI and maintenance fixes:**
+     - On macOS and Linux a finished command now exits naturally, which avoids a
+       possible Node hang after the full answer was printed.
+     - Sign-in links from Claude Code, Cursor and Antigravity survive a terminal
+       control code split across reads.
+     - On Windows, converting a Claude, Codex or Copilot npm copy now retries a
+       refused move for up to 15 seconds (`#672`).
+     - `harness update` accepts `--dry-run`. With redirected output, the
+       `harness install` and `harness update` question appears on stderr.
+  9. **macOS icon:** a new layered icon with Light, Dark, Clear and Tinted looks.
+     A signed app build now needs `actool` from full Xcode; a local build without
+     it uses the flat icon.
+  10. **Daemon startup (`#874`):** the daemon looks up quota and setup events
+      through their index and checks for unstarted turns from the turns themselves.
+      After a crash it looks for workspaces in its own folders, including ones the
+      history no longer names. It leaves old branches in your repositories alone.
+      A workspace it cannot verify stays on disk and is named in the log. When a
+      process number is reused without a reboot, recovery may have to wait for
+      another daemon start after the workspace is a day old.
+  11. **For embedders:** the new request options, `includeModelLimits` and the
+      result and catalog fields are opt-in. Ask for limits only when
+      `post:model-operations` in `GET /v2/operations` advertises
+      `includeModelLimits`. `CommandStorePort.update` of `@claudexor/daemon`
+      takes the refusal as an optional fourth argument. An ACP turn that ended
+      before it had a run reports `_meta.claudexor.runId` as `null`.
+
+- **v6.10.0** (candidate prepared 2026-12-24) — **Less disk work on the thread
+  that answers requests:** the hourly cleanup, upload and result files, and the
+  store's log (`#866`).
+
+  **Before upgrading:** once 6.10.0 has served a data root, every older engine
+  refuses it, 6.9.0 included. Store schema 9 is unchanged, so nothing is migrated
+  from 6.8.0 or 6.9.0; from 6.7.0 or older the store also crosses the 6.8.0
+  migration. There is no automatic backup. Stop all writers and back up the full
+  data root, caches and external stores first, also before the macOS **Install**
+  button. To go back, keep the newer data aside and restore the backup to its
+  original paths with the engine that matches it. See
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.10.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
+
+  1. **Hourly cleanup:** the files of kept runs are read on a worker thread. On an
+     install with 41,000 kept runs a recorded pass took 19 minutes, and the request
+     thread was busy 90% of that time against 26% just before and after it. The
+     rules for what is kept and what is deleted do not change: the request thread
+     still decides, and checks a run's files again immediately before it deletes
+     them.
+  2. **Uploads and results:** their files are opened, written and linked off the
+     request thread, so one such call on a stalled disk no longer holds every
+     other request. Creating an upload writes no file: the PUT opens it, so a full
+     disk is reported by the PUT (507 `store_full`), which cancels that upload.
+     Start again with a new create key. Two equal bodies published at the same
+     time can both answer `deduplicated: false`; they are still stored once.
+  3. **Store log:** the background writer copies the log into the store once it
+     holds 4,000 frames instead of trying five times a second, and reports its
+     pass before it copies. On a log file that already has its size, the total and
+     the longest wait for the store were lower in four of four measured pairs;
+     while the file still grows, transaction times were mixed. See the
+     [measurement](https://github.com/razzant/claudexor/blob/v6.10.0/docs/benchmarks/store-log-20261223.md):
+     one Mac, the store alone, not the whole daemon. In the daemon status
+     `store.flusher.last_pass` now describes the log before that copy, and
+     `pass_ms` does not include it.
+  4. **Diagnosis:** when the request thread was delayed by a second or more, the
+     log names the longest labeled sections of that ten-second window. Work
+     without a label is not named.
+  5. **For embedders of `@claudexor/daemon`:** `ResourceStorePort.finalize`,
+     `importUpload` and `publishModel`, and `BlobFiles.publishLink`, now return
+     promises; `ModelPayloadStore.publishModel` may. Await them. Store listeners
+     run one turn after the callers that waited for `flushed()`.
+
+  The store itself is still written on the request thread, and so are a few file
+  checks, reads and removals. A machine without free memory, processor time or disk
+  bandwidth still slows the daemon down.
+
+- **v6.9.0** (candidate prepared 2026-12-22) — Stop writers; back up the full
+  data root, caches and external stores. No auto-backup. To roll back, set new
+  data aside and restore to original paths with the old engine. A Claude session
+  move gives another profile its history. Claude source defaults off: for
+  personal use, check Anthropic's terms,
+  use a managed claude.ai login, set `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on` on a
+  private daemon and restart.
+
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.9.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore)
+  also applies to macOS **Install**. Stop the daemon before copying data; keep
+  the newer state intact because the backup cannot contain later work. This
+  release keeps store schema 9; upgrading from 6.7.0 still crosses the 6.8.0
+  migration.
+
+  1. **Claude Code model source (`#859`):** A local client can use its own
+     history and tools with a managed claude.ai sign-in through Claudexor. The
+     opt-in applies to every authenticated client of that daemon, including
+     through tunnels. Keep the daemon and its token private and do not offer
+     access to others. Each model step starts the stock CLI once for inference;
+     the CLI can make extra requests inside that launch, which may consume
+     more quota. The client resends the conversation at each step. Billing
+     remains unknown; live subscription usage and cache hits have not been
+     measured. Inline images are supported; PDFs, other files and remote URLs
+     are refused.
+     Interrupted text that the CLI attempts to resume is returned as incomplete
+     without a message. Function calls use fixed-shape structured output;
+     strict function definitions are refused. See the
+     [opt-in, terms and supported inputs](https://github.com/razzant/claudexor/blob/v6.9.0/docs/INTEGRATIONS.md#claude-code-model-source).
+  2. **Claude session continuity (`#856`):** Recover interrupted transfers
+     between subscription profiles, keeping transcripts and sidecars while
+     custody is unresolved. If Claudexor cannot confirm that earlier writers
+     exited, Agent and Ask stop before moving files. The session stays with
+     its holder for a later native Continue. A separate Continue on another
+     eligible profile uses an evidence packet if verification still fails.
+     A recovered session may show its model as unknown. When supported by the
+     installed CLI, Claudexor passes account-switch consent by default on an
+     eligible engine-selected move. To omit the flag, set
+     `harnesses.claude.allow_account_switch: false`; this does not disable
+     moves. Keep accounts that must not share history out of the same rotation
+     set. Remove the setting before downgrading. See the
+     [custody and recovery rules](https://github.com/razzant/claudexor/blob/v6.9.0/docs/ARCHITECTURE.md#claude-moved-session-custody)
+     and [consent limits](https://github.com/razzant/claudexor/blob/v6.9.0/docs/INTEGRATIONS.md#harness-stream-reference).
+     **Claude API keys and OAuth tokens:** Ask, Plan and in-place
+     Agent turns now share a config directory for that thread and account.
+     Check any user settings and permissions you rely on in Agent mode:
+     the CLI now gets the lane's config directory instead of the operator's
+     usual one. Purging the thread removes transcripts in its lanes.
+     If the credential source chosen by Auto becomes unavailable before
+     launch, Claudexor refuses the launch instead of silently using another
+     source with that session. This also applies to model fallbacks.
+     New transcripts for an unnamed key and setup token live
+     separately from each other and the legacy login. If an older transcript is missing
+     there, the thread resumes from a packet. Back up pre-6.9 thread lanes
+     before removing a migrated default login: its old folder can also hold
+     transcripts written with an unnamed key or setup token. This change
+     leaves those older transcripts in place.
+  3. **OpenCode 1.x maintenance (`#858`):** Install, Update at the native
+     installer path and conversion from a Claudexor-managed npm copy on macOS
+     and Linux use the pinned 1.x installer. If the old installer left 2.x at
+     that native path, request an exact 1.x to replace it. Other copies in
+     `.opencode/bin` or `.local/bin` get no Update or exact version. If Update
+     is unavailable after an interrupted conversion, run
+     `claudexor harness install opencode --yes` to attempt recovery. OpenCode
+     2.x and unattended OpenCode installation on Windows remain unsupported.
+  4. **Browser MCP (`#857`):** Bundled Playwright MCP 0.0.88 checks the target
+     of an output symlink before saving even when the file does not yet exist.
+     Network history lists up to 1,000 requests per tab and up to 200 earlier
+     entries after navigation when requested.
+  5. **Test consolidation (`#851`):** Consolidated overlapping tests and kept
+     checks for observable outcomes such as CLI exit status, run receipts and
+     Windows worktree identity. The canary stories and product behavior are
+     unchanged by this PR.
+
 - **v6.8.0** (candidate prepared 2026-12-16) — **Codex Persistent, Cursor
   windows and OpenRouter media.** Codex credits are off by default.
 

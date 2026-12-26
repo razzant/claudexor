@@ -198,7 +198,7 @@ it("a pass whose upload-binding scan was cancelled is truncated, not completed; 
   cleanup.push(() => runtime.stop());
   const upload = sql.graph.resources.create(uploadRequest, "create");
   await sql.graph.resources.write(upload.uploadId, chunks("test"));
-  sql.graph.resources.finalize(upload.uploadId, undefined, "finalize");
+  await sql.graph.resources.finalize(upload.uploadId, undefined, "finalize");
   // The real scan over the real store; the test only learns when it has started.
   const real = sql.graph.resources.pruneUploadBindings.bind(sql.graph.resources);
   let entered = () => {};

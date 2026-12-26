@@ -2,7 +2,7 @@
  * projection. No daemon, response, registry, or open stream crosses this API. */
 import { unrenderedPatchView } from "./patch-view.js";
 import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
-import { extname, join, relative, sep } from "node:path";
+import { basename, extname, join, relative, sep } from "node:path";
 import { isMarkedAsUntransferable } from "node:worker_threads";
 import {
   ControlArtifactListResponse,
@@ -11,6 +11,7 @@ import {
   type ControlArtifactInfo,
 } from "@claudexor/schema";
 import { EARLIER_ASSISTANT_OUTPUT_PATH, RETAINED_OUTPUT_PATH } from "@claudexor/event-log";
+import { CLAUDEXOR_ARTIFACT_DIR, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR } from "@claudexor/workspace";
 import {
   artifactRelativePath,
   isVanishedErrno,
@@ -24,6 +25,10 @@ import { readRunEventFacts } from "./run-event-facts.js";
 
 const MAX_ARTIFACT_FETCH_BYTES = 4 * 1024 * 1024;
 const MAX_ARTIFACT_BINARY_FETCH_BYTES = 32 * 1024 * 1024;
+/** An output file that a run's attempt is still copying (`copyOutput`). Its copies are in
+ * `produced/`, so no finished file has such a path. */
+const UNFINISHED_COPY =
+  /^attempts\/[^/]+\/\.produced-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
 
 export type ArtifactReadRequest =
   | {
@@ -40,7 +45,8 @@ export type ArtifactReadRequest =
     };
 
 export type ArtifactReadResult =
-  | { kind: "body"; contentType: string; body: Uint8Array }
+  /** `download` is the file name of a body to save, never to show as a page. */
+  | { kind: "body"; contentType: string; body: Uint8Array; download?: string }
   | { kind: "error"; status: number; body: Record<string, unknown> }
   | { kind: "files"; transfer: FilesArtifactTransfer };
 
@@ -53,7 +59,7 @@ export function readArtifact(request: ArtifactReadRequest): ArtifactReadResult {
     if (tombstone) return { kind: "error", status: 410, body: expiredRunBody(tombstone) };
   }
   if (request.kind === "list") {
-    const artifacts = request.root ? listArtifacts(request.root) : [];
+    const artifacts = request.root ? listArtifacts(request.root, request.runArtifact) : [];
     const body =
       request.owner.kind === "run"
         ? ControlArtifactListResponse.parse({ runId: request.owner.id, artifacts })
@@ -81,34 +87,57 @@ export function readArtifact(request: ArtifactReadRequest): ArtifactReadResult {
     const read = declaredFinalMessages(request.root);
     if (read) return read;
   }
-  return readArtifactFile(
-    target,
-    request.runArtifact === true &&
-      (request.relative === RETAINED_OUTPUT_PATH ||
-        request.relative === EARLIER_ASSISTANT_OUTPUT_PATH),
-  );
+  if (request.runArtifact && target && isBrowserOutput(request.root, target))
+    return asDownload(readArtifactFile(target, MAX_ARTIFACT_BINARY_FETCH_BYTES), basename(target));
+  const path = request.runArtifact ? artifactRelativePath(request.relative) : null;
+  // These generated documents are full-result transfers, not log previews.
+  const generated = path === RETAINED_OUTPUT_PATH || path === EARLIER_ASSISTANT_OUTPUT_PATH;
+  return readArtifactFile(target, generated ? Infinity : undefined);
+}
+
+/** A file the run saved through the Browser, at the run root or beside its attempt. It is a
+ * result too: text takes the binary cap, which is above any size a run keeps there. The rule
+ * belongs to the folder the resolved `target` is in, so every address that opens the file,
+ * another spelling or a folder link inside the run, gets the same answer. */
+function isBrowserOutput(root: string, target: string): boolean {
+  const base = safeArtifactRoot(root);
+  if (!base) return false;
+  const parts = relative(base, target).split(sep);
+  return [[], ["attempts", parts[1]!, "produced"]].some((at) => {
+    const id = parts[at.length + 1]!;
+    const folder = [...at, CLAUDEXOR_ARTIFACT_DIR, id, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR];
+    if (parts.length <= folder.length) return false;
+    return isSameEntry(join(base, ...folder), join(base, ...parts.slice(0, folder.length)));
+  });
+}
+
+/** A page may have written the file, so it is offered as a download, and HTML and SVG lose
+ * the type that would let a client show them as a page. */
+function asDownload(result: ArtifactReadResult, download: string): ArtifactReadResult {
+  if (result.kind !== "body") return result;
+  const active = /^(text\/html|image\/svg\+xml)\b/.test(result.contentType);
+  const contentType = active ? "application/octet-stream" : result.contentType;
+  return { ...result, contentType, download };
 }
 
 function declaredFinalMessages(root: string): ArtifactReadResult | null {
   return readFinalMessagesArtifact(root, readRunEventFacts({ runDir: root }).finalMessages);
 }
 
-/** Both paths passed the ordinary run-root checks. Let the filesystem decide
- * whether the caller's spelling denotes the recorded file. */
+/** Both paths passed the ordinary run-root checks. */
 function isFinalMessagesFile(root: string, target: string): boolean {
   const canonical = safeArtifactPath(root, FINAL_MESSAGES_PATH);
-  if (!canonical) return false;
-  if (canonical === target) return true;
+  return canonical !== null && isSameEntry(canonical, target);
+}
+
+/** Let the filesystem decide whether the caller's spelling denotes the canonical entry: a
+ * volume may ignore letter case or the Unicode form of a name. */
+function isSameEntry(canonical: string, asked: string): boolean {
+  if (canonical === asked) return true;
   try {
-    const file = lstatSync(canonical, { bigint: true });
-    const candidate = lstatSync(target, { bigint: true });
-    return (
-      file.isFile() &&
-      candidate.isFile() &&
-      file.ino !== 0n &&
-      file.dev === candidate.dev &&
-      file.ino === candidate.ino
-    );
+    const entry = lstatSync(canonical, { bigint: true });
+    const candidate = lstatSync(asked, { bigint: true });
+    return entry.ino !== 0n && entry.dev === candidate.dev && entry.ino === candidate.ino;
   } catch (error) {
     if (isVanishedErrno(error)) return false;
     throw error;
@@ -117,17 +146,13 @@ function isFinalMessagesFile(root: string, target: string): boolean {
 
 /** Shared artifact-file body: path checks and size caps, then the exact bytes
  * (one funnel for run artifacts, outputs and produced). */
-function readArtifactFile(target: string | null, fullGeneratedOutput = false): ArtifactReadResult {
+function readArtifactFile(target: string | null, resultCap?: number): ArtifactReadResult {
   if (!target || !existsSync(target) || lstatSync(target).isDirectory())
     return { kind: "error", status: 404, body: { error: "no such artifact" } };
   const stats = lstatSync(target);
-  // This generated document is a full-result transfer, not a log preview. It
-  // still passes the same path checks below.
-  const cap = fullGeneratedOutput
-    ? Infinity
-    : isTextArtifact(target)
-      ? MAX_ARTIFACT_FETCH_BYTES
-      : MAX_ARTIFACT_BINARY_FETCH_BYTES;
+  const cap =
+    resultCap ??
+    (isTextArtifact(target) ? MAX_ARTIFACT_FETCH_BYTES : MAX_ARTIFACT_BINARY_FETCH_BYTES);
   if (stats.size > cap) {
     return {
       kind: "error",
@@ -176,9 +201,10 @@ export function expiredRunBody(tombstone: { run_id: string; deleted_at: string }
  * errnos (ENOENT/ENOTDIR) are tolerated; anything else stays loud. `.git`
  * entries are never enumerated (engine-owned churn — the reviewer-workspace
  * baseline repo lives inside the run tree) but remain fetchable by explicit
- * path. Symlinks are likewise skipped from the listing (pinned behavior).
+ * path. Symlinks are likewise skipped from the listing (pinned behavior), and so
+ * is, in a run's own folder (`runArtifact`), an output file still being copied.
  */
-export function listArtifacts(root: string): ControlArtifactInfo[] {
+export function listArtifacts(root: string, runArtifact = false): ControlArtifactInfo[] {
   const safeRoot = safeArtifactRoot(root);
   if (!safeRoot) return [];
   const out: ControlArtifactInfo[] = [];
@@ -202,6 +228,7 @@ export function listArtifacts(root: string): ControlArtifactInfo[] {
       }
       if (st.isSymbolicLink()) continue;
       const rel = relative(safeRoot, abs).split(sep).join("/");
+      if (runArtifact && st.isFile() && UNFINISHED_COPY.test(rel)) continue;
       out.push({
         path: rel,
         kind: st.isDirectory() ? "directory" : "file",

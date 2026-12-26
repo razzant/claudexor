@@ -1,5 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
-import { isAbsolute, resolve as resolvePath } from "node:path";
+import { randomUUID } from "node:crypto";
 import type {
   CaptureResult,
   CaptureTermination,
@@ -8,26 +7,28 @@ import type {
 } from "@claudexor/core";
 import {
   captureTerminationOf,
+  composeSpawnEnv,
   inputRequirementsShortfall,
   modelFailureErrors,
   observeHarnessProgram,
   onProgramObservationChange,
-  runCaptureRaw,
   SharedRead,
 } from "@claudexor/core";
 import type {
   ControlModelCatalogResponse,
   CredentialProfile,
   EffortResolution,
-  HarnessModel,
   HarnessProgramIdentity,
   ModelCallOptions,
   ModelCallRequest,
   ModelCallResult,
-  ModelCatalogEntry,
   ModelRoute,
 } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
+import {
+  CLAUDE_PDF_MINIMUM_VERSION,
+  claudeDocumentVersionSupported,
+} from "./capability-profile.js";
 import {
   claudeAdvertisedEffortsForRun,
   claudeRunEffortResolution,
@@ -36,42 +37,41 @@ import {
   resolveClaudeBin,
 } from "./effort-probe.js";
 import { probeAuthStatus } from "./index.js";
+import {
+  catalogEntry,
+  resolutionDigest,
+  type ClaudeCatalogRead,
+  type SelectedCatalogRead,
+} from "./model-catalog-read.js";
 import { checkModelLogin, modelStepEnv, refuseUnadmitted } from "./model-login.js";
 import {
   CLAUDE_MODEL_INPUT_CLASSES,
   CLAUDE_TOOL_REPLY_SCHEMA,
-  ClaudeModelError,
   renderClaudeModelPrompt,
   usesToolReply,
   validateClaudeModelOptions,
   validateClaudeToolChoice,
 } from "./model-prompt.js";
+import { ClaudeModelError, unsupported } from "./model-refusal.js";
 import { captureClaudeModelObservation } from "./model-probe.js";
 import { problem } from "./model-failure.js";
-import { rateLimitReceipts } from "./model-frames.js";
+import { ObservedModelLimits } from "./model-limits.js";
+import {
+  launcherIdentity,
+  launcherIn,
+  spawnClaude,
+  type ClaudeModelSpawnRequest,
+} from "./model-launch.js";
 import { claudeModelScratchRoot, openCallDir, releaseCallDir } from "./model-scratch.js";
 import { emptyResult, mapClaudeRun, type ClaudeModelSpawnResult } from "./model-stream.js";
 import { resolvedSelector } from "./model-verdict.js";
 import { CLAUDE_PROGRAM } from "./program.js";
+import { asksForCache, modelStepCache, modelStepCacheOptions } from "./prompt-cache.js";
 
 export { claudeModelScratchRoot, reclaimClaudeModelScratch } from "./model-scratch.js";
 
-type Env = Record<string, string | null | undefined>;
-
 /** One model turn plus the StructuredOutput tool turn (live-verified 2.1.340). */
 const TOOL_REPLY_MAX_TURNS = "2";
-
-/** What one `claude -p` child needs; the seam tests replace. */
-interface ClaudeModelSpawnRequest {
-  bin: string;
-  args: string[];
-  cwd: string;
-  env: Env;
-  /** One stream-json user frame on stdin (never argv: Windows' 8,191-char
-   * command line and `.cmd` shim quoting cannot carry arbitrary text). */
-  input: string;
-  abortSignal: AbortSignal;
-}
 
 interface ClaudeModelAdapterDeps {
   spawn?: (request: ClaudeModelSpawnRequest) => Promise<ClaudeModelSpawnResult>;
@@ -79,7 +79,7 @@ interface ClaudeModelAdapterDeps {
   probeAuthStatus?: typeof probeAuthStatus;
   /** The account's picker, captured by the one catalog read that owns it. */
   probeModels?: typeof captureClaudeModelObservation;
-  /** The installed program a catalog read is keyed by and attributed to (passive). */
+  /** Installed program identity for catalog attribution and PDF version admission. */
   observeProgram?: typeof observeHarnessProgram;
   /** The installed binary's `--effort` ladder and version (INV-105). */
   probeEffortLevels?: typeof probeClaudeEffortLevels;
@@ -89,36 +89,6 @@ interface ClaudeModelAdapterDeps {
   /** Identity of a stdin frame and of a reply that names none. */
   newId?: () => string;
   now?: () => number;
-}
-
-/** Default spawn: the shared byte-exact process owner, under its combined
- * buffer budget. An abort stops the whole tree; the capture says whether the
- * read reached EOF, what became of the child and when each rate-limit frame
- * arrived. */
-async function spawnClaude(request: ClaudeModelSpawnRequest): Promise<ClaudeModelSpawnResult> {
-  const receipts = rateLimitReceipts(Date.now);
-  const exit = await runCaptureRaw(request.bin, request.args, {
-    cwd: request.cwd,
-    env: request.env,
-    input: request.input,
-    abortSignal: request.abortSignal,
-    cancelSignal: "SIGTERM",
-    cancelKillDelayMs: 2000,
-    stdoutBytes: true,
-    onOutput: (stream, chunk) => {
-      if (stream === "stdout") receipts.write(chunk);
-    },
-  });
-  return {
-    code: exit.code,
-    signal: exit.signal,
-    stdout: exit.stdoutBytes ?? Buffer.alloc(0),
-    stderr: exit.stderr,
-    stdoutEnded: exit.stdoutEnded === true,
-    ...(exit.drain ? { drain: exit.drain } : {}),
-    ...(exit.termination ? { termination: exit.termination } : {}),
-    rateLimitReceivedAt: receipts.times,
-  };
 }
 
 /** Survivors a stop could not rule out, in the process owners' disclosure shape. */
@@ -137,47 +107,6 @@ function terminationDisclosure(termination: CaptureTermination | undefined) {
 function neverStarted(error: unknown): boolean {
   const syscall = (error as { syscall?: unknown } | null)?.syscall;
   return typeof syscall === "string" && syscall.startsWith("spawn");
-}
-
-/** The launcher as the child in `cwd` would find it: an explicitly relative
- * path resolves from there, as the spawn layer does; a bare name stays a PATH search. */
-function launcherIn(bin: string, cwd: string): string {
-  return isAbsolute(bin) || !/[\\/]/.test(bin) ? bin : resolvePath(cwd, bin);
-}
-
-/** The picker's selector resolutions as part of the catalog's identity: a
- * `default` that moves to another model, with the same ids listed, is another
- * catalog, so a selection bound to the old one no longer holds. */
-function resolutionDigest(resolutions: ReadonlyMap<string, string>): string {
-  const pairs = [...resolutions].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return createHash("sha256")
-    .update(JSON.stringify(["claude", pairs]))
-    .digest("hex");
-}
-
-/** One physical catalog read and the picker resolutions it saw. */
-interface ClaudeCatalogRead {
-  catalog: ControlModelCatalogResponse;
-  /** Picker selector -> the exact model it resolved to in this read. */
-  resolutions: ReadonlyMap<string, string>;
-}
-
-function catalogEntry(row: HarnessModel, efforts: readonly string[]): ModelCatalogEntry {
-  return {
-    id: row.id,
-    label: row.label ?? null,
-    isDefault: row.id === "default",
-    contextWindow: row.context_window ?? null,
-    maxContextWindow: null,
-    maxOutputTokens: null,
-    inputModalities: [],
-    // Claude's ladder is CLI-wide, not per model: what the installed binary
-    // accepts (INV-105), unverified for this account.
-    reasoningEfforts: [...efforts],
-    reasoningEffortsVerified: false,
-    defaultReasoningEffort: null,
-    supportedOptions: ["toolChoice", "reasoningEffort", "parallelToolCalls"],
-  };
 }
 
 /**
@@ -204,6 +133,8 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
   const reads = new SharedRead<ClaudeCatalogRead>();
   /** Launch login proofs in flight: a program change voids each one. */
   const proofs = new Set<AbortController>();
+  /** Limits the results stated, which a later catalog read repeats as observed. */
+  const observed = new ObservedModelLimits();
   /** Claude program changes seen so far (each voids what was read before it). */
   let revision = 0;
   const programChanged = (when: string) =>
@@ -217,17 +148,29 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
   /** The read behind each object `catalog()` returned, with the revision it
    * began at: an operation compares the answer with the read it selected,
    * never with another operation's, and refuses one a program change outlived. */
-  const selected = new WeakMap<object, ClaudeCatalogRead & { revision: number }>();
-  const resolutionsFor = (context: ModelAdapterContext) => {
+  const selected = new WeakMap<object, SelectedCatalogRead>();
+  const readBehind = (context: ModelAdapterContext) => {
     const read = context.catalogRead ?? context.catalog;
-    const known = read && selected.get(read);
-    if (known && known.revision !== revision)
-      throw programChanged("after catalog discovery; nothing was sent");
+    return read && selected.get(read);
+  };
+  const resolutionsOf = (context: ModelAdapterContext) => {
+    const known = readBehind(context);
     if (known?.catalog.credentialProfileId !== context.profile.profile_id) return undefined;
     // The host's validated copy, when given, is of that same read.
     const copy = context.catalog;
     return copy && copy.observedAt !== known.catalog.observedAt ? undefined : known.resolutions;
   };
+  const resolutionsFor = (context: ModelAdapterContext, identity: string | null) => {
+    const known = readBehind(context);
+    if (known && (known.revision !== revision || known.identity !== identity))
+      throw programChanged("after catalog discovery; nothing was sent");
+    return resolutionsOf(context);
+  };
+
+  /** The installed version, asked once per binary and remembered by the program
+   * observer: which cache options a step can honor depends on it. */
+  const installedVersion = async (env: ReturnType<typeof modelStepEnv>, bin: string) =>
+    (await observeProgram(CLAUDE_PROGRAM, env, bin)).program?.version ?? null;
 
   /** What the installed binary accepts for `--effort` (INV-105): its live
    * `--help` ladder, or the recorded snapshot only on the version it was
@@ -248,6 +191,7 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
     profile: CredentialProfile,
     signal: AbortSignal,
     sourceProgram: HarnessProgramIdentity | null,
+    askVersion: () => Promise<string | null>,
   ): Promise<ClaudeCatalogRead> => {
     await checkModelLogin(profile, signal, "catalog", probeStatus);
     const observation = await probeModels({
@@ -266,6 +210,7 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
         true,
       );
     const efforts = await installedEfforts(signal);
+    const cacheOptions = modelStepCacheOptions(sourceProgram?.version ?? (await askVersion()));
     signal.throwIfAborted();
     const resolutions = new Map<string, string>();
     for (const row of live) if (row.resolved_model) resolutions.set(row.id, row.resolved_model);
@@ -282,7 +227,7 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
         provenance: "claude_cli_initialize",
         clientVersion: null,
         clientVersionSource: null,
-        models: live.map((row) => catalogEntry(row, efforts)),
+        models: live.map((row) => catalogEntry(row, efforts, cacheOptions)),
       },
     };
   };
@@ -300,24 +245,32 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
     close: stopWatching,
     async catalog(context): Promise<ControlModelCatalogResponse> {
       const { profile, signal } = context;
-      const begun = revision;
       refuseUnadmitted(profile);
       // No dated reuse (INV-135): no owned file version proves a remembered
       // answer of this login current. Identical reads in flight (profile,
       // known credential generation, observed program) share one physical
       // read; each caller still selects on its own copy.
-      const program = await observeProgram(CLAUDE_PROGRAM, modelStepEnv(profile), resolveBin(), {
-        probe: false,
-      });
+      const env = modelStepEnv(profile);
+      const bin = resolveBin();
+      const identity = launcherIdentity(bin, env);
+      const program = await observeProgram(CLAUDE_PROGRAM, env, bin, { probe: false });
+      // The observer may itself report an already completed update. Its new
+      // epoch can start a fresh read; a change across that read cannot publish.
+      const begun = revision;
       const key =
         Number.isFinite(context.credentialGeneration) && program.program?.version
-          ? JSON.stringify(["claude", profile, context.credentialGeneration, program.key])
+          ? JSON.stringify(["claude", profile, context.credentialGeneration, program.key, identity])
           : null;
       const read = await reads.read(profile.profile_id, key, signal, (owned) =>
-        readCatalog(profile, owned, program.program),
+        readCatalog(profile, owned, program.program, () => installedVersion(env, bin)),
       );
+      if (begun !== revision || launcherIdentity(resolveBin(), env) !== identity)
+        throw programChanged("during catalog discovery");
       const catalog = structuredClone(read.catalog);
-      selected.set(catalog, { ...read, revision: begun });
+      const { credentialGeneration } = context;
+      const own = { ...read, revision: begun, identity, credentialGeneration };
+      observed.apply(catalog, own);
+      selected.set(catalog, own);
       return catalog;
     },
     async invoke(
@@ -332,7 +285,8 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
       };
       const toolReply = usesToolReply(request);
       // The stream echoes no option back, so none is reported as applied
-      // (submission is not observation); the effort receipt says what was sent.
+      // (submission is not observation) but the cache lifetime its usage shows
+      // (mapClaudeRun); the effort receipt says what was sent.
       const appliedOptions: ModelCallOptions = {};
       let effortResolution: EffortResolution | undefined;
       let dispatched = false;
@@ -402,8 +356,17 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           throw new ClaudeModelError(shortfall.code, shortfall.message, shortfall.context);
         validateClaudeModelOptions(request.options);
         validateClaudeToolChoice(request);
+        // `--model` carries the id as given; Node refuses an argument with a NUL
+        // only at spawn, after the dispatch mark.
+        if (request.model.includes("\0"))
+          throw new ClaudeModelError(
+            "invalid_request",
+            "The Claude model id contains a NUL character, which a command line cannot carry.",
+            { parameter: "model" },
+          );
         // cacheKey is accepted and not applied: no Claude Code flag carries it,
-        // and the prompt cache keys on the stable prompt prefix itself.
+        // and the prompt cache keys on the prompt prefix itself
+        // (`cachePrefixMessages` says where the stable part of it ends).
         // The installed binary's own ladder decides `--effort` (INV-105).
         effortResolution = (
           await claudeRunEffortResolution(
@@ -420,8 +383,17 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
             { parameter: "reasoningEffort" },
           );
         const effort = effortResolution.submitted;
-        const rendered = renderClaudeModelPrompt(request);
         const env = modelStepEnv(context.profile);
+        const cache = modelStepCache(
+          request.options,
+          request.model,
+          // A read a program change outlived is refused below, before the launch.
+          resolutionsOf(context),
+          composeSpawnEnv("mirror_native", env),
+          asksForCache(request.options) ? await installedVersion(env, resolveBin()) : null,
+        );
+        context.signal.throwIfAborted();
+        const rendered = renderClaudeModelPrompt(request, cache.breakpoint);
         // The stable working directory and this step's own prompt file.
         const { cwd, dir, systemPromptPath } = openCallDir(scratchRoot(), rendered.systemPrompt);
         scratch = dir;
@@ -468,10 +440,25 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
         // The catalog read proved the login for selection, on the program then
         // installed (a change since voids it); the launch needs the vendor's verdict
         // again, just before it, with that launcher there. A change meanwhile voids it.
-        const resolutions = resolutionsFor(context);
+        const launchIdentity = launcherIdentity(bin, env);
+        const launchChanged = () => launcherIdentity(bin, env) !== launchIdentity;
+        const resolutions = resolutionsFor(context, launchIdentity);
         const proof = new AbortController();
         proofs.add(proof);
         try {
+          if (rendered.requiresPdf) {
+            const installed = await observeProgram(CLAUDE_PROGRAM, env, bin, { cwd });
+            proof.signal.throwIfAborted();
+            context.signal.throwIfAborted();
+            if (launchChanged())
+              throw programChanged("during the PDF version check; nothing was sent");
+            const version = installed.program?.version ?? null;
+            if (!claudeDocumentVersionSupported(version))
+              unsupported(
+                `Native PDF requires a verified Claude Code ${CLAUDE_PDF_MINIMUM_VERSION} or newer.`,
+                { reason: "pdf_cli_version", installedVersion: version },
+              );
+          }
           await checkModelLogin(
             context.profile,
             AbortSignal.any([context.signal, proof.signal]),
@@ -481,6 +468,8 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           );
           proof.signal.throwIfAborted();
           context.signal.throwIfAborted();
+          if (launchChanged())
+            throw programChanged("during the launch login check; nothing was sent");
           await context.onDispatch(route);
           dispatched = true;
         } finally {
@@ -512,9 +501,18 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           return notLaunched("Claude Code changed before launch; nothing was sent.");
         if (context.signal.aborted)
           return notLaunched("The operation ended before launch; nothing was sent.", false);
+        if (launchChanged())
+          return notLaunched("Claude Code changed before launch; nothing was sent.");
         let exit: ClaudeModelSpawnResult;
         try {
-          exit = await spawn({ bin, args, cwd, env, input, abortSignal: context.signal });
+          exit = await spawn({
+            bin,
+            args,
+            cwd,
+            env: { ...env, ...cache.env },
+            input,
+            abortSignal: context.signal,
+          });
         } catch (error) {
           thrown = { error };
           termination = captureTerminationOf(error);
@@ -538,22 +536,23 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
         termination = exit.termination;
         // What the capture read decides, even when Cancel won the race after a
         // complete result: provider completion and cancellation are separate facts.
-        return finish(
-          mapClaudeRun({
-            request,
-            context,
-            route,
-            appliedOptions,
-            exit,
-            toolReply,
-            nowMs: now(),
-            responseIdentity: newId(),
-            // Only the operation's own selected read resolves an alias.
-            resolutions,
-            // The caller cancelled and our stop reached this launch.
-            cancelled: context.signal.aborted && exit.termination !== undefined,
-          }),
-        );
+        const result = mapClaudeRun({
+          request,
+          context,
+          route,
+          appliedOptions,
+          exit,
+          toolReply,
+          nowMs: now(),
+          responseIdentity: newId(),
+          // Only the operation's own selected read resolves an alias.
+          resolutions,
+          // The caller cancelled and our stop reached this launch.
+          cancelled: context.signal.aborted && exit.termination !== undefined,
+        });
+        const read = context.catalogRead ?? context.catalog;
+        observed.note(result, request.model, read && selected.get(read), new Date(now()));
+        return finish(result);
       } catch (error) {
         thrown ??= { error };
         const result = emptyResult(route, appliedOptions);

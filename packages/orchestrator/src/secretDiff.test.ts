@@ -228,8 +228,7 @@ describe("persistFinalPatch", () => {
     await writeCandidateAttemptArtifacts({
       store,
       attemptDir,
-      worktreePath: repo,
-      artifactRelativeDir: null,
+      outputs: { producedFiles: [] },
       diff,
       record: { attempt_id: "a01" },
     });
@@ -290,18 +289,19 @@ describe("work-product summary lines (#535 composed with #555)", () => {
   const omitted = [
     { path: "big.png", reason: "over_file_cap" as const, bytes: 16 * 1024 * 1024 + 1 },
   ];
-  const imagesLine =
-    "- Images not saved: 1 (big.png: over the 16 MiB per-image cap, 16777217 bytes)";
+  const filesLine = "- Files not saved: 1 (big.png: over the 16 MiB per-file cap, 16777217 bytes)";
 
-  it("names unsaved images exactly as main's summary did, and nothing for a clean run", () => {
-    expect(resultSummaryLines({ result, producedOmitted: omitted })).toBe(imagesLine);
-    expect(resultSummaryDisclosure({ result, producedOmitted: omitted })).toBe(`\n${imagesLine}`);
-    expect(resultSummaryDisclosure({ result, producedOmitted: [] })).toBe("");
+  it("names unsaved files, and nothing for a clean run", () => {
+    const run = { attemptId: "a01", result };
+    expect(resultSummaryLines({ ...run, producedOmitted: omitted })).toBe(filesLine);
+    expect(resultSummaryDisclosure({ ...run, producedOmitted: omitted })).toBe(`\n${filesLine}`);
+    expect(resultSummaryDisclosure({ ...run, producedOmitted: [] })).toBe("");
     expect(resultSummaryLines(undefined)).toBeNull();
   });
 
-  it("keeps both the unsaved images and the unrendered result, images first", () => {
+  it("keeps both the unsaved files and the unrendered result, files first", () => {
     const lines = resultSummaryLines({
+      attemptId: "a01",
       result,
       patchViewUnavailable: {
         reason: "exceeds_view_limit",
@@ -312,7 +312,7 @@ describe("work-product summary lines (#535 composed with #555)", () => {
       producedOmitted: omitted,
     })?.split("\n");
     expect(lines).toEqual([
-      imagesLine,
+      filesLine,
       `- Result: kept exactly as Git objects (sha256:${"c".repeat(64)}); too large to show as one patch` +
         " (estimated 300000000 bytes, view limit 268435456). It can still be verified, applied and reverted.",
       "  Largest changed files (inventory, not exact, not a patch): 1 changed, 1 not listed",

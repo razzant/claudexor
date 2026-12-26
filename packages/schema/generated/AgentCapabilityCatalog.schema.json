@@ -372,14 +372,12 @@
                     "max_total_bytes": {
                       "type": "integer",
                       "exclusiveMinimum": 0,
-                      "minimum": -9007199254740991,
                       "maximum": 9007199254740991,
                       "description": "Combined bytes of attachments matching this kind and MIME class."
                     },
                     "max_turn_bytes": {
                       "type": "integer",
                       "exclusiveMinimum": 0,
-                      "minimum": -9007199254740991,
                       "maximum": 9007199254740991,
                       "description": "Combined bytes of all attachments whenever this class is used in the turn."
                     }

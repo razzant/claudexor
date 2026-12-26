@@ -128,11 +128,18 @@ function repository(): string {
   return root;
 }
 
+function linkedWorktree(root: string): string {
+  const path = mkdtempSync(join(tmpdir(), "cx-agy-worktree-"));
+  roots.push(path);
+  execFileSync("git", ["worktree", "add", "--detach", path], { cwd: root, stdio: "pipe" });
+  return path;
+}
+
 /** One run; a `continueFrom` successor reuses its predecessor's repository. */
 async function run(
   mode: "agent" | "ask" | "plan",
   tries: unknown[][],
-  successor?: { root: string; continuation: RunInput["continuation"] },
+  successor?: { root: string } & Pick<RunInput, "continuation" | "executionRoot">,
   options?: {
     profiles?: string[];
     pinnedProfileId?: string;
@@ -268,7 +275,9 @@ async function run(
     ...(options?.pinnedProfileId ? { credentialProfileId: options.pinnedProfileId } : {}),
     review: false,
     web: "auto",
-    ...(successor ? { continuation: successor.continuation } : {}),
+    ...(successor
+      ? { continuation: successor.continuation, executionRoot: successor.executionRoot }
+      : {}),
     onEvent: (event) => events.push(event),
     onHarnessEvent: (event) => live.push(event),
   });
@@ -608,6 +617,25 @@ describe("AGY packet continuation (no native session reported)", () => {
   });
 });
 
+it("agent: an answer from another conversation, after this one had worked, is a late mismatch and never replayed", async () => {
+  const stranger = { ...succeededResult("words of another conversation"), conversation_id: "c-2" };
+  const out = await run("agent", [
+    [init("conv-1"), ...viewTool(1), ...fragments(FIRST), failedResult("ERROR", "untyped")],
+    [init("conv-1"), ...viewTool(2), stranger],
+    [init("conv-3"), succeededResult("Done after the packet.")],
+  ]);
+  expect(out.result.lifecycle, out.result.summary).toBe("succeeded");
+  expect(out.conversations).toEqual([null, "conv-1", null]);
+  expect(out.receipts.map((r) => [r["carrier"], r["identityCheck"]])).toEqual([
+    ["native", "mismatch_after_possible_effects"],
+    ["packet", "not_applicable"],
+  ]);
+  // The recorded work goes on: neither the bare work order nor the other conversation's words.
+  expect(out.prompts[2]).toContain("# Evidence index of the interrupted work");
+  expect(out.prompts[2]).toContain("fragments are joined verbatim");
+  expect(out.prompts[2]).not.toContain("words of another conversation");
+});
+
 describe("AGY non-SUCCESS response repeating its fragments across a tool", () => {
   it("the retained output and the packet's complete file keep each streamed run once", async () => {
     // SYNTHETIC fixtures/fragment-error-run.jsonl, read as recorded; its vendor
@@ -739,6 +767,39 @@ describe("AGY's explicit not-retryable record (stderr `AGY_ERROR`, exit 3)", () 
       });
       expect(succ.prompts[0]).toContain("# Evidence index of the interrupted work");
       expect(succ.prompts[0]).toContain(text(FIRST));
+    },
+  );
+
+  it.each(["agent", "ask"] as const)(
+    "%s: continueFrom resumes the conversation in its creation folder and nowhere else",
+    async (mode) => {
+      const pred = await run(mode, [
+        acted([
+          agyError({ short_error: "fixture refusal", retryable: false, error_id: "fx-4" }),
+          { __exit: 3 },
+        ]),
+      ]);
+      const continued = async (conversation: string, executionRoot?: string) => {
+        fixture.spawns.length = 0;
+        const out = await run(mode, [[init(conversation), succeededResult("Done.")]], {
+          root: pred.root,
+          executionRoot,
+          continuation: {
+            retain: true,
+            from: {
+              runId: pred.result.runId,
+              runDir: pred.result.runDir,
+              state: pred.result.lifecycle,
+              workOrder: "Review the fixture notes and report.",
+              preference: "auto",
+            },
+          },
+        });
+        expect(out.result.lifecycle, out.result.summary).toBe("succeeded");
+        return [out.conversations, out.receipts[0]?.["carrier"]];
+      };
+      expect(await continued("conv-1")).toEqual([["conv-1"], "native"]);
+      expect(await continued("conv-2", linkedWorktree(pred.root))).toEqual([[null], "packet"]);
     },
   );
 

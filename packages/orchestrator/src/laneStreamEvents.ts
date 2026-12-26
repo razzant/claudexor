@@ -16,6 +16,7 @@ import { classifyAdapterThrow, type AttemptTelemetry } from "./attemptTelemetry.
 import type { AttemptUsageCost } from "./attemptUsageCost.js";
 import { isDispatchRefusal, type DispatchRefusal } from "./dispatch-refusal.js";
 import { isAccountScopedRefusal, recordAccountRefusal } from "./family-account-admission.js";
+import { endingRefusal, retrySignal, tryFailures } from "./transientClassify.js";
 
 type Emit = (type: RunEventType, payload: Record<string, unknown>) => void;
 
@@ -102,10 +103,10 @@ export function dropDeltaPastBudget(
 
 /** Discloses one scheduled same-profile transient retry (`detected` +
  * `retry_scheduled`), counts it as OBSERVED on the attempt, and returns the
- * backoff delay the caller must sleep. The failure that scheduled it is the
- * attempt's latest classified one (a retry is scheduled only after a retryable
- * observation in this try). A dedicated counter, not `nativeTry`: that index
- * also advances on credential rotation. */
+ * backoff delay the caller must sleep. Its kind and delay are those of the try's
+ * latest signal that asked for a retry, never of the exit that followed it. A
+ * dedicated counter, not `nativeTry`: that index also advances on credential
+ * rotation. */
 export function emitTransientRetryPlan(
   emit: Emit,
   harnessId: string,
@@ -114,7 +115,7 @@ export function emitTransientRetryPlan(
   nativeTry: number,
   policy: TransientRetryPolicy,
 ): number {
-  const transient = telemetry.transientFailures.at(-1) ?? null;
+  const transient = retrySignal(tryFailures(telemetry));
   telemetry.transientRetries += 1;
   const delayMs = transientRetryDelayMs(transient?.retryDelayMs ?? null, policy, nativeTry);
   emit("route.transient.detected", {
@@ -137,8 +138,8 @@ export function emitTransientRetryPlan(
  * zero included, into the attempt's running cost and disclose it as a
  * `budget.observation`. An event without an amount reports nothing. The attempt's
  * telemetry has already classified the event, so `amount_kind` is the meaning the
- * ledger will settle it as. The row is evidence of that amount only: the live
- * budget projection totals nonzero rows as an estimate until the ledger settles. */
+ * ledger will settle it as. The row is evidence of that amount only: until the
+ * ledger settles, the live budget projection totals rows that are all cash. */
 export function observeUsageSpend(
   ev: { type: string; usage?: { cost_usd?: number | null; estimated?: boolean | null } | null },
   emit: (type: "budget.observation", payload: Record<string, unknown>) => void,
@@ -161,7 +162,9 @@ export function observeUsageSpend(
 }
 
 /** The transient machinery's terminal disclosure for an attempt that still
- * ended errored; silent when no transient failure was ever classified.
+ * ended errored; silent when no transient failure was ever classified. Its
+ * category is the last try's own: the login refusal that ended it, else the
+ * latest failure it named.
  * `retries` is the number of same-profile retries that actually RAN (zero when
  * the failure was never retryable); `max_retries` is the configured ceiling. */
 export function emitTransientExhausted(
@@ -172,10 +175,12 @@ export function emitTransientExhausted(
   maxRetries: number,
 ): void {
   if (telemetry.billingRefused || telemetry.transientFailures.length === 0) return;
+  const failures = tryFailures(telemetry);
+  const cause = endingRefusal(failures) ?? failures.at(-1);
   emit("route.transient.exhausted", {
     harness_id: harnessId,
     attempt_id: attemptId,
-    category: telemetry.transientFailures.at(-1)?.category ?? "unknown_harness_error",
+    category: cause?.category ?? "unknown_harness_error",
     retries: telemetry.transientRetries,
     max_retries: maxRetries,
   });

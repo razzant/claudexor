@@ -18,6 +18,7 @@ import {
   claudexorOwnedRoot,
   noProjectRepoRoot,
   globalRunStores,
+  measureSection,
   userConfigDir,
 } from "@claudexor/util";
 import { sweepOrphanLanes, type PreparationQuietRead } from "@claudexor/workspace";
@@ -216,7 +217,10 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
                   deferLanes();
                   morePending = true;
                 } else if (!references.protectedProjectRoots.has(root))
-                  deletedLanes += sweepOrphanLanes(runtime, ids).length;
+                  deletedLanes += measureSection(
+                    "retention.inventory",
+                    () => sweepOrphanLanes(runtime, ids).length,
+                  );
               } catch (error) {
                 if (!laneProofCurrent()) {
                   deferLanes();
@@ -244,6 +248,7 @@ export function createRetentionRunner(deps: RetentionRunnerDeps): RetentionRunne
             referencesCurrent: references.recheck ?? references.isCurrent,
             referencesHeld: references.held,
             refreshReferences: references.refresh,
+            readRunFiles: references.readRunFiles,
             ...(references.deferredRuntimes
               ? { deferredRuntimes: references.deferredRuntimes }
               : {}),

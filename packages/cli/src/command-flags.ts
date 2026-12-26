@@ -364,11 +364,15 @@ export const CLI_FLAGS: readonly CliFlagSpec[] = [
   ),
   booleanFlag(
     "dry-run",
-    "Plugin: show lifecycle actions; apply: check patch without mutating;\n                           harness install: print the disclosure only",
+    "Plugin: show lifecycle actions; apply: check patch without mutating;\n                           harness install/update: print the disclosure only",
   ),
   booleanFlag(
     "yes",
-    "harness install: confirm the disclosed installer without the interactive prompt",
+    "harness install/update: confirm the disclosed vendor command without the interactive prompt",
+  ),
+  booleanFlag(
+    "accept-installer-effects",
+    "harness install/update: with --yes, also accept what a disclosed installer changes beyond the program",
   ),
   valueFlag(
     "host-binding-json",

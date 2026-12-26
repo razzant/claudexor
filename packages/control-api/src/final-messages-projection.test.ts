@@ -296,6 +296,15 @@ describe("final-messages discovery and bytes over HTTP", () => {
             schemaRef: null,
             description: expect.stringContaining("credit admissions an attempt actually selected"),
           },
+          {
+            name: "x-claudexor-thread-attachments",
+            location: "header",
+            required: false,
+            repeatable: false,
+            enum: ["1"],
+            schemaRef: null,
+            description: expect.stringContaining("offered to Antigravity without observed read"),
+          },
         ],
       });
       const readAs620 = releasedRunReader("ControlRunDetail");

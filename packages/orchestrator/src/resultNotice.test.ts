@@ -19,13 +19,13 @@ const view = (reason: "exceeds_view_limit" | "render_failed") => ({
 
 describe("what a result with no patch view says about why", () => {
   it("is too large only when it exceeded the limit", () => {
-    const run = { result, patchViewUnavailable: view("exceeds_view_limit") };
+    const run = { attemptId: "a01", result, patchViewUnavailable: view("exceeds_view_limit") };
     expect(unrenderedResultNotice(run)).toContain("too large to render as one patch");
     expect(resultSummaryLines(run)).toContain("too large to show as one patch");
   });
 
   it("failed to render when that is what happened, and stays exact and deliverable", () => {
-    const run = { result, patchViewUnavailable: view("render_failed") };
+    const run = { attemptId: "a01", result, patchViewUnavailable: view("render_failed") };
     const notice = unrenderedResultNotice(run);
     expect(notice).toContain("could not be rendered");
     expect(notice).not.toContain("too large");

@@ -1278,21 +1278,26 @@ import Testing
         }
     }
 
-    @Test func harnessSettingsDecodeAndPatchProfileLimitAction() throws {
+    @Test func harnessSettingsDecodeAndPatchAccountPolicy() throws {
         let json = """
         {"enabled":true,"defaultModel":null,"effort":null,"maxTurns":null,"maxRounds":null,
          "toolsAllow":[],"toolsDeny":[],"fallbackModel":null,"web":"auto",
-         "authPreference":null,"profileLimitAction":"rotate"}
+         "authPreference":null,"profileLimitAction":"rotate","profileOrder":"weekly_reset_first"}
         """
-        #expect(try JSONDecoder().decode(HarnessSettings.self, from: Data(json.utf8)).profileLimitAction == "rotate")
-        // Absent field tolerated (pre-INV-135 daemon).
+        let stored = try JSONDecoder().decode(HarnessSettings.self, from: Data(json.utf8))
+        #expect(stored.profileLimitAction == "rotate")
+        #expect(stored.profileOrder == "weekly_reset_first")
+        // Absent fields tolerated (an older daemon).
         let legacy = """
         {"enabled":true,"defaultModel":null,"effort":null,"maxTurns":null,"maxRounds":null,
          "toolsAllow":[],"toolsDeny":[],"fallbackModel":null,"web":"auto","authPreference":null}
         """
-        #expect(try JSONDecoder().decode(HarnessSettings.self, from: Data(legacy.utf8)).profileLimitAction == nil)
-        // The patch emits the key ONLY when set (absent fields keep their stored value).
+        let older = try JSONDecoder().decode(HarnessSettings.self, from: Data(legacy.utf8))
+        #expect(older.profileLimitAction == nil)
+        #expect(older.profileOrder == nil)
+        // The patch emits a key ONLY when set (absent fields keep their stored value).
         let patch = SettingsUpdateRequest(harnesses: [
+            "agy": HarnessSettingsPatch(profileOrder: "default"),
             "claude": HarnessSettingsPatch(profileLimitAction: "rotate"),
             "codex": HarnessSettingsPatch(enabled: false),
         ])
@@ -1301,6 +1306,8 @@ import Testing
         let claude = try #require(harnesses["claude"] as? [String: Any])
         #expect(claude["profileLimitAction"] as? String == "rotate")
         #expect(claude.keys.contains("enabled") == false)
+        #expect(claude.keys.contains("profileOrder") == false)
+        #expect(harnesses["agy"] as? [String: String] == ["profileOrder": "default"])
         let codex = try #require(harnesses["codex"] as? [String: Bool])
         #expect(codex == ["enabled": false])
     }
@@ -2616,7 +2623,7 @@ import Testing
             {"harness_id":"cursor","native_credentials_enabled":true,"native_login_detected":true,"next_up":{"kind":"native"}}
           ],
           "accountPools": [
-            {"harness_id":"claude","next_up":{"kind":"profile","profileId":"work"}},
+            {"harness_id":"claude","order":"weekly_reset_first","next_up":{"kind":"profile","profileId":"work"}},
             {"harness_id":"codex","next_up":{"kind":"api_key_route"}},
             {"harness_id":"cursor","next_up":{"kind":"none","reason":"no enabled account"}},
             {"harness_id":"agy","next_up":{"kind":"future_kind","futureField":1}}
@@ -2641,9 +2648,12 @@ import Testing
         #expect(claude?.nextUp.isProfile("work") == true)
         #expect(claude?.nextUp.isProfile("spare") == false)
         #expect(claude?.nextUp.isApiKeyRoute == false)
+        #expect(claude?.order == "weekly_reset_first")
 
+        // An engine that does not report the order promises none.
         let codex = response.accountPools.first { $0.harnessId == "codex" }
         #expect(codex?.nextUp.isApiKeyRoute == true)
+        #expect(codex?.order == nil)
 
         let cursor = response.accountPools.first { $0.harnessId == "cursor" }
         if case .some(.none(let reason)) = cursor?.nextUp {

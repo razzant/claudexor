@@ -23,6 +23,7 @@ import { readTextSafe, redactSecrets } from "@claudexor/util";
 import { budgetFailureRecord, classifyBudgetFailure } from "./budgetFailure.js";
 import type { ContinuityTerminalFacts } from "./continuity-terminal.js";
 import { poolFailure } from "./pool-attempt-evidence.js";
+import { unsavedOutputLines } from "./producedOmissions.js";
 import { reconcileDecisionBudget, type SettledBudgetSnapshot } from "./decisionBudget.js";
 import type { OrchestratorResult } from "./orchestrator.js";
 import type { AnnouncedRunContext } from "./runTerminalContext.js";
@@ -59,10 +60,11 @@ export function postDrainBudgetFailure(
   const facts = terminalOutcomeFacts(prior.facts, "failed", mapping.reason);
   reconcileDecisionBudget(context, budget, { facts, why: mapping.safeMessage });
   reconcileWorkProductTerminal(context, facts);
-  const { message, poolAttempts } = poolFailure(mapping.safeMessage, context.attempts?.() ?? []);
+  const attempts = context.attempts?.() ?? [];
+  const { message, poolAttempts } = poolFailure(mapping.safeMessage, attempts);
   context.store.writeText(
     join(context.paths.finalDir, "summary.md"),
-    `# Run ${context.runId} (${context.mode})\n\n- Lifecycle: failed (${mapping.reason})\n- Phase: budget\n\n${message}\n`,
+    `# Run ${context.runId} (${context.mode})\n\n- Lifecycle: failed (${mapping.reason})\n- Phase: budget${unsavedOutputLines(attempts)}\n\n${message}\n`,
   );
   writeFailure(context.store, context.paths, {
     ...budgetFailureRecord(mapping, { runDir: context.paths.root }),

@@ -68,9 +68,9 @@ describe("resource owner generation races", () => {
         lifetime: "managed",
       };
       const content = { sizeBytes: bytes.length, sha256: `sha256:${hex}` };
-      const begun = f.resources.importUpload({ ...request, content }, key);
+      const begun = await f.resources.importUpload({ ...request, content }, key);
       await f.resources.write(begun.uploadId, chunks(bytes));
-      const resource = f.resources.importUpload(request, key).resource!;
+      const resource = (await f.resources.importUpload(request, key)).resource!;
       return {
         resource,
         part: f.resources["uploads"].partPath(begun.uploadId),
@@ -119,8 +119,8 @@ describe("resource owner generation races", () => {
     const bytes = Buffer.from("test");
     const body = f.blobs.prepareBody(bytes);
     f.store.transaction(() => f.blobs.insertRow(body));
-    const first = f.resources.publishModel(bytes);
-    const second = f.resources.publishModel(bytes);
+    const first = await f.resources.publishModel(bytes);
+    const second = await f.resources.publishModel(bytes);
     await f.tick();
     await f.resources.drainCleanup();
     f.resources.releaseModel(first);
@@ -152,16 +152,17 @@ describe("resource owner generation races", () => {
 
   it("T-GC-3: real publication/release ABA while GC waits requires the newer barrier", async () => {
     const f = await fixture();
-    const a = f.resources.publishModel(Buffer.from("test"));
+    const a = await f.resources.publishModel(Buffer.from("test"));
     const sha = a.sha256.slice(7);
     await f.tick();
     await f.resources.drainCleanup();
     f.resources.releaseModel(a);
     const g1 = f.store.owners.generationOf(`blob:${sha}`)!;
+    // No pass runs without a tick: the collection still waits while the bytes gain an owner.
+    const b = await f.resources.publishModel(Buffer.from("test"));
     let g2 = 0;
     const off = f.store.onSynced((g) => {
       if (g < g1 || g2) return;
-      const b = f.resources.publishModel(Buffer.from("test"));
       f.resources.releaseModel(b);
       g2 = f.store.owners.generationOf(`blob:${sha}`)!;
     });
@@ -254,7 +255,7 @@ describe("resource owner generation races", () => {
   it("T-GC-2: worker lists released metadata, while a synchronous new publication keeps its file", async () => {
     const f = await fixture();
     const initial = await uploaded(f);
-    const receipt = f.resources.finalize(initial.uploadId, undefined, "f");
+    const receipt = await f.resources.finalize(initial.uploadId, undefined, "f");
     await f.tick();
     await f.resources.drainCleanup();
     // The release row is a retained receipt, not a byte owner. Leave its file as crash residue.
@@ -273,7 +274,7 @@ describe("resource owner generation races", () => {
       sha: receipt.sha256.slice(7),
     });
     const collecting = f.blobs.gc(receipt.sha256.slice(7));
-    const b = f.resources.publishModel(Buffer.from("test"));
+    const b = await f.resources.publishModel(Buffer.from("test"));
     await f.tick();
     await settleTick();
     await f.tick();

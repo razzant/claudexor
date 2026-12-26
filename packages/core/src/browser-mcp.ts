@@ -31,18 +31,35 @@ function launcherPath(): string {
  */
 export const CLAUDEXOR_ARTIFACT_DIR = ".claudexor-artifacts";
 
-/** One envelope-owned subtree below the shared project-level artifact root.
- * The envelope id is engine-generated; callers must never substitute user
- * input or fall back to excluding the shared root. */
+/** One envelope-owned subtree below the shared project-level artifact root,
+ * spelled with `/` on every OS: a directory capture compares it with manifest
+ * paths, and Git excludes it as a pathspec. The envelope id is engine-generated;
+ * callers must never substitute user input or fall back to excluding the shared
+ * root. */
 export function claudexorArtifactRunDirectory(envelopeId: string): string {
   if (!/^[A-Za-z0-9._-]+$/.test(envelopeId) || envelopeId === "." || envelopeId === "..") {
     throw new Error("artifact envelope id is not a safe path segment");
   }
-  return join(CLAUDEXOR_ARTIFACT_DIR, envelopeId);
+  return `${CLAUDEXOR_ARTIFACT_DIR}/${envelopeId}`;
 }
 
-/** The browser-MCP screenshot output subdir under the run-owned child. */
+/** The Browser MCP's output subdir under the run-owned child. */
 export const CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR = "browser";
+
+const TIME = String.raw`\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z`;
+const BROWSER_SERVICE_FILE = new RegExp(String.raw`^(?:page-${TIME}\.yml|console-${TIME}\.log)$`);
+
+/**
+ * True for a file the pinned @playwright/mcp writes into that subdir on its own:
+ * a page snapshot (`page-<time>.yml`) or a console log (`console-<time>.log`).
+ * Whatever else is there was asked for: a PDF, a screenshot, a saved response
+ * body, or a download, which is copied in under its final name once the browser
+ * reports it finished. The server gives nothing here a temporary name, so
+ * `x.crdownload` is somebody's file too. A pin bump re-checks all of this.
+ */
+export function isBrowserServiceFile(name: string): boolean {
+  return BROWSER_SERVICE_FILE.test(name);
+}
 
 /** The engine Browser MCP namespace: Claude names its tools
  * `mcp__browser__<tool>`; Codex reports server `browser` and the bare tool. */

@@ -54,6 +54,9 @@ import { settleGrantedAttemptLease } from "./attemptUsageCost.js";
 import { reasoningModeTerminal } from "./continuity-terminal.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
 import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
+import { observeUntoldSession } from "./inrun-continuity-thread.js";
+import { sessionOriginCwd } from "./native-session-root.js";
+import { recordPlanSession } from "./native-session-store.js";
 import type { BudgetDenial } from "./budgetFailure.js";
 import {
   declaredFailure,
@@ -62,6 +65,7 @@ import {
 } from "./runTerminalResults.js";
 import { endsPendingLimit, nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
 import { marksAgentProgress } from "./attemptOutputMarkers.js";
+import { loginRefused } from "./transientClassify.js";
 import { runModelGovernedRoute } from "./modelGovernance.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import {
@@ -141,6 +145,8 @@ export interface PreparedPlannerAttempt {
   plannerAbort: AbortController;
   planInteraction: InteractionChannel | undefined;
   planWorkMode: WorkReportEnvelopeMode;
+  /** The prompt runs without the thread's record: that could not be built or written (INV-137). */
+  untold: boolean;
 }
 
 /** Narrow owner boundary: Orchestrator prepares its private route/session
@@ -283,6 +289,7 @@ export async function runPlannerAttempt(
     plannerAbort,
     planInteraction,
     planWorkMode,
+    untold,
     attemptEventsPath,
     answer,
     telemetry,
@@ -307,6 +314,7 @@ export async function runPlannerAttempt(
     reopening: "unknown" | null;
   } | null = null;
   const budgetSignalState = { quotaPressureDisclosed: false };
+  let session: HarnessEvent | null = null;
   try {
     log.emit("harness.started", {
       harness_id: adapter.id,
@@ -317,18 +325,22 @@ export async function runPlannerAttempt(
     });
     if (!input.signal?.aborted) {
       const pacing = { waiting: false, version: 0 };
+      // A fresh launch too: a Stop can end it by signal, with no exit code. Only
+      // its recorded reap or observed exit then lets another account resume it.
       const context =
-        adapter.id === "claude" && spec.resume_session_id
+        adapter.id === "claude"
           ? claudeWriterHooks(
               (type, data, publish) => log.emit(type, data, publish),
               attemptId,
               spec.session_id,
-              spec.resume_session_id,
+              spec.resume_session_id ?? null,
               spec.credential_profile?.profile_id ?? null,
               bindWriterOpening(log, paths.eventsPath),
               pacing,
             )
           : undefined;
+      const originCwd = sessionOriginCwd(adapter, spec.cwd);
+      const observeSession = untold ? observeUntoldSession : observeNativeSessionEvent;
       const watchedPlan = withInactivityWatchdog(
         runModelGovernedRoute(routed, spec, {
           onHandoff: modelHandoff(telemetry),
@@ -352,7 +364,10 @@ export async function runPlannerAttempt(
         const stoppedBefore = input.signal?.aborted === true;
         const shown = !stoppedBefore && ev.payload?.["buffered"] !== true;
         if (shown) safeInvoke(input.onHarnessEvent, ev);
-        if (args.laneRun && !stoppedBefore) observeNativeSessionEvent(input, adapter.id, ev);
+        if (args.laneRun && !stoppedBefore) {
+          observeSession(input, adapter.id, ev, undefined, originCwd);
+          if (ev.type === "started") session = ev;
+        }
         observeAuthSwitch(log, adapter.id, attemptId, ev);
         // Re-sampled: the callback above may itself have pressed Stop.
         log.emit(
@@ -432,6 +447,7 @@ export async function runPlannerAttempt(
         preStreamFailureSource: "planner-pre-stream",
       });
   }
+  await recordPlanSession(join(paths.attemptsDir, attemptId), adapter, spec, session);
 
   // Use the settled stream's typed refusal for dispatch policy as well as the
   // eventual report. An error event is evidence even when a reader then throws.
@@ -498,6 +514,7 @@ export async function runPlannerAttempt(
   if (
     harnessFailedBeforeReport &&
     !telemetry.contextExhausted &&
+    !loginRefused(telemetry) &&
     lastLimit &&
     (pinnedId != null || agyActionableLimit) &&
     !webBlocked &&

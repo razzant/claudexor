@@ -1,5 +1,39 @@
 # claudexor
 
+## 6.11.0
+
+### Patch Changes
+
+- 56ca759: The macOS app has a new icon, the pixel eclipse of claudexor.ai, as a layered macOS 26 icon with its own Light, Dark, Clear and Tinted looks. A signed app build now needs `actool` from full Xcode; a local build without it uses the flat icon.
+- Updated dependencies [dc54405]
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [dc54405]
+- Updated dependencies [7e983eb]
+- Updated dependencies [d1d9134]
+- Updated dependencies [dc54405]
+- Updated dependencies [dc54405]
+  - @claudexor/cli@6.11.0
+
+## 6.10.0
+
+### Patch Changes
+
+- Updated dependencies [d014b6c]
+- Updated dependencies [5514062]
+- Updated dependencies [fc34d50]
+  - @claudexor/cli@6.10.0
+
+## 6.9.0
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies [905cdd8]
+- Updated dependencies [4b540c4]
+  - @claudexor/cli@6.9.0
+
 ## 6.8.0
 
 ### Patch Changes

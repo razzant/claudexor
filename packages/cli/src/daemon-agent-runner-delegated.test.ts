@@ -30,8 +30,11 @@ it.each(["agent", "ask", "plan"] as const)(
       workspace: { mode: "delegated", workspace_root: workspaceRoot },
       credential_profile_id: "account-a",
     });
+    const leaveLane = vi.fn();
+    const recordSession = vi.fn();
     const runner = createDaemonAgentRunner({
       commands: {
+        select: () => [],
         getByRunId: (id) =>
           id === "prior"
             ? {
@@ -51,6 +54,8 @@ it.each(["agent", "ask", "plan"] as const)(
         turnsFor: () => [],
         laneCheckpointsForThread: () => [],
         resumeMap: () => ({}),
+        leaveLane,
+        recordSession,
       } as never,
       delegationBudgetAuthority: {} as never,
       quotaStore: () => ({}) as never,
@@ -104,6 +109,25 @@ it.each(["agent", "ask", "plan"] as const)(
           }),
         }),
       );
+      // A lane that this turn leaves is put back in the store under this turn (INV-137).
+      startHarness.mock.calls[0]![0].onLaneLeft("claude", "account-b", "turn-seen");
+      expect(leaveLane).toHaveBeenCalledExactlyOnceWith(thread.id, {
+        harnessId: "claude",
+        profileId: "account-b",
+        turnId: "turn-next",
+        seenTurnId: "turn-seen",
+      });
+      // A session is recorded at this turn, unless it ran without the turn's record (INV-137).
+      const { onSessionObserved } = startHarness.mock.calls[0]![0];
+      const moved = ["claude", "sid", null, "account-b", "account-a", undefined] as const;
+      onSessionObserved("claude", "sid", null, "account-a");
+      onSessionObserved(...moved, "turn-seen");
+      onSessionObserved(...moved, null);
+      expect(recordSession.mock.calls.map((call) => call.slice(4, 7))).toEqual([
+        ["account-a", undefined, "turn-next"],
+        ["account-b", "account-a", "turn-seen"],
+        ["account-b", "account-a", null],
+      ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

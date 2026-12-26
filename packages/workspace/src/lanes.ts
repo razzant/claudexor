@@ -36,6 +36,22 @@ function laneProfileSegment(profileId: string | null): string {
   return profileId ?? "default";
 }
 
+/**
+ * The default lane is renamed and purged with the login's row. Keep an unnamed key and
+ * setup token separate from it and each other. Neither suffix contains a hyphen, so a
+ * Claude lane with one of these suffixes cannot equal any `<harness>-<profile>` lane.
+ */
+const UNNAMED_SUFFIX = { api_key: ".unnamed.key", oauth_token: ".unnamed.token" } as const;
+export type UnnamedCredential = keyof typeof UNNAMED_SUFFIX;
+
+/** Whether a lane dir name is one of this harness's. */
+export function isHarnessLane(name: string, harnessId: string): boolean {
+  return (
+    name.startsWith(`${harnessId}-`) ||
+    Object.values(UNNAMED_SUFFIX).some((suffix) => name === harnessId + suffix)
+  );
+}
+
 /** `<runtimeRoot>/lanes` — the per-project lanes root (sibling of `workspaces`). */
 function lanesRootDir(runtimeRoot: string): string {
   return join(runtimeRoot, "lanes");
@@ -43,7 +59,8 @@ function lanesRootDir(runtimeRoot: string): string {
 
 /**
  * The durable home dir for one lane: `<runtimeRoot>/lanes/<threadId>/
- * <harness>-<profileOrDefault>/home`. The ids MUST be path-safe segments and
+ * <harness>-<profileOrDefault>/home`, with a distinct suffix for each kind of
+ * unnamed credential. The ids MUST be path-safe segments and
  * the resolved dir MUST stay inside the lanes root (a crafted `../` id could
  * otherwise redirect a lifecycle rmSync outside the owned tree).
  */
@@ -52,9 +69,13 @@ export function laneHomeDir(
   threadId: string,
   harnessId: string,
   profileId: string | null,
+  unnamed?: UnnamedCredential,
 ): string {
   assertSafeSegment("threadId", threadId);
-  const laneSeg = `${harnessId}-${laneProfileSegment(profileId)}`;
+  const laneSeg =
+    unnamed && profileId === null
+      ? `${harnessId}${UNNAMED_SUFFIX[unnamed]}`
+      : `${harnessId}-${laneProfileSegment(profileId)}`;
   assertSafeSegment("lane", laneSeg);
   const root = lanesRootDir(runtimeRoot);
   const home = join(root, threadId, laneSeg, "home");
@@ -82,8 +103,9 @@ export function ensureLaneHomeEnv(
   threadId: string,
   harnessId: string,
   profileId: string | null,
+  unnamed?: UnnamedCredential,
 ): LaneHomeEnv {
-  const homeDir = laneHomeDir(runtimeRoot, threadId, harnessId, profileId);
+  const homeDir = laneHomeDir(runtimeRoot, threadId, harnessId, profileId, unnamed);
   return {
     homeDir,
     env: harnessHomeEnv(homeDir, ensureHarnessHome(homeDir)),
@@ -92,19 +114,19 @@ export function ensureLaneHomeEnv(
 
 /**
  * Thread-level continuation-summary cache (INV-137, V9c). Keyed by
- * (threadId, upToTurnId) — the collapse-boundary turn — and stored under the
- * thread's OWN lanes dir (`<lanesRoot>/<threadId>/summaries/<upToTurnId>.md`) so
- * the three lane lifecycle owners already sweep it: a purged / profile-deleted /
- * orphaned thread drops its summaries with the rest of `<threadId>`. A new head
- * turn advances the collapse boundary → a new key → old entries are harmless
- * leftover files. The turn id must be a safe path segment (crafted `../` ids
- * could otherwise escape the summaries dir).
+ * (threadId, key) — the key names exactly the turns the summary was made from —
+ * and stored under the thread's OWN lanes dir
+ * (`<lanesRoot>/<threadId>/summaries/<key>.md`) so the three lane lifecycle
+ * owners already sweep it: a purged / profile-deleted / orphaned thread drops its
+ * summaries with the rest of `<threadId>`. Other turns → another key → old entries
+ * are harmless leftover files. The key must be a safe path segment (a crafted
+ * `../` could otherwise escape the summaries dir).
  */
-function threadSummaryPath(runtimeRoot: string, threadId: string, upToTurnId: string): string {
+function threadSummaryPath(runtimeRoot: string, threadId: string, key: string): string {
   assertSafeSegment("threadId", threadId);
-  assertSafeSegment("upToTurnId", upToTurnId);
+  assertSafeSegment("summary key", key);
   const root = lanesRootDir(runtimeRoot);
-  const path = join(root, threadId, "summaries", `${upToTurnId}.md`);
+  const path = join(root, threadId, "summaries", `${key}.md`);
   if (!path.startsWith(root + sep)) {
     throw new WorkspaceError(`summary path escapes the lanes dir: ${path}`);
   }
@@ -115,11 +137,11 @@ function threadSummaryPath(runtimeRoot: string, threadId: string, upToTurnId: st
 export function readThreadSummary(
   projectRoot: string,
   threadId: string,
-  upToTurnId: string,
+  key: string,
 ): string | null {
   let path: string;
   try {
-    path = threadSummaryPath(projectRuntimeDir(projectRoot), threadId, upToTurnId);
+    path = threadSummaryPath(projectRuntimeDir(projectRoot), threadId, key);
   } catch {
     return null;
   }
@@ -131,14 +153,14 @@ export function readThreadSummary(
   }
 }
 
-/** Persist a continuation summary for later reuse until the boundary advances. */
+/** Persist a continuation summary for later reuse by the same key. */
 export function writeThreadSummary(
   projectRoot: string,
   threadId: string,
-  upToTurnId: string,
+  key: string,
   text: string,
 ): void {
-  const path = threadSummaryPath(projectRuntimeDir(projectRoot), threadId, upToTurnId);
+  const path = threadSummaryPath(projectRuntimeDir(projectRoot), threadId, key);
   ensureDir(join(path, ".."));
   writeFileSync(path, text, { mode: 0o600 });
 }

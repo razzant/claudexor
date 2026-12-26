@@ -12,7 +12,7 @@ import { admitCurrentProfileDispatch } from "./modelGovernance.js";
 import { bindProcessingAdmission } from "./processing-dispatch.js";
 
 const included = { nativeMode: null, kind: "included", source: "fixture" } as const;
-const specOf = (profile: unknown = null, auth_preference?: "subscription" | "api_key") =>
+const specOf = (profile: unknown = null, auth_preference?: "auto" | "subscription" | "api_key") =>
   ({
     credential_profile: profile,
     auth_preference,
@@ -65,6 +65,59 @@ describe("a withheld $0 Ask prices each send by that send's own proof", () => {
       [lease.lease_id, "subscription_entitlement"],
       [lease.lease_id, "unknown"],
     ]);
+  });
+});
+
+describe("an Auto send without a row is metered once its lane was admitted on the API key", () => {
+  // Claude's receipt for such a send at $0: ordinary speed, payer unknown.
+  const ordinarySpeed = {
+    processing: {
+      requested: null,
+      submitted: "standard",
+      submittedNative: "fastMode=false",
+      observed: "unknown",
+      observedNative: [],
+      reason: null,
+      source: "fixture",
+    },
+    processing_cost_basis: { nativeMode: "fastMode=false", kind: "unknown", source: "fixture" },
+  } satisfies Pick<HarnessRunSpec, "processing" | "processing_cost_basis">;
+  it.each([
+    { route: "managed_api_key", receipt: false, billed: ["metered"] },
+    { route: "managed_api_key", receipt: true, billed: ["unknown"] },
+    { route: "vendor_native", receipt: false, billed: [] },
+    { route: "vendor_native", receipt: true, billed: ["subscription_entitlement"] },
+  ] as const)("$route, receipt=$receipt", async ({ route, receipt, billed }) => {
+    for (const maxUsd of [0, 1]) {
+      const ledger = new BudgetLedger({ kind: "finite", maxUsd });
+      // The lease and the run's own estimate both repeat the harness's last attempt.
+      const lease = ledger.reserve({
+        taskId: "task",
+        attemptId: "a01",
+        intent: "implement",
+        harnessId: "claude",
+        cost: attemptCostEvidence("claude", "a01", 0, "subscription_entitlement"),
+      }).lease!;
+      const reprice = vi.spyOn(ledger, "repriceReservedLease");
+      const spec = {
+        ...specOf(null, "auto"),
+        processing_cost_basis: undefined,
+        ...(receipt ? ordinarySpeed : {}),
+      } as HarnessRunSpec;
+      spec.extra["routeBillingKnowledge"] = () => "subscription_entitlement";
+      bindProcessingAdmission(spec, ledger, lease, "claude", "a01");
+      const sent = admitCurrentProfileDispatch(
+        { diagnosticGeneration: "allowed", quotaAdmission: { profile: null, route } },
+        spec,
+      );
+      if (route === "managed_api_key" && maxUsd === 0)
+        await expect(sent).rejects.toMatchObject({ code: "finite_zero" });
+      else await expect(sent, `cap=${maxUsd}`).resolves.toBeUndefined();
+      expect(
+        reprice.mock.calls.map(([, cost]) => cost.billing),
+        `cap=${maxUsd}`,
+      ).toEqual(billed);
+    }
   });
 });
 

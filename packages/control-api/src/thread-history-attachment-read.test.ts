@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { ThreadHistoryRun } from "@claudexor/schema";
+import { runDetailReadOptions } from "./run-detail-route.js";
+import { detailFor } from "./run-projection.js";
 import { projectHistoryRun } from "./thread-history-run.js";
 import type { DaemonRunRecord } from "./run-record.js";
 
@@ -76,6 +78,23 @@ it("projects only one path-free AGY read warning from complete same-run status r
     expect(JSON.stringify(warning)).not.toContain("private-resource-id");
     const legacy = ThreadHistoryRun.omit({ agyUnconfirmedAttachmentReadCount: true }).strict();
     expect(legacy.parse(read(false))).not.toHaveProperty("agyUnconfirmedAttachmentReadCount");
+    // The run detail of the run's own journal reports the number under the same header.
+    writeFileSync(
+      path,
+      lines([event(1, 0), event(2, 2), { ...wrongHarness, seq: 3 }, event(4, 1)]),
+    );
+    const detail = (header?: string) => {
+      const headers = header === undefined ? {} : { "x-claudexor-thread-attachments": header };
+      const { attachmentReads } = runDetailReadOptions(new URL("http://127.0.0.1/runs/run"), {
+        headers,
+      } as never);
+      return detailFor(record, [], undefined, null, [], {
+        includeAttachmentReads: attachmentReads,
+      });
+    };
+    expect(detail("1").agyUnconfirmedAttachmentReadCount).toBe(2);
+    for (const header of [undefined, "0"])
+      expect(detail(header)).not.toHaveProperty("agyUnconfirmedAttachmentReadCount");
   } finally {
     rmSync(runDir, { recursive: true, force: true });
   }

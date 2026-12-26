@@ -3,18 +3,29 @@ export interface JsonSidecarRead {
   value: unknown;
 }
 
-export interface InAppSidecarPaths {
+export interface LoginSidecarPaths {
+  disclosure: string;
   input: string;
   state: string;
   receipt: string;
 }
 
-export interface InAppSidecarVocabulary {
+export type LoginSidecarReads = Record<keyof LoginSidecarPaths, JsonSidecarRead>;
+
+export interface LoginSidecarVocabulary {
   errorCodes: readonly string[];
+  flows: readonly string[];
   stages: readonly string[];
 }
 
-export interface InAppSidecarFacts {
+export interface LoginSidecarFacts {
+  disclosure: {
+    exists: boolean;
+    readable: boolean;
+    flow: string | null;
+    url: "complete" | "truncated" | "other" | null;
+    userCodeEmpty: boolean | null;
+  };
   input: { exists: boolean; readable: boolean; consumed: boolean; valueRetained: boolean };
   state: { exists: boolean; readable: boolean; stage: string | null };
   receipt: {
@@ -28,26 +39,17 @@ export interface InAppSidecarFacts {
   };
 }
 
-export interface RecordedProcess {
-  pid: number;
-  role: string;
-}
-
-export type ProcessProbe = { state: "alive" | "gone" } | { state: "unknown"; code: string };
-
-export type RemainingProcess = { pid: number; roles: string[] } & (
-  { state: "alive" } | { state: "unknown"; code: string }
-);
-
-export function readInAppSidecars(paths: InAppSidecarPaths): {
-  input: JsonSidecarRead;
-  state: JsonSidecarRead;
-  receipt: JsonSidecarRead;
+export const FIXTURE_SIGN_IN_URL: string;
+export function openResultFile(path: string): {
+  update(record: object): void;
+  close(record: object): void;
 };
-export function inAppSidecarFacts(
-  reads: { input: JsonSidecarRead; state: JsonSidecarRead; receipt: JsonSidecarRead },
-  vocabulary: InAppSidecarVocabulary,
-): InAppSidecarFacts;
+export function loginSidecarPaths(jobDir: string): LoginSidecarPaths;
+export function readLoginSidecars(paths: LoginSidecarPaths): LoginSidecarReads;
+export function loginSidecarFacts(
+  reads: LoginSidecarReads,
+  vocabulary: LoginSidecarVocabulary,
+): LoginSidecarFacts;
 export function settleInAppOutcome<
   Exit extends { code: number | null; signal: string | null },
   Receipt,
@@ -55,22 +57,16 @@ export function settleInAppOutcome<
   finished: Promise<Exit>;
   diagnostics: {
     runnerExit?: { code: number | null; signal: string | null };
-    sidecars?: InAppSidecarFacts;
+    sidecars?: LoginSidecarFacts;
   };
-  paths: InAppSidecarPaths;
+  paths: LoginSidecarPaths;
   decodeReceipt: (path: string) => Receipt | null;
-  vocabulary: InAppSidecarVocabulary;
+  vocabulary: LoginSidecarVocabulary;
   persist: () => void;
 }): Promise<{ exit: Exit; receipt: Receipt | null }>;
 export function preferCapturedSidecars(
-  captured: Partial<InAppSidecarFacts> | undefined,
-  late: InAppSidecarFacts,
+  captured: Partial<LoginSidecarFacts> | undefined,
+  late: LoginSidecarFacts,
 ): {
-  [Name in keyof InAppSidecarFacts]: InAppSidecarFacts[Name] & { source: "worker" | "test" };
+  [Name in keyof LoginSidecarFacts]: LoginSidecarFacts[Name] & { source: "worker" | "test" };
 };
-export function probeProcess(pid: number): ProcessProbe;
-export function remainingProcesses(
-  processes: readonly RecordedProcess[],
-  probe: (pid: number) => ProcessProbe,
-): RemainingProcess[];
-export function describeRemaining(remaining: readonly RemainingProcess[]): string;

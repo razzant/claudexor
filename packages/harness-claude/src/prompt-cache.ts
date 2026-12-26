@@ -2,11 +2,12 @@ import { composeSpawnEnv } from "@claudexor/core";
 import type {
   HarnessEvent,
   HarnessRunSpec,
-  PromptCacheTtl,
+  ModelCallOptions,
   PromptCacheTtlReceipt,
 } from "@claudexor/schema";
-import { observedPromptCacheTtl } from "@claudexor/schema";
+import { observedPromptCacheTtl, PromptCacheTtl } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
+import { exactSelection, sameModel } from "./model-verdict.js";
 
 /** Claude Code reads the main-conversation lifetime and the lifetime of every
  * other request bucket (subagents, workflows, compaction, titles) from these
@@ -18,6 +19,10 @@ export const CLAUDE_PROMPT_CACHE_TTL_ENV = [
   "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
 ] as const;
 const FIRST_READING_CLI = [2, 1, 242] as const;
+/** The first release seen on a loopback stand to forward a caller's breakpoint
+ * unchanged beside exactly three of its own, one below the provider's limit of
+ * four (also seen on 2.1.357 and 2.1.358; model-cache-loopback.test.ts). */
+const FIRST_FORWARDING_CLI = [2, 1, 355] as const;
 
 /** An explicit lifetime governs both buckets. Default adds and removes nothing,
  * so native defaults, profile settings and inherited variables stay in effect. */
@@ -27,6 +32,89 @@ export function withClaudePromptCacheTtl(spec: HarnessRunSpec): HarnessRunSpec {
   const env = { ...spec.env };
   for (const key of CLAUDE_PROMPT_CACHE_TTL_ENV) env[key] = ttl;
   return { ...spec, env };
+}
+
+/** The cache options a raw model step can honor on this CLI. An unknown version
+ * proves nothing, so it lists none. */
+export function modelStepCacheOptions(
+  version: unknown,
+): Array<"cachePrefixMessages" | "promptCacheTtl"> {
+  const from = (first: readonly number[]) => (compareVersion(version, first) ?? -1) >= 0;
+  return [
+    ...(from(FIRST_FORWARDING_CLI) ? (["cachePrefixMessages"] as const) : []),
+    ...(from(FIRST_READING_CLI) ? (["promptCacheTtl"] as const) : []),
+  ];
+}
+
+export const asksForCache = (options: ModelCallOptions): boolean =>
+  options.cachePrefixMessages !== undefined || options.promptCacheTtl !== undefined;
+
+/** Whether a native control turns caching off for this model. The CLI applies
+ * `DISABLE_PROMPT_CACHING_<FAMILY>` to the model that family's alias stands for,
+ * and families come and go, so any such variable counts. It covers a request
+ * that names the family, resolves to it, or asks for the model its alias
+ * resolves to. A name no read resolved and that is no provider id
+ * (`claude-<family>-…`) counts as covered: leaving out a hint is always safe. */
+function cachingDisabled(
+  model: string,
+  resolutions: ReadonlyMap<string, string> | undefined,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (envFlag(env.DISABLE_PROMPT_CACHING)) return true;
+  const off = Object.keys(env).flatMap((name) => {
+    const family = /^DISABLE_PROMPT_CACHING_(.+)$/.exec(name)?.[1];
+    return family && envFlag(env[name]) ? [family.toLowerCase()] : [];
+  });
+  if (off.length === 0) return false;
+  const exact = exactSelection(resolutions, model);
+  if (!/claude-(?:\d+-)*[a-z]{2}/i.test(exact)) return true;
+  const aliases = [...(resolutions ?? [])].flatMap(([alias, target]) =>
+    sameModel(target, exact) ? [alias] : [],
+  );
+  const names = [model, exact, ...aliases].join(" ").toLowerCase();
+  return off.some((family) => names.includes(family));
+}
+
+/**
+ * What a raw model step does about the prompt cache: the lifetime its own
+ * breakpoint carries (null places none) and the variable that gives the CLI's
+ * breakpoints the same one. They must agree: the provider refuses a one-hour
+ * entry after a five-minute one, and the CLI's default depends on the login and
+ * its usage credits. `env` is the composed child environment. Its native
+ * controls stay as they are and are followed in the CLI's own order:
+ * `FORCE_PROMPT_CACHING_5M` over the caller's lifetime, that over an inherited
+ * one. `resolutions` are those of the catalog read the operation selected. A
+ * request that asks for nothing, or only for a breakpoint this CLI is not known
+ * to forward, launches exactly as before.
+ */
+export function modelStepCache(
+  options: ModelCallOptions,
+  model: string,
+  resolutions: ReadonlyMap<string, string> | undefined,
+  env: NodeJS.ProcessEnv,
+  version: unknown,
+): { breakpoint: PromptCacheTtl | null; env: Record<string, string> } {
+  const marks =
+    options.cachePrefixMessages !== undefined &&
+    modelStepCacheOptions(version).includes("cachePrefixMessages") &&
+    !cachingDisabled(model, resolutions, env);
+  if (!marks && options.promptCacheTtl === undefined) return { breakpoint: null, env: {} };
+  const variable = CLAUDE_PROMPT_CACHE_TTL_ENV[0];
+  const inherited = PromptCacheTtl.safeParse(env[variable]).data;
+  const ttl = envFlag(env.FORCE_PROMPT_CACHING_5M)
+    ? "5m"
+    : (options.promptCacheTtl ??
+      inherited ??
+      (envFlag(env.ENABLE_PROMPT_CACHING_1H) ? "1h" : "5m"));
+  return { breakpoint: marks ? ttl : null, env: { [variable]: ttl } };
+}
+
+/** The lifetime one result's usage reports for its writes; null when it
+ * reports none, both, or no split. */
+export function reportedCacheTtl(usage: any): PromptCacheTtl | null {
+  const split = addWriteSplit(undefined, usage?.cache_creation);
+  const observed = observedPromptCacheTtl(split?.fiveMinute ?? null, split?.oneHour ?? null);
+  return observed === "5m" || observed === "1h" ? observed : null;
 }
 
 /** Claude Code's own boolean variable parsing (`isEnvTruthy`). */
@@ -60,17 +148,20 @@ export function claudePromptCacheOverrides(
   return reasons;
 }
 
-/** True only for a parseable version older than the first reading release;
- * an unknown version proves nothing. */
-function predatesTtlControls(version: unknown): boolean {
+/** Negative, zero or positive against a release; null for an unparseable
+ * version, which proves nothing. */
+function compareVersion(version: unknown, release: readonly number[]): number | null {
   const match = typeof version === "string" ? /(\d+)\.(\d+)\.(\d+)/.exec(version) : null;
-  if (!match) return false;
-  for (let i = 0; i < 3; i++) {
-    const part = Number(match[i + 1]);
-    if (part !== FIRST_READING_CLI[i]) return part < FIRST_READING_CLI[i]!;
+  if (!match) return null;
+  for (const [i, part] of release.entries()) {
+    const difference = Number(match[i + 1]) - part;
+    if (difference !== 0) return difference;
   }
-  return false;
+  return 0;
 }
+/** True only for a parseable version older than the first reading release. */
+const predatesTtlControls = (version: unknown): boolean =>
+  (compareVersion(version, FIRST_READING_CLI) ?? 0) < 0;
 
 type WriteSplit = { fiveMinute: number; oneHour: number };
 

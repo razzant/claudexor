@@ -1160,16 +1160,18 @@ describe("makeCancelBridge (host cancel -> typed daemon cancel)", () => {
       "fetch",
       vi.fn(async () => {
         posts += 1;
-        return { ok: posts > 1, json: async () => ({}) } as never;
+        if (posts === 1) throw new TypeError("fetch failed");
+        return { ok: posts > 2, json: async () => ({}) } as never;
       }),
     );
     const { makeCancelBridge } = await import("./mcp-runner.js");
     const controller = new AbortController();
     controller.abort();
     const bridge = makeCancelBridge(addr, controller.signal);
-    await bridge({ runId: "run-retry" });
-    await bridge({ runId: "run-retry" });
-    expect(posts).toBe(2);
+    const taken: boolean[] = [];
+    for (let ask = 0; ask < 4; ask += 1) taken.push(await bridge({ runId: "run-retry" }));
+    expect(taken).toEqual([false, false, true, true]);
+    expect(posts).toBe(3);
   });
 });
 

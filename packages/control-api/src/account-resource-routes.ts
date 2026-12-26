@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
   AccountCreditClient,
@@ -15,6 +16,7 @@ import {
   ControlQuotaRefreshRequest,
   ControlAccountResetRequest,
   ControlAccountResetResponse,
+  type ControlHarnessAccountPool,
   quotaSnapshotIdentity,
   type QuotaSnapshot,
 } from "@claudexor/schema";
@@ -29,6 +31,7 @@ import {
 import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./query.js";
 import { requiredIdempotencyKey } from "./run-start.js";
 import {
+  ACCOUNT_ORDER_HEADER,
   ATTACHMENT_INPUT_LIMITS_HEADER,
   PROFILE_REASONS_HEADER,
   queryParam,
@@ -108,9 +111,25 @@ export function profileReasonsView(
   return (parsed) => forProfileReasonReader(parsed, optIn);
 }
 
+/** A response's account pools for this request's reader (INV-135), varying on the
+ * order opt-in: without it every pool keeps its earlier exact shape. */
+export function accountOrderView(
+  req: IncomingMessage,
+  res: ServerResponse,
+): (parsed: unknown) => unknown {
+  res.appendHeader("Vary", CONTROL_ACCOUNT_ORDER_HEADER);
+  if (req.headers[CONTROL_ACCOUNT_ORDER_HEADER] === "1") return (parsed) => parsed;
+  return (parsed) => {
+    const response = parsed as { accountPools: ControlHarnessAccountPool[] };
+    const accountPools = response.accountPools.map(({ order: _order, ...pool }) => pool);
+    return { ...response, accountPools };
+  };
+}
+
 export function credentialProfilesReadView(req: IncomingMessage, res: ServerResponse, url: URL) {
   const input = parseCredentialProfilesSnapshotQuery(url);
   const reasons = profileReasonsView(req, res, CONTROL_QUOTA_SOURCES_HEADER);
+  const order = accountOrderView(req, res);
   const limits = input.snapshot ? attachmentInputSchemas(req, res) : undefined;
   const quotaSources = wantsQuotaSources(req);
   return {
@@ -120,7 +139,8 @@ export function credentialProfilesReadView(req: IncomingMessage, res: ServerResp
         ? limits.resources
         : limits.snapshot
       : ControlCredentialProfilesResponse,
-    transform: (parsed: unknown) => reasons(forCredentialProfilesQuotaReader(parsed, quotaSources)),
+    transform: (parsed: unknown) =>
+      order(reasons(forCredentialProfilesQuotaReader(parsed, quotaSources))),
   };
 }
 
@@ -262,6 +282,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
       INCLUDE_API_KEYS_PARAMETER,
       QUOTA_SOURCES_HEADER,
       PROFILE_REASONS_HEADER,
+      ACCOUNT_ORDER_HEADER,
       ATTACHMENT_INPUT_LIMITS_HEADER,
     ],
   },

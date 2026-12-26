@@ -52,6 +52,20 @@ export const CLAUDE_PDF_INPUT = {
   transport: "base64_stream",
 } as const;
 
+const PDF_MINIMUM = [2, 1, 353] as const;
+export const CLAUDE_PDF_MINIMUM_VERSION = PDF_MINIMUM.join(".");
+
+/** Oldest verified native stream-json document carrier. */
+export function claudeDocumentVersionSupported(version: string | null): boolean {
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:\s|$)/.exec(version ?? "");
+  if (!parts) return false;
+  for (const [index, minimum] of PDF_MINIMUM.entries()) {
+    const actual = Number(parts[index + 1]);
+    if (actual !== minimum) return actual > minimum;
+  }
+  return true;
+}
+
 export const CLAUDE_CAPABILITY_PROFILE: HarnessCapabilityProfile =
   HarnessCapabilityProfileSchema.parse({
     auth: {

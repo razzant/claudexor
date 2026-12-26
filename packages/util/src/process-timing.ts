@@ -72,6 +72,15 @@ export type RequestOutcome =
   "served" | "not_found" | "disconnected_at_entry" | "disconnected" | "failed";
 const empty = (): LatencyFacts => ({ count: 0, p50Ms: null, p99Ms: null, maxMs: null });
 
+/** Insert by duration, the later sample first on a tie; false when `limit` longer ones stand. */
+function keepLongest(list: SyncSample[], sample: SyncSample, limit: number): boolean {
+  if (list.length === limit && sample.durationMs < list[limit - 1]!.durationMs) return false;
+  const index = list.findIndex((kept) => kept.durationMs <= sample.durationMs);
+  list.splice(index < 0 ? list.length : index, 0, sample);
+  list.length = Math.min(list.length, limit);
+  return true;
+}
+
 /** Shared by the in-process HTTP and daemon owners, without a dependency cycle. */
 export class ProcessTiming {
   private readonly routes = new Map<
@@ -89,6 +98,10 @@ export class ProcessTiming {
     }
   >();
   private readonly worst: SyncSample[] = [];
+  /** The same samples for the open and the last completed window: after the first busy
+   * hour the lifetime list no longer takes an ordinary one-second section. */
+  private currentLongest: SyncSample[] = [];
+  private windowLongest: SyncSample[] = [];
   private readonly bulk = new Map<
     string,
     { queue: LatencyHistogram; projection: LatencyHistogram }
@@ -183,16 +196,13 @@ export class ProcessTiming {
   /** True when the sample is now one of the 32 worst sections (`worstSync`). */
   recordSync(operation: SyncOperation, durationMs: number): boolean {
     if (!Number.isFinite(durationMs) || durationMs < 0) return false;
-    const duration = roundedMs(durationMs);
-    if (this.worst.length === 32 && duration < this.worst[31]!.durationMs) return false;
-    const index = this.worst.findIndex((sample) => sample.durationMs <= duration);
-    this.worst.splice(index < 0 ? this.worst.length : index, 0, {
+    const sample = {
       operation,
-      durationMs: duration,
+      durationMs: roundedMs(durationMs),
       at: new Date().toISOString(),
-    });
-    this.worst.length = Math.min(this.worst.length, 32);
-    return true;
+    };
+    keepLongest(this.currentLongest, sample, 3);
+    return keepLongest(this.worst, sample, 32);
   }
 
   roll(windowMs: number, windowEndedAt: string): void {
@@ -208,8 +218,23 @@ export class ProcessTiming {
       entry.window = entry.current;
       entry.current = noWork();
     }
+    this.windowLongest = this.currentLongest;
+    this.currentLongest = [];
     this.windowMs = windowMs;
     this.windowEndedAt = windowEndedAt;
+  }
+
+  /** What the last completed window measured: its three longest labeled sections and the
+   * time of its eight largest classes of work. No histogram is read. */
+  windowSections(): { longest: SyncSample[]; work: Record<string, WorkTotals> } {
+    const work = [...this.work.values()].flatMap(({ kind, harness, window }) =>
+      window?.count ? [{ key: harness === null ? kind : `${kind}:${harness}`, window }] : [],
+    );
+    work.sort((a, b) => b.window.totalMs - a.window.totalMs);
+    return {
+      longest: this.windowLongest.map((sample) => ({ ...sample })),
+      work: Object.fromEntries(work.slice(0, 8).map((row) => [row.key, roundedWork(row.window)])),
+    };
   }
 
   worstSync(): SyncSample[] {
@@ -280,6 +305,11 @@ export function measureWork<T>(kind: WorkClass, body: () => T, harness?: string 
     const parent = openWork.at(-1);
     if (parent) parent.nestedMs += elapsed;
   }
+}
+
+/** A section counted as work of its class and offered to the longest-section lists. */
+export function measureSection<T>(kind: WorkClass & SyncOperation, body: () => T): T {
+  return measureWork(kind, () => measureSync(kind, body));
 }
 
 /** Only wrap synchronous work: including an await would mislabel wall time. */

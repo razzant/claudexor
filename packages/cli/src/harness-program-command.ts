@@ -89,8 +89,10 @@ export async function prepareProgramCommand(
     let binary: string;
     let args: string[];
     let script: HarnessMaintenanceCommand["script"] = null;
+    let source: { url: string; text: string } | null = null;
     if (command.kind === "script") {
       const bytes = await readVendorBytes(command.url, fetcher);
+      source = { url: command.url, text: bytes.toString("utf8") };
       script = {
         url: command.url,
         size: bytes.length,
@@ -130,6 +132,7 @@ export async function prepareProgramCommand(
     };
     return {
       evidence,
+      source,
       folder,
       run() {
         const result = runtime.spawn(invocation.binary, invocation.args, {

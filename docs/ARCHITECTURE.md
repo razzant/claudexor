@@ -429,8 +429,11 @@ explicit trusted `full`; no access rewrite hides that difference.
 
 Control API read projections keep the released run and thread shapes unless the
 client sends `X-Claudexor-Route-Receipt: 1`, independently of the deadline header.
-Opted-in readers get the enriched route and inconclusive-readiness facts. Run,
-thread-history and route-health reads negotiate failure vocabulary separately:
+Opted-in readers get the enriched route and inconclusive-readiness facts. Thread
+detail and history add a turn's `continuity.degraded` only for its own header,
+`X-Claudexor-Continuity-Degraded: 1`: strict clients that already send the others
+reject a new key.
+Run, thread-history and route-health reads negotiate failure vocabulary separately:
 `X-Claudexor-Failure-Codes: 2` adds the Claude journal refusal to vocabulary `1`.
 Version `3` adds native attachment refusals and the delivery-unknown sources
 for native sessions. The CLI and Mac app read the version at handshake.
@@ -871,7 +874,7 @@ identify the profile and show a display name, not prove the window or billing;
 string inequality with the native argument alone does not prove substitution.
 Cursor persists the chosen model and Max Mode in its config folder, so after
 the lane's MCP reconcile (its stale-belt
-cleanup stays in the lane) the run gets `<lane>-context-<uuid>` as
+cleanup stays in the lane) the run gets `<lane>-run-<uuid>` as
 `CURSOR_CONFIG_DIR`: copies of `cli-config.json`, `permissions.json` and
 `mcp.json`, and the lane's `chats` (where `--resume` looks) linked in; it is
 removed afterwards without following the link, while HOME, XDG, APPDATA
@@ -880,9 +883,12 @@ locked during cleanup can leave the private copy behind; a failed cleanup
 does not overturn the result. cursor-agent 2026.12.04 reads user MCP
 only from `HOME/.cursor/mcp.json`, so on an account row (HOME the profile,
 `CURSOR_CONFIG_DIR` the lane) that reading stays the profile's file without
-the engine's injection, a limit that predates this folder; nothing is merged
-between them. A run without a Claudexor-owned config
-folder refuses. A vendor "Cannot use this model" error names the sent id and
+the engine's injection. A context run without a Claudexor-owned config
+folder refuses. A thread's ordinary Agent turn on an account gets such a folder on
+any model, because its settings are the account's (the copies, injected MCP
+included) and its chats the lane's. If a copy fails, nothing is spawned and the
+turn ends there (`config_error`), with no retry and no other account.
+A vendor "Cannot use this model" error names the sent id and
 both likely causes (the account lacks that context, or the vendor's
 parameterized list did not load in time). Account catalogs publish
 `modelContexts` only to `includeModelContexts=true` (`view=accounts`): an
@@ -1343,26 +1349,57 @@ and Codex's native configuration and runtime warnings a plain nonterminal
 Reference.
 Adapters without a verified prompt transport retain their vendor-specific path.
 
-Git-backed candidate envelopes also preserve bounded raster previews before
-cleanup (PNG/JPEG/WebP/GIF, 16 MiB each / 32 MiB total) under the attempt's
-run-artifact tree. The winner's copies materialize at the run root so relative
-markdown screenshot links remain inspectable after the worktree is disposed;
-they remain INTERNAL run evidence until the patch is applied to the project,
-preserving INV-051's two artifact planes. These preview limits do not limit the
-complete content of a [directory file result](#directory-execution).
+Once an attempt's changes are captured, and before its checks can rewrite them, its
+files for the reader are copied into `attempts/<id>/produced/` (16 MiB each, 32 MiB
+together, changed and linked files first): every file the run saved through the
+Browser (a PDF, a screenshot, a finished download) and, in a Git workspace, raster
+images it changed or linked (PNG/JPEG/WebP/GIF). A copy replaces no file, and where
+the volume has hard links its name appears only once it is whole. The delivered
+attempt's copies are repeated at the run root and announced, so they outlive the
+workspace in the run's file list: `GET /v2/runs/:id/artifacts`, in the macOS app
+Artifacts in the Evidence tab (the Artifacts tab shows the project's `/produced`).
+A relative link in the unchanged answer names the same path there, but the app does
+not open it. The copies stay INTERNAL run evidence (INV-051's two artifact planes):
+an image reaches the project with the applied patch; a Browser file is in neither
+the patch nor a [directory file result](#directory-execution), whose complete
+content these limits do not bound. The artifact route returns a Browser file whole
+and as a download from any address that opens it, HTML and SVG as
+`application/octet-stream` because a page may have written it; the list's `mime`
+only follows the extension.
 
-Browser-produced media is written below one envelope-owned child,
-`.claudexor-artifacts/<envelope-id>/`, never into a shared Claudexor-owned
-project namespace. A persisted ownership marker outside the project binds the
-exact child used by Browser output, candidate-media collection, diff exclusion
-and cleanup. A pre-existing `.claudexor-artifacts` root and
-every sibling remain ordinary project/user state: they are captured when
-changed and are never recursively removed by run disposal. The envelope owner
-record also persists the original envelope id and whether the workspace is
-in-place, so crash/startup disposal reconstructs the same marker identity and
-removes the same child before deleting recovery evidence. An artifact marker
-without valid recovery identity refuses cleanup rather than orphaning the child
-by deleting its only proof.
+Browser output goes only into one envelope-owned child,
+`.claudexor-artifacts/<envelope-id>/`. A marker kept outside the project binds
+that child to Browser output, its collection, capture exclusion and cleanup. The
+Browser's own page snapshots and console logs go with the workspace: `events.jsonl`
+keeps the first 1,000 characters of each Browser reply (a page's address and title,
+the start of a snapshot the agent read), and `final/telemetry.yaml` whether its calls
+succeeded. A download is copied there once the browser reports it finished: a failed
+or unfinished one leaves no file, and a Browser killed during that copy can leave a
+shorter file that nothing marks.
+
+An attempt answers in that child for what it made, changed or removed itself, not for
+what a check did before it started. Of the other files there, a later attempt of the run
+repeats the copies the one before it has, after its own files and within the same limits.
+A run that continues in an earlier run's workspace does not: what the earlier run saved
+or left out by size stays with that run. A file that a cut-off attempt left without a
+copy, or that could not be read or copied, is tried again by the next attempt or run,
+after its own files even if the answer links it, unless it is known to have changed
+since. The marker tells those files apart; one that says nothing, as an earlier release
+wrote it, leaves every file to the earlier run. An attempt may fail to look at a file or
+its folder when it starts or ends. A copy saved earlier then stays the answer, and
+`produced_omitted` names the file or folder beside it as unreadable. What is there now is
+only held, since nobody can tell who wrote it: checks run after an end. After such a
+start, a file known to be new or never saved before is saved all the same. Any other is
+named and held by every later attempt or run, until one writes it itself.
+
+A pre-existing `.claudexor-artifacts` root, in any letter case the volume accepts,
+and every sibling remain ordinary project/user state: they are captured when changed
+and never removed by run disposal, and a file in another envelope's Browser folder is
+never copied as this run's output. Before the Browser can run, the envelope owner
+record also keeps the original envelope id and whether the workspace is in-place, so
+crash/startup disposal finds the same marker and removes the same child, uncopied
+files included, before deleting recovery evidence. An artifact marker without valid
+recovery identity refuses cleanup: deleting it would orphan the child.
 
 `auto`, `cached`, and `live` permit web tools where the harness supports them
 and record whether web was attempted and at what verification strength. Web
@@ -1402,6 +1439,20 @@ evidence with reason `readiness_preferred`, preventing a silent paid-route
 switch. Native/subscription runs scrub provider API-key, token, cloud-route, and
 endpoint-override env vars unless the selected route explicitly needs one,
 preventing accidental API billing or source substitution.
+
+A Codex lane with audio, under Auto and without an account row, may not use the
+API-key fallback for any of its sends. The adapter refuses the key for a send
+that carries the recording. The lane's sends without it, a long thread's summary
+and the Deep Scan reducer, spawn with strict `subscription`, because Codex elects
+a payer again on every `run`. A zero remaining paid budget also holds ordinary
+Auto sends on a native Codex lane to that login, without changing the diagnostic
+policy. Only a fresh verified login on the native route proves entitlement at
+reservation and dispatch. Without it the price is unknown, regardless of history. When
+the login is gone, the summary falls back to the mechanical collapse and Deep
+Scan reports stay unmerged. A built-in review is a separate request without
+the recording. When paid fallback is disabled, profile-less Codex Auto checks
+that policy again at credential selection, before reading a key. Explicit API
+routes and named profiles keep their selected transport.
 
 Set `CODEX_CA_CERTIFICATE` to an absolute path on the host that runs the
 daemon, in the environment that starts it. Native Codex inherits this extra CA
@@ -1845,8 +1896,10 @@ where the CLI's auth store is keyed by `HOME`/`USERPROFILE` (macOS),
 `XDG_CONFIG_HOME` (Linux), and `APPDATA` (Windows) — all pinned to the profile
 HOME for the login, the status probe, and every profiled run. Mutable
 config/session state relocates separately: `CURSOR_CONFIG_DIR` and
-`CURSOR_DATA_DIR` stay in the run's lane/envelope HOME so two rows never
-share chat/session state. No token is ever
+`CURSOR_DATA_DIR` name the run's lane/envelope HOME, or the profile HOME of a run
+without one. A thread's ordinary Agent turn is of the second kind, except that its
+config folder is made for the run and links its lane's chats. Lanes are per row, so
+two rows never share a chat. No token is ever
 copied between stores, no env ever receives a host-Keychain bridge, and
 `CURSOR_API_KEY` is scrubbed from profiled native
 runs — the named identity is exactly its file store or a typed refusal.
@@ -1879,9 +1932,9 @@ convergence and Plan, before or after progress; Plan ends that try typed without
 a retry or continuation, and only when its stream itself failed while the limit
 was still the last word: agent work after the limit means the vendor retry
 recovered, and context exhaustion, an empty plan, a work_report contract
-failure, a typed request refusal, the adapter's later typed non-429 API failure
-such as an HTTP 401, a thrown terminal or cancellation keep their own cause; a
-limit observed after that failure is again the last word). A provider block outranks the reserve
+failure, a typed request refusal, a final login refusal, a later typed non-429 API
+failure, a thrown terminal or cancellation keep their own cause; a limit observed
+after that failure is again the last word). A provider block outranks the reserve
 whatever the threshold. A multi-candidate terminal keeps the basis only when
 every candidate shares it, and a window, usage or threshold only where all
 agree; its reset stays the latest. Authentication and billing refusals keep their own
@@ -1898,7 +1951,13 @@ disabled/deleted/revoked/exhausted moves to a pool sibling with a typed
 the account (`route.account.pool_selected`). Ready means fresh except the bounded
 Cursor rule and Antigravity's ordinary unbound Auto Ask (#785), including new
 daemon requests that retain their own work. The pool probes each eligible row
-once and ranks with current local evidence afterward. Only a confirmed quiet
+once and ranks with current local evidence afterward. Raw-model selection on a
+harness whose login proofs can never be reused (Claude) ranks first and proves
+rows in that order instead (`account-readiness-order.ts`): the comparator reads
+no login, so the first selectable row admitted is the one a proof of the whole
+pool would choose. If none is, the remaining rows are proved too, so the
+terminal is unchanged. A check without a verdict doubles the next batch. Only a
+confirmed quiet
 timeout permits a dated row. Its last vendor-confirmed sign-in must be less
 than 90 seconds old at handoff on the same profile, owned store and executable.
 That one handoff supplies the requested Ask; continuity can use a cached or
@@ -1906,8 +1965,9 @@ mechanical summary but cannot generate a second turn on that basis. Existing
 pins, continuations, durable bindings, non-Ask paths and withheld $0 entitlement
 keep their rules. Logout, unconfirmed process stop, partial output, owner reserve,
 provider cooldown or usage refusal cannot authorize this handoff. An
-inconclusive probe is named as such, without a quota reset promise. Candidates
-rank by fresh model-applicable headroom
+inconclusive probe is named as such, without a quota reset promise. In the
+default order (the opt-in one is [below](#account-order-weekly-reset-first))
+candidates rank by fresh model-applicable headroom
 descending, unknown/stale quota after known-positive headroom but before
 exhausted (stale quota never authorizes routing), deterministic profile-id
 tie-break; a row under an observed live block (a reactive vendor-limit
@@ -1985,8 +2045,8 @@ key; opencode, copilot, raw-api: secret-ref keys only). Adapters stamp
 `credential_profile_id` beside `credential_route` on stream events so quota and
 retry evidence stays profile-attributable; the run's `auth_route` receipt carries
 `profile_id`, projected by the Control API as `authRoute.profileId` without
-re-derivation. Vendor sessions record the profile they were created under (the
-attempt's `session-capsule.json`), one holder row at a time. History lookup uses
+re-derivation. A vendor session has one current holder row, recorded in the
+attempt's `session-capsule.json`; a verified transfer can change it. History lookup uses
 the full `(harness_id, profile_id)` identity for source, target and capsule
 relocation, and a disabled holder stays readable for transfer independently of
 dispatch admission. The engine boundary re-verifies every cached session against
@@ -2099,7 +2159,8 @@ then adapter-enforced). Each harness
 may declare ONE typed `profile_policy`
 (`limit_action: auto|fail|ask|rotate`, priority-ordered `rotation_eligible`,
 `headroom_threshold`, default `1`: accounts remain eligible until 100% usage;
-explicitly configured lower thresholds remain effective). `auto` is the STORED
+explicitly configured lower thresholds remain effective; the opt-in
+[`order`](#account-order-weekly-reset-first)). `auto` is the STORED
 DEFAULT and resolves by the limit
 subject's credential kind at decision time (`effectiveLimitAction`, ONE
 resolver shared by the engine and every projection): `rotate` for a
@@ -2135,15 +2196,15 @@ typed marker set (thinking/tool/file/patch/compaction — deliberately not
 retryable deaths stay with the same-profile retry machinery, and an observed
 mutation (workspace diff or any `file_change` event) fences only the `fresh`
 carrier; native, moved and packet carriers continue the work after progress.
-After progress one typed refusal also moves the work: the adapter-proven
-account-wide denial of the account a hop just moved it to, before that try did
-any work of its own (see "In-run continuation").
-Adapters keep a failed result's prose out of answer material entirely: a
-non-success terminal result rides a `status` event, never a `message`, and an
-errored attempt with no typed final has no deliverable (`acceptedTryOutput`) —
-the in-loop rotation evidence reads this same policy owner, so refusal prose
-that legitimately flows as mid-stream `message` events (the claude
-org-disabled incident shape) can never suppress failover on any adapter.
+In a thread, the session a `fresh` hop opens is first told the whole thread
+(INV-137, see `POST /v2/threads/:id/turns`).
+After progress, the account-wide denial of the account a hop just moved the work
+to, before any work there, moves it on as well (see "In-run continuation").
+Adapters keep a failed result's prose out of answer material: a non-success
+terminal result rides a `status` event, never a `message`, and an errored attempt
+with no typed final has no deliverable (`acceptedTryOutput`). Rotation evidence
+reads that same owner, so refusal prose in mid-stream `message` events (Claude's
+disabled-organization shape) never suppresses failover.
 Credentials never change inside a running spawn; a
 rotation INTO a spent or still-cooling profile is refused by the same
 headroom-plus-cooldown check. A reactive decision reads the quota registry's
@@ -2186,15 +2247,14 @@ organization usage refusals; ordinary window dates remain diagnostic. Explicit
 API-key, project or organization spending limits are billing failures with no
 further hold.
 Cursor's vendor `ActionRequiredError: You have an unpaid invoice` refusal also
-uses this block, labelled as a profile recheck after a prior invoice refusal. A
-late invoice holds after a login change only on the same unchanged registration.
-The refused operation ends without retry, rotation or model fallback; the recheck
-names no payment or reopening date. Other typed billing failures keep their own
-billing remedy, not an invoice claim or a Cursor hold, and also end the operation
-without retry, account rotation or model fallback: a typed `billing_error` status
-(in practice Claude's credit or payment refusal) moves no work to another paid
-account. No further ban is placed on the account. Mixed terminal diagnostics
-keep each failed attempt's guidance without advising a blanket replay.
+uses this block, labelled as a profile recheck after a prior invoice refusal and
+naming no payment or reopening date. A late invoice holds after a login change only
+on the same unchanged registration. Other typed billing failures (a `billing_error`
+status, in practice Claude's credit or payment refusal) keep their own billing
+remedy, not an invoice claim or a Cursor hold, and place no further ban on the
+account. Both end the operation without retry, account rotation or model fallback:
+no work moves to another paid account. Mixed terminal diagnostics keep each failed
+attempt's guidance without advising a blanket replay.
 No transport retry replays the refused account,
 a reviewer seat's included, even when the refusal's words also read as a broken
 stream. A vendor-dated window with no such refusal
@@ -2275,7 +2335,8 @@ finishes even when a caller exits early. Candidate, read-only, planner, reducer,
 reviewer and continuity-summary dispatches use that same boundary; raw model
 catalog and inference calls bind the same authority before provider work.
 An unresolved typed terminal auth or capability refusal enters the daemon's
-bounded, in-memory `CredentialUnusableLedger`. Its scope follows what the vendor's
+bounded, in-memory `CredentialUnusableLedger` until it expires or a managed
+credential change clears it. Its scope follows what the vendor's
 typed category proves, with one owner (`credentialStreamRefusal`) for the observer
 and the differential probe: an auth rejection, or a denial of subscription access on
 the observed subscription route that the adapter proved (`entitlement_denied`: the
@@ -2289,46 +2350,41 @@ like the hold's expiry, makes the row eligible for a retry, not known repaired, 
 no quota read lifts it (only `auth_revoked` yields to newer authenticated quota). Any
 other capability refusal covers only the model the run requested, including prose the
 parser's fallback files under the same category, which keeps its diagnostics and retry
-class. A refusal from a run that named no model enters no ledger,
-because a missing selector proves nothing about the credential: the run keeps its
-own failure diagnostics, and the pre-progress ordering mark applies only under its
-own conditions. A try keeps its broadest proven scope. A pin records evidence without
-rotating. A transport failure or cancellation alone is not an auth verdict;
-served usage can recover an intermediate refusal. The existing differential
-probe still reads typed stream and local/poller evidence when rotation needs it,
-retains the `route.profile.credential_unusable` event and terminal provenance, and
-leaves stream recording to the bound observer. It adds no probe to every completion
-and spawns no miniature generation.
+class. The ledger records a credential-wide refusal even if the run named no model.
+It skips a model-scoped refusal without a model name. The run keeps its own diagnostics, and the
+pre-progress ordering mark its own conditions. One refusal speaks for a try
+everywhere: the login's final one, else the broadest scope, the latest among equals.
+A pin records evidence without rotating. A transport failure, a cancellation or a
+login refusal its try outlived is no auth verdict; served usage can recover an
+intermediate refusal. The differential probe reads typed stream and local/poller
+evidence only when rotation needs it, retains the `route.profile.credential_unusable`
+event and terminal provenance, leaves stream recording to the bound observer and
+spawns no generation.
 
-Only independent stream and local-probe failures enter this ledger. Poller
-rejections remain in the quota owner and are derived for current diagnostics,
-including rotation's sibling rows. A second stored copy must not outlive
-recovery at the canonical poller. Derived diagnostics use the same current
+Only independent stream and local-probe failures enter this ledger. Poller rejections
+stay in the quota owner, so that no second copy outlives recovery there; current
+diagnostics, including rotation's sibling rows, derive them from the same current
 route and successful-contact evidence as account admission.
 
-`CredentialGeneration`, extracted from the existing pre-progress ledger, is the
-shared managed-lifecycle authority. Dispatch captures subject, effective route,
-requested model, generation and ordering, and both recording and success
-clearing respect that binding: old-generation results cannot affect a newer
-login, and a success from an older dispatch cannot erase a newer dispatch's
-refusal. A negative observation made after the last successful contact stays
-meaningful even from a session that started earlier. The ledger keeps negative
+`CredentialGeneration` is the shared managed-lifecycle authority. Dispatch captures
+subject, effective route, requested model, generation and ordering, and both
+recording and success clearing respect that binding: old-generation results cannot
+affect a newer login, and a success from an older dispatch cannot erase a newer
+dispatch's refusal. A negative observation made after the last successful contact
+stays meaningful even from a session that started earlier. The ledger keeps negative
 observation boundaries within its memory and expiry bounds, including after a
 success hides the current refusal, so a later-arriving concurrent refusal cannot
 restore only part of that evidence. Readiness suppresses the merged refusal only
-when one real successful contact covers both its dispatch order and observation
-time; contacts covering different boundaries stay separate until one actual
-contact covers both, because combining their maxima would fabricate a recovery
-that never happened. The bounded
-collection counts retained contacts, not only account keys. Only an observed
+when one successful contact covers both its dispatch order and observation time:
+the combined maxima of several would fabricate a recovery that never happened. The
+bounded collection counts retained contacts, not only account keys. Only an observed
 model heals a model-scoped refusal by default; the request does not prove which
 model was served. A completed Claude model operation with usage and an explicit
 adapter match under its still-current catalog can also heal a refusal for the
 requested selector. The same dispatch and observation time cover both identities.
 Credential mutation windows still make observations ineligible while the
-vendor may be changing the store. External native changes not observed by that
-lifecycle remain a limitation until a covering vendor observation or expiry; this
-is not a token-change detector.
+vendor may be changing the store. External native changes that lifecycle did not
+observe remain a limitation until a covering vendor observation or expiry.
 
 The pure `composeCredentialProfileEvidence` owner combines local readiness,
 applicable hard refusals and authenticated quota evidence for admission, catalog,
@@ -2338,14 +2394,13 @@ account row; `next_up` considers the configured model. A row's live model-scoped
 refusals reach Accounts only as dated evidence through the opt-in routing-evidence
 read (`credentialUnusable[]`), selected by `modelScopedCredentialUnusable` with the
 same rule a run of that model applies. Only expensive probes are
-cached, so a new refusal, recovery or expiry is composed on the next read without
+cached: the next read composes a new refusal, recovery or expiry without
 re-probing every account. Local verification failure stays local. A covering
 successful full-reader vendor observation may supersede an older auth refusal
 without losing that recovery when its numeric quota ages. Its original
 contact time remains visible; it cannot heal unrelated model restrictions or a
 locally failed probe. Bound served-model proof also respects dispatch ordering.
-Passive window notifications alone are numeric evidence, not an independent
-authentication recovery receipt.
+Passive window notifications alone are numeric evidence, not proof of recovery.
 
 Hard credential evidence, soft pool ordering, quota windows and poll pacing stay
 separate. The bound native observer is the single quota intake owner; projected
@@ -2362,8 +2417,7 @@ operations keep a separate dispatch-generation check for their single
 terminal cooldown observation.
 A profile-level refusal does not suppress quota discovery:
 the Claude poller retains its existing present-token rejection memo, so external
-replacement remains discoverable. The hard ledger is non-durable, expires within
-its existing bounded TTLs, and clears through managed credential changes.
+replacement remains discoverable.
 
 Preflight headroom refusal applies to PINS only under the unified model
 (rotation never moves a pin); reactive `vendor_limit_rejected`/structural
@@ -2381,8 +2435,132 @@ resolves to `fail`). The default subject never rotates into an `api_key`
 profile (the cross-kind BLOCK generalized). Explicit `fail`/`ask` leave
 default-user behavior untouched. The per-harness `limit_action` is
 wire-patchable as `profileLimitAction` on `GET/POST /v2/settings` (the app's
-tri-state auto-switch control: Off=`fail` / Auto / On=`rotate`); rotation
-order and headroom keep their stored values.
+tri-state auto-switch control: Off=`fail` / Auto / On=`rotate`), and `order` as
+`profileOrder`; the rotation list and headroom keep their stored values.
+
+#### Account order: weekly reset first
+
+`profile_policy.order: weekly_reset_first` (INV-135, owner decision 2026-12-25)
+is an opt-in per harness: where the engine itself picks an account, the one
+whose seven-day quota window resets soonest goes first, so quota is used before
+it expires. Without the key each path keeps its own order: headroom in the pool,
+the configured list in a rotation.
+
+It only reorders accounts the path already found eligible. An explicit pin and a
+usable thread-bound or preferred account stay on their account. Readiness, live
+blocks, `headroom_threshold`, credential kinds, paid keys, the verified $0
+preference, the choice of a spent account for native credits and every budget
+gate are the same in both orders. With goal `auto` it can also change which
+harness is chosen, because the router compares the quota slack of the account
+already picked in each one.
+
+| Path | Order under `weekly_reset_first` |
+|---|---|
+| Pool: runs, reviewers, model operations, `next_up` | rows without a mark by date, then undated ones, ties in the default order; marked rows, oldest mark first; exhausted rows |
+| Rotation after a typed limit or a structural pre-progress failure | accounts without a mark, then the date, then the configured list; the default order reads no marks |
+
+`rotation_eligible` says which accounts take part in both paths; the pool never
+reads the order inside that list, and here a rotation uses it only to break ties.
+
+A run that named no model goes on after progress with the model its try attested,
+and the continued try names that id when the chosen account's catalog lists it.
+The rotation after progress therefore dates the weeks and reads the marks for
+that model (`continuesOn`). The run's original model selection still determines
+eligibility. Under the weekly order, an otherwise eligible target with a known
+quota block or reserve breach for the attested model gets no date and follows
+even the marked targets. If all targets are in that group, list order decides.
+There is no extra usage or catalog read: if the chosen account turns out not to
+list the id, its try names no model although the accounts were compared for it.
+Before progress, a rotation compares each account by its own default model.
+
+One owner (`weekly-reset-order.ts`) derives the date from the account's latest
+full usage poll: the soonest reset still ahead, compared as an instant, among
+measured windows whose declared `window_seconds` is exactly 604800 (no name or
+plan is consulted) and that apply to the request's kind and to the model id it
+sends. A week counts only when its reset lies less than seven days after the
+poll's `observed_at`; when the vendor names whole seconds, that time drops its
+fraction too. Codex answers "a week from now" on every poll of an unused account
+(#343), and every poll stamps `observed_at` before it asks, so that answer is a
+full week away; Antigravity sends no reset for such a week. What a run reports on
+the way (stream events, Codex rollouts, the Claude statusline) gives no date: it
+is stamped on arrival, seconds after the vendor named the reset, and would make
+an unused week look started.
+
+A poll past the five-minute freshness limit still gives this date and nothing
+else, since the end of a started week does not move. It proves no headroom. An
+account has no date, and waits behind the dated ones,
+
+- when the poll's freshness is `unknown`, which in the admission read marks every
+  reading from before a reset the engine recorded for the account
+  (`quota.resources.invalidated`): a reset made through the engine, also one
+  whose outcome was not confirmed, or a Codex login on a row that held a credit
+  balance;
+- when the registry says the poll dates no week for this request (`datesNoWeek`,
+  a field of the in-process admission read that reaches neither storage nor the
+  wire). There are two cases, and neither changes Enabled, admission, blocks,
+  credit consent or the balance. When a login window of the engine opens or
+  closes, on any harness and also for a cancelled login, the polls stored so far
+  date no week for any request, since they may show the previous user's. That
+  covers the account the login names, every account of the harness when it names
+  none, and on Windows every Antigravity account, since those share one store. A
+  Codex poll that denied ordinary usage dates no week for a text request once that
+  denial is too old to block, and also when the poll was recorded too late to block
+  at all; an image request keeps the date, because its windows are its own;
+- while the poll, or a later reading from a run, shows an applicable window at or
+  over `headroom_threshold` whose reset is still ahead or unknown: usage only
+  grows inside a window, and once that reading is stale the pool no longer holds
+  the account back for it;
+- while the registry holds an applicable typed refusal with no reopening time
+  (`rate_limit.reopening: unknown`, #558) that was met no earlier than the poll.
+  The refusal's own block shows nothing about the usage. Every producer of such a
+  refusal names neither a reset nor a delay, so the block ends five minutes after
+  it was recorded, which is how the engine knows when that was. The record stays
+  as evidence after that, since no read retires it. It goes when its snapshot is
+  a day old and holds no window whose end is still ahead, sooner only when an
+  Antigravity row's binding is replaced, and the poll from before the refusal
+  then dates the week again.
+
+A later poll lifts each of these. A limit that names no reset without that type,
+as Claude's do, leaves an ordinary cooldown: the account is paused, and when the
+pause ends its last poll dates the week as before. A reset or sign-in made outside
+the engine is seen from the account's next poll. So is one made with
+`claudexor profiles login claude`, which runs Claude's own login in the terminal
+without telling the daemon (BACKLOG W-f).
+
+The weekly order never makes the registry write a full poll again. After a
+restart, admission ages the last journaled reading as before. For ordering alone,
+`quota.poll.undated` records a poll time and which requests must ignore its date
+(`any_request`, `ordinary_usage`, or null to restore it). The registry marks polls
+it holds at either end of a login and Codex denials recorded too late to block.
+When figures repeat, it saves a mark only for a withheld or restored date or to
+record the first poll after a refusal with no reopening time. Only the weekly
+comparison uses that time after restart. Without a saved repeat, a week just
+started in the original poll's second or a reserve breach reported between polls
+can leave the account undated until the next poll. A failed mark-only write is
+logged and retried at the next login, mark or successful projection marker;
+stopping sooner can lose it. Marks fold to one per account, leave with its
+readings and are skipped by engines that do not know them.
+
+`next_up` shows the pick of an ordinary run of the default model, and the text of
+`claudexor profiles` and `claudexor accounts` names the order beside it.
+`GET /v2/account-pools` and every `GET /v2/credential-profiles` return that order as
+`accountPools[].order`, from the same calculation, only to a request with
+`X-Claudexor-Account-Order: 1`; without the field the order is unknown. A model
+operation can still take another account, because its catalog and capability
+marks also decide. `route.account.pool_selected` adds `weekly_resets_at`, the
+picked account's date or null, only under this order and only for an ordinary
+pick: a spent account taken for approved native credits was not ranked by a date
+and its event carries no such field.
+
+The CLI key is `harness.<id>.profile_order`; `GET/POST /v2/settings` carries
+`profileOrder` (`default` | `weekly_reset_first`) per harness. `profileOrders`
+lists the accepted values for each harness with a usage poll (`agy`, `claude`,
+`codex`), which is what the app offers in the harness's Settings row; a write to
+another harness is refused, since nothing there could date a week, and a key
+written into its config by hand changes nothing. An engine without the setting
+omits both fields. Writing `default` deletes the stored key. Do that before
+installing such an engine: its strict config parser refuses a file that still has
+the key.
 
 ### Exact working content
 
@@ -2448,12 +2626,23 @@ its file is named `.env`, `credentials.json`, `*.pem` or `secrets/…`.
   the candidate tree. A result recorded without a Git result (by an earlier
   release, or a non-Git capture) keeps the legacy reading: its exact patch is
   the whole result, and review, synthesis, gates and apply read that one patch.
-  Rasters are copied into `produced/` by size and symlink rules only;
-  an image the run wrote or linked but that was not saved (over the 16 MiB
-  per-image cap or the 32 MiB combined budget, unreadable, not a regular file,
-  a symlink or outside the workspace) is recorded as `produced_omitted`
-  (`path`, `bytes`, `reason`) in `attempt.yaml` and the final work-product
-  meta, and named on one `summary.md` line ("Images not saved").
+  Produced files are copied into `produced/` by size, place, name and symlink rules
+  only; one that was not saved (over the 16 MiB file or 32 MiB combined limit,
+  unreadable or changing while read, not copied, not a regular file, a symlink,
+  outside the workspace, another run's Browser file, or a name with a backslash,
+  which no run address reaches) is recorded as `produced_omitted` (`path`, `bytes`,
+  `reason`) in `attempt.yaml` and the final work-product meta. One `summary.md` line
+  ("Files not saved") names the delivered attempt's first five and the record that has
+  the rest; a run that delivers no attempt has a line for each, a failed continuation
+  included. An unreadable or uncopied file, or one with such a name, outlives cleanup
+  at its `kept_at`: in the live project, where the run's own folder then stays until
+  the user removes it and a Revert leaves it alone, or in the isolated workspace, held
+  for inspection until the run's `discard` decision. A hold that may not outlast a
+  crash gives `left_at` instead, and `hold_failure` says what it lacks. A check or a
+  later attempt can still change such a file: a record written after that gives
+  `left_at`, and its `hold_failure` says that the file changed. A file that is gone, or
+  a linked path that cannot be looked at, has no address. A copy that cannot be
+  repeated, in the next attempt or at the run root, names the attempt's own copy.
 - **Apply binds to the exact result.** One resolver serves deferred Apply,
   apply/check, `accept_clean_patch`, the `accept_risk` binding, thread
   contribution checks and RunFacts eligibility, and each binds the identity of
@@ -2570,8 +2759,8 @@ its file is named `.env`, `credentials.json`, `*.pem` or `secrets/…`.
   not, so setup is incomplete until crash recovery restores that address (an
   unreadable address holds the run for GC and is reported), or custody not
   written, so the copy is held by this process only. A per-try or post-review stability
-  capture that a later capture supersedes keeps nothing (`discarded`). Directory
-  runs copy no produced media separately, so their receipt does not claim any.
+  capture that a later capture supersedes keeps nothing (`discarded`). A directory
+  run's Browser files are still copied; its receipt names only the kept tree.
 - **Nested repositories.** A patch cannot carry another repository, so an
   untracked folder holding its own Git repository that the worktree's
   `.gitmodules` does not declare is left out of the candidate capture and of
@@ -2929,9 +3118,11 @@ its answer and the ordinary harness/contract axes.
 Runs a bounded read-only swarm (`intent: audit`, default width 4, capped by
 `runtime.max_deep_scan_width`, default 8; see [Main Execution Paths](#6-main-execution-paths)).
 The CLI `claudexor ask --deep-scan` maps here. Each explorer writes a per-attempt
-event stream and a findings markdown artifact (`findings/<attempt>.md`). Sweep
-final artifacts include `final/report.md`, `final/explore-findings.yaml`, and
-`final/omissions.md`. Partial explorer failures are recorded as omissions when
+event stream and a findings markdown artifact (`findings/<attempt>.md`). In a
+thread, one explorer per harness may resume the lane's session and gets the turns
+it missed, every other one gets the whole conversation, and none records its own
+session. Sweep final artifacts include `final/report.md`,
+`final/explore-findings.yaml`, and `final/omissions.md`. Partial explorer failures are recorded as omissions when
 at least one explorer succeeds; if all explorers fail, the run emits
 `run.failed` with `final/failure.yaml`.
 
@@ -3405,14 +3596,26 @@ replay the unchanged target and options after Git becomes available.
 
 Read-only turns provision a scoped harness HOME (and no new worktree) so native state —
 plan files, session rollouts, transcripts — never lands in the operator's real
-home. Claude and Codex transcripts are the exception by construction: their
-adapters point `CLAUDE_CONFIG_DIR` / `CODEX_HOME` at the resolved account's
-registry store (or the default native store), so those sessions live in the
-profile store and survive the home — which is what lets a later try of the
-same attempt resume them even from an isolated envelope. A one-shot ask/plan
+home. Codex and Claude config-directory logins keep transcripts in the
+resolved account's registry store (or the default native store), so those
+sessions survive the scoped home. Claude API keys and OAuth tokens instead
+use the supplied `CLAUDE_CONFIG_DIR`: its lifetime matters. Cursor keeps a chat in
+its config folder. On an account login every turn of a thread goes on in the lane's:
+an ordinary Agent turn keeps its account's HOME and settings and has only the lane's
+`chats` linked into the config folder of its run. On an API key such a turn uses the
+host's own Cursor folder, so there a turn after one of the other kind starts a new
+chat from the packet. A delegated thread keeps every turn in its lane. A one-shot ask/plan
 gets a DISPOSABLE throwaway home deleted after the run. A read-only turn of a THREAD instead gets a DURABLE per-lane home under
 `projects/<project-sha256>/lanes/<threadId>/<harness>-<profileOrDefault>/home`
-(a lane = thread + harness + credential profile), a sibling of `workspaces/`
+(a lane = thread + harness + credential profile). Without a profile, Claude's
+API key and setup token use separate subdirectories, `claude.unnamed.key/home`
+and `claude.unnamed.token/home`, so retiring `claude-default` cannot delete
+those new sessions. Auto launches use the source selected at admission, including
+on model fallback. If the source becomes unavailable, the adapter refuses before
+launch rather than use another credential with that session. Preflight may leave
+an empty default directory. These directory names do not create account IDs.
+Older mixed directories stay in place; back up
+those lanes before removing a migrated login. `lanes/` is a sibling of `workspaces/`
 and outside every worktree (INV-063). The lane home persists across turns so
 the harness's recorded native session is reachable for Codex app-server
 `thread/resume` / `claude --resume` on the next lane turn (INV-034); it is
@@ -3422,11 +3625,15 @@ and only unlinks one in its place. The in-place candidate of a delegated thread'
 Agent included) runs in the same lane home, re-keyed to the account the
 attempt actually resolved, so Ask, Plan, and Agent turns of one lane share it;
 an in-run account hop moves the spec and the recorded home and account
-together, on success and failure paths alike. Best-of and other disposable
-candidates keep their per-attempt envelope homes. Which vendor state actually
-lives in that home is per route: Claude and Codex keep transcripts in the
-account store as above, while state a route writes under the generic `HOME`
-persists across the lane's turns.
+together, on success and failure paths alike. Ordinary in-place Agent turns keep
+the operator's HOME and take from the lane only what lets Ask and Plan resume their
+session (`laneConfigEnv`): its `CLAUDE_CONFIG_DIR` for a Claude key or token, with or
+without a profile, and its chats for a Cursor account. An in-run account hop replaces
+that too. Missing Claude transcripts on those routes cause thread hydration instead
+of a dead `--resume`. Best-of and other disposable candidates keep their
+per-attempt envelope homes. Read-only Deep Scan scouts also use temporary homes
+and do not take a scoped key or token session from the lane. A missing profile
+ID by itself identifies neither the store nor the credential.
 
 Convergence modes also default to isolated envelopes. The CLI-only `--in-place`
 is reserved for explicit stateful external adapters, such as Terminal-Bench
@@ -3438,10 +3645,11 @@ execution tree (the live project for an `in_place` thread, or the thread's
 persistent worktree for an `isolated` thread — the orchestrator's internal
 run-input carries this as `executionRoot`). A read-only turn uses an existing
 isolated worktree directly, or the stable project until the first mutating turn
-materializes that worktree. Thus the
-routed harness resumes its own native CLI session and the next turn sees the
-work — no continuation packet for these (the native session already holds the
-delta). A best-of-N race still runs candidates in
+materializes that worktree. Thus the next turn sees the work, and the routed
+harness resumes its own native CLI session, which already holds the delta, with
+no continuation packet. A session bound to another folder cannot follow, as when
+an Antigravity or Cursor thread leaves the project for its worktree: that turn
+starts a new one from the packet. A best-of-N race still runs candidates in
 throwaway envelopes from the tree's current state and may auto-adopt a verified
 winner through the shared preimage-bound protected apply path
 ([Live-tree mutation paths](#live-tree-mutation-paths), item 3); stale or
@@ -3490,12 +3698,13 @@ and no loser's cause leads.
 One envelope is carried forward across repair attempts. `--attempts` stops at
 the explicit cap. `--until-clean` has no fixed iteration cap and stops on
 convergence, cancellation, budget/quota exhaustion, or no-progress stall after
-eligible harness rotation.
-Explicit review-off capped repair keeps deterministic gates, policy findings,
-and work-report completion as its convergence conditions; it does not wait for
-a model review that was never requested. A loop that ends `not_converged` on an
-errored last attempt leads with that attempt's own cause line and vendor
-evidence, as an errored race winner does; phase and category are unchanged.
+eligible harness rotation; a finally refused login can end either (see the
+transient-failure taxonomy).
+Explicit review-off capped repair converges on deterministic gates, policy
+findings and work-report completion, with no model review. A loop that ends
+`not_converged` on an errored last attempt leads with that attempt's own cause
+line and vendor evidence, as an errored race winner does; phase and category are
+unchanged.
 
 ### Plan
 
@@ -3827,8 +4036,11 @@ profile, endpoint, cloud route or model override can stand in for that sign-in.
 The daemon's Claude quota refresher is a separate reader and still reads each
 config dir's OAuth token transiently (see Design constraints). Right before the
 launch `claude auth status` runs again with the same launcher, working directory
-and environment as inference. An observed program change invalidates that
-proof through the dispatch write. A logout or
+and environment as inference. `harness-claude/src/model-launch.ts` owns passive
+executable identity and raw inference capture. The adapter compares that identity
+across discovery, login and the dispatch write; a change invalidates the proof.
+Use an absolute path for overrides: a relative path may resolve differently in
+the daemon and the launch directory. A logout or
 a login other than claude.ai stops it as `auth_required`, an unreadable or only
 cached verdict as retryable `credential_probe_failed`, and an `apiProvider`
 other than `firstParty` as `credential_source_unconfirmed`, all before dispatch.
@@ -3848,12 +4060,36 @@ on-disk copy of caller content outside the model request resource; a crashed
 daemon's leftovers are removed at the next start once their owning process is
 gone (`reclaimClaudeModelScratch`). History is stateless (no `--resume`): one
 user frame holds each canonical record as one JSON line (U+0085, U+2028 and
-U+2029 escaped) and each image as a base64 `image` block right after its own
+U+2029 escaped) and each image or PDF as a base64 `image` or `document` block right after its own
 part, and with unchanged rules and functions the prompt prefix stays identical
-as history grows. The CLI, not Claudexor, places the prompt-cache breakpoints.
-On stock CLI 2.1.353 against a loopback provider the two system-prompt
-breakpoints matched across launches and the history breakpoint moved beyond the
-common prefix. No real cache hit or subscription usage has been measured, and
+as history grows. On stock CLI 2.1.355, 2.1.357 and 2.1.358 against a loopback
+provider the CLI places three of the provider's four prompt-cache breakpoints:
+two on its system blocks and one at the end of the request, behind an
+environment section it appends after the user frame. None falls on the history,
+so growth alone never makes it reusable. `options.cachePrefixMessages` puts the
+fourth on the last block of the last record the caller will repeat, and the CLI
+forwards it unchanged. Leading system and developer records are joined into the
+one system prompt, so no breakpoint falls between them. There is no room for a second one, and each frame would
+be a turn of its own, so the prefix cannot be split into several. The provider
+refuses a one-hour entry after a five-minute one, while the CLI picks its own
+lifetime by login and drops to five minutes inside a launch when usage credits
+start. A step with a cache option therefore states one lifetime for all of them
+(`CLAUDE_CODE_PROMPT_CACHE_TTL`, read since Claude Code 2.1.242), and
+`modelStepCache` in `harness-claude/src/prompt-cache.ts` is its one owner.
+Native controls the daemon inherited stay in force: `FORCE_PROMPT_CACHING_5M`
+outranks the caller's lifetime, as in the CLI, and a caller that names none
+follows an inherited one. `DISABLE_PROMPT_CACHING` also removes the caller's
+breakpoint, and so does `DISABLE_PROMPT_CACHING_<FAMILY>` when the requested
+name, the model it resolves to or another alias of that model names the family,
+or when the selected catalog does not resolve the alias. Only Claude Code
+2.1.355 or later, the first release seen forwarding a breakpoint, is sent one;
+for an older or unidentified CLI the option counts as absent, and the catalog's
+`supportedOptions` lists only what the installed version is proven to honor. A
+later CLI that places a fourth breakpoint of its own would exceed the provider's
+limit, so the loopback case (`model-cache-loopback.test.ts`) is the one to repeat
+on a new release. The caller-side contract is in
+[INTEGRATIONS](INTEGRATIONS.md#claude-code-model-source). No real cache hit or
+subscription usage has been measured, and
 `cacheKey` is accepted and not applied. The CLI can also declare a reserved
 `DeferredToolPlaceholder` beside `StructuredOutput` without listing it in
 `init`; it counts as a tool violation only if it runs.
@@ -3867,11 +4103,47 @@ internal catalog binding even if all public rows stay the same. The catalog carr
 `provenance: "claude_cli_initialize"` and the capture's start
 as `observedAt`. Only `live` picker rows count; hint-only rows answer a
 retryable `catalog_unavailable` and a logout `auth_required`. Entries state no
-context window, output limit or input modality and list the installed CLI's
-`--effort` ladder, unverified for the account. A row shows that the picker lists
+input modality and list the installed CLI's `--effort` ladder, unverified for
+the account. Neither the picker nor `init` states a context window or output
+limit. The CLI's own context-usage control request is not read: before a
+generation it answered the same default window for `opus`, `opus[1m]` and an
+invented model name (2.1.358, loopback provider), and sent token-count requests
+to do so. The answering model's `modelUsage` row states both, and the adapter
+returns them as `modelLimits` when it is the model's only row and carries a list
+price: a model the CLI does not know gets default numbers. `x` and `x[1m]` are
+one model with two windows, so a row naming another selector than the request
+selected is not used; a bare one is, since 2.1.358 names the selector only where
+the windows differ. `firstInputTokens` in it is the provider's input count, cache
+reads and writes included, for the launch's first main-chain response, while
+`usage` totals every internal correction. The adapter states it
+only when no other turn, retry, resume or compaction is visible, all frames of
+each response agree and the visible responses add up exactly to the launch's
+total. It belongs to that one result and is not retained. The daemon removes
+`modelLimits`
+before it publishes the immutable result bytes unless the operation was created
+with `includeModelLimits=true`, a choice bound to its idempotency identity.
+`harness-claude/src/model-limits.ts` keeps the last ones in memory per login,
+exact model (context selector included), credential generation and launcher. A
+catalog read opens a login's next epoch, so a step that ends after its sign-in or
+program changed returns its own limits and replaces none. The
+next read repeats them with `limitsObservation`, which either catalog view shows
+only for the same query flag; without it those numbers are null, whatever
+`includeAdmission` says. They take no part in the
+catalog signature, so learning a window ends no operation selected before it. A
+row shows that the picker lists
 the model for this login, not entitlement or a successful generation, so
 `inventoryAbsence` is advisory: an explicit model the picker omits is still sent
-unchanged, after accounts that list it. Through dispatch, quota checks include
+unchanged, after accounts that list it. A selector the first ready login lists
+costs three login checks: one to admit it, one inside its single catalog read
+and one just before the launch. For a selector it does not list,
+such as `opus` where the picker names `opus[1m]`, each step admits and reads
+the further logins until one lists exactly that name and serves it. If none
+does, the request goes unchanged to the preferred or first ranked one as
+`unlisted_fallback`. Within that selection a login whose check does not admit it
+(signed out, another sign-in method, no verdict) is asked once per credential
+generation, and later picks read that exact status. No admitting answer is kept,
+and a new selection or a check for another account after a failure asks again.
+Through dispatch, quota checks include
 the model the selected picker resolved, so `default` can meet an Opus window.
 The native rate-limit reader reports measurements and refusals to the same
 credential binding even if no terminal follows. Windows are dated as their lines
@@ -3899,7 +4171,16 @@ object arguments and required properties, derives deterministic call ids and
 refuses `strict: true` on an offered function as `unsupported_parameter`. It
 completes on `tool_use`, `end_turn` or `stop_sequence` and is withheld without
 one of them. A compaction boundary makes the answer incomplete; a subsequent
-typed failure takes precedence over `context_overflow`. `usage` is the
+typed failure takes precedence over `context_overflow`. That code also types a
+conversation refused by size: `terminal_reason: "prompt_too_long"` (the
+provider's HTTP 400), or `"blocking_limit"` (the CLI's own check) together with
+`api_error: "prompt_too_long"`, since the terminal name alone proves no size.
+The CLI's own check comes before the next request, whatever the launch sent
+earlier: an attempt that broke mid-stream is resent without an `api_retry`
+frame, and an announced compaction may have sent a summary request.
+`blocking_limit` is therefore `not_started` only if the one result itself states
+zero for every input and output count and an empty `modelUsage`, and the stream
+shows no response, retry, compaction, unreadable line or cut. `usage` is the
 CLI's top-level count, with input, cache-read and cache-write tokens summed
 into `input_tokens`. It can span several requests and omit auxiliary work
 listed only in `modelUsage`. Cost provenance states the responses,
@@ -4228,9 +4509,10 @@ the canonical data URL of the recording, in message content or a
 `function_call_output`. No path lookup, remote audio fetch, transcoding or tool
 execution is involved. The supported formats and limits are in the caller
 instructions; they bound decoding in this adapter rather than the size of a
-provider request or the cost of parsing the model-purpose resource. The Claude
-Code source declares the user and tool image class its renderer enforces;
-Agent's version-gated PDF attachment support does not extend to this source.
+provider request or the cost of parsing the model-purpose resource. Claude
+`model-prompt.ts` emits native image and PDF blocks immediately after each
+numbered part in the caller's ordered records. Its PDF version floor comes from
+the Agent declaration and is checked on the launcher bound to the model step.
 
 `ModelCallRequest.inputRequirements` is the caller's explicit demand for
 positive proof before generation, negotiated by the same descriptor. One core
@@ -4522,8 +4804,11 @@ null) with p50/p99/max delay (`monitorEventLoopDelay`, 10 ms sampling, idle
 p50 near 10 ms), `eventLoopUtilization` busy share and GC pauses (count, total,
 longest). A late timer extends the ten-second `windowMs`. A blocked timer leaves
 it stale. Maximum delay or late close ≥1 s records `loop_stall` with current
-RSS and heap used in bytes. `worstSyncInWindow` filters the lifetime top 32 by
-end time. Timing alone cannot identify the cause.
+RSS and heap used in bytes. `worstSyncInWindow` names the three longest labeled
+sections of that same window (the lifetime top 32 of `worstSync` stops taking
+one-second sections after the first bad hour) and `work` the time of its eight
+largest classes of work. The two overlap and neither is complete, so the rest of the
+busy share is not a measured remainder. Timing alone cannot identify a cause.
 
 The root owner writes JSON stages and `[time] message` lines to `claudexord.log`
 (16 KiB per record, 256 KiB per generation). Opens check parent privacy, owner,
@@ -4572,7 +4857,8 @@ lands and its persistence and live-reader callbacks run. `store.commit` measures
 measures catalog parsing, `process.launch` measures child launch and identity
 capture (plus parsing the output of a Codex login probe), and `retention.inventory`,
 `retention.candidate`, and `prune.terminal` measure main-thread retention
-reconciliation, candidate checks, and command pruning. Each section subtracts
+reconciliation (with the lane and empty-directory sweeps, anchor objects and the
+recheck before a native session file goes), candidate checks, and command pruning. Each section subtracts
 the time spent in nested sections. Work resuming after an `await` counts only
 when another measured section starts. Work outside the sections is unattributed.
 The counters live in memory.
@@ -4869,17 +5155,25 @@ not retry automatically.
   `resumable` facts: `native` (same account, resume by id), `native_moved`
   (the session moved into the successor's account store), `packet` (a fresh
   session briefed by the evidence index) or `fresh` (the predecessor did no
-  work: the index carries its work order); another harness gets the packet,
-  and `continueCarrier: "packet"` forces the re-brief. A native carrier never
+  work: the index carries its work order). Another harness, a session bound to
+  another or an unrecorded folder or missing from the store the successor reads,
+  and `continueCarrier: "packet"` leave only the last two. A native carrier never
   resends the original prompt: the continuation notice (cause, any undelivered
   input) plus the caller's text is the user prompt, and a follow-up on
   finished work uses the caller's text alone when delivery is certain; an empty
   follow-up gets a neutral continue notice, including with a packet carrier
   and when a rejected native first try falls back to a later in-run packet.
-  A different-root notice includes the predecessor's saved `final/patch.diff`
-  path when available. If no capsule/workspace recorded a root, the predecessor's
-  inherited project scope root is the comparison baseline. The chain's work order
-  (predecessor's work order + continuation text) is recorded as
+  When recorded work was, or may have been, done outside the run's folder, a
+  process that does not resume a session of that folder is told to work there,
+  whether the previous process or only earlier work ran elsewhere, and where that
+  work's newest saved patch is, when known; neither its notice nor the evidence
+  index then calls the workspace unchanged. Whichever harness continues, the run's
+  folder is compared with the real one recorded for the predecessor's session
+  (`resumeKeepsCreationCwd` adapters only; a link put in its place later is another
+  folder), else with the path its capsule or workspace names, else with its
+  inherited project scope root; without a recorded folder a link retargeted since
+  then goes unnoticed.
+  The chain's work order (predecessor's work order + continuation text) is recorded as
   `context/work-order.md`. An earlier continuation's caller text without a
   confirmed first-try delivery is carried as an uncertain reference to reconcile,
   never blindly replay; the receipt reports `inputDelivery: "uncertain"`.
@@ -4965,7 +5259,8 @@ not retry automatically.
   the nearest retained envelope and available session/evidence. An Ask head
   leaves the retained tree available for a later Agent successor. Adopting that
   ancestor's tree or explicitly selecting the same retained root reports
-  `same_root`, even when the Ask ran at the project base.
+  `same_root`, even when the Ask ran at the project base; the word describes the
+  tree, so a session bound to the project base still takes the packet there.
   Predecessor
   references are recorded in `context/continuation.json` before announcement;
   a failed head's `resumable` projection names its inherited carriers; a head
@@ -4978,7 +5273,8 @@ not retry automatically.
   its restart gets a derived block, cause `host_restart`, naming the source
   the successor's planner would use, from the planner's execution facts that
   run detail's bounded event fold keeps or, for a list row, the run's own log
-  read once per cached summary, and its custody), `continuity` (the per-try
+  read once per cached summary, and its custody; neither lists `native` for a
+  `resumeStore` session without a recorded file, as earlier blocks did), `continuity` (the per-try
   receipts; run detail only —
   list rows omit it) and `retainedEnvelope` (root, disk use, cause).
   `continueFrom` appears in `GET /v2/agent-capabilities` `runControlKeys`.
@@ -5005,12 +5301,20 @@ not retry automatically.
   routed harness resumes its own native CLI session and the next turn sees the
   work. A best-of-N race runs candidates in isolated envelopes and auto-applies
   the winner to the execution tree. When a turn runs on a lane that has not seen
-  the whole conversation (a lane switch or an A→B→A gap), the engine hydrates it
-  with a bounded continuation packet delivered as `context/THREAD.md` (its text
+  the whole conversation (a lane switch or an A→B→A gap), or whose saved session is
+  bound to another or an unrecorded folder or missing from the store it reads, the engine hydrates it
+  with a bounded continuation packet in a file of that attempt alone (`context/THREAD.md`
+  for a run's first one, `context/THREAD-<attempt>.md` for any other; its text
   inline in the prompt on a lane that opens no files) and discloses it via a typed `session.continuity` event + a `continuity` field on
   the turn record (INV-137); a plain in-lane turn resumes natively with no
-  packet. Unread HEAD and dirty-file counts stay unknown in the packet's workspace
-  anchor, not unborn or zero. Each earlier turn carries its `final/answer.md`.
+  packet. Lanes started side by side (Council, Deep Scan, best-of) each get the turns
+  they lack and emit an event of their own; the turn's one field keeps the disclosure
+  of the lane given the most, and a packet that failed outweighs every other lane's.
+  Unread HEAD and dirty-file counts stay unknown in the
+  packet's workspace anchor, not unborn or zero. A run sent to the raw daemon socket with only a
+  `threadId` creates its turn when it starts and is hydrated and disclosed alike.
+  Each earlier turn carries its `final/answer.md`, read where its run was recorded:
+  a relinked project keeps it while that run's command is retained.
   A turn that wrote no answer and whose run did not succeed carries its recorded output, read
   by the rule a `continueFrom` successor uses: its `final/retained-output.md`
   exactly as stored, else the same projection of its `events.jsonl` when its
@@ -5018,7 +5322,9 @@ not retry automatically.
   heading says it ended without a final answer and that the text is not a
   completion verdict; when its terminal facts (`final/run_facts.yaml`) cannot be
   read, the heading says only that no final answer is recorded and the outcome
-  is unknown. A successful turn without `answer.md` (a plan or a report) keeps
+  is unknown. When such a turn recorded no text either, the packet names its
+  `events.jsonl` for any commands it ran and calls none of them finished. A
+  successful turn without `answer.md` (a plan or a report) keeps
   its earlier rendering, with the active plan pointer for a plan. A verbatim
   turn carries at most 4 KiB of its output: an answer keeps its start, and an
   unfinished turn keeps its end, where its newest output is. The kept part is
@@ -5027,18 +5333,35 @@ not retry automatically.
   An in-run account hop that MOVED the lane's session (claude, codex)
   is disclosed on the same channel as `native_resume` with `lane_switched_from`
   naming the previous profile — the conversation continued natively on another
-  account; the per-try run receipt (`run.continuity`) carries the carrier. Past a byte budget the packet's oldest turns collapse; the engine
-  replaces the collapsed prefix with a cached LLM summary keyed by (thread,
-  collapse-boundary turn) under the thread's lane dir — computed once by a
+  account; the per-try run receipt (`run.continuity`) carries the carrier. An
+  Agent or Ask attempt that changes account before any work opens a new session
+  instead. That lane is told every earlier turn, in place of what the first lane was
+  told, and is disclosed like any other that had not seen them; past the budget
+  below it gets a saved summary or the one-line entries, with no model pass of its
+  own. A later evidence packet of that attempt resends the prompt this lane was given,
+  with this record in it, or tells the thread again if the record failed. The lane the
+  turn left has not seen the turn: its checkpoint
+  goes back to what its resumed session had seen, so a return there is told this turn
+  and its answer. A session this turn opened, or one resumed without a checkpoint, goes
+  stale. A packet that cannot be built or written never stops a turn: its event is
+  `fresh` with `degraded: true` and the `reason`, and the turn is stamped `fresh` with
+  `degraded: true`; both name the lane switched from when it is known. The CLI and the
+  app then say that earlier messages could not be passed to the model, never the raw
+  `reason`. A moved session of that attempt stays `degraded`, and so does a later packet
+  that fails as well. An untold lane has not seen the turn either: a session it opened is
+  not recorded, and the thread's own keeps its checkpoint,
+  so the next turn there is told everything since. A move to another account is recorded
+  with that checkpoint in one write, and a session moved without one goes stale.
+  Past a byte budget the packet's oldest turns collapse; the engine
+  replaces them with a cached LLM summary of exactly those turns, kept under the
+  thread's lane dir: a lane told only what it missed and one told the whole thread
+  can collapse up to the same turn and still need two. Each is computed once by a
   bounded read-only ask-mode pass on the lane's own harness + credential route
-  (single turn, hard timeout, no job queue) and reused until a new head turn
-  advances the boundary. The pass receives at most 2 KiB of each collapsed
-  turn's prompt and of its answer (of an unfinished turn's output, its end) and
-  keeps at most 8 KiB of its summary; each cut keeps whole UTF-8 characters and
-  adds a `…` outside those limits (before a kept end). A summary saved
-  before that rule is reused as saved, with any U+FFFD
-  its byte cut left, until the boundary advances; it is neither regenerated nor
-  migrated. A timeout or unavailable harness falls back to
+  (single turn, hard timeout, no job queue) and reused while the same turns
+  collapse. The pass receives at most 2 KiB of each collapsed turn's prompt and of
+  its answer (of an unfinished turn's output, its end) and keeps at most 8 KiB of
+  its summary; each cut keeps whole UTF-8 characters and adds a `…` outside those
+  limits (before a kept end). A timeout or unavailable harness falls back to
   mechanical one-liners of at most 200 UTF-16 code units per field, cut the
   same way; an unfinished turn's line keeps the end of its output and, when
   cut, names the file holding it whole, so the delta is never lost. That line
@@ -5048,7 +5371,7 @@ not retry automatically.
   8 KiB and count the older ones as omitted. The copy a prompt carries inline
   holds the lines that follow a summary to the same bound, counting the omitted
   ones as turns without a final answer, and cuts a cached summary at 8 KiB;
-  `THREAD.md` keeps every such line and the whole summary. A prior turn's output
+  the packet file keeps every such line and the whole summary. A prior turn's output
   is read only for the turns the packet carries. A `planRunId` body field implements an approved
   plan from an earlier turn: Implement freezes that plan (sha256 recorded on the
   turn) and delivers it to the executor as a server-owned file reference, so the
@@ -5069,9 +5392,11 @@ not retry automatically.
   row refer to it. Purge commits the `purged` state first, which takes the
   thread out of every listing, then deletes the thread's own directories: the
   isolated worktree, with any changes never applied to the project, and its
-  `claudexor/thread-*` branch, and every lane home (the per-thread HOME of its
-  Ask/Plan turns, of a delegated thread's turns, and its cached continuation
-  summaries). Git drops the worktree's registration and then the branch before
+  `claudexor/thread-*` branch, and every lane home: Ask/Plan and delegated
+  thread homes, cached continuation summaries, Claude config directories
+  with the in-place Agent transcripts of keys and tokens, and the chats of Cursor
+  accounts, in-place Agent turns included. Git drops the worktree's
+  registration and then the branch before
   the thread's directory goes, in the repository the worktree's own `.git`
   file names or, without that file, in the project folder's repository.
   Because Git deletes that file with the worktree and a project folder can be
@@ -5114,11 +5439,13 @@ not retry automatically.
   not erase the
   conversation: thread, turn, session and checkpoint rows and original prompt
   bodies stay in the engine store, run trees
-  follow the run retention below, native sessions that a route keeps outside
-  the lane home stay in the agent's own storage (Agent turns, and Codex
-  config-dir login profiles, Antigravity and Grok Build, which keep sessions
-  in the account's directory), and project files are untouched. (ACP's view of
-  trashed threads is in INTEGRATIONS.)
+  follow the run retention below, and native sessions outside the lane home
+  stay in the agent's own storage. These include Claude and Codex config-dir
+  logins, Antigravity and Grok Build sessions in the account directory, and what an
+  ordinary thread's Cursor Agent turns keep outside the lane: always the project
+  state and text transcripts under `CURSOR_DATA_DIR`, and on an API key the chats
+  too. Purge leaves the project's files untouched.
+  (ACP's view of trashed threads is in INTEGRATIONS.)
 - A turn refused before run start retains a sanitized `ThreadTurn.enqueue_error`
   (API `enqueueError`) with its message, machine code, retryability, failure
   time, bounded actions and redacted structured context. Clients show the
@@ -5126,7 +5453,9 @@ not retry automatically.
   enqueue failure, `plan_not_ready` (open questions without an explicit
   override), `delegated_workspace_unavailable` (missing bound workspace) and
   `daemon_restarted_before_start` (an accepted command interrupted before
-  start). Plan readiness is enforced at run start through the same durable
+  start). Stopping a queued job also records a refusal. It carries the Stop's
+  reason code (`user_cancelled` if it named none) and commits with the job's
+  cancellation. Plan readiness is enforced at run start through the same durable
   path. Missing or unreadable mandatory files report the execution root and
   affected paths. The caller must repair the files before retrying.
 - Turn create and Exact Retry require `Idempotency-Key`. Replaying a key returns
@@ -5137,8 +5466,9 @@ not retry automatically.
   with replayable parameters and a turn with no run bound. Purged threads
   and released inputs keep their own admission errors. First command acceptance
   clears stale pre-job refusals. A bound run clears the error; a later refusal
-  replaces it. See [thread recovery](INTEGRATIONS.md#refused-turns) for HTTP and
-  stored-turn retry fields.
+  replaces it, but a Retry stopped in the queue keeps the one it was for. See
+  [thread recovery](INTEGRATIONS.md#refused-turns) for HTTP and stored-turn retry
+  fields.
 - Run-level `POST /v2/runs/:id/retry` is Exact Retry for any settled run that
   held no run-deadline/1 deadline (one that did is refused
   `409 run_deadline_replay_refused`: Run Again, or a new start with `deadline.at`): it
@@ -5272,7 +5602,9 @@ not retry automatically.
   never a 500 — a poll concurrent with reviewer-workspace churn serves the
   survivors; other errnos stay loud. `.git` entries are never enumerated
   (name-based skip — gitlink FILES are skipped too, not only `.git`
-  directories) but remain fetchable by explicit path.
+  directories), nor, in a run's own tree, is an output file that an attempt is still
+  copying (`attempts/<id>/.produced-<uuid>.tmp`); both remain fetchable by explicit
+  path.
 - `GET /v2/runs` returns a BOUNDED, newest-first, keyset-paginated page of run
   summaries (QA-052), not the whole retained registry. `limit` (1..1000, default
   200), `state`, and an opaque `cursor` are strict and typed — a typoed or
@@ -6329,7 +6661,8 @@ continuation at the run end awaits its auth strip, its disk-use walk (one listin
 entry at a time), its custody record and the run's pointer. Deletes go through
 `removeTree`: depth first, one entry at a time, each
 removed with `fs.promises.rm` (keeping the retries a caller had); the envelope
-root's own entries go last and `owner.json` last of all, so a crash mid-delete
+root's own entries go last and `owner.json` (`released.json` for an orphan the
+startup sweep released) last of all, so a crash mid-delete
 leaves an envelope the startup sweeper still recognizes. One entry at a time is the
 synchronous removal's order moved off the thread, not a tuning number. Envelope
 disposal (orphans included), the discard of an envelope whose clone failed, the
@@ -6352,8 +6685,10 @@ read-modify-write of `harness-metrics.json`), `file.write_text` (a remaining
 synchronous text or JSON write, which creates its directory only when the write
 proves it missing), `file.capture_write` (a chunk of a Git child's output streamed
 to its capture file: the capture projection is synchronous and the child's output
-has no other backpressure) and `daemon.log_line` (a daemon log line through the
-bounded writer, which rotates with synchronous calls).
+has no other backpressure), `daemon.log_line` (a daemon log line through the
+bounded writer, which rotates with synchronous calls) and, for the parts of a
+retention pass whose check and removal are one step (lanes, empty directories, anchor
+objects, the final recheck of a run), `retention.inventory` and `retention.candidate`.
 
 **Not covered yet.** These synchronous sites run on paths whose count grows with
 work and are not converted or labeled: resolving and inspecting each spawned
@@ -6363,13 +6698,22 @@ a follow-up); making a read-only lane's scoped home (`readOnlyHomeEnv`: a tempor
 directory and the harness home's directories; its callers include synchronous
 factories); `isolatedCloneAdd`'s alternates append and shallow-clone copy at lane
 start; the removal of an in-place envelope's artifact directory on dispose
-(`removeDirectory` of `ArtifactOwnership`); produced images copied at run end
-(`persistCandidateOutputs`); a reviewer's `metadata.json` rewritten per usage event,
-whose totals change each time (labeled `file.write_text`); the run's directory
-stubs (`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty
-files (`createReviewerArtifactContext`, its writes labeled `file.write_text`); and
-the retention of a capture-refused source (`preserveCaptureSource`), whose callers
-are synchronous.
+(`removeDirectory` of `ArtifactOwnership`); the listing of an envelope's Browser folder
+and its marker, rewritten when an attempt starts and when its files are saved
+(`openOwnedFolder`, `closeOwnedFolder`); produced files copied after an attempt's
+capture (`persistCandidateOutputs`) and linked at the run root
+(`publishWinnerOutputs`); a reviewer's `metadata.json` rewritten per usage event,
+whose totals change each time (labeled `file.write_text`); the run's directory stubs
+(`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty files
+(`createReviewerArtifactContext`, its writes labeled `file.write_text`); and
+retention of a source whose capture was refused (`preserveCaptureSource`) or that
+holds an unsaved file (`unsavedOutputHold`), which measures its disk use; the unlink of a
+content-named blob, which stays in its owner check's section; and the first finalize of
+an upload after a restart, which reads the whole part to hash it. Also, on
+any harness, `threadReversalCorrections` reads each briefed turn's whole event
+log even when `answer.md` supplies the text. Claude's writer proof separately
+reads the run's journals, continuation sources and prior thread turns. Repeated
+checks over growing histories can read a quadratic total number of bytes.
 
 **Trade-offs.** On a saturated disk a lane slows to the disk's pace instead of the
 whole daemon stopping. A process crash can lose progress lines that had not landed
@@ -6512,9 +6856,10 @@ an idempotent stopped state, while capable or uncertain ownership blocks. The
 battery may start through a stale lease because normal acquisition heals it,
 but cleanup succeeds only after the main lease is physically absent.
 
-Stdio bridges (`mcp serve`/`acp
-serve`) bound their life to their host's with a reparent watchdog — a dead
-host whose pipe stays open (inherited fds) no longer leaves an idle bridge.
+Stdio bridges (`mcp serve`/`acp serve`) end with their pipe; a reparent watchdog
+also ends one whose dead host left the pipe open (inherited fds). `acp serve` may
+outlast its pipe to [pass on a cancel](INTEGRATIONS.md#acp), which the watchdog
+can cut short.
 No-project command state, setup and the project registry use the current global
 SQL generation. Each registered project's commands, threads, turns and sessions
 use `project:<stable-project-id>` with its own generation. Enqueue commits before
@@ -6652,8 +6997,23 @@ checking `tombstone.yaml` before reusing non-empty ancestor links and hydrating
 parsed params back to main-thread refreshes). Deletion-capped passes (`onBatchTruncated`
 or native-home `budgetExhausted`) schedule a 1-second continuation, while held,
 invalidated, deferred, or native-vetoed passes wait for the hourly revisit.
+The files of kept runs are read on that worker too (`run_files_step`, pages of at most
+256 runs and one 50 ms budget, so a thread purge or an export waits for one page). One
+reader in `@claudexor/workspace` (`run-files.ts`) answers three questions about a run,
+with rows and never with a verdict: its identity, age and deletion evidence; the anchor
+objects it names; the vendor sessions it can continue and the runs it continued from.
+The main thread holds the truth (live records, references, holds): it names the runs
+whose records do not already keep them, so an active, referenced or young run costs no
+evidence read, and it decides over the returned rows. A stale row can only nominate or
+spare. The budget is checked between runs, so a page holds at least one. A failed page
+of the run walk ends that walk: what was not read stays, and the receipt is truncated
+with the cause. A failed anchor or native page holds every anchor or native file of the
+pass and leaves the rest of it running. The next pass reads again, on a fresh worker if
+the old one died. Without a worker
+(an embedder, a test) the same reader runs inline, one run per turn.
 After its async byte walk and retirement preparation, each run deletion rereads
-changed SQL owners and mutable filesystem protections. Combined run/native retention shares one SQL inventory and observer; standalone
+changed SQL owners and mutable filesystem protections, the run's own files included, on
+the main thread in the turn of its commit. Combined run/native retention shares one SQL inventory and observer; standalone
 native retention owns and closes its own. Quota/event
 writes and unrelated metadata do not restart it. References accumulate during a pass
 and lifecycle records refresh before the synchronous last proof and expiration marker.
@@ -6664,8 +7024,7 @@ during the pass keeps the namespaces of every old, intermediate and new root for
 keep-last and ownership are unknown) while other namespaces progress. A partition entering pending recovery holds the whole pass with its named cause. An unreadable
 owner, a generation the pass excluded that becomes a retained owner (its rows were never
 inventoried), a registry status change, or a burst exceeding one final synchronous read
-page keeps every remaining candidate and schedules a fresh pass. An existing tombstone is
-skipped before any proof refresh, and no await separates a candidate's final proof from
+page keeps every remaining candidate and schedules a fresh pass. No await separates a candidate's final proof from
 its expiration marker. A project's Git object store that ends a pass strictly empty (no
 root record, pending lease, object or recent entry) is retired under its prune lock; an
 import that raced it recreates the store. The pass releases its observer even after failure. Stop, restart and storage recovery cancel all admitted retention passes, including queued manual requests. Inventory checks cancellation between rows/projects and deletion between candidates/native files; the receipt is truncated and the next pass resumes unfinished work. Upload-binding cleanup, which runs after the pass, checks it between its steps: a scan cut short keeps what it deleted, makes the pass truncated instead of completed (so its stored summary carries the preceding holds like any truncated pass), and the next scan starts again from the first key. A published expiration marker retains its recovery intent until cleanup completes. Patch-cache
@@ -6974,7 +7333,7 @@ While running it snapshots its live harness child process groups to
 when the set of children changed; shutdown waits for that write before its final
 synchronous snapshot); the NEXT startup reaps recorded orphans that survived a
 crash (pid liveness + command-name recycling guard) and sweeps workspace
-debris under daemon-known project roots. The reap is not a stop proof: it sends
+debris in Claudexor's own runtime namespaces. The reap is not a stop proof: it sends
 SIGTERM to each recorded group, deletes the record, and only schedules SIGKILL
 three seconds later without awaiting the group's exit, and a child spawned after
 the last two-second snapshot is not recorded at all. A run the restart
@@ -7220,8 +7579,7 @@ nothing may act on it: its warden is done and no record naming it as Delegate
 parent is held or has a warden that may act. Startup reconciles in two passes:
 the terminal state of every earlier generation's retained record, then the
 removal of what nothing needs. The sweep covers orphaned envelopes (with their
-seeded-credential homes), dead per-attempt `claudexor/<task>/<attempt>`
-branches, leaked `claudexor/verify-*` branches, and stale
+seeded-credential homes) in Claudexor's own runtime namespaces and stale
 `claudexor-ro-*`/`claudexor-verify-*` tmp dirs. Envelopes whose creating
 process is STILL ALIVE survive the sweep: `WorkspaceManager.create()` records
 an owner marker (pid + kernel start time — recycling-proof, plus the envelope id
@@ -7229,12 +7587,15 @@ and in-place/isolated recovery mode) that the sweeper honors, so a workspace
 whose owner is still active is never garbage-collected by a daemon starting
 mid-flight. A dead in-place envelope is reconstructed with that exact identity,
 allowing marker-bound Browser cleanup without treating the live project as an
-isolated worktree. One bounded exception: when start-time proof is
-unavailable on either side (`ps`-less or sandboxed environment, legacy
-marker), a live pid keeps the envelope only while its working dirs are fresh
+isolated worktree. One bounded exception: when the start times do not match
+(a recycled pid, but also a creator whose shell has another language or time zone)
+or one is unavailable (`ps`-less or sandboxed environment, legacy marker), a live
+pid keeps the envelope only while its working dirs are fresh
 (24h window over the newest mtime of the envelope base, owner marker, and
-a bounded recursive walk of tree/home) — a recycled pid must not pin a
-seeded-credential home forever. A second daemon refuses to start while a live daemon
+a bounded recursive walk of tree/home), and not at all when both start times are
+known, differ, and the record predates this boot (the boot time is reckoned from the
+clock, so alone it proves nothing) — a recycled pid must not pin a seeded-credential
+home forever. A second daemon refuses to start while a live daemon
 holds the socket — checked BEFORE crash GC so a racing start can never reap
 the live daemon's children. `claudexor daemon rotate-token` rotates the local
 auth token (refused while the daemon is live; takes effect on next start),
@@ -7351,7 +7712,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   whose sequence moved while it was staged) has no owner and is not collected
   until the orphan sweep of the next start reclaims it; this costs disk space
   only.
-  An upload part is that same write-through file, written incrementally on the
+  An upload is a row until its transfer begins: the POST creates no file. The part is
+  that same write-through file, created by the PUT's own open (the directory entry is
+  registered before the commit that receipts the bytes) and written incrementally on the
   libuv pool under the process's pool write gate
   ([Main thread and disk waits](#main-thread-and-disk-waits)), which concurrent
   uploads share with the engine's other pool writes. The bytes of each network
@@ -7375,9 +7738,27 @@ kept only for cold import and an independent frozen copy kept for tests.
   this process just wrote uses that digest and does not read the part again.
   Finalize drops the in-memory copy as soon as its first commit records the
   publication; a rejected `expectedSha256` keeps it for the next attempt. Dedup,
-  replay and recovery still read and check the bytes. A restart drops the
-  digest, so publication reads the part as before, and an unfinished PUT reopens
+  an unfinished publication's replay and its recovery still check the bytes: they are read
+  on the pool and hashed on the request thread. A settled one answers its saved receipt. A restart drops the
+  digest, so publication reads and hashes the part on the request thread as before, and an unfinished PUT reopens
   at byte zero.
+  Finalize runs in two commits around its file work (for a fresh transfer, one hard
+  link): the first commits the binding,
+  the `publishing` resource and the pending obligation, the hard link then runs on the
+  pool, and the second commits `ready` with the materialized obligation. The first commit
+  owns the digest, so no collection can take the name while the link waits. The row is
+  read again after the wait: a resource released meanwhile completes its custody without
+  coming back, and its bytes are collected. A link that finds the name taken checks the
+  bytes it would serve, unless it had just checked that very file. `deduplicated` is read
+  before the first commit, so two equal bodies published at once can both answer false. A replay during the wait joins it (one flight per upload), so no
+  caller is answered with a result that is only reserved. The daemon's own model result
+  takes the same path, but its bytes are written before any row names them, and one
+  commit then records the finished upload: a crash in between leaves a file for the
+  orphan sweep and no row. None of these writes falls back to the request thread.
+  Once the publication's barrier cleared its obligation, the part is removed on the pool
+  too: an upload id is never used again. A content name can gain an owner at any moment,
+  and that owner trusts the file it finds, so the blob collection keeps its owner check
+  and its unlink in one synchronous section.
 - Schema version 2 adds the INV-135 `account_last_service` table to the
   version-1 DDL in place; no other row changes. Opening the store applies it
   automatically, before startup advances the root-authority floor, and the
@@ -7479,13 +7860,17 @@ kept only for cold import and an independent frozen copy kept for tests.
   checkpoints — sets `checkpoint_fullfsync`, so the checkpoint that completes a backfill
   syncs WAL → database → reuse in order and database pages become durable
   there, not through the WAL fsync;
-  the writer's `wal_autocheckpoint` of 4000 pages (about 16 MiB) is the
-  trigger threshold of that checkpoint, not a physical bound: under a pinned
+  the flusher checkpoints once the log holds 4,000 frames (about 16 MiB), and
+  the writer's `wal_autocheckpoint` of 16,000 pages (about 64 MiB) is the
+  backstop for a late or dead flusher. Both are
+  trigger thresholds, not physical bounds: under a pinned
   reader (a maintenance integrity check or export, a long statement) or a
   large transaction the WAL keeps growing and resets once the reader
-  releases, after which `journal_size_limit` truncates the file; the first
-  such checkpoint after a long pinned read copies the accumulated backlog in
-  one longer stop on the request thread. The writer's automatic checkpoint
+  releases, after which `journal_size_limit` truncates the file; the backlog of a
+  long pinned read is copied by whichever connection checkpoints first, and when that
+  is the writer, in one longer stop on the request thread. Closing the store copies what
+  the flusher left (up to its threshold in ordinary work) on that thread too, and deletes
+  the log file, so every start grows it again. The writer's automatic checkpoint
   runs inside a COMMIT call once the WAL reaches the threshold, and a COMMIT
   that restarts the WAL syncs the new WAL header, so `synchronous=NORMAL`
   removes the per-commit WAL sync, not every native sync on the request thread.
@@ -7503,8 +7888,11 @@ kept only for cold import and an independent frozen copy kept for tests.
   deadline. If the early pass is still running then, the worker finishes it
   before serving followers. Periodic passes that serve waiters keep subsequent
   waiters on the timer. A periodic pass with no waiters permits another early
-  pass in the following slot. Every periodic pass attempts a PASSIVE checkpoint
-  for space. A pass whose data version matches the last proven barrier skips the
+  pass in the following slot. Every periodic pass reads the log's length
+  (`wal_checkpoint(NOOP)`) and, after it has answered its waiters (one that arrives
+  during the copy waits for it), runs a PASSIVE
+  checkpoint when the log reached the flusher's threshold: emptying a short log
+  frees nothing and makes the writer's next COMMIT sync a new WAL header. A pass whose data version matches the last proven barrier skips the
   explicit WAL fsync.
   Pass cost, worker delays and pinned readers affect when space is reclaimed.
 - Obligations (`effect_obligation`) are rows created in the same transaction
@@ -7512,7 +7900,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   publication, archive/purge/quarantine steps). The row stays `pending` until
   the owner has performed every effect and materializes it, recording the
   generation of the last registration in `materialized_g`; only a barrier
-  covering that generation deletes it. Startup replays every open row through
+  covering that generation deletes it, one turn after that barrier's waiters
+  resumed: a model request waiting to be sent never waits for row clearing or file
+  collection. Startup replays every open row through
   an idempotent per-kind handler, so their count is unfinished work, never
   history.
 - Blob files are collected through that same rule: only after the barrier of
@@ -7523,14 +7913,15 @@ kept only for cold import and an independent frozen copy kept for tests.
   cache ceiling (`cache_size = -65536`). The maintenance worker — its own
   read-only connection, never the flusher's thread — runs the integrity check
   after admission and on request, exports a consistent snapshot copy, serves
-  thread-closure snapshots and bounded `retention_inventory_step` retention
-  inventory slices, and
+  thread-closure snapshots, bounded `retention_inventory_step` retention
+  inventory slices and bounded `run_files_step` pages of kept runs' files, and
   enumerates orphan candidates (blob files, temp files and upload parts older
   than the process start that no row in its snapshot owns); every removal is
   decided on the request thread by one rule: the main thread records the
   generation of every committed change to a file's owner rows, the unlink
   waits for the barrier covering the latest one and, in a single synchronous
-  section, retries if the owner moved, keeps if an owner exists, else unlinks.
+  section, retries if the owner moved, keeps if an owner exists, else unlinks (an
+  upload part, whose name nobody can take again, on the pool).
   `EngineStore` owns this generation map; blob helpers, obligation completion
   and maintenance share it automatically, including when constructed separately.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop
@@ -7912,6 +8303,8 @@ be observing it.
 CLI login follows the declared disclosure flow for each accepted daemon job.
 URL-only flows wait without requesting a code; URL-plus-input sends the pasted
 value to that exact job. A corrected URL replaces its earlier disclosure.
+A read ending partway through a recognized terminal CSI sequence leaves the
+link open for the rest of the URL in the next read.
 `--json` returns one disclosure or terminal object: a disclosed active login is
 not a completed login. Repeating the same login command while its target remains
 active reuses that job; after termination it starts a new login, so machine
@@ -8651,16 +9044,18 @@ fence (Bible INV-113); an unlisted mutation path is a release blocker:
 9. **In-place browser artifact cleanup** — when Browser is effective, workspace
    prep lazily creates one unique `.claudexor-artifacts/<envelope-id>` child and
    persists an envelope-id-bound ownership marker outside the live tree. Only
-   that child is passed as Browser output, excluded from Git/non-Git capture,
-   collected into Evidence, and removed at dispose.
+   that child is passed as Browser output, excluded from Git/non-Git capture and
+   from the snapshot a Revert of the turn compares, copied into the run's
+   artifacts, and removed at dispose. When the Git capture was refused or a file in
+   it could not be copied, it stays, and its marker tells crash recovery so.
    A pre-existing shared root is validated as a real directory and preserved;
    sibling/user files are never excluded or deleted. A symlink or non-directory
    root refuses before Browser starts, and cleanup never widens beyond the
    marker-bound child. The shared root is removed only when this run created it
-   and it is still empty. The envelope owner record persists that exact id and
-   the workspace mode before Browser can run. Normal dispose and crash/startup
-   recovery therefore remove the same marker-bound child; malformed recovery
-   identity preserves both the marker and envelope base for manual recovery.
+   and it is still empty, and a directory result does not report such a root as a
+   change. Normal dispose and crash/startup recovery remove the same marker-bound
+   child; malformed recovery identity preserves both the marker and envelope base
+   for manual recovery.
 
 Review intent is resolved by `resolveRunReviewRequested` at command acceptance,
 before global reviewer defaults are merged, and persisted in accepted params
@@ -8756,17 +9151,18 @@ leaves an unpriced try of the same attempt, earlier or later, unknown. Each
 lane's `budget.observation` spend row reports one usage amount and names its
 meaning in `amount_kind`; a review panel writes one aggregate row after its
 settlement, with separate cash, valuation and unknown totals and no
-`amount_kind`. A zero row is evidence of that amount only. Before the first
-settlement the budget projection reads as it did before zero rows existed: spend
-is the sum of nonzero spend rows, or else of reported usage costs, and is always
-estimated, with `remainingUsd` derived from that estimate; valuation is the
-estimated sum of nonzero rows; `cashKnowledge` is absent. A zero row adds no
-total, certainty or valuation there, because the attempt's other tries may still
-be unpriced. An exact total, an exact `$0` included, comes only from the ledger's
-`budget.cash` and the decision record. From the first settlement on, the reading
-is the latest settlement's cumulative disclosure, as before: an attempt still
-running when another settles shows at its own settlement, and that now includes
-a settled zero valuation.
+`amount_kind`. Before the first settlement the budget projection counts each amount
+once, from its row or, if it has none, its harness event, by stated origin:
+`amount_kind`, `usage.cost_basis`, or the route its try declared (an API key's is
+cash, a `vendor_native` one `unknown`). All-cash amounts, zeros included, make an
+`estimated` total; any other leaves cash `unknown` and `spendUsd` null. If none
+has an origin, the old estimate stays, without `cashKnowledge`. After a settlement
+the latest cumulative `budget.cash` is read; an attempt cut before its own
+settlement never shows. An authoritative decision comes before all of these: one
+with an amount, or with a null total beside a present `controllable_cash_usd`
+(itself null or not), which is `unknown`. An older null total without that key
+falls back to the settlement. Without an authoritative decision or a settlement, a
+truncated history tail reads `unknown` and `incomplete`.
 Persisted routing cost averages carry a cost-evidence generation in the existing
 metrics file. Older unclassified costs are read as unknown while duration,
 sample counts and auth routing survive. A new explicitly unpriced attempt
@@ -9083,13 +9479,14 @@ Numeric quota expiry does not erase the fact or time of that contact; a newer
 applicable refusal still overrides it. Local store presence, stale local
 readiness and passive window notifications alone do not prove subscription
 entitlement, and default-store doctor evidence applies only to a profile-less
-route. The admission probe is reused for ranking and the initial reservation.
+route. A profile-less `auto` lane admitted on the API key is paid work at the
+reservation and at every dispatch, whatever route the harness last used. The
+admission probe is reused for ranking and the initial reservation.
 Each physical dispatch rereads its actual account's current verification, even
 for an unchanged account ID, and re-admits it against the budget lease and
 paid-fallback policy, including inline continuity summaries, rotation and runs
-without Processing controls. A newer vendor observation is not frozen to the
-initial selection; a valid positive reservation estimate stays independent of
-billing verification. A Plan refused before any physical send releases its lease
+without Processing controls. A valid positive reservation estimate stays independent
+of billing verification. A Plan refused before any physical send releases its lease
 and keeps the typed policy cause; started work without cost evidence stays
 unknown. A policy refusal is a configuration failure, separate from a
 monetary-cap or provider failure. The ranking rationale stays the original
@@ -9105,40 +9502,52 @@ through the shared budget classifier (never harness_error).
 Transient-failure taxonomy (adapter→orchestrator boundary): every
 adapter/stream failure is classified into a typed `HarnessFailureCategory`
 (`timeout` / `rate_limited` / `auth_failed` / `capability_refused` /
-`process_crash` / `config_error` / `unknown_harness_error`) alongside the
-fine-grained `kind`, with the safe provider metadata preserved (retry delay,
+`process_crash` / `config_error` / `unknown_harness_error`) beside the
+fine-grained `kind`, keeping the safe provider metadata (retry delay,
 vendor HTTP/adapter code, kill signal). The classifier reads only typed event
 fields — an adapter-declared `transient`/`rate_limit` signal, the vendor's typed
 `status.error_category`, and the run loop's typed exit disclosure (signal /
 spawn-failure / exit code / `harness_reported_error`) — never prose. The
-centralized retry policy gates on each observation's `retryable` verdict rather
-than a bare "saw a transient" boolean. The per-category table is the default for
-signals an adapter disclosed mid-stream: adapter-disclosed transients and rate
-limits retry with backoff (rate limits also feed W5.4 profile rotation), while
-deterministic refusals (auth/capability/config) terminate. Give-ups — terminal
-exit evidence, an adapter throw, an inactivity-watchdog abort — always carry an
-explicit `retryable: false` whatever their category: they never schedule a retry
-themselves (a typed mid-stream transient on the same try still decides as before).
-A signal kill keeps `process_crash` and carries no vendor evidence. The typed
-category rides `route.transient.detected`/`exhausted`, is persisted on the attempt
-telemetry's `transient_failures`, and drives required-actions — authentication
-guidance appears ONLY on a classified `auth_failed`, never on a timeout, rate
-limit, or crash. `route.transient.exhausted` reports `retries` as the number of
-same-profile retries that actually ran (zero when the failure was never
-retryable) beside the configured ceiling `max_retries`.
+centralized retry policy gates on each observation's `retryable` verdict. The
+per-category table is the default for signals an adapter disclosed mid-stream:
+transients and rate limits ask for a retry with backoff (rate limits also feed
+profile rotation), deterministic refusals (auth/capability/config) do not.
+Give-ups — terminal exit evidence, an adapter throw, an inactivity-watchdog
+abort — always carry an explicit `retryable: false` whatever their category: they
+neither ask for a retry nor cancel one. The vendor's final refusal of the login
+itself (`isFinalAccessRefusal`, one rule for Agent, Ask and reviewers) voids every
+retry signal of its native try: an overload and then a final HTTP 401 end as
+`auth_failed` with no replay on that account. `fallback_model` and the next repair
+round then resend the task only to another account or harness, and only if the
+refused attempt left no evidence of work (an accepted answer, agent progress, a
+file change or a new tree). If the capture cannot establish whether the tree changed,
+repair rounds also stop. An empty legacy text patch counts as the unchanged base
+only for the contents compared. The attempt's Ask chain, repair rounds or race
+candidate never uses that login again, whatever `CredentialUnusableLedger` holds; a
+race's synthesis or a new run goes by that ledger. Later events settle a try's login
+refusals for retry, record and ledger alike (`settleLoginRefusals`). The account's
+own spent window retires all. An answer (a final message or agent progress, never a
+tool result or the CLI's interim text) retires those only a retry notice named and,
+in a later native turn, final ones. Another typed final failure (the turn cap and a
+full context too, never a 403 with no exact cause) retires only a notice's 401.
+The typed category rides `route.transient.detected`/`exhausted`, is persisted on
+the attempt telemetry's `transient_failures`, and drives required-actions —
+authentication guidance appears ONLY on a classified `auth_failed`. `exhausted`
+and the actions read the attempt's last native try; an account it rotated away
+from keeps its own `poolAttempts` row. `retries` counts the same-profile retries
+that actually ran, beside the configured ceiling `max_retries`.
 
 A harness that voiced its own error and then exited non-zero did not crash. The
 shared CLI run loop marks the terminal `completed` payload
 `harness_reported_error: true` only when an `error` event was translated from the
-harness's own stdout frames (the adapter's parse or its session handler) — never
-for a spawn failure, an unconfirmed termination, a stderr-only failure, or the
-loop's own synthesized "exited with code N". The classifier labels such a
-non-zero exit `unknown_harness_error` (neutral next actions), or `rate_limited`
-when the same try observed a quota refusal naming a reset or none and the
-completion carries that try's own vendor failure (never an earlier try's), and
-keeps `process_crash` for a signal kill — whatever preceded it — and for a silent
-non-zero exit. This is a label, not a policy: retry, account rotation, cooldown
-and credential verdicts read exactly the inputs they read for a crash.
+harness's own stdout frames (the adapter's parse or its session handler), never
+for a spawn failure, an unconfirmed termination, a stderr-only failure or the
+loop's own "exited with code N". Such a non-zero exit is an `unknown_harness_error`
+(neutral next actions), or `rate_limited` when the same try observed a quota refusal
+naming a reset or none and its completion carries that try's own vendor failure; a
+signal kill, whatever preceded it, and a silent non-zero exit stay `process_crash`.
+The label decides nothing: retry, account rotation, cooldown and credential verdicts
+read the same inputs as for a crash.
 
 Vendor failure evidence: where a vendor keeps its own machine-readable failure
 record, the adapter reads it and attaches it to that same `completed` payload as
@@ -9166,10 +9575,9 @@ winner's arbitration record; read-only and plan lanes: the last attempt; a lone
 deep-scan scout speaks for itself; several failed candidates or scouts and
 budget terminals carry `null`), so a later try that
 ended without evidence, crashed or was cancelled never speaks with an earlier
-try's cause. The forwarded code is OPAQUE evidence with no mapping table: no
-consumer branches on its value, it is never an input to retry, rotation,
-cooldown or credential verdicts, and it never changes the record's
-`category`/`code`. An attempt's cause line in a failure message (and every
+try's cause. The forwarded code is opaque evidence: no consumer branches on its
+value, and it never decides retry, rotation, cooldown, credential verdicts or the
+record's `category`/`code`. An attempt's cause line in a failure message (and every
 text repeating it) quotes its last try's evidence after the error as
 `(vendor <source>: <code>, "<words>")`: words masked, cut to 240 characters and
 omitted when the error already carries them; per-try rows keep it as fields. An
@@ -9222,14 +9630,13 @@ epochs stay scoped to logins that can mutate that profile's store.
 Claude's failed stdout result with the exact `oauth_not_allowed_for_organization`
 or `verification_required` code adds the typed account denial (`status`
 `error_category` `oauth_org_not_allowed` / `verification_required`,
-`entitlement_denied`) beside its unchanged record; a retry frame naming a code
-proves nothing.
+`entitlement_denied`) beside its unchanged record. Its HTTP 401 with no more exact
+cause types its own `error` event `authentication_failed`; no other HTTP status
+names a category, and a retry frame naming a code proves nothing.
 The Codex code covers a spent plan window and a workspace out of credits alike;
-durationless AGY refusals likewise do not imply a timed reopening. Decisions
-read that typed signal (see "In-run continuation" and the quota admission
-rules), never the forwarded code. The app-server run loop keeps
-that code, and the turn's own record (a typed record outranks words alone), on
-arrival for the root turn they belong to, from a non-retrying `error` frame or a
+durationless AGY refusals likewise do not imply a timed reopening. The app-server
+run loop keeps that Codex code, and the turn's own record, on arrival for the
+root turn they belong to, from a non-retrying `error` frame or a
 failed turn. A new root turn clears both. An authorized retry retires the
 previous turn's evidence at the next admitted `turn/start` write: its reply
 must name a new turn. The adapter buffers early events for that identity,
@@ -9357,7 +9764,7 @@ unverified work state (a contract failure on the native channels, a disclosed
 `unverified` on the instructed fence); no additional generation is performed to
 repair the format.
 A final-only successful answer without captured files needs no duplicate retained
-document. Captured media references are added from the existing attempt capture, using distinct
+document. Captured file references are added from the existing attempt capture, using distinct
 attempt-scoped handles; the original text remains intact. The full retained
 Markdown fetch is exact like other text, but is not restricted by the log
 preview fetch ceiling. Inline/native rendering keeps its own preview limits.
@@ -9528,7 +9935,20 @@ opaque evidence and the record does not establish the failure's cause. A raw API
 POST carrying native media that got no usable answer is the `delivery_unknown`
 request refusal (`source: raw_api_post`, `reason` `timeout`, `aborted`,
 `network`, `unreadable_response`, `http_status` or `provider_error`): the
-provider may have billed it, so it stops the same paths. A Stop or run deadline
+provider may have billed it, so it stops the same paths. An Antigravity try
+whose model may have opened an offered copy and gave no usable answer is the
+same refusal (`source: agy_print`), with the vendor's own `vendor_not_retryable`
+beside it in `vendor_refusal`. A Codex audio turn (`source: codex_app_server`)
+and a Claude Code turn with an inline PDF (`source: claude_stream_json`) that may
+have reached the model without a usable answer are the same refusal, so the PDF
+does not go to another Claude account. A Claude HTTP 4xx answer other than 408
+and 421 is an ordinary failure when the CLI's whole output was read and shows no
+model work (output, thinking, a tool call, a compaction it began or counted input):
+account rotation and the quota reset time still apply. An earlier turn's result in
+a resumed session is no such sign. An image alone has no such
+refusal and is retried together with the text. `delivery_unknown` also stops the
+solo Plan fallback to the next harness; `vendor_not_retryable` alone does not.
+A Stop or run deadline
 retains its cancellation reason and the media warning when dispatch was attempted,
 also when it lands after that result was recorded. A raw API answer that is the
 provider's explicit refusal of a patch request is the `provider_refused` request
@@ -9594,7 +10014,35 @@ ended the try, this try's attested model, the identity of a resumed session
 (compared on `started` for adapters with the `continuity` capability, whose
 resume keeps the id; codex compares the `thread/resume` reply before
 `turn/start`; on other harnesses a new id after a resume is recorded as the
-session) and the adapter's typed rejection of carried state. "Acted" is a
+session) and the adapter's typed rejection of carried state. An adapter whose
+CLI keeps running a resumed session's commands in the folder that created it
+declares `resumeKeepsCreationCwd` (Antigravity). That folder's real path, read
+before the creating launch and carried unchanged through later resumes, is kept in
+the thread session row and beside the capsule (`session-origin.json`, matched by
+harness and session id), whose own shape older engines parse. Continue and thread turns resume
+such a session natively only when their own folder has that real path. Otherwise a
+new session starts from the recorded work, and a status event carries the code
+`native_session_root_changed` or `native_session_root_unknown`; on Continue,
+`run.continuity` repeats the reason as text (`move_note`). Tries of one attempt
+share a folder, so none is refused. An adapter whose CLI answers a missing
+session with an empty one under the requested id declares `resumeStore` (Cursor):
+there a matching id says nothing about the history. Before Continue, an in-run
+continuation or a thread turn resumes such a session, the adapter names the
+history file that launch would read, by path and times only; an empty file counts
+as missing. The engine resumes only from the real file recorded when the session's
+last try settled, neither created after that record nor older than it
+(`native-session-store.ts`). A thread reads the record in the run its lane
+checkpoint names, wherever that run was recorded, from the session that carried the
+run's work. The receipt then says memory `unknown`, since a path and times do not
+identify a conversation: a file replaced with its times kept (or with later ones, on
+a file system without creation times), or lost between this check and the launch,
+goes unnoticed. Otherwise a new session starts from the recorded
+work (a packet is `partial` memory), and the run discloses
+`native_session_store_changed` or, without a usable record,
+`native_session_store_unknown`. The same capability names what an ordinary Agent
+turn on an account needs from its lane (`laneEnv`) to keep its session where the
+thread's other turns look; launch, lookup and an in-run account hop all use that
+answer. "Acted" is a
 sticky fact of the attempt (an accepted answer, agent progress, a file change
 or a diff in any try). An attempt that did not act keeps the rotation and
 transient rules above, except typed context exhaustion, the max-turns cap and
@@ -9622,7 +10070,10 @@ source remains the capsule's holder until a matching init followed by positive
 progress (or a successful clean result) and exact staged-prefix growth. Later
 errors or stops do not undo verified progress. Reversal keeps A's independent
 backup through B's cleanup and gates each transcript discard on A's restored
-bytes. Unaccepted moves keep A's quota evidence and unique B bytes. Only a
+bytes. An interruption can leave a private restoration file without a recorded
+identity. Recovery preserves it and stages a new copy from the verified backup
+under a fresh name. Unaccepted moves keep A's quota evidence and unique B bytes.
+Only a
 definite target HTTP 429 before work can hop again: the before/after writable
 trees must match, and the restored transcript is rechecked after account
 readiness reads when acquiring the next move.
@@ -9644,8 +10095,9 @@ from the new SID without skipping any readable writer evidence.
 An accepted handover proves only its named launch. A later transfer verifies
 the accepted transcript prefix and rechecks the measured file at acquisition;
 later appends can carry forward. If proof is missing or the history has changed,
-Agent and Ask stop the in-run transfer with the holder preserved; a separate
-Continue across profiles uses a fresh session and an evidence packet. If the
+Agent and Ask stop the in-run transfer with the holder preserved. A separate
+Continue on another eligible profile checks again and, if verification still
+fails, uses a fresh session and an evidence packet. If the
 in-run transfer stopped on writer proof before moving any files, the holder's
 saved native session and limit remain available for Continue on that account.
 Eligible same-account retries still reopen the same SID. Local resume can choose the
@@ -9658,17 +10110,35 @@ unaccepted try travels as a reference for reconciliation, never as a resent
 live command. Claude never moves into a disposable envelope's store.
 Stop or restart never removes a copy while a writer may remain. The
 per-session record lets the original thread publish an accepted transfer again
-before selecting its next carrier. Unresolved custody uses a packet: on macOS
+before selecting its next carrier. This recovery cannot establish which model
+answered. The lane keeps its own observation only for the same native session;
+otherwise the model is unknown. Unresolved custody uses a packet: on macOS
 and Windows an empty process census after an interrupted launch cannot settle
 the move, so native recovery can remain unavailable indefinitely. Named private
-backups, stages and quarantine files can contain full conversation copies and
-sidecars; retained names are for recovery and their cleanup is not inferred
-from the run terminal.
+backups, restorations, stages and quarantine files can contain full conversations
+and sidecars. An interruption before journaling file identity can leave private
+`.claudexor-moved-` files not listed in any recovery note. Do not infer cleanup
+from a terminal result or remove files on a name match alone.
 The strict receipt is unchanged: `move_outcome`, recovery notes and
 `account_switch_consent` live on the surrounding `run.continuity` payload.
 Codex keeps eager source retirement after capsule write.
-When moving is unavailable, the carrier is `packet` (a fresh session whose
-prompt is the original prompt plus the bounded evidence index; owner answer
+Claude can resume within an API-key thread lane using its own scoped store.
+It does not transfer transcripts across profiles on a known API-key route,
+including an explicit key selection without a registry row. The default login
+cannot stand in for a holder whose recorded transcript is outside its store.
+For an unnamed Claude holder, Continue compares the accepted start's credential
+source at the selected attempt, session and profile with the new admission.
+Key and setup-token attempts can share a retained envelope, so a matching path
+alone cannot authorize a resume between them. A legacy paid route identifies a
+key; a legacy login needs a recorded path verified in the login store. Missing
+or inconsistent evidence takes the packet. If a native Continue stops before
+its own start, follow its recorded run and attempt back to the accepted start
+only while the harness, session, holder and file all match. An inherited key
+holder still reports that it cannot move across accounts.
+When the hop is allowed but the native carrier is unavailable, the carrier is
+`packet` (a fresh session whose
+prompt is the original prompt, in a thread with all its earlier turns as described
+below, plus the bounded evidence index; owner answer
 1B) — never a fresh replay; an untyped error (`transport`: errored, not
 aborted, not a typed refusal, not context exhaustion — no proof that a process
 died or the network failed) resumes the same session on the same
@@ -9678,8 +10148,8 @@ carrier unusable, bounded by
 `transient_retry.max_retries` per account; hops are bounded by the profiles
 already tried. Claude's failed terminal CLI diagnostic naming a missing session
 also rejects the native carrier; generic execution errors and model prose do
-not. Existing transcripts misplaced outside the correct holder store are not
-migrated automatically: a locate miss retains them and uses the evidence packet.
+not. A transcript outside its holder's store stays there: a locate miss takes
+the packet.
 A bare backoff frame (`retry_delay_ms`, no reset, no
 constraint) is transport when a session exists to resume. A typed usage
 refusal with no reopening time (`rate_limit.reopening: unknown`) is never a
@@ -9695,9 +10165,9 @@ a typed terminal carrying the vendor's reset across Agent, Ask (including
 single-native-try admission after readiness timeout, preserving the one-dispatch
 limit), and unpinned solo Plan (preserving planner dispatch and fallback policy),
 before and after progress; other harnesses keep their prior dated-limit rules.
-A later typed non-quota failure of the same try (an `api_error_status`
-other than 429) retires that try's quota signal before rotation or retry is
-decided. On a native carrier
+A later typed non-quota failure of the same try (a final login refusal or an
+`api_error_status` other than 429) retires that try's quota signal before rotation
+or retry is decided. On a native carrier
 the user prompt is one constant notice ("the previous process stopped …
 continue from where it stopped … a cut-off tool call may or may not have taken
 effect … finish with a self-contained final message") — the original prompt
@@ -9721,13 +10191,21 @@ under read-only access, Ask's or an Agent's; a writable lane also needs the same
 Git-result digest as before, and its incomplete, directory and legacy preview
 captures never qualify), the same work hops on (receipt cause `other`,
 rotation `structural_pre_progress_failure`) with no same-account retry; a refusal
-beside it of another class, a same-account resume and a successor's first try
-keep the stop. A spent pool then ends `credential_pool_exhausted`; the held account
-adds no reset to it. Thread session/checkpoint publication
+beside it of another class (a retired login refusal is none), a same-account resume
+and a successor's first try keep the stop. A spent pool then ends
+`credential_pool_exhausted`; the held account adds no reset to it. Thread
+session/checkpoint publication
 follows an accepted handshake; mismatched sessions and sessions whose recorded
-history is not full (packet-born, or a successor's partial or unknown one) never
-replace the lane binding. A packet continuation updates the thread disclosure to `packet`,
-including a preceding lane switch. The next turn hydrates that lane through the
+history is not full (packet-born, a successor's partial or unknown one, or one that
+started without the thread's record) never replace the lane binding.
+A packet continuation updates the thread disclosure to `packet`,
+including a preceding lane switch: a try's own, else the one the record in its prompt
+names. A resent prompt that lacks any of the thread's earlier turns (the session left behind
+held them, or their record failed) gets the whole thread as a packet of its own (a summary
+only if one is saved, the workspace as the attempt's start read it) in place of what it
+said of them. The disclosure counts the turns in the prompt. When that packet fails too, the
+prompt stands and the disclosure is `degraded`; its event keeps the reason. The next turn
+hydrates that lane through the
 existing thread packet. Retained assistant evidence spans every try of the
 attempt, exact per physical session (see Retained output); identity-mismatched
 tries contribute no assistant output, and their stream stops at the mismatch.
@@ -9767,7 +10245,10 @@ whose work is unfinished — non-success lifecycles and succeeded runs whose
 work state is `needs_input`/`incomplete` — carries `resumable` on its
 terminal event and in `final/resumable.yaml` (cause, `resetsAt`, window and
 evidence, the carriers still usable, the native session and the workspace),
-decided by the work outcome, never by the lifecycle word. Completed harness tries
+decided by the work outcome, never by the lifecycle word. A known Claude API-key
+holder does not offer `native_moved`, and a `resumeStore` session without a recorded
+file is named but offers no `native`. Where there is no profile row, the actual
+credential route on the session's start event supplies that fact. Completed harness tries
 also retain continuation facts when gates, review or arbitration leave acted work
 unfinished (`cause: other`). Cancellation includes these facts for Ask as well as
 Agent. An in-place or read-only execution root is `workspace: in_place`; an
@@ -9899,8 +10380,8 @@ lanes, worktrees and purge are per root, so they share that root's unregistered
 project namespace as thread-owned state: retention keeps it while the thread
 references it. After the purge, runs retire, an envelope stays until its own
 owner ends it, and empty containers go. Two limits remain: a retired run's tombstone
-stays, and with it the namespace directory, and crash GC cannot reach an orphan
-envelope once the recorded root no longer exists. A run's
+stays, and with it the namespace directory, and crash GC keeps an orphaned in-place
+envelope while its recorded root is missing. A run's
 recorded `runDir` is the address every reader uses:
 
 ```text
@@ -9911,6 +10392,7 @@ context/processing_intent.yaml?   (routed lanes' frozen speed intent; Codex appl
 context/agy-input-<sha256>/*.txt? (AGY input too large for its stdin, exact parts)
 attempts/aNN/attempt.yaml       (Agent candidate evidence)
 attempts/aNN/answer.md?         (selected answer, even if capture failed)
+attempts/aNN/produced/<path>?   (Browser files and a Git workspace's images)
 attempts/<envelope-attempt>/retained-envelope.json? (inspection-source address)
 attempts/pNN/council-input.yaml? (Council planner input evidence)
 council/draft-<harness>.md?
@@ -9939,7 +10421,7 @@ final/summary.md
 final/failure.yaml?
 final/answer.md?
 final/final-messages.jsonl?
-final/retained-output.md?          # received text and captured-media handles, not acceptance
+final/retained-output.md?          # received text and captured-file handles, not acceptance
 final/retained-changes.md?         # separate unselected candidate patches
 final/explore.md?            (legacy deep-scan output; current runs write final/report.md)
 final/explore-findings.yaml?
@@ -9948,6 +10430,7 @@ final/report.md?
 final/plan.md?
 plans/<harness>.md?           (plan mode)
 attempts/aNN/events.jsonl?    (read-only modes)
+<path>?                       (the delivered attempt's produced files, by the same path)
 ```
 
 Patch writers publish identical bytes through a per-project content-addressed
@@ -9981,12 +10464,17 @@ intent/submission/observation, prospective billing, and observed cash/valuation/
 unknown amounts with independent knowledge. The optional
 `attemptExecution` array on `ControlRunDetail`, also projected by MCP run reads,
 contains `attemptId`, `harnessId`, and optional `processing`,
-`processingCostBasis` and `usageCost` from those existing attempt records.
+`processingCostBasis` and `usageCost` from those records. A terminal run with no
+settlement, decision amount or telemetry file, even an unreadable or refused one,
+lists its started attempts from events once any amount states its meaning: never
+`exact`, with no `usageCost` if none was reported and without a review panel's
+cash. There, cash beside a nonzero `unknownUsd` keeps `cashKnowledge: estimated`,
+and `cashUsd` is only the known part; a settled record says `unknown` for the same
+mix unless the unknown amount is proven included.
 `usageCost` carries `cashUsd`, `valuationUsd`, `unknownUsd`, `cashKnowledge`
 and `valuationKnowledge`. `unknownUsd` is a reported amount whose meaning is
-unknown, not an estimate of all unobserved spending; zero components with
-unknown knowledge do not prove zero cost. Clients can consume these facts
-without fetching raw telemetry or reconstructing receipts.
+unknown, not an estimate of unobserved spending; zeros with unknown knowledge
+do not prove zero cost.
 
 Attempt `usage` and run `usage_totals` optionally include `input_token_usage`:
 complete input `total_tokens`, `cache_read_tokens`, and `cache_write_tokens`, each
@@ -10239,7 +10727,7 @@ macOS UI/UX SSOT. This section keeps only the engine-facing facts.
   The runtime is deployed inside the DMG/ZIP and its offline entrypoint is
   build-smoked; no `npx`, runtime package download, or provider credential is
   available to the browser child. The injection is disclosed, the browser runs
-  HEADED, and navigation snapshots land in the run artifact tree. Claudexor
+  HEADED, and what it was asked to save is kept with the run (§4). Claudexor
   passes no Playwright bind option, so the browser is not registered for other
   local Playwright clients such as the Playwright dashboard unless the browser
   child's environment explicitly enables sharing (`PLAYWRIGHT_MCP_BIND`, or the
@@ -10466,8 +10954,10 @@ check. `{localAppData}` reads `LOCALAPPDATA` under any capitalization, as
 Windows does.
 
 `claudexor harness install <id> --yes --json` installs a missing program at the
-vendor's current version. `harness update <id> --yes --json` runs the selected
-program's updater, or installs when missing. Without `--json`, text output
+current version of its supported line. `harness update <id> --yes --json` usually
+runs the selected program's updater, or installs when missing. OpenCode on
+POSIX uses its pinned 1.x installer for eligible native selections and managed
+npm conversions, as described under `nativeInstall` below. Without `--json`, text output
 lists the commands, vendor lines and limitations, then the problem or outcome.
 `--vendor-version <exact>` uses
 only an adapter-declared exact-version command. `harness inspect --latest --json`
@@ -10482,10 +10972,16 @@ availability predicate refuses pinned product npm overrides before downloading
 or invoking the installer. Repeating Install on a healthy program is a no-op.
 
 The CLI discloses commands and asks for confirmation unless `--yes` supplies
-explicit authorization. Script installers are downloaded completely, hashed and
-executed from a temporary file by their declared interpreter. A CLI dry-run
-prepares that disclosure without the install lease or mutation; it can probe the
-selected version and fetch the script. Maintenance uses the real installation
+explicit authorization. It asks on stdout, or on stderr when stdout leads
+elsewhere, and refuses where neither is a terminal. Script installers are
+downloaded completely, hashed and executed from a temporary file by their
+declared interpreter. A CLI dry-run prepares that disclosure without the install
+lease or mutation; it can probe the selected version and fetch the script. An
+installer that changes more than the program declares that as `installerEffects`,
+which `--yes` does not cover: the question shows them, or
+`--accept-installer-effects` stands beside `--yes`. Otherwise the operation ends
+`installer_effects_not_accepted`, with the effects and both commands, before any
+recovery, cleanup, download or start. Maintenance uses the real installation
 HOME and the clean runtime environment, preserving declared installation inputs
 such as CODEX_HOME and XDG roots. On Windows the vendor command's own PATH, after
 its declared values, starts with SystemRoot's System32, Windows, Wbem and Windows
@@ -10501,16 +10997,22 @@ exact-version checks. Ordinary profile cleanup runs only after the result answer
 its acknowledgment includes that observation. Interrupted-hide recovery still runs
 when the program does not answer; the selection is read again before the vendor
 command only when a recovery started to change something.
-If the second read answers, the receipt records one limitation. The final
-observation after all mutations determines verification; no vendor command is
-repeated and the version recheck adds no sleep; it can take its own ten-second limit.
+One limitation records how each read without an answer ended (a timeout, exit
+code, signal or error code, never the program's output); the inventory's Install
+reason says the same of its own read. The final observation after all mutations
+determines verification; no vendor command is repeated and the version recheck
+adds no sleep; it can take its own ten-second limit.
 A zero child exit alone proves no runnable installation. A dry-run Install of an
 existing program requires the same version answer as a real Install.
 
 `harness-maintenance-service.ts` uses existing command admission, queue,
 idempotency, cancellation and retention. A repeated key/body rejoins the same
 operation; another body conflicts, and one operation per harness may be active.
-Work runs in a custodied CLI child. Before each mutation the durable command
+A request cannot say that anyone was shown an installer's declared effects, so
+inventory offers no such Install or Update and a new request for one is refused
+before it is queued, both with the effects and the commands that accept them. Work
+runs in a custodied CLI child with `--yes` alone, so an order that an earlier
+engine queued starts no such installer. Before each mutation the durable command
 acknowledges requester, prepared command and before-evidence. The cross-process
 install lease serializes mutations; a SQLite write lock protects lease ownership
 and dead-owner reclamation from concurrent claimants. Active runs are counted at
@@ -10518,6 +11020,11 @@ start as a fact, never an update gate. Before/after path and version, actual
 commands, script URL/size/hash, bounded redacted vendor lines, exit, effects and
 termination remain in the receipt even after cancellation. Outcomes distinguish
 changed, unchanged, an unselected copy changed, and unknown; none implies rollback.
+A version answer that only goes missing is unknown rather than changed. So is a
+first one at an unchanged path, since the same program may simply answer again,
+unless a package's build folder is new or, for any other program, the operation
+succeeded. Neither alone makes `mutation` applied: after a failure or
+cancellation it stays unknown. An operation that ran nothing has `mutation: none`.
 
 A product-made npm copy is converted during Update only when its package's bin
 entry proves the launcher's relation inside the product prefix. The operation
@@ -10550,7 +11057,7 @@ launchers. A final selection that differs from the verified replacement is
 reported as that change, not a conversion, and the retired copy is not restored.
 Only a Windows forward rename that fails with `EPERM`, `EACCES`, or `EBUSY` may
 be retried; other platforms try once under the same source and final-selection
-checks. New attempts can start for up to two seconds after the first
+checks. New attempts can start for up to fifteen seconds after the first
 refusal reaches the conversion code, with pauses and fresh filesystem checks of
 the same package, launchers and replacement entry. The package directory,
 manifest bytes and proven bin identities must still match the original proof
@@ -10617,6 +11124,20 @@ or update that leaves the wrong file or exact version selected ends
 `program_verification_failed`; so does a plain Update that installs a known
 older version over the selected target. The receipt keeps the observed change.
 
+An installer beside a `packageLauncher` (Cursor on Windows) serves a missing
+program, or a launcher without any build, and what that launcher starts, even
+when that does not answer `--version`. An override, another selected copy and
+builds the resolver refuses get neither Install nor Update, with the path and the
+reason. Afterwards the launcher's own choice must be selected, and the build the
+script names, or else the selected one, must be one the resolver can start, in a
+folder new by device and inode, even when a later build stays selected. The
+script can end without an error code after a failed download, or when an agent
+still runs from the copy an earlier reinstall moved aside. A miss ends
+`program_verification_failed`, as does a plain Update below its previous version.
+To end Cursor's own switch of `agent` to Grok, the script may start that launcher,
+which can promote a staged build; the engine's version checks never do. Accepted
+effects reach past the selection, so a verified run's `mutation` is `applied`.
+
 The inventory exposes action command previews, newest observation time/failure,
 selected identity, last operation and optional release notes. The engine's
 adapter-declared scheme answers `updateAvailable` as yes, no or cannot_tell.
@@ -10677,7 +11198,7 @@ and explicit overrides/PATH may select a different copy.
 | --- | --- | --- |
 | Claude | `~/.local/bin/claude`; `~/.local/share/claude/versions` | `%USERPROFILE%\.local\bin\claude.exe`; `%USERPROFILE%\.local\share\claude` |
 | Codex | `~/.local/bin/codex`; `$CODEX_HOME/packages/standalone` (default `~/.codex`) | `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`; vendor side-by-side releases |
-| Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly; installation and update stay with Cursor (#667) |
+| Cursor | `~/.local/bin/cursor-agent` (also `~/.cursor/bin`); `~/.local/share/cursor-agent` | `%LOCALAPPDATA%\cursor-agent`; builds in its `versions` folder, started directly |
 | Antigravity | `~/.local/bin/agy` | `%LOCALAPPDATA%\agy\bin` |
 | Copilot | `~/.local/bin/copilot` | `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` for the MSI, declared for runs, probes and inventory; WinGet may also provide links |
 | OpenCode | `~/.opencode/bin/opencode`, the pinned 1.x installer's file (also `~/.local/bin`) | Unattended installation unsupported (#668) |
@@ -10690,7 +11211,7 @@ Linux OpenCode therefore names `~/.opencode/bin/opencode` as its installer's
 file and runs the vendor's 1.x installer pinned to one commit, with
 `--no-modify-path`; its `displaced` pattern covers other `.opencode/bin` and
 `.local/bin` copies, and package-manager 1.x copies keep `opencode upgrade`.
-The five Windows installation routes are Claude, Codex,
+The six Windows installation routes are Claude, Codex, Cursor,
 Antigravity, Copilot and Grok. Their version proof does not establish login,
 model execution or app-server compatibility. Vendor pruning or OS file locks
 can affect running programs; Claudexor records the vendor's result rather than
@@ -10744,10 +11265,9 @@ same command also fails directly under the runner environment. A direct success
 or launch error fails the route. Every route is attempted before the proof fails. Windows
 phases share the actual ephemeral runner profile because winget/MSI ignore a
 fictitious LOCALAPPDATA; POSIX uses disposable homes. Last, on a GitHub-hosted
-Windows runner, Cursor's own installer installs into a private LOCALAPPDATA;
-the engine must then select that build's entry, read its version, state why
-maintenance stays with Cursor and leave a staged build staged. Native Windows
-login and Agent execution are separate acceptance claims.
+Windows runner, Cursor's installation, launch and updates each have a route over
+one private LOCALAPPDATA ([checks](DEVELOPMENT.md#development-commands)). Native
+Windows login and Agent execution are separate acceptance claims.
 
 Outside required CI, `.github/workflows/copilot-cached-version-proof.yml` runs
 `scripts/copilot-cached-version-proof.mjs` on Linux, macOS and Windows runners
@@ -11238,6 +11758,15 @@ code touching one of these areas must honor it or change it explicitly here.
   terminal object `--json` prints as the LAST line. It never changes the
   `--json` exactly-one-object contract, and the retired `run` verb stays
   retired.
+- A finished CLI command exits when its event loop is empty, on every platform:
+  `exitAfterOutputFlush` (`packages/cli/src/cli-io.ts`) waits for stdout and
+  stderr to drain, then only sets `process.exitCode`. A forced `process.exit()`
+  can wait forever for a V8 background compile (nodejs/node#64274). Only if
+  something keeps the loop alive for another second does an unref'd timer
+  fall back to that forced exit. The stdout and stderr error listeners are
+  attached only at this final flush: from then on a closed reader preserves the
+  command's code, and any other write error turns success into exit 1. A write
+  that fails earlier, while the command is running, stays an uncaught error.
 - Vendor-owned quota snapshots and typed rejecting rate-limit cooldowns persist
   in the global SQL event ledger through `QuotaRegistry`; routing reads that
   cross-run authority rather than rediscovering pressure independently in each
@@ -11308,18 +11837,40 @@ code touching one of these areas must honor it or change it explicitly here.
   keeps the tolerant legacy degradation to free-text/single-choice questions;
   output with no parseable block is an `unverified` readiness. No shape fails
   the plan run.
-- Startup crash GC sweeps orphaned envelopes only under project roots recorded
-  in the command store and retained root metadata; envelopes created by CLI/MCP/ACP runs
-  in roots the daemon never saw are reclaimed only by their own process. For a
-  caller-owned `execution.workspaceRoot` recorded by a delegated command (global
-  or project partition), it disposes only Claudexor's envelope scratch under that
-  root's runtime namespace; it never deletes the caller's tree or its Git refs. The
-  sweep follows no link below the config root, which may itself be a link: like the
-  lane, worktree and retention owners, it discloses and keeps a project namespace,
-  its `workspaces` or `threads`, a thread worktree, the one-shot store or a task or
-  attempt entry that is a link, before anything reads, recovers or disposes through
-  it, because that link may reach another store. A namespace kept this way keeps its
-  project's attempt branches too, since it hides which of them are owned. Moving this
+- Startup crash GC finds orphaned envelopes in Claudexor's own runtime namespaces
+  (`projects/*/workspaces` and the one-shot store), also where the command history
+  no longer names the project or never did (an in-process run). Admission waits for
+  its verdicts, so it does not visit the projects a command history remembers and searches
+  them for no refs: an attempt uses a private clone, which leaves no branch in the
+  user's repository. An envelope is disposed
+  against the execution root its owner record names; for an in-place run that
+  includes the run's own marked artifact folder there. It is kept and disclosed when
+  the record names no root (an engine older than 5.1.0, or a crash before the record
+  was written), or when that root is not there and the envelope is neither a private
+  clone, a directory copy nor a one-shot run's; its custody is repaired either way.
+  Also kept until a later start: one whose custody record or session capsule cannot be
+  read, and an interrupted run's tree that Git cannot compare, for example while the
+  project's disk is away. An envelope whose custody record names another place is kept
+  too: its paths are absolute, so in a store that was moved or copied they lead to where
+  it came from, and nothing there is read as this tree's or repaired. Such an envelope
+  is neither repaired nor removed by any later start. None stops the sweep of the
+  others. Admission waits for these verdicts, for the custody repairs and for what an
+  orphan left in the project (an in-place run's marked artifact folder; an old engine's
+  worktree and branch, removed with the whole envelope), not for the orphan's own files.
+  Those, its scoped home among them, are deleted after normal admission, one envelope at
+  a time: nothing adopts an envelope without retained custody. The verdict is durable
+  first, by renaming the envelope's `owner.json` to `released.json`, which the deletion
+  removes last. So what a stop or a crash leaves of a deletion is finished by the next
+  start, also when the project is gone by then, and is never taken for an interrupted
+  run whose edits deleted files. An owner record written beside the mark later takes the
+  envelope back to the ordinary verdict. A stop ends a deletion before its next entry.
+  For a caller-owned `execution.workspaceRoot` of a delegated command it disposes only
+  Claudexor's envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
+  follows no link below the config root, which may itself be a link: like the
+  lane, worktree and retention owners, it discloses and keeps a namespace or its
+  `workspaces`, an envelope of a thread worktree reached through one, the one-shot
+  store or a task or attempt entry that is a link, before anything reads, recovers
+  or disposes through it, because that link may reach another store. Moving this
   tree means moving the whole root with `CLAUDEXOR_CONFIG_DIR`.
 - Web use is optional under `auto`, `cached`, and `live`; no
   did-this-task-NEED-web resolver or mandatory evidence gate is inferred from
@@ -11521,9 +12072,9 @@ code touching one of these areas must honor it or change it explicitly here.
   singleton still keeps its source in continuation custody, which run detail
   projects as continuable from that retained envelope. The executor's answer
   remains the diagnostic primary output (`final/retained-output.md`). Produced
-  media are still copied into `attempts/<id>/produced/`, and in-place disposal
-  keeps the run-owned artifact directory, so a screenshot beyond those copy
-  bounds is not deleted. When the capture had already written its candidate
+  files are still copied into `attempts/<id>/produced/`, and in-place disposal
+  keeps the run-owned artifact directory, so a file beyond those copy bounds is
+  not deleted. When the capture had already written its candidate
   tree, a separate bounded pass over that tree (`git diff --raw` plus blob
   sizes, each under the same buffer budget, never the refused patch bytes, run
   before the scratch is removed) records an `inventory` on `captureFailure`: an

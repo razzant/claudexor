@@ -30,6 +30,9 @@ export interface DetailRead {
   /** The reader sent `x-claudexor-account-credits: 1`: each attempt also
    * reports the credit admissions it actually selected. */
   accountCredits?: boolean | undefined;
+  /** The reader sent `x-claudexor-thread-attachments: 1`: the count of files
+   * offered to Antigravity without observed read output. */
+  attachmentReads?: boolean | undefined;
   pending: ControlPendingInteraction[];
   operator: ControlOperatorDecisionRecord | null;
   /** Each child's question attention, derived by pendingQuestionAttention. */

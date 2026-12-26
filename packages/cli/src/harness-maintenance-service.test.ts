@@ -21,11 +21,19 @@ import { trackHarnessRuns } from "./harness-maintenance-runs.js";
 import { publishedPid } from "../../core/src/test-support/process-fixtures.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { accountObservations } from "./account-observations.js";
-import { createHarnessMaintenance } from "./harness-maintenance-service.js";
-import { emptyMaintenanceEvidence } from "./harness-maintenance.js";
+import { parseArgs } from "./args.js";
+import { harnessMutationCommand } from "./harness-installer.js";
+import {
+  createHarnessMaintenance,
+  HARNESS_MAINTENANCE_OPERATION_ID,
+} from "./harness-maintenance-service.js";
+import { emptyMaintenanceEvidence, inspectHarness } from "./harness-maintenance.js";
+import { installerEffectsReason } from "./harness-program-actions.js";
 import { harnessProgram } from "./harness-programs.js";
 import { StatusProjectionCache } from "./status-projection-cache.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
+import { cursorPackageFixture } from "./test-support/cursor-package-fixture.js";
+import { result } from "./test-support/vendor-program-fixture.js";
 
 const selection = (version = "1.0.0") => ({
   path: "/fixture/codex",
@@ -35,6 +43,8 @@ const selection = (version = "1.0.0") => ({
   overrideEnv: null,
   overrideValue: null,
 });
+/** The same program when its version check fails. */
+const mute = { ...selection(), version: null, versionOutput: null };
 const ROW = {
   harness: "codex",
   selection: selection(),
@@ -79,8 +89,8 @@ const cfg = JSON.parse(readFileSync(config, "utf8"));
 const log = (phase) => appendFileSync(cfg.log, JSON.stringify({ verb, rest, pid: process.pid, phase }) + "\\n");
 log("started");
 if (verb === "inspect") {
-  const version = existsSync(cfg.state) ? readFileSync(cfg.state, "utf8") : "1.0.0";
-  const row = { ...cfg.row, selection: { ...cfg.row.selection, version, versionOutput: "codex " + version }, observedAt: new Date().toISOString() };
+  const version = cfg.silent ? null : existsSync(cfg.state) ? readFileSync(cfg.state, "utf8") : "1.0.0";
+  const row = { ...cfg.row, selection: { ...cfg.row.selection, version, versionOutput: version && "codex " + version }, observedAt: new Date().toISOString() };
   if (rest.includes("--latest")) row.newest = { status: "unavailable", source: "https://example.invalid/latest", observedAt: row.observedAt, problem: { code: "newest_unavailable", message: "offline", retryable: true } };
   process.stdout.write(JSON.stringify({ harnesses: [row] }));
 } else if (verb === "update") {
@@ -110,7 +120,11 @@ afterEachClosed(async () => {
     for (const w of owned) rmSync(w.root, { recursive: true, force: true });
   };
 });
-async function harnessWorld(config: Record<string, unknown> = {}, spawn = spawnProcess) {
+async function harnessWorld(
+  config: Record<string, unknown> = {},
+  spawn = spawnProcess,
+  platform?: NodeJS.Platform,
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "maintenance-service-")));
   const script = join(root, "fake.mjs"),
     configPath = join(root, "config.json"),
@@ -154,6 +168,7 @@ async function harnessWorld(config: Record<string, unknown> = {}, spawn = spawnP
     readiness: () => readiness,
     cli: { command: process.execPath, args: [script, configPath] },
     cancelKillDelayMs: 200,
+    platform,
     spawn: ((bin, args, options) =>
       spawn(bin, args, {
         ...options,
@@ -430,8 +445,22 @@ describe("durable vendor operation", () => {
       accountObservations.invalidate();
     }
   });
-  it("cancel after mutation stops the child, re-observes effects and retains the command", async () => {
-    const w = await harnessWorld({ holdCompletion: true });
+  it.each([
+    ["another version", {}, { mutation: "applied", outcome: "changed", after: selection("2.0.0") }],
+    // An answer that only went missing shows no other program.
+    [
+      "no version",
+      { silent: true },
+      { mutation: "unknown", outcome: "unknown", after: { version: null } },
+    ],
+    // Nor does one that only came back.
+    [
+      "a first version",
+      { evidence: { ...EVIDENCE, before: mute } },
+      { mutation: "unknown", outcome: "unknown", before: mute, after: selection("2.0.0") },
+    ],
+  ])("cancel after mutation stops the child and re-observes %s", async (_name, config, end) => {
+    const w = await harnessWorld({ holdCompletion: true, ...config });
     const op = await w.maintenance.routes.createMaintenanceOperation(latest, "cancel");
     const pending = w.run(op.id);
     await vi.waitFor(() => expect(w.calls().some((c) => c.phase === "mutated")).toBe(true));
@@ -441,12 +470,10 @@ describe("durable vendor operation", () => {
       state: "cancelled",
       phase: "settled",
       termination: "confirmed",
-      mutation: "applied",
-      outcome: "changed",
       before: selection(),
-      after: selection("2.0.0"),
       commands: EVIDENCE.commands,
       problem: { code: "maintenance_cancelled" },
+      ...end,
     });
     const calls = w.calls();
     expect(calls.map((c) => [c.verb, c.phase])).toEqual([
@@ -642,4 +669,113 @@ describe("durable vendor operation", () => {
       expect((await next).harnesses[0]!.selection.version).toBe("3.0.0");
     },
   );
+});
+
+describe("an installer with declared effects", () => {
+  const effects = harnessProgram("cursor").platforms.win32!.installerEffects!;
+  const refusal = (verb?: "install" | "update") => installerEffectsReason("cursor", effects, verb);
+  const order = { harness: "cursor", target: { kind: "latest" } };
+  const BUILD = "2026.11.22-aaa1111";
+  /** Cursor on Windows with `builds`; its installer never really runs. */
+  function installation(...builds: string[]) {
+    const cursor = cursorPackageFixture(...builds);
+    worlds.push({ root: cursor.home, close: async () => undefined });
+    return cursor;
+  }
+
+  it.each<["install" | "update", string, string[], number]>([
+    ["install", "a missing program", [], 0],
+    ["update", "an installed one", [BUILD], 0],
+    ["update", "one that does not answer --version", [BUILD], 3],
+  ])("offers and queues no %s of %s", async (verb, _name, builds, status) => {
+    const cursor = installation(...builds);
+    if (status) cursor.answers.set(cursor.entry(BUILD), result("", status));
+    const found = await inspectHarness("cursor", cursor.options);
+    const w = await harnessWorld(
+      {},
+      async function* (_bin, args) {
+        const { observedAt } = found;
+        const row = args!.includes("cursor") ? found : { ...ROW, observedAt };
+        yield { type: "stdout", line: JSON.stringify({ harnesses: [row] }) };
+      },
+      "win32",
+    );
+    const { maintenanceInventory, createMaintenanceOperation } = w.maintenance.routes;
+    const { harnesses } = await maintenanceInventory({ harnessIds: ["codex", "cursor"] });
+    const withheld = (reason: string) => ({ available: false, reason, commands: [] });
+    const other = verb === "install" ? "update" : "install";
+    expect(harnesses.map(({ actions }) => actions)).toMatchObject([
+      ROW.actions,
+      {
+        [verb]: withheld(refusal(verb)),
+        // Its own reason points to that action, which this API does not offer either.
+        [other]: withheld(`${found.actions[other].reason} ${refusal(verb)}`),
+      },
+    ]);
+    await expect(createMaintenanceOperation(order, "new")).rejects.toMatchObject({
+      code: "installer_effects_not_accepted",
+      status: 409,
+      message: refusal(),
+    });
+    expect(w.client.enqueue).not.toHaveBeenCalled();
+    // A vendor command without declared effects is still ordered here.
+    await createMaintenanceOperation(latest, "codex");
+    expect(w.client.enqueue).toHaveBeenCalledOnce();
+  });
+
+  it("rejoins an order an older engine queued, and its child starts nothing", async () => {
+    const cursor = installation(BUILD);
+    const children: string[][] = [];
+    const w = await harnessWorld(
+      {},
+      async function* (_bin, args) {
+        // What the child runs: the real command and engine, on that installation.
+        const cli = args!.slice(2);
+        children.push(cli);
+        let output = "";
+        const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+          output += chunk;
+          return true;
+        });
+        const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        try {
+          await harnessMutationCommand(parseArgs(cli), true, cursor.options);
+        } finally {
+          stdout.mockRestore();
+          stderr.mockRestore();
+        }
+        yield { type: "stdout", line: output };
+      },
+      "win32",
+    );
+    const { createMaintenanceOperation } = w.maintenance.routes;
+    const { id } = await w.client.enqueue(
+      {
+        kind: "harness_maintenance",
+        harness: "cursor",
+        target: { kind: "latest", version: null },
+        requester: { source: "control-api", requestId: "old" },
+      },
+      {
+        idempotencyKey: "old",
+        clientId: "control-api",
+        operation: HARNESS_MAINTENANCE_OPERATION_ID,
+        idempotencyRequest: order,
+      },
+    );
+    expect((await createMaintenanceOperation(order, "old")).id).toBe(id);
+    await expect(createMaintenanceOperation(order, "new")).rejects.toMatchObject({
+      code: "installer_effects_not_accepted",
+    });
+    expect(w.client.enqueue).toHaveBeenCalledOnce();
+    expect(await w.run(id)).toMatchObject({
+      state: "failed",
+      phase: "settled",
+      mutation: "none",
+      commands: [],
+      problem: { code: "installer_effects_not_accepted", message: refusal() },
+    });
+    expect(children).toEqual([["harness", "update", "cursor", "--yes", "--json"]]);
+    expect([cursor.downloads, cursor.installs]).toEqual([[], []]);
+  });
 });

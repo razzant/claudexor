@@ -57,7 +57,7 @@ export class SqlCommandRouter
     /** The store's maintenance worker: its read-only snapshot answers closure and inventory observations. */
     private readonly snapshots: Pick<
       MaintenanceController,
-      "threadClosure" | "retentionInventoryStep"
+      "threadClosure" | "retentionInventoryStep" | "runFiles"
     >,
   ) {
     super(projects);

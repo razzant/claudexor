@@ -168,7 +168,7 @@ export async function finalVerifyPatch(
       try {
         await branchDelete(execRoot, branch);
       } catch {
-        // Best-effort cleanup; startup GC owns crash debris.
+        // Best-effort; a crash here leaves one unused branch, which nothing sweeps.
       }
     }
     // The verify clone is removed off the main thread, one entry at a time (#688).

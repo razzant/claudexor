@@ -319,6 +319,10 @@
                 "http_status": {
                   "type": "integer",
                   "description": "The HTTP status when `reason` is `http_status`."
+                },
+                "vendor_refusal": {
+                  "$ref": "#/definitions/HarnessEvent/properties/request_refusal/anyOf/4",
+                  "description": "The vendor's own refusal of the same request, kept beside the unknown delivery."
                 }
               },
               "required": [
@@ -1804,7 +1808,7 @@
             "kind"
           ],
           "additionalProperties": false,
-          "description": "Typed transient-status detail set by the adapter on status events."
+          "description": "Typed transient-status detail set by the adapter on status or error events."
         },
         "transient": {
           "type": "object",

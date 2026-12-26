@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HarnessAdapter } from "@claudexor/core";
-import { HarnessRunSpec, type CredentialUnusableObservation } from "@claudexor/schema";
+import {
+  HarnessRunSpec,
+  type CredentialUnusableObservation,
+  type PreProgressRefusalObservation,
+} from "@claudexor/schema";
 import type { RunInput } from "./orchestrator.js";
 import {
   OrchestratorCredentials,
@@ -8,6 +12,7 @@ import {
   type CredentialResolutionHost,
 } from "./orchestrator-credentials.js";
 import {
+  preProgressPoolEvidence,
   preProgressRefusalSubject,
   type PreProgressRefusalMemory,
 } from "./pre-progress-refusal.js";
@@ -76,6 +81,41 @@ function fixture() {
     },
   };
 }
+
+describe("marks a rotation may rank by (INV-135)", () => {
+  it("are the pool's own, read when the decision asks", () => {
+    const refusals: PreProgressRefusalObservation[] = [];
+    const memory: PreProgressRefusalMemory = {
+      live: () => [...refusals],
+      generation: () => 0,
+      record: () => {},
+      clear: () => {},
+    };
+    const host = {
+      quotaSnapshots: () => [],
+      quotaAbsences: () => [],
+      credentialUnusable: () => [],
+      preProgressRefusals: () => memory,
+    } as unknown as CredentialResolutionHost;
+    const spec = { model_hint: "m", credential_profile: null } as unknown as HarnessRunSpec;
+    const { softEvidence } = new OrchestratorCredentials(host).rotationObservations(
+      { id: "claude" } as HarnessAdapter,
+      spec,
+      [],
+      null,
+    );
+    // A sibling run's refusal, recorded after this try ended.
+    refusals.push({
+      harness_id: "claude",
+      profile_id: "a",
+      requested_model: "m",
+      observed_at: "2026-08-18T00:00:00.000Z",
+      expires_at: "2099-01-01T00:00:00.000Z",
+    });
+    expect(softEvidence().refusals).toHaveLength(1);
+    expect(softEvidence()).toEqual(preProgressPoolEvidence(memory, "claude"));
+  });
+});
 
 describe("OrchestratorCredentials differential verdict fence (#363)", () => {
   it("keeps the typed rotation verdict and event with a managed observer, without duplicate storage", async () => {

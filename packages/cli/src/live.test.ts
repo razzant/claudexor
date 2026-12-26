@@ -39,6 +39,7 @@ function sseServer(
       expect(req.url).toBe("/v2/runs/run-f/events");
       expect(req.headers["x-claudexor-protocol-major"]).toBe("3");
       expect(req.headers["x-claudexor-capabilities"]).toBe("1");
+      expect(req.headers["x-claudexor-continuity-degraded"]).toBe("1");
       const lastEventId = Number(req.headers["last-event-id"] ?? 0);
       res.writeHead(200, { "content-type": "text/event-stream" });
       handler(lastEventId, res);
@@ -88,6 +89,22 @@ describe("claudexor follow", () => {
         payload: { control: { kind: "time_limit", action: "extend" }, timeLimit: { mode: "soft" } },
       }),
     ).toBeNull();
+  });
+
+  it.each([
+    [{ usd: 0.25, amount_kind: "cash" }, "spend +$0.2500"],
+    [{ usd: 5, amount_kind: "valuation" }, "list-price valuation, not spend: +$5.0000"],
+    [{ usd: 5, amount_kind: "unknown" }, "reported cost of unknown meaning: +$5.0000"],
+    // An older engine's row does not say what its amount is.
+    [{ usd: 5 }, "reported cost +$5.0000"],
+    [
+      { usd: 3, cash_usd: 1, valuation_usd: 2, unknown_usd: 0 },
+      "review panel: spend +$1.0000; list-price valuation, not spend: +$2.0000",
+    ],
+    [{ usd: 0, cash_usd: 0, valuation_usd: 0, unknown_usd: 0 }, "reported cost +$0.0000"],
+    [{ kind: "cooldown", detail: "hard cap mid-flight abort" }, null],
+  ])("names a reported amount for what it is: %j", (payload, line) => {
+    expect(formatRunEventLine({ type: "budget.observation", payload })).toBe(line);
   });
 
   it("renders per-lane browser effectiveness from the engine receipt", () => {
@@ -386,6 +403,30 @@ describe("claudexor follow", () => {
         },
       }),
     ).toBe("plan materialized from run-47882099f27b · sha256 00a73aeac4e4 → context/PLAN.md");
+  });
+
+  it("says when a lane ran without earlier messages, and never prints the raw reason (INV-137)", () => {
+    const line = (payload: Record<string, unknown>) =>
+      formatRunEventLine({
+        type: "session.continuity",
+        payload: { attempt_id: "a01", packet_turns: 0, summarized: false, ...payload },
+      });
+    const from = { lane_switched_from: { harness: "claude", profileId: "work" } };
+    const failed = { degraded: true, reason: "EISDIR: rename '/runs/r/context/THREAD.md'" };
+    expect(line({ kind: "fresh", ...from, ...failed })).toBe(
+      "earlier messages could not be passed to the model · switched from claude",
+    );
+    expect(line({ kind: "fresh", lane_switched_from: null, ...failed })).toBe(
+      "earlier messages could not be passed to the model",
+    );
+    expect(line({ kind: "fresh" })).toBeNull();
+    expect(line({ kind: "native_resume" })).toBeNull();
+    expect(line({ kind: "packet", packet_turns: 2, ...from })).toBe(
+      "continued with thread context · 2 turns · switched from claude",
+    );
+    expect(line({ kind: "native_resume", moved: true, ...from })).toBe(
+      "continued natively on another account · session moved from work",
+    );
   });
 
   it("renders run.continuation, delegation.belt.unavailable, and route.pool.degraded", () => {

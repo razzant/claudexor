@@ -1,0 +1,28 @@
+{
+  "schema": "ControlThreadTurn",
+  "value": {
+    "id": "tn-4",
+    "threadId": "th-1",
+    "runId": "run-5",
+    "parentRunId": null,
+    "answersPlanRunId": null,
+    "planRunId": null,
+    "planHash": null,
+    "planReadinessOverridden": false,
+    "kind": "followup",
+    "prompt": "continue",
+    "run": null,
+    "enqueueError": null,
+    "continuity": {
+      "kind": "fresh",
+      "packetTurns": 0,
+      "summarized": false,
+      "laneSwitchedFrom": {
+        "harness": "claude",
+        "profileId": "exp-a"
+      },
+      "degraded": true
+    },
+    "createdAt": "2026-07-19T12:00:00.000Z"
+  }
+}

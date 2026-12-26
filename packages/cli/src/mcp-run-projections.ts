@@ -1,4 +1,5 @@
 import {
+  attachmentReadFact,
   ControlRetainedEnvelope,
   DeferredMessageProjection,
   Id,
@@ -37,6 +38,7 @@ export function projectImmediateRunDetail(
   const routeControls = projectRunRouteControls(detail);
   return {
     attemptExecution: detail?.["attemptExecution"],
+    ...attachmentReadFact(detail),
     ...(route ? { route } : {}),
     ...(routeControls ? { routeControls } : {}),
     deferredMessage: DeferredMessageProjection.nullable().parse(
@@ -181,6 +183,7 @@ export function projectRecoveryRunDetail(
   const routeControls = projectRunRouteControls(detail);
   const base = {
     attemptExecution: detail["attemptExecution"],
+    ...attachmentReadFact(detail),
     ...(route ? { route } : {}),
     ...(routeControls ? { routeControls } : {}),
     runId,

@@ -1,5 +1,6 @@
 import { projectOutcomeBanner } from "./daemon-run.js";
 import {
+  attachmentReadFact,
   isTerminalLifecycle,
   acceptedReceiptMetadata,
   taskGroupReceiptMetadata,
@@ -116,6 +117,7 @@ export function projectTerminalRunOutput(
     ...(out.error ? { error: out.error } : {}),
     ...daemonOutcomeProblemFields(out),
     ...(options.summary ? { summary: options.summary } : {}),
+    ...attachmentReadFact(detail),
     ...(route ? { route } : {}),
     ...(routeControls ? { routeControls } : {}),
     ...terminalDetailFields(detail),

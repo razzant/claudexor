@@ -1,7 +1,9 @@
 import {
   CLAUDE_TURN_REPLIES_HEADER,
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_STORE_IDENTITY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_FAILURE_CODES_VERSION,
   CONTROL_ROUTE_RECEIPT_HEADER,
@@ -89,6 +91,14 @@ export const RUN_DEADLINE_FACTS_HEADER = headerParam({
     "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned.",
 });
 
+/** A thread read's own opt-in: `1` says which turns ran without earlier messages. */
+export const CONTINUITY_DEGRADED_HEADER = headerParam({
+  name: CONTROL_CONTINUITY_DEGRADED_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive `continuity.degraded` on a turn whose earlier messages could not be passed to the model. Without it that turn's `continuity` keeps its earlier shape, whatever other headers the request sends.",
+});
+
 export const ROUTE_RECEIPT_HEADER = headerParam({
   name: CONTROL_ROUTE_RECEIPT_HEADER,
   enum: ["1"],
@@ -117,6 +127,13 @@ export const PROFILE_REASONS_HEADER = headerParam({
     "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode.",
 });
 
+export const ACCOUNT_ORDER_HEADER = headerParam({
+  name: CONTROL_ACCOUNT_ORDER_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`.",
+});
+
 export const FAILURE_CODES_HEADER = headerParam({
   name: CONTROL_FAILURE_CODES_HEADER,
   enum: ["1", "2", CONTROL_FAILURE_CODES_VERSION],
@@ -140,7 +157,8 @@ export const ATTACHMENT_INPUT_LIMITS_HEADER = headerParam({
 export const THREAD_ATTACHMENTS_HEADER = headerParam({
   name: CONTROL_THREAD_ATTACHMENTS_HEADER,
   enum: ["1"],
-  description: "Send 1 for recorded turn attachment metadata, without paths or delivery claims.",
+  description:
+    "Send 1 for recorded turn attachment metadata, and for the count of files offered to Antigravity without observed read output; no paths or delivery claims.",
 });
 
 /**

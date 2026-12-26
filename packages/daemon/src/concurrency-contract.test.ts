@@ -252,7 +252,7 @@ async function createFixture(
     expect(response.ok, JSON.stringify(value)).toBe(true);
     return value;
   };
-  const upload = (): ModelPayloadRef =>
+  const upload = (): Promise<ModelPayloadRef> =>
     resources.publishModel(
       Buffer.from(
         JSON.stringify(
@@ -273,9 +273,9 @@ async function createFixture(
       { prompt, mode: "agent", scope: { kind: "project", root } },
       prompt,
     )) as { jobId: string };
-  const createModel = async (key: string, ref = upload()) =>
+  const createModel = async (key: string, ref?: ModelPayloadRef) =>
     ControlModelOperationDetail.parse(
-      await call("/model-operations", "POST", { request: ref }, key),
+      await call("/model-operations", "POST", { request: ref ?? (await upload()) }, key),
     );
   const detail = async (id: string) =>
     ControlModelOperationDetail.parse(await call(`/model-operations/${id}`));
@@ -372,7 +372,7 @@ describe.each(["sql"] as const)(
         queue: 4,
         admission: { active: { non_model: 24, model: 0 }, queued: { non_model: 4, model: 0 } },
       });
-      const ref = f.upload();
+      const ref = await f.upload();
       const created = await f.createModel("raw", ref);
       const result = await f.done(created.id);
       expect(result).toMatchObject({

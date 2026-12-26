@@ -1,6 +1,7 @@
 import { threadHistoryQuery } from "./thread-history.js";
 import { accountResourceQuery } from "./account-resource-query.js";
 import {
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
   ControlProblem,
   ControlRunControlResponse,
   ModeKind,
@@ -46,6 +47,8 @@ export interface SurfaceRunnerHooks {
   onEvent?: (event: any) => void;
   onInteraction?: (ctx: any) => Promise<any | null>;
   signal?: AbortSignal;
+  /** ACP only: a lost observer does not cancel a daemon run. */
+  disconnected?: AbortSignal;
 }
 
 export interface McpSurfaceRunnerOptions {
@@ -294,7 +297,9 @@ async function recoveryQuery(
   if (!conn) return absentDaemonRecovery(mode, context.beltContext);
   const { addr } = conn;
   const get = async (path: string, runDetail = false): Promise<Record<string, unknown>> => {
-    const res = await controlApiFetch(addr, path);
+    const res = runDetail
+      ? await controlApiFetch(addr, path, { headers: { [CONTROL_THREAD_ATTACHMENTS_HEADER]: "1" } })
+      : await controlApiFetch(addr, path);
     if (res.ok) {
       return runDetail
         ? readRunDetailResponse(res)
@@ -461,15 +466,16 @@ async function recoveryQuery(
 /**
  * Once a run is bound, forward a typed abort cause, defaulting untyped host
  * signals to host_cancelled. Poll ticks preserve aborts that race run-binding.
+ * Answers whether the daemon has taken the cancel.
  */
 export function makeCancelBridge(
   addr: ControlApiAddress,
   signal: AbortSignal,
-): (info: { runId: string }) => Promise<void> {
+): (info: { runId: string }) => Promise<boolean> {
   let posted = false;
   let inFlight = false;
   return async ({ runId }) => {
-    if (posted || inFlight || !signal.aborted || !runId) return;
+    if (posted || inFlight || !signal.aborted || !runId) return posted;
     inFlight = true;
     try {
       const response = await controlApiFetch(addr, `/runs/${encodeURIComponent(runId)}/control`, {
@@ -489,6 +495,7 @@ export function makeCancelBridge(
     } finally {
       inFlight = false;
     }
+    return posted;
   };
 }
 

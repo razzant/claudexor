@@ -12,7 +12,7 @@ import { reclaimClaudeModelScratch } from "@claudexor/harness-claude";
 import { loopStallMessage } from "./daemon-rare-history.js";
 import { logLine } from "./log-line.js";
 import { PidsSnapshotWriter, reapRecordedOrphans, writePidsSnapshot } from "./orphan-reaper.js";
-import { sweepOrphanWorkspaces } from "./orphan-sweeper.js";
+import { sweepOrphanWorkspaces, type OrphanRemoval } from "./orphan-sweeper.js";
 import { preparationQuietFor } from "./thread-preparation-scope.js";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type {
@@ -61,17 +61,16 @@ function lifecycleDiagnostic(
 }
 
 /** Pre-start: kill surviving children of a previous daemon life, then GC
- * envelopes/branches/tmp-homes and model-call prompt files nothing owns anymore. */
+ * envelopes/tmp-homes and model-call prompt files nothing owns anymore. The
+ * answer removes the orphaned envelopes found, for after admission: deleting
+ * their files is the one slow part and decides nothing. */
 export async function runStartupCrashGc(
   deps: Pick<LifecycleDeps, "daemonDir" | "diagnostics" | "logPath"> & {
-    /** Scope roots of the stage-2 prepared global command projection. */
-    knownProjectRoots: () => readonly string[];
-    knownExecutionRoots?: () => readonly string[];
     /** The run-scope index: unresolved scopes of dead daemon generations are
      * settled or disclosed here, BEFORE the workspace sweep. */
     runScopes?: { settleDeadOwners(): Promise<string[]>; list?(): RunScopeEntry[] };
   },
-): Promise<void> {
+): Promise<(signal: AbortSignal) => Promise<void>> {
   const pidsPath = join(deps.daemonDir, "pids.json");
   for (const action of reapRecordedOrphans(pidsPath)) {
     lifecycleDiagnostic(deps, { stage: "crash_gc_reaper", message: `reaper: ${action}` });
@@ -93,17 +92,19 @@ export async function runStartupCrashGc(
       });
     }
   }
+  const swept = (action: string): void =>
+    lifecycleDiagnostic(deps, { stage: "crash_gc_sweep", message: `sweep: ${action}` });
+  let orphans: OrphanRemoval[] = [];
   try {
-    const sweepActions = await sweepOrphanWorkspaces({
-      knownProjectRoots: deps.knownProjectRoots,
-      ...(deps.runScopes?.list
-        ? { quiet: preparationQuietFor({ list: () => deps.runScopes?.list?.() ?? [] }) }
-        : {}),
-      ...(deps.knownExecutionRoots ? { knownExecutionRoots: deps.knownExecutionRoots } : {}),
-    });
-    for (const action of sweepActions) {
-      lifecycleDiagnostic(deps, { stage: "crash_gc_sweep", message: `sweep: ${action}` });
-    }
+    const sweep = await sweepOrphanWorkspaces(
+      deps.runScopes?.list
+        ? preparationQuietFor({ list: () => deps.runScopes?.list?.() ?? [] })
+        : undefined,
+    );
+    sweep.actions.forEach(swept);
+    orphans = sweep.orphans;
+    if (orphans.length)
+      swept(`${orphans.length} orphan envelopes to remove once new work is admitted`);
   } catch (err) {
     lifecycleDiagnostic(deps, {
       stage: "crash_gc_sweep",
@@ -111,6 +112,12 @@ export async function runStartupCrashGc(
       error: err,
     });
   }
+  return async (signal) => {
+    for (const remove of orphans) {
+      if (signal.aborted) return;
+      swept(await remove(signal));
+    }
+  };
 }
 
 /**

@@ -174,6 +174,10 @@ export const REACTIVE_COOLDOWN_SOURCE: Partial<Record<string, QuotaSource>> = {
  * refused usage or credits returned, so only that recheck ends the block. */
 export const REOPENING_UNKNOWN_COOLDOWN_ID = "cooldown:reopening_unknown";
 
+/** The engine's own recheck of a limit that names neither a reset nor a delay. A refusal with no
+ * reopening time is always one, so its `cooldown_until` also says when it was met (INV-135). */
+export const UNDATED_LIMIT_RECHECK_MS = 5 * 60_000;
+
 /** True for both the unscoped `cooldown:reopening_unknown` and any
  * scope-qualified form (`cooldown:reopening_unknown:...`), so readers
  * recognize legacy and scoped unknown-reopening refusals identically. */
@@ -304,9 +308,20 @@ export const QuotaSnapshot = z
   .describe("All independently reported quota windows for one vendor-owned subject.");
 export type QuotaSnapshot = z.infer<typeof QuotaSnapshot>;
 
+/** When a later poll gave the figures of this one again, if only that time was
+ * kept of it. No schema, wire or journal sees the key: the reading keeps its own
+ * `observed_at`, by which it ages for admission. */
+export const POLL_REPEATED_AT = Symbol.for("claudexor.quota.pollRepeatedAt");
+
 /** In-process admission evidence only. It is not a measured quota window or
- * part of the persisted/public QuotaSnapshot contract. */
-export type QuotaAdmissionSnapshot = QuotaSnapshot & { includedUsageDenied?: true };
+ * part of the persisted/public QuotaSnapshot contract. The weekly order alone
+ * reads the last two (INV-135), which block and admit nothing. `datesNoWeek`:
+ * this poll dates the week for no request, or for image requests alone. */
+export type QuotaAdmissionSnapshot = QuotaSnapshot & {
+  includedUsageDenied?: true;
+  datesNoWeek?: "any_request" | "ordinary_usage";
+  [POLL_REPEATED_AT]?: string;
+};
 
 /** Stable vendor-window identity, independent of its measured value, reset,
  * label and observation time. Unknown applicability is not representable as

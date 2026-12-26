@@ -639,7 +639,7 @@ describe("agy run with attachments", () => {
     expect(events.some((event) => event.type === "message" && event.final)).toBe(false);
   });
 
-  it("keeps a possible exposure typed when the resumed conversation does not match", async () => {
+  it("keeps a possible exposure typed on the resumed conversation mismatch itself", async () => {
     const root = fixtureRoot();
     observed.scenario = "mismatch-after-read";
     const events = await collect(
@@ -648,16 +648,31 @@ describe("agy run with attachments", () => {
         attachments: [blob(root, "a.png", "image/png", png("a"))],
       }),
     );
-    expect(events.some((event) => event.payload?.["code"] === "resume_identity_mismatch")).toBe(
-      true,
-    );
+    const [mismatch] = withCode(events, "resume_identity_mismatch");
+    expect(mismatch).toMatchObject({
+      type: "error",
+      error:
+        "agy reported conversation conv-other, not requested conversation conv-requested; response rejected",
+      payload: { native_session_id: "conv-other", requested_session_id: "conv-requested" },
+    });
     // The filtered turn hides the vendor's tool frames; the raw ones still count.
     expect(events.some((event) => event.type === "tool_call")).toBe(false);
-    const [seen] = withCode(events, "agy_attachment_read_observation");
-    expect(seen?.payload?.["attachments"]).toMatchObject([{ calls: 1, with_output: 1 }]);
-    expect(refusals(events)).toEqual([
-      { kind: "delivery_unknown", source: "agy_print", reason: "unreadable_response" },
-    ]);
+    expect(events.some((event) => event.final)).toBe(false);
+    const observations = withCode(events, "agy_attachment_read_observation");
+    expect(observations).toHaveLength(1);
+    const [seen] = observations;
+    expect(seen?.payload).toMatchObject({
+      exposure_possible: true,
+      attachments: [{ calls: 1, with_output: 1 }],
+    });
+    const unknown = {
+      kind: "delivery_unknown",
+      source: "agy_print",
+      reason: "unreadable_response",
+    };
+    expect(mismatch?.request_refusal).toEqual(unknown);
+    expect(refusals(events)).toEqual([unknown]);
+    expect(events.indexOf(seen!)).toBeLessThan(events.indexOf(mismatch!));
   });
 
   it("counts a copy's exact long path while the displayed tool target stays bounded", async () => {
@@ -872,6 +887,46 @@ describe("watchAgyAttachments", () => {
       { kind: "delivery_unknown", source: "agy_print", reason: "provider_error" },
     ]);
   });
+
+  it.each([true, false])(
+    "keeps the vendor's not-retryable refusal beside a possible exposure only (opened=%s)",
+    async (opened) => {
+      const watch = watchAgyAttachments(offered);
+      watch.started();
+      await launch(watch, [
+        ...(opened ? [step(1, "DONE", { ...read("Path", "/p/1.png"), output: "x" })] : []),
+        { event: "result", result: { status: "ERROR" } },
+      ]);
+      const refusal = {
+        kind: "vendor_not_retryable",
+        source: "agy_stderr",
+        error_id: "fx-1",
+      } as const;
+      const refused: HarnessEvent = {
+        ...base,
+        type: "error",
+        error: "agy marked the failed request not retryable: fixture words",
+        request_refusal: refusal,
+      };
+      const out = await deliver(watch, [refused, { ...base, type: "completed" }]);
+      expect(out).toContain(refused);
+      // The last refusal decides the run, so the exposure must not end before it.
+      expect(refusals(out)).toEqual([
+        refusal,
+        ...(opened
+          ? [
+              {
+                kind: "delivery_unknown",
+                source: "agy_print",
+                reason: "provider_error",
+                vendor_refusal: refusal,
+              },
+            ]
+          : []),
+      ]);
+      expect(out.at(-1)?.type).toBe("completed");
+    },
+  );
 
   it("adds nothing when agy never started, or when nothing was offered", async () => {
     const quiet = await deliver(watchAgyAttachments(offered), [

@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog, readRunEvents } from "@claudexor/event-log";
@@ -12,9 +20,11 @@ import {
   envelopeBaseOf,
   readEnvelopeCustody,
   retainedEnvelopeOfRun,
+  retainedSourcesOfRun,
 } from "@claudexor/workspace";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { CandidateRun } from "./candidateEvidence.js";
+import { unsavedOutputHold } from "./captureRefusal.js";
 import {
   flushContinuationTerminal,
   forRun,
@@ -402,6 +412,92 @@ describe("candidate envelope custody (A9)", () => {
     expect(readEnvelopeCustody(envelopeBaseOf(env))?.state).toBe("retained");
     expect(retainedEnvelopeOfRun(runDir, "run-1")?.envelope.id).toBe(env.id);
   });
+
+  it.each([
+    { end: "finished", facts: makeOutcomeFacts("succeeded"), continuable: false },
+    { end: "unfinished", facts: makeOutcomeFacts("failed"), continuable: true },
+  ])(
+    "keeps the source of a file it could not copy when the run is $end (#837)",
+    async ({ facts, continuable }) => {
+      const { kept, wsm, create, events, runDir } = setup(true);
+      const env = await create();
+      const file = join(env.worktree_path, "a.txt");
+      writeFileSync(file, "changed\n");
+      const holder = { runId: "run-1", runDir };
+      const hold = unsavedOutputHold({ wsm, envelope: env, holder, inPlace: false });
+      expect(hold("a.txt")).toEqual({ kept_at: file });
+      const diff = "diff --git a/a.txt b/a.txt\n";
+      await kept.settle(wsm, env, [candidate(env, { diff, errored: continuable })]);
+      await kept.finish(facts);
+
+      // Finished work can still be applied: its source is held to be read, not continued.
+      expect(existsSync(file)).toBe(true);
+      expect(retainedSourcesOfRun(runDir, "run-1").map((held) => held.envelope.id)).toEqual([
+        env.id,
+      ]);
+      expect(retainedEnvelopeOfRun(runDir, "run-1") !== null).toBe(continuable);
+      expect(events.map((event) => event.type)).toEqual(continuable ? ["workspace.retained"] : []);
+    },
+  );
+
+  it.each([
+    ["address", "kept_at", /^recorded in durable custody; its address in this run could not be/],
+    ["custody", "left_at", /^held by this process only/],
+  ] as const)(
+    "holds a source once whose %s cannot be written, and names its files by %s (#837)",
+    async (stage, place, failure) => {
+      const { wsm, create, runDir } = setup(true);
+      const env = await create();
+      const record =
+        stage === "address"
+          ? join(runDir, "attempts/a01/retained-envelope.json")
+          : join(envelopeBaseOf(env), "continuation-custody.json");
+      rmSync(record, { force: true });
+      mkdirSync(join(record, "occupied"), { recursive: true });
+      const retain = vi.spyOn(wsm, "retainEnvelope");
+      const holder = { runId: "run-1", runDir };
+      const hold = unsavedOutputHold({ wsm, envelope: env, holder, inPlace: false });
+      for (const path of ["a.txt", "b.txt"])
+        expect(hold(path)).toEqual({
+          [place]: join(env.worktree_path, path),
+          hold_failure: expect.stringMatching(failure),
+        });
+      expect(retain).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["recorded", "not writable", "without a valid record"])(
+    "in place, keeps the run's own folder and says when a crash could still remove it (%s, #837)",
+    async (keep) => {
+      const repo = initRepo();
+      const wsm = new WorkspaceManager(repo);
+      const env = await wsm.create({ taskId: "task-1", attemptId: "a01", inPlace: true });
+      const file = join(wsm.ensureArtifactDirectory(env), "report.csv");
+      writeFileSync(file, "a,b\n");
+      const holder = { runId: "run-1", runDir: temp("run") };
+      const hold = unsavedOutputHold({ wsm, envelope: env, holder, inPlace: true });
+      const folder = wsm.ownedArtifactRelativeDirectory(env)!;
+      const record = join(envelopeBaseOf(env), "artifact-created.json");
+      if (keep === "not writable") mkdirSync(`${record}.${process.pid}.tmp`);
+      if (keep === "without a valid record") renameSync(record, `${record}.aside`);
+
+      // A project file needs no hold: cleanup never removes it.
+      expect(hold("a.txt")).toEqual({ kept_at: join(repo, "a.txt") });
+      for (const path of [folder, `${folder}/report.csv`])
+        expect(hold(path)).toEqual(
+          keep === "recorded"
+            ? { kept_at: join(repo, path) }
+            : {
+                left_at: join(repo, path),
+                hold_failure: expect.stringMatching(/^left in place by this process only/),
+              },
+        );
+      // With its record back, a cleanup that did not know of the hold would remove the folder.
+      if (keep === "without a valid record") renameSync(`${record}.aside`, record);
+      await wsm.dispose(env);
+      expect(existsSync(file)).toBe(true);
+    },
+  );
 
   it.each([true, false])(
     "a settlement diagnostic leaves another line's failure to the run and drops its own (another line lost: %s)",

@@ -26,7 +26,6 @@ export * from "./threads.js";
 export * from "./projects.js";
 export * from "./journal-fold-policy.js";
 export * from "./command-store.js";
-export * from "./command-scope-roots.js";
 export * from "./runless-turn-recovery.js";
 export * from "./command-authority.js";
 export type { DeferredStartPreparation } from "./deferred-messages.js";

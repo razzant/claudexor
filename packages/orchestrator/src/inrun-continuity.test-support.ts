@@ -46,6 +46,8 @@ type Script = (
   ctx: Spawn & {
     spec: HarnessRunSpec;
     context?: HarnessRunContext;
+    /** Every hook the engine supplied; `context` is set only when a move or consent is open. */
+    hooks: HarnessRunContext;
     emit: (ev: Partial<HarnessEvent>) => HarnessEvent;
   },
 ) => Generator<HarnessEvent> | AsyncGenerator<HarnessEvent>;
@@ -61,6 +63,8 @@ interface Scenario {
   /** The saved quota reserve (`profile_policy.headroom_threshold`; default 1). */
   headroomThreshold?: number;
   rotationEligible?: string[];
+  /** The saved account order (`profile_policy.order`; default: the configured order). */
+  profileOrder?: "weekly_reset_first";
   /** Extra settings of the fake harness entry (e.g. `fallback_model`). */
   harnessSettings?: Record<string, unknown>;
   maxRetries?: number;
@@ -89,7 +93,12 @@ interface Scenario {
   /** The script itself calls `beforeMovedResume` (or never does), as an adapter
    * that refuses or fails before its process exists. Default: marked up front. */
   scriptedLaunch?: boolean;
+  /** The harness also reports a ready API key, so an unpinned `api_key` run is admitted. */
+  apiKeyReady?: boolean;
 }
+
+/** The `profile` a spawn records when its run carries no registry row (the unpinned paid route). */
+export const UNPINNED = "(unpinned)";
 
 export const RESET = "2026-10-06T21:00:00.000Z";
 
@@ -179,6 +188,7 @@ export async function run(scenario: Scenario) {
           profile_policy: {
             limit_action: scenario.limitAction ?? "rotate",
             ...(scenario.rotationEligible ? { rotation_eligible: scenario.rotationEligible } : {}),
+            ...(scenario.profileOrder ? { order: scenario.profileOrder } : {}),
             ...(scenario.headroomThreshold
               ? { headroom_threshold: scenario.headroomThreshold }
               : {}),
@@ -211,7 +221,7 @@ export async function run(scenario: Scenario) {
           known_models: ["m1"],
           ...scenario.capabilities,
         },
-        auth_modes: ["local_session"],
+        auth_modes: scenario.apiKeyReady ? ["local_session", "api_key"] : ["local_session"],
         access_profiles_supported: ["workspace_write", "readonly"],
       });
     },
@@ -222,6 +232,9 @@ export async function run(scenario: Scenario) {
         enabled_intents: ["implement", "repair", "explain", "audit", "plan"],
         auth_sources: [
           { source: "native_session", availability: "available", verification: "passed" },
+          ...(scenario.apiKeyReady
+            ? [{ source: "api_key_env", availability: "available", verification: "passed" }]
+            : []),
         ],
       });
     },
@@ -245,10 +258,12 @@ export async function run(scenario: Scenario) {
     },
     async *runWithContext(spec, context) {
       if (!scenario.scriptedLaunch) {
-        await context?.beforeClaudeResume?.();
+        // As in the Claude adapter, only a resume records its opening.
+        if (spec.resume_session_id) await context?.beforeClaudeResume?.();
         context?.beforeMovedResume?.(spec.env ?? {});
       }
-      const profile = spec.credential_profile!.profile_id;
+      const row = spec.credential_profile?.profile_id ?? null;
+      const profile = row ?? UNPINNED;
       const tryOfProfile = (perProfile.get(profile) ?? 0) + 1;
       perProfile.set(profile, tryOfProfile);
       const ctx: Spawn = {
@@ -263,14 +278,20 @@ export async function run(scenario: Scenario) {
         ({
           session_id: spec.session_id,
           ts: new Date().toISOString(),
-          credential_route: "vendor_native",
-          credential_profile_id: profile,
+          // Like the real adapter: a paid run discloses its route, with or without a row.
+          credential_route:
+            spec.credential_profile?.credential_kind === "api_key" ||
+            (row === null && spec.auth_preference === "api_key")
+              ? "managed_api_key"
+              : "vendor_native",
+          ...(row === null ? {} : { credential_profile_id: row }),
           ...ev,
         }) as HarnessEvent;
       yield* scenario.script({
         ...ctx,
         spec,
         emit,
+        hooks: context,
         context:
           context.beforeMovedResume || context.mayConsentToAccountSwitch ? context : undefined,
       });

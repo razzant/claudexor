@@ -1,9 +1,14 @@
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
 import {
+  type AttemptExecutionEvidence,
   ControlBudgetSnapshot,
   PaidBudget,
   TaskContract,
+  isTerminalLifecycle,
   type DecisionRecord,
 } from "@claudexor/schema";
+import { isVanishedErrno, safeArtifactRoot } from "./artifact-paths.js";
 import { safeReadStructuredArtifact } from "./run-artifact-read.js";
 import { paramsRecord, type DaemonRunRecord } from "./run-record.js";
 import { projectionRead } from "./projection-context.js";
@@ -13,8 +18,12 @@ import {
   type BudgetEventFold,
   controllableSpend,
   decisionCashAnchor,
+  emptyBudgetFold,
+  eventAttemptExecution,
   foldBudgetEvents,
   normalizeLegacyBudgetComponents,
+  reportedCash,
+  statesUnsettledAmounts,
 } from "./budget-valuation.js";
 
 /** Bounded readers pass their own event snapshot; complete projections pass,
@@ -38,13 +47,42 @@ export function budgetSnapshot(
   });
 }
 
+/**
+ * Per-attempt amounts of a terminal run cut before any settlement: its events state
+ * what no decision, telemetry or `budget.cash` does. Unreadable telemetry, a refused
+ * link included, is not proof that the run missed its own accounting, so the events
+ * do not replace it.
+ */
+export function unsettledAttemptExecution(
+  rec: DaemonRunRecord,
+  decision: DecisionRecord | null,
+  { budget }: RunEventFacts,
+): AttemptExecutionEvidence[] | undefined {
+  if (!isTerminalLifecycle(rec.state) || !statesUnsettledAmounts(budget)) return undefined;
+  if (decisionCashAnchor(decision?.budget_summary).spendUsd !== null) return undefined;
+  if (!rec.runDir || budget.attempts.size === 0) return undefined;
+  try {
+    const root = safeArtifactRoot(rec.runDir);
+    // Absence comes from the lstat errno alone; it follows no link.
+    if (root) lstatSync(join(root, "final/telemetry.yaml"));
+    return undefined;
+  } catch (err) {
+    return isVanishedErrno(err) ? eventAttemptExecution(budget) : undefined;
+  }
+}
+
 function computeBudgetSnapshot(
   rec: DaemonRunRecord,
   decision: DecisionRecord | null,
-  fold: BudgetEventFold,
+  read: BudgetEventFold,
   integrity?: RunEventsIntegrity,
   maxBytes?: number,
 ): ControlBudgetSnapshot {
+  // Only the cumulative `budget.cash` outlives a cut prefix. Without one, a tail's
+  // amounts are a part of the total and may have lost the frame that states their
+  // origin, so they give neither cash nor valuation.
+  const partial = integrity?.tailTruncated === true && read.lastCash === null;
+  const fold = partial ? emptyBudgetFold() : read;
   const p = paramsRecord(rec);
   // The ENGINE-EFFECTIVE cap lives in the immutable contract (request input,
   // surface default, or the configured global per-run default); request params
@@ -60,41 +98,40 @@ function computeBudgetSnapshot(
   const anchor = decisionCashAnchor(decision?.budget_summary);
   let spendUsd = anchor.spendUsd;
   let source: "decision" | "events" | "settings" | "unknown" =
-    spendUsd === null ? "unknown" : "decision";
+    spendUsd === null && !anchor.totalUnknown ? "unknown" : "decision";
   // Subscription VALUATION (QA-023c/QA-017b) beside cash — computed by the pure
   // event fold so an UNKNOWN valuation stays null, never a fabricated $0.
   const normalized = normalizeLegacyBudgetComponents(decision?.budget_summary ?? null, fold);
   let { valuationUsd, valuationKnowledge } = normalized;
   let estimated = normalized.cashEstimated;
-  if (spendUsd === null) {
+  // The decision's stated unknown outlives an earlier settlement's certainty.
+  let cashKnowledge = anchor.totalUnknown ? "unknown" : fold.cashKnowledge;
+  if (source === "unknown") {
     // The CASH truth for a decision-less run (plan/ask/explore — they never
     // write a decision record) is the ledger's own `budget.cash` disclosure:
     // cumulative, last-wins, subscription work settles to 0 there (W4.3).
-    // budget.observation ticks are vendor VALUATION — for a subscription run
-    // they are NON-ZERO while the cash truth is $0.00, so summing them as
-    // spend showed valuation under a "real money" label (F4 review lane 1).
-    // They remain only as the LEGACY fallback for runs predating budget.cash
-    // (every new run settles at least once), disclosed as estimated.
-    if (fold.lastCash !== null) {
+    // A run interrupted before its first settlement has only its reported
+    // amounts, each read by its own origin: a list price is never cash.
+    if (partial) {
+      cashKnowledge = "unknown";
+      source = "events";
+    } else if (fold.lastCash !== null) {
       spendUsd = fold.lastCash;
       source = "events";
       estimated = fold.lastCashEstimated;
-    } else if (fold.sawObservation) {
-      spendUsd = fold.observationUsd;
-      source = "events";
-      estimated = true; // valuation-derived: at best an estimate of cash
-    } else if (fold.sawCost) {
-      spendUsd = fold.usageCostUsd;
-      source = "events";
-      estimated = true;
-    } else if (fold.sawUsage) {
-      source = "events";
+    } else {
+      const reported = reportedCash(fold);
+      if (reported) {
+        spendUsd = reported.usd;
+        cashKnowledge ??= reported.knowledge;
+        estimated = true;
+      }
+      if (reported || fold.sawUsage) source = "events";
     }
     if (fold.observationEstimated && fold.lastCash === null) estimated = true;
   }
-  const cashKnowledge = fold.cashKnowledge;
   const controllableSpendUsd = controllableSpend(fold, spendUsd);
-  if (cashKnowledge === "unknown" || anchor.totalUnknown) spendUsd = null;
+  if (cashKnowledge === "unknown") spendUsd = null;
   if (cashKnowledge !== undefined) estimated = cashKnowledge !== "exact";
   const remainingUsd =
     paidBudget.kind === "finite" && controllableSpendUsd !== null
@@ -102,8 +139,10 @@ function computeBudgetSnapshot(
       : null;
   // Disclose when the spend fallback read incomplete/unreadable canonical
   // events (QA-074): a partial event set can silently drop a spend tick, so the
-  // projected spend must never present as clean when its evidence was not.
-  const evidence = integrity ? evidenceLevel(integrity) : "complete";
+  // projected spend must never present as clean when its evidence was not. A
+  // tail that left the spend unknown is as partial.
+  const level = integrity ? evidenceLevel(integrity) : "complete";
+  const evidence = partial && source === "events" && level === "complete" ? "incomplete" : level;
   return ControlBudgetSnapshot.parse({
     cashKnowledge,
     paidBudget,

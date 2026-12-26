@@ -164,6 +164,25 @@
                       }
                     ]
                   },
+                  "limitsObservation": {
+                    "type": "object",
+                    "properties": {
+                      "model": {
+                        "$ref": "#/definitions/ControlModelCatalogQueryResponse/anyOf/0/properties/clientVersion/anyOf/0"
+                      },
+                      "observedAt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "ISO-8601 timestamp string."
+                      }
+                    },
+                    "required": [
+                      "model",
+                      "observedAt"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Present when contextWindow and maxOutputTokens are not from this catalog read but repeat the modelLimits of this login's last result for the same exact model, stated for `model` at observedAt. Only with includeModelLimits=true on the catalog read; without it those numbers are null and this key is absent."
+                  },
                   "inputModalities": {
                     "type": "array",
                     "items": {
@@ -265,9 +284,7 @@
                       "observedAt": {
                         "anyOf": [
                           {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "ISO-8601 timestamp string."
+                            "$ref": "#/definitions/ControlModelCatalogQueryResponse/anyOf/0/properties/models/items/properties/limitsObservation/properties/observedAt"
                           },
                           {
                             "type": "null"

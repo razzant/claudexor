@@ -2,7 +2,7 @@ import { CONTINUITY_PROFILE_LOCATOR_ENV, type AdapterRegistry } from "@claudexor
 import { loadConfig } from "@claudexor/config";
 import type { DiskRetentionReferences, ProjectThreadPort } from "@claudexor/daemon";
 import { type CredentialProfile, type GcHold, type GcNativeHomeReport } from "@claudexor/schema";
-import { noProjectRepoRoot } from "@claudexor/util";
+import { measureSection, noProjectRepoRoot } from "@claudexor/util";
 import { buildRegistry } from "./registry.js";
 import { collectNativeRunSessions, retainedNativeSessions } from "@claudexor/control-api";
 
@@ -89,6 +89,7 @@ export function createNativeHomeRetention(deps: {
           request.signal,
           snapshot.nativeRunDirs,
           seenRunDirs,
+          snapshot.readRunFiles,
         );
         await snapshot.refresh?.();
         if (!canPrune()) throw new Error("native references or setup state changed; homes kept");
@@ -168,7 +169,7 @@ export function createNativeHomeRetention(deps: {
               maxDeletions: remaining,
               canPrune: () => {
                 try {
-                  const current = canPrune();
+                  const current = measureSection("retention.inventory", canPrune);
                   vetoed ||= !current;
                   return current;
                 } catch (error) {

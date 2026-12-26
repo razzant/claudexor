@@ -597,26 +597,20 @@ echo "${id} 1.2.3"
       expect(asked()).toEqual(Array(4).fill(question));
     },
   );
-  it("states Windows limits and holds OpenCode version requests and metadata to V1", async () => {
+  it("states OpenCode's Windows limit and holds its version requests and metadata to V1", async () => {
     const w = vendorFixture();
     roots.push(w.home);
-    for (const [id, issue] of [
-      ["cursor", "Cursor's Windows installer"],
-      ["opencode", "#668"],
-    ]) {
-      const declared = programs.find((p) => p.id === id)!;
-      const program = {
-        ...declared,
-        launchers: [{ name: `absent-${id}-fixture` }],
-        overrideEnv: "ABSENT_FIXTURE_BIN",
-      };
-      const row = await inspectHarness(id!, { ...w.options, program, platform: "win32" });
-      expect(row.actions.install).toMatchObject({
-        available: false,
-        reason: expect.stringContaining(issue!),
-      });
-    }
     const opencode = programs.find((p) => p.id === "opencode")!;
+    const absent = {
+      ...opencode,
+      launchers: [{ name: "absent-opencode-fixture" }],
+      overrideEnv: "ABSENT_FIXTURE_BIN",
+    };
+    const windows = { ...w.options, program: absent, platform: "win32" as const };
+    expect((await inspectHarness("opencode", windows)).actions.install).toMatchObject({
+      available: false,
+      reason: expect.stringContaining("#668"),
+    });
     executable(w.installed, "1.19.5");
     const selected = {
       ...w.options,

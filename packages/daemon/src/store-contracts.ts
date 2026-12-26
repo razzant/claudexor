@@ -29,6 +29,7 @@ import type {
   ThreadTurn,
   TaskGroupPageQuery,
   TaskGroupPage,
+  TurnEnqueueProblem,
 } from "@claudexor/schema";
 export type { TaskGroupPageQuery } from "@claudexor/schema";
 import type { AcceptCommand, FindCommand } from "./command-store.js";
@@ -48,6 +49,7 @@ import type { JournalEventPage, JournalEventPageRequest } from "./store/cursors.
 import type { ThreadClosure } from "./store/thread-closure.js";
 import type { RetirementRefusal } from "./store/thread-retirement.js";
 import type { ResourceUseHolder } from "./store/resource-uses.js";
+import type { LaneLeft, ResumeMap } from "./thread-lane-checkpoints.js";
 export interface ProfileContinuityResult {
   sessions: number;
   checkpoints: number;
@@ -66,11 +68,14 @@ export interface CommandStorePort {
   find(input: FindCommand): JobRecord | null;
   get(id: string): JobRecord | undefined;
   /** `onCommitted` is told at the commit itself with the record written, before
-   * any observer runs (run-deadline/1 takes a terminal's facts then). */
+   * any observer runs (run-deadline/1 takes a terminal's facts then). `refusal`
+   * is committed with the patch on the command's thread turn, if that turn has
+   * neither a run nor a refusal yet (INV-093). */
   update(
     id: string,
     patch: Partial<JobRecord>,
     onCommitted?: (record: JobRecord) => void,
+    refusal?: TurnEnqueueProblem,
   ): JobRecord;
   prune(ids: readonly string[]): void;
   prunedScopeRoots(): string[];
@@ -122,9 +127,9 @@ export interface ResourceStorePort {
     uploadId: string,
     expectedSha256: string | undefined,
     idempotencyKey: string,
-  ): ControlResource;
+  ): Promise<ControlResource>;
   /** Keyed import: begin, read or replay, publishing verified bytes under the same key. */
-  importUpload(raw: unknown, idempotencyKey: string): ControlUploadImport;
+  importUpload(raw: unknown, idempotencyKey: string): Promise<ControlUploadImport>;
   /** Release a managed ordinary ID: no new reference afterwards; accepted holders keep bytes. */
   releaseResource(resourceId: string, raw: unknown): ControlResourceRelease;
   /** `heldBy`: an accepted owner reading its own refs (a released ID it holds still resolves). */
@@ -132,7 +137,7 @@ export interface ResourceStorePort {
   readModel(raw: ModelPayloadRef): Buffer;
   /** Off the request thread. Result GET stays on `readModel` so ACK cannot race it. */
   readModelAsync(raw: ModelPayloadRef): Promise<Buffer>;
-  publishModel(bytes: Uint8Array): ModelPayloadRef;
+  publishModel(bytes: Uint8Array): Promise<ModelPayloadRef>;
   releaseModel(raw: ModelPayloadRef): void;
   expireModel(raw: ModelPayloadRef, expiredAt: string): void;
   listModelResources(): Array<
@@ -259,23 +264,8 @@ export interface ProjectThreadPort {
     problem: import("@claudexor/schema").TurnEnqueueProblem,
     firstCreateOnly?: boolean,
   ): void;
-  resumeMap(
-    id: string,
-    profileId?: string | null,
-  ): Record<
-    string,
-    {
-      sessionId: string;
-      profileId: string | null;
-    }
-  >;
-  resumeMapAuto(id: string): Record<
-    string,
-    {
-      sessionId: string;
-      profileId: string | null;
-    }
-  >;
+  resumeMap(id: string, profileId?: string | null): ResumeMap;
+  resumeMapAuto(id: string): ResumeMap;
   accountBindings(id: string): Record<string, string>;
   recordSession(
     id: string,
@@ -285,6 +275,7 @@ export interface ProjectThreadPort {
     profileId?: string | null,
     movedFrom?: string | null,
     checkpointTurnId?: string | null,
+    originCwd?: string,
   ): void;
   recordLaneCheckpoint(
     id: string,
@@ -292,6 +283,7 @@ export interface ProjectThreadPort {
     profileId: string | null,
     turnId: string,
   ): void;
+  leaveLane(id: string, left: LaneLeft): void;
   laneCheckpoint(id: string, harnessId: string, profileId: string | null): string | null;
   laneCheckpointsForThread(id: string): import("@claudexor/schema").LaneCheckpoint[];
   setTurnContinuity(

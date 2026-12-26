@@ -78,10 +78,11 @@ without reported output, and errors; a reported output is not proof that the
 model received the file. Delivery can be uncertain after a tool step or when a
 launched process ended without a readable vendor terminal. The adapter's own
 permission continuation does not start in those cases, and a run without a usable answer fails
-`delivery_unknown`, so it is not replayed or moved to another account. The
-declared counts and sizes are admission bounds: agy's own per-request media
-budget (its 1.5.32 notes name 24 MiB) can leave media out, and no run was
-qualified at those maxima.
+`delivery_unknown`, so it is not replayed, moved to another account or followed by
+a Plan's next harness; the vendor's own not-retryable refusal stays beside it in
+`vendor_refusal`. The declared counts and sizes are admission bounds: agy's own
+per-request media budget (its 1.5.32 notes name 24 MiB) can leave media out, and
+no run was qualified at those maxima.
 
 Fixtures under `fixtures/` pin the recorded 1.1.13 stream shapes, plus one
 1.5.0 readonly denial recording; see `fixtures/manifest.yaml` for provenance

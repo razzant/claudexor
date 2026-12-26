@@ -187,8 +187,12 @@ export async function prepareRoutedProcessing(
             route: admission.route,
             verification: admission.profileVerification ?? "not_run",
           }) === "subscription_entitlement"
-        : admission.pinnedNative === true;
-      const basis = withheldCostBasis(diagnosticGeneration, entitled, route.processing.costBasis);
+        : admission.pinnedNative === true || admission.autoNativeOnly === "verified";
+      const basis = withheldCostBasis(
+        admission.autoNativeOnly ? "forbidden" : diagnosticGeneration,
+        entitled,
+        route.processing.costBasis,
+      );
       if (basis !== route.processing.costBasis)
         route.processing = { ...route.processing, costBasis: basis };
       // The lane's intent is the earliest typed selection: the Exact Retry

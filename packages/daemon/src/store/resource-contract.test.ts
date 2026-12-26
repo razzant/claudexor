@@ -1,3 +1,4 @@
+import type { ControlResource } from "@claudexor/schema";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -31,7 +32,6 @@ vi.mock("node:fs", async (original) => {
     ...actual,
     readdirSync: vi.fn(actual.readdirSync),
     writeSync: vi.fn(actual.writeSync),
-    openSync: vi.fn(actual.openSync),
     closeSync: vi.fn(actual.closeSync),
   };
 });
@@ -93,7 +93,6 @@ afterEachClosed(async () => {
   vi.useRealTimers();
   vi.mocked(fs.readdirSync).mockReset();
   vi.mocked(fs.writeSync).mockReset();
-  vi.mocked(fs.openSync).mockReset();
   vi.mocked(fs.closeSync).mockReset();
   writeFault.enospcSuffix = "";
   writeFault.closes = 0;
@@ -102,9 +101,9 @@ afterEachClosed(async () => {
     for (const path of ownedRoots) fs.rmSync(path, { recursive: true, force: true });
   };
 });
-function failure(fn: () => unknown) {
+async function failure(fn: () => unknown) {
   try {
-    fn();
+    await fn();
   } catch (error) {
     const e = error as Error & { code?: string; status?: number };
     return { message: e.message, code: e.code, status: e.status };
@@ -129,7 +128,11 @@ describe("SQL ResourceStore contract", () => {
         initial.uploadId,
         chunks(bytes.subarray(0, 31), bytes.subarray(31)),
       );
-      const receipt = first.resources.finalize(initial.uploadId, undefined, `binary-final-${size}`);
+      const receipt = await first.resources.finalize(
+        initial.uploadId,
+        undefined,
+        `binary-final-${size}`,
+      );
       await first.close();
       const second = await resourceFixture(path);
       fixtures.push(second);
@@ -141,20 +144,13 @@ describe("SQL ResourceStore contract", () => {
       });
       expect(restored.equals(bytes)).toBe(true);
       expect(
-        second.resources.finalize(initial.uploadId, undefined, `binary-final-${size}`),
+        await second.resources.finalize(initial.uploadId, undefined, `binary-final-${size}`),
       ).toEqual(receipt);
     },
   );
 
   it("maps file ENOSPC to store_full, closes descriptors and preserves the cancelled receipt", async () => {
     const f = await fixture();
-    vi.mocked(fs.openSync).mockImplementationOnce(() => {
-      throw Object.assign(new Error("full"), { code: "ENOSPC" });
-    });
-    expect(() => f.resources.create(uploadRequest, "no-space")).toThrow(
-      expect.objectContaining({ code: "store_full", status: 507 }),
-    );
-    expect(f.store.prepare("SELECT 1 FROM upload").get()).toBeUndefined();
     const initial = f.resources.create(uploadRequest, "stream-full");
     writeFault.closes = 0;
     writeFault.enospcSuffix = `${initial.uploadId}.part`;
@@ -171,25 +167,29 @@ describe("SQL ResourceStore contract", () => {
     expect(fs.existsSync(join(f.store.paths.uploads, `${initial.uploadId}.part`))).toBe(false);
     // The successfully recovered ordinary upload still works after the failed write.
     const recovered = await uploaded(f, "recovered");
-    expect(f.resources.finalize(recovered.uploadId, undefined, "recovered-final").sizeBytes).toBe(
-      4,
-    );
+    expect(
+      (await f.resources.finalize(recovered.uploadId, undefined, "recovered-final")).sizeBytes,
+    ).toBe(4);
   });
 
   it("matches the frozen oracle's exact replies, replay conflicts, digest checks and public status", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-10-10T10:00:00Z"));
     async function scenario(
-      store: Pick<ResourceStorePort, "create" | "write" | "status" | "finalize" | "resolve">,
+      store: Pick<ResourceStorePort, "create" | "write" | "status" | "resolve"> & {
+        finalize(
+          ...args: Parameters<ResourceStorePort["finalize"]>
+        ): ControlResource | Promise<ControlResource>;
+      },
     ) {
       const request = { kind: "file", mime: "text/plain", name: "note.txt", sizeBytes: 4 };
       const create = store.create(request, "create");
       await store.write(create.uploadId, chunks("te", "st"));
       const written = store.status(create.uploadId);
-      const digestFailure = failure(() =>
+      const digestFailure = await failure(() =>
         store.finalize(create.uploadId, `sha256:${"0".repeat(64)}`, "bad-sha"),
       );
-      const resource = store.finalize(create.uploadId, undefined, "finalize");
+      const resource = await store.finalize(create.uploadId, undefined, "finalize");
       const attachments = store.resolve([{ resourceId: resource.resourceId }]).map((a) => ({
         ...a,
         path: basename(a.path),
@@ -197,7 +197,7 @@ describe("SQL ResourceStore contract", () => {
       }));
       const second = store.create(request, "second");
       await store.write(second.uploadId, chunks("test"));
-      const duplicate = store.finalize(second.uploadId, undefined, "duplicate");
+      const duplicate = await store.finalize(second.uploadId, undefined, "duplicate");
       return {
         create,
         written,
@@ -206,10 +206,10 @@ describe("SQL ResourceStore contract", () => {
         attachments,
         duplicate,
         createReplay: store.create(request, "create"),
-        finalizeReplay: store.finalize(create.uploadId, undefined, "finalize"),
-        status: failure(() => store.status(create.uploadId)),
-        createConflict: failure(() => store.create({ ...request, name: "other" }, "create")),
-        finalizeConflict: failure(() => store.finalize("other", undefined, "finalize")),
+        finalizeReplay: await store.finalize(create.uploadId, undefined, "finalize"),
+        status: await failure(() => store.status(create.uploadId)),
+        createConflict: await failure(() => store.create({ ...request, name: "other" }, "create")),
+        finalizeConflict: await failure(() => store.finalize("other", undefined, "finalize")),
       };
     }
     ids.counters.clear();
@@ -229,8 +229,8 @@ describe("SQL ResourceStore contract", () => {
   it("retains model bytes exactly, enforces purpose/digest, shares blobs and releases metadata truthfully", async () => {
     const f = await fixture();
     const bytes = Buffer.from('{"secret":"sk-proj-' + "x".repeat(70) + '"}');
-    const a = f.resources.publishModel(bytes);
-    const b = f.resources.publishModel(bytes);
+    const a = await f.resources.publishModel(bytes);
+    const b = await f.resources.publishModel(bytes);
     expect(f.resources.readModel(a)).toEqual(bytes);
     expect(() => f.resources.resolve([{ resourceId: a.resourceId }])).toThrow(/purpose/);
     expect(() => f.resources.readModel({ ...a, sizeBytes: 1 })).toThrow(/does not match/);
@@ -255,7 +255,7 @@ describe("SQL ResourceStore contract", () => {
     const plan = () => queryPlan(f.store, MODEL_READY_RESOURCES_SQL).join("\n");
     const throughState = /SEARCH resource USING INDEX resource_expiry \(state=\?\)/;
     expect(plan()).toMatch(throughState);
-    const first = f.resources.publishModel(Buffer.from("payload"));
+    const first = await f.resources.publishModel(Buffer.from("payload"));
     const template = readResourceRow(f.store, first.resourceId)!;
     const sql: SqlWriteContext = {
       prepare: f.store.prepare.bind(f.store),
@@ -299,7 +299,7 @@ describe("SQL ResourceStore contract", () => {
       "image-upload",
     );
     await first.resources.write(upload.uploadId, chunks(bytes));
-    const image = first.resources.finalize(upload.uploadId, undefined, "image-finalize");
+    const image = await first.resources.finalize(upload.uploadId, undefined, "image-finalize");
     const imageRef = {
       resourceId: image.resourceId,
       sha256: image.sha256,
@@ -312,7 +312,7 @@ describe("SQL ResourceStore contract", () => {
     expect(first.resources.listModelResources().map((ref) => ref.resourceId)).toEqual([
       image.resourceId,
     ]);
-    const modelRef = first.resources.publishModel(bytes);
+    const modelRef = await first.resources.publishModel(bytes);
     await first.tick();
     first.resources.releaseModel(modelRef);
     await first.resources.drainCleanup();
@@ -348,7 +348,7 @@ describe("SQL ResourceStore contract", () => {
       "content",
     );
     await f.resources.write(upload.uploadId, chunks(text));
-    const resource = f.resources.finalize(upload.uploadId, undefined, "fixture-finalize");
+    const resource = await f.resources.finalize(upload.uploadId, undefined, "fixture-finalize");
     const [attachment] = f.resources.resolve([{ resourceId: resource.resourceId }]);
     expect(attachment?.name).toBe(".env");
     expect(fs.readFileSync(attachment!.path, "utf8")).toBe(text);
@@ -380,7 +380,7 @@ describe("SQL ResourceStore contract", () => {
   it("uses pure import row reducers and never scans metadata directories on reads", async () => {
     const f = await fixture();
     const initial = await uploaded(f);
-    const r = f.resources.finalize(initial.uploadId, undefined, "f");
+    const r = await f.resources.finalize(initial.uploadId, undefined, "f");
     const rr = readResourceRow(f.store, r.resourceId)!;
     const ur = readUploadRow(f.store, initial.uploadId)!;
     const before = f.store.owners.generationOf(`blob:${r.sha256.slice(7)}`);

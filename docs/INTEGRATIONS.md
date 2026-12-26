@@ -44,8 +44,9 @@ request `view=accounts&includeInputClasses=true` and read
 none. Without this opt-in the source responses keep their previous shapes. Each
 class gives `mime_types`, `max_bytes` (decoded bytes per block), `max_count`
 (blocks in the whole request, history included), `transport` and the message
-`roles` that may carry it. It describes what the adapter verifies and forwards,
-not whether a model, subscription or account accepts the data.
+`roles` that may carry it. An optional `max_turn_bytes` gives a combined media
+bound for a request using that class. This is a structural declaration;
+version checks and model or account acceptance are separate.
 
 Codex declares WAV, MP3, M4A, WebM audio and Ogg audio, up to 52,428,800 decoded
 bytes (50 MiB) per block and 128 blocks across the request, in `user` and `tool`
@@ -64,8 +65,17 @@ Responses also limits the combined audio of a request by its own measure (the
 upstream Codex client budgets about 23 minutes in total). That refusal arrives
 as `invalid_request` with `vendorCode` `audio_too_large`; which history audio to
 drop is the caller's choice. Assistant messages and native replay cannot carry
-input audio. Invalid input fails before dispatch, naming the message and part
-but never the data. A provider refusal is returned without a text-only retry.
+input audio. An input this source cannot take fails before dispatch as
+`unsupported_input` (not retryable), and nothing is sent. Its context gives
+`messageIndex` and `partIndex` of the first such part, a `reason`
+(`audio_type`, `audio_form`, `audio_encoding`, `audio_too_large`,
+`audio_too_long`, `too_many_audio`, `audio_role`, `image_form`, `image_detail`,
+`image_role` or `content_type`), any limit it broke, and `modelInput`:
+`encoding_invalid`, `limit_exceeded`, `role_unsupported` or `source_undeclared`.
+It never repeats the data. Ask again without that part, or convert it first: a
+24-bit WAV, for example, must become 16-bit. A malformed request that no input
+caused stays `invalid_request`. A provider refusal is returned without a
+text-only retry.
 The caller owns frame selection and transcoding; this does not add video
 transport.
 
@@ -208,7 +218,8 @@ requiring one can return `catalog: null`. A larger window can cost more;
 unpriced context selection cannot dispatch under `paid_fallback: never` or a
 zero paid budget, including in standalone and sealed reviews. The same price
 rule applies when the final native argument exactly matches a selector's
-expansion. Only the selector requests a separate Cursor config folder.
+expansion. Among model choices, only the selector requests a separate Cursor
+config folder.
 Disconnecting ends the caller's read without cancelling other readers. Daemon
 shutdown ends the opt-in read with a retryable `503 daemon_stopping`.
 
@@ -271,8 +282,16 @@ architecture reference. For a caller this means:
 
 - Allow for startup latency. A healthy step can first run three `auth status`
   checks (account admission, catalog and dispatch) and a prompt-free picker
-  read. Cold preparation may also query `--help` and `--version` with provider
-  keys and selectors removed. Only the inference launch receives the conversation.
+  read. Auto ranks the connected logins by what is already known and stops at
+  the first that is signed in and lists the model, so their number alone adds
+  nothing. Each login passed over adds its own check, and its picker read if it
+  is signed in. Send a selector exactly as a catalog row's `id` shows it: for
+  one the first login does not list, such as `opus` where the row is
+  `opus[1m]`, every step checks and reads the others until one lists it, and
+  all of them if none does. `opus` and `opus[1m]` can differ in context window,
+  so the engine does not replace one with the other. Cold preparation
+  may also query `--help` and `--version` with provider keys and selectors
+  removed. Only the inference launch receives the conversation.
 - Repeated requests can consume extra quota. `usage` gives the CLI's top-level
   counters. They can omit auxiliary calls that contribute to `total_cost_usd`.
   A helper in `modelUsage` does not identify the answering model. On a visible
@@ -285,17 +304,63 @@ architecture reference. For a caller this means:
   or restarted it, and the quota may already be spent. Any other doubtful stream
   is withheld the same way. Creating another operation to try again is your
   decision.
+- A conversation that is too long returns `context_overflow` (`failure.cause`
+  `context_overflow`, scope `request`), so shorten it before the next
+  operation; `terminalReason` tells the two refusals apart. `blocking_limit` is
+  the CLI's own size check, normally before it sends anything.
+  `prompt_too_long` is the provider's HTTP 400. Read the code whatever the
+  `outcome` is. The outcome is `failed`, with generation `not_started`, when
+  nothing in the stream points to an earlier request. After an attempt that the
+  CLI repeated or a line that could not be read it is `unknown`, as it is for a
+  `blocking_limit` whose result does not itself count zero use, and after
+  output `incomplete`: the size refusal stands, but an earlier request may have
+  used quota.
+- If `post:model-operations` in `GET /v2/operations` advertises
+  `includeModelLimits`, create the operation with `includeModelLimits=true` to
+  receive `modelLimits` in its result; without it the result keeps its earlier
+  shape. It gives the `contextWindow` and `maxOutputTokens` that
+  the installed CLI states for the answering `model` on that login, not a
+  provider measurement. A request refused before generating names none, and
+  neither does a model whose price the CLI does not know, because it reports
+  assumed numbers for those. Numbers stated for another context selector than you
+  selected are left out too. `model` is the CLI's own row name and may lack the
+  `[1m]` you asked with.
+- `firstInputTokens` in `modelLimits`, when present, is the input the provider counted
+  for the first response of that launch, cache reads and writes included. Use it
+  to calibrate your own estimate of how large a request becomes. Do not use
+  `usage.input_tokens` for that: it is the total of the launch and grows with
+  every internal correction. The field is neither a billing total nor a count of
+  requests, and catalogs never repeat it. It is absent after a retry, a resumed
+  reply or a model substitution and whenever the stream's own counts do not add
+  up, so treat a missing value as unknown and keep your last calibration.
 - Functions travel as text. A structured reply is accepted only from the CLI's
   native structured-output carrier, which enforces one fixed top-level shape.
   The engine also checks declared function names, object arguments and required
   properties, so validate arguments against your own schema before executing a
   call. A function with `strict: true` is refused as `unsupported_parameter`
   while functions are offered (`toolChoice: "none"` omits them).
-- The raw source advertises a `user`/`tool` image class. Send base64 data URLs
+- The raw source takes inline images and PDF in `user` and `tool` messages.
+  Send images as base64 data URLs
   (PNG, JPEG, GIF or WebP, at most 5 MiB each and 20 per request including
-  history, `detail` omitted or `auto`). PDFs, other files
-  and remote URLs are refused as `unsupported_input` before dispatch and never
-  stripped. `maxOutputTokens`, `temperature`, `serviceTier` and
+  history, `detail` omitted or `auto`). For PDF on Claude Code 2.1.353 or newer:
+  `{"type":"file","file":{"filename":"report.pdf","file_data":"data:application/pdf;base64,…"}}`
+  or `{"type":"input_file","file_data":"data:application/pdf;base64,…"}` (optional
+  `filename` in the flat form). Use canonical standard base64 with padding when
+  required. The native document follows its numbered record part; the adapter
+  resends history in order. At most ten PDFs per request, with a 20 MiB decoded
+  limit per PDF and across all PDFs and images combined. File IDs, paths, other
+  file types and remote URLs are refused before launch. An input this source
+  cannot take fails as `unsupported_input` (not retryable) with a `reason` and the
+  same `modelInput` words as [Codex audio](#caller-owned-model-operations), and
+  nothing is sent. `messageIndex` and `partIndex` name the part at fault. They are
+  absent when no single part is: `too_many_images`, `pdf_media_too_large` (the
+  combined limit) and `pdf_cli_version` (Claude Code is too old for PDF). An image
+  or PDF whose bytes are damaged or not what they claim is `image_encoding` or
+  `pdf_encoding`. Agent attachments use
+  the separate [document ingress](#document-ingress-and-resource-references).
+  The PDF wire is covered by adapter fixtures; a live raw-model read with a
+  managed login remains unverified.
+- `maxOutputTokens`, `temperature`, `serviceTier` and
   `processingPreference` are refused as `unsupported_parameter`; `cacheKey` is
   accepted and not applied (Codex submits it). `reasoningEffort` resolves against
   the installed CLI's `--effort` list.
@@ -304,10 +369,50 @@ architecture reference. For a caller this means:
   sending only the turn's text would change the input. Resend the turn without the
   field for stateless replay. The request's own `nativeContinuation` is accepted
   and ignored; the result carries null when the request carried the field.
-- The CLI places the prompt-cache breakpoints. On stock CLI 2.1.353 against a
-  loopback provider the two system-prompt breakpoints stayed stable across
-  launches and the history breakpoint moved as the conversation grew, so budget
-  for resending the whole history at every step. Real cache hits and
+- To let the provider reuse the history, send `options.cachePrefixMessages`: how
+  many leading messages (system and developer ones included) you will send again
+  unchanged in the next step. Put a clock, cost facts or anything else that
+  changes per step after them. One cache breakpoint goes where they end, except
+  among the leading system and developer messages: those become one system
+  prompt, sent ahead of the history, and no separate mark fits between them. With
+  `[system rules, developer "cost: $1", user, …]`, a new cost in the second
+  message changes that prompt, and the whole history is written again even with
+  `cachePrefixMessages: 1`. Send such a message after the unchanged ones. Without
+  the option only the system prompt is reusable and each step writes the whole
+  history again, even if it only grew. The next step can read that prefix when:
+  - it runs on the same account with the same model, functions, `toolChoice`,
+    `parallelToolCalls` and `reasoningEffort`, and starts after the previous
+    reply began;
+  - it repeats those messages exactly, including string versus parts;
+  - its own breakpoint is at most 19 content blocks further on. A message is one
+    block and each image or PDF in it adds two. Beyond that the provider does not look
+    back, and the history is written again once;
+  - no image or PDF was added or removed anywhere in the conversation, the tail
+    included.
+- `options.promptCacheTtl` (`5m` or `1h`) sets the lifetime of every cache
+  entry the step writes, the CLI's own included. Omitted beside
+  `cachePrefixMessages`, a lifetime set in the daemon's own environment
+  applies, else `5m`; with both options omitted the CLI's default stands (one
+  hour on a subscription within its included usage, otherwise five minutes). At
+  [list
+  prices](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing)
+  a five-minute write costs 1.25 times and a one-hour write 2 times uncached
+  input, and a read 0.1 times or less, so an hour pays when steps are often
+  more than five minutes apart. How a subscription weighs them is not
+  published. `promptCacheTtl` in the result's `appliedOptions` returns the
+  lifetime the usage reported when all writes had the same one;
+  `usage.cached_input_tokens` and `usage.cache_write_tokens` show the effect.
+- Send either cache option only if the model's `supportedOptions` lists it. An
+  older engine rejects the unknown field, and Codex, which caches prefixes by
+  itself, refuses both as `unsupported_parameter`. Claude Code lists them by
+  its installed version: `promptCacheTtl` from 2.1.242, `cachePrefixMessages`
+  from 2.1.355. On an older one the step is served without the breakpoint.
+  Native controls in the daemon's environment still apply:
+  `FORCE_PROMPT_CACHING_5M` makes every entry five minutes, and
+  `DISABLE_PROMPT_CACHING` removes the breakpoint too, as does
+  `DISABLE_PROMPT_CACHING_<FAMILY>` for a model of that family and for an alias
+  the selected catalog does not resolve. The breakpoint and its shared prefix are
+  proven with the stock CLI against a loopback provider; real cache hits and
   subscription usage have not been measured.
 - Three views list Claude models and answer different questions. A selected-account
   read of the `claude` source catalog captures the CLI picker afresh (identical
@@ -319,10 +424,21 @@ architecture reference. For a caller this means:
   explicit Accounts refresh or a restart discards it. Check `observedAt`; only the
   selected-account read is current, and it is the one a model operation selects
   on. A row shows that the picker lists the model for that login, not
-  entitlement; context window, output limit and input modalities stay unknown, and
-  an explicit model the picker omits can still be attempted without
-  `inputRequirements`. The picker cannot prove that field: it is not a provider
-  catalog and has `accountFingerprint: null`. The Agent catalog
+  entitlement; input modalities stay unknown, and an explicit model the picker
+  omits can still be attempted without `inputRequirements`. The picker names no
+  limits either. After a step
+  answered, a selected-account read repeats that login's last `modelLimits` on
+  every row that resolves to the same exact model, with `limitsObservation`
+  (`model`, `observedAt`) as the mark. Add `includeModelLimits=true` to that read
+  or to `view=accounts`; otherwise the rows keep their older shape with null
+  limits, even with `includeAdmission=true`. The accounts view shows what was known when it was
+  retained. A sign-in change, a Claude program change or a daemon restart forgets
+  the numbers. Until the first answer a caller has to size requests itself.
+  The picker cannot prove `inputRequirements`: it is not a provider catalog and
+  has `accountFingerprint: null`. Pin and Auto can submit inline PDFs without
+  that field, using the ordinary managed-login checks and the PDF version check.
+  A caller that requires positive model/account evidence receives a pre-dispatch
+  refusal in either mode; `inputClasses` cannot stand in for it. The Agent catalog
   (`GET /v2/harnesses/:id/models`, id `claude`) adds frozen hint rows and caches
   for an hour, and its account view keeps retained observations. Use the Agent
   views to choose Agent models and the source views to decide what a model
@@ -372,6 +488,10 @@ release.
 vendor's current copy when missing. `harness update <id> --yes --json` runs its
 own declared updater or installs when missing. Either accepts
 `--vendor-version <exact>` only where the adapter declares that capability.
+An installer that changes more than the program (Cursor's on Windows) also needs
+`--accept-installer-effects`, once the host has shown its user the effects that
+`--dry-run --json` returns in `limitations`. Without it the response carries
+`installer_effects_not_accepted`, and nothing was downloaded or started.
 The valid CLI response is one JSON object: `ok`, `harness`, `dryRun` plus the
 shared `HarnessMaintenanceEvidence`. Vendor output is bounded/redacted in
 `progress`; streamed progress goes to stderr. Failed preparation keeps the
@@ -382,7 +502,7 @@ catalog. `GET /v2/maintenance/harnesses` returns `{observedAt, harnesses}`.
 Every row supplies `selection` (path, realPath, self-reported version,
 versionOutput and override provenance), `newest` (not_read, available with
 version/time, or unavailable with time/problem), and `actions` (install, update,
-exactVersion). Each action has `available`, a one-sentence `reason` when absent,
+exactVersion). Each action has `available`, a `reason` when absent,
 and display-only `commands`. Exec previews contain command/args; script
 previews contain URL/interpreter/args. Exact previews use `{version}` for the
 caller's input, and conversion may use `{installedProgram}` for the replacement
@@ -400,7 +520,11 @@ failure does not remove an available Update action.
 
 `POST /v2/maintenance/operations` takes `{harness,target:{kind:"latest"}}` or
 `{harness,target:{kind:"version",version:"1.2.3"}}` and a stable Idempotency-Key.
-A repeated key/body rejoins; a changed body conflicts. Acceptance returns a
+A repeated key/body rejoins; a changed body conflicts. This request has no field
+for that consent: both actions of such an installer are unavailable in the
+inventory, and a new `latest` request gets 409 `installer_effects_not_accepted`
+before it is queued. Where the CLI could run one, both reasons state the effects
+and the commands that accept them on the engine's machine. Acceptance returns a
 handle, not completion. Read `/v2/maintenance/operations/:id` or POST its
 `/cancel` route. The operation has id/harness/state/timestamps and the same
 evidence as the direct CLI: phase, target, requester, installationHome,
@@ -419,9 +543,11 @@ the actual command. A successful install requires the selected program to
 answer its own version probe. Re-read doctor/readiness after maintenance.
 Package-manager copies whose own verb only advises retain that sentence in the
 result; the host must not invent a package-manager action. Windows routes cover
-Claude, Codex, Antigravity, Grok and Copilot. Cursor CLI on Windows is installed
-and updated with Cursor's own tools: its actions are unavailable with that
-reason, and the installed build is selected and started (#667). OpenCode's
+Claude, Codex, Cursor, Antigravity, Grok and Copilot. Cursor's serve a missing
+program and the build its root launcher starts; an override, another selected copy
+and a refused build get neither action, with the path and the reason. A Cursor
+installer that puts no new, startable copy of its build in place returns
+`program_verification_failed`, even with exit code 0 (#667). OpenCode's
 second line and unattended Windows installation (#668) remain unsupported.
 OpenCode commands and conversion replacements stay on 1.x; an Update that leaves
 another major selected returns `program_unsupported_major` with its change kept.
@@ -538,13 +664,14 @@ Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
 The default wire shape remains readable by 6.2.0 clients.
 `X-Claudexor-Failure-Codes: 3` adds `native_attachment_unavailable` and the
-transport behind possible native-media delivery. Version `2` adds
+transport behind possible native-media delivery, with the vendor's own refusal
+(`vendor_refusal`) when it gave one. Version `2` adds
 `claude_native_resume_journal_unavailable` to version `1` (`delivery_unknown`,
 `provider_refused`, and `process_argument_too_large`). Unreadable codes become
 `null`; unfamiliar refusal details are omitted, while category, message and
 next actions stay readable. This applies to run reads, history and route health.
 Current handshakes advertise the preferred version in the response header of the
-same name. The CLI uses it on that connection and otherwise keeps version `2`.
+same name. The CLI uses it on that connection and otherwise keeps version `2`. Update the daemon alongside the CLI: a daemon that predates version `2` treats it as absent and returns `code: null` for the version `1` codes.
 The Mac app negotiates on connect, starting at `1` without that header.
 External clients can also discover the advertised versions in the operation
 catalog. MCP retains its earlier failure vocabulary even when its
@@ -1037,6 +1164,38 @@ binding, model, mode, paid budget or auth preference can change, and never a
 forecast for another model (see
 [Credential profiles](ARCHITECTURE.md#credential-profiles-inv-135-unified-account-model)).
 
+A harness can opt into the
+[account order](ARCHITECTURE.md#account-order-weekly-reset-first)
+`weekly_reset_first`, which prefers the account whose current seven-day quota
+window resets soonest. Without it the order is `default`.
+
+- Set it with `claudexor settings set harness.<id>.profile_order <order>`, or with
+  `POST /v2/settings` and `{"harnesses":{"<id>":{"profileOrder":"<order>"}}}`.
+  The macOS app has **Account order** in the harness's row under Settings →
+  Harnesses. Writing `default` removes the stored key.
+- `GET` and `POST /v2/settings` answer with `harnesses.<id>.profileOrder` and with
+  `profileOrders`, the values each listed harness accepts. Only harnesses with a
+  usage poll are listed (`agy`, `claude`, `codex`); `weekly_reset_first` for
+  another one is refused with HTTP 400 `invalid_request`. These fields need no
+  opt-in header, so a client that validates answers against the JSON Schemas of
+  6.11 or earlier has to update them with the engine. An engine without the
+  setting omits both, refuses a write of `profileOrder` and refuses a config file
+  with the stored key, so write `default` before installing one.
+- Send `X-Claudexor-Account-Order: 1` on `GET /v2/account-pools` or
+  `GET /v2/credential-profiles` (with or without `snapshot=true`) to receive
+  `accountPools[].order`, the order `next_up` was picked by. Both come from one
+  calculation, so read them together instead of joining `next_up` with a separate
+  Settings read. A harness that cannot apply a stored order reports `default`.
+  Without the header a pool keeps its earlier shape, `harness_id` and `next_up`.
+  An engine without the setting ignores the header, so a missing `order` says
+  nothing. The CLI and the MCP `claudexor_accounts` tool send it. The text of
+  `claudexor accounts` and `claudexor profiles` names the order only when it is
+  not `default`, as `pool order (default model, weekly_reset_first)`.
+- Under `weekly_reset_first` the `route.account.pool_selected` event of an
+  ordinary pick adds `weekly_resets_at`, the picked account's date or null. The
+  default order adds no field, and neither does a spent account taken for approved
+  credits.
+
 The MCP `claudexor_accounts` tool projects the structured Accounts response
 against its advertised union before returning it to the SDK. This is a
 server-owned compatibility boundary: additive fields from a newer engine are
@@ -1508,9 +1667,9 @@ problem adds `context.turnRetryable: true` and the stored turn has
 `POST /v2/threads/:id/turns/:turnId/retry` starts a new job and preflight for
 the same refused tail turn. The original create key replays its refusal.
 Sealing an undispatched start removes obsolete Retry guidance without replacing
-its cause or a prior nonretryable refusal's repair instructions. A claimed job
-stopped or failed at its start barrier cannot offer Retry if it held a deadline,
-even one that had not expired.
+its cause or a prior nonretryable refusal's repair instructions. A job stopped
+while queued, or a claimed job stopped or failed at its start barrier, cannot
+offer Retry if it held a deadline, even one that had not expired.
 A definite refusal before command acceptance, including failure to reserve its
 deadline, has no command to Retry even if the HTTP request is retryable.
 It leaves the plan open for a new answer after repair. A failed read after
@@ -1617,6 +1776,10 @@ one native call. This applies directly to Swift SDK history turns, not to run su
 In HTTP use `X-Claudexor-Route-Receipt: 1`; the deadline and reply-preview
 headers are separate. The CLI and packaged MCP still request precise deadline facts,
 not Claude reply previews. MCP retains previews an embedded runner already supplied.
+A turn whose earlier messages could not be passed to the model has
+`continuity.degraded: true`. The CLI and MCP return it by default. In HTTP, here and on
+`GET /v2/threads/:id`, ask for it with `X-Claudexor-Continuity-Degraded: 1`. No other
+header adds it, so a strict reader of the earlier turn shape keeps working.
 The route option does not change cursors, deadline reasons or apply permissions.
 Limits are 1–20 (default 20); no selector reads
 the newest turns. `aroundTurnId` / `--around` returns the anchor and earlier turns;
@@ -1706,9 +1869,13 @@ row budget. Names unfit for display are blank. The projection reveals no
 storage paths, attachment bytes or claim of model delivery. With the same opt-in,
 history can also show `run.agyUnconfirmedAttachmentReadCount`: the largest number
 of offered files without observed read output in any one retained Antigravity
-status. macOS shows the warning on the turn. No warning means that no such
-positive count was observed in the available events. Read errors still
-fail typed; unavailable facts never become a zero receipt count. These reads
+status. Run detail (`GET /v2/runs/:id`) reports it under the same header as
+`agyUnconfirmedAttachmentReadCount`, and so do CLI `--json` and the terminal
+`--json-stream` frame. The terminal, macOS, ACP (live and when it reopens a
+session) and the text of an MCP run result show the warning itself. MCP structured
+results and `claudexor_thread_history` keep their released shape without the count.
+No warning means that no such positive count was observed in the available events.
+Read errors still fail typed; unavailable facts never become a zero receipt count. These reads
 never start a daemon or submit model work. The full cursor, revision and client
 reconciliation contract is in [Architecture](ARCHITECTURE.md#bounded-thread-history).
 
@@ -1739,9 +1906,9 @@ explicit pool must admit every mandatory file on every selected lane.
 | --- | --- |
 | OpenRouter | Chat Completions video, audio, images and PDF; the PDF requests OpenRouter's `native` engine, not paid OCR. |
 | OpenAI's official Chat Completions endpoint | Inline WAV/MP3 and PDF on that wire; custom compatible servers do not inherit this capability. The combined PDF limit is 50 MB. |
-| Codex app-server | Native WAV, MP3, M4A, WebM audio and Ogg from stable 0.145.0, with proof from the selected thread's model catalog. Up to 20 clips and 20 MiB combined audio; WAV is PCM16, up to 20 minutes. Auto authentication does not fall back to API-key billing for audio. Select the key explicitly to use it. Images request original detail from 0.155.0. Legacy `exec` refuses audio. Codex document references give file access, not native PDF. |
-| Claude Code | Inline PDF documents and images in the same stream-JSON user prompt, with Claude Code 2.1.353 or newer for PDF. Up to 10 PDF files and 20 MiB total across attachments in a PDF turn. |
-| Antigravity CLI print | Gives the model paths to exact copies of PNG, MP4 and PDF for `read_file` on 1.6.1 or newer, with unchanged access rules. It records observed exact-path reads and reported outputs, not model ingestion. Standalone audio is not declared on this route. |
+| Codex app-server | Native WAV, MP3, M4A, WebM audio and Ogg from stable 0.145.0, with proof from the selected thread's model catalog. Up to 20 clips and 20 MiB combined audio; WAV is PCM16, up to 20 minutes. With audio, Auto authentication on the default login does not fall back to API-key billing for the run's own sends, including a long thread's summary and Deep Scan synthesis. Select the key explicitly to use it. Built-in review is a separate request without the recording: on Auto it may use the key when the login is unavailable, unless `paid_fallback` is `never` or the paid budget is $0. Images request original detail from 0.155.0. Legacy `exec` refuses audio. Codex document references give file access, not native PDF. |
+| Claude Code | Inline PDF documents and images in the same stream-JSON user prompt, with Claude Code 2.1.353 or newer for PDF. Up to 10 PDF files and 20 MiB total across attachments in a PDF turn. Once the model may have received the PDF, an attempt without a usable answer ends `delivery_unknown`, and so does a wrong resumed conversation. |
+| Antigravity CLI print | Gives the model paths to exact copies of PNG, MP4 and PDF for `read_file` on 1.6.1 or newer, with unchanged access rules. It records observed exact-path reads and reported outputs, not model ingestion. Once the model may have opened a copy, an attempt without a usable answer ends `delivery_unknown`: Claudexor does not send the file again on its own, and a Plan does not start its next harness. A wrong resumed conversation ends the same way, and the vendor's own not-retryable refusal stays inside it as `vendor_refusal`. Standalone audio is not declared on this route. |
 
 The CLI keeps local and uploaded attachments in flag order. When a local path
 contains a comma, an existing regular file wins over splitting it into a list.
@@ -1760,7 +1927,9 @@ the command to continue from any folder, carrying explicit per-turn harness,
 primary, profile and model choices. If the first turn is refused, reuse the
 reported thread ID instead of creating another thread. `--new-thread` cannot join a task group.
 A later turn on the stateless HTTP route gets the earlier turns as a size-bounded
-text record before its question. A native resumed session may retain whatever
+text record before its question. A process that reads files gets that record as a
+path; either form says that earlier turns' files are not attached again.
+A native resumed session may retain whatever
 the vendor carries; Claudexor never reattaches the file implicitly on a new turn.
 Supply the same resource explicitly to send it again. The HTTP request has 180 s
 from its POST to the whole answer, upload included. The media POST does not
@@ -1771,6 +1940,15 @@ warning and next actions in the released failure shape. Stop or a run deadline
 still ends `cancelled`; after dispatch it likewise warns to check provider
 activity before trying again. A stop before dispatch sends no POST. Known
 connection refusal, 429 and text-only requests keep their ordinary retry policy.
+Codex audio (`source: codex_app_server`) and Claude Code PDF turns
+(`source: claude_stream_json`) end the same way when the model may have received
+the file and no usable answer came back: the PDF does not go to another Claude
+account. An HTTP 4xx answer other than 408 and 421 is an ordinary Claude failure when
+the CLI's whole output was read and shows no model work, thinking included, so a spent
+usage limit still moves the turn and its PDF to the next eligible account, in a resumed
+session too. A compaction the CLI began, or input tokens (cached ones included) counted beside the
+refusal, stop that move: the file may have been read. Images alone carry no such stop: a retry sends
+them again together with the text.
 An explicit model refusal answers an Ask with its reported usage and is not retried.
 In the app, a file no selected lane accepts
 names the one that would (OpenRouter as a manual lane from Auto) and is picked
@@ -2890,8 +3068,7 @@ Claudexor state or envelopes. Codex points native runs at a Claudexor-dedicated
 the operator's ordinary Codex CLI/app Keychain session. Claude points at the
 vendor config and uses the macOS login Keychain; Cursor uses the vendor's own
 file credential store under the selected Claudexor-owned profile HOME with
-`AGENT_CLI_CREDENTIAL_STORE=file`, while its mutable config/session state stays
-in the profile's scoped `CURSOR_CONFIG_DIR`/`CURSOR_DATA_DIR`. The host Cursor
+`AGENT_CLI_CREDENTIAL_STORE=file`. The host Cursor
 OS-Keychain login is retired and is never probed, bridged, or claimed as a
 route. Claudexor's API-key store and Claude setup-token source are separate
 routes with their own typed readiness and route-specific injection.
@@ -3235,7 +3412,9 @@ owns whether and how the bytes reach its model. Resource links remain references
 Bad base64 refuses before uploading, while a daemon format/admission refusal
 comes back with its code and next actions. Blocked/failed
 daemon outcomes return ACP `refusal` plus typed `_meta.claudexor`
-run/status/apply evidence rather than a false `end_turn`.
+run/status/apply evidence rather than a false `end_turn`. A turn that ended
+before it had a run, such as one cancelled in the queue, reports
+`_meta.claudexor.runId` as `null`; a job id never stands in for it.
 Terminal turns also carry the exact validated RunFacts receipt at
 `_meta.claudexor.runFacts` (`null` for active runs and legacy runs without a
 receipt). A missing/404 or transport-unavailable detail keeps the receipt
@@ -3246,6 +3425,21 @@ the typed `detailProblem`.
 The same projection distinguishes deadline exhaustion from user cancellation:
 a terminal `cancelled` lifecycle with `wall_clock_exceeded` returns ACP
 `refusal`, while an explicit ACP/session Stop returns `cancelled`.
+A client that disconnects during a prompt leaves the run to the daemon, on every
+platform. Explicit `session/cancel`, `session/close` and prompt cancellation
+requests ask the daemon to stop the run, by its run or job id, even before the
+daemon has answered the turn. When the bridge detects a lost answer during a
+cancel, it makes one final lookup, even if an earlier lookup is still in flight.
+It never sends the turn again. If the client leaves
+right after a cancel, the bridge stays for up to 35 seconds to pass it on, and
+asks again if the daemon refuses. When that time runs out it stops polling
+and ends with an error; a cancel already sent can still be taken.
+It also ends with an error if the prompt fails first. The bridge may be killed
+before any of that, so only the run's own state shows that it stopped. If a
+client leaves or cancels before its turn is sent, no further upload step and no
+turn follow. The bridge then tries to delete an unfinished upload, unless its
+create or finalize is still unanswered when the bridge ends; attachments already
+finalized can remain in the daemon.
 
 Tool activity streams as `tool_call` (`in_progress`) followed by one closing
 `tool_call_update`. `claudexor acp serve` reads it from the run's own event
@@ -3551,8 +3745,10 @@ list and without observed tool or thinking activity leaves the source holder
 in place.
 On macOS and Windows, native recovery after an unproved moved-session launch can
 remain unavailable indefinitely; use the retained evidence packet while custody is open.
-Continue to another profile uses an evidence packet if a predecessor's writer
-evidence or the accepted transcript prefix cannot be verified, as described in
+If an in-run transfer lacks writer proof, Agent and Ask stop before moving
+files. The holder keeps the session for a later native Continue. A separate
+Continue on another eligible profile uses an evidence packet if the writer
+evidence or the accepted transcript prefix still cannot be verified. See
 [continuation custody](ARCHITECTURE.md#claude-moved-session-custody).
 To omit the flag for all runs, set
 `harnesses.claude.allow_account_switch: false` in `config.yaml` (absent = on).
@@ -3568,21 +3764,21 @@ Events: `system/init` → `started` (carries `native_session_id` for
 `rate_limit`/`transient` enrichment); `assistant` content blocks → `message` /
 `thinking` / `tool_call` (Edit/Write family also → `file_change`; TodoWrite
 and Task tools also carry plan progress); `user` tool_result blocks →
-`tool_result`; terminal `result` → `usage` + the FINAL `message`;
-`stream_event` text deltas → `payload.delta === true` messages. Finality: the
-terminal `result` is the typed final answer — `final: true` is stamped ONLY on
-a success result (`structured_output` verbatim when present, else the result
-text); error subtypes never claim finality. `error_max_turns` is one typed
-`error` carrying `turn_limit` (the run ends `interrupted / turn_limit_reached`
-and is never resumed under the same cap; ARCHITECTURE, context signals), and
-structured-output retries exhausted stay a benign conformance outcome, not a
-run failure. Deltas: only MAIN-conversation `content_block_delta`/`text_delta`
+`tool_result`; terminal `result` → `usage` + the FINAL `message`, or one `error`
+for an API failure (`authentication_failed` on a bare HTTP 401); `stream_event`
+text deltas → `payload.delta === true` messages. Finality: the terminal `result`
+is the typed final answer — `final: true` marks ONLY a success result
+(`structured_output` verbatim when present, else the result text), never an error
+subtype. `error_max_turns` is one typed `error` carrying `turn_limit` (the run
+ends `interrupted / turn_limit_reached` and is never resumed under the same cap;
+ARCHITECTURE, context signals); exhausted structured-output retries stay a benign
+conformance outcome. Deltas: only MAIN-conversation `content_block_delta`/`text_delta`
 frames surface (flagged `delta`); subagent frames (`parent_tool_use_id`) and
 block/lifecycle frames never do. A complete message follows only a block the
 CLI completes: a stream cut short leaves its fragments without one.
-On the ordinary unpinned `fail` / `ask` path, a typed rate-limit observation
-can itself populate transient telemetry. A transient-exhaustion report on that
-path can therefore describe a quota refusal without a preceding transport failure.
+On the ordinary unpinned `fail` / `ask` path, a typed rate-limit observation can
+itself populate transient telemetry, so a transient-exhaustion report there can
+mean a quota refusal without a transport failure.
 Speech identity: the parser keys only observed main-conversation lifecycles.
 Each `message_start` … `message_stop` is one response incarnation, and each
 text block in it (`content_block_start` … `content_block_stop`) gets one opaque
@@ -3810,8 +4006,8 @@ searches it as the first of Cursor's declared folders: after the engine-managed
 folders, `~/.local/bin` and the folders of adapters whose ids sort before
 `cursor`, and before the inherited PATH. `LOCALAPPDATA`, the search path,
 `CLAUDEXOR_CURSOR_BIN`, and the scoped `HOME` and Cursor folders below are read
-under any capitalization, from a supplied environment too. Cursor's `.cmd`
-and `.ps1` launchers never run: the engine starts the build in `versions` with
+under any capitalization, from a supplied environment too. The engine never runs
+Cursor's `.cmd` and `.ps1` launchers: it starts the build in `versions` with
 the newest date in its name (a one- or two-digit month and day, with or without
 a time of day, which orders nothing), as those scripts choose it, through that
 build's own `node.exe` and `index.js`. It sets `CURSOR_INVOKED_AS` as the scripts
@@ -3829,17 +4025,31 @@ reason; another program later on the PATH is still found. Builds
 the installer staged for a running agent stay staged until Cursor's own launcher
 promotes them. When no version answers, discovery and doctor add the resolver's
 reason for each skipped file, masked as diagnostics are, and a login that cannot
-start gives the same reason. With a scoped HOME on Windows, runs, model lists
+start gives the same reason. A run in a scoped HOME always gets a
+`CURSOR_CONFIG_DIR`, that HOME's unless the caller set one: without it the CLI
+follows `XDG_CONFIG_HOME` to another folder. With a scoped HOME on Windows, runs, model lists
 and the API-key smoke give Cursor `USERPROFILE`, `APPDATA`, `CURSOR_CONFIG_DIR`
 and `CURSOR_DATA_DIR` under that HOME unless the caller set them;
 `LOCALAPPDATA` keeps the installed program. The `agent` launchers are never
 decoded, so Grok's
 `agent` switch cannot take this route, and this alias fallback adds no Windows
 `agent.exe` discovery.
-Wire: `cursor-agent -p --output-format stream-json <sandbox
-args> [--stream-partial-output]` with the composed prompt on piped stdin (no
+Wire: `cursor-agent -p --output-format stream-json <sandbox args>
+[--stream-partial-output] [--resume <chat>]` with the composed prompt on piped stdin (no
 positional prompt or native system-prompt flag — instructions ride a delimited
-prompt prefix; Full uses the native disabled-sandbox arguments). Events: `system/init` →
+prompt prefix; Full uses the native disabled-sandbox arguments). A chat is
+`<CURSOR_CONFIG_DIR>/chats/<md5 of the working folder>/<id>/store.db` (its real path;
+on Windows the path as given, where another spelling is another chat folder); when that
+file is missing, cursor-agent 2026.12.15 starts an empty chat there under the
+requested id and reports success, hence the adapter's `resumeStore`. The turns of
+a thread on an account share the chats of its lane; an ordinary Agent turn reaches
+them through a link in a config folder made for that run, beside copies of its
+account's `cli-config.json`, `permissions.json` and `mcp.json`, and what the CLI
+writes to those copies goes with the folder. A folder named
+only by the host's own `CURSOR_CONFIG_DIR` is never looked up, because a run with
+`env_inheritance: clean` does not get that name; continuing a chat kept there takes
+the packet.
+Events: `system/init` →
 `started` (session id under
 `chatId`/`chat_id`/`session_id`, version-tolerant); `assistant` →
 `message` — with `--stream-partial-output`, a frame with `timestamp_ms` and
@@ -3903,8 +4113,13 @@ generic `error` events — honest degradation, never invented status.
 --model <slug> --mode <plan|accept-edits> --add-dir <cwd>` with the composed
 prompt on piped stdin, without a print flag (agy 1.1.13 selects print mode
 from non-empty non-TTY stdin)
-(`--dangerously-skip-permissions` for full access; `--conversation <id>`
-resumes). agy keeps only the first 192,000 bytes of a larger piped prompt,
+(`--dangerously-skip-permissions` for full access). `--conversation <id>`
+resumes a conversation in the folder it was created in: from another folder with
+its own `--add-dir`, agy 1.6.1 on macOS reports the new one in `init.cwd` but
+still runs shell commands in the first, and fails them once that is removed.
+Claudexor therefore passes the id only to a run in the creation folder and
+[starts a new conversation from the recorded work](ARCHITECTURE.md#7-control-api)
+anywhere else. agy keeps only the first 192,000 bytes of a larger piped prompt,
 counting a 15-byte wrapper (measured on 1.1.13 through 1.5.3; also all 24
 retained inputs of an 8 November 2026 triage). Input over Claudexor's conservative
 128 KiB limit is therefore never sent inline: the caller's instructions and
@@ -4082,7 +4297,9 @@ continuation or an account rotation — except when the try's reconciled termina
 failure is a classified inference-quota limit (`Third-party quota reached` /
 `Individual quota reached`), which takes precedence over `vendor_not_retryable`
 so rotation and cooldown still apply (an earlier quota step superseded by an
-independent non-quota terminal error retains `vendor_not_retryable`). Any other
+independent non-quota terminal error retains `vendor_not_retryable`). When that
+try may also have opened an offered attachment copy, its refusal is
+`delivery_unknown` and this one stays in its `vendor_refusal`. Any other
 record or value, malformed JSON,
 the same line in model text or a warning without a voiced failure decides
 nothing.
@@ -4116,8 +4333,10 @@ stops with `policy_changed` or `policy_unverifiable` and preserves the saved
 confirmation (including Turn 0 of an explicit resume and conflicting IDs across frames
 of a fresh turn): mismatched or conflicting IDs or vendor output before `init` reject
 foreign finals, prevent continuation, and cannot be overridden by a late `init`
-(explicit resume mismatches surface `resume_identity_mismatch`; fresh-turn conflicts
-surface `agy_conversation_id_conflict`). On unconfirmed continuations, raw spend is
+(explicit resume mismatches surface `resume_identity_mismatch`, with
+`mismatch_after_possible_effects` on the receipt once the turn had worked, or when that error
+carries `delivery_unknown` because an offered attachment may have been read; fresh-turn
+conflicts surface `agy_conversation_id_conflict`). On unconfirmed continuations, raw spend is
 preserved without subtracting `previousUsage`, and runloop errors plus
 `termination_unconfirmed`/`spawn_failed` diagnostics ride the terminal `completed`
 beside the saved `permission_denial`; an independent `vendor_not_retryable` or vendor
@@ -4511,7 +4730,7 @@ subscription sessions are always preferred.
 | `CLAUDEXOR_CODEX_NATIVE_HOME` / `CLAUDEXOR_CLAUDE_NATIVE_DIR` | adapters | Explicit Claudexor-owned Codex profile or Claude native config directory overrides. |
 | `CLAUDEXOR_FAKE_NATIVE_STORE` | fake harness | Test fixture store where `fake-session` writes its own session files; absent means none are written. |
 | `CLAUDEXOR_PROFILE_LOCATOR` | engine → adapter `continuity` (internal, never a child env) | The registry `isolation_locator` of the credential profile whose store holds (or will hold) a native session, named by the engine on the EnvMap it hands to the adapter's `continuity.locate` / `continuity.move`; the adapter maps it onto its own vendor store variable. Users never set it. |
-| `CLAUDEXOR_CONTINUITY_PROFILE_KIND` / `CLAUDEXOR_CONTINUITY_HELD_FILE` | engine → adapter `continuity` (internal, never a child env) | The holder's registered credential kind and, when known, its exact saved transcript path. Claude uses these to locate the preceding OAuth session instead of guessing its store from the next lane's environment. |
+| `CLAUDEXOR_CONTINUITY_PROFILE_KIND` / `CLAUDEXOR_CONTINUITY_HELD_FILE` | engine → adapter `continuity` (internal, never a child env) | The credential kind for a row without a locator or an admitted API-key or setup-token route without a row, and the holder's saved transcript path when known. Claude uses those facts to distinguish scoped stores from the default login. No credentials are included. |
 | `CLAUDEXOR_RUN_SCOPE_<id>` | orchestrator / daemon (internal child env) | The run's process-scope marker (`CLAUDEXOR_RUN_SCOPE_<32 hex>=1`), minted before the first launch and carried into every harness child and preparation Git child of the run (it survives `clean` inheritance, which also forwards an enclosing host's markers of the same grammar). A daemon outlives any run, so the CLI launcher sheds an inherited run marker, and a host that starts `claudexord` itself must too: otherwise the daemon's recorded groups and descendants attach to the inherited marker and only the environment census reaches its runs' processes. At the run's terminal and at the next daemon start after a crash, every live process still carrying it — plus the groups and descendants the daemon recorded — is ended by measured identity before the run's terminal is published, and the outcome is disclosed in `final/process_scope.yaml` (best-effort evidence: when that write fails the verdict is still published and the run has no record) (on macOS the census reads the environments only of processes no older than the scope, selected by `ps` elapsed time so that both sides come from the same clock at the same moment; a process older than the run cannot carry its marker; a backward wall-clock step of more than a minute during the run can hide a marker-only member) (INV-144; `completeness` is `complete` only on Linux when the census read every same-uid environment, `not_provable` on macOS and Windows or after an unreadable or deadline-bound census). `GET /v2/runs/:id` always carries `summary.processScope`: the compact record once the run is terminal and the record is readable and valid, otherwise an explicit `null` that means unknown, never clean (the run is still live, the record is absent — a run that predates it or whose write failed — or it is unreadable or invalid); engines that predate the field omit the key, which is equally unknown, and the generated JSON Schema lists the property as optional (it declares a default of `null`) although this engine always sends it. The list projection (`GET /v2/runs`) always leaves `processScope` null — read the detail. `summary.processScopeLater` is the latest later, separately bounded settlement attempt the live owning daemon made after the terminal (`final/process_scope_later.yaml`, beside the unchanged terminal record; null when none ran or it is unreadable: unknown, never clean). The index is written compactly; a row the engine cannot parse stays in `entries` verbatim and unknown. A host that must act while the daemon is dead may read `daemon/run-scopes.json` (`{ "schema_version": 1, "entries": [ ... ] }`; per entry `run_id` (`thread-preparation:<job id>` for a thread turn's worktree preparation, which has no run), `marker`, `state` (`open` \| `unresolved`), `opened_at` (ISO time: the floor the daemon uses while no lstart birth exists), `scope_start` (lstart text or null), `root_groups[{pgid, leader_pid, leader_birth \| null, leader_identity?}]` — `leader_identity` is the daemon's opaque kernel birth token, comparable only by the daemon's own identity helper; the rows are the bases in force, not a history: a group proven empty when its leader closed by itself leaves them — and `captured[{pid, pgid, birth}]`, where a group id is a basis only above 1 and `pgid: -1` marks a row whose group was proven empty (it still counts by pid and birth; among one pid's rows it never follows a row with a basis, so the last row of a pid is its live generation's); births in the C-locale `ps -o lstart=` spelling. A host without the identity helper, when `leader_birth` is null: a live process with `pid == pgid` cannot be verified as the recorded leader, so skip that group; when no process with `pid == pgid` is alive, the group's remaining members born at or after the floor belong to the scope, because the kernel never hands out a pid that is still a live process-group id) and end recorded members by measured identity. Users never set it. |
 | `CLAUDEXOR_MAINTENANCE_PROTOCOL` | CLI (internal child env) | Enables durable before-mutation acknowledgments between the maintenance service and its custodied CLI child. Users never set it. |
 | `CLAUDEXOR_MAINTENANCE_EVIDENCE` | CLI (internal protocol marker, not an environment variable) | Prefix on stderr evidence frames acknowledged by the parent before the child may mutate the installation. |

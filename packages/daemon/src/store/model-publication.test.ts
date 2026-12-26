@@ -43,14 +43,27 @@ vi.mock("node:fs", async (original) => {
       }
       return (actual.readFileSync as (...args: unknown[]) => unknown)(path, ...args);
     }) as typeof actual.readFileSync,
-    writeSync: ((...args: unknown[]) => {
-      const written = (actual.writeSync as (...args: unknown[]) => number)(...args);
-      if (fault.afterWrite) {
-        fault.afterWrite = false;
-        fault.active = true;
-      }
-      return written;
-    }) as typeof actual.writeSync,
+  };
+});
+
+// The result's bytes reach the disk on the pool; the fault arms right after them.
+vi.mock("node:fs/promises", async (original) => {
+  const actual = await original<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      const write = handle.write.bind(handle) as (...args: unknown[]) => Promise<unknown>;
+      handle.write = (async (...args: unknown[]) => {
+        const written = await write(...args);
+        if (fault.afterWrite) {
+          fault.afterWrite = false;
+          fault.active = true;
+        }
+        return written;
+      }) as typeof handle.write;
+      return handle;
+    },
   };
 });
 
@@ -240,7 +253,7 @@ describe("new model result publication with unavailable legacy upload keys", () 
       );
       await first.graph.resources.write(upload.uploadId, chunks(bytes));
       const input = payloadRef(
-        first.graph.resources.finalize(
+        await first.graph.resources.finalize(
           upload.uploadId,
           `sha256:${sha256Hex(bytes)}`,
           "caller-finalize",

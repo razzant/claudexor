@@ -16,6 +16,7 @@ import type {
   QuotaAdmissionSnapshot,
 } from "@claudexor/schema";
 import type { loadConfig } from "@claudexor/config";
+import type { EventLog } from "@claudexor/event-log";
 import type {
   AdapterRegistry,
   CredentialEvidenceAuthority,
@@ -25,7 +26,8 @@ import type {
 import type { PreProgressRefusalMemory } from "./pre-progress-refusal.js";
 export { AdmissionProfileProbes } from "./account-admission-probes.js";
 import type { ProfileProbe } from "./account-admission-probes.js";
-import type { RunInput } from "./orchestrator.js";
+import { applicableCredentialUnusable } from "./account-evidence.js";
+import type { OrchestratorDeps, RoutedAdapter, RunInput } from "./orchestrator.js";
 import { OrchestratorCredentials } from "./orchestrator-credentials-cluster.js";
 
 export { OrchestratorCredentials };
@@ -49,6 +51,71 @@ export function reviewerProfileResolver(
   input: Omit<ReviewerProfileResolutionInput, "repoRoot" | "signal">,
 ) => Promise<CredentialProfile | null> {
   return (input) => credentials.preflightReviewerProfile({ repoRoot, signal, ...input });
+}
+
+/** What a lane's admission tells its spawn about the account (`laneAccount`). */
+export type AdmittedLane = RoutedAdapter["quotaAdmission"] &
+  Pick<RoutedAdapter, "diagnosticGeneration" | "refusedLogins">;
+
+/** The lane of one chain of attempts, which keeps the logins the vendor refused in it, with or
+ * without the cross-run ledger. A sibling, a synthesis or a new run has a chain of its own. */
+export function chainLane(lane: RoutedAdapter): RoutedAdapter {
+  return { ...lane, refusedLogins: new Set() };
+}
+
+/** The lane of a race's synthesis: free of what the candidates' chains saw, it goes by the
+ * cross-run ledger as a new run does. While that ledger holds the refusal of the login this lane
+ * was admitted on, the synthesis takes a fresh choice without it; a newer sign-in clears that. */
+export function synthesisLane(
+  lane: RoutedAdapter,
+  credentials: Pick<OrchestratorCredentials, "vendorQuotaObservations">,
+  deps: Pick<OrchestratorDeps, "credentialUnusable">,
+): RoutedAdapter {
+  const refusedLogins = new Set<string>();
+  const { profile, model, route } = lane.quotaAdmission;
+  const quota = credentials.vendorQuotaObservations();
+  const unusable = deps.credentialUnusable?.();
+  if (profile && applicableCredentialUnusable(profile, { quota, unusable, model, route }))
+    refusedLogins.add(profile.profile_id);
+  return { ...lane, refusedLogins };
+}
+
+/** The account a lane spawns on: the one `model` was admitted on or, for another model and once
+ * the vendor refused that login in this chain, a fresh choice without the refused ones. */
+export async function laneAccount(
+  credentials: Pick<OrchestratorCredentials, "preflightProfile" | "poolApiKeyRoute">,
+  admission: AdmittedLane | undefined,
+  lane: {
+    input: RunInput;
+    harnessId: string;
+    model: string | null;
+    log: EventLog | undefined;
+    defaultRoute: "local_session" | "api_key" | null;
+  },
+): Promise<{ profile: CredentialProfile | null; forcedApiKeyRoute: boolean }> {
+  const { input, harnessId, model } = lane;
+  const refused = admission?.refusedLogins;
+  // Q3=A: the PAID api_key route serves ONLY the EXPLICIT api_key preference (the
+  // user's paid election, or the sole permitted service of an empty/exhausted pool),
+  // never silently under auto, which terminalizes typed instead; the admission's
+  // route carries the verdict.
+  if (admission?.model === model && !refused?.has(admission.profile?.profile_id ?? "")) {
+    const { profile, route } = admission;
+    return { profile, forcedApiKeyRoute: profile === null && route === "managed_api_key" };
+  }
+  const profile = await credentials.preflightProfile(
+    input,
+    harnessId,
+    model,
+    lane.log,
+    lane.defaultRoute,
+    admission?.diagnosticGeneration,
+    undefined,
+    undefined,
+    refused,
+  );
+  const forcedApiKeyRoute = profile === null && credentials.poolApiKeyRoute(input, harnessId);
+  return { profile, forcedApiKeyRoute };
 }
 
 /** The slice of the Orchestrator this cluster reads; accessor functions so the
@@ -82,9 +149,10 @@ export interface CredentialResolutionHost {
  * rotated row — the next turn then provisions a fresh lane for that row and
  * its `--resume` silently starts over. Only a spec that actually RUNS in a
  * lane home is re-keyed: an isolated envelope keeps its disposable scoped
- * home (sessions are never retained there), and an in-place agent turn keeps
- * the native environment (adapters derive per-row state homes from the
- * resolved profile itself).
+ * home. An ordinary in-place Agent keeps its native HOME; the resolver supplies
+ * only what that account's session store takes from its lane (`laneConfigEnv`).
+ * What the previous lane gave goes, even when the next account takes nothing:
+ * a key must not start in the store of the login before it.
  */
 export function rotatedSpecInLaneHome(
   previous: HarnessRunSpec,
@@ -99,5 +167,9 @@ export function rotatedSpecInLaneHome(
   const previousLane = laneEnvFor(previous.credential_profile?.profile_id ?? requestedProfileId);
   if (!previousLane || previous.env?.["HOME"] !== previousLane["HOME"]) return rotated;
   const rotatedLane = laneEnvFor(rotated.credential_profile?.profile_id ?? null);
-  return rotatedLane ? { ...rotated, env: { ...rotated.env, ...rotatedLane } } : rotated;
+  if (!rotatedLane) return rotated;
+  const kept = Object.entries(rotated.env ?? {}).filter(
+    ([key, value]) => previousLane[key] !== value,
+  );
+  return { ...rotated, env: { ...Object.fromEntries(kept), ...rotatedLane } };
 }

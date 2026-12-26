@@ -10,6 +10,7 @@ import {
   HarnessEvent,
   HarnessRunSpec,
   isModelContextSelectorForHarness,
+  resumeNeedsRecordedFile,
   type Attachment,
 } from "@claudexor/schema";
 import { RequestRequirementsResolver } from "@claudexor/orchestrator";
@@ -22,6 +23,11 @@ it("keeps schema context-selector recognition aligned with every built-in adapte
       supportsModelContextSelectors(adapter),
     );
   }
+});
+
+it("keeps the harnesses whose resume needs a recorded file aligned with every built-in adapter", () => {
+  for (const [harness, adapter] of buildRegistry({ includeFakes: false }))
+    expect(resumeNeedsRecordedFile(harness), harness).toBe(adapter.resumeStore !== undefined);
 });
 
 async function collect<T>(iter: AsyncIterable<T>): Promise<T[]> {

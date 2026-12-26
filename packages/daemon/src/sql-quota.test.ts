@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
 import {
   ControlQuotaResponse,
+  POLL_REPEATED_AT,
   QuotaSnapshot,
   observedResourceFacet,
   type QuotaFreshness,
@@ -218,6 +219,30 @@ describe("native Codex quota evidence", () => {
     expect(recovered.codexCredits.facts(CODEX_TARGET.profile_id).payer).toBeUndefined();
   });
 
+  it("tells a poll before a reset from one after it in the same millisecond, through SQL reopen (INV-135)", async () => {
+    const { store, ledger } = await fixture();
+    const clock = () => new Date(time);
+    const registry = new QuotaRegistry(ledger, [], clock);
+    const [poll] = codexPoll(0.5, true).snapshots;
+    const seen = (owner: QuotaRegistry) => [
+      owner.readAdmission().snapshots[0]!.freshness,
+      owner.read().snapshots[0]!.freshness,
+    ];
+    registry.upsert(poll!);
+    registry.invalidateAccountResources(CODEX_TARGET);
+    for (const owner of [registry, new QuotaRegistry(ledger, [], clock)])
+      expect(seen(owner)).toEqual(["unknown", "stale"]);
+    // The same answer, read again on the same tick, is evidence about the account after its reset.
+    registry.upsert(poll!);
+    expect(seen(registry)).toEqual(["fresh", "fresh"]);
+    await store.close();
+    const reopened = new QuotaRegistry((await fixture()).ledger, [], clock);
+    expect(seen(reopened)).toEqual(["fresh", "fresh"]);
+    // Once it has only aged it is stale to routing too, and a stale poll may date a week.
+    time += 300_001;
+    for (const owner of [registry, reopened]) expect(seen(owner)).toEqual(["stale", "stale"]);
+  });
+
   it("keeps only the matching balance historical after depletion, a delayed poll and SQL reopen", async () => {
     const { store, ledger, generation } = await fixture();
     const sibling = { ...CODEX_TARGET, profile_id: "sibling" };
@@ -360,6 +385,136 @@ describe("native Codex quota evidence", () => {
       freshness: "fresh",
       observed_at: at(time - START),
     });
+  });
+});
+
+describe("what the weekly order alone keeps of a poll (INV-135)", () => {
+  const [MARK, UPSERTED] = ["quota.poll.undated", "quota.snapshot.upserted"];
+  const target = { harness: "claude", profile_id: "fixture" };
+  const clock = () => new Date(time);
+  const poll = () => ({ ...snapshot(), observed_at: clock().toISOString() });
+  const marks = (ledger: SqlEventLedger) => ledger.records(0, [MARK]).map((row) => row.payload);
+  const claude = (registry: QuotaRegistry) =>
+    registry.readAdmission().snapshots.find((s) => s.source === "claude_oauth_usage")!;
+  /** For which requests each source's stored reading dates no week. */
+  const undated = (registry: QuotaRegistry) =>
+    Object.fromEntries(registry.readAdmission().snapshots.map((s) => [s.source, s.datesNoWeek]));
+
+  it("keeps one mark a row through SQL reopen, until the row's next poll or its removal", async () => {
+    const first = await fixture();
+    const registry = new QuotaRegistry(first.ledger, [], clock);
+    registry.upsert(codexPoll(0.5, true).snapshots[0]!);
+    // A login that names the row, then one that may have changed every row of its harness.
+    for (const profileId of ["fixture", null]) {
+      time += 1000;
+      registry.upsert(poll());
+      expect(undated(registry)).toEqual({});
+      // The login window opens and closes.
+      for (let edge = 0; edge < 2; edge += 1)
+        registry.noteCredentialChange(undefined, { harnessId: "claude", profileId });
+    }
+    expect(marks(first.ledger)).toEqual([
+      { version: 1, target, scope: "any_request", observed_at: at(2000) },
+    ]);
+    expect(undated(registry)).toEqual({ claude_oauth_usage: "any_request" });
+
+    await first.store.close();
+    const { ledger } = await fixture();
+    const reopened = new QuotaRegistry(ledger, [], clock);
+    expect(undated(reopened)).toEqual({ claude_oauth_usage: "any_request" });
+    // The mark changes nothing that is shown, so it leaves no projection to publish again.
+    const saved = ledger.records(0, TYPES);
+    reopened.recoverAfterStartup();
+    expect(ledger.records(0, TYPES)).toEqual(saved);
+
+    time += 1000;
+    reopened.upsert(poll());
+    expect(undated(reopened)).toEqual({});
+    reopened.noteCredentialChange(undefined, { harnessId: "claude" });
+    expect(marks(ledger)).toHaveLength(1);
+    reopened.removeSubject("claude", "fixture");
+    expect(marks(ledger)).toEqual([]);
+    // The same name added again, read in the same millisecond.
+    reopened.upsert(poll());
+    expect(undated(reopened)).toEqual({});
+  });
+
+  it("keeps when a repeated poll dated the week again, beside the poll the reading ages by", async () => {
+    const { store, ledger } = await fixture();
+    const registry = new QuotaRegistry(ledger, [], clock);
+    registry.upsert(poll());
+    registry.noteCredentialChange(undefined, { harnessId: "claude" });
+    const polls = () => ledger.records(0, ["quota.snapshot.scoped_prepared", UPSERTED]);
+    const stored = polls();
+    time += 1000;
+    registry.upsert(poll());
+    // The same figures as before the login: no poll is written, with or without the order.
+    expect(polls()).toEqual(stored);
+    expect(marks(ledger)).toEqual([{ version: 1, target, scope: null, observed_at: at(1000) }]);
+    time += 1000;
+    registry.upsert(poll());
+    // One more says nothing new to the order.
+    expect(marks(ledger)).toHaveLength(1);
+    expect(claude(registry)[POLL_REPEATED_AT]).toBeUndefined();
+
+    await store.close();
+    const row = claude(new QuotaRegistry((await fixture()).ledger, [], clock));
+    expect(row).toEqual({ ...snapshot(), [POLL_REPEATED_AT]: at(1000) });
+    // The key stays inside the process.
+    expect(QuotaSnapshot.parse(row)).toEqual(snapshot());
+    expect(JSON.parse(JSON.stringify(row))).toEqual(snapshot());
+  });
+
+  it("does not take a poll from before the login for a new one when it is journaled again", async () => {
+    const { store, ledger } = await fixture();
+    const registry = new QuotaRegistry(ledger, [], clock);
+    const [stored] = codexPoll(0.5, true).snapshots;
+    registry.upsert(stored!);
+    registry.noteCredentialChange(undefined, { harnessId: "codex", profileId: "work" });
+    // A run's log brings an older reading of the same window, and the poll that outdates it is
+    // written again: after the mark in the journal, and still from before the login.
+    registry.upsert({ ...stored!, source: "codex_rollout", observed_at: at(-1000) });
+    const saved = ledger.records(0, [MARK, UPSERTED]);
+    expect(saved.map((row) => (row.payload as Partial<QuotaSnapshot>).source ?? row.type)).toEqual([
+      MARK,
+      "codex_app_server",
+      "codex_rollout",
+    ]);
+    await store.close();
+    const reopened = new QuotaRegistry((await fixture()).ledger, [], clock);
+    for (const owner of [registry, reopened])
+      expect(undated(owner)).toEqual({ codex_app_server: "any_request" });
+  });
+
+  it.each([
+    ["writes it once the journal takes it", false],
+    ["drops it with an account that is removed first", true],
+  ])("holds a mark that could not be written, and %s", async (_outcome, removed) => {
+    const { store, ledger } = await fixture();
+    const log = vi.fn();
+    const registry = new QuotaRegistry(ledger, [], clock, undefined, undefined, { log });
+    const loginEdge = () => registry.noteCredentialChange(undefined, { harnessId: "claude" });
+    registry.upsert(poll());
+    const disk = vi.spyOn(ledger, "appendBatch").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    loginEdge();
+    expect(log.mock.calls).toEqual([
+      ["Could not save what the weekly order must know after a restart; will retry."],
+    ]);
+    // In memory the login counts at once.
+    expect(undated(registry)).toEqual({ claude_oauth_usage: "any_request" });
+    disk.mockRestore();
+    if (removed) {
+      registry.removeSubject("claude", "fixture");
+      expect(marks(ledger)).toEqual([]);
+      return;
+    }
+    loginEdge();
+    expect(marks(ledger)).toHaveLength(1);
+    await store.close();
+    const reopened = new QuotaRegistry((await fixture()).ledger, [], clock);
+    expect(undated(reopened)).toEqual({ claude_oauth_usage: "any_request" });
   });
 });
 

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_FAILURE_CODES_VERSION,
   CONTROL_ROUTE_RECEIPT_HEADER,
@@ -98,19 +99,27 @@ export function varyRunFacts(res: ServerResponse, method: string, path: string):
       "Vary",
       `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}, ${CONTROL_FAILURE_CODES_HEADER}`,
     );
-  // Only the run detail carries attempt evidence, so only it varies on the
-  // account-credits read header.
+  // Only the run detail carries attempt evidence and the unread-attachment count, so
+  // it also varies on the account-credits and thread-attachments read headers.
   else if (/^\/runs\/[^/]+$/.test(path))
     res.setHeader(
       "Vary",
-      `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}, ${CONTROL_FAILURE_CODES_HEADER}, ${ACCOUNT_CREDITS_HEADER}`,
+      `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_ROUTE_RECEIPT_HEADER}, ${CONTROL_FAILURE_CODES_HEADER}, ${ACCOUNT_CREDITS_HEADER}, ${CONTROL_THREAD_ATTACHMENTS_HEADER}`,
     );
   else if (/^\/threads\/[^/]+$/.test(path))
-    res.setHeader("Vary", `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_THREAD_ATTACHMENTS_HEADER}`);
+    res.setHeader(
+      "Vary",
+      `${CONTROL_CAPABILITIES_HEADER}, ${CONTROL_CONTINUITY_DEGRADED_HEADER}, ${CONTROL_THREAD_ATTACHMENTS_HEADER}`,
+    );
 }
 
 export function readsRouteReceipt(req: IncomingMessage): boolean {
   return req.headers[CONTROL_ROUTE_RECEIPT_HEADER] === "1";
+}
+
+/** Whether a thread read asked which turns ran without earlier messages. */
+export function readsContinuityDegraded(req: IncomingMessage): boolean {
+  return req.headers[CONTROL_CONTINUITY_DEGRADED_HEADER] === "1";
 }
 
 /** Omission and unfamiliar values retain the original failure vocabulary. */

@@ -801,7 +801,11 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
       expect(response).toMatchObject({
         quotaEventCursor: "codex-denial-fence",
         accountPools: expect.arrayContaining([
-          { harness_id: "codex", next_up: { kind: "profile", profileId: "spare" } },
+          {
+            harness_id: "codex",
+            order: "default",
+            next_up: { kind: "profile", profileId: "spare" },
+          },
         ]),
         quota: {
           snapshots: [

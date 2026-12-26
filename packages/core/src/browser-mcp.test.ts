@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   browserMcpCommand,
   claudexorArtifactRunDirectory,
+  isBrowserServiceFile,
   scrubBrowserEnvironment,
 } from "./browser-mcp.js";
 
@@ -10,6 +11,24 @@ describe("pinned Browser MCP command", () => {
   it("derives one safe envelope-owned artifact subtree", () => {
     expect(claudexorArtifactRunDirectory("env_abc-123")).toBe(".claudexor-artifacts/env_abc-123");
     expect(() => claudexorArtifactRunDirectory("../shared")).toThrow(/safe path segment/);
+  });
+
+  it("tells the server's own page snapshots and console logs from saved files (#837)", () => {
+    const time = "2026-12-20T10-20-30-400Z";
+    for (const name of [`page-${time}.yml`, `console-${time}.log`])
+      expect(isBrowserServiceFile(name), name).toBe(true);
+    for (const name of [
+      `page-${time}.pdf`,
+      `page-${time}.png`,
+      `page-${time}.log`,
+      `console-${time}.yml`,
+      `Page-${time}.yml`,
+      "data.yml",
+      "app.log",
+      "page-1.yml",
+      "report.pdf.crdownload",
+    ])
+      expect(isBrowserServiceFile(name), name).toBe(false);
   });
 
   it("uses the local launcher and never a package-manager alias", () => {

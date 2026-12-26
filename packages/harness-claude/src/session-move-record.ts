@@ -59,6 +59,8 @@ export interface MoveRecord {
   original: FileProof;
   /** The independently copied A inode to publish on reversal. */
   restored?: FileProof;
+  /** Collision-free restoration name suffix; absent in fixed-name records. */
+  restorationNonce?: string;
   /** A was itself an accepted destination; its prefix survives a reversal. */
   sourceAcceptedPrefix?: FileProof;
   staged?: FileProof;
@@ -72,6 +74,29 @@ export interface MoveRecord {
   note?: string | null;
   grant?: HolderGrant;
 }
+
+/** Derive all private names from the durable record, including legacy restores. */
+export function movePaths(record: MoveRecord) {
+  const suffix = `.claudexor-moved-${record.nonce}`;
+  const sourceSidecar = join(dirname(record.source), record.sid);
+  const targetSidecar = join(dirname(record.target), record.sid);
+  const restorationBase = record.source + suffix + ".restore";
+  return {
+    backup: record.source + suffix,
+    restorationBase,
+    restoration: record.restorationNonce
+      ? `${restorationBase}-${record.restorationNonce}`
+      : restorationBase,
+    stage: record.target + suffix + ".stage",
+    quarantine: record.target + suffix + ".unaccepted",
+    sourceSidecar,
+    targetSidecar,
+    backupSidecar: sourceSidecar + suffix,
+    stageSidecar: targetSidecar + suffix + ".stage",
+    quarantineSidecar: targetSidecar + suffix + ".unaccepted",
+  };
+}
+
 /** Project a reconciled record only when its binding still names the held file. */
 export function settledMoveHandover(
   record: MoveRecord,
@@ -133,6 +158,9 @@ export function readMove(sid: string): MoveRecord | null {
     record.sid !== sid ||
     !["prepared", "launched", "accepted", "published", "settled"].includes(record.state) ||
     !/^[\da-f-]{36}$/.test(record.nonce) ||
+    (record.restorationNonce !== undefined &&
+      (typeof record.restorationNonce !== "string" ||
+        !/^[\da-f-]{36}$/.test(record.restorationNonce))) ||
     !record.stores ||
     !["same_store", "transfer"].includes(record.kind) ||
     basename(record.source) !== `${sid}.jsonl` ||

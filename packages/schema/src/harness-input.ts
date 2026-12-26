@@ -20,6 +20,17 @@ export const HarnessInputLimit = InputMeasure.extend({
 );
 export type HarnessInputLimit = z.infer<typeof HarnessInputLimit>;
 
+const VendorNotRetryable = z.object({
+  kind: z.literal("vendor_not_retryable"),
+  source: z.literal("agy_stderr"),
+  error_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .nullable()
+    .describe("The vendor's own error id from the same record, verbatim; null when absent."),
+});
+
 export const HarnessRequestRefusal = z
   .discriminatedUnion("kind", [
     InputMeasure.extend({
@@ -52,16 +63,7 @@ export const HarnessRequestRefusal = z
         .max(80)
         .describe("Redacted credential source the vendor's startup frame reported."),
     }),
-    z.object({
-      kind: z.literal("vendor_not_retryable"),
-      source: z.literal("agy_stderr"),
-      error_id: z
-        .string()
-        .min(1)
-        .max(128)
-        .nullable()
-        .describe("The vendor's own error id from the same record, verbatim; null when absent."),
-    }),
+    VendorNotRetryable,
     z.object({
       kind: z.literal("native_attachment_unavailable"),
       source: z.string().min(1).max(128),
@@ -91,6 +93,9 @@ export const HarnessRequestRefusal = z
         .int()
         .optional()
         .describe("The HTTP status when `reason` is `http_status`."),
+      vendor_refusal: VendorNotRetryable.optional().describe(
+        "The vendor's own refusal of the same request, kept beside the unknown delivery.",
+      ),
     }),
     z.object({
       kind: z.literal("provider_refused"),

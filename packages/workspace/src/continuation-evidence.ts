@@ -8,7 +8,9 @@ import { CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
 import { readTextSafe } from "@claudexor/util";
 import {
   carryingAttempt,
+  recordedCredential,
   recordedSessionMemory,
+  resumedFrom,
   runExecutionFacts,
   uncoveredAttempts,
   type RunExecutionFacts,
@@ -17,12 +19,35 @@ import { readContinuationSources } from "./continuation-sources.js";
 
 export { runFilesExpired } from "./run-expiry.js";
 
-export function readSessionCapsule(attemptDir: string): SessionCapsule | null {
+/** A capsule with the real folder its session was created in, known only for a harness whose
+ * resumed session keeps running there. The folder is stored beside the capsule: older engines
+ * parse the capsule strictly, their crash recovery included. */
+export type LocatedCapsule = SessionCapsule & { originCwd?: string };
+export const SESSION_ORIGIN_FILE = "session-origin.json";
+
+export function readSessionCapsule(attemptDir: string): LocatedCapsule | null {
   try {
     const text = readTextSafe(join(attemptDir, "session-capsule.json"));
-    return text === null ? null : SessionCapsule.parse(JSON.parse(text));
+    if (text === null) return null;
+    const capsule = SessionCapsule.parse(JSON.parse(text));
+    const originCwd = sessionOrigin(attemptDir, capsule);
+    return originCwd === undefined ? capsule : { ...capsule, originCwd };
   } catch {
     return null;
+  }
+}
+
+/** The folder recorded for exactly this session; a missing, torn or foreign record is unknown. */
+function sessionOrigin(attemptDir: string, capsule: SessionCapsule): string | undefined {
+  try {
+    const origin = JSON.parse(readTextSafe(join(attemptDir, SESSION_ORIGIN_FILE)) ?? "null");
+    return origin?.harness === capsule.harness &&
+      origin.nativeSessionId === capsule.nativeSessionId &&
+      typeof origin.originCwd === "string"
+      ? origin.originCwd
+      : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -38,7 +63,7 @@ function yaml(path: string): unknown {
 
 interface HeldSession {
   attemptId: string;
-  capsule: SessionCapsule;
+  capsule: LocatedCapsule;
 }
 
 function sessionCapsules(runDir: string): HeldSession[] {
@@ -293,6 +318,14 @@ export function readContinuationEvidence(runDir: string) {
     resumable,
     held,
     sessionMemory,
+    // Null profile ids alone do not name the account that started the session.
+    credential: held
+      ? recordedCredential(facts, { attemptId: held.attemptId, ...held.capsule })
+      : null,
+    // A session this run resumed but never started: the exact run and attempt it came from.
+    resumedFrom: held
+      ? resumedFrom(events, facts, { attemptId: held.attemptId, ...held.capsule })
+      : null,
     attemptId,
     // Every attempt with recorded events, each its own attributed evidence.
     attempts: facts.attempts.length > 0 ? facts.attempts : [attemptId],

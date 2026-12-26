@@ -60,9 +60,9 @@ async function fixture() {
   /** One completed keyed import (the host importer's exact calls). */
   const imported = async (key: string, text: string, extra: Record<string, unknown> = {}) => {
     const { bytes, content } = doc(text);
-    const begun = graph.resources.importUpload(request({ ...extra, content }), key);
+    const begun = await graph.resources.importUpload(request({ ...extra, content }), key);
     await graph.resources.write(begun.uploadId, chunks(bytes));
-    const ready = graph.resources.importUpload(request(extra), key);
+    const ready = await graph.resources.importUpload(request(extra), key);
     expect(ready.state).toBe("ready");
     return ready.resource!;
   };
@@ -130,16 +130,16 @@ describe("managed ordinary resource lifetime (#249)", () => {
     expect(release(managed.resourceId, managed.sha256)).toEqual(receipt);
     // The original operation replays as itself; it never becomes ready or a re-upload.
     const replayed = f.request({ lifetime: "managed" });
-    const replay = f.graph.resources.importUpload(replayed, "managed-key");
+    const replay = await f.graph.resources.importUpload(replayed, "managed-key");
     expect(replay).toMatchObject({
       state: "released",
       resource: managed,
       releasedAt: receipt.releasedAt,
     });
     // The key binds the lifetime like every other semantic field.
-    expect(code(() => f.graph.resources.importUpload(f.request(), "managed-key"))).toBe(
-      "idempotency_conflict",
-    );
+    await expect(f.graph.resources.importUpload(f.request(), "managed-key")).rejects.toMatchObject({
+      code: "idempotency_conflict",
+    });
     // A new reference is refused typed; the default ID keeps resolving.
     expect(code(() => f.graph.resources.resolve([{ resourceId: managed.resourceId }]))).toBe(
       "resource_released",

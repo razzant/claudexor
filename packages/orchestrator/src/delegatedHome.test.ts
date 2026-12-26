@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { DelegatedEvidenceIncompleteError, DelegatedHomeUnavailableError } from "@claudexor/core";
 import {
+  CredentialProfile,
   DELIBERATE_NO_OUTER_BOUNDARY_REASON,
+  HarnessRunSpec,
   RecordedAppliedAttemptFacts,
   WorkspaceEnvelope,
 } from "@claudexor/schema";
@@ -15,10 +17,14 @@ import {
   appliedEvidenceComplete,
   assertDelegatedEvidence,
   followSpecHome,
+  hopLaneEnv,
+  laneConfigEnv,
   outerBoundaryNotice,
   scopedHarnessHome,
   selectLaneHome,
+  threadLaneEnv,
 } from "./delegatedHome.js";
+import { rotatedSpecInLaneHome } from "./orchestrator-credentials.js";
 
 function envelopeAt(base: string, repoRoot: string, inPlace: boolean): WorkspaceEnvelope {
   const homeDir = join(base, "home");
@@ -174,6 +180,63 @@ describe("durable lane home of a delegated thread candidate (INV-034)", () => {
     expect(appliedAttemptFacts(home, "workspace_write", "x").credential_profile_applied).toBe(
       "req",
     );
+  });
+});
+
+describe("what an ordinary in-place turn takes from its lane (#409)", () => {
+  const repoRoot = mkdtempSync(join(tmpdir(), "claudexor-lane-config-"));
+  afterAll(() => rmSync(repoRoot, { recursive: true, force: true }), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
+  const turn = { repoRoot, threadId: "th-1" };
+  const adapter = {
+    id: "fake",
+    resumeStore: {
+      locate: async () => ({ found: false as const }),
+      laneEnv: (lane: Record<string, string>) => ({ VENDOR_STORE: lane["HOME"]! }),
+    },
+  };
+  const row = (profile_id: string, account: Record<string, string>) =>
+    CredentialProfile.parse({
+      profile_id,
+      harness_id: "fake",
+      display_name: profile_id,
+      ...account,
+    });
+  const [a, b] = ["a", "b"].map((id) =>
+    row(id, { credential_kind: "config_dir_login", isolation_locator: join(repoRoot, id) }),
+  );
+  const key = row("key", { credential_kind: "api_key", secret_ref: "cursor:key" });
+  const storeOf = (id: string) => ({ VENDOR_STORE: threadLaneEnv(turn, "fake", id)!["HOME"]! });
+
+  it("is what the store names, and only for a thread's account with a folder of its own", () => {
+    expect(laneConfigEnv(turn, adapter, { credential_profile: a })).toEqual(storeOf("a"));
+    expect(storeOf("a")).not.toEqual(storeOf("b"));
+    const nothing: Parameters<typeof laneConfigEnv>[] = [
+      [{ repoRoot }, adapter, { credential_profile: a }],
+      [{ ...turn, deepScan: true }, adapter, { credential_profile: a }],
+      [turn, { id: "fake" }, { credential_profile: a }],
+      [turn, adapter, { credential_profile: key }],
+      [turn, adapter, { credential_profile: null }],
+    ];
+    for (const args of nothing) expect(laneConfigEnv(...args)).toEqual({});
+  });
+
+  it("moves with an in-run account change and leaves nothing of the account before", () => {
+    const home = { isolated: false, homeDir: null, outerBoundaryUnavailableReason: null };
+    const laneEnvFor = hopLaneEnv(turn, adapter, home, [a, b, key]);
+    const hop = (from: CredentialProfile, to: CredentialProfile) => {
+      const spec = HarnessRunSpec.parse({
+        session_id: "s",
+        intent: "implement",
+        prompt: "p",
+        cwd: repoRoot,
+        credential_profile: from,
+        env: { RUN_MARKER: "1", ...laneEnvFor(from.profile_id) },
+      });
+      return rotatedSpecInLaneHome(spec, { ...spec, credential_profile: to }, laneEnvFor, null).env;
+    };
+    expect(hop(a, b)).toEqual({ RUN_MARKER: "1", ...storeOf("b") });
+    expect(hop(a, key)).toEqual({ RUN_MARKER: "1" });
+    expect(hop(key, b)).toEqual({ RUN_MARKER: "1", ...storeOf("b") });
   });
 });
 

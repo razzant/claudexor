@@ -1,5 +1,50 @@
 # @claudexor/harness-codex
 
+## 6.11.0
+
+### Patch Changes
+
+- A caller of the opt-in Claude Code model source can now let the provider reuse its conversation history. Until now only the system prompt could be read from the prompt cache and every step wrote the whole history again, because Claude Code marks the end of the request behind a section of its own and never the history. The new optional `options.cachePrefixMessages` says how many leading messages the caller will repeat unchanged, and one cache breakpoint goes where they end; what the model reads does not change. The new optional `options.promptCacheTtl` (`5m` or `1h`) sets one lifetime for every cache entry of the step, and `appliedOptions.promptCacheTtl` returns the lifetime the usage reported. Cache variables set in the daemon's environment, such as `FORCE_PROMPT_CACHING_5M` and `DISABLE_PROMPT_CACHING`, still apply. The breakpoint needs Claude Code 2.1.355 or later; with an older one the step is served without it. Requests without these options are sent as before. Check the model's `supportedOptions` before sending them: Codex refuses both.
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+  - @claudexor/schema@6.11.0
+  - @claudexor/core@6.11.0
+  - @claudexor/secrets@6.11.0
+  - @claudexor/util@6.11.0
+
+## 6.10.0
+
+### Patch Changes
+
+- Updated dependencies [d014b6c]
+  - @claudexor/util@6.10.0
+  - @claudexor/core@6.10.0
+  - @claudexor/schema@6.10.0
+  - @claudexor/secrets@6.10.0
+
+## 6.9.0
+
+### Minor Changes
+
+- Add an opt-in Claude Code source for local applications that manage their own conversation and tools. Check Anthropic's terms for your use before setting `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on` on your private daemon. All authenticated clients of that daemon can then use the source. It requires your own managed claude.ai sign-in.
+
+  A model step launches the user's own Claude Code once. That CLI may retry, resume or correct an answer inside the launch, and doing so can use extra quota. Usage is the CLI's total for the launch, and Claudexor reports the repeats the CLI discloses. A text reply that was cut and resumed returns `incomplete` without a message, and structured replies come only from the CLI's native structured-output carrier. Inline images are supported; PDFs, other files and remote URLs are refused. Plan for resending the whole history at every step. Subscription usage and cache hits have not been measured.
+
+  The source's catalog is a physical read of the CLI's model picker with its observed time, quota refusals carry the window's reset and model scope, and `captureFailureEvidence` returns the launch's output. Route and schema descriptions now name the Claude Code launch as the one exception to a single provider generation.
+
+### Patch Changes
+
+- Updated dependencies [3dcc31c]
+- Updated dependencies
+- Updated dependencies [905cdd8]
+- Updated dependencies [4b540c4]
+  - @claudexor/core@6.9.0
+  - @claudexor/schema@6.9.0
+  - @claudexor/secrets@6.9.0
+  - @claudexor/util@6.9.0
+
 ## 6.8.0
 
 ### Minor Changes

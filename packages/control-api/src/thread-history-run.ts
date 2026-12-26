@@ -14,6 +14,7 @@ import {
   claudeTurnReply,
   outcomeBanner,
   requiredActionsFor,
+  unconfirmedAttachmentReads,
 } from "@claudexor/schema";
 import {
   paramsRecord,
@@ -143,20 +144,12 @@ export function projectHistoryRun(
     if (
       includeAttachments &&
       index !== journal.unterminatedEventIndex &&
-      event.run_id === (record.runId ?? record.id) &&
-      payload.type === "status" &&
-      payload.harness_id === "agy"
-    ) {
-      const detail = eventPayload(payload);
-      const count = detail.unconfirmed_read_count;
-      if (
-        detail.code === "agy_attachment_read_observation" &&
-        typeof count === "number" &&
-        Number.isSafeInteger(count) &&
-        count > agyUnconfirmedAttachmentReadCount
-      )
-        agyUnconfirmedAttachmentReadCount = count;
-    }
+      event.run_id === (record.runId ?? record.id)
+    )
+      agyUnconfirmedAttachmentReadCount = Math.max(
+        agyUnconfirmedAttachmentReadCount,
+        unconfirmedAttachmentReads(payload),
+      );
     const reply = includeClaudeReplies ? claudeTurnReply(payload) : null;
     if (reply && reply.source.afterStop !== true) {
       const seq = event.seq ?? journal.legacySequences?.get(index);

@@ -7,11 +7,13 @@
  * exit disclosure are read, never prose. The retry policy gates on `retryable`;
  * required-actions attach auth guidance only on `auth_failed`.
  */
+import { isFinalAccessRefusal } from "@claudexor/core";
 import {
   VendorFailureEvidence,
   type HarnessEvent,
   type HarnessFailureCategory,
 } from "@claudexor/schema";
+import { marksAgentProgress } from "./attemptOutputMarkers.js";
 import { endsPendingLimit } from "./quota-refusal-scope.js";
 
 /**
@@ -37,6 +39,15 @@ export interface TransientFailureObservation {
   /** The try's own account refused it before any send (`recordAccountRefusal`).
    * In memory only, for the in-run decision. */
   accountScoped?: true;
+  /** The vendor's final refusal of the login (`isFinalAccessRefusal`): it decides
+   * its native try whatever retry signal stands beside it. In memory only. */
+  final?: true;
+  /** The process has begun another native turn since this refusal, so work seen
+   * from here on is a new answer of the vendor's. In memory only. */
+  turnOver?: true;
+  /** A login refusal its own try outlived (`settleLoginRefusals`): it stays on
+   * record and explains nothing. In memory only. */
+  retired?: true;
   adapterCode: string | null;
 }
 
@@ -76,6 +87,7 @@ function observation(
     adapterCode: extra.adapterCode ?? null,
     ...(extra.entitlementDenied ? { entitlementDenied: true as const } : {}),
     ...(extra.cursorUnpaidInvoice ? { cursorUnpaidInvoice: true as const } : {}),
+    ...(extra.final ? { final: true as const } : {}),
   };
 }
 
@@ -126,8 +138,10 @@ export function classifyStatusError(event: HarnessEvent): TransientFailureObserv
       category = null;
   }
   if (!category) return null;
+  const httpStatus = event.payload?.["api_error_status"];
   return observation(category, {
     retryDelayMs: event.status?.retry_delay_ms ?? null,
+    httpStatus: Number.isInteger(httpStatus) ? (httpStatus as number) : null,
     adapterCode: ec,
     ...(ec === "billing_error" && event.payload?.["cursor_billing_refusal"] === true
       ? { cursorUnpaidInvoice: true as const }
@@ -137,7 +151,102 @@ export function classifyStatusError(event: HarnessEvent): TransientFailureObserv
     event.payload?.["entitlement_denied"] === true
       ? { entitlementDenied: true as const }
       : {}),
+    ...(isFinalAccessRefusal(event) ? { final: true as const } : {}),
   });
+}
+
+/** A login refusal only a retry notice named is provisional: the CLI renews its
+ * token and tries again, so it ends no quota refusal observed before it. */
+const isLoginNotice = (f: TransientFailureObservation): boolean =>
+  f.category === "auth_failed" && !f.final;
+
+/** A refusal of the login itself, never of one model, tool or request. */
+const isLoginRefusal = (f: TransientFailureObservation): boolean =>
+  f.final === true || f.category === "auth_failed" || f.entitlementDenied === true;
+
+/** The account's own spent window: a limit that names its reset, or says that
+ * none is known, unlike a bare backoff. */
+const namesWindow = (ev: HarnessEvent): boolean =>
+  Boolean(ev.rate_limit?.resets_at || ev.rate_limit?.reopening === "unknown");
+
+/** The model answered now. A tool's result may belong to an earlier call, and a
+ * message that is not final may be the CLI's own error text. */
+const modelAnswered = (ev: HarnessEvent): boolean =>
+  ev.type === "message" ? ev.final === true : ev.type !== "tool_result" && marksAgentProgress(ev);
+
+/**
+ * What a later event of a native try proves about the login refusals before it.
+ * The try's telemetry and the account ledger share this one rule:
+ * - the account's own spent window retires them all: the vendor knew the login;
+ * - the model's answer retires a notice, and a final refusal once the process
+ *   has begun another native turn (a queued message); until then nothing more
+ *   was asked, so events that trail the refusal prove nothing;
+ * - another typed final failure retires a login notice, the turn limit and a
+ *   full context included, but not a 403 with no exact cause.
+ * A bare backoff, an untyped error and an exit leave every refusal standing.
+ */
+export function settleLoginRefusals(
+  ev: HarnessEvent,
+  standing: () => Iterable<TransientFailureObservation>,
+): void {
+  const nextTurn = ev.payload?.["code"] === "native_turn_started";
+  const known = namesWindow(ev);
+  const answered = modelAnswered(ev);
+  const status = ev.type === "error" ? ev.payload?.["api_error_status"] : undefined;
+  const ended =
+    isFinalAccessRefusal(ev) ||
+    (Number.isInteger(status) && status !== 403) ||
+    Boolean(ev.turn_limit) ||
+    ev.context?.kind === "capacity_exhausted";
+  if (!nextTurn && !known && !answered && !ended) return;
+  for (const f of standing()) {
+    if (!isLoginRefusal(f)) continue;
+    if (nextTurn) f.turnOver = true;
+    if (known || (answered && (!f.final || f.turnOver)) || (ended && isLoginNotice(f)))
+      f.retired = true;
+  }
+}
+
+/** The login's final refusal that decides a native try, or null: no retry signal
+ * before or after it replays the work on that account. */
+export function endingRefusal(
+  failures: readonly TransientFailureObservation[],
+): TransientFailureObservation | null {
+  return failures.findLast((f) => f.final) ?? null;
+}
+
+/** The latest signal that asked for a retry: its kind and delay are the retry's
+ * own, whatever exit evidence follows it. */
+export function retrySignal(
+  failures: readonly TransientFailureObservation[],
+): TransientFailureObservation | null {
+  return failures.findLast((f) => f.retryable) ?? null;
+}
+
+/** Whether a native try may be retried on its account. */
+export function retryableTry(failures: readonly TransientFailureObservation[]): boolean {
+  return endingRefusal(failures) === null && retrySignal(failures) !== null;
+}
+
+/** The one refusal that speaks for a try, for its failure record, the ledger and
+ * the differential alike: the login's final one, else the widest (`wide`: the
+ * credential, not one model), the latest among equals. */
+export function speakingRefusal<T extends { refusal: TransientFailureObservation; wide: boolean }>(
+  refusals: readonly T[],
+): T | undefined {
+  return (
+    refusals.findLast((r) => r.refusal.final) ?? refusals.findLast((r) => r.wide) ?? refusals.at(-1)
+  );
+}
+
+/** The category of that refusal, or null when nothing refused the try. */
+export function refusalCategory(
+  failures: readonly TransientFailureObservation[],
+): HarnessFailureCategory | null {
+  const refusals = failures
+    .filter((f) => f.category === "auth_failed" || f.category === "capability_refused")
+    .map((refusal) => ({ refusal, wide: isLoginRefusal(refusal) }));
+  return speakingRefusal(refusals)?.refusal.category ?? null;
 }
 
 /**
@@ -203,23 +312,51 @@ export function completionVendorFailure(
 }
 
 export interface FailureTelemetryState {
-  billingRefused?: true;
+  billingRefused?: true; // A vendor billing refusal ends this operation, not just this try.
+  /** Adapter-declared transients, classified into the GH #31 taxonomy the retry policy gates on. */
   transientFailures: TransientFailureObservation[];
+  /** Where the current native try's failures begin (`beginNativeRetry`). */
+  tryStart?: number;
+  /** TYPED vendor rate-limit signals seen this attempt (W5.4): the rotation predicate's input. */
   rateLimits: { retryDelayMs: number | null; resetsAt: string | null }[];
+  /** This try observed a quota refusal that names a reset or none (not a bare
+   * backoff); reset per try, so a later try's exit never borrows it. */
   tryQuotaRefusal?: boolean;
+  /** #414: typed vendor failure from the current try; reset per try. */
   vendorFailure: VendorFailureEvidence | null;
+}
+
+/** What explains the attempt's current (at its end: last) native try: never an
+ * earlier try, maybe on another account, nor a login refusal the try outlived. */
+export function tryFailures(attempt: {
+  transientFailures: readonly TransientFailureObservation[];
+  tryStart?: number;
+}): readonly TransientFailureObservation[] {
+  return attempt.transientFailures.slice(attempt.tryStart ?? 0).filter((f) => !f.retired);
+}
+
+/** Whether the vendor finally refused the login of the attempt's current try. */
+export function loginRefused(attempt: Parameters<typeof tryFailures>[0]): boolean {
+  return endingRefusal(tryFailures(attempt)) !== null;
+}
+
+/** Whether a typed limit this try saw (`start`: how many came before it) may
+ * explain its end: never beside a final refusal of the login. */
+export function sawTryLimit(attempt: FailureTelemetryState, start: number): boolean {
+  return attempt.rateLimits.length > start && !loginRefused(attempt);
 }
 
 /**
  * Observe failure and quota-refusal signals on one event and classify the
  * try's `completed` exit against the latest active cause of THAT try.
  * An authoritative non-quota terminal (typed non-429 API error, request
- * refusal, deterministic status refusal, permission denial, billing) or a
- * bare backoff clears an earlier quota refusal flag; a `completed` event
- * consumes and clears it so neither a subsequent frame nor a later try can
- * borrow it.
+ * refusal, deterministic status refusal other than a login notice, permission
+ * denial, billing) or a bare backoff clears an earlier quota refusal flag; a
+ * `completed` event consumes and clears it so neither a subsequent frame nor a
+ * later try can borrow it.
  */
 export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEvent): void {
+  settleLoginRefusals(ev, () => tryFailures(t));
   const statusFailure = classifyStatusError(ev);
   if (statusFailure?.adapterCode === "billing_error") t.billingRefused = true;
   if (ev.transient && !t.billingRefused)
@@ -231,11 +368,11 @@ export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEve
       resetsAt: ev.rate_limit.resets_at ?? null,
     });
     t.transientFailures.push(classifyRateLimit(ev.rate_limit.retry_delay_ms ?? null));
-    t.tryQuotaRefusal = Boolean(ev.rate_limit.resets_at || ev.rate_limit.reopening === "unknown");
+    t.tryQuotaRefusal = namesWindow(ev);
   }
   if (
     endsPendingLimit(ev) ||
-    Boolean(statusFailure) ||
+    (statusFailure && !isLoginNotice(statusFailure)) ||
     Boolean(ev.permission_denial) ||
     t.billingRefused
   ) {

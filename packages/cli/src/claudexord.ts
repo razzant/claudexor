@@ -76,6 +76,7 @@ export async function main(): Promise<void> {
   const abort = new AbortController();
   let cleanupSucceeded = true;
   let stopRetention: () => Promise<void> = async () => {};
+  let removingOrphans = Promise.resolve(); // the last life's leftovers, deleted after admission
   let shutdown: DaemonRuntimeShutdown | null = null;
   let lifecycle: ReturnType<typeof armDaemonLifecycle> | null = null;
   let control: DaemonControlApiServer | null = null;
@@ -286,7 +287,7 @@ export async function main(): Promise<void> {
         abort: () => abort.abort(),
         server: () => server,
         closeExecutors: () => executors?.close(),
-        stopRetention: () => stopRetention(),
+        stopRetention: () => Promise.all([stopRetention(), removingOrphans]),
         opening: () => opening,
       }),
       setup: {
@@ -334,13 +335,11 @@ export async function main(): Promise<void> {
           listening = true;
           await proveRecoveryTransport({ socketPath, identity, token, control: address });
         }
+        let removeOrphans = async (_signal: AbortSignal) => {};
         if (dutiesFor !== value) {
           await value.recoverAfterStartup();
-          const roots = sqlReads.sqlStartupRoots(value.store);
-          await runStartupCrashGc({
+          removeOrphans = await runStartupCrashGc({
             daemonDir: daemonDir(),
-            knownProjectRoots: roots.projects,
-            knownExecutionRoots: roots.execution,
             runScopes: daemonRunScopeIndex(),
             diagnostics: diagnostics.port,
           });
@@ -356,6 +355,7 @@ export async function main(): Promise<void> {
           dutiesFor = value;
         }
         admission.openNormal();
+        removingOrphans = removingOrphans.then(() => removeOrphans(abort.signal));
         server.scheduleBacklogPrune();
         recordAdmissionMemory();
         quotaPoller.arm();

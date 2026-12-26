@@ -65,47 +65,98 @@ export function replayHasInputAudio(message: ModelMessage, items: unknown[]): bo
   );
 }
 
+/** Why one content block cannot go: its place, a source reason in the Claude transport's
+ * terms, and `modelInput`, the word callers use to ask again without that input. */
+type InputRefusal = {
+  messageIndex: number;
+  partIndex: number;
+  reason: string;
+  modelInput: "encoding_invalid" | "limit_exceeded" | "role_unsupported" | "source_undeclared";
+} & Record<string, string | number>;
+
 /** One projection per request: the audio count covers all caller-supplied history. */
-export function createContentProjection(invalid: (message: string) => never) {
+export function createContentProjection(
+  Refusal: new (code: string, message: string, context?: Record<string, unknown>) => Error,
+) {
+  /** The request's own structure is at fault. */
+  function invalid(message: string): never {
+    throw new Refusal("invalid_request", message);
+  }
+  /** One input this source cannot take, refused before dispatch and never stripped here. */
+  function unsupported(message: string, context: InputRefusal): never {
+    throw new Refusal("unsupported_input", `${message} Nothing was sent.`, context);
+  }
   let audioBlocks = 0;
-  function audio(block: Record<string, unknown>, role: string, at: string) {
+  function audio(
+    block: Record<string, unknown>,
+    role: string,
+    position: Pick<InputRefusal, "messageIndex" | "partIndex">,
+  ) {
+    const at = `messages[${position.messageIndex}].content[${position.partIndex}]`;
     if (!(AUDIO.roles as readonly string[]).includes(role))
-      invalid(`Audio at ${at} is supported only in user and tool messages.`);
+      unsupported(`Audio at ${at} is supported only in user and tool messages.`, {
+        ...position,
+        reason: "audio_role",
+        modelInput: "role_unsupported",
+      });
     const parsed = ModelAudioInput.safeParse(block);
     if (!parsed.success)
-      invalid(
+      unsupported(
         `Audio at ${at} must be { type: "input_audio", input_audio: { format: "wav" | "mp3" | "m4a" | "webm" | "ogg", data } }.`,
+        { ...position, reason: "audio_form", modelInput: "source_undeclared" },
       );
     if (++audioBlocks > AUDIO.max_count)
-      invalid(
+      unsupported(
         `Audio at ${at} is block ${audioBlocks}; Codex accepts at most ${AUDIO.max_count} audio blocks per request, history included.`,
+        {
+          ...position,
+          reason: "too_many_audio",
+          modelInput: "limit_exceeded",
+          maxCount: AUDIO.max_count,
+        },
       );
     const { format, data } = parsed.data.input_audio;
     const limit = AUDIO.max_bytes;
+    if (data.length > base64Length(limit))
+      unsupported(
+        `Audio at ${at} has ${data.length} base64 characters; ${limit} decoded bytes allow at most ${base64Length(limit)}.`,
+        { ...position, reason: "audio_too_large", modelInput: "limit_exceeded", maxBytes: limit },
+      );
     const bytes = decodeStrictBase64(data, limit);
     if (!bytes)
-      invalid(
-        data.length > base64Length(limit)
-          ? `Audio at ${at} has ${data.length} base64 characters; ${limit} decoded bytes allow at most ${base64Length(limit)}.`
-          : `Audio at ${at} is not canonical standard base64 of at most ${limit} decoded bytes.`,
+      unsupported(
+        `Audio at ${at} is not canonical standard base64 of at most ${limit} decoded bytes.`,
+        { ...position, reason: "audio_encoding", modelInput: "encoding_invalid" },
       );
     if (format === "wav" && !isPcm16Wav(bytes)) {
       const recorded = pcm16WavFrames(bytes);
-      invalid(
-        recorded
-          ? `Audio at ${at} lasts ${Math.ceil((recorded.frames * 1000) / recorded.rate) / 1000} seconds; Codex accepts at most ${MAX_WAV_SECONDS} seconds (${MAX_WAV_SECONDS / 60} minutes) per recording.`
-          : `Audio at ${at} is not a complete 16-bit PCM WAV.`,
-      );
+      if (recorded)
+        unsupported(
+          `Audio at ${at} lasts ${Math.ceil((recorded.frames * 1000) / recorded.rate) / 1000} seconds; Codex accepts at most ${MAX_WAV_SECONDS} seconds (${MAX_WAV_SECONDS / 60} minutes) per recording.`,
+          { ...position, reason: "audio_too_long", modelInput: "limit_exceeded" },
+        );
+      unsupported(`Audio at ${at} is not a complete 16-bit PCM WAV.`, {
+        ...position,
+        reason: "audio_type",
+        modelInput: "encoding_invalid",
+        mimeType: AUDIO_FORMAT_MIME[format],
+      });
     }
     if (!audioContainerMatches(format, bytes))
-      invalid(`Audio at ${at} does not begin with a valid ${format} container.`);
+      unsupported(`Audio at ${at} does not begin with a valid ${format} container.`, {
+        ...position,
+        reason: "audio_type",
+        modelInput: "encoding_invalid",
+        mimeType: AUDIO_FORMAT_MIME[format],
+      });
     return { type: "input_audio", audio_url: `data:${AUDIO_FORMAT_MIME[format]};base64,${data}` };
   }
   return function content({ content: value, role }: ModelMessage, index: number): unknown[] {
     if (value === null) return [];
     if (typeof value === "string")
       return [{ type: role === "assistant" ? "output_text" : "input_text", text: value }];
-    return value.map((block, position) => {
+    return value.map((block, partIndex) => {
+      const position = { messageIndex: index, partIndex };
       if (block.type === "text" || block.type === "input_text" || block.type === "output_text") {
         if (typeof block.text !== "string") invalid("Text content requires a string.");
         return { type: role === "assistant" ? "output_text" : "input_text", text: block.text };
@@ -115,22 +166,37 @@ export function createContentProjection(invalid: (message: string) => never) {
           invalid("A refusal must be an assistant content part with a string refusal.");
         return { type: "refusal", refusal: block.refusal };
       }
-      if (block.type === "input_audio")
-        return audio(block, role, `messages[${index}].content[${position}]`);
+      if (block.type === "input_audio") return audio(block, role, position);
       if (block.type === "image_url" || block.type === "input_image") {
         if (role !== "user" && role !== "tool")
-          invalid("Images are supported in user messages and tool results.");
+          unsupported("Images are supported in user messages and tool results.", {
+            ...position,
+            reason: "image_role",
+            modelInput: "role_unsupported",
+          });
         const image = record(block.image_url);
         const url = typeof block.image_url === "string" ? block.image_url : image?.url;
         const detail = image?.detail ?? block.detail;
         if (typeof url !== "string" || !url)
-          invalid("Image content requires an image URL or data URL.");
-        if (detail !== undefined && !["auto", "low", "high", "original"].includes(String(detail))) {
-          invalid("Image detail is not supported.");
-        }
+          unsupported("Image content requires an image URL or data URL.", {
+            ...position,
+            reason: "image_form",
+            modelInput: "source_undeclared",
+          });
+        if (detail !== undefined && !["auto", "low", "high", "original"].includes(String(detail)))
+          unsupported("Image detail is not supported.", {
+            ...position,
+            reason: "image_detail",
+            modelInput: "source_undeclared",
+          });
         return { type: "input_image", image_url: url, ...(detail !== undefined ? { detail } : {}) };
       }
-      invalid("This content block is not supported by the Codex model transport.");
+      unsupported("This content block is not supported by the Codex model transport.", {
+        ...position,
+        reason: "content_type",
+        modelInput: "source_undeclared",
+        blockType: String(block.type),
+      });
     });
   };
 }

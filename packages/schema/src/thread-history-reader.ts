@@ -4,6 +4,7 @@ import {
   type FailureCodesVersion,
   type RunFailure,
 } from "./control-run-failure.js";
+import type { ControlThreadTurn } from "./control.js";
 import type { DecisionRecord, RunOutcomeFacts } from "./decision.js";
 import { ControlRouteInfo, readDecidingRoute } from "./route-model.js";
 import type { RunFacts } from "./run-facts.js";
@@ -46,8 +47,11 @@ export function runFactsForReader<T extends RunFactHolder>(
   run: T,
   readsDeadline: boolean,
   routeReceipt = false,
-  failureCodes?: FailureCodesVersion,
+  failureCodes?: FailureCodesVersion | boolean,
 ): T {
+  // The original boolean opt-in knows vocabulary 1, not later additions.
+  const version =
+    typeof failureCodes === "boolean" ? (failureCodes ? "1" : undefined) : failureCodes;
   let readable = run;
   if (!routeReceipt && run.route) {
     const { requestedModel, observedModel, harnessId, verified } = run.route;
@@ -57,8 +61,8 @@ export function runFactsForReader<T extends RunFactHolder>(
     const { credentialReadiness: _enriched, attemptIsAuthor: _author, ...failure } = run.failure;
     readable = { ...readable, failure };
   }
-  if (failureCodes !== CONTROL_FAILURE_CODES_VERSION && readable.failure) {
-    const failure = releasedFailure(readable.failure, failureCodes);
+  if (version !== CONTROL_FAILURE_CODES_VERSION && readable.failure) {
+    const failure = releasedFailure(readable.failure, version);
     if (failure !== readable.failure) readable = { ...readable, failure };
   }
   if (readsDeadline) return readable;
@@ -93,6 +97,21 @@ function readTurnRoute(value: unknown, mode: string | null | undefined): Control
     : { requestedModel, harnessId, observedModel: null, verified: false };
 }
 
+/** A thread read's own opt-in to `continuity.degraded`. Released strict clients already send the
+ * capabilities header for deadline facts, so that header cannot carry this key as well. */
+export const CONTROL_CONTINUITY_DEGRADED_HEADER = "x-claudexor-continuity-degraded";
+
+/** The released turn has no `continuity.degraded` and forbids new keys: a reader that did not
+ * opt in gets the rest of that disclosure. The recorded turn keeps it. */
+export function continuityForReader<T extends Pick<ControlThreadTurn, "continuity">>(
+  turn: T,
+  readsDegraded: boolean,
+): T {
+  if (readsDegraded || !turn.continuity?.degraded) return turn;
+  const { degraded: _newer, ...released } = turn.continuity;
+  return { ...turn, continuity: released };
+}
+
 /** Project a bounded page without re-reading turns or changing its cursors. The released
  * head card had no route at all; turn rows had the four original route keys. */
 export function threadHistoryForReader(
@@ -100,17 +119,24 @@ export function threadHistoryForReader(
   {
     routeReceipt,
     readsDeadline,
+    readsDegraded,
     readsClaudeReplies,
     readsAttachments,
-    failureCodes,
+    failureCodes: version,
+    readsFailureCodes,
   }: {
     routeReceipt: boolean;
     readsDeadline?: boolean;
+    /** The opt-in to a turn's `continuity.degraded`; no other opt-in implies it. */
+    readsDegraded?: boolean;
     readsClaudeReplies?: boolean;
     readsAttachments?: boolean;
     failureCodes?: FailureCodesVersion | undefined;
+    /** Legacy vocabulary-1 opt-in; an explicit failureCodes version takes precedence. */
+    readsFailureCodes?: boolean;
   },
 ): ThreadHistoryPage {
+  const failureCodes = version ?? readsFailureCodes;
   const project = <T extends RunFactHolder>(run: T, route: ControlRouteInfo | null): T =>
     runFactsForReader(
       run.route ? { ...run, route } : run,
@@ -137,7 +163,8 @@ export function threadHistoryForReader(
           },
         }
       : page.header,
-    turns: page.turns.map((row) => {
+    turns: page.turns.map((recorded) => {
+      const row = continuityForReader(recorded, readsDegraded === true);
       const turn =
         !readsAttachments && row.attachments !== undefined ? withoutAttachments(row) : row;
       if (!turn.run) return turn;

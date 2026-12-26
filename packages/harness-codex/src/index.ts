@@ -609,9 +609,11 @@ async function* runCodex(
       const nativeSessionReady =
         nativeLogin.method === "chatgpt" && nativeLogin.probeError === null;
       const audioAuto = authPreference === "auto" && hasCodexAudio(spec.attachments);
+      const noPaidAuto = authPreference === "auto" && spec.processing_allow_paid === false;
       const trySubscription = (): boolean => nativeSessionReady;
       const tryApiKey = (): boolean => {
-        if (audioAuto) return false;
+        // Review re-selects auth here, even when its prepared spec carries no audio.
+        if (audioAuto || noPaidAuto) return false;
         key ??= runtime.codexApiKey();
         if (!key) return false;
         tempCodexHome = mkdtempSync(join(tmpdir(), "claudexor-codex-auth-"));
@@ -630,7 +632,9 @@ async function* runCodex(
               ? "Codex API-key auth was explicitly requested but no usable OpenAI API key route is ready"
               : audioAuto
                 ? "Codex native audio under Auto requires a ready ChatGPT subscription session; choose API-key auth explicitly to use an API key"
-                : "no usable Codex auth: native ChatGPT session is not ready and no OpenAI API key fallback is ready";
+                : noPaidAuto
+                  ? "Codex Auto could not confirm a ChatGPT session; the paid policy disallows API-key fallback"
+                  : "no usable Codex auth: native ChatGPT session is not ready and no OpenAI API key fallback is ready";
         yield { type: "error", session_id: spec.session_id, ts: nowIso(), error };
         yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
         return;

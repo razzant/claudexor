@@ -233,19 +233,23 @@ export const Session = z
         "The vendor CLI session id (codex thread id / claude session uuid / ...); null when none exists.",
       ),
     resume_kind: SessionResumeKind.default("none"),
-    /** Credential profile the vendor session was created under (INV-135).
-     * Resume must never cross profiles: a session recorded under profile A is
-     * ineligible for a turn running as profile B (or as the null default). */
+    /** Current, not necessarily original, credential-profile holder (INV-135). */
     profile_id: Id.nullable()
       .default(null)
       .describe(
-        "Credential profile the vendor session was created under; resume never crosses profiles (null = engine-default credentials).",
+        "Current credential-profile holder of the vendor session (null = no recorded profile ID). Resume verifies that holder; continuing under another profile requires a verified transfer or a fresh session.",
       ),
     last_observed_model: z
       .string()
       .nullable()
       .default(null)
       .describe("Model last observed on the session's stream."),
+    origin_cwd: z
+      .string()
+      .optional()
+      .describe(
+        "Real path of the folder the vendor session was created in, recorded only for a harness whose resumed session keeps running there. Such a session resumes natively only in that folder; absent means it is unknown.",
+      ),
     state: SessionState.default("live"),
     created_at: IsoTimestamp.describe("When the session was created."),
     updated_at: IsoTimestamp.describe("When the session was last updated."),
@@ -318,7 +322,7 @@ export type TurnEnqueueError = z.infer<typeof TurnEnqueueError>;
 export const ContinuityKind = z
   .enum(["native_resume", "packet", "fresh"])
   .describe(
-    "How a turn's lane was continued: native_resume (the lane's own vendor session already held the delta), packet (a continuation packet hydrated a lane switch/gap), or fresh (nothing to carry — the thread's first turn on any lane).",
+    "How a turn's lane was continued: native_resume (the lane's own vendor session already held the delta), packet (a continuation packet hydrated a lane switch/gap), or fresh (nothing was carried: the thread's first turn on any lane, or a delivery that failed, marked `degraded`).",
   );
 export type ContinuityKind = z.infer<typeof ContinuityKind>;
 
@@ -337,7 +341,8 @@ export type LaneRef = z.infer<typeof LaneRef>;
  * Stamped on a ThreadTurn the moment its lane is resolved (INV-137). The engine
  * NEVER continues a conversation silently: `packet` turns disclose how many
  * delta turns were carried and whether the older prefix was collapsed
- * (`summarized`); a genuine lane switch names the lane it left.
+ * (`summarized`); a genuine lane switch names the lane it left; `degraded` says
+ * a lane ran without what it had not seen.
  */
 export const ContinuityDisclosure = z
   .object({
@@ -365,6 +370,14 @@ export const ContinuityDisclosure = z
       .default(null)
       .describe(
         "The lane this turn switched away from, when the continuation crossed lanes; null otherwise.",
+      ),
+    /** The record of the turns a lane had not seen could not be built or written, so that lane
+     * ran without them. Never `false`; the raw reason stays in the `session.continuity` event. */
+    degraded: z
+      .literal(true)
+      .optional()
+      .describe(
+        "Present only when a lane of this turn ran without earlier messages because they could not be passed to the model.",
       ),
   })
   .describe(

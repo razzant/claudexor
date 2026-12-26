@@ -15,9 +15,11 @@
  *   same account:                   native       → (acted ? packet : fresh)
  *   packet preference (re-brief):   acted ? packet : fresh
  * A native rung needs a capsule that no typed fact has rejected (identity
- * mismatch, adapter rejection of carried state); `native_moved` also needs
- * the adapter's `continuity`. `fresh` never follows `acted`: a partially
- * acted attempt never replays its original prompt (INV-046 as amended).
+ * mismatch, adapter rejection of carried state, a session bound to another or an
+ * unrecorded folder); `native_moved` also needs the adapter's `continuity`, and an
+ * adapter with a `resumeStore` resumes only a session that store still holds.
+ * `fresh` never follows `acted`: a partially acted attempt never replays its
+ * original prompt (INV-046 as amended).
  */
 import type {
   ContinuityMoveResult,
@@ -27,6 +29,7 @@ import type {
   SessionMoveSourceProof,
 } from "@claudexor/core";
 import type { ContinuityCarrier, ResumableCause, SessionCapsule } from "@claudexor/schema";
+import { heldSession, type StoreMiss } from "./native-session-store.js";
 import {
   buildEvidenceIndex,
   type EvidenceIndex,
@@ -62,10 +65,11 @@ export interface CarrierFacts {
   /** The attested model to keep (a null `model_hint` must not re-resolve to another default). */
   effectiveModel: string | null;
   preference: CarrierPreference;
-  adapter: Pick<HarnessAdapter, "id" | "continuity">;
+  adapter: Pick<HarnessAdapter, "id" | "continuity" | "resumeStore">;
   /** A TYPED fact already proved the native carrier unusable on this session
-   * (identity mismatch at the handshake, or the adapter's typed rejection of
-   * carried state): the native rungs are skipped. */
+   * (identity mismatch at the handshake, the adapter's typed rejection of carried
+   * state, a recorded start on another credential without a row, or a session its CLI
+   * keeps in another or an unrecorded folder): the native rungs are skipped. */
   nativeRejected: boolean;
 }
 
@@ -108,13 +112,13 @@ export type CarrierPrepared =
       retire?: () => void | Promise<void>;
       move?: { source: SessionCapsule; custody: ReversibleSessionMove };
     }
-  /** `moveNote`: why the native move was abandoned, when the ladder went on. */
+  /** `moveNote`: why the native carrier was abandoned, when the ladder went on. */
   | ({ carrier: "packet"; packet: EvidenceIndex } & MoveDisposition)
   | ({ carrier: "fresh" } & MoveDisposition);
 
-interface MoveDisposition {
+export interface MoveDisposition {
   moveNote?: string;
-  moveCode?: Extract<ContinuityMoveResult, { ok: false }>["code"];
+  moveCode?: Extract<ContinuityMoveResult, { ok: false }>["code"] | StoreMiss["code"];
 }
 
 /** Pure: the ordered ladder of carriers for these facts. */
@@ -152,9 +156,12 @@ export async function prepareCarrier(
   let moveCode: MoveDisposition["moveCode"];
   for (const rung of decision.ladder) {
     if (rung === "native" && facts.capsule) {
-      const located = await locateSafe(continuity, facts.capsule, facts.sourceProfile.env);
+      const located = facts.adapter.resumeStore
+        ? await heldSession(facts.adapter, facts.capsule, io.targetCwd, facts.targetProfile.env)
+        : await locateSafe(continuity, facts.capsule, facts.sourceProfile.env);
       if (typeof located === "object" && "miss" in located) {
         moveNote = located.miss;
+        moveCode = located.code;
         continue;
       }
       const capsule = located === "unverified" ? facts.capsule : located;
@@ -250,12 +257,12 @@ function preparePacket(io: CarrierIo): {
 }
 
 /** Locate through the adapter: the refreshed capsule, "miss", or "unverified"
- * when the adapter has no `continuity` (resume by id; a new id is recorded as before). */
+ * when the adapter has no `continuity` (resume by id, on the CLI's own answer). */
 async function locateSafe(
   continuity: HarnessAdapter["continuity"],
   capsule: SessionCapsule,
   env: EnvMap,
-): Promise<SessionCapsule | { miss: string } | "unverified"> {
+): Promise<SessionCapsule | { miss: string; code?: undefined } | "unverified"> {
   if (!continuity) return "unverified";
   try {
     const found = await continuity.locate(

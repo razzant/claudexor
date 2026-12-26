@@ -248,7 +248,8 @@ function settlementFailed(
 
 /**
  * End of a candidate: keep or dispose its envelope. Only an envelope under
- * this run's `live` custody can be kept; everything else is disposed exactly
+ * this run's `live` custody can be kept, or one it already holds for inspection
+ * because an output could not be copied; everything else is disposed exactly
  * as before. Keeping is durable before the run's terminal is reported and is
  * disclosed with a `workspace.retained` event (disk use measured once); a
  * failure at any stage is disclosed as `workspace.settlement_failed`.
@@ -269,7 +270,8 @@ async function settleCandidateEnvelope(
   let kept: Record<string, unknown>;
   try {
     const custody = readEnvelopeCustody(envelopeBaseOf(env));
-    if (custody?.state !== "live" || custody.envelope.id !== env.id) {
+    const open = custody?.state === "live" || custody?.continuation_eligible === false;
+    if (!custody || !open || custody.envelope.id !== env.id) {
       stage = "dispose";
       return await releaseEnvelope(wsm, env, ctx.log);
     }

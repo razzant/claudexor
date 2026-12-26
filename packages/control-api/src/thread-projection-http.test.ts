@@ -1,5 +1,12 @@
 import { request, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { CONTROL_THREAD_ATTACHMENTS_HEADER, ControlThreadDetail } from "@claudexor/schema";
+import {
+  CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
+  CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_ROUTE_RECEIPT_HEADER,
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
+  ControlThreadDetail,
+} from "@claudexor/schema";
 import { expect, it, vi } from "vitest";
 import { BulkExecutor } from "./bulk-executor.js";
 import { projectBulkJob } from "./bulk-worker.js";
@@ -197,3 +204,73 @@ it.each(["connected", "list", "summary"] as const)(
     }
   },
 );
+
+it("thread detail tells only a client that opted in that a turn ran without earlier messages", async () => {
+  const at = "2026-10-28T00:00:00Z";
+  const unexpected = async () => {
+    throw new Error("unexpected daemon call");
+  };
+  const server = new DaemonControlApiServer({
+    token: "turn-cards",
+    daemon: { list: async () => [], status: unexpected, enqueue: unexpected, cancel: unexpected },
+    services: {
+      threadDetail: async () => ({
+        thread: { id: "thread", mode: "ask", created_at: at, updated_at: at },
+        sessions: [],
+        turns: [
+          {
+            id: "turn",
+            thread_id: "thread",
+            run_id: null,
+            continuity: {
+              kind: "fresh",
+              packet_turns: 0,
+              summarized: false,
+              lane_switched_from: { harness_id: "claude", profile_id: "work" },
+              degraded: true,
+            },
+            created_at: at,
+          },
+        ],
+      }),
+    },
+  });
+  try {
+    const { host, port } = await server.start();
+    const read = async (headers: Record<string, string>) => {
+      const response = await fetch(`http://${host}:${port}/v2/threads/thread`, {
+        headers: {
+          authorization: "Bearer turn-cards",
+          "X-Claudexor-Protocol-Major": "3",
+          ...headers,
+        },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("vary")).toBe(
+        "x-claudexor-capabilities, x-claudexor-continuity-degraded, x-claudexor-thread-attachments",
+      );
+      return ControlThreadDetail.parse(await response.json()).turns.map((t) => t.continuity);
+    };
+    const laneSwitchedFrom = { harness: "claude", profileId: "work" };
+    const released = { kind: "fresh", packetTurns: 0, summarized: false, laneSwitchedFrom };
+    // Released strict clients send these already; their thread schema forbids the new key.
+    const deadlineOnly = { [CONTROL_CAPABILITIES_HEADER]: "1" };
+    const everyEarlierHeader = {
+      ...deadlineOnly,
+      [CONTROL_ROUTE_RECEIPT_HEADER]: "1",
+      [CONTROL_FAILURE_CODES_HEADER]: "2",
+    };
+    for (const headers of [
+      {},
+      { [CONTROL_CONTINUITY_DEGRADED_HEADER]: "0" },
+      deadlineOnly,
+      everyEarlierHeader,
+    ] as Record<string, string>[])
+      expect(await read(headers)).toEqual([released]);
+    expect(await read({ [CONTROL_CONTINUITY_DEGRADED_HEADER]: "1" })).toEqual([
+      { ...released, degraded: true },
+    ]);
+  } finally {
+    await server.stop();
+  }
+});

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AnswerAssembly, runCliHarness } from "@claudexor/core";
+import { AnswerAssembly, CONTINUITY_IDENTITY_MISMATCH_CODE, runCliHarness } from "@claudexor/core";
 import { HarnessEvent, HarnessRunSpec, type Attachment } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
 import { CLAUDE_PDF_INPUT } from "./capability-profile.js";
@@ -264,18 +264,315 @@ describe("Claude native PDF attachment turns", () => {
           expect(events.at(-1)?.payload?.["exit_code"]).toBe(0);
         } else {
           expect(final).toBeUndefined();
-          expect(
-            events.find((event) => event.request_refusal?.kind === "delivery_unknown")
-              ?.request_refusal,
-          ).toMatchObject({
-            kind: "delivery_unknown",
-            source: "claude_stream_json",
-            ...(mode === "oauth"
-              ? { reason: "http_status", http_status: 401 }
-              : { reason: "unreadable_response" }),
-          });
+          const refusals = events.flatMap((event) => event.request_refusal ?? []);
+          // The API refused the login before any model work: an ordinary account failure.
+          if (mode === "oauth") {
+            expect(refusals).toEqual([]);
+            expect(events.find((event) => event.type === "error")?.payload).toMatchObject({
+              api_error_status: 401,
+            });
+          } else
+            expect(refusals).toMatchObject([
+              {
+                kind: "delivery_unknown",
+                source: "claude_stream_json",
+                reason: "unreadable_response",
+              },
+            ]);
           expect(events.at(-1)?.payload?.["exit_code"]).toBe(mode === "foreign" ? 0 : 1);
         }
+      }),
+  );
+
+  type Frame = Record<string, unknown>;
+  /** Plays native frames through the adapter; core's own exit error follows a silent failure. */
+  const play = async (
+    { cwd, attachments }: { cwd: string; attachments: Attachment[] },
+    frames: (prompt: string) => Frame[],
+    exit_code: number,
+    resume = false,
+    completed: Record<string, unknown> = {},
+  ) => {
+    const a = adapter(async function* (options) {
+      const session = options.session!;
+      const id = options.spec.session_id;
+      const ts = new Date().toISOString();
+      options.onLaunched?.();
+      session.onIo?.({ write() {}, end() {}, closed: Promise.resolve() }, id);
+      let failed = false;
+      const prompt = JSON.parse(session.initialStdin!.trim().split("\n").at(-1)!).uuid;
+      for (const frame of frames(prompt))
+        for (const event of options.parseEvent(frame, id) ?? []) {
+          failed ||= event.type === "error";
+          yield event;
+        }
+      session.onIo?.(null, id);
+      if (exit_code !== 0 && !failed)
+        yield { type: "error", session_id: id, ts, error: `claude exited with code ${exit_code}` };
+      yield { type: "completed", session_id: id, ts, payload: { exit_code, ...completed } };
+    });
+    return collect(a.run(spec(cwd, attachments, resume)));
+  };
+  const refusalsOf = (events: HarnessEvent[]) =>
+    events.flatMap((event) => event.request_refusal ?? []);
+  const refused = (status: number, prompt: string): Frame => ({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    api_error_status: status,
+    result: `API Error: ${status}`,
+    user_message_uuids: [prompt],
+  });
+  const assistant = (model: string, content: object[]): Frame => ({
+    type: "assistant",
+    message: { id: "m1", model, role: "assistant", content },
+  });
+  const notice = {
+    ...assistant("<synthetic>", [{ type: "text", text: "API Error" }]),
+    error: "rate_limit",
+  };
+  const text = assistant("claude-opus-5-6", [{ type: "text", text: "Reading the pages" }]);
+  const tool = assistant("claude-opus-5-6", [
+    { type: "tool_use", id: "t1", name: "Read", input: { file_path: "a.txt" } },
+  ]);
+  const retry = (error_status: number | null): Frame => ({
+    type: "system",
+    subtype: "api_retry",
+    attempt: 1,
+    error_status,
+    error: error_status === 429 ? "rate_limit" : "unknown",
+  });
+
+  const system = (subtype: string, extra: Frame): Frame => ({ type: "system", subtype, ...extra });
+  const user = (content: unknown, extra: Frame = {}): Frame => ({
+    type: "user",
+    message: { role: "user", content },
+    ...extra,
+  });
+  const counted = (counts: Frame): Frame => ({
+    usage: {
+      input_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 0,
+      ...counts,
+    },
+  });
+  const resumeAfterCut = user(
+    "Your response above was cut off mid-stream. Resume directly from where it stops \u2014 no apology, no recap. If none of it survived, answer the request from the start.",
+    { isSynthetic: true },
+  );
+
+  it.each<[string, number, Frame[], boolean, Frame?]>([
+    ["a spent limit, with the CLI's own notice", 429, [notice], false],
+    ["a spent limit after a refused retry", 429, [retry(429), notice], false],
+    ["an unreadable document", 400, [], false],
+    ["a timeout", 408, [], true],
+    ["a misdirected request", 421, [], true],
+    ["a server error", 503, [], true],
+    ["a limit after the model wrote", 429, [text], true],
+    ["a limit after a tool call", 429, [tool], true],
+    ["a limit after a request of unknown outcome", 429, [retry(null)], true],
+    [
+      "a limit after some thinking",
+      429,
+      [system("thinking_tokens", { estimated_tokens: 50 })],
+      true,
+    ],
+    [
+      "a limit with no thinking yet",
+      429,
+      [system("thinking_tokens", { estimated_tokens: 0 })],
+      false,
+    ],
+    ["a limit after a compaction", 429, [system("compact_boundary", {})], true],
+    ["a limit after a compaction began", 429, [system("status", { status: "compacting" })], true],
+    [
+      "a limit after a failed compaction",
+      429,
+      [system("status", { compact_result: "failed" })],
+      true,
+    ],
+    ["a limit after any other status", 429, [system("status", { status: null })], false],
+    ["a limit after a cut reply was resumed", 429, [resumeAfterCut], true],
+    [
+      "a limit after a tool's result",
+      429,
+      [user([{ type: "tool_result", tool_use_id: "t1", content: "ok" }])],
+      true,
+    ],
+    ["a limit after the prompt's own echo", 429, [user([{ type: "text", text: "Read" }])], false],
+    ["a limit beside output tokens", 429, [], true, { usage: { output_tokens: 3 } }],
+    ["a limit beside no output tokens", 429, [], false, { usage: { output_tokens: 0 } }],
+    ["a limit beside counted input", 429, [], true, counted({ input_tokens: 9 })],
+    ["a limit beside cached input", 429, [], true, counted({ cache_read_input_tokens: 9 })],
+    [
+      "a limit beside newly cached input",
+      429,
+      [],
+      true,
+      counted({ cache_creation_input_tokens: 9 }),
+    ],
+    ["a limit beside zero counts", 429, [], false, counted({})],
+  ])(
+    "reads %s (HTTP %i) by whether the model could have the PDF",
+    async (_case, status, lead, open, extra = {}) =>
+      fixture(async (state) => {
+        const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+        const limit = {
+          type: "rate_limit_event",
+          rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt },
+        };
+        const events = await play(
+          state,
+          (prompt) => [
+            ...(status === 429 ? [limit] : []),
+            ...lead,
+            { ...refused(status, prompt), ...extra },
+          ],
+          1,
+        );
+        expect(refusalsOf(events)).toMatchObject(
+          open ? [{ kind: "delivery_unknown", reason: "http_status", http_status: status }] : [],
+        );
+        expect(events.find((event) => event.payload?.["api_error_status"] === status)?.type).toBe(
+          "error",
+        );
+        // The reset the next account choice reads arrives as it does without a PDF.
+        if (status === 429)
+          expect(events.flatMap((event) => event.rate_limit?.resets_at ?? [])).toContain(
+            new Date(resetsAt * 1000).toISOString(),
+          );
+      }),
+  );
+
+  // A resumed CLI first reports how the session's earlier turn ended, with that turn's usage.
+  const earlier = (extra: Frame): Frame => ({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: "",
+    user_message_uuids: ["earlier-turn"],
+    ...counted({ input_tokens: 900, cache_read_input_tokens: 40, output_tokens: 70 }),
+    ...extra,
+  });
+  it.each<[string, Frame[], boolean, Frame?]>([
+    ["nothing else", [], false],
+    ["an earlier turn's result without text", [earlier({})], false],
+    ["an earlier turn's answer", [earlier({ result: "The earlier answer" })], false],
+    [
+      "an earlier turn's failure",
+      [earlier({ subtype: "error_during_execution", is_error: true })],
+      false,
+    ],
+    ["an earlier turn's result, then this turn's text", [earlier({}), text], true],
+    [
+      "an earlier turn's result, then input counted for this turn",
+      [earlier({})],
+      true,
+      counted({ input_tokens: 9 }),
+    ],
+  ])("reads a resumed turn's spent limit after %s", async (_case, lead, open, extra = {}) =>
+    fixture(async (state) => {
+      const init = {
+        type: "system",
+        subtype: "init",
+        session_id: "previous-turn",
+        model: "claude-opus-5-6",
+      };
+      const events = await play(
+        state,
+        (prompt) => [init, ...lead, notice, { ...refused(429, prompt), ...extra }],
+        1,
+        true,
+      );
+      expect(refusalsOf(events)).toMatchObject(
+        open ? [{ kind: "delivery_unknown", reason: "http_status", http_status: 429 }] : [],
+      );
+      expect(events.find((event) => event.payload?.["api_error_status"] === 429)?.type).toBe(
+        "error",
+      );
+    }),
+  );
+
+  // A line that was lost or unreadable may have held the model's own output.
+  it.each<[string, Frame, string[]]>([
+    ["read to its end", {}, []],
+    ["cut short", { output_drain: "truncated" }, ["delivery_unknown"]],
+    ["partly unreadable", { dropped_unparsed_lines: 1 }, ["delivery_unknown"]],
+  ])("reads a spent limit in output that was %s", async (_case, completed, kinds) =>
+    fixture(async (state) => {
+      const events = await play(
+        state,
+        (prompt) => [notice, refused(429, prompt)],
+        1,
+        false,
+        completed,
+      );
+      expect(refusalsOf(events).map(({ kind }) => kind)).toEqual(kinds);
+    }),
+  );
+
+  const result = (subtype: string, prompt: string, extra: Frame = {}): Frame => ({
+    type: "result",
+    subtype,
+    is_error: subtype !== "success",
+    result: "",
+    user_message_uuids: [prompt],
+    ...extra,
+  });
+  it.each<[string, (prompt: string) => Frame, number, string[]]>([
+    ["an empty final text", (p) => result("success", p), 0, []],
+    [
+      "exhausted structured-output retries",
+      (p) => result("error_max_structured_output_retries", p),
+      0,
+      [],
+    ],
+    [
+      "exhausted retries and a failed exit",
+      (p) => result("error_max_structured_output_retries", p),
+      1,
+      ["delivery_unknown"],
+    ],
+    ["the turn limit", (p) => result("error_max_turns", p, { num_turns: 2 }), 1, []],
+    ["another message's empty result", () => result("success", "other"), 0, ["delivery_unknown"]],
+  ])("settles a worked PDF turn that ends with %s", async (ending, last, exit, kinds) =>
+    fixture(async (state) => {
+      const events = await play(state, (prompt) => [tool, last(prompt)], exit);
+      expect(refusalsOf(events).map(({ kind }) => kind)).toEqual(kinds);
+      expect(events.some((event) => event.type === "error")).toBe(exit !== 0 || kinds.length > 0);
+      expect(events.some((event) => event.turn_limit)).toBe(ending === "the turn limit");
+    }),
+  );
+
+  it.each(["previous-turn", "another-conversation"])(
+    "opens a resumed PDF turn in conversation %s",
+    async (session_id) =>
+      fixture(async (state) => {
+        const init = { type: "system", subtype: "init", session_id, model: "claude-opus-5-6" };
+        const events = await play(state, (prompt) => [init, result("success", prompt)], 0, true);
+        const started = events.filter((event) => event.type === "started");
+        const mismatch = events.filter(
+          (event) => event.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE,
+        );
+        expect(started).toHaveLength(session_id === "previous-turn" ? 1 : 0);
+        // One error carries both facts, so a consumer that stops here keeps the no-replay one.
+        expect(mismatch).toMatchObject(
+          session_id === "previous-turn"
+            ? []
+            : [
+                {
+                  type: "error",
+                  request_refusal: {
+                    kind: "delivery_unknown",
+                    source: "claude_stream_json",
+                    reason: "unreadable_response",
+                  },
+                },
+              ],
+        );
+        expect(refusalsOf(events)).toHaveLength(mismatch.length);
       }),
   );
 

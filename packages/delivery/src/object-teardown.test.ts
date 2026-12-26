@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -95,12 +96,14 @@ async function fixture() {
 }
 
 /** Track this repo's temporary index. The content proof begins after checkout,
- * when refusing removal can no longer change the bytes the operation wrote. */
+ * when refusing removal can no longer change the bytes the operation wrote. The
+ * write addresses Git's own top level: the symlink-free path, not the caller's. */
 function watchWriteScratch(repo: string, refuseRemoval = false) {
+  const top = realpathSync(repo);
   let scratch: string | undefined;
   onSpawn = (args, env) => {
     const index = env["GIT_INDEX_FILE"];
-    if (!index || !args.includes(repo)) return;
+    if (!index || !args.includes(top)) return;
     const dir = dirname(index);
     if (dirname(dir) !== tmpdir()) return;
     if (basename(dir).startsWith("claudexor-materialize-")) {

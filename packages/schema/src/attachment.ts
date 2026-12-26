@@ -44,7 +44,8 @@ export const ControlThreadAttachments = z
           .regex(
             /^(?!\.{1,2}$)[^\\/:\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]*(?![\s\S])/,
           ),
-        sizeBytes: z.number().int().nonnegative().safe(),
+        // Specify only the safe upper bound so Draft-07 keeps the nonnegative minimum.
+        sizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
       })
       .strict(),
   )
@@ -73,14 +74,14 @@ export const AttachmentInputClass = z
       .number()
       .int()
       .positive()
-      .safe()
+      .max(Number.MAX_SAFE_INTEGER)
       .optional()
       .describe("Combined bytes of attachments matching this kind and MIME class."),
     max_turn_bytes: z
       .number()
       .int()
       .positive()
-      .safe()
+      .max(Number.MAX_SAFE_INTEGER)
       .optional()
       .describe("Combined bytes of all attachments whenever this class is used in the turn."),
   })

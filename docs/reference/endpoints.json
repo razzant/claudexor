@@ -64,7 +64,19 @@
       "summary": "Read the per-harness account-pool verdict under the unified account model: the informational first candidate in ordinary pool order for the configured default model.",
       "auth": "loopback_bearer",
       "request_schema": null,
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "x-claudexor-account-order",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`."
+        }
+      ],
       "response_schema": "ControlAccountPoolsResponse",
       "error_schema": "ControlProblem"
     },
@@ -266,6 +278,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to receive `verification_reason` on credential-profile statuses (`unsupported_location`: the vendor signed the account in but refuses it in its current location). Without it every status omits the field and keeps its availability, verification, source and detail, the shape earlier strict readers decode."
+        },
+        {
+          "name": "x-claudexor-account-order",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`."
         },
         {
           "name": "x-claudexor-attachment-input-limits",
@@ -758,7 +781,7 @@
             "image"
           ],
           "schema_ref": null,
-          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations."
+          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture, typed refusals and model limits. Absent from this descriptor means the engine has no image operations."
         },
         {
           "name": "captureEffortEvidence",
@@ -807,6 +830,18 @@
           ],
           "schema_ref": null,
           "description": "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence."
+        },
+        {
+          "name": "includeModelLimits",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "For text operations, keep modelLimits (the context window and output limit the source stated for the answering model) in the result. Omitted or false publishes the earlier strict result shape without that key. Bound to idempotency."
         },
         {
           "name": "x-claudexor-account-credits",
@@ -937,7 +972,7 @@
             "image"
           ],
           "schema_ref": null,
-          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture and typed refusals. Absent from this descriptor means the engine has no image operations."
+          "description": "Select ImageCallRequest for the uploaded model-purpose JSON payload and ImageCallResult for the result bytes (generated payload schemas, not the query value). Omitted keeps ModelCallRequest/ModelCallResult byte-for-byte. Bound to idempotency. Only text operations support evidence capture, typed refusals and model limits. Absent from this descriptor means the engine has no image operations."
         },
         {
           "name": "captureEffortEvidence",
@@ -986,6 +1021,18 @@
           ],
           "schema_ref": null,
           "description": "For text operations, report a failed Codex cyber_policy response as provider_content_refused with retryable=false. Assistant content containing a refusal preserves ordered {type:'text',text} and {type:'refusal',refusal} parts. Omitted or false keeps the legacy result shape. Bound to idempotency and independent of captureFailureEvidence."
+        },
+        {
+          "name": "includeModelLimits",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "For text operations, keep modelLimits (the context window and output limit the source stated for the answering model) in the result. Omitted or false publishes the earlier strict result shape without that key. Bound to idempotency."
         },
         {
           "name": "x-claudexor-account-credits",
@@ -1096,6 +1143,18 @@
           "enum": null,
           "schema_ref": "CreditApproval#/properties/client",
           "description": "With requestedModel, select using this client's credit consent after ordinary subscriptions. Admits a catalog read, never a generation; cannot combine with account view."
+        },
+        {
+          "name": "includeModelLimits",
+          "in": "query",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "true",
+            "false"
+          ],
+          "schema_ref": null,
+          "description": "In either view, include the limits this account's last result stated for a listed model, each marked with limitsObservation. Omitted or false reports those numbers as null and omits the mark, whatever includeAdmission says."
         }
       ],
       "response_schema": "ControlModelCatalogQueryResponse",
@@ -1731,6 +1790,17 @@
           ],
           "schema_ref": null,
           "description": "Send `1` to read the credit admissions an attempt actually selected (`attemptExecution[].creditAdmissions` on a run detail, `dispatch.creditAdmission` on a model operation). Omission keeps the released response shape; the header never grants an approval."
+        },
+        {
+          "name": "x-claudexor-thread-attachments",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send 1 for recorded turn attachment metadata, and for the count of files offered to Antigravity without observed read output; no paths or delivery claims."
         }
       ],
       "response_schema": "ControlRunDetail",
@@ -2542,6 +2612,17 @@
           "description": "Send `1` (the handshake's capabilities opt-in) to receive this answer's run-deadline/1 facts: the reason and failure code `run_deadline_expired` and a deadline the job inherited. Without it a deadline's stop reads `host_cancelled` and only a deadline the request set is returned."
         },
         {
+          "name": "x-claudexor-continuity-degraded",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `continuity.degraded` on a turn whose earlier messages could not be passed to the model. Without it that turn's `continuity` keeps its earlier shape, whatever other headers the request sends."
+        },
+        {
           "name": "x-claudexor-thread-attachments",
           "in": "header",
           "required": false,
@@ -2550,7 +2631,7 @@
             "1"
           ],
           "schema_ref": null,
-          "description": "Send 1 for recorded turn attachment metadata, without paths or delivery claims."
+          "description": "Send 1 for recorded turn attachment metadata, and for the count of files offered to Antigravity without observed read output; no paths or delivery claims."
         }
       ],
       "response_schema": "ControlThreadDetail",
@@ -2724,6 +2805,17 @@
           "description": "Send `3` for native attachment refusal and the transport behind an attempted media delivery. `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available."
         },
         {
+          "name": "x-claudexor-continuity-degraded",
+          "in": "header",
+          "required": false,
+          "repeatable": false,
+          "enum": [
+            "1"
+          ],
+          "schema_ref": null,
+          "description": "Send `1` to receive `continuity.degraded` on a turn whose earlier messages could not be passed to the model. Without it that turn's `continuity` keeps its earlier shape, whatever other headers the request sends."
+        },
+        {
           "name": "x-claudexor-thread-attachments",
           "in": "header",
           "required": false,
@@ -2732,7 +2824,7 @@
             "1"
           ],
           "schema_ref": null,
-          "description": "Send 1 for recorded turn attachment metadata, without paths or delivery claims."
+          "description": "Send 1 for recorded turn attachment metadata, and for the count of files offered to Antigravity without observed read output; no paths or delivery claims."
         }
       ],
       "response_schema": "ThreadHistoryPage",

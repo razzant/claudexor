@@ -1,10 +1,11 @@
 /** Carrier-neutral retry specs. A fresh replay and a carried try use different evidence gates. */
-import { HarnessRunSpec as HarnessRunSpecSchema } from "@claudexor/schema";
+import { HarnessRunSpec as HarnessRunSpecSchema, type ResumableCause } from "@claudexor/schema";
 import { emitTransientRetryPlan } from "./laneStreamEvents.js";
 import { transientRetryDelayMs } from "./runSupport.js";
 import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
+import { endingRefusal, retrySignal } from "./transientClassify.js";
 
 export function resolveTryLimit(limit: LimitEvidenceState | null, facts: TryFacts) {
   return (
@@ -42,6 +43,22 @@ export function nonRotatingTryLimit(
     limit,
     afterProgress,
   });
+}
+
+/** Keep the login whose final refusal ended this try out of its chain's later choices. */
+export function noteRefusedLogin(
+  { route }: InRunContinuityDeps,
+  { runSpec, newTransients }: TryFacts,
+): void {
+  const login = runSpec.credential_profile?.profile_id;
+  if (login && endingRefusal(newTransients)) route?.refusedLogins?.add(login);
+}
+
+/** What a try that no other account took over ended on, before any work: a
+ * refused login is no transport failure. */
+export function preProgressCause(facts: TryFacts): ResumableCause {
+  if (facts.sawTypedLimit) return "vendor_limit";
+  return endingRefusal(facts.newTransients) ? "other" : "transport";
 }
 
 export function legacyTransientRetry(
@@ -85,7 +102,7 @@ export function transportRetry(
     extra: { ...facts.runSpec.extra },
   });
   const delayMs = transientRetryDelayMs(
-    facts.newTransients.at(-1)?.retryDelayMs ?? limit?.retryDelayMs ?? null,
+    retrySignal(facts.newTransients)?.retryDelayMs ?? limit?.retryDelayMs ?? null,
     deps.retryPolicy,
     retryIndex,
   );

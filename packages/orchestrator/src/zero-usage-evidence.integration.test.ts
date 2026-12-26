@@ -234,14 +234,15 @@ function nth(events: readonly RawEvent[], match: (event: RawEvent) => boolean, n
   return events.findIndex((event) => match(event) && ++seen === n);
 }
 
-/** Before any settlement the live reading is an estimate: it never states an
- * exact total, a known valuation from a zero, or the ledger's certainty, at any
- * event the run wrote, whatever reported zeros arrived. */
+/** Before any settlement the live reading states no exact total and no known
+ * valuation from a zero, at any event the run wrote, whatever reported zeros
+ * arrived; an unknown total is never a number. */
 function expectEstimatesBeforeSettlement(outcome: Outcome): void {
   for (let count = 1; count <= outcome.beforeSettlement; count++) {
     const reading = outcome.at(count);
     const where = `after event ${count} (${outcome.events[count - 1]!.type})`;
-    expect(reading.cashKnowledge, where).toBeUndefined();
+    expect(reading.cashKnowledge, where).not.toBe("exact");
+    if (reading.cashKnowledge === "unknown") expect(reading.spendUsd, where).toBeNull();
     if (reading.spendUsd !== null) expect(reading.estimated, where).toBe(true);
     expect(reading.valuationKnowledge, where).not.toBe("exact");
     if (reading.valuationUsd !== null) expect(reading.valuationUsd, where).toBeGreaterThan(0);
@@ -293,9 +294,11 @@ interface Scenario {
   /** The attempt's one spend row; null when the event reported no amount. */
   row: { usd: number; estimated: boolean; amount_kind: "cash" | "valuation" | "unknown" } | null;
   settlement: Omit<BudgetSettlement, "provenance">;
-  /** The reading just before the first settlement: an estimate, never exact. */
+  /** The reading just before the first settlement: never exact, and a total only
+   * when every reported amount is cash. */
   live: {
     spendUsd: number | null;
+    cashKnowledge: "estimated" | "unknown" | undefined;
     estimated: boolean;
     valuationUsd: number | null;
     valuationKnowledge: Knowledge;
@@ -316,6 +319,18 @@ interface Scenario {
 const BY_ROUTE = "harness-usage-by-route";
 const MISSING = "harness-route-usage-missing";
 const NO_VALUATION = { valuationUsd: null, valuationKnowledge: "unknown" as const };
+const ESTIMATED_ZERO_CASH = {
+  spendUsd: 0,
+  cashKnowledge: "estimated" as const,
+  estimated: true,
+  ...NO_VALUATION,
+};
+const UNKNOWN_CASH = {
+  spendUsd: null,
+  cashKnowledge: "unknown" as const,
+  estimated: true,
+  ...NO_VALUATION,
+};
 
 const ABSENT: Scenario = {
   name: "an absent amount on an API route",
@@ -323,7 +338,7 @@ const ABSENT: Scenario = {
   usage: TOKENS_ONLY,
   row: null,
   settlement: { knowledge: "unknown", cashKnowledge: "unknown", source: MISSING, cashUsd: 0 },
-  live: { spendUsd: null, estimated: false, ...NO_VALUATION },
+  live: { spendUsd: null, cashKnowledge: undefined, estimated: false, ...NO_VALUATION },
   terminal: {
     spendUsd: null,
     controllableSpendUsd: null,
@@ -340,7 +355,7 @@ const CASH_ZERO: Scenario = {
   usage: { ...TOKENS_ONLY, cost_usd: 0 },
   row: { usd: 0, estimated: false, amount_kind: "cash" },
   settlement: { knowledge: "exact", cashKnowledge: "exact", source: BY_ROUTE, cashUsd: 0 },
-  live: { spendUsd: 0, estimated: true, ...NO_VALUATION },
+  live: ESTIMATED_ZERO_CASH,
   terminal: {
     spendUsd: 0,
     controllableSpendUsd: 0,
@@ -362,7 +377,7 @@ const ESTIMATED_CASH_ZERO: Scenario = {
     source: BY_ROUTE,
     cashUsd: 0,
   },
-  live: { spendUsd: 0, estimated: true, ...NO_VALUATION },
+  live: ESTIMATED_ZERO_CASH,
   terminal: {
     spendUsd: 0,
     controllableSpendUsd: 0,
@@ -386,7 +401,7 @@ const VALUATION_ZERO: Scenario = {
     cashUsd: 0,
     valuationUsd: 0,
   },
-  live: { spendUsd: 0, estimated: true, ...NO_VALUATION },
+  live: UNKNOWN_CASH,
   terminal: {
     spendUsd: 0,
     controllableSpendUsd: 0,
@@ -412,7 +427,7 @@ const ESTIMATED_VALUATION_ZERO: Scenario = {
     cashUsd: 0,
     valuationUsd: 0,
   },
-  live: { spendUsd: 0, estimated: true, ...NO_VALUATION },
+  live: UNKNOWN_CASH,
   terminal: {
     spendUsd: 0,
     controllableSpendUsd: 0,
@@ -438,7 +453,7 @@ const INCLUDED_NO_AMOUNT: Scenario = {
     source: MISSING,
     cashUsd: 0,
   },
-  live: { spendUsd: null, estimated: false, ...NO_VALUATION },
+  live: { spendUsd: null, cashKnowledge: undefined, estimated: false, ...NO_VALUATION },
   terminal: {
     spendUsd: null,
     controllableSpendUsd: 0,
@@ -464,7 +479,7 @@ const INCLUDED_VALUATION_ZERO: Scenario = {
     cashUsd: 0,
     valuationUsd: 0,
   },
-  live: { spendUsd: 0, estimated: true, ...NO_VALUATION },
+  live: UNKNOWN_CASH,
   terminal: {
     spendUsd: null,
     controllableSpendUsd: 0,
@@ -489,7 +504,7 @@ const PAID_UNKNOWN_ZERO: Scenario = {
     source: BY_ROUTE,
     cashUsd: 0,
   },
-  live: { spendUsd: 0, estimated: true, ...NO_VALUATION },
+  live: UNKNOWN_CASH,
   terminal: {
     spendUsd: null,
     controllableSpendUsd: null,
@@ -500,14 +515,13 @@ const PAID_UNKNOWN_ZERO: Scenario = {
   metric: null,
   costEstimated: false,
 };
-// A positive row keeps its older estimated pre-settlement reading.
 const POSITIVE_CASH: Scenario = {
   name: "ordinary positive cash",
   route: "managed_api_key",
   usage: { cost_usd: 0.25 },
   row: { usd: 0.25, estimated: false, amount_kind: "cash" },
   settlement: { knowledge: "exact", cashKnowledge: "exact", source: BY_ROUTE, cashUsd: 0.25 },
-  live: { spendUsd: 0.25, estimated: true, valuationUsd: 0.25, valuationKnowledge: "estimated" },
+  live: { ...ESTIMATED_ZERO_CASH, spendUsd: 0.25 },
   terminal: {
     spendUsd: 0.25,
     controllableSpendUsd: 0.25,
@@ -531,7 +545,7 @@ const POSITIVE_VALUATION: Scenario = {
     cashUsd: 0,
     valuationUsd: 0.5,
   },
-  live: { spendUsd: 0.5, estimated: true, valuationUsd: 0.5, valuationKnowledge: "estimated" },
+  live: { ...UNKNOWN_CASH, valuationUsd: 0.5, valuationKnowledge: "estimated" },
   terminal: {
     spendUsd: 0,
     controllableSpendUsd: 0,
@@ -633,7 +647,6 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
     { ...API, type: "message", text: "# Report\n\nDone.", final: true },
     { ...API, type: "completed" },
   ];
-  const ESTIMATE = { spendUsd: 0, estimated: true, cashKnowledge: undefined, ...NO_VALUATION };
   const NOTHING_PRICED = { spendUsd: null, cashKnowledge: undefined, ...NO_VALUATION };
   const UNVERIFIABLE = {
     spendUsd: null,
@@ -676,7 +689,7 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
       // as an estimate too; never an exact $0.
       for (const count of [receipt + 1, retryStarted + 1, retryEnded + 1, outcome.beforeSettlement])
         expect(outcome.at(count), `after event ${count}`).toMatchObject({
-          ...ESTIMATE,
+          ...ESTIMATED_ZERO_CASH,
           remainingUsd: 1,
         });
       expectEstimatesBeforeSettlement(outcome);
@@ -717,7 +730,7 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
       for (const count of [firstStarted + 1, firstEnded + 1, retryStarted + 1])
         expect(outcome.at(count), `after event ${count}`).toMatchObject(NOTHING_PRICED);
       for (const count of [receipt + 1, outcome.beforeSettlement])
-        expect(outcome.at(count), `after event ${count}`).toMatchObject(ESTIMATE);
+        expect(outcome.at(count), `after event ${count}`).toMatchObject(ESTIMATED_ZERO_CASH);
       expectEstimatesBeforeSettlement(outcome);
       expect(outcome.at(outcome.beforeSettlement + 1)).toMatchObject(UNVERIFIABLE);
       expectEachSettlementReadsItsLedger(outcome);
@@ -797,7 +810,7 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
       ]);
       const { events } = outcome;
       for (const count of [nth(events, isSpendRow) + 1, nth(events, isSpendRow, 2) + 1])
-        expect(outcome.at(count), `after event ${count}`).toMatchObject(ESTIMATE);
+        expect(outcome.at(count), `after event ${count}`).toMatchObject(UNKNOWN_CASH);
       expectEstimatesBeforeSettlement(outcome);
       expectEachSettlementReadsItsLedger(outcome);
       expect(outcome.terminal).toMatchObject({
@@ -830,6 +843,54 @@ describe("an observed zero certifies nothing beyond itself (#171)", () => {
       );
       expect(absent.result.facts.reason).toBe("cost_unverifiable");
       expect(absent.terminal).toMatchObject({ spendUsd: null, remainingUsd: null });
+    },
+    RUN_TIMEOUT_MS,
+  );
+});
+
+describe("amounts whose event names no route", () => {
+  const usage = (cost_usd: number): Frame => ({ type: "usage", usage: { cost_usd } });
+  const answer: Frame = { type: "message", text: "# Report\n\nDone.", final: true };
+  const switched: Frame = {
+    type: "message",
+    text: "switched",
+    payload: { auth_switched: true, from_auth_mode: "local_session", to_auth_mode: "api_key" },
+  } as Frame;
+
+  it.each([
+    [
+      "the ACP adapter's: a route at the start, then bare deltas",
+      [
+        { type: "started", credential_route: "managed_api_key" },
+        usage(0.25),
+        answer,
+        usage(0.25),
+        { type: "completed" },
+      ],
+      0.5,
+    ],
+    [
+      "one after an auth switch, and one on the last event",
+      [
+        { type: "started", credential_route: "vendor_native" },
+        switched,
+        usage(0.25),
+        answer,
+        { type: "completed", usage: { cost_usd: 1 } },
+      ],
+      1.25,
+    ],
+  ] as [string, Frame[], number][])(
+    "read before the settlement as the settlement counts them: %s",
+    async (_name, frames, cashUsd) => {
+      const outcome = await run("ask", "carried-route", frames);
+      expect(outcome.settlements.map((settlement) => settlement.cashUsd)).toEqual([cashUsd]);
+      expect(outcome.live).toMatchObject({ ...ESTIMATED_ZERO_CASH, spendUsd: cashUsd });
+      // Any earlier cut is a partial sum of the same cash, never unknown.
+      const first = nth(outcome.events, isHarness("usage"));
+      for (let count = first + 1; count <= outcome.beforeSettlement; count++)
+        expect(outcome.at(count).cashKnowledge).toBe("estimated");
+      expect(outcome.terminal).toMatchObject({ spendUsd: cashUsd, estimated: false });
     },
     RUN_TIMEOUT_MS,
   );

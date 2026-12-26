@@ -437,7 +437,12 @@ describe("SQL recovery export", () => {
       { kind: "file", mime: "text/plain", name: "pending.txt", sizeBytes: partBytes.length },
       "snapshot-upload",
     );
-    uploads.writeAll(upload.uploadId, partBytes);
+    await uploads.write(
+      upload.uploadId,
+      (async function* () {
+        yield partBytes;
+      })(),
+    );
     const legacyKey = "not-yet-adopted";
     const legacyDir = join(root, "daemon/resource-store/idempotency");
     mkdirSync(legacyDir);

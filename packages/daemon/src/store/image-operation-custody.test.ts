@@ -213,7 +213,7 @@ async function upload(life: Life, body: unknown): Promise<ModelPayloadRef> {
     `${key}-create`,
   );
   await life.resources.write(status.uploadId, chunks(bytes));
-  const resource = life.resources.finalize(status.uploadId, sha(bytes), `${key}-finalize`);
+  const resource = await life.resources.finalize(status.uploadId, sha(bytes), `${key}-finalize`);
   return {
     resourceId: resource.resourceId,
     sha256: resource.sha256,

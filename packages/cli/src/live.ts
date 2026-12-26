@@ -1,16 +1,18 @@
 import { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
 export { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
-import { laneOf, truncate } from "./live-format.js";
+import { amountLine, laneOf, truncate } from "./live-format.js";
 import { randomUUID } from "node:crypto";
 import { preparationStopSummary } from "@claudexor/workspace";
 import type { RunOutcomeFacts } from "@claudexor/schema";
 import {
   RunOutcomeFacts as RunOutcomeFactsSchema,
+  attachmentReadWarning,
   continuityLabel,
   laneSwitchedFromPayload,
   outcomeExitCode,
   processExitCode,
   runOutcomeLabel,
+  unconfirmedAttachmentReads,
   WorkspacePreparedPayload,
   workspacePreparationSummary,
 } from "@claudexor/schema";
@@ -75,11 +77,8 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
       const sub = String(p["type"] ?? "");
       const detail = p["payload"] as Record<string, unknown> | undefined;
       if (sub === "message" && detail?.["buffered"] === true) return null;
-      if (sub === "status" && detail?.["code"] === "agy_attachment_read_observation") {
-        const count = detail["unconfirmed_read_count"];
-        if (typeof count === "number" && Number.isSafeInteger(count) && count > 0)
-          return `[${who}] WARNING: no read output observed for ${count} attachment(s); the answer may omit them.`;
-      }
+      const unread = attachmentReadWarning(unconfirmedAttachmentReads(p));
+      if (unread) return `[${who}] ${unread}`;
       if (
         sub === "status" &&
         p["source"] === "claudexor" &&
@@ -112,12 +111,14 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
     }
     case "session.continuity": {
       // INV-137 disclosure: one line when a lane switch/gap was hydrated with a
-      // continuation packet; the projection owner suppresses native_resume/fresh.
+      // continuation packet, or could not be (the raw `reason` stays in the run log);
+      // the projection owner suppresses a plain native_resume/fresh.
       const line = continuityLabel({
         kind: (p["kind"] as "native_resume" | "packet" | "fresh") ?? "fresh",
         packetTurns: typeof p["packet_turns"] === "number" ? p["packet_turns"] : 0,
         summarized: p["summarized"] === true,
         laneSwitchedFrom: laneSwitchedFromPayload(p["lane_switched_from"]),
+        degraded: p["degraded"] === true,
       });
       return line;
     }
@@ -173,7 +174,7 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
     case "output.ready":
       return `output ready: ${String(p["path"] ?? "?")}${p["state"] ? ` (${String(p["state"])})` : ""}`;
     case "budget.observation":
-      return typeof p["usd"] === "number" ? `spend +$${(p["usd"] as number).toFixed(4)}` : null;
+      return amountLine(p);
     case "run.completed":
       return `run completed: ${String(p["lifecycle"] ?? "succeeded")}${stopWarning}`;
     case "run.failed": {
@@ -276,7 +277,9 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
 // SSOT: the negotiated major lives in the schema; the re-export keeps the
 // existing CLI/MCP/ACP import path stable.
 import {
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_PROTOCOL_MAJOR,
@@ -315,6 +318,8 @@ export function controlApiFetch(
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
     headers.set(CONTROL_FAILURE_CODES_HEADER, failureCodesByConnection.get(addr) ?? "2");
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
+    headers.set(CONTROL_ACCOUNT_ORDER_HEADER, "1");
+    headers.set(CONTROL_CONTINUITY_DEGRADED_HEADER, "1");
   }
   if (
     (init.method ?? "GET").toUpperCase() === "POST" &&

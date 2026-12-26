@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { composeSpawnEnv, composeBaseEnv, summarizeDiffPaths } from "@claudexor/core";
 import { projectRuntimeDir } from "@claudexor/util";
@@ -39,6 +39,7 @@ import {
   LEGACY_CLAUDE_BRIDGE_CONTENT,
 } from "./claude-bridge.js";
 import { WorkspaceManager } from "./manager.js";
+import { removeReleasedEnvelope } from "./released-envelope.js";
 import { relativizePlainDiffHeaders } from "./plain-diff.js";
 import { advanceThreadWorktree, ensureThreadWorktree, purgeThreadWorktree } from "./thread-tree.js";
 import { rmSync as __rmSyncReap } from "node:fs";
@@ -553,6 +554,96 @@ describe("WorkspaceManager", () => {
     expect(existsSync(artifactRoot)).toBe(true);
   });
 
+  it.each(["", "app"])(
+    "in-place: exactly the run's artifact child stays out of a turn, project at %j (#837)",
+    async (at) => {
+      const repo = await initRepo();
+      const project = join(repo, at);
+      const put = (folder: string, name: string) => {
+        mkdirSync(join(project, folder), { recursive: true });
+        writeFileSync(join(project, folder, name), `${name}\n`);
+      };
+      const earlier = ".claudexor-artifacts/env-0123456789ab";
+      put(earlier, "kept.pdf");
+      const runtimeRoot = reapMk(join(tmpdir(), "claudexor-artifact-turn-"));
+      const mgr = new WorkspaceManager(project, { runtimeRoot });
+      const env = await mgr.create({ taskId: "t-turn", attemptId: "a01", inPlace: true });
+      const before = env.base_sha!;
+      mgr.ensureArtifactDirectory(env);
+      const own = mgr.ownedArtifactRelativeDirectory(env)!;
+      put(own, "report.pdf");
+      put(own, ".gitignore");
+      expect(await treeOf(repo, await mgr.turnSnapshot())).toBe(await treeOf(repo, before));
+      expect(await mgr.diff(env)).toBe("");
+
+      // Another run's folder, and the same path below another folder, belong to the project.
+      put(earlier, "added.txt");
+      put(`nested/${own}`, "added.txt");
+      const added = [`${earlier}/added.txt`, `nested/${own}/added.txt`];
+      const changed = added.map((path) => posix.join(at, path));
+      const turn = await mgr.turnSnapshot();
+      const listed = await git(repo, ["diff", "--name-only", before, turn]);
+      expect(listed.stdout.trim().split("\n")).toEqual(changed);
+      expect(summarizeDiffPaths(await mgr.diff(env)).paths).toEqual(changed);
+      await mgr.dispose(env);
+    },
+  );
+
+  it.each(["in place", "isolated"])(
+    "captures a turn in a project that ignores the artifact folder, %s (#837)",
+    async (mode) => {
+      const repo = await initRepo();
+      writeFileSync(join(repo, ".gitignore"), ".claudexor-artifacts/\n");
+      await git(repo, ["add", "-A"]);
+      const author = ["-c", "user.email=t@t.dev", "-c", "user.name=Test"];
+      await git(repo, [...author, "commit", "-m", "ignore the artifact folder"]);
+      const mgr = new WorkspaceManager(repo);
+      const inPlace = mode === "in place";
+      const env = await mgr.create({ taskId: "t-ignored", attemptId: "a01", inPlace });
+      writeFileSync(join(mgr.ensureArtifactDirectory(env), "report.pdf"), "%PDF");
+      writeFileSync(join(env.worktree_path, "work.txt"), "done\n");
+
+      // Used to throw `add -A (capture)`: Git refuses to be told of an ignored path.
+      expect(summarizeDiffPaths(await mgr.diff(env)).paths).toEqual(["work.txt"]);
+      if (inPlace) {
+        const turn = await mgr.turnSnapshot();
+        const listed = await git(repo, ["diff", "--name-only", env.base_sha!, turn]);
+        expect(listed.stdout).toBe("work.txt\n");
+      }
+      await mgr.dispose(env);
+    },
+  );
+
+  it("tells the next run which files of the artifact child nobody answered for (#837)", async () => {
+    const repo = await initRepo();
+    const run = () => new WorkspaceManager(repo); // Only the marker passes from one to another.
+    const env = await run().create({ taskId: "t-handover", attemptId: "a01" });
+    run().ensureArtifactDirectory(env);
+    const base = join(projectRuntimeDir(repo), "workspaces", "t-handover", "a01");
+    const marker = () => JSON.parse(readFileSync(join(base, "artifact-created.json"), "utf8"));
+    // Like that of an earlier release, a marker without these facts leaves nothing open.
+    const plain = marker();
+    expect(run().artifactHandover(env)).toEqual({});
+
+    const work = { found: { "a.pdf": "7:4:1.25:2.5" }, copies: join(base, "produced") };
+    run().handOverArtifacts(env, work);
+    expect(run().artifactHandover(env)).toEqual(work);
+    expect(run().keepArtifactDirectory(env)).toBeNull();
+    const unsaved = { "b.pdf": "8:4:1.25:2.5", closed: null };
+    run().handOverArtifacts(env, { unsaved });
+    expect(marker()).toEqual({ ...plain, kept: true, unsaved });
+
+    // A marker that cannot be replaced stays whole.
+    const next = join(base, `artifact-created.json.${process.pid}.tmp`);
+    mkdirSync(next);
+    run().handOverArtifacts(env, {});
+    expect(run().artifactHandover(env)).toEqual({ unsaved });
+    rmSync(next, { recursive: true });
+    run().handOverArtifacts(env, {});
+    expect(marker()).toEqual({ ...plain, kept: true });
+    await run().dispose(env);
+  });
+
   it("refuses an artifact-child collision without claiming or deleting its bytes", async () => {
     const repo = await initRepo();
     const runtimeRoot = reapMk(join(tmpdir(), "claudexor-artifact-collision-"));
@@ -739,6 +830,25 @@ describe("WorkspaceManager", () => {
     // ...but the scoped envelope base (home + baseline) is removed.
     expect(existsSync(env.home_dir)).toBe(false);
     expect(existsSync(join(projectRuntimeDir(dir), "workspaces", "t-ip", "converge"))).toBe(false);
+  });
+
+  it("in-place: a non-git diff leaves the run's artifact child out of a folder spelled its own way (#837)", async () => {
+    const dir = reapMk(join(tmpdir(), "claudexor-inplace-spelled-"));
+    // Where the volume ignores letter case, this folder is where the child is made.
+    const home = join(dir, ".Claudexor-Artifacts");
+    mkdirSync(home);
+    const mgr = new WorkspaceManager(dir);
+    const env = await mgr.create({ taskId: "t-spelled", attemptId: "a01", inPlace: true });
+    const browser = join(mgr.ensureArtifactDirectory(env), "browser");
+    mkdirSync(browser);
+    writeFileSync(join(browser, "report.csv"), "a,b\n");
+    writeFileSync(join(home, "notes.txt"), "kept\n");
+
+    const { paths } = summarizeDiffPaths(await mgr.diff(env));
+    expect(paths).toEqual([".Claudexor-Artifacts/notes.txt"]);
+    await mgr.dispose(env);
+    expect(existsSync(join(home, env.id))).toBe(false);
+    expect(readFileSync(join(home, "notes.txt"), "utf8")).toBe("kept\n");
   });
 
   it("readonly in-place work creates no baseline or Git writes and never captures delivery", async () => {
@@ -1300,6 +1410,30 @@ describe("disposeOrphan (crash GC)", () => {
     expect(existsSync(owned)).toBe(false);
     expect(existsSync(artifactRoot)).toBe(false);
   });
+
+  it.each(["disposeOrphan", "releaseOrphan"] as const)(
+    "leaves an in-place artifact child that was kept for its files (#837): %s",
+    async (end) => {
+      const repo = await initRepo();
+      const runtimeRoot = reapMk(join(tmpdir(), "claudexor-orphan-kept-"));
+      const wsm = new WorkspaceManager(repo, { runtimeRoot });
+      const env = await wsm.create({ taskId: "task-orph-kept", attemptId: "a01", inPlace: true });
+      // A download may have any name: keeping its folder writes nothing there.
+      const download = join(wsm.ensureArtifactDirectory(env), ".gitignore");
+      writeFileSync(download, "dist/\n");
+      expect(wsm.keepArtifactDirectory(env)).toBeNull();
+      // Recorded once, it needs no second write, and none can fail.
+      const base = join(runtimeRoot, "workspaces", "task-orph-kept", "a01");
+      mkdirSync(join(base, `artifact-created.json.${process.pid}.tmp`));
+      expect(wsm.keepArtifactDirectory(env)).toBeNull();
+
+      await new WorkspaceManager(repo, { runtimeRoot })[end]("task-orph-kept", "a01");
+      await removeReleasedEnvelope(base);
+
+      expect(existsSync(join(runtimeRoot, "workspaces", "task-orph-kept"))).toBe(false);
+      expect(readFileSync(download, "utf8")).toBe("dist/\n");
+    },
+  );
 
   it.each([
     ["invalid", /artifact ownership exists without valid recovery identity/],

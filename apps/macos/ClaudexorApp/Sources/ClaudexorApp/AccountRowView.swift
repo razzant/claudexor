@@ -78,12 +78,18 @@ struct AccountRowView: View {
         if row.nextUp {
             // F1 informational hint: first in ordinary pool order for the configured
             // default model, not a promise for any run — never a forecast for another model.
+            var help = "First in ordinary pool order for the configured default model. A run's own pin, thread, model, mode, paid limit or auth preference can choose another account or route."
+            if row.accountOrderLine != nil { help += " The account order is set in Settings → Harnesses." }
             badges.append(AlignedRowBadge(
                 AccountsPresentation.nextUpLabel, systemImage: "arrow.turn.down.right", emphasis: .accent,
-                help: "First in ordinary pool order for the configured default model. A run's own pin, thread, model, mode, paid limit or auth preference can choose another account or route."))
+                help: help))
         }
         var details: [AlignedRowDetail] = []
         details.append(quotaDetail)
+        // Wrapped rather than cut short.
+        if let order = row.accountOrderLine {
+            details.append(AlignedRowDetail(103, order, lineLimit: 2))
+        }
         // #793: the vendor's fixed sentence, its "Last checked" age and any "Last known"
         // label are a refused row's main fact; the limit leaves the popover room for all.
         if let reason = row.refusalDetail {
@@ -206,5 +212,14 @@ struct AccountRowView: View {
         } else {
             AlignedColumnSpacer(width: Col.delete)
         }
+    }
+}
+
+extension AccountRowModel {
+    /// The line that explains "Next up" when its pick was not made by the default
+    /// account order, in the words of the Settings picker.
+    @MainActor var accountOrderLine: String? {
+        guard nextUp, let accountOrder, accountOrder != "default" else { return nil }
+        return "\(HarnessDefaultsRow.accountOrderTitle): \(HarnessDefaultsRow.accountOrderLabel(accountOrder))"
     }
 }

@@ -1,15 +1,50 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
+import { join } from "node:path";
 
-/** Failure facts the Win32 agy acceptance worker and its test keep, and the
- * worker's in-app outcome check that records them first. Every fact is
- * allowlisted and typed: raw output, the OAuth URL and the one-shot input never
- * enter them, and a process probe that could not decide never counts as gone
- * or alive. */
+/** Failure facts the Win32 agy acceptance worker and its test keep, the file
+ * that carries them, and the worker's in-app outcome check that records them
+ * first. Every fact is allowlisted and typed: raw output, the OAuth URL and the
+ * one-shot input never enter them. */
 
-/** The in-app job's input, state and receipt sidecars, read without throwing. */
-export function readInAppSidecars(paths) {
+/** What the fake vendor prints, in two pieces, as its sign-in link. */
+export const FIXTURE_SIGN_IN_URL =
+  "https://accounts.google.com/o/oauth2/auth?state=claudexor-conpty-fixture";
+
+/** The worker's result file. Its first outcome closes it: the runner events and
+ * errors that the end of a run causes come later and must not replace it, not
+ * even when storing it failed at first. */
+export function openResultFile(path) {
+  let outcome;
+  const write = (text) => {
+    writeFileSync(`${path}.tmp`, `${text}\n`, "utf8");
+    renameSync(`${path}.tmp`, path);
+  };
   return {
+    update(record) {
+      if (outcome === undefined) write(JSON.stringify(record));
+    },
+    close(record) {
+      outcome ??= JSON.stringify(record);
+      write(outcome);
+    },
+  };
+}
+
+/** The sidecars of one login job, by the names its manifest gives the runner. */
+export function loginSidecarPaths(jobDir) {
+  return {
+    disclosure: join(jobDir, "runner-devicecode.json"),
+    input: join(jobDir, "runner-input.json"),
+    state: join(jobDir, "runner-state.json"),
+    receipt: join(jobDir, "runner-result.json"),
+  };
+}
+
+/** Those sidecars, read without throwing. */
+export function readLoginSidecars(paths) {
+  return {
+    disclosure: readJsonSidecar(paths.disclosure),
     input: readJsonSidecar(paths.input),
     state: readJsonSidecar(paths.state),
     receipt: readJsonSidecar(paths.receipt),
@@ -17,13 +52,24 @@ export function readInAppSidecars(paths) {
 }
 
 /** Allowlisted facts of those sidecars. The closed vocabularies come from the
- * schema (`errorCodes` for the receipt, `stages` for the runner state); any
- * other value reads as "unrecognized". */
-export function inAppSidecarFacts({ input, state, receipt }, { errorCodes, stages }) {
+ * schema (`errorCodes` for the receipt, `flows` for the disclosure, `stages` for
+ * the runner state); any other value reads as "unrecognized". */
+export function loginSidecarFacts(
+  { disclosure, input, state, receipt },
+  { errorCodes, flows, stages },
+) {
+  const disclosureValue = jsonObject(disclosure.value);
   const inputValue = jsonObject(input.value);
   const stateValue = jsonObject(state.value);
   const receiptValue = jsonObject(receipt.value);
   return {
+    disclosure: {
+      exists: disclosure.exists,
+      readable: disclosureValue !== null,
+      flow: disclosureValue === null ? null : closed(disclosureValue.flow, flows),
+      url: disclosureValue === null ? null : signInUrlFact(disclosureValue.verificationUrl),
+      userCodeEmpty: disclosureValue === null ? null : disclosureValue.userCode === "",
+    },
     input: {
       exists: input.exists,
       readable: inputValue !== null,
@@ -67,7 +113,7 @@ export async function settleInAppOutcome({
 }) {
   const exit = await finished;
   diagnostics.runnerExit = { code: exit.code, signal: exit.signal };
-  diagnostics.sidecars = inAppSidecarFacts(readInAppSidecars(paths), vocabulary);
+  diagnostics.sidecars = loginSidecarFacts(readLoginSidecars(paths), vocabulary);
   const receipt = decodeReceipt(paths.receipt);
   diagnostics.sidecars.receipt.decoded = receipt !== null;
   persist();
@@ -82,8 +128,8 @@ export async function settleInAppOutcome({
 }
 
 /** Sidecar facts for a failure message. The worker's capture wins over the
- * test's later read: it was taken when the runner exited, before the worker's
- * own cleanup removed any sidecar. */
+ * test's later read: it was taken at the runner's exit or at the first failure,
+ * before the worker's own cleanup removed any sidecar. */
 export function preferCapturedSidecars(captured, late) {
   return Object.fromEntries(
     Object.entries(late).map(([name, facts]) => [
@@ -91,43 +137,6 @@ export function preferCapturedSidecars(captured, late) {
       captured?.[name] ? { source: "worker", ...captured[name] } : { source: "test", ...facts },
     ]),
   );
-}
-
-/** One existence probe of a recorded process. */
-export function probeProcess(pid) {
-  try {
-    process.kill(pid, 0);
-    return { state: "alive" };
-  } catch (error) {
-    // Only ESRCH proves absence. EPERM and other probe failures are inconclusive.
-    const code = typeof error?.code === "string" ? error.code : "unknown";
-    return code === "ESRCH" ? { state: "gone" } : { state: "unknown", code };
-  }
-}
-
-/** Recorded processes the probe does not prove gone, each PID once with all
- * of its roles. */
-export function remainingProcesses(processes, probe) {
-  const roles = new Map();
-  for (const { pid, role } of processes) {
-    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-    const pidRoles = roles.get(pid) ?? [];
-    if (!pidRoles.includes(role)) pidRoles.push(role);
-    roles.set(pid, pidRoles);
-  }
-  return [...roles].flatMap(([pid, pidRoles]) => {
-    const outcome = probe(pid);
-    return outcome.state === "gone" ? [] : [{ pid, roles: pidRoles, ...outcome }];
-  });
-}
-
-export function describeRemaining(remaining) {
-  return remaining
-    .map(
-      ({ pid, roles, state, code }) =>
-        `${pid} ${state}${code ? ` ${code}` : ""} (${roles.join(", ")})`,
-    )
-    .join("; ");
 }
 
 function readJsonSidecar(path) {
@@ -148,4 +157,11 @@ function jsonObject(value) {
 
 function closed(value, vocabulary) {
   return vocabulary.includes(value) ? value : "unrecognized";
+}
+
+/** How much of the link arrived, never the link itself. */
+function signInUrlFact(url) {
+  if (url === FIXTURE_SIGN_IN_URL) return "complete";
+  const partial = typeof url === "string" && url !== "" && FIXTURE_SIGN_IN_URL.startsWith(url);
+  return partial ? "truncated" : "other";
 }

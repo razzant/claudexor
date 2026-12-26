@@ -123,14 +123,12 @@ function replay(message: ModelMessage, route: ModelRoute): unknown[] | null {
 }
 
 export function validateCodexModelOptions(options: ModelCallOptions): void {
-  for (const option of ["maxOutputTokens", "temperature"] as const) {
-    if (options[option] !== undefined) {
-      throw new CodexModelError(
-        "unsupported_parameter",
-        `Codex Responses does not support ${option}.`,
-        { parameter: option },
-      );
-    }
+  const { maxOutputTokens, temperature, cachePrefixMessages, promptCacheTtl } = options;
+  const refused = { maxOutputTokens, temperature, cachePrefixMessages, promptCacheTtl };
+  for (const [parameter, value] of Object.entries(refused)) {
+    if (value === undefined) continue;
+    const message = `Codex Responses does not support ${parameter}.`;
+    throw new CodexModelError("unsupported_parameter", message, { parameter });
   }
 }
 
@@ -140,7 +138,7 @@ export function buildResponsesRequest(
   route: ModelRoute,
 ): Record<string, unknown> {
   validateCodexModelOptions(request.options);
-  const content = createContentProjection(invalid);
+  const content = createContentProjection(CodexModelError);
   const input: unknown[] = [];
   for (const [index, message] of request.messages.entries()) {
     if (message.tool_calls?.length && message.role !== "assistant")

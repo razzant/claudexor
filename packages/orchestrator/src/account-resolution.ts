@@ -16,7 +16,13 @@ import type {
   PreProgressRefusalObservation,
   QuotaSnapshot,
 } from "@claudexor/schema";
-import { accountPoolRows, selectFromAccountPool, type LastServiceReader } from "./account-pool.js";
+import {
+  accountPoolRows,
+  rankAccountPool,
+  selectFromAccountPool,
+  type LastServiceReader,
+} from "./account-pool.js";
+import { askOnce, poolRankArgs, readyInRankOrder } from "./account-readiness-order.js";
 import type { SoftObservationRecord } from "./account-observations-ordering.js";
 import { poolExhaustionCandidates, refuseUnavailableAskRows } from "./account-admission-refusal.js";
 import {
@@ -50,6 +56,7 @@ import {
   profileHeadroomBreach,
   type ProfilePolicy,
 } from "./credential-profile-rotation.js";
+import { weeklyResetDisclosure } from "./weekly-reset-order.js";
 import {
   pinnedVerificationSuffix,
   probeCredentialProfileStatus,
@@ -91,6 +98,12 @@ export interface AccountResolutionContext {
   /** Durable last-served facts: only the final tie-break among unknown-headroom rows. */
   lastService?: LastServiceReader | null;
   probe: ((profile: CredentialProfile) => Promise<CredentialProfileStatus>) | undefined;
+  /** Raw-model selection over logins no proof of which can be reused: prove them in rank
+   * order until one is chosen (account-readiness-order.ts). Same choice, fewer checks. */
+  probeInRankOrder?: boolean;
+  /** With it: an earlier pick of the same selection found this login not ready, and
+   * `probe` repeats that answer without a check, so the row takes no turn. */
+  knownUnready?: (profile: CredentialProfile) => boolean;
   /** The explicit pin, already resolved/validated by the caller (null = unpinned). */
   pinnedProfile: CredentialProfile | null;
   /** The thread's durable per-harness binding for unpinned turns (D-U1 order 2). */
@@ -190,18 +203,15 @@ export async function resolveAccountForRun(
   const observed = new Map<string, CredentialProfileStatus>();
   const readyIds = (
     readEvidence?: AccountResolutionContext["readPoolEvidence"],
-    boundStatus?: CredentialProfileStatus,
+    ask = probe,
+    rows = registry,
   ) =>
     readyProfilesForRotation({
-      registry,
+      registry: rows,
       harnessId,
       policy,
       current: null,
-      probe:
-        probe && boundStatus
-          ? (row) =>
-              row.profile_id === boundStatus.profile_id ? Promise.resolve(boundStatus) : probe(row)
-          : probe,
+      probe: ask,
       quota,
       unusable: ctx.unusable,
       excluded: ctx.excludedProfileIds,
@@ -409,9 +419,9 @@ export async function resolveAccountForRun(
     const evidence = { ...poolEvidence, model, route: "vendor_native" as const };
     const dead = bound ? applicableCredentialUnusable(bound, evidence) : null;
     if (ctx.excludedProfileIds?.has(boundId)) {
-      // Excluded because its list lacks the model, or because the member a
-      // family resolved to there is spent: neither cause is claimed here.
-      boundSwitchReason = "this request already found the bound account unable to serve its model";
+      // Excluded because its list lacks the model, because the member a family resolved
+      // to there is spent, or because the vendor refused its login: no cause is claimed here.
+      boundSwitchReason = "this request already found the bound account unable to serve it";
     } else if (bound && dead) {
       boundSwitchReason = `the bound account's credential is unusable (${dead.code})`;
     } else if (bound) {
@@ -461,8 +471,18 @@ export async function resolveAccountForRun(
       boundSwitchReason = "the bound account was disabled or removed";
     }
   }
-  const readyProfileIds = await readyIds(readEvidence, boundStatus);
-  const poolSnapshots = readPoolEvidence ? poolEvidence.quota.snapshots : snapshots;
+  const ask = probe && askOnce(probe, boundStatus);
+  const readySnapshots = () => (readPoolEvidence ? poolEvidence.quota.snapshots : snapshots);
+  const readyProfileIds = ctx.probeInRankOrder
+    ? await readyInRankOrder({
+        pool,
+        rank: (ids) => rankAccountPool(poolRankArgs(ctx, readySnapshots(), ids)),
+        prove: (rows) => readyIds(readEvidence, ask, rows),
+        known: ctx.knownUnready,
+        observed,
+      })
+    : await readyIds(readEvidence, ask);
+  const poolSnapshots = readySnapshots();
   const recent = new Set(
     recentAsk
       ? [...readyProfileIds].filter(
@@ -471,19 +491,7 @@ export async function resolveAccountForRun(
       : [],
   );
   const selectionArgs = (ids: ReadonlySet<string>) => ({
-    registry,
-    harnessId,
-    snapshots: poolSnapshots,
-    readyProfileIds: ids,
-    excludedProfileIds: ctx.excludedProfileIds,
-    headroomThreshold: policy.headroom_threshold,
-    requestKind: ctx.requestKind,
-    model,
-    observations: ctx.observations,
-    fingerprints: ctx.fingerprints,
-    substitutions: ctx.substitutions,
-    refusals: ctx.refusals,
-    lastService: ctx.lastService,
+    ...poolRankArgs(ctx, poolSnapshots, ids),
     noteQuotaBlock: ctx.noteKnownPoolCause,
     // A withheld $0 Ask is served only on a row's own proof (auth-route-classification.ts):
     // a proven row goes first; with none, the ranked row stands and its lease refuses.
@@ -537,6 +545,7 @@ export async function resolveAccountForRun(
       ...(candidate.verdict.kind === "fresh_headroom"
         ? { headroom: candidate.verdict.headroom }
         : {}),
+      ...weeklyResetDisclosure(candidate.weeklyReset),
     });
     return chosen;
   }

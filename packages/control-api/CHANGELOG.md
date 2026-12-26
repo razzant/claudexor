@@ -1,5 +1,68 @@
 # @claudexor/control-api
 
+## 6.11.0
+
+### Minor Changes
+
+- Three repairs to the opt-in Claude Code model source.
+
+  A conversation that Claude Code itself refuses as too long (`blocking_limit`) now returns `context_overflow`, as the provider's own refusal does, so a caller knows to shorten it. Before, it came back as an unknown outcome. The result says that nothing was generated only when Claude Code's own account of the launch counts no use at all.
+
+  A step no longer checks the sign-in of every connected Claude account before it starts. Auto ranks accounts by what is already known and stops at the first one that is signed in and lists the model, and a signed-out account is still never launched. Send a name that the account's model list shows: for one it does not show, such as `opus` where Claude Code lists `opus[1m]`, every account is still checked and read on each step, because another one may list exactly that name. An account that is signed out, or whose sign-in check gives no answer, is then asked once in that search rather than again after every other account.
+
+  Clients can now learn the context window and output limit that Claude Code states for the model that answered. Create the operation with `includeModelLimits=true` to receive `modelLimits` in its result, and add the same flag to a catalog read to see the numbers the account's last result stated, marked with `limitsObservation`, until its sign-in or the Claude program changes or the daemon restarts. Before the first answer they stay unknown. A result can also carry `modelLimits.firstInputTokens`: the input the provider counted for the first response, cache included, so a client can check its own size estimate even when Claude Code corrected a reply inside the same launch and its usage total grew. It is left out whenever the launch does not prove it. Without the flag results and catalogs keep their earlier shape.
+
+### Patch Changes
+
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+- Updated dependencies [d1d9134]
+  - @claudexor/schema@6.11.0
+  - @claudexor/workspace@6.11.0
+  - @claudexor/delivery@6.11.0
+  - @claudexor/event-log@6.11.0
+  - @claudexor/secrets@6.11.0
+  - @claudexor/util@6.11.0
+
+## 6.10.0
+
+### Patch Changes
+
+- d014b6c: A delayed event-loop window now names its own three longest labeled sections and the time of its largest classes of work. The lifetime list of the 32 longest sections had stopped taking one-second sections after the first bad hour, so most long holds were logged without a cause. The sweeps of a retention pass that had no label are now counted as `retention.inventory`.
+- 5514062: The hourly retention pass reads the files of kept runs on the store's maintenance worker instead of the request thread. On an install with 41,000 kept runs a recorded pass took 19 minutes and held that thread for most of them, to delete tens of runs. The request thread still decides, and it still reads a run again, completely, in the turn that deletes it.
+- Updated dependencies [d014b6c]
+- Updated dependencies [5514062]
+  - @claudexor/util@6.10.0
+  - @claudexor/workspace@6.10.0
+  - @claudexor/delivery@6.10.0
+  - @claudexor/event-log@6.10.0
+  - @claudexor/schema@6.10.0
+  - @claudexor/secrets@6.10.0
+
+## 6.9.0
+
+### Minor Changes
+
+- Add an opt-in Claude Code source for local applications that manage their own conversation and tools. Check Anthropic's terms for your use before setting `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on` on your private daemon. All authenticated clients of that daemon can then use the source. It requires your own managed claude.ai sign-in.
+
+  A model step launches the user's own Claude Code once. That CLI may retry, resume or correct an answer inside the launch, and doing so can use extra quota. Usage is the CLI's total for the launch, and Claudexor reports the repeats the CLI discloses. A text reply that was cut and resumed returns `incomplete` without a message, and structured replies come only from the CLI's native structured-output carrier. Inline images are supported; PDFs, other files and remote URLs are refused. Plan for resending the whole history at every step. Subscription usage and cache hits have not been measured.
+
+  The source's catalog is a physical read of the CLI's model picker with its observed time, quota refusals carry the window's reset and model scope, and `captureFailureEvidence` returns the launch's output. Route and schema descriptions now name the Claude Code launch as the one exception to a single provider generation.
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies [905cdd8]
+- Updated dependencies [4b540c4]
+  - @claudexor/schema@6.9.0
+  - @claudexor/workspace@6.9.0
+  - @claudexor/delivery@6.9.0
+  - @claudexor/event-log@6.9.0
+  - @claudexor/secrets@6.9.0
+  - @claudexor/util@6.9.0
+
 ## 6.8.0
 
 ### Minor Changes

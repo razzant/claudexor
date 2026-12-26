@@ -60,6 +60,14 @@ export class ModelFamilyUnresolvedError extends ModelSelectionRequiredError {
     super(message);
   }
 }
+/** Local files a run needs, such as its account's own settings, could not be prepared, so
+ * nothing was launched. The account is not at fault: a retry reads the same files, and another
+ * account would run under other settings and without this one's session, so neither follows.
+ * It has no `code`, since a `RunFailureCode` is a wire term; the category alone states it. */
+export class RunPreparationError extends ClaudexorError {
+  readonly category = "config_error";
+  readonly retryable = false;
+}
 /** A final-route effort preference cannot be placed; changing routes cannot repair it. */
 export class EffortPreferenceRejectedError extends ClaudexorError {
   readonly code = "effort_preference_rejected";

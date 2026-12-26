@@ -219,7 +219,7 @@
                   "valuationKnowledge"
                 ],
                 "additionalProperties": false,
-                "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit."
+                "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit. In an attempt list built from an unsettled run's events, cash beside a nonzero unknownUsd keeps cashKnowledge 'estimated', and cashUsd is then only the known part; a settled record says 'unknown' for the same mix unless the unknown amount is proven included."
               },
               "creditAdmissions": {
                 "type": "array",
@@ -478,7 +478,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "The native session a continuation can resume, when one exists."
+                      "description": "The native session that carried the work, when one is on record; a continuation resumes it only while `carriers` lists a native one."
                     },
                     "workspace": {
                       "type": "object",
@@ -615,7 +615,7 @@
                       "partial",
                       "unknown"
                     ],
-                    "description": "Its own fact: a native resume carries the whole history (full); a packet re-brief is partial; a native resume that lost history (e.g. a rejected compacted item) is partial/unknown."
+                    "description": "Its own fact: a native resume carries the whole history (full), or unknown when only its file's place and times could be checked; a packet re-brief is partial; a native resume that lost history (e.g. a rejected compacted item) is partial/unknown."
                   },
                   "instructions": {
                     "type": "string",
@@ -658,7 +658,7 @@
                       "mismatch_after_possible_effects",
                       "not_applicable"
                     ],
-                    "description": "Whether the resumed vendor session was the one requested, judged at the earliest handshake (codex thread/resume before turn/start; claude system/init): matched, mismatch caught before the child could act, mismatch caught after it may have acted, or not applicable (no resume was requested, or a harness without the continuity capability answered with another session id, which is recorded as before)."
+                    "description": "Whether the session id reported by a resumed try was the one requested, judged when the session starts (for example codex thread/resume before turn/start, claude system/init) or from a later frame (an agy result). matched_before_effects: the requested id was reported, which alone does not show that the earlier history was loaded; mismatch_before_effects: another id, with no recorded sign that the try had acted; mismatch_after_possible_effects: another id, and the try may have acted; not_applicable: no resume was requested, no session id was confirmed, or a harness without the continuity capability started a session under another id and reported no mismatch."
                   },
                   "inputDelivery": {
                     "type": "string",
@@ -675,7 +675,7 @@
                       "retired",
                       "not_confirmed"
                     ],
-                    "description": "After a native_moved carrier published the new holder: retired (the adapter removed the source copy) or not_confirmed (removal failed, possibly part-way). Absent = no move retired a source for this try."
+                    "description": "Source-copy retirement evidence after a native move: retired (the adapter removed the source copy) or not_confirmed (retirement was not established). Absent = no retirement evidence for this try."
                   }
                 },
                 "required": [
@@ -1075,6 +1075,10 @@
                             "http_status": {
                               "type": "integer",
                               "description": "The HTTP status when `reason` is `http_status`."
+                            },
+                            "vendor_refusal": {
+                              "$ref": "#/definitions/ControlRunDetail/properties/summary/properties/failure/anyOf/0/properties/requestRefusal/anyOf/4",
+                              "description": "The vendor's own refusal of the same request, kept beside the unknown delivery."
                             }
                           },
                           "required": [
@@ -1936,11 +1940,11 @@
                 "number",
                 "null"
               ],
-              "description": "Settled cash in USD; null when unknown."
+              "description": "Cash in USD: settled or, before anything settles, the estimated sum of reported amounts that are all cash; null when unknown."
             },
             "spendEstimated": {
               "type": "boolean",
-              "description": "True when settled cash is estimated rather than exact."
+              "description": "True when cash, settled or not, is not exact: estimated, or unknown beside a null spendUsd. Read spendUsd and the budget's cashKnowledge to tell which."
             },
             "inputTokens": {
               "anyOf": [
@@ -4254,6 +4258,11 @@
           ],
           "description": "Present on GET /v2/runs/:id with includeFinalMessages=true. Address of the run's ordered typed finals or a recorded gap. Null when no outcome is known."
         },
+        "agyUnconfirmedAttachmentReadCount": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "description": "Present on GET /v2/runs/:id with X-Claudexor-Thread-Attachments: 1. Largest single Antigravity status count for offered files without observed read output. Omitted without evidence."
+        },
         "timeline": {
           "type": "array",
           "items": {
@@ -4461,7 +4470,7 @@
                 "estimated",
                 "unknown"
               ],
-              "description": "Cash certainty from the ledger; explicit unknown keeps spendUsd null independently of valuation."
+              "description": "Cash certainty from the ledger or a decision whose total is unknown or, before cash settles, from what the reported amounts state they are, unknown if a bounded read missed some; explicit unknown keeps spendUsd null independently of valuation. Absent when none states it."
             },
             "paidBudget": {
               "$ref": "#/definitions/ControlRunDetail/properties/summary/properties/paidBudget",
@@ -4471,12 +4480,9 @@
               "description": "Incremental-cash budget: explicitly unlimited or a finite non-negative USD cap."
             },
             "spendUsd": {
-              "type": [
-                "number",
-                "null"
-              ],
+              "$ref": "#/definitions/ControlRunDetail/properties/summary/properties/spendUsd",
               "default": null,
-              "description": "CASH spend so far in USD; null when unknown."
+              "description": "Cash in USD: settled or, before anything settles, the estimated sum of reported amounts that are all cash; null when unknown."
             },
             "controllableSpendUsd": {
               "type": [
@@ -4484,7 +4490,7 @@
                 "null"
               ],
               "default": null,
-              "description": "Cash governed by the finite cap: settled amounts on routes Claudexor controls; null when that cash is unknown. spendUsd can still be null when an included subscription reports no actual debit."
+              "description": "Cash governed by the finite cap: settled amounts on routes Claudexor controls or, before anything settles, the estimated sum of reported amounts that are all cash; null when that cash is unknown. spendUsd can still be null when an included subscription reports no actual debit."
             },
             "valuationUsd": {
               "type": [
@@ -4502,7 +4508,7 @@
                 "unknown"
               ],
               "default": "unknown",
-              "description": "Confidence of valuationUsd: 'estimated' when token-derived, 'unknown' when no usage was reported (valuationUsd is then null), 'exact' when natively priced."
+              "description": "Confidence of valuationUsd: 'estimated' when token-derived or not settled yet, whatever its price source, 'unknown' when no usage was reported or an amount's meaning is unknown (valuationUsd is then null), 'exact' when settled at a native price."
             },
             "remainingUsd": {
               "type": [
@@ -4515,7 +4521,7 @@
             "estimated": {
               "type": "boolean",
               "default": false,
-              "description": "True when settled cash is estimated rather than exact; subscription valuation confidence is reported separately."
+              "description": "True when cash, settled or not, is not exact: estimated, or unknown beside a null spendUsd. Read cashKnowledge and spendUsd to tell which; subscription valuation confidence is reported separately."
             },
             "source": {
               "type": "string",
@@ -4535,7 +4541,7 @@
                 "incomplete",
                 "unavailable"
               ],
-              "description": "Integrity of the canonical events this spend fallback read: 'incomplete' when malformed/non-object event lines were skipped, 'unavailable' when the events file was unreadable, else 'complete'. A non-complete value means the projected spend may disagree with disk truth.",
+              "description": "Integrity of the canonical events this spend fallback read: 'incomplete' when malformed/non-object event lines were skipped or a bounded history read missed the start of an unsettled run, 'unavailable' when the events file was unreadable, else 'complete'. A non-complete value means the projected spend may disagree with disk truth.",
               "default": "complete"
             }
           },

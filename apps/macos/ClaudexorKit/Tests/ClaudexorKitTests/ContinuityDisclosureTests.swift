@@ -1,13 +1,35 @@
+import Foundation
 import Testing
 @testable import ClaudexorKit
 
 /// Continuity disclosure one-liner (INV-137/D21): the Swift port of the
-/// engine's `continuityLabel` must read the SAME sentence as the CLI, and only
-/// a `packet` continuation discloses.
+/// engine's `continuityLabel` must read the SAME sentence as the CLI. A `packet`,
+/// a moved session and a failed delivery disclose; an ordinary start or resume does not.
 @Suite struct ContinuityDisclosureTests {
     private func c(_ kind: String, turns: Int = 0, summarized: Bool = false,
-                   from: LaneSwitchedFrom? = nil) -> ThreadTurnContinuity {
-        ThreadTurnContinuity(kind: kind, packetTurns: turns, summarized: summarized, laneSwitchedFrom: from)
+                   from: LaneSwitchedFrom? = nil, degraded: Bool? = nil) -> ThreadTurnContinuity {
+        ThreadTurnContinuity(kind: kind, packetTurns: turns, summarized: summarized, laneSwitchedFrom: from,
+                             degraded: degraded)
+    }
+
+    @Test func failedDeliveryDisclosesWhateverTheKind() {
+        let line = "earlier messages could not be passed to the model"
+        #expect(c("fresh", degraded: true).disclosure == line)
+        for kind in ["fresh", "packet", "native_resume"] {
+            #expect(c(kind, from: .init(harness: "claude", profileId: "a"), degraded: true).disclosure
+                == line + " · switched from claude")
+        }
+    }
+
+    /// A turn from an engine that does not send the key decodes and stays as quiet as before.
+    @Test func degradedIsOptionalOnTheWire() throws {
+        let turn = { (extra: String) in
+            try JSONDecoder().decode(ThreadTurnContinuity.self, from: Data(
+                #"{"kind":"fresh","packetTurns":0,"summarized":false,"laneSwitchedFrom":null\#(extra)}"#.utf8))
+        }
+        #expect(try turn("").disclosure == nil)
+        #expect(try turn(#","degraded":true"#).disclosure
+            == "earlier messages could not be passed to the model")
     }
 
     @Test func nativeResumeAndFreshDiscloseNothing() {

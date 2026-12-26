@@ -182,7 +182,21 @@ describe("audio on the physical Codex model request", () => {
       content: [{ type: "input_audio", input_audio: { format: "wav", data } }],
     });
     const result = await f.adapter.invoke(f.request, f.context);
-    expect(result).toMatchObject({ outcome: "failed", problem: { code: "invalid_request" } });
+    expect(result).toMatchObject({
+      outcome: "failed",
+      problem: {
+        code: "unsupported_input",
+        message:
+          "Audio at messages[2].content[0] is not canonical standard base64 of at most 52428800 decoded bytes. Nothing was sent.",
+        retryable: false,
+        context: {
+          messageIndex: 2,
+          partIndex: 0,
+          reason: "audio_encoding",
+          modelInput: "encoding_invalid",
+        },
+      },
+    });
     expect(JSON.stringify(result)).not.toContain(data);
     expect(f.onDispatch).not.toHaveBeenCalled();
     expect(f.fetcher.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
@@ -267,9 +281,10 @@ describe("audio on the physical Codex model request", () => {
     expect(result).toMatchObject({
       outcome: "failed",
       problem: {
-        code: "invalid_request",
+        code: "unsupported_input",
         message:
-          "Audio at messages[2].content[0] lasts 1200.01 seconds; Codex accepts at most 1200 seconds (20 minutes) per recording.",
+          "Audio at messages[2].content[0] lasts 1200.01 seconds; Codex accepts at most 1200 seconds (20 minutes) per recording. Nothing was sent.",
+        context: { reason: "audio_too_long", modelInput: "limit_exceeded" },
       },
     });
     expect(f.onDispatch).not.toHaveBeenCalled();
@@ -1348,19 +1363,22 @@ describe("single-generation Codex adapter", () => {
     });
     expect(input.filter((item: { type: string }) => item.type === "function_call")).toHaveLength(1);
   });
-  it.each([{ maxOutputTokens: 1 }, { maxOutputTokens: 32 }, { temperature: 0 }])(
-    "refuses explicit unsupported %j before all I/O",
-    async (options) => {
-      const fixture = setup();
-      const result = await fixture.adapter.invoke({ ...fixture.request, options }, fixture.context);
-      expect(result.problem?.code).toBe("unsupported_parameter");
-      expect(result.problem?.message).toContain("does not support");
-      expect(result.outcome).toBe("failed");
-      expect(fixture.onDispatch).not.toHaveBeenCalled();
-      expect(fixture.fetcher).not.toHaveBeenCalled();
-      expect(fixture.readAuthFile).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    { maxOutputTokens: 1 },
+    { maxOutputTokens: 32 },
+    { temperature: 0 },
+    { cachePrefixMessages: 1 },
+    { promptCacheTtl: "1h" as const },
+  ])("refuses explicit unsupported %j before all I/O", async (options) => {
+    const fixture = setup();
+    const result = await fixture.adapter.invoke({ ...fixture.request, options }, fixture.context);
+    expect(result.problem?.code).toBe("unsupported_parameter");
+    expect(result.problem?.message).toContain("does not support");
+    expect(result.outcome).toBe("failed");
+    expect(fixture.onDispatch).not.toHaveBeenCalled();
+    expect(fixture.fetcher).not.toHaveBeenCalled();
+    expect(fixture.readAuthFile).not.toHaveBeenCalled();
+  });
   it.each(["not-in-this-account", " model-one "])(
     "forwards the exact unlisted model %s after valid discovery",
     async (model) => {

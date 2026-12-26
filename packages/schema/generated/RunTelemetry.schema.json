@@ -537,6 +537,10 @@
                       "http_status": {
                         "type": "integer",
                         "description": "The HTTP status when `reason` is `http_status`."
+                      },
+                      "vendor_refusal": {
+                        "$ref": "#/definitions/RunTelemetry/properties/attempts/items/properties/request_refusal/anyOf/4",
+                        "description": "The vendor's own refusal of the same request, kept beside the unknown delivery."
                       }
                     },
                     "required": [
@@ -924,7 +928,7 @@
                   "valuationKnowledge"
                 ],
                 "additionalProperties": false,
-                "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit."
+                "description": "Observed usage components. An amount of unknown meaning is not charged cash; separately proven included service can still establish exact zero incremental cash unless its route reports no actual debit. In an attempt list built from an unsettled run's events, cash beside a nonzero unknownUsd keeps cashKnowledge 'estimated', and cashUsd is then only the known part; a settled record says 'unknown' for the same mix unless the unknown amount is proven included."
               },
               "native_context_window": {
                 "type": "object",

@@ -29,7 +29,7 @@ export class PlainDiffProjection implements CaptureProjection {
   constructor(
     private baseline: string,
     private root: string,
-    private artifactRelative?: string | null,
+    private artifactDirs: readonly string[] = [],
   ) {}
 
   write(chunk: Buffer): void {
@@ -80,12 +80,12 @@ export class PlainDiffProjection implements CaptureProjection {
       const nextBlock = normalized.findIndex(
         (text, i) => i > 0 && (text.startsWith("diff ") || text.startsWith("Binary files ")),
       );
-      this.excluded =
-        !!this.artifactRelative &&
-        excludePlainDiffPathPrefix(
-          normalized.slice(0, binary ? 1 : nextBlock < 0 ? undefined : nextBlock).join("\n"),
-          this.artifactRelative,
-        ) === "";
+      const block = normalized
+        .slice(0, binary ? 1 : nextBlock < 0 ? undefined : nextBlock)
+        .join("\n");
+      this.excluded = this.artifactDirs.some(
+        (path) => excludePlainDiffPathPrefix(block, path) === "",
+      );
     } else if (line.text.startsWith("@@")) this.inHunk = true;
     if (!this.excluded) {
       const text = line.text + (line.newline ? "\n" : "");
@@ -107,12 +107,12 @@ export class PlainDiffProjection implements CaptureProjection {
 export async function capturePlainDiff(
   baseline: string,
   root: string,
-  artifactRelative: string | null,
+  artifactDirs: readonly string[],
 ): Promise<CapturedWorkspaceDiff> {
   if (!existsSync(baseline))
     return incompleteWorkspaceCapture(new Error("Non-Git capture baseline is unavailable"));
   try {
-    const projection = new PlainDiffProjection(baseline, root, artifactRelative);
+    const projection = new PlainDiffProjection(baseline, root, artifactDirs);
     const result = await runCaptureRaw(
       "diff",
       [

@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   ensureDaemon: vi.fn(),
   controlApiFetch: vi.fn(),
   followRun: vi.fn(),
+  exit: vi.fn(),
 }));
 
 vi.mock("./daemon-run.js", async (importOriginal) => ({
@@ -24,6 +25,12 @@ vi.mock("./live.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./live.js")>()),
   controlApiFetch: mocks.controlApiFetch,
   followRun: mocks.followRun,
+}));
+
+// A test worker's event loop never empties, so the exit code is read here.
+vi.mock("./cli-io.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cli-io.js")>()),
+  exitAfterOutputFlush: mocks.exit,
 }));
 
 // Each case imports and runs the CLI module graph.
@@ -61,7 +68,6 @@ function cutOffDetail(): Response {
 
 async function cli(argv: string[]) {
   const priorArgv = process.argv;
-  const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
   let stdout = "";
   let stderr = "";
   const capture =
@@ -84,13 +90,13 @@ async function cli(argv: string[]) {
   process.argv = [process.execPath, "claudexor", ...argv];
   try {
     await import("./cli.js");
-    await vi.waitFor(() => expect(exit).toHaveBeenCalled(), { timeout: 60_000 });
+    await vi.waitFor(() => expect(mocks.exit).toHaveBeenCalled(), { timeout: 60_000 });
   } finally {
     process.argv = priorArgv;
     out.mockRestore();
     err.mockRestore();
   }
-  return { code: exit.mock.calls[0]?.[0], stdout, stderr };
+  return { code: mocks.exit.mock.calls[0]?.[0], stdout, stderr };
 }
 
 const CASES: Array<{

@@ -4,9 +4,11 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { updateGlobalConfig } from "@claudexor/config";
 import type { ModelAdapter } from "@claudexor/core";
 import { createCodexAdapter, parseCodexRateLimitsResponse } from "@claudexor/harness-codex";
 import {
+  ControlSettingsUpdateRequest,
   CredentialProfile,
   GlobalConfig,
   ModelCallRequest,
@@ -14,7 +16,9 @@ import {
   type CredentialProfileStatus,
   type ModelCatalogEntry,
 } from "@claudexor/schema";
+import { noProjectRepoRoot } from "@claudexor/util";
 import { accountObservations } from "./account-observations.js";
+import { commitSettingsUpdate } from "./settings-service.js";
 import { createSqlDaemonRuntime } from "./sql-daemon-runtime.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
@@ -55,8 +59,9 @@ function entry(id: string): ModelCatalogEntry {
   };
 }
 
-/** Two ready managed codex rows `a`/`b` with unknown headroom, no pin, binding or mark. */
-async function daemon() {
+/** Two ready managed codex rows `a`/`b` with unknown headroom, no pin, binding or mark. With
+ * `savedConfig` the services read the config file themselves, as they do in the daemon. */
+async function daemon({ savedConfig = false } = {}) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-mls-")));
   const sql = await sqlFixture(root);
   const profiles = ["a", "b"].map((id) =>
@@ -69,6 +74,7 @@ async function daemon() {
     }),
   );
   const cfg = GlobalConfig.parse({ credential_profiles: profiles });
+  if (savedConfig) updateGlobalConfig((saved) => ({ ...saved, credential_profiles: profiles }));
   // The model each account's reply discloses; absent = the requested one.
   const served: Record<string, string> = {};
   const probe = async (profile: CredentialProfile): Promise<CredentialProfileStatus> => ({
@@ -119,7 +125,7 @@ async function daemon() {
     server: { socketPath: join(root, "unused.sock"), token: "fixture" },
     authReadiness: () => ({ invalidate: () => {} }),
     models: {
-      config: () => cfg,
+      ...(savedConfig ? {} : { config: () => cfg }),
       migrationGate: () => null,
       registry: new Map([["codex", { ...createCodexAdapter(), probeCredentialProfile: probe }]]),
       sources: [
@@ -141,7 +147,7 @@ async function daemon() {
       account,
       messages: [{ role: "user", content: "ping" }],
     });
-    const ref = sql.graph.resources.publishModel(Buffer.from(JSON.stringify(request)));
+    const ref = await sql.graph.resources.publishModel(Buffer.from(JSON.stringify(request)));
     const { id } = await routes.createModelOperation(ref, randomUUID());
     // Dispatch waits on the store's durable barrier (one flusher pass).
     await vi.waitFor(
@@ -245,5 +251,30 @@ describe("raw-model Auto reads the store graph's last-served order (INV-135)", (
     await arrange(f);
     expect(await f.call({ mode: "auto" })).toBe("a");
     expect(f.facts()).toEqual(before);
+  });
+
+  it("follows the account order saved in Settings from the next request on", async () => {
+    const f = await daemon({ savedConfig: true });
+    // The app-server's own answers: a is hardly used, b's week ends first.
+    for (const [id, usedPercent, days] of [
+      ["a", 10, 6],
+      ["b", 60, 1],
+    ] as const) {
+      const resetsAt = Math.floor(Date.now() / 1000) + days * 86_400;
+      const weekly = { usedPercent, windowDurationMins: 10_080, resetsAt };
+      const response = { rateLimitsByLimitId: { codex: { secondary: weekly } } };
+      for (const row of parseCodexRateLimitsResponse(response, new Date(), id))
+        f.sql.graph.quota.upsert(row);
+    }
+    const save = (profileOrder: string) =>
+      commitSettingsUpdate(
+        noProjectRepoRoot(),
+        ControlSettingsUpdateRequest.parse({ harnesses: { codex: { profileOrder } } }),
+      );
+    expect(await f.call({ mode: "auto" })).toBe("a");
+    await save("weekly_reset_first");
+    expect(await f.call({ mode: "auto" })).toBe("b");
+    await save("default");
+    expect(await f.call({ mode: "auto" })).toBe("a");
   });
 });

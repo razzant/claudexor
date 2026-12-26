@@ -12,11 +12,14 @@ import {
   accountBindingsFrom,
   invalidateCredentialProfileMutation,
   findLaneCheckpoint,
+  type LaneLeft,
+  leaveLaneMutation,
   makeLaneCheckpoint,
   makeSessionRecord,
   migrateNullProfileContinuityMutation,
   resumeMapAutoFrom,
   resumeMapFrom,
+  type ResumeMap,
   rollbackProfileContinuityMutation,
   stampContinuity,
   staleSession,
@@ -53,8 +56,9 @@ import {
   prepareThreadMutation,
   readThread,
   readTurn,
-  writeTurnEnqueueProblem,
+  recordTurnRefusalInTx,
   type PreparedThreadMutation,
+  type TurnRefusalCause,
 } from "./thread-rows.js";
 
 /** Addressed SQL conversation owner. It never loads retained journal history. */
@@ -292,10 +296,7 @@ export class SqlThreadStore {
   }
 
   /** Native resume map for a thread: harnessId -> native session id (live sessions only). */
-  resumeMap(
-    threadId: string,
-    profileId: string | null = null,
-  ): Record<string, { sessionId: string; profileId: string | null }> {
+  resumeMap(threadId: string, profileId: string | null = null): ResumeMap {
     return resumeMapFrom(this.sessionsForThread(threadId), threadId, profileId);
   }
 
@@ -401,23 +402,14 @@ export class SqlThreadStore {
     );
   }
 
-  /** Compose inline outcomes with their authority, without hydrating a prompt. */
   writeTurnEnqueueErrorInTx(
     tx: MutationContext,
     turnId: string,
     problem: TurnEnqueueProblem,
-    cause: "job" | "first_create" | "seal",
-    at = tx.now().toISOString(),
+    cause: TurnRefusalCause,
+    at?: string,
   ): void {
-    requireServedGeneration(tx, this.generation.pid);
-    const threadId = writeTurnEnqueueProblem(tx, this.generation.pid, turnId, problem, at, cause);
-    if (!threadId) return;
-    appendEvent(tx, this.generation.pid, {
-      type: "thread.entities_upserted",
-      payload: null,
-      time: at,
-    });
-    this.pingHeadInTx(tx, threadId);
+    recordTurnRefusalInTx(tx, this.blobs, this.generation, turnId, problem, cause, at);
   }
 
   /** Record/refresh a harness's native session; see `makeSessionRecord` (INV-135). */
@@ -429,6 +421,7 @@ export class SqlThreadStore {
     profileId: string | null = null,
     movedFrom?: string | null,
     checkpointTurnId?: string | null,
+    originCwd?: string,
   ): void {
     const sessions = this.sessionsForThread(threadId);
     const existing = sessions.find(
@@ -444,6 +437,7 @@ export class SqlThreadStore {
       nativeSessionId,
       observedModel,
       profileId,
+      originCwd,
     );
     const thread = this.getThread(threadId);
     const nextThread = thread
@@ -461,8 +455,10 @@ export class SqlThreadStore {
             )
             .map(staleSession)
         : [];
+    // Moved with no checkpoint of its own: the lane's is another session's, so this one goes stale.
+    const unplaced = movedFrom !== undefined && movedFrom !== profileId && !checkpointTurnId;
     this.commit({
-      sessions: [session, ...moved],
+      sessions: [unplaced ? staleSession(session) : session, ...moved],
       ...(nextThread ? { threads: [nextThread] } : {}),
       ...(checkpointTurnId
         ? { checkpoints: [makeLaneCheckpoint(threadId, harnessId, profileId, checkpointTurnId)] }
@@ -480,6 +476,13 @@ export class SqlThreadStore {
     turnId: string,
   ): void {
     this.commit({ checkpoints: [makeLaneCheckpoint(threadId, harnessId, profileId, turnId)] });
+  }
+
+  /** This lane has not seen a turn that ran on it (INV-137); see `leaveLaneMutation`. */
+  leaveLane(threadId: string, left: LaneLeft): void {
+    const sessions = this.sessionsForThread(threadId);
+    const checkpoints = this.laneCheckpointsForThread(threadId);
+    this.applyContinuityMutation(leaveLaneMutation(sessions, checkpoints, left));
   }
 
   /** The last turn a lane has seen, or null when the lane never ran. */
@@ -533,7 +536,7 @@ export class SqlThreadStore {
     );
   }
 
-  resumeMapAuto(threadId: string): Record<string, { sessionId: string; profileId: string | null }> {
+  resumeMapAuto(threadId: string): ResumeMap {
     return resumeMapAutoFrom(this.sessionsForThread(threadId), threadId);
   }
 

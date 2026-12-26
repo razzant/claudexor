@@ -31,6 +31,27 @@ describe("native attachment failure vocabulary", () => {
     },
   );
 
+  it("keeps the vendor's own refusal inside an unknown delivery, for a v3 reader only", () => {
+    const requestRefusal = {
+      kind: "delivery_unknown",
+      source: "agy_print",
+      reason: "provider_error",
+      vendor_refusal: { kind: "vendor_not_retryable", source: "agy_stderr", error_id: "fx-1" },
+    } as const;
+    const failure = RunFailure.parse({
+      code: "delivery_unknown",
+      category: "harness_error",
+      safeMessage: "Antigravity fixture",
+      requestRefusal,
+    });
+    expect(failure.requestRefusal).toEqual(requestRefusal);
+    expect(runFactsForReader({ failure }, true, true, "3").failure).toBe(failure);
+    for (const version of ["1", "2"] as const)
+      expect(runFactsForReader({ failure }, true, true, version).failure).not.toHaveProperty(
+        "requestRefusal",
+      );
+  });
+
   it("keeps the previous raw API refusal in the v1 and v2 vocabularies", () => {
     const failure = RunFailure.parse({
       code: "delivery_unknown",

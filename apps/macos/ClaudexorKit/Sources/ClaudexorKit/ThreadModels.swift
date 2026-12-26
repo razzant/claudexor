@@ -66,10 +66,9 @@ public struct ThreadSessionInfo: Codable, Sendable, Identifiable, Equatable {
     public let harnessId: String
     public let nativeSessionId: String?
     public let observedModel: String?
-    /// Credential profile the vendor session was created under (INV-135); resume
-    /// never crosses profiles, so the footer discloses which account owns each
-    /// resumable session (QA-065). nil = engine-default credentials. Optional so
-    /// an older daemon that omits the key decodes to nil.
+    /// Current holder of the native session (INV-135). A verified transfer
+    /// can change the holder; the footer shows that account (QA-065).
+    /// nil = no recorded profile ID, including older daemons omitting the key.
     public let profileId: String?
     public let state: String?
 }
@@ -146,18 +145,25 @@ public struct ThreadTurnContinuity: Codable, Sendable, Equatable {
     /// True when the packet collapsed an older prefix (mechanical fallback).
     public let summarized: Bool
     public let laneSwitchedFrom: LaneSwitchedFrom?
+    /// Present (true) only when earlier messages could not be passed to the model.
+    public let degraded: Bool?
 
-    public init(kind: String, packetTurns: Int, summarized: Bool, laneSwitchedFrom: LaneSwitchedFrom?) {
+    public init(kind: String, packetTurns: Int, summarized: Bool, laneSwitchedFrom: LaneSwitchedFrom?,
+                degraded: Bool? = nil) {
         self.kind = kind
         self.packetTurns = packetTurns
         self.summarized = summarized
         self.laneSwitchedFrom = laneSwitchedFrom
+        self.degraded = degraded
     }
 
     /// The ONE disclosure one-liner (INV-137) — a verbatim port of the engine's
-    /// `continuityLabel`: a `packet` discloses; a `native_resume` on ANOTHER lane
-    /// means the session was MOVED there mid-run; in-lane resume/fresh say nothing.
+    /// `continuityLabel`: a `degraded` delivery says so whatever its kind; a `packet`
+    /// discloses; a `native_resume` on ANOTHER lane means the session was MOVED there
+    /// mid-run; in-lane resume/fresh say nothing.
     public var disclosure: String? {
+        let switched = laneSwitchedFrom.map { " · switched from \($0.harness)" } ?? ""
+        if degraded == true { return "earlier messages could not be passed to the model\(switched)" }
         if kind == "native_resume", let from = laneSwitchedFrom {
             return "continued natively on another account · session moved from \(from.profileId ?? from.harness)"
         }
@@ -165,8 +171,7 @@ public struct ThreadTurnContinuity: Codable, Sendable, Equatable {
         let noun = packetTurns == 1 ? "turn" : "turns"
         var line = "continued with thread context · \(packetTurns) \(noun)"
         if summarized { line += " (older turns condensed)" }
-        if let from = laneSwitchedFrom { line += " · switched from \(from.harness)" }
-        return line
+        return line + switched
     }
 }
 

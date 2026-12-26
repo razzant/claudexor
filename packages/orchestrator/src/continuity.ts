@@ -10,19 +10,20 @@
  *
  * When the budget forces a collapse, a cached LLM summary (V9c) can REPLACE the
  * collapsed one-liners with real prose: the caller runs `planContinuation` to
- * learn which older turns would collapse (and their boundary turn id — the
- * summary cache key), resolves a summary for that prefix (cache hit or a bounded
- * inline summarization pass), and passes it back as `cachedSummary`. A collapsed
- * turn without a final answer keeps its one-liner beside the summary, whatever
- * the prose says (#405). The mechanical one-liner collapse is ALWAYS the
- * fallback, so a missing/failed summary never loses information. Either way
- * `summarized` stays true (the verbatim prefix was condensed); the packet text
- * itself discloses which form was used.
+ * learn which older turns would collapse, resolves a summary of exactly those
+ * turns (cache hit or a bounded inline summarization pass) and passes it back as
+ * `cachedSummary`. A collapsed turn without a final answer keeps its one-liner
+ * beside the summary, whatever the prose says (#405). The mechanical one-liner
+ * collapse is ALWAYS the fallback, so a missing/failed summary never loses
+ * information. Either way `summarized` stays true (the verbatim prefix was
+ * condensed); the packet text itself discloses which form was used.
  *
  * This module takes fully-resolved structured data (the daemon supplies thread
  * facts; the orchestrator reads prior outputs + git anchor) and returns the
  * disclosure + the packet body. No I/O, no clock — trivially unit-testable.
  */
+import { sha256 } from "@claudexor/util";
+import { OTHER_FOLDER_LINE } from "./continuation-evidence.js";
 
 /** Per delta turn: verbatim budget (user prompt + primary output). */
 export const PER_TURN_BUDGET_BYTES = 8 * 1024;
@@ -52,7 +53,8 @@ export interface ContinuityTurn {
    * outcome could not be read, so nothing is claimed about how it ended. */
   noFinalAnswer?: "ended" | "unknown";
   /** The file `outputText` is read exactly from, or rendered from (its run's
-   * event log). Where the packet cuts the output, it names this file. */
+   * event log). Where the packet cuts the output, it names this file. For a turn
+   * without a final answer or any text: its event log, where its commands are. */
   outputSource?: string;
 }
 
@@ -107,24 +109,32 @@ export interface ContinuityRequest {
   activePlan: ContinuityPlanPointer | null;
   /** Workspace anchor to append, when available. */
   anchor: ContinuityAnchor | null;
+  /** The recorded work was, or may have been, done in another folder. */
+  otherFolder?: boolean;
   /**
    * A resolved LLM summary of the collapsed older prefix (V9c). Applied ONLY
-   * when the packet actually collapses AND `upToTurnId` equals the plan's
-   * `summaryUpToTurnId` (the collapse boundary) — otherwise ignored and the
-   * mechanical one-liner collapse renders. Absent = mechanical fallback.
+   * when it was made from exactly the turns this packet collapses; otherwise, or
+   * when absent, the mechanical one-liner collapse renders.
    */
   cachedSummary?: ResolvedSummary | null;
   /** Uncertain input from a reversed try, even if the original turn has a checkpoint. */
   correctionEvidence?: { source: string; text: string }[];
 }
 
-/** A summary of the collapsed older prefix, keyed by its boundary turn id. */
+/** A summary of the collapsed older prefix. */
 export interface ResolvedSummary {
-  /** The id of the LAST turn the summary covers (the collapse boundary). */
-  upToTurnId: string;
+  /** `summaryKey` of the turns the summary was made from. */
+  key: string;
   /** The summary prose to render in place of the collapsed one-liners (an
    * unfinished turn's line stays beside it). */
   text: string;
+}
+
+/** What a summary is saved and applied by: every turn it was made from, in order.
+ * Its last turn alone does not tell: a lane told only what it missed and one told
+ * the whole thread can collapse up to the same turn. */
+export function summaryKey(turns: readonly Pick<ContinuityTurn, "id">[]): string {
+  return sha256(JSON.stringify(turns.map((turn) => turn.id))).replace(/^sha256:/, "");
 }
 
 /**
@@ -139,8 +149,6 @@ export interface ContinuityPlan {
   delta: ContinuityTurn[];
   /** The oldest delta turns that collapse under the budget (empty = none). */
   collapsedPrefix: ContinuityTurn[];
-  /** Boundary turn id — the summary cache key; null when nothing collapses. */
-  summaryUpToTurnId: string | null;
 }
 
 export interface ContinuityDisclosureResult {
@@ -148,6 +156,8 @@ export interface ContinuityDisclosureResult {
   packetTurns: number;
   summarized: boolean;
   laneSwitchedFrom: ContinuityLane | null;
+  /** The lane ran without what it had not seen: its record failed (`TurnContinuity.degraded`). */
+  degraded?: true;
 }
 
 export interface ContinuityResult {
@@ -242,11 +252,19 @@ export function deltaTurns<T extends { id: string }>(
   return idx < 0 ? req.priorTurns : req.priorTurns.slice(idx + 1);
 }
 
+/** What stands where a turn has no output text. A turn that stopped may still have run
+ * commands: its event log is named, and none of them is called done. */
+function withoutText(turn: ContinuityTurn): string {
+  return turn.noFinalAnswer && turn.outputSource
+    ? `no text was recorded; any commands it ran are in ${turn.outputSource}, and one without a recorded result may not have finished`
+    : "no recorded output";
+}
+
 function verbatimEntry(turn: ContinuityTurn, index: number): string {
   const prompt = boundBytes(turn.prompt.trim(), PER_TURN_BUDGET_BYTES / 2);
   const output = turn.outputText.trim()
     ? boundOutput(turn, PER_TURN_BUDGET_BYTES / 2)
-    : "_(no recorded output)_";
+    : `_(${withoutText(turn)})_`;
   const missing = noFinalAnswerText(turn);
   const said = missing
     ? `**${missing.lead} The assistant's recorded output (not a completion verdict):**`
@@ -260,7 +278,7 @@ function collapsedEntry(turn: ContinuityTurn, index: number): string {
   // An unfinished turn's line keeps the end of its output and names the file (#405).
   const output = turn.outputText.trim()
     ? oneLine(turn.outputText, missing !== null, missing ? turn.outputSource : undefined)
-    : "(no recorded output)";
+    : `(${withoutText(turn)})`;
   const speaker = missing ? `assistant (${missing.note})` : "assistant";
   return `- Turn ${index + 1} — user: ${prompt} · ${speaker}: ${output}`;
 }
@@ -333,8 +351,8 @@ function unfinishedLines(delta: ContinuityTurn[], indexes: number[], inline: boo
 
 /**
  * Assemble the packet body from delta turns, collapsing the OLDEST turns while
- * the verbatim total exceeds the budget. When a `summary` covering the collapse
- * boundary is supplied it REPLACES the one-liners with real prose, except those
+ * the verbatim total exceeds the budget. A supplied `summary` of exactly those
+ * collapsed turns REPLACES their one-liners with real prose, except the lines
  * of turns without a final answer: generated or cached prose may omit their
  * output and never names its file, so their lines follow the summary (#405).
  * Otherwise the mechanical one-liner collapse renders (always works). `inline`
@@ -345,22 +363,23 @@ function renderPacket(
   collapsedCount: number,
   activePlan: ContinuityPlanPointer | null,
   anchor: ContinuityAnchor | null,
+  otherFolder: boolean,
   summary: ResolvedSummary | null,
   inline: boolean,
 ): { markdown: string; omitted: number } {
   const summarized = collapsedCount > 0;
   let omitted = 0;
-  const boundaryTurnId = collapsedCount > 0 ? delta[collapsedCount - 1].id : null;
-  // A summary applies only when it covers the EXACT collapse boundary — a stale
-  // summary (boundary moved since it was cached) falls back to one-liners.
+  // A summary made from any other turns (the boundary moved, or this lane is told
+  // more or less of the thread) falls back to one-liners.
   const usableSummary =
-    summary && boundaryTurnId && summary.upToTurnId === boundaryTurnId ? summary : null;
+    summarized && summary?.key === summaryKey(delta.slice(0, collapsedCount)) ? summary : null;
 
   const parts: string[] = [
     "# Thread continuation packet",
     "",
     "You are continuing an existing Claudexor conversation on a new lane. The earlier turns below did not run on this lane's native session — read them before answering the new prompt.",
     "",
+    ...(otherFolder ? [OTHER_FOLDER_LINE, ""] : []),
   ];
   if (summarized) {
     parts.push(
@@ -433,26 +452,15 @@ function renderPacket(
 
 /**
  * Compute the mechanical collapse plan for a lane WITHOUT rendering: the caller
- * uses `summaryUpToTurnId` to look up / generate a summary for the collapsed
- * prefix, then feeds it back via `req.cachedSummary` to `buildContinuation`.
+ * looks up / generates a summary for the collapsed prefix, then feeds it back
+ * via `req.cachedSummary` to `buildContinuation`.
  * Pure; matches `buildContinuation`'s own collapse math exactly.
  */
 export function planContinuation(req: ContinuityRequest): ContinuityPlan {
-  if (req.priorTurns.length === 0) {
-    return { kind: "fresh", delta: [], collapsedPrefix: [], summaryUpToTurnId: null };
-  }
+  if (req.priorTurns.length === 0) return { kind: "fresh", delta: [], collapsedPrefix: [] };
   const delta = deltaTurns(req);
-  if (delta.length === 0) {
-    return { kind: "native_resume", delta: [], collapsedPrefix: [], summaryUpToTurnId: null };
-  }
-  const collapsed = collapseCount(delta);
-  const collapsedPrefix = delta.slice(0, collapsed);
-  return {
-    kind: "packet",
-    delta,
-    collapsedPrefix,
-    summaryUpToTurnId: collapsed > 0 ? delta[collapsed - 1].id : null,
-  };
+  if (delta.length === 0) return { kind: "native_resume", delta: [], collapsedPrefix: [] };
+  return { kind: "packet", delta, collapsedPrefix: delta.slice(0, collapseCount(delta)) };
 }
 
 /** Compute the continuity disclosure + packet body for a resolved lane. */
@@ -501,6 +509,7 @@ export function buildContinuation(req: ContinuityRequest, includeInline = true):
       collapsedCount,
       req.activePlan,
       req.anchor,
+      req.otherFolder ?? false,
       req.cachedSummary ?? null,
       inline,
     );

@@ -17,10 +17,14 @@ export * from "./revert.js";
 export * from "./claude-bridge.js";
 export * from "./raw-patch.js";
 export * from "./artifact-paths.js";
+export { CLAUDEXOR_ARTIFACT_DIR, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR } from "@claudexor/core";
 export * from "./anchor-store.js";
 export * from "./manager.js";
+export type { ArtifactHandover } from "./artifact-ownership.js";
 export * from "./envelope-custody.js";
+export * from "./released-envelope.js";
 export * from "./retained-envelopes.js";
+export * from "./run-files.js";
 export { readEnvelopeRecoveryRecord } from "./envelope-recovery.js";
 export * from "./lanes.js";
 export * from "./thread-tree.js";
@@ -34,6 +38,7 @@ export * from "./continuation-facts.js";
 export * from "./auxiliary-writable-roots.js";
 
 export {
+  SESSION_ORIGIN_FILE,
   continuationSource,
   ownsContinuationSource,
   readContinuationEvidence,
@@ -41,6 +46,7 @@ export {
   recordedOutput,
   runFilesExpired,
   unrepresentedOutput,
+  type LocatedCapsule,
 } from "./continuation-evidence.js";
 export * from "./git-observed.js";
 export * from "./git-result.js";

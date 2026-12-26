@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
   captureInventoryLines,
   makeOutcomeFacts,
@@ -127,7 +127,7 @@ function captureDiagnostic(failure: WorkspaceCaptureFailure): string {
   return text ? ` Detail: ${text}${/[.!?]$/.test(text) ? "" : "."}` : "";
 }
 
-/** Where a final directory refusal keeps its isolated copy: the run that holds it. */
+/** A source this run can keep past disposal, and the run that holds it. */
 export interface DirectorySourceHolder {
   wsm: WorkspaceManager;
   envelope: WorkspaceEnvelope;
@@ -265,6 +265,8 @@ const ADDRESS_NOT_RECORDED =
   "recorded in durable custody; its address in this run could not be written," +
   " so retention setup is incomplete until crash recovery restores that address";
 const PROCESS_ONLY = "held by this process only (durable retention could not be recorded)";
+const IN_PLACE_ONLY =
+  "left in place by this process only (cleanup after a crash may still remove it)";
 
 /** The refusal receipt: what was not recorded, what is kept, and the release's limit. */
 function refusalDetail(input: {
@@ -301,18 +303,22 @@ function refusalDetail(input: {
 
 /** Hold an isolated source past disposal. Existing custody is the durability
  * owner; only an eligible singleton gets the singular continuation pointer,
- * other sources are addressed by attempt. A failed setup leaves the
- * process-local hold and is returned with whether the custody record, which
- * is written before the run's address, was nevertheless recorded. */
+ * other sources are addressed by attempt. `inspection` never makes a source
+ * continuable and leaves one this run already retained as it is. A failed setup
+ * leaves the process-local hold and is returned with whether the custody record,
+ * which is written before the run's address, was nevertheless recorded. */
 function holdIsolatedSource(
   wsm: WorkspaceManager,
   envelope: WorkspaceEnvelope,
   holder: { runId: string; runDir: string },
+  inspection = false,
 ): { retentionFailure?: WorkspaceCaptureFailure; custodyWritten: boolean } {
   wsm.retainEnvelope(envelope);
   try {
     const current = readEnvelopeCustody(envelopeBaseOf(envelope));
-    if (current?.holder_run_id === holder.runId && current.continuation_eligible !== false)
+    const own = current?.holder_run_id === holder.runId ? current : null;
+    if (inspection && own?.state === "retained") return { custodyWritten: true };
+    if (!inspection && own && own.continuation_eligible !== false)
       retainForContinuation(envelope, holder, null);
     else retainForInspection(envelope, holder);
     return { custodyWritten: true };
@@ -328,6 +334,50 @@ function holdIsolatedSource(
         custody.envelope.id === envelope.id,
     };
   }
+}
+
+/** Where a file that could not be saved is. Only a hold that also outlasts a crash is
+ * `kept_at`; any other is `left_at`, and `hold_failure` says what it lacks. */
+export interface SourceHold {
+  kept_at?: string;
+  left_at?: string;
+  hold_failure?: string;
+}
+
+/** How a run keeps an output it could not read or copy: disposal leaves the
+ * run-owned folder in a live tree, and an isolated source is held for inspection,
+ * since the work itself may be finished and applied. One hold covers the whole
+ * source, so every file of the attempt reports the same result. */
+export function unsavedOutputHold(
+  source: DirectorySourceHolder & { inPlace: boolean },
+): (path: string) => SourceHold {
+  const { wsm, envelope, holder, inPlace } = source;
+  const root = envelope.worktree_path;
+  const owned = inPlace && wsm.ownedArtifactRelativeDirectory(envelope);
+  // One line: a summary names it.
+  const failed = (lacks: string, cause: string) => ({
+    hold_failure: `${lacks}: ${cause.replace(/\s+/g, " ").trim()}`,
+  });
+  const take = (): { durable: boolean; hold_failure?: string } => {
+    if (inPlace) {
+      const error = wsm.keepArtifactDirectory(envelope);
+      if (!error) return { durable: true };
+      return { durable: false, ...failed(IN_PLACE_ONLY, captureFailureEvidence(error).message) };
+    }
+    const { retentionFailure, custodyWritten } = holdIsolatedSource(wsm, envelope, holder, true);
+    if (!retentionFailure) return { durable: true };
+    const lacks = custodyWritten ? ADDRESS_NOT_RECORDED : PROCESS_ONLY;
+    return { durable: custodyWritten, ...failed(lacks, retentionFailure.message) };
+  };
+  let held: ReturnType<typeof take> | undefined;
+  return (path) => {
+    const file = join(root, path);
+    // A project file stays in the project: cleanup removes only the run's own folder.
+    if (inPlace && !(owned && `${file}${sep}`.startsWith(join(root, owned) + sep)))
+      return { kept_at: file };
+    const { durable, ...failure } = (held ??= take());
+    return durable ? { kept_at: file, ...failure } : { left_at: file, ...failure };
+  };
 }
 
 /** A Git capture refusal keeps its source: live media in place, an isolated

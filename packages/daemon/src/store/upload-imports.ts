@@ -25,7 +25,7 @@ export class SqlUploadImports {
     private readonly publisher: PublishBlob,
   ) {}
 
-  import(raw: unknown, key: string): ControlUploadImport {
+  async import(raw: unknown, key: string): Promise<ControlUploadImport> {
     const { expectedStoreId, content, ...request } = ControlUploadImportRequest.parse(raw);
     // The store check precedes every lookup and effect; replay never adopts another store.
     const storeId = this.store.storeId;
@@ -73,14 +73,14 @@ export class SqlUploadImports {
         ),
         { context: { uploadId: row.status.uploadId, content: owned } },
       );
-    return this.project(storeId, this.complete(row));
+    return this.project(storeId, await this.complete(row));
   }
 
   /** Publish verified bytes now, so a replay needs neither the source nor a client digest. */
-  private complete(row: UploadRow): UploadRow {
+  private async complete(row: UploadRow): Promise<UploadRow> {
     if (row.state !== "uploaded" && row.state !== "finalizing") return row;
     try {
-      this.publisher.publishImport(row);
+      await this.publisher.publishImport(row);
     } catch (error) {
       const code = (error as { code?: unknown }).code;
       if (row.state === "uploaded" && typeof code === "string" && UNVERIFIABLE.has(code))

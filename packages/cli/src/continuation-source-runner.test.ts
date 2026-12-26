@@ -29,7 +29,10 @@ it.each(["record", "metadata", "directory"])(
         : [{ ...prior, runDir: missing === "metadata" ? undefined : runDir }];
     const runner = createDaemonAgentRunner({
       threads: { assertKnownIds: () => ({}) } as never,
-      commands: { getByRunId: (id) => records.find((record) => record.runId === id) },
+      commands: {
+        getByRunId: (id) => records.find((record) => record.runId === id),
+        select: () => [],
+      },
       delegationBudgetAuthority: {} as never,
       quotaStore: () => ({}) as never,
       accounts: createAccountEvidence(),

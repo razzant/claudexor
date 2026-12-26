@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import { summarizeDiffPaths } from "@claudexor/core";
-import { hasCandidateChanges } from "./candidateEvidence.js";
+import { hasCandidateChanges, type CandidateRun } from "./candidateEvidence.js";
 import { captureInventoryLines } from "@claudexor/schema";
 import type {
   ActiveTaskContract,
@@ -20,7 +20,11 @@ import {
   type CapturedWorkspaceDiff,
 } from "@claudexor/workspace";
 import { sha256 } from "@claudexor/util";
-import { producedOmissionSummaryLine, type ProducedOmission } from "./candidateOutputs.js";
+import {
+  omittedRecord,
+  producedOmissionSummaryLine,
+  type ProducedOmission,
+} from "./producedOmissions.js";
 import {
   preserveCaptureSource,
   skippedVerification,
@@ -58,6 +62,7 @@ export function capturedIdentity(capture: CapturedWorkspaceDiff | undefined): st
 }
 
 export { hasCandidateChanges } from "./candidateEvidence.js";
+export { unsavedOutputLines } from "./producedOmissions.js";
 
 /** A try left the tree as it found it: never true for an unknown (incomplete) capture. */
 export function captureUnchanged(capture: CapturedWorkspaceDiff | undefined): boolean {
@@ -76,6 +81,28 @@ export function deliverableOf(
 /** Identity of a capture for stability and stuck checks: digest v1, or the legacy patch digest. */
 export function captureIdentity(capture: Pick<CandidateCapture, "diff" | "result">): string {
   return capture.result?.digest ?? sha256(capture.diff);
+}
+
+/** What a repair round left, to compare rounds by; null for a directory with no manifest. */
+export function roundIdentity(
+  run: Pick<CandidateRun, "diff" | "result" | "files">,
+  directory = false,
+): string | null {
+  return run.files ? run.files.manifestSha256 : directory ? null : captureIdentity(run);
+}
+
+/** Identity of everything a round left, or null where its capture cannot show it all: a failed one,
+ * a live folder seen only at its selected and reported paths, a legacy patch, which names a changed
+ * binary without its bytes. An empty patch is the base itself. */
+export function exactRoundIdentity(
+  run: Pick<CandidateRun, "diff" | "result" | "files" | "captureRefusal">,
+): string | null {
+  if (run.captureRefusal) return null;
+  if (run.files) {
+    const { isolation, scopePaths } = run.files.manifest;
+    return isolation === "envelope" || scopePaths.includes(".") ? run.files.manifestSha256 : null;
+  }
+  return run.result?.digest ?? (run.diff ? null : "");
 }
 
 /** The revert handles of one run: Git reads where it executed; its project keeps them. */
@@ -223,7 +250,7 @@ export async function captureCandidateWorkspace(input: {
 /**
  * Write a run's final patch: the exact bytes to `final/patch.diff`, plus the
  * disclosure fields for `work_product.yaml` meta (excluded nested
- * repositories, produced images that were not saved, the Git result and a
+ * repositories, output files that were not saved, the Git result and a
  * typed view absence). `patchSha256` is the digest of the saved bytes; a
  * result without a rendered view writes no patch file and has none. The
  * publication is awaited off the main thread (#688).
@@ -240,7 +267,7 @@ export async function persistFinalPatch(
 ): Promise<{ patchSha256: string | null; meta: Record<string, unknown> }> {
   const meta: Record<string, unknown> = {
     ...nestedRepositoryDisclosure(run),
-    ...(run.producedOmitted?.length ? { produced_omitted: run.producedOmitted } : {}),
+    ...omittedRecord(run.producedOmitted),
     ...(run.result ? { git_result: run.result } : {}),
   };
   if (run.result && run.patchViewUnavailable) {
@@ -261,20 +288,22 @@ export async function persistFinalPatch(
 }
 
 /**
- * Summary lines of a work product: produced images that were not saved and,
+ * Summary lines of a work product: output files that were not saved and,
  * for an object result without a rendered view (#535), what was kept and why
  * no patch shows, with its bounded inventory. Null when there is nothing to say.
  */
 export function resultSummaryLines(
   run:
     | (Pick<CandidateCapture, "result" | "patchViewUnavailable" | "inventory"> & {
+        attemptId: string;
         producedOmitted?: readonly ProducedOmission[];
       })
     | undefined,
+  /** Where the run's work product is, when it has one. */
+  runDir?: string,
 ): string | null {
-  const lines = [producedOmissionSummaryLine(run?.producedOmitted)].filter(
-    (line): line is string => !!line,
-  );
+  const omitted = run && producedOmissionSummaryLine(run.producedOmitted, run.attemptId, runDir);
+  const lines = omitted ? [omitted] : [];
   if (run?.result && run.patchViewUnavailable) {
     const view = run.patchViewUnavailable;
     lines.push(
@@ -291,7 +320,7 @@ export function resultSummaryLines(
 }
 
 /** `\n`-prefixed result summary for a summary template; "" when there is nothing to say. */
-export function resultSummaryDisclosure(run: Parameters<typeof resultSummaryLines>[0]): string {
-  const lines = resultSummaryLines(run);
+export function resultSummaryDisclosure(...args: Parameters<typeof resultSummaryLines>): string {
+  const lines = resultSummaryLines(...args);
   return lines ? `\n${lines}` : "";
 }

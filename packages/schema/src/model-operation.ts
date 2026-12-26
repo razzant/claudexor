@@ -9,6 +9,7 @@ import { CostKnowledge } from "./auth.js";
 import { Id, IsoTimestamp, NonBlankString } from "./primitives.js";
 import { TokenUsage } from "./telemetry.js";
 import { ControlProblem } from "./problem.js";
+import { PromptCacheTtl } from "./prompt-cache.js";
 import { ProcessingCapability, ProcessingPreference, ProcessingReceipt } from "./processing.js";
 
 /** Decoded-byte MIME types the image facet accepts as edit references and
@@ -48,6 +49,23 @@ export const ModelAudioInput = z
     input_audio: z.object({ format: AudioFormat, data: z.string().min(1) }).strict(),
   })
   .strict();
+
+/** The two inline PDF spellings supported by the Claude raw transport. */
+export const ModelPdfInput = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("file"),
+      file: z.object({ filename: z.string(), file_data: z.string().min(1) }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("input_file"),
+      filename: z.string().optional(),
+      file_data: z.string().min(1),
+    })
+    .strict(),
+]);
 
 export const ModelInputClass = AttachmentInputClass.extend({
   roles: z.array(z.enum(["user", "tool"])).min(1),
@@ -161,6 +179,17 @@ export const ModelCallOptions = z
     processingPreference: ProcessingPreference.optional(),
     parallelToolCalls: z.boolean().optional(),
     cacheKey: NonBlankString.optional(),
+    cachePrefixMessages: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "How many leading messages (the system and developer ones included) the caller will send again unchanged in its next step. A hint: a source that can puts one prompt-cache breakpoint where they end, and none where its installed client is not proven to forward one or caching is off. Never changes what the model reads.",
+      ),
+    promptCacheTtl: PromptCacheTtl.optional().describe(
+      "Requested lifetime of every prompt-cache entry this step writes; a native override in the daemon's environment that forces another one wins. Omitted with cachePrefixMessages, an inherited native lifetime applies, else 5m; omitted alone, the source's native default stands. In appliedOptions: the one lifetime the usage reported for this step's writes.",
+    ),
     maxOutputTokens: z.number().int().positive().optional(),
     temperature: z.number().finite().optional(),
   })
@@ -333,6 +362,25 @@ export const ModelCallResult = z
       .describe(
         "Requested-vs-observed model mismatch on a completed or incomplete terminal response; null or absent when they match or either side is unknown. The outcome is unchanged.",
       ),
+    modelLimits: z
+      .object({
+        model: NonBlankString.describe("The model row these numbers stand on, as reported."),
+        contextWindow: z.number().int().positive().nullable(),
+        maxOutputTokens: z.number().int().positive().nullable(),
+        firstInputTokens: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe(
+            "Input tokens, cache reads and writes included, that the provider counted for the first response of this launch: the size of the prompt this request became. usage.input_tokens is the launch total and may add internal corrections. Neither a billing total nor a count of requests. Absent unless the stream proves that nothing came before that response and its responses add up to that total.",
+          ),
+      })
+      .strict()
+      .optional()
+      .describe(
+        "Only in a result whose operation was created with includeModelLimits=true. Context window and output limit in tokens that Claude Code states for the answering model in this result; the installed CLI's own number for that login, not a provider measurement. Absent when the result names none, as every request refused before generating, and for sources that report none.",
+      ),
     usage: ModelUsage,
     cost: ModelCostEvidence,
     appliedOptions: ModelCallOptions,
@@ -362,6 +410,13 @@ export const ModelCatalogEntry = z
     contextWindow: z.number().int().positive().nullable(),
     maxContextWindow: z.number().int().positive().nullable(),
     maxOutputTokens: z.number().int().positive().nullable(),
+    limitsObservation: z
+      .object({ model: NonBlankString, observedAt: IsoTimestamp })
+      .strict()
+      .optional()
+      .describe(
+        "Present when contextWindow and maxOutputTokens are not from this catalog read but repeat the modelLimits of this login's last result for the same exact model, stated for `model` at observedAt. Only with includeModelLimits=true on the catalog read; without it those numbers are null and this key is absent.",
+      ),
     inputModalities: z
       .array(z.string())
       .describe(

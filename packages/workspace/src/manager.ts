@@ -12,9 +12,9 @@ import { captureObjectFacts as objectFacts } from "./git-transient-capture.js";
 import { WorkspaceEnvelope as WorkspaceEnvelopeSchema } from "@claudexor/schema";
 import { WorkspaceError } from "@claudexor/core";
 import { newId, nowIso, projectRuntimeDir, removeTree, withPoolWriteSlot } from "@claudexor/util";
-import { ensureLaneHomeEnv, type LaneHomeEnv } from "./lanes.js";
+import { ensureLaneHomeEnv, type LaneHomeEnv, type UnnamedCredential } from "./lanes.js";
 import { ensureHarnessHome, harnessHomeEnv } from "./harness-home.js";
-import { ArtifactOwnership } from "./artifact-ownership.js";
+import { ArtifactOwnership, type ArtifactHandover } from "./artifact-ownership.js";
 import { captureDirectoryWorkspace, type CapturedWorkspaceFiles } from "./directory-workspace.js";
 import {
   envelopeBaseIn,
@@ -22,7 +22,9 @@ import {
   readEnvelopeRecoveryRecord,
 } from "./envelope-recovery.js";
 import { isRetainedEnvelope } from "./envelope-custody.js";
-import { rawAcceptedPaths } from "./raw-patch.js";
+import { markEnvelopeReleased } from "./released-envelope.js";
+import { folderExcludes } from "./git-nested-repositories.js";
+import { rawAcceptedPaths, rawAwareSnapshot } from "./raw-patch.js";
 import { capturePlainDiff } from "./plain-diff-capture.js";
 import {
   CLAUDE_BRIDGE_BASENAME,
@@ -73,6 +75,8 @@ export class WorkspaceManager {
   private readonly bridgeCreatedEnvelopes = new Set<string>();
   private readonly retainedEnvelopes = new Set<string>();
   private readonly keptArtifactDirectories = new Set<string>();
+  /** The artifact folders this run made in the live tree, by every name Git may list them. */
+  private readonly liveArtifactPaths = new Set<string>();
   /** This run's engine-owned immutable directory bytes, one payload per digest:
    * one manager serves one run, so the index ends with it. */
   readonly contentIndex = new RunContentIndex();
@@ -103,11 +107,33 @@ export class WorkspaceManager {
   }
 
   ensureArtifactDirectory(env: WorkspaceEnvelope): string {
-    return this.artifactOwnership.ensureDirectory(env);
+    const path = this.artifactOwnership.ensureDirectory(env);
+    if (env.worktree_path === env.repo_root)
+      for (const name of this.artifactOwnership.excludedDirectories(env))
+        this.liveArtifactPaths.add(name);
+    return path;
+  }
+
+  /** The live tree as a turn leaves it, for the turn's Revert. The run's own artifact folders
+   * stay out of it: they are no change of the turn, and one kept past cleanup may hold the
+   * only copy of a file. What an earlier run kept is there before and after, like any file. */
+  async turnSnapshot(): Promise<string> {
+    const own = await folderExcludes(this.repoRoot, [...this.liveArtifactPaths]);
+    return rawAwareSnapshot(this.repoRoot, undefined, own);
   }
 
   ownedArtifactRelativeDirectory(env: WorkspaceEnvelope): string | null {
     return this.artifactOwnership.relativeDirectory(env);
+  }
+
+  /** Read when a run continues in this envelope: the one before it may have been cut off, or
+   * could not copy a file, and then the only copy is still in the artifact folder. */
+  artifactHandover(env: WorkspaceEnvelope): ArtifactHandover {
+    return this.artifactOwnership.handover(env);
+  }
+
+  handOverArtifacts(env: WorkspaceEnvelope, handover: ArtifactHandover): void {
+    this.artifactOwnership.handOver(env, handover);
   }
 
   async create(opts: CreateEnvelopeOptions): Promise<WorkspaceEnvelope> {
@@ -168,8 +194,13 @@ export class WorkspaceManager {
    * reachable for `codex exec resume` / `claude --resume`. Never disposed with
    * the run — the thread-purge / profile-deletion / retention owners remove it.
    */
-  laneHomeEnv(threadId: string, harnessId: string, profileId: string | null): LaneHomeEnv {
-    return ensureLaneHomeEnv(this.runtimeRoot, threadId, harnessId, profileId);
+  laneHomeEnv(
+    threadId: string,
+    harnessId: string,
+    profileId: string | null,
+    unnamed?: UnnamedCredential,
+  ): LaneHomeEnv {
+    return ensureLaneHomeEnv(this.runtimeRoot, threadId, harnessId, profileId, unnamed);
   }
 
   /** `owner`: the path (run directory) whose existence keeps the result's objects. */
@@ -189,14 +220,13 @@ export class WorkspaceManager {
     // temporary object database so the capture itself never adds dangling
     // objects to the user's repository. The exact per-turn base still folds
     // prior dirty state out of this turn's diff.
-    const artifactRelative = this.ownedArtifactRelativeDirectory(env);
-    const artifactExcludes = artifactRelative ? [`:(exclude,top)${artifactRelative}`] : [];
+    const artifactDirs = this.artifactOwnership.excludedDirectories(env);
     if (env.worktree_path === env.repo_root) {
       if (env.base_sha) {
         const captured = await captureWorkingTreeTransient(
           env.repo_root,
           env.base_sha,
-          artifactExcludes,
+          await folderExcludes(env.repo_root, artifactDirs),
           { projectRoot: this.projectRoot ?? env.repo_root, owner },
         );
         return {
@@ -210,7 +240,7 @@ export class WorkspaceManager {
       // tree. Missing or failed capture is an INCOMPLETE capture, never a safe
       // no-change result.
       const baseline = join(this.baseOf(env), "baseline");
-      return capturePlainDiff(baseline, env.repo_root, artifactRelative);
+      return capturePlainDiff(baseline, env.repo_root, artifactDirs);
     }
     // Exclude the envelope-local generated CLAUDE.md bridge (INV-113) from the
     // candidate patch — by EXACT path, and only when BOTH conditions hold: (1)
@@ -238,7 +268,7 @@ export class WorkspaceManager {
     const captured = await captureWorkingTreeTransient(
       env.worktree_path,
       env.base_sha ?? "HEAD",
-      [...artifactExcludes, ...bridgeExcludes],
+      [...(await folderExcludes(env.worktree_path, artifactDirs)), ...bridgeExcludes],
       { projectRoot: this.projectRoot ?? env.repo_root, owner, keep },
     );
     return {
@@ -267,14 +297,13 @@ export class WorkspaceManager {
   ): Promise<CapturedWorkspaceFiles> {
     if (env.workspace_kind !== "directory")
       throw new WorkspaceError("captureFiles requires a directory workspace");
-    const owned = this.ownedArtifactRelativeDirectory(env);
     return captureDirectoryWorkspace({
       executionRoot: env.worktree_path,
       envelopeRoot: this.baseOf(env),
       runRoot,
       ...options,
       contentIndex: this.contentIndex,
-      excludedPaths: owned ? [owned] : [],
+      excludedPaths: this.artifactOwnership.excludedDirectories(env, options.observedPaths),
     });
   }
 
@@ -293,10 +322,17 @@ export class WorkspaceManager {
   }
 
   /** Keep an in-place envelope's run-owned artifact directory in the live tree
-   * past `dispose()`: when the run's changes were not captured, its media may
-   * be the only copy (the run's own copies are bounded). */
-  keepArtifactDirectory(env: WorkspaceEnvelope): void {
+   * past `dispose()`: when the run's changes were not captured, or a file in it
+   * could not be copied, it may hold the only copy. This process keeps it in any
+   * case; what stopped the record a cleanup after a crash reads is returned. */
+  keepArtifactDirectory(env: WorkspaceEnvelope): Error | null {
     this.keptArtifactDirectories.add(env.id);
+    try {
+      this.artifactOwnership.keepDirectory(env);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error : new Error(String(error));
+    }
   }
 
   async dispose(env: WorkspaceEnvelope, onReleaseStarted?: () => void): Promise<void> {
@@ -365,6 +401,23 @@ export class WorkspaceManager {
    * is preserved for manual recovery rather than partially disposed.
    */
   async disposeOrphan(taskId: string, attemptId: string): Promise<void> {
+    await this.dispose(this.orphanEnvelope(taskId, attemptId));
+  }
+
+  /**
+   * The part of an orphan's disposal startup waits for: clear what an in-place run left
+   * in the project and mark the envelope released. Its own files are left to
+   * `removeReleasedEnvelope`. Not for a legacy worktree, which the project's Git knows.
+   */
+  releaseOrphan(taskId: string, attemptId: string): void {
+    const env = this.orphanEnvelope(taskId, attemptId);
+    if (isRetainedEnvelope(env))
+      throw new WorkspaceError(`refusing to release ${taskId}/${attemptId}: it is retained`);
+    if (env.worktree_path === env.repo_root) this.artifactOwnership.removeDirectory(env);
+    markEnvelopeReleased(this.baseOf(env));
+  }
+
+  private orphanEnvelope(taskId: string, attemptId: string): WorkspaceEnvelope {
     const base = this.envelopeBase(taskId, attemptId);
     const recovery = readEnvelopeRecoveryRecord(base);
     const artifactMarkerExists = existsSync(join(base, "artifact-created.json"));
@@ -401,6 +454,6 @@ export class WorkspaceManager {
         `refusing to dispose orphan ${taskId}/${attemptId}: artifact ownership does not match recovery identity`,
       );
     }
-    await this.dispose(envelope);
+    return envelope;
   }
 }

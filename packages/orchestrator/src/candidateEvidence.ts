@@ -6,7 +6,6 @@ import type { AttemptInterruption, AttemptOutcomeClass } from "./attemptFinalize
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import type { DeclaredFailure } from "./runTerminalResults.js";
 import type { AppliedAttemptFacts } from "./delegatedHome.js";
-import type { ProducedOmission } from "./candidateOutputs.js";
 import type { CaptureRefusal } from "./secretDiff.js";
 import { captureRefusedFacts } from "./captureRefusal.js";
 import { pickTelemetry, replacedHarness, type TelemetryAttempt } from "./runTelemetryWriter.js";
@@ -68,8 +67,6 @@ export interface CandidateRun extends ContinuityTerminalFacts, CandidateObjectFa
   reviewCwd?: string;
   baseSha?: string;
   producedFiles?: string[];
-  /** Produced images that were not saved, with size and reason. */
-  producedOmitted?: ProducedOmission[];
   gates: GateResult[];
   cost: number;
   errored: boolean;

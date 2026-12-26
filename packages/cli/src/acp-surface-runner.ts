@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { RunnerHooks } from "@claudexor/acp-server";
 import { noProjectRepoRoot } from "@claudexor/util";
 import {
+  attachmentReadFact,
+  attachmentReadWarning,
   ControlResource,
   CONTROL_THREAD_ATTACHMENTS_HEADER,
   ControlThreadAttachments,
@@ -79,6 +82,7 @@ export async function projectTerminalTurnDetail(
   outcomeBanner: string | null;
   runFacts: RunFacts | null;
   finalMessages?: FinalMessagesOutcome | null;
+  agyUnconfirmedAttachmentReadCount?: number;
   detailProblem?: RunDetailProblem;
 }> {
   const empty = {
@@ -117,6 +121,7 @@ export async function projectTerminalTurnDetail(
       outcomeBanner: projectOutcomeBanner(detail),
       runFacts,
       ...(includeFinalMessages ? { finalMessages: projectRunFinalMessages(detail) } : {}),
+      ...attachmentReadFact(detail),
     };
   } catch (error) {
     return { ...empty, detailProblem: describeRunDetailProblem(error) };
@@ -216,17 +221,12 @@ export function projectAcpRunControls(input: Record<string, unknown>): Record<st
   return controls;
 }
 
-type Hooks = {
-  onEvent?: (event: unknown) => void;
-  onInteraction?: (ctx: any) => Promise<any | null>;
-  signal?: AbortSignal;
-};
-
 type Bridges = {
+  /** Answers whether the daemon has taken the cancel. */
   cancel: (
     addr: ControlApiAddress,
     signal: AbortSignal,
-  ) => (info: { runId: string }) => Promise<void>;
+  ) => (info: { runId: string }) => Promise<boolean>;
   /** Prompts run beside the poll loop; the caller's cancel or close() ends any left open. */
   interactions: (
     addr: ControlApiAddress,
@@ -238,7 +238,7 @@ type Bridges = {
 /** Daemon-thread implementation behind the official ACP protocol projection. */
 export async function acpSessionQuery(
   p: any,
-  hooks: Hooks | undefined,
+  hooks: RunnerHooks | undefined,
   bridges: Bridges,
 ): Promise<unknown> {
   const { client, addr, engine } = await ensureDaemon();
@@ -247,7 +247,9 @@ export async function acpSessionQuery(
     path: string,
     init: RequestInit = {},
   ): Promise<Record<string, unknown>> => {
-    const response = await controlApiFetch(addr, path, init);
+    // Do not start another request after the cancel handoff expires, even with a local signal.
+    hooks?.expired?.throwIfAborted();
+    const response = await controlApiFetch(addr, path, { signal: hooks?.expired, ...init });
     const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (!response.ok) {
       throw controlProblemError(
@@ -281,16 +283,17 @@ export async function acpSessionQuery(
   }
   const sessionId = String(p.sessionId ?? "");
   if (!sessionId) throw new Error("ACP session id is required");
+  const threadPath = `/threads/${encodeURIComponent(sessionId)}`;
   if (p.mode === "__acp_session_close") {
     return sessionRecord(
-      await request(`/threads/${encodeURIComponent(sessionId)}`, {
+      await request(threadPath, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ state: "closed" }),
       }),
     );
   }
-  const detail = await request(`/threads/${encodeURIComponent(sessionId)}`, {
+  const detail = await request(threadPath, {
     ...(p.mode === "__acp_session_load"
       ? { headers: { [CONTROL_THREAD_ATTACHMENTS_HEADER]: "1" } }
       : {}),
@@ -299,26 +302,11 @@ export async function acpSessionQuery(
   if (p.repoPath && session.cwd !== p.repoPath) {
     throw new Error(`ACP session ${sessionId} belongs to a different cwd`);
   }
-  if (p.mode === "__acp_session_resume") {
-    // ACP resume MUST NOT replay conversation history — it is the no-history
-    // continuation capability. Return the session shell only; the server emits
-    // zero session/update notifications for resume.
-    return { ...session };
-  }
+  // Resume returns no history and emits no session/update notifications.
+  if (p.mode === "__acp_session_resume") return session;
   if (p.mode === "__acp_session_load") {
-    // ACP loadSession MUST replay the ENTIRE conversation before responding
-    // (QA-020). Build ordered {prompt, output} entries from the durable turns:
-    // the user half is ControlThreadTurn.prompt; the agent half is the Control
-    // API's OWN typed primary-output owner (ControlRunDetail.primaryOutput) —
-    // the same artifact macOS/run-detail render — never the non-existent
-    // `run.result.summary`. A runless (refused/preflight-failed) turn keeps its
-    // user prompt and discloses its typed enqueue error so it never vanishes.
-    // This per-turn run-detail read happens only on reopen (bounded to the
-    // thread's own turns), not on the hot thread-hydration path where INV-136's
-    // no-N+1 compact-card contract still holds. The reads are further BOUNDED to
-    // the most recent ACP_MAX_REPLAY_TURNS turns (W5): an old thread with
-    // thousands of turns must not fan out one detail fetch per turn on reopen. A
-    // failed per-turn detail fetch DISCLOSES a typed reason instead of vanishing.
+    // Reopen replays the bounded tail of durable prompts and canonical run output.
+    // Runless turns retain their enqueue error; unreadable run output is disclosed.
     const rawTurns = Array.isArray(detail["turns"]) ? detail["turns"] : [];
     const { replayTurns, omittedTurnCount } = selectReplayTurns(rawTurns);
     const turns: Array<{
@@ -351,6 +339,7 @@ export async function acpSessionQuery(
         try {
           const run = await request(
             await runDetailPath(addr, runId, includeFinalMessages, engine, true),
+            { headers: { [CONTROL_THREAD_ATTACHMENTS_HEADER]: "1" } },
           );
           if (includeFinalMessages) finalMessages = projectRunFinalMessages(run);
           const primary = run["primaryOutput"] as Record<string, unknown> | null | undefined;
@@ -358,11 +347,13 @@ export async function acpSessionQuery(
           const earlier = typed?.kind === "answer" ? typed.earlierAssistantOutput : undefined;
           const addressed =
             earlier || (typed?.kind === "answer" && typed.earlierAssistantOutputUnavailable);
-          const text = addressed
+          const answer = addressed
             ? (presentRunPrimaryOutput(typed) ?? "")
             : typeof primary?.["text"] === "string"
               ? primary["text"].trim()
               : "";
+          const unread = attachmentReadWarning(run["agyUnconfirmedAttachmentReadCount"]);
+          const text = [unread, answer].filter(Boolean).join("\n\n");
           if (text) {
             output = {
               kind: typeof primary?.["kind"] === "string" ? (primary["kind"] as string) : "answer",
@@ -397,13 +388,17 @@ export async function acpSessionQuery(
   }
   if (p.mode !== "__acp_session_prompt") throw new Error(`unknown ACP action ${p.mode}`);
 
+  const ended =
+    hooks?.signal && hooks.disconnected
+      ? AbortSignal.any([hooks.signal, hooks.disconnected])
+      : (hooks?.signal ?? hooks?.disconnected);
   const controls = projectAcpRunControls(p);
-  const attachments = await uploadAttachments(request, p.attachments, hooks?.signal);
-  // Once the POST has started, cancellation belongs to the normal run bridge:
-  // losing the POST response would lose the run ID needed for that cancellation.
+  const attachments = await uploadAttachments(request, p.attachments, ended);
+  hooks?.disconnected?.throwIfAborted();
   if (hooks?.signal?.aborted)
     return { status: "cancelled", summary: "Cancelled before the turn was sent." };
-  const started = await request(`/threads/${encodeURIComponent(sessionId)}/turns`, {
+  const turns = `${threadPath}/turns`;
+  const turn = {
     method: "POST",
     headers: { "content-type": "application/json", "Idempotency-Key": randomUUID() },
     body: JSON.stringify({
@@ -411,29 +406,58 @@ export async function acpSessionQuery(
       ...(attachments.length > 0 ? { attachments } : {}),
       ...controls,
     }),
-  });
-  const jobId = String(started["jobId"] ?? started["runId"] ?? "");
-  let runId = typeof started["runId"] === "string" ? started["runId"] : "";
-  let runDir = typeof started["runDir"] === "string" ? started["runDir"] : "";
+  };
+  // A cancel can look up the already-sent key and body without waiting for the receipt.
+  const receipt = request(turns, turn).then(startedJob);
+  const lookup = async () => startedJob((await request(`${turns}/lookup`, turn))["handle"]);
+  let waiting = true;
+  const cancelledJob = async () => {
+    await new Promise((resolve) =>
+      hooks?.signal?.addEventListener("abort", resolve, { once: true }),
+    );
+    while (waiting) {
+      const found = await lookup().catch(() => null);
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return receipt;
+  };
+  let { jobId, runId, runDir } = await Promise.race([receipt, cancelledJob()])
+    .finally(() => (waiting = false))
+    .catch((error: unknown) => {
+      if (!hooks?.signal?.aborted) throw error;
+      // Perhaps only the answer was lost, and the cancel has to reach the job it would have named.
+      return lookup().catch(() => Promise.reject(error));
+    });
   const cancel = hooks?.signal ? bridges.cancel(addr, hooks.signal) : null;
   const interactions = hooks?.onInteraction
     ? bridges.interactions(addr, hooks.onInteraction, hooks.signal)
     : null;
   const events = hooks?.onEvent ? new AcpTimeLimitFeed(addr, hooks.onEvent) : null;
   let terminal = false;
+  let unread: number | undefined;
   try {
     for (;;) {
+      hooks?.expired?.throwIfAborted();
+      // By job id while no run is bound.
+      const taken = await cancel?.({ runId: runId || jobId });
+      // Nobody reads this turn any more, and an uncancelled run belongs to the daemon. A cancel it
+      // has not taken is repeated, as for a client that stays, until the run or the time is over.
+      if (taken || !hooks?.signal?.aborted) hooks?.disconnected?.throwIfAborted();
+      hooks?.expired?.throwIfAborted();
       const record = await client.status(jobId);
+      hooks?.expired?.throwIfAborted();
       runId = record.runId ?? runId;
       runDir = record.runDir ?? runDir;
       if (runId) {
         events?.start(runId);
-        if (cancel) await cancel({ runId });
         // Never waits for a prompt, so the cancel above and the terminal below
         // are still observed; only a blocking prompt's failure rejects here.
         if (interactions) await interactions({ runId });
       }
       if (TERMINALS.has(record.state)) {
+        // Nobody is left to read the result.
+        hooks?.disconnected?.throwIfAborted();
         terminal = true;
         const detail = await projectTerminalTurnDetail(
           addr,
@@ -445,15 +469,15 @@ export async function acpSessionQuery(
           record.state === "succeeded",
         );
         const summary = acpTerminalSummary({ runId, runDir, record, detail });
-        const { primaryOutput: _primaryOutput, ...terminalProjection } = detail;
-        // Plan lifecycle (D17): a plan turn that ends needs_answers carries its
-        // derived readiness + the ENGINE-parsed open questions so the ACP surface
-        // renders them as TURN TEXT (the user answers in an ordinary follow-up
-        // plan turn — the same server path, no typed-form faking the protocol
-        // lacks). Empty/null for non-plan turns and ready plans. ONE degrading
-        // detail read feeds all terminal projections (projectTerminalTurnDetail).
+        const {
+          primaryOutput: _primaryOutput,
+          agyUnconfirmedAttachmentReadCount,
+          ...terminalProjection
+        } = detail;
+        unread = agyUnconfirmedAttachmentReadCount;
+        // Engine-parsed plan questions are rendered as turn text by the ACP server.
         return {
-          runId,
+          runId: runId || null,
           runDir,
           status: record.state,
           summary,
@@ -464,8 +488,16 @@ export async function acpSessionQuery(
     }
   } finally {
     interactions?.close();
-    await events?.close(terminal);
+    await events?.close(terminal, unread);
   }
+}
+
+/** The job a start's answer names, by its id or its run's alone. One that broke off names none. */
+function startedJob(answer: any): { jobId: string; runId: string; runDir: string } {
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  const [jobId, runId, runDir] = [answer?.jobId, answer?.runId, answer?.runDir].map(text);
+  if (!jobId && !runId) throw new Error("The daemon's answer names no job. The run may continue.");
+  return { jobId: jobId || runId, runId, runDir };
 }
 
 function sessionRecord(thread: Record<string, unknown>): {
@@ -477,17 +509,21 @@ function sessionRecord(thread: Record<string, unknown>): {
   const repoRoot = typeof thread["repoRoot"] === "string" ? thread["repoRoot"] : "";
   return {
     sessionId: String(thread["id"] ?? ""),
-    // No-project threads persist repoRoot:null. ACP requires an absolute cwd on
-    // BOTH list and load (load also equality-checks it), so map a null/empty
-    // scope to the canonical no-project synthetic root the daemon already owns
-    // and materializes (~/.cache/claudexor/no-project) rather than the invalid
-    // empty string no conforming client could ever load back (QA-068).
+    // The daemon's synthetic no-project root supplies ACP's required absolute cwd (QA-068).
     cwd: repoRoot || noProjectRepoRoot(),
     title: typeof thread["title"] === "string" ? thread["title"] : null,
     updatedAt: typeof thread["updatedAt"] === "string" ? thread["updatedAt"] : null,
   };
 }
 
+/**
+ * Once `signal` aborts nothing new begins, and one DELETE, tried for two seconds, asks the daemon
+ * to drop an upload left without its resource. It may fail unreported, and the upload then stays
+ * there. The abort also ends a PUT, so its DELETE goes out before the cancel handoff can expire.
+ * An unanswered create or finalize is waited for until then, and `request` sends no DELETE
+ * afterwards: the create has named no upload, and the store refuses to cancel one whose
+ * finalization it has begun. An upload the daemon never began to finalize stays there too.
+ */
 async function uploadAttachments(
   request: (path: string, init: RequestInit) => Promise<Record<string, unknown>>,
   input: unknown,
@@ -531,9 +567,10 @@ async function uploadAttachments(
         signal,
       });
       signal?.throwIfAborted();
-      // Keep the finalize receipt if Stop races this acknowledged operation.
-      const resource = ControlResource.parse(await post(`${path}/finalize`, { expectedSha256 }));
+      // Stop or disconnect cannot interrupt this receipt or make its resource usable unchecked.
+      const receipt = await post(`${path}/finalize`, { expectedSha256 });
       finalized = true;
+      const resource = ControlResource.parse(receipt);
       if (
         resource.sha256 !== expectedSha256 ||
         resource.sizeBytes !== sizeBytes ||
@@ -552,7 +589,6 @@ async function uploadAttachments(
       throw error;
     } finally {
       // Use an independent signal: the upload's signal may already be aborted.
-      // The store refuses cancellation after finalization starts.
       if (!finalized)
         await request(path, { method: "DELETE", signal: AbortSignal.timeout(2_000) }).catch(
           () => {},

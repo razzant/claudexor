@@ -340,8 +340,8 @@ public struct BudgetSnapshot: Codable, Sendable, Equatable {
     public let cashKnowledge: String?
     /// CASH spend so far in USD; null when unknown.
     public let spendUsd: Double?
-    /// The part of cash the finite cap governs (settled amounts on routes Claudexor
-    /// controls); null when that cash is unknown. Known while `spendUsd` is nil when an
+    /// The part of cash the finite cap governs (settled on routes Claudexor controls, or an
+    /// estimate before that); null when unknown. Known while `spendUsd` is nil when an
     /// included subscription reports no actual debit, so the total is unknown beside it.
     public let controllableSpendUsd: Double?
     /// Subscription VALUATION in USD (QA-023c): what this run's native-subscription
@@ -349,13 +349,13 @@ public struct BudgetSnapshot: Codable, Sendable, Equatable {
     /// from real billed cash. Nil when no valuation is known — an UNKNOWN valuation
     /// stays nil and is NEVER coerced to a fake $0.
     public let valuationUsd: Double?
-    /// Confidence of `valuationUsd`: `exact` (natively priced), `estimated`
-    /// (token-derived), or `unknown` (no usage reported — `valuationUsd` is then nil).
+    /// Confidence of `valuationUsd`: `exact` (settled at a native price), `estimated` (token-derived
+    /// or not settled yet) or `unknown` (no usage, or an amount of unknown meaning; then nil).
     public let valuationKnowledge: String
     /// Remaining finite cap after `controllableSpendUsd`; null when no cap or unknown.
     public let remainingUsd: Double?
-    /// True when settled cash is estimated rather than exact. Subscription
-    /// valuation confidence lives separately in `valuationKnowledge`.
+    /// True when cash is not exact: estimated, or unknown beside a nil `spendUsd`. Read `cashKnowledge`
+    /// and `spendUsd` to tell which. Valuation confidence lives in `valuationKnowledge`.
     public let estimated: Bool
     /// Where the snapshot came from: decision | events | settings | unknown.
     public let source: String

@@ -99,6 +99,7 @@ import {
   type RawContextPacket,
 } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
+import { launchAdmitted } from "./auth-route-classification.js";
 import { routeControlsEvent, type RouteControlSource } from "./routeControls.js";
 import { engineModelHandoff } from "./model-handoff.js";
 import { stampObservedModelCatalogMatch, type ModelHandoff } from "./observed-model-telemetry.js";
@@ -149,7 +150,10 @@ export interface ModelGovernedRoute extends Omit<RouteControlSource, "adapter"> 
   quotaAdmission: {
     profile: CredentialProfile | null;
     model?: string | null;
+    route?: "vendor_native" | "managed_api_key" | null;
     pinnedNative?: true;
+    autoNativeOnly?: "verified" | "unknown";
+    setupToken?: true;
     recentTimeout?: true;
     credit?: import("@claudexor/schema").CreditAdmission;
   };
@@ -557,9 +561,7 @@ export async function* runModelGovernedRoute(
   const sent = truth?.observation ? withDispatchModelCatalog(spec, truth.observation) : spec;
   dispatch.onHandoff?.(engineModelHandoff(dispatch.fallbackFrom, sent, rows, preparedEffort));
   const events = stampObservedModelCatalogMatch(
-    dispatch.context && routed.adapter.runWithContext
-      ? routed.adapter.runWithContext(sent, dispatch.context)
-      : routed.adapter.run(sent),
+    launchAdmitted(routed.adapter, routed.quotaAdmission, sent, dispatch.context),
     catalog,
     sent.credential_profile?.profile_id ?? null,
   );

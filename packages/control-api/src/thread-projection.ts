@@ -186,6 +186,7 @@ export function projectTurn(
         packet_turns?: unknown;
         summarized?: unknown;
         lane_switched_from?: { harness_id?: unknown; profile_id?: unknown } | null;
+        degraded?: unknown;
       }
     | null
     | undefined;
@@ -251,6 +252,7 @@ export function projectTurn(
                         : null,
                   }
                 : null,
+            ...(continuity.degraded === true ? { degraded: true } : {}),
           }
         : null,
     createdAt: t["created_at"],

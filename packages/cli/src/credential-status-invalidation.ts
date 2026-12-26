@@ -35,7 +35,7 @@ import {
 } from "@claudexor/harness-claude";
 import { clearCodexEffortCache } from "@claudexor/harness-codex";
 import { clearCursorStatusCache } from "@claudexor/harness-cursor";
-import type { AccountEvidence, QuotaRegistry } from "@claudexor/daemon";
+import type { AccountEvidence, CredentialBindingScope, QuotaRegistry } from "@claudexor/daemon";
 import type { AuthReadinessService } from "@claudexor/gateway";
 import type { CredentialProfile } from "@claudexor/schema";
 import { noProjectRepoRoot } from "@claudexor/util";
@@ -83,6 +83,7 @@ export function bustCredentialStatusCaches(
   quotaRegistry: () => QuotaRegistry,
   accounts: AccountEvidence,
   subject?: CredentialMutationSubject,
+  login?: CredentialBindingScope,
 ): void {
   // Auth-status keeps a short process-local LKG only to survive a transient
   // probe transport error. An explicit credential mutation invalidates it, and
@@ -133,6 +134,7 @@ export function bustCredentialStatusCaches(
   // recovery, so it must not skip the invalidations above.
   const quota = quotaRegistry();
   if (agyReplacementScope) quota.noteCredentialChange(agyReplacementScope);
+  else if (login) quota.noteCredentialChange(undefined, login);
   else quota.noteCredentialChange();
 }
 
@@ -168,7 +170,8 @@ function defaultCodexProfileId(): string | undefined {
  * a completed started AGY login never declares an account replacement or retires
  * known `agy_rate_limit` refusals directly; instead it keeps existing blocks
  * and triggers a fresh authoritative `/quota` (`agy_command_usage`) read for
- * the applicable scope. */
+ * the applicable scope. Whatever the harness, the usage polls so far date no
+ * week for the opt-in order (INV-135) until the next poll of the row. */
 export function bustLoginCredentialState(
   quotaRegistry: () => QuotaRegistry,
   accounts: AccountEvidence,
@@ -186,7 +189,7 @@ export function bustLoginCredentialState(
   authReadiness.invalidate(harness);
   accounts.unusable.noteCredentialChange(loginScope);
   accounts.observations.noteCredentialChange(loginScope);
-  bustCredentialStatusCaches(quotaRegistry, accounts);
+  bustCredentialStatusCaches(quotaRegistry, accounts, undefined, loginScope);
   if (harness === "codex") {
     const quota = quotaRegistry();
     if (loginCompleted) {

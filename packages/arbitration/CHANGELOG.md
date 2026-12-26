@@ -1,5 +1,30 @@
 # @claudexor/arbitration
 
+## 6.11.0
+
+### Patch Changes
+
+- Updated dependencies [e9b86b2]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies [7e983eb]
+  - @claudexor/schema@6.11.0
+
+## 6.10.0
+
+### Patch Changes
+
+- @claudexor/schema@6.10.0
+
+## 6.9.0
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies [905cdd8]
+- Updated dependencies [4b540c4]
+  - @claudexor/schema@6.9.0
+
 ## 6.8.0
 
 ### Patch Changes

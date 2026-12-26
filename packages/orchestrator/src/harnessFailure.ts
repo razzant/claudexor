@@ -9,7 +9,11 @@
  */
 import type { HarnessFailureCategory, RunFailure, VendorFailureEvidence } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
-import type { TransientFailureObservation } from "./transientClassify.js";
+import {
+  refusalCategory,
+  tryFailures,
+  type TransientFailureObservation,
+} from "./transientClassify.js";
 
 const INVOICE_ACTION = "Pay the outstanding invoice on the refused account in the Cursor dashboard";
 const BILLING_ACTION =
@@ -47,11 +51,12 @@ export function inputFailureActions(
 }
 
 /**
- * The category that best explains a terminal harness failure across a run's
- * attempt telemetries. `auth_failed` and `capability_refused` are deterministic
- * refusals that dominate (retrying never clears them, so they are the true
- * cause even when a later transient also fired); otherwise the most recent
- * classified failure wins. Null when no transient failure was classified.
+ * The category that best explains one native try's failure (`tryFailures`, so a
+ * login refusal the try outlived is not among them). `auth_failed` and
+ * `capability_refused` are deterministic refusals that dominate (retrying never
+ * clears them, so they are the true cause even when a later transient also
+ * fired), by the ledger's own pick among several. Otherwise the most recent
+ * classified failure wins. Null when none was classified.
  */
 export function dominantHarnessFailureCategory(
   transientFailures: readonly TransientFailureObservation[],
@@ -59,11 +64,7 @@ export function dominantHarnessFailureCategory(
   if (transientFailures.length === 0) return null;
   // A later exit-code report does not explain away an explicit billing refusal.
   if (transientFailures.some(billingRefused)) return "config_error";
-  const refusal = transientFailures.find(
-    (f) => f.category === "auth_failed" || f.category === "capability_refused",
-  );
-  if (refusal) return refusal.category;
-  return transientFailures.at(-1)?.category ?? null;
+  return refusalCategory(transientFailures) ?? transientFailures.at(-1)?.category ?? null;
 }
 
 /**
@@ -134,20 +135,22 @@ export function harnessFailureNextActions(
  * Required-actions for a terminal that speaks for several failed attempts
  * (Ask/Plan chain, deep-scan scouts, race candidates). Pass only attempts that
  * failed. Billing leads with its own remedy; other failed attempts each keep
- * their own diagnosis and share repeated steps. `declared` is a category the
- * terminal already proved (a unanimous typed refusal).
+ * their own diagnosis, that of their last native try, and share repeated steps.
+ * `declared` is a category the terminal already proved (a unanimous typed
+ * refusal).
  */
 export function failedAttemptsNextActions(
   failed: readonly { attemptId: string }[],
   telemetries: readonly {
     attemptId: string;
-    telemetry: { transientFailures: readonly TransientFailureObservation[] };
+    telemetry: Parameters<typeof tryFailures>[0];
   }[],
   declared?: HarnessFailureCategory | null,
 ): string[] {
-  const own = failed.map(
-    (a) => telemetries.find((t) => t.attemptId === a.attemptId)?.telemetry.transientFailures ?? [],
-  );
+  const own = failed.map((a) => {
+    const attempt = telemetries.find((t) => t.attemptId === a.attemptId);
+    return attempt ? tryFailures(attempt.telemetry) : [];
+  });
   const billed = own.filter((fs) => fs.some(billingRefused));
   const other = own.filter((fs) => !fs.some(billingRefused));
   if (own.length === 0) return harnessFailureNextActions(declared ?? null);
@@ -218,6 +221,14 @@ export function attemptCauseLines(
     const cause = withVendorCause(attempt.error ?? "failed", own?.telemetry.vendorFailure);
     return `${attempt.attemptId}/${attempt.harnessId}: ${cause}`;
   });
+}
+
+/** The vendor's own "not retryable", as the whole refusal or beside an unknown delivery. */
+export function notRetryableActions(refusal: { error_id: string | null }): string[] {
+  return [
+    `The vendor marked this request not retryable${refusal.error_id ? ` (error id ${refusal.error_id})` : ""}; it was not retried, continued or moved to another account`,
+    "Read the vendor's error and final/retained-output.md before changing the request or running it again",
+  ];
 }
 
 /** The record's own vendor evidence as an inspection step: attributed, the same for every code. */

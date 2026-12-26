@@ -304,14 +304,37 @@ function touchThreadInTx(tx: SqlWriteContext, pid: number, threadId: string, at:
   ).run(at, at, threadId, pid);
 }
 
-/** A seal closes replay without rewriting its cause. Former remedies remain historical context. */
-export function writeTurnEnqueueProblem(
+/** Who refuses a turn's start: its job, the create before any job, a settled start claim, or a Stop
+ * of the queued job. */
+export type TurnRefusalCause = "job" | "first_create" | "seal" | "queued_stop";
+
+/** Compose inline outcomes with their authority, without hydrating a prompt. */
+export function recordTurnRefusalInTx(
+  tx: MutationContext,
+  blobs: BlobFiles,
+  generation: Pick<PartitionGeneration, "pid" | "name">,
+  turnId: string,
+  problem: TurnEnqueueProblem,
+  cause: TurnRefusalCause,
+  at = tx.now().toISOString(),
+): void {
+  const { pid } = generation;
+  requireServedGeneration(tx, pid);
+  const threadId = writeTurnEnqueueProblem(tx, pid, turnId, problem, at, cause);
+  if (!threadId) return;
+  appendEvent(tx, pid, { type: "thread.entities_upserted", payload: null, time: at });
+  pingThreadHeadInTx(tx, blobs, generation, threadId);
+}
+
+/** A seal closes replay without rewriting its cause. Former remedies remain historical context.
+ * A Stop of a queued job fills a blank turn only: a stopped Retry keeps the refusal it was for. */
+function writeTurnEnqueueProblem(
   tx: SqlWriteContext,
   pid: number,
   turnId: string,
   problem: TurnEnqueueProblem,
   at: string,
-  cause: "job" | "first_create" | "seal",
+  cause: TurnRefusalCause,
 ): string | undefined {
   requireTransaction(tx);
   const refusal = JSON.stringify({
@@ -338,10 +361,17 @@ export function writeTurnEnqueueProblem(
       AND EXISTS (SELECT 1 FROM thread WHERE id=turn.thread_id AND pid=?4 AND state<>'purged')
       AND (NOT ?5 OR (dispatched_at IS NULL AND NOT EXISTS (
         SELECT 1 FROM start_claim WHERE target_kind='turn' AND target_id=turn.id AND dispatch_sealed_at IS NOT NULL)))
+      AND (NOT ?6 OR json_type(CAST(body AS TEXT),'$.enqueue_error') IS NOT 'object')
     RETURNING thread_id`,
     )
-    .get(Number(cause === "seal"), refusal, turnId, pid, Number(cause === "first_create")) as
-    { thread_id: string } | undefined;
+    .get(
+      Number(cause === "seal"),
+      refusal,
+      turnId,
+      pid,
+      Number(cause === "first_create"),
+      Number(cause === "queued_stop"),
+    ) as { thread_id: string } | undefined;
   if (!row) return;
   touchThreadInTx(tx, pid, row.thread_id, at);
   return row.thread_id;

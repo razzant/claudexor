@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -18,6 +19,7 @@ import {
   reconcileClaudeMove,
   settledClaudeMove,
 } from "../../harness-claude/src/session-move.js";
+import { readMove } from "../../harness-claude/src/session-move-record.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { appendRunEventLanded } from "@claudexor/event-log";
 import {
@@ -30,6 +32,7 @@ import {
   type RunEvent,
 } from "@claudexor/schema";
 import { continuationForRun } from "../../cli/src/continue-from-run.js";
+import type { RunInput } from "./orchestrator.js";
 import {
   effortResolutionEvent,
   isRunScopeMarkerName,
@@ -38,7 +41,14 @@ import {
   throwIfEffortRejected,
   type ReversibleSessionMove,
 } from "@claudexor/core";
-import { runExecutionFacts, continuedTryStarted, WorkspaceManager } from "@claudexor/workspace";
+import { projectRuntimeDir } from "@claudexor/util";
+import {
+  continuedTryStarted,
+  laneHomeDir,
+  purgeProfileLanes,
+  runExecutionFacts,
+  WorkspaceManager,
+} from "@claudexor/workspace";
 import { claudeContinuity, claudeProjectDirName } from "../../harness-claude/src/continuity.js";
 import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { claudeApiRetryEvents } from "../../harness-claude/src/retry-signals.js";
@@ -49,6 +59,7 @@ import {
   RESET,
   run,
   seedSession,
+  UNPINNED,
 } from "./inrun-continuity.test-support.js";
 
 type Ctx = Parameters<Parameters<typeof run>[0]["script"]>[0];
@@ -61,6 +72,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   rmSync(testStore, { recursive: true, force: true });
 });
 const storeRoot = () => testStore;
@@ -1345,6 +1357,49 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
   }
 });
 
+it("publishes B's binding when the turn's thread record failed, and keeps the session's checkpoint", async () => {
+  const observed: unknown[][] = [];
+  const left: unknown[][] = [];
+  const o = await run({
+    mode: "agent",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    input: {
+      threadId: "thread-claude",
+      threadAccountBindings: { claude: "a" },
+      resumeSessions: { claude: { sessionId: SID, profileId: "a" } },
+      threadContinuity: {
+        turnId: "this-turn",
+        profileId: null,
+        priorTurns: ["seen", "missed"].map((id) => ({ id, prompt: id, runId: null })),
+        laneCheckpoints: [{ harness: "claude", profileId: "a", turnId: "seen" }],
+      },
+      onRunStart: ({ runDir }) => {
+        // A folder in the record's place: it cannot be written.
+        mkdirSync(join(runDir, "context", "THREAD.md"), { recursive: true });
+      },
+      onSessionObserved: (...args) => observed.push(args),
+      onLaneLeft: (...args) => left.push(args),
+    },
+    script: function* (ctx) {
+      yield* ctx.profile === "a" ? prior(ctx) : finishedTurn(ctx);
+    },
+  });
+  expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+  expect(spawnsOf(o)).toEqual([
+    ["a", SID],
+    ["b", SID],
+  ]);
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
+  expect(o.receipts[0]).toMatchObject({ memory: "partial", sourceRetirement: "retired" });
+  // The thread needs B's binding to find the session, which has still seen no more than "seen":
+  // the binding itself says so, and nothing about B is left to take back.
+  expect(observed.map((row) => row.slice(3))).toEqual([["b", "a", undefined, "seen"]]);
+  expect(left).toEqual([["claude", "a", "seen"]]);
+});
+
 it("continues by packet when a target exists; fails neither the run nor the target's data", async () => {
   const o = await run({
     mode: "ask",
@@ -2516,9 +2571,16 @@ it.each([
   expect(existsSync(transcript("b"))).toBe(false);
 });
 
-it.each(["agent", "ask"] as const)(
-  "a one-shot %s never moves A's conversation into the HOME it deletes",
-  async (mode) => {
+it.each([
+  ["agent", "oauth_token"],
+  ["ask", "oauth_token"],
+  ["agent", "api_key"],
+  ["ask", "api_key"],
+] as const)(
+  "a one-shot %s uses a packet for a disposable %s Claude profile",
+  async (mode, kind) => {
+    const defaultStore = join(storeRoot(), "default-login");
+    vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", defaultStore);
     let source = "";
     const first = await run({
       mode: "ask",
@@ -2537,6 +2599,8 @@ it.each(["agent", "ask"] as const)(
       },
     });
     expect(first.resumable).toMatchObject({ session: { nativeSessionId: SID } });
+    const sourceBefore = readFileSync(source, "utf8");
+    const defaultProjects = join(defaultStore, "projects");
     let targetStore = "";
     const next = await run({
       mode,
@@ -2545,18 +2609,19 @@ it.each(["agent", "ask"] as const)(
       pinned: "b",
       storeRoot: storeRoot(),
       continuity: claudeContinuity,
-      // B logs in by token: its Claude store hangs off the HOME this run gives it.
+      // B has no native-login locator: its store belongs to the scoped HOME.
       registryProfiles: ([a, b]) => [
         a!,
         {
           ...b!,
-          credential_kind: "oauth_token",
-          secret_ref: "claude_oauth:b",
+          credential_kind: kind,
+          secret_ref: kind === "oauth_token" ? "claude_oauth:b" : "anthropic:b",
           isolation_locator: null,
         },
       ],
       input: (repoRoot) => ({
         ...(mode === "agent" ? { delegated: true, executionRoot: repoRoot } : {}),
+        ...(kind === "api_key" ? { authPreference: "api_key" as const } : {}),
         continuation: {
           retain: false,
           from: {
@@ -2568,8 +2633,15 @@ it.each(["agent", "ask"] as const)(
           },
         },
       }),
-      script: function* ({ emit, spec, resume }) {
+      script: function* ({ context, emit, spec, resume }) {
         targetStore = spec.env!.CLAUDE_CONFIG_DIR!;
+        expect(spec.credential_profile).toMatchObject({ profile_id: "b", credential_kind: kind });
+        if (kind === "api_key") {
+          expect(spec.auth_preference).toBe("api_key");
+          expect(context?.beforeMovedResume).toBeUndefined();
+          expect(existsSync(defaultProjects)).toBe(false);
+          expect(readFileSync(source, "utf8")).toBe(sourceBefore);
+        }
         const project = join(targetStore, "projects", claudeProjectDirName(spec.cwd));
         if (resume) appendFileSync(join(project, `${SID}.jsonl`), "B continued\n");
         yield init(emit, resume ?? "fresh-after-packet");
@@ -2581,12 +2653,444 @@ it.each(["agent", "ask"] as const)(
     expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
     expect(targetStore).not.toBe("");
     expect(existsSync(targetStore)).toBe(false); // the run deleted B's whole store
-    expect(existsSync(source) && readFileSync(source, "utf8")).toContain(DECISION);
+    expect(readFileSync(source, "utf8")).toBe(sourceBefore);
     expect(spawnsOf(next)).toEqual([["b", null]]);
-    expect(next.receipts[0]).toMatchObject({ carrier: "packet" });
+    expect(next.receipts).toEqual([
+      expect.objectContaining({ carrier: "packet", memory: "partial", to: { profileId: "b" } }),
+    ]);
+    expect(next.spawns[0]?.prompt).toContain("evidence-index-try0.md");
+    if (kind === "api_key") expect(existsSync(defaultProjects)).toBe(false);
     // Ask's throwaway HOME is already outside the stores the adapter may own.
     expect(receiptsOf(next)[0]?.payload["move_note"]).toContain(
-      mode === "agent" ? "disposable envelope" : "must live under",
+      kind === "api_key"
+        ? "API-key profile has no verified native session store"
+        : mode === "agent"
+          ? "disposable envelope"
+          : "must live under",
     );
   },
 );
+
+/** A pinned Claude API-key or setup-token row has no login directory: the store of its sessions
+ * is the scoped CLAUDE_CONFIG_DIR of the try that wrote them. */
+const paidRow = (
+  mode: "agent" | "ask" = "ask",
+  kind: "api_key" | "oauth_token" = "api_key",
+): Omit<Parameters<typeof run>[0], "script" | "input"> => ({
+  mode,
+  harnessId: "claude",
+  profiles: ["b"],
+  pinned: "b",
+  storeRoot: storeRoot(),
+  continuity: claudeContinuity,
+  registryProfiles: ([b]) => [
+    {
+      ...b!,
+      credential_kind: kind,
+      secret_ref: kind === "api_key" ? "anthropic:b" : "claude_oauth:b",
+      isolation_locator: null,
+    },
+  ],
+});
+
+/** Write the session transcript where this try's Claude process would keep it. */
+function writeScopedTranscript(spec: Ctx["spec"]): string {
+  const store = spec.env!.CLAUDE_CONFIG_DIR!;
+  const file = join(store, "projects", claudeProjectDirName(spec.cwd), `${SID}.jsonl`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${DECISION}\n`);
+  return file;
+}
+
+/** No pinned account: the explicit API key has no account row, and `b` is an unrelated
+ * subscription row. */
+const paidNoRow = (
+  mode: "agent" | "ask" = "ask",
+): Omit<Parameters<typeof run>[0], "script" | "input"> => ({
+  mode,
+  harnessId: "claude",
+  profiles: ["b"],
+  storeRoot: storeRoot(),
+  continuity: claudeContinuity,
+  apiKeyReady: true,
+});
+
+/** A first thread Ask on the paid key or row `b` (`null` with `paidNoRow`), and the input of
+ * the thread's next turn bound to it. */
+async function paidThreadAsk(
+  profileId: string | null = "b",
+  scenario = paidRow(),
+  authPreference: "api_key" | "subscription" = "api_key",
+) {
+  vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", join(storeRoot(), "default-login"));
+  const threadId = `api-key-thread-${SID}`;
+  const observed: Array<{ sessionId: string; profileId: string | null }> = [];
+  let lane = "";
+  let transcriptFile = "";
+  const sends: unknown[] = [];
+  const first = await run({
+    ...scenario,
+    input: {
+      threadId,
+      authPreference,
+      onSessionObserved: (_harness, sessionId, _model, profileId) =>
+        void observed.push({ sessionId, profileId: profileId ?? null }),
+    },
+    script: function* ({ emit, spec }) {
+      sends.push([spec.auth_preference, spec.credential_profile?.profile_id ?? null]);
+      lane = spec.env!.CLAUDE_CONFIG_DIR!;
+      transcriptFile = writeScopedTranscript(spec);
+      yield init(emit);
+      yield emit({ type: "message", final: true, text: "first answer" });
+      yield completed(emit);
+    },
+  });
+  expect(first.result.lifecycle, first.result.summary).toBe("succeeded");
+  expect(sends).toEqual([[authPreference, profileId]]);
+  expect(observed.at(-1)).toEqual({ sessionId: SID, profileId });
+  expect(readFileSync(transcriptFile, "utf8")).toBe(`${DECISION}\n`);
+  const next: Partial<RunInput> = {
+    repoRoot: first.root,
+    threadId,
+    authPreference,
+    resumeSessions: { claude: observed.at(-1)! },
+    threadContinuity: {
+      turnId: "turn-2",
+      profileId,
+      priorTurns: [{ id: "turn-1", prompt: "first question", runId: first.result.runId }],
+      laneCheckpoints: [{ harness: "claude", profileId, turnId: "turn-1" }],
+    },
+  };
+  return { next, lane, transcriptFile, profileId, authPreference };
+}
+
+/** The thread's next turn resumes that Ask from the same owned Claude config.
+ * `agent` is one ordinary in-place Agent turn (not delegated). */
+async function expectNextTurnResumes(
+  {
+    next,
+    lane,
+    transcriptFile,
+    profileId,
+    authPreference,
+  }: Awaited<ReturnType<typeof paidThreadAsk>>,
+  scenario: Omit<Parameters<typeof run>[0], "script" | "input">,
+) {
+  const sends: unknown[] = [];
+  const second = await run({
+    ...scenario,
+    input: next,
+    script: function* ({ emit, spec, resume }) {
+      sends.push([
+        spec.env?.["CLAUDE_CONFIG_DIR"],
+        spec.env?.["HOME"] ?? process.env["HOME"],
+        spec.auth_preference,
+        spec.credential_profile?.profile_id ?? null,
+      ]);
+      if (resume) {
+        // Appended where this try's Claude would look, not at the path the first turn used.
+        const project = join(
+          spec.env!.CLAUDE_CONFIG_DIR!,
+          "projects",
+          claudeProjectDirName(spec.cwd),
+        );
+        appendFileSync(join(project, `${resume}.jsonl`), "second turn\n");
+      }
+      if (scenario.mode === "agent") writeFileSync(join(spec.cwd, "turn-2.txt"), "done\n");
+      yield init(emit, resume ?? "fresh-without-resume");
+      yield emit({ type: "message", final: true, text: "second answer" });
+      yield completed(emit);
+    },
+  });
+  // Ask runs under the lane HOME; the ordinary Agent keeps the native HOME.
+  const home = scenario.mode === "ask" ? dirname(lane) : process.env["HOME"];
+  expect(sends).toEqual([[lane, home, authPreference, profileId]]);
+  expect(spawnsOf(second)).toEqual([[profileId ?? UNPINNED, SID]]);
+  expect(second.result.lifecycle, second.result.summary).toBe("succeeded");
+  expect(readFileSync(transcriptFile, "utf8")).toBe(`${DECISION}\nsecond turn\n`);
+  expect(JSON.stringify(second.events)).not.toContain("native_session_store_unverified");
+}
+
+it.each([
+  ["ask", "api_key", "api_key"],
+  ["agent", "api_key", "api_key"],
+  ["ask", "oauth_token", "subscription"],
+] as const)(
+  "a thread %s turn resumes the pinned %s row's Ask from the same owned Claude config",
+  async (mode, kind, preference) => {
+    const asked = await paidThreadAsk("b", paidRow("ask", kind), preference);
+    await expectNextTurnResumes(asked, paidRow(mode, kind));
+  },
+);
+
+it.each(["ask", "agent"] as const)(
+  "a thread %s turn whose lane transcript is gone sends the thread packet, not --resume",
+  async (mode) => {
+    const { next, lane, transcriptFile } = await paidThreadAsk();
+    rmSync(transcriptFile);
+    const stores: Array<string | undefined> = [];
+    const second = await run({
+      ...paidRow(mode),
+      input: next,
+      script: function* ({ emit, spec, resume }) {
+        stores.push(spec.env?.["CLAUDE_CONFIG_DIR"]);
+        if (mode === "agent") writeFileSync(join(spec.cwd, "turn-2.txt"), "done\n");
+        yield init(emit, resume ?? "fresh-after-packet");
+        yield emit({ type: "message", final: true, text: "second answer" });
+        yield completed(emit);
+      },
+    });
+    expect(spawnsOf(second)).toEqual([["b", null]]);
+    // The fresh session still belongs to the lane, so a later turn can resume it.
+    expect(stores).toEqual([lane]);
+    expect(second.events).toContainEqual(
+      expect.objectContaining({
+        type: "session.continuity",
+        payload: expect.objectContaining({ kind: "packet", packet_turns: 1 }),
+      }),
+    );
+    expect(second.spawns[0]?.prompt).toContain("THREAD.md");
+    expect(second.result.lifecycle, second.result.summary).toBe("succeeded");
+  },
+);
+
+it.each(["ask", "agent"] as const)(
+  "deleting the default login's lanes keeps the unregistered API-key thread for its next %s",
+  async (mode) => {
+    const asked = await paidThreadAsk(null, paidNoRow());
+    const { next, transcriptFile } = asked;
+    // The alias lane that deletion of the migrated default login sweeps, with its own marker.
+    const legacy = join(
+      laneHomeDir(projectRuntimeDir(next.repoRoot!), next.threadId!, "claude", "default"),
+      "legacy-default-login-marker",
+    );
+    mkdirSync(dirname(legacy), { recursive: true });
+    writeFileSync(legacy, "legacy\n");
+    purgeProfileLanes(next.repoRoot!, "claude", "default");
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(transcriptFile)).toBe(true);
+    await expectNextTurnResumes(asked, paidNoRow(mode));
+  },
+);
+
+it("a Deep Scan after a pinned API-key Ask gives its disposable scout no session id", async () => {
+  const { next, lane } = await paidThreadAsk();
+  let scoutStore: string | undefined;
+  const scan = await run({
+    ...paidRow(),
+    input: { ...next, deepScan: true, n: 1 },
+    script: function* ({ emit, spec, resume }) {
+      scoutStore = spec.env?.["CLAUDE_CONFIG_DIR"];
+      yield init(emit, resume ?? "scout-session");
+      yield emit({ type: "message", final: true, text: "scout report" });
+      yield completed(emit);
+    },
+  });
+  // The scout runs in the run's throwaway HOME, which never held the lane transcript.
+  expect(scoutStore).not.toBe(lane);
+  expect(spawnsOf(scan)).toEqual([["b", null]]);
+  expect(scan.result.lifecycle, scan.result.summary).toBe("succeeded");
+});
+
+it("a stopped isolated API-key Agent offers its own session or a packet, not a native move", async () => {
+  vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", join(storeRoot(), "default-login"));
+  let workspace = "";
+  const o = await run({
+    ...paidRow("agent"),
+    input: { inPlace: false, authPreference: "api_key" },
+    script: function* ({ emit, spec }) {
+      workspace = spec.cwd;
+      writeScopedTranscript(spec);
+      yield init(emit);
+      yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield* exitedLimit(emit);
+    },
+  });
+  expect(workspace).not.toBe(o.root);
+  expect(o.resumable).toMatchObject({ session: { holderProfileId: "b", nativeSessionId: SID } });
+  // The adapter refuses to move an API-key session, so offering that carrier would be false.
+  expect(o.resumable?.["carriers"]).toEqual(["native", "packet"]);
+});
+
+it("an unpinned API-key Continue of a claude-default Ask takes the packet and opens no move", async () => {
+  // A run without a row names no store, so the lookup lands on claude-default's managed one.
+  const defaultStore = join(storeRoot(), "store-claude-default");
+  vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", defaultStore);
+  let source = "";
+  const scenario: Omit<Parameters<typeof run>[0], "script" | "input"> = {
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["claude-default"],
+    storeRoot: storeRoot(),
+    continuity: claudeContinuity,
+    apiKeyReady: true,
+  };
+  const first = await run({
+    ...scenario,
+    script: function* ({ emit, spec }) {
+      source = join(defaultStore, "projects", claudeProjectDirName(spec.cwd), `${SID}.jsonl`);
+      mkdirSync(dirname(source), { recursive: true });
+      writeFileSync(source, `${DECISION}\n`);
+      yield init(emit);
+      yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield emit({ type: "message", final: true, text: "first answer" });
+      yield completed(emit);
+    },
+  });
+  expect(first.result.lifecycle, first.result.summary).toBe("succeeded");
+  expect(first.capsule).toMatchObject({
+    holderProfileId: "claude-default",
+    nativeSessionId: SID,
+  });
+
+  let paid: unknown[] = [];
+  const next = await run({
+    ...scenario,
+    input: {
+      repoRoot: first.root,
+      authPreference: "api_key",
+      continuation: successor(first, "succeeded"),
+    },
+    script: function* ({ emit, spec, resume }) {
+      paid = [spec.auth_preference, spec.credential_profile ?? null];
+      yield init(emit, resume ?? "paid-fresh-after-packet");
+      yield emit({ type: "status", payload: { claude_result_success: true } });
+      yield emit({ type: "message", final: true, text: "finished" });
+      yield completed(emit);
+    },
+  });
+  expect(next.receipts[0]).toMatchObject({
+    carrier: "packet",
+    memory: "partial",
+    from: { profileId: "claude-default" },
+    to: { profileId: null },
+  });
+  expect(spawnsOf(next)).toEqual([[UNPINNED, null]]);
+  expect(paid).toEqual(["api_key", null]);
+  expect(next.spawns[0]?.prompt).toContain("evidence-index-try0.md");
+  // Nothing was staged: no move record exists, not even a settled same-store one.
+  expect(readMove(SID)).toBeNull();
+  expect(readFileSync(source, "utf8")).toBe(`${DECISION}\n`);
+  expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+  expect(next.events).toContainEqual(
+    expect.objectContaining({
+      type: "route.account.pool_exhausted",
+      payload: expect.objectContaining({ fallback: "api_key_route" }),
+    }),
+  );
+});
+
+/** A paid thread Ask with no account row, its transcript retained in the null-account lane,
+ * then a namesake of that session in the default login's store.
+ *
+ * PLANNER ONLY: the next run combines `threadId` with `continueFrom`, which public admission
+ * refuses (`continuation-admission.test.ts` in the schema package). The two tests below drive the
+ * carrier planner with a retained lane transcript; they are not an end-to-end public flow. */
+async function paidNoRowAsk() {
+  const defaultStore = join(storeRoot(), "default-login");
+  vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", defaultStore);
+  const threadId = `no-row-thread-${SID}`;
+  const scenario = paidNoRow();
+  let source = "";
+  let namesake = "";
+  const first = await run({
+    ...scenario,
+    input: { threadId, authPreference: "api_key" },
+    script: function* ({ emit, spec }) {
+      const session = join("projects", claudeProjectDirName(spec.cwd), `${SID}.jsonl`);
+      source = join(spec.env!.CLAUDE_CONFIG_DIR!, session);
+      namesake = join(defaultStore, session);
+      mkdirSync(dirname(source), { recursive: true });
+      writeFileSync(source, `${DECISION}\n`);
+      yield init(emit);
+      yield emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+      yield emit({ type: "message", final: true, text: "first answer" });
+      yield completed(emit);
+    },
+  });
+  expect(first.result.lifecycle, first.result.summary).toBe("succeeded");
+  expect(spawnsOf(first)).toEqual([[UNPINNED, null]]);
+  expect(first.capsule).toMatchObject({ holderProfileId: null, nativeSessionId: SID });
+  const held = first.capsule!.file!;
+  expect(realpathSync(held)).toBe(realpathSync(source));
+  mkdirSync(dirname(namesake), { recursive: true });
+  writeFileSync(namesake, "default login namesake\n");
+  // B's store exists, so a move of the namesake would have a real destination.
+  mkdirSync(join(storeRoot(), "store-b"));
+  const input = {
+    repoRoot: first.root,
+    threadId,
+    continuation: successor(first, "succeeded"),
+    // A bound turn: without one the engine would re-brief before looking at any store.
+    threadContinuity: {
+      turnId: "turn-2",
+      profileId: null,
+      priorTurns: [{ id: "turn-1", prompt: "first question", runId: first.result.runId }],
+      laneCheckpoints: [{ harness: "claude", profileId: null, turnId: "turn-1" }],
+    },
+  };
+  return { scenario, input, source, held, namesake };
+}
+
+it("planner only: a paid no-row Ask continued on subscription B takes a packet, not the namesake", async () => {
+  const { scenario, input, source, namesake } = await paidNoRowAsk();
+  const next = await run({
+    ...scenario,
+    input,
+    script: function* ({ emit, resume }) {
+      yield init(emit, resume ?? "b-fresh-after-packet");
+      yield emit({ type: "status", payload: { claude_result_success: true } });
+      yield emit({ type: "message", final: true, text: "finished" });
+      yield completed(emit);
+    },
+  });
+  expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+  expect(spawnsOf(next)).toEqual([["b", null]]);
+  expect(next.receipts).toHaveLength(1);
+  expect(next.receipts[0]).toMatchObject({
+    carrier: "packet",
+    memory: "partial",
+    from: { profileId: null },
+    to: { profileId: "b" },
+  });
+  expect(next.spawns[0]?.prompt).toContain("evidence-index-try0.md");
+  expect(receiptsOf(next)[0]?.payload["move_note"]).toContain(
+    "Could not verify the same Claude credential and store for the saved session (api_key_env)",
+  );
+  expect(readMove(SID)).toBeNull();
+  expect(existsSync(join(storeRoot(), "store-b", "projects"))).toBe(false);
+  expect(readFileSync(source, "utf8")).toBe(`${DECISION}\n`);
+  expect(readFileSync(namesake, "utf8")).toBe("default login namesake\n");
+  for (const file of [source, namesake])
+    expect(readdirSync(dirname(file))).toEqual([`${SID}.jsonl`]);
+});
+
+it("planner only: a paid no-row Ask continued on the paid route resumes its lane transcript", async () => {
+  const { scenario, input, source, namesake } = await paidNoRowAsk();
+  const next = await run({
+    ...scenario,
+    input: { ...input, authPreference: "api_key" },
+    script: function* ({ emit, spec, resume }) {
+      const project = join(
+        spec.env!.CLAUDE_CONFIG_DIR!,
+        "projects",
+        claudeProjectDirName(spec.cwd),
+      );
+      if (resume) appendFileSync(join(project, `${resume}.jsonl`), "continued\n");
+      yield init(emit, resume ?? "paid-fresh-after-packet");
+      yield emit({ type: "status", payload: { claude_result_success: true } });
+      yield emit({ type: "message", final: true, text: "finished" });
+      yield completed(emit);
+    },
+  });
+  expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+  expect(spawnsOf(next)).toEqual([[UNPINNED, SID]]);
+  expect(next.receipts[0]).toMatchObject({
+    carrier: "native",
+    from: { profileId: null },
+    to: { profileId: null },
+  });
+  expect(readMove(SID)).toBeNull();
+  expect(readFileSync(source, "utf8")).toBe(`${DECISION}\ncontinued\n`);
+  expect(readFileSync(namesake, "utf8")).toBe("default login namesake\n");
+});

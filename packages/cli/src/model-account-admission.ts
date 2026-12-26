@@ -23,6 +23,7 @@ import {
   type ControlProblem,
   type CreditAdmission,
   type CredentialProfile,
+  type CredentialProfileStatus,
   type CredentialUnusableObservation,
   type ModelAccountChoice,
   type ModelRoutingEvidence,
@@ -72,18 +73,33 @@ async function admitModelAccount(args: {
   const adapter = registry.get(harnessId);
   // One program observation serves every profile of this selection.
   let program: Promise<ProgramObservation> | undefined;
-  const probe = adapter?.probeCredentialProfile
-    ? async (profile: CredentialProfile) => {
-        signal.throwIfAborted();
-        // A vendor revocation is stronger than local login readiness. No child is
-        // needed to rediscover it, and the resolver still composes live evidence.
-        if (credentialRefusal(source.adapter.id, profile, quotaEvidence(), unusable.live(), model))
-          return probeCredentialProfileStatus(profile, undefined);
-        // A profile without reusable file identity needs no version child.
-        if (adapter.credentialProfileIdentity) program ??= observeHarnessProgram(adapter.program);
-        return readiness.probe(profile, adapter, signal, { observed: program });
-      }
-    : undefined;
+  const probeWith =
+    (check: LoginProbe): LoginProbe =>
+    async (profile) => {
+      signal.throwIfAborted();
+      // A vendor revocation is stronger than local login readiness. No child is
+      // needed to rediscover it, and the resolver still composes live evidence.
+      if (credentialRefusal(source.adapter.id, profile, quotaEvidence(), unusable.live(), model))
+        return probeCredentialProfileStatus(profile, undefined);
+      return check(profile);
+    };
+  const check: LoginProbe = (profile) => {
+    // A profile without reusable file identity needs no version child.
+    if (adapter!.credentialProfileIdentity) program ??= observeHarnessProgram(adapter!.program);
+    return readiness.probe(profile, adapter!, signal, { observed: program });
+  };
+  const probe = adapter?.probeCredentialProfile && probeWith(check);
+  // Without a file identity every login check is a child process, and each
+  // catalog miss makes this selection pick again.
+  const repeats =
+    probe && !adapter?.credentialProfileIdentity
+      ? rememberRefusals(
+          check,
+          account.mode === "auto" ? account.preferredProfileId : undefined,
+          ({ harness_id, profile_id }) => unusable.credentials.generation(harness_id, profile_id),
+          signal,
+        )
+      : undefined;
   if (pinnedProfile) {
     // Preserve a confirmed sign-in remedy across subsequent pinned calls, and
     // one recorded while the probe ran: it is judged on the snapshots composed.
@@ -109,7 +125,50 @@ async function admitModelAccount(args: {
     });
     if (!profileStatusAdmits(pinnedProfile, status)) throw modelError("auth_unavailable", NO_LOGIN);
   }
-  return { sourceId: source.adapter.id, harnessId, policy, profiles, probe, pinnedProfile, signal };
+  return {
+    sourceId: source.adapter.id,
+    harnessId,
+    policy,
+    profiles,
+    /** Asks the login itself each time: a pin, and what follows this selection. */
+    probe,
+    /** For this selection's own picks, when each check is a child process. */
+    ...(repeats ? { pickProbe: probeWith(repeats.check), knownUnready: repeats.known } : {}),
+    pinnedProfile,
+    signal,
+  };
+}
+
+type LoginProbe = (profile: CredentialProfile) => Promise<CredentialProfileStatus>;
+
+/** Within one selection, a login whose status admits nothing there is asked once
+ * per credential generation; later picks read that exact status, an unanswered
+ * check's uncertainty included. A status that can admit is never kept, so every
+ * account is chosen on a check made for that pick. */
+function rememberRefusals(
+  ask: LoginProbe,
+  preferredProfileId: string | undefined,
+  generationOf: (profile: CredentialProfile) => number,
+  signal: AbortSignal,
+) {
+  const refused = new Map<string, { generation: number; status: CredentialProfileStatus }>();
+  const known = (profile: CredentialProfile) => {
+    const seen = refused.get(profile.profile_id);
+    return seen && Object.is(seen.generation, generationOf(profile)) ? seen.status : undefined;
+  };
+  const check: LoginProbe = async (profile) => {
+    const seen = known(profile);
+    if (seen) return seen;
+    const generation = generationOf(profile);
+    const status = await probeCredentialProfileStatus(profile, ask);
+    signal.throwIfAborted();
+    // As the resolver reads it: only the preferred row may lean on a stale answer.
+    const allowStale = profile.profile_id === preferredProfileId;
+    if (!profileStatusAdmits(profile, status, { allowStale, unpinned: true }))
+      refused.set(profile.profile_id, { generation, status });
+    return status;
+  };
+  return { check, known: (profile: CredentialProfile) => known(profile) !== undefined };
 }
 
 const NO_LOGIN = "The pinned model account has no verified current authentication";
@@ -302,7 +361,7 @@ export function createModelAccountAdmission(args: {
   }): Promise<CredentialProfile> => {
     const { account, model, admitted, excluded, catalogRefusals, requestKind, creditAdmission } =
       input;
-    const { sourceId, harnessId, policy, profiles, probe, pinnedProfile } = admitted;
+    const { sourceId, harnessId, policy, profiles, pinnedProfile } = admitted;
     for (;;) {
       const currentQuota = admissionEvidence();
       const obsRows = observations.live();
@@ -339,7 +398,11 @@ export function createModelAccountAdmission(args: {
               observations: obsRows,
               fingerprints,
               lastService: deps.lastService,
-              probe,
+              probe: admitted.pickProbe ?? admitted.probe,
+              // Without an owned file version no login proof is ever reused
+              // (Claude), so a whole pool would be checked on every call.
+              probeInRankOrder: !registry.get(harnessId)?.credentialProfileIdentity,
+              knownUnready: admitted.knownUnready,
               pinnedProfile,
               boundProfileId,
               threadId: null,

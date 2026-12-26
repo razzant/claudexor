@@ -295,23 +295,31 @@ replacement must preserve npm and is reported as a guarded refusal. On Windows,
 Codex installs from a Git Bash PATH (Git's MinGW and MSYS tools first) only after
 a control shows that PowerShell under that PATH resolves a bare `tar` to Git's
 GNU tar (#680). The conversion route judges the receipt of its one Update and
-never repeats it (#672). Every route is attempted before the script fails.
+never repeats it (#672). An answer of the CLI counts only when it is one JSON
+object and its process ended as that answer implies: exit 0, or for `ok: false`
+its `exitCode`, or 1 when that is 0, null or absent. A spawn error, timeout,
+signal, another status or an `exitCode` that is no exit status fails the route
+even after a complete receipt. Every route is attempted before the script fails.
 Versions come only from the programs.
 Windows phases run in order against the ephemeral runner's actual profile and
 standard folders, because winget/MSI ignore a fictitious LOCALAPPDATA; POSIX uses
 disposable homes. The script requires GitHub Actions and must never run on an
 operator machine. These facts establish no login, model or app-server compatibility.
-Cursor's Windows installer deletes `%LOCALAPPDATA%\cursor-agent` and puts it first
-on the user's PATH in the registry, so the product never runs it (#667). The
-proof's `launch` route runs it once, after every other route, and only when
-`cursorInstallerRefusal` finds a GitHub-hosted Windows runner: a self-hosted
-runner or any other machine refuses before any download. It installs into a
-fresh private LOCALAPPDATA and Cursor config folder under the proof's root and
-fails if the runner's own `%LOCALAPPDATA%\cursor-agent` appears or disappears.
-The engine must select the installed build's `index.js`, prepare a run on that
-build's own `node.exe`, read its version, state both maintenance reasons, read
-the newest version from the same installer and leave a staged `.new` folder
-unpromoted. `win32-launch.test.ts` in `packages/harness-cursor` lays out that
+Cursor's Windows installer puts its folder first on the user's PATH in the
+registry, which no private folder contains (#667). Its routes therefore run last,
+and only when `cursorInstallerRefusal` finds a GitHub-hosted Windows runner: a
+self-hosted runner or any other machine refuses before any download. They share one
+private LOCALAPPDATA, and the runner's own `%LOCALAPPDATA%\cursor-agent` must
+neither appear nor disappear. `install`: `--yes` alone must start nothing, an
+installer stopped by a file named `versions` must fail with its effects open, and
+Install then starts without the folder. `launch`: the installed build's `index.js`
+must be selected, and a run prepared on that build's own `node.exe`; a staged
+`.new` folder must stay unpromoted and two builds of one date must get no action.
+`update`: beside a running agent it must add its build and keep `agent.cmd`; the
+next one must replace both and keep other files. Without an installed build
+the last two fail. The log keeps each installation's exit code, the installer's
+own lines and any unanswered version check, even when its route fails.
+`win32-launch.test.ts` in `packages/harness-cursor` lays out that
 installation from its own files, with the test's Node as each build's
 `node.exe`, and checks the started process, arguments, stdin and variables,
 also for the API-key smoke and a clean profile run, which keep the daemon's
@@ -321,20 +329,24 @@ resolution is still tested; custom batch programs are not interpreted as npm
 launchers.
 `harness-npm-conversion-win32.test.ts` holds a Codex or Copilot npm entry with
 the test's own file handle and proves the hold only when Windows refuses the
-hide's own move of that package to its `.claudexor-converted` sibling. It
-releases the handle in the first retry pause, where the Update converts, or
-after a refused Update that must keep the npm copy and offer `retry_update`; a
-second, explicit Update then converts.
+hide's own move of that package to its `.claudexor-converted` sibling. A handle
+released after more than two seconds of real time lets the same Update convert.
+One held through the whole wait, on a synthetic clock, leaves a refused Update
+that must keep the npm copy and offer `retry_update`; a second, explicit Update
+then converts. A Codex entry replaced during the wait stops the conversion and
+stays in place.
 `harness-program-command-win32.test.ts` runs a vendor PowerShell script beside a
 controlled wrong `tar`. Neither seeks or stops another process.
-No CI step runs the native Windows cases of these suites or of the folder state
-and data floor queries (#820, #821): the Windows step lists its suites by name,
-and the full suite runs only on Linux, where those cases are skipped. To qualify
-a change to them, run on native Windows after `pnpm build`, with no credentials;
+The Windows step of CI lists its suites by name. It runs `win32-launch.test.ts`
+and `windows-scoped-env.test.ts` on both runners, and
+`harness-npm-conversion-win32.test.ts` separately on `windows-latest`.
+The other native Windows cases here and the folder state and data floor
+queries (#820, #821) are skipped in the full Linux suite. To qualify a change
+to them, run on native Windows after `pnpm build`, with no credentials;
 the stopped-root case starts the built CLI and no daemon:
 
 ```sh
-pnpm vitest run packages/harness-cursor/src/win32-launch.test.ts packages/core/src/package-launch.test.ts packages/harness-cursor/src/windows-scoped-env.test.ts packages/cli/src/harness-npm-conversion-win32.test.ts packages/cli/src/harness-program-command-win32.test.ts packages/daemon/src/root-authority-floor.test.ts packages/daemon/src/store/project-registration-release.test.ts packages/cli/src/project-registration-http.test.ts packages/cli/src/daemon-floor-command.test.ts packages/cli/src/daemon-floor-stopped-root.test.ts
+pnpm vitest run packages/core/src/package-launch.test.ts packages/cli/src/harness-program-command-win32.test.ts packages/daemon/src/root-authority-floor.test.ts packages/daemon/src/store/project-registration-release.test.ts packages/cli/src/project-registration-http.test.ts packages/cli/src/daemon-floor-command.test.ts packages/cli/src/daemon-floor-stopped-root.test.ts
 pnpm vitest run packages/cli/src/native-login.test.ts -t "Cursor's Windows package at login"
 ```
 
@@ -597,16 +609,22 @@ Tests and local smokes must never touch real user state:
   private root, plus the daemon log, before removal.
   Child diagnostics include the observed exit code and signal, whether stdio
   closed, and bounded stdout and stderr tails.
-- The Windows agy print/ConPTY acceptance reports a failed or timed-out run
-  as the worker's error message (or, without one, the console host's stderr)
-  followed by typed facts: its stage, the in-app runner's exit, allowlisted
-  receipt, input and state facts recorded before the worker's checks and
-  cleanup, and every recorded process not proven gone with its role; a probe
-  that cannot decide stays unknown. The typed facts never carry raw vendor
-  output, OAuth URLs or one-shot input. A cleanup failure is appended to the
-  run's own failure instead of replacing it. Portable controls drive the
-  worker's in-app outcome check with real exited children and the real receipt
-  decoder.
+- The Windows agy print/ConPTY acceptance waits up to ten seconds for a login
+  runner's first state. All its waits share one monotonic budget inside Vitest's
+  90 seconds, so that a hanging run still has time to report. A failed or
+  timed-out run reports the worker's first failure, stored before cleanup and
+  never rewritten, or says that none was stored or why the record is unusable.
+  Typed facts follow: the last stage, the login runner's exit, allowlisted
+  sidecar facts, and every process not proven gone with its role. Once its worker
+  has ended, the console host reports the worker's exit, separately from its own,
+  and what is left in its Windows Job or the error that hid it. An unusable
+  record hides neither. No report quotes raw vendor or login output, OAuth URLs
+  or one-shot input; of stderr it gives only the size and the kind of Node error.
+  A process is its PID and birth: a free PID or another birth proves it gone, and
+  an unread birth stays unknown. PID reuse itself is tested only with injected
+  births. The test stops the host by handle; a deliberately surviving child must
+  be visible before this stop and gone afterwards. A cleanup failure is appended
+  to the run's own failure instead of replacing it.
 - Council regression fixtures exercise actual planner transports and final
   artifacts: retained unverified drafts, original failures, merge selection and
   terminal RunFacts must agree. Check solo/draft/merge prompt guidance through
@@ -630,7 +648,9 @@ Tests and local smokes must never touch real user state:
   compares isolated source bundles with model-shaped writes and real run-detail
   reads; it preserves raw status windows and stops only its own daemon PIDs.
   Base and candidate must share the installed lockfile. See the
-  [2026-10-20 comparison](benchmarks/daemon-sync-20261020.md).
+  [2026-10-20 comparison](benchmarks/daemon-sync-20261020.md). It commits 200 times a
+  second; the [2026-12-23 comparison](benchmarks/store-log-20261223.md) holds a small
+  trial for the 5 to 12 a second of a busy install.
   `node scripts/benchmark-files-artifacts.mjs <base-build> <candidate-build>`
   compares artifact lookups on synthetic directory results. See the
   [2026-12-08 comparison](benchmarks/files-artifacts-20261208.md).
@@ -897,9 +917,10 @@ in the shared runner.
   never the operator's ordinary Codex home or OS Keychain. Claude uses a
   Claudexor-owned `CLAUDE_CONFIG_DIR`; only its disposable child HOME bridges
   the macOS login Keychain so the vendor can read the item keyed by that dir.
-  Cursor uses the vendor's file credential and SQLite state inside its selected
-  Claudexor-owned profile HOME; the ordinary host Keychain login is not a
-  route. Antigravity prepares a private `Library/Keychains/login.keychain-db`
+  Cursor uses the vendor's file credential inside its selected Claudexor-owned
+  profile HOME and keeps a thread's chats in that profile's lane; the ordinary
+  host Keychain login is not a route. Antigravity prepares a private
+  `Library/Keychains/login.keychain-db`
   inside each Darwin profile HOME and leaves the vendor file fallback intact;
   Linux keeps the profile HOME file route, while Windows retains the vendor
   credential at OS-user scope and uses HOME only for relocatable state. Do not

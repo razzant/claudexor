@@ -24,9 +24,11 @@ import {
   type ParsedStream,
 } from "./model-frames.js";
 import { apiFailureProblem, claudeRateLimitObservations, problem } from "./model-failure.js";
+import { firstInput, statedLimits } from "./model-limits.js";
 import { checkClaudeToolReply } from "./model-prompt.js";
 import { answeredModel, respondingModels } from "./model-verdict.js";
 import { claudeCostBasis } from "./processing.js";
+import { asksForCache, reportedCacheTtl } from "./prompt-cache.js";
 
 /**
  * The captured `claude -p --output-format stream-json` stdout of one model
@@ -194,6 +196,10 @@ export function mapClaudeRun(args: {
   // that disagree report none for the launch (no zero is invented).
   const disagree = resultsDisagree(stream);
   result.usage = claudeUsage(disagree ? null : frame?.usage);
+  // Only a caller that asked about the cache sees the lifetime its writes got.
+  const cacheTtl =
+    disagree || !asksForCache(request.options) ? null : reportedCacheTtl(frame?.usage);
+  if (cacheTtl) result.appliedOptions = { ...args.appliedOptions, promptCacheTtl: cacheTtl };
   result.cost = claudeCost(frame, stream, disagree);
   /** Set once the stream has a result: the adapter's own verdict on a
    * terminal response (model-verdict.ts); unknown stays absent. */
@@ -292,6 +298,16 @@ export function mapClaudeRun(args: {
   const answered = answeredModel(stream, request.model, args.resolutions);
   result.route = { ...args.route, model: answered.model };
   mismatch = answered.mismatch;
+  // Kept beside a later failure too: a size refusal needs the number most. A
+  // cut or doubled capture may hide the row that contradicts it.
+  const limits =
+    cut || stream.unreadable > 0 || stream.results.length > 1
+      ? undefined
+      : statedLimits(frame, answered, request.model, args.resolutions);
+  if (limits) {
+    const firstInputTokens = firstInput(stream, answered, result.usage.input_tokens);
+    result.modelLimits = { ...limits, ...(firstInputTokens && { firstInputTokens }) };
+  }
 
   // The CLI summarized the caller's conversation (a generation of its own)
   // and answered that instead. A typed failure after it still decides.
@@ -350,8 +366,19 @@ export function mapClaudeRun(args: {
       stream.results.length > 1 ? "several_results" : "unreadable_stream",
       "Claude Code's stream does not show one complete reply; the reply is withheld.",
     );
+  const violation = unexpectedToolUse(stream, toolReply);
+  /** A turn that broke the tool lockdown returns no text, a refusal included. */
+  const lockdownBroken = (extra?: Record<string, unknown>): ModelCallResult =>
+    withhold(
+      "unexpected_tool_use",
+      `The reply broke the transport's tool lockdown: ${violation}.`,
+      undefined,
+      extra,
+    );
   if (frame.stop_reason === "refusal") {
+    // The host keeps a refusal out of account evidence even when its text is withheld.
     context.onContentRefusal?.();
+    if (violation) return lockdownBroken({ stopReason: "refusal" });
     const text = nonBlank(frame.result);
     if (context.typedRefusals && text)
       result.message = { role: "assistant", content: [{ type: "refusal", refusal: text }] };
@@ -410,12 +437,7 @@ export function mapClaudeRun(args: {
       ),
     );
   }
-  const violation = unexpectedToolUse(stream, toolReply);
-  if (violation)
-    return withhold(
-      "unexpected_tool_use",
-      `The reply broke the transport's tool lockdown: ${violation}.`,
-    );
+  if (violation) return lockdownBroken();
   const truncated = frame.stop_reason === "max_tokens";
   const stopReason = typeof frame.stop_reason === "string" ? frame.stop_reason : null;
   if (!toolReply) {

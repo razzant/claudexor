@@ -9,6 +9,12 @@ import type {
   RetentionInventorySliceInput,
   RetentionInventorySliceResult,
 } from "./retention-inventory-slices.js";
+import type {
+  RunFileRows,
+  RunFilesRead,
+  RunFilesReader,
+  RunFilesTarget,
+} from "@claudexor/workspace";
 import { cleanupUploadPart } from "./uploads.js";
 // Static import: the worker module must be part of this module graph so the
 // single-file daemon bundle embeds it (its self-start is inert on the main thread).
@@ -52,7 +58,8 @@ export type MaintenanceRequest =
       id: number;
       kind: "retention_inventory_step";
       input: RetentionInventorySliceInput;
-    };
+    }
+  | { id: number; kind: "run_files_step"; read: RunFilesRead; runs: readonly RunFilesTarget[] };
 
 export interface IntegrityReport {
   ok: boolean;
@@ -99,6 +106,7 @@ export type MaintenanceResponse =
         | SweepCandidates
         | ThreadClosure
         | RetentionInventorySliceResult
+        | Array<RunFileRows[RunFilesRead]>
         | null;
     }
   | { id: number; ok: false; error: string; code?: "store_corrupt" };
@@ -128,7 +136,8 @@ interface Pending {
  * candidates older than the process start; every removal is decided on the
  * main thread through the one owner-generation unlink rule (C10). Its snapshot
  * also answers a thread's closure for an export's observation; every decision
- * reads the closure again on the writer, inside the deciding transaction.
+ * reads the closure again on the writer, inside the deciding transaction. The
+ * files of retained runs are read here on the same terms: rows out, no verdict.
  */
 export class MaintenanceController {
   private readonly entry: string;
@@ -187,6 +196,10 @@ export class MaintenanceController {
       signal,
     );
   }
+
+  /** One bounded page of retained-run files: facts for a retention pass, which decides. */
+  readonly runFiles: RunFilesReader = (read, runs, signal) =>
+    this.run({ id: 0, kind: "run_files_step", read, runs }, signal);
 
   /** The worker's candidate list for files older than the process start (test seam). */
   sweepCandidates(): Promise<SweepCandidates> {

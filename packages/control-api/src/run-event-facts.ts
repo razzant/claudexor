@@ -1,12 +1,17 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
-import type { RunContinuityReceipt } from "@claudexor/schema";
+import { unconfirmedAttachmentReads, type RunContinuityReceipt } from "@claudexor/schema";
 import {
   addExecutionEvent,
   copyExecutionFold,
   emptyExecutionFold,
   type ExecutionFold,
 } from "@claudexor/workspace";
-import { addBudgetEvent, emptyBudgetFold, type BudgetEventFold } from "./budget-valuation.js";
+import {
+  addBudgetEvent,
+  copyBudgetFold,
+  emptyBudgetFold,
+  type BudgetEventFold,
+} from "./budget-valuation.js";
 import {
   addFinalMessagesEvent,
   emptyFinalMessagesFold,
@@ -47,6 +52,8 @@ export interface RunEventFacts {
   /** #307: the final-messages outcome the run's first terminal recorded. */
   finalMessages: FinalMessagesFold;
   earlierAssistantOutputFact?: "saved" | "source_gap" | "publication_failed";
+  /** Largest single Antigravity count of offered files without observed read output. */
+  agyUnconfirmedAttachmentReadCount: number;
 }
 
 const CHUNK_BYTES = 64 * 1024;
@@ -106,6 +113,7 @@ function emptyFacts(integrity: RunEventsIntegrity): RunEventFacts {
     budget: emptyBudgetFold(),
     execution: emptyExecutionFold(),
     finalMessages: emptyFinalMessagesFold(),
+    agyUnconfirmedAttachmentReadCount: 0,
   };
 }
 
@@ -116,9 +124,10 @@ function copyFacts(facts: RunEventFacts): RunEventFacts {
     timeline: { ...timeline, rows: [...timeline.rows], sizes: [...timeline.sizes] },
     plans: { last: plans.last, byAttempt: new Map(plans.byAttempt) },
     continuity: [...facts.continuity],
-    budget: { ...facts.budget },
+    budget: copyBudgetFold(facts.budget),
     execution: copyExecutionFold(facts.execution),
     finalMessages: { ...facts.finalMessages },
+    agyUnconfirmedAttachmentReadCount: facts.agyUnconfirmedAttachmentReadCount,
     ...(facts.earlierAssistantOutputFact
       ? { earlierAssistantOutputFact: facts.earlierAssistantOutputFact }
       : {}),
@@ -134,6 +143,11 @@ function addRunEvent(facts: RunEventFacts, ev: Record<string, unknown>, size: nu
   addExecutionEvent(facts.execution, ev);
   addFinalMessagesEvent(facts.finalMessages, ev);
   const outer = ev["payload"] as Record<string, unknown> | undefined;
+  if (ev["type"] === "harness.event")
+    facts.agyUnconfirmedAttachmentReadCount = Math.max(
+      facts.agyUnconfirmedAttachmentReadCount,
+      unconfirmedAttachmentReads(outer),
+    );
   if (
     ev["type"] === "harness.event" &&
     outer?.["type"] === "status" &&
@@ -247,11 +261,12 @@ function bytesAt(fd: number, at: number, length: number): Buffer {
   return out.subarray(0, length ? readSync(fd, out, 0, length, at) : 0);
 }
 
-/** Source bytes of the kept rows, plus the plan, continuity and execution values. */
+/** Source bytes of the kept rows, plus the plan, continuity, budget and execution values. */
 function retainedSize({
   timeline,
   plans,
   continuity,
+  budget,
   execution,
   finalMessages,
 }: RunEventFacts): number {
@@ -264,7 +279,8 @@ function retainedSize({
   ])
     bytes += value ? JSON.stringify(value).length : 0;
   const { starts, receipts, attempts } = execution;
-  return bytes + JSON.stringify([starts, receipts, attempts]).length;
+  const amounts = [[...budget.latestUsage], [...budget.routes], [...budget.attempts]];
+  return bytes + JSON.stringify([starts, receipts, attempts, amounts]).length;
 }
 
 function remember(key: string, entry: Retained): void {

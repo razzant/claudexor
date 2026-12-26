@@ -4,6 +4,7 @@ import { supportsModelContextSelectors, type HarnessAdapter } from "@claudexor/c
 import type { EventLog } from "@claudexor/event-log";
 import {
   CLAUDE_RESUME_JOURNAL_UNAVAILABLE,
+  type GlobalConfig,
   isModelContextSelector,
   isModelFamilySelector,
   makeOutcomeFacts,
@@ -11,8 +12,14 @@ import {
   type QuotaRefusal,
   type RunFailureCode,
 } from "@claudexor/schema";
+import { accountPoolRows } from "./account-pool.js";
+import type { CandidateRun } from "./candidateEvidence.js";
+import type { ContinuityTerminalFacts } from "./continuity-terminal.js";
 import { harnessFailureNextActions } from "./harnessFailure.js";
+import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import { declaredFailure, writeFailure } from "./runTerminalResults.js";
+import { exactRoundIdentity, hasCandidateChanges } from "./secretDiff.js";
+import { loginRefused } from "./transientClassify.js";
 
 /**
  * Classify typed routing refusal separately from provider availability.
@@ -186,4 +193,36 @@ export function dispatchFallbackStopped(
     code === "delivery_unknown" ||
     familySelectionRefused(...args)
   );
+}
+
+/** Whether the vendor's final refusal of the login also rules out `fallback_model`, which sends
+ * the same prompt again: once the attempt did work of its own (unknown counts as work), and where
+ * only a refused login is left to choose: a pin, an account without a row, every row refused.
+ * Another enabled row is only a candidate: its admission may still refuse it. */
+export function loginEndsFallback(
+  last: Pick<ContinuityTerminalFacts, "worked"> & { telemetry: CandidateRun["telemetry"] },
+  lane: Pick<RoutedAdapter, "adapter" | "refusedLogins">,
+  input: Pick<RunInput, "credentialProfileId">,
+  config: Pick<GlobalConfig, "credential_profiles">,
+): boolean {
+  if (!loginRefused(last.telemetry)) return false;
+  const refused = lane.refusedLogins;
+  if (last.worked !== false || input.credentialProfileId != null || !refused?.size) return true;
+  const rows = accountPoolRows(config.credential_profiles, lane.adapter.id);
+  return rows.every((row) => refused.has(row.profile_id));
+}
+
+/** The same for another repair round, which may still pass to another harness: `denied` collects
+ * those whose login was refused. A tree unlike the previous round's (in round one, the run's base)
+ * is work too, with or without an event; so is one whose capture cannot show everything. */
+export function loginEndsRepair(
+  run: CandidateRun,
+  previous: CandidateRun | undefined,
+  denied: Set<string>,
+): boolean {
+  if (!loginRefused(run.telemetry)) return false;
+  denied.add(run.harnessId);
+  const left = exactRoundIdentity(run);
+  if (run.worked !== false || left === null) return true;
+  return previous ? left !== exactRoundIdentity(previous) : hasCandidateChanges(run);
 }

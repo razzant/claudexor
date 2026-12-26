@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -138,15 +139,29 @@ function hold(copy: ReturnType<typeof npmCopy>) {
   return release;
 }
 
+/** For a wait too long to sleep through: each retry pause moves this clock and
+ * returns at once. The handle stays real, and Windows refuses every move itself. */
+function syntheticPauses(duringPause?: (now: number) => void) {
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  vi.spyOn(Atomics, "wait").mockImplementation((...args: unknown[]) => {
+    now += args[3] as number;
+    duringPause?.(now);
+    return "timed-out";
+  });
+}
+
 describe.skipIf(process.platform !== "win32")("Windows npm conversion under a held file", () => {
   it.each(["codex", "copilot"] as const)(
-    "%s converts when its handle is released during the first retry pause",
+    "%s converts in one Update when its handle is released after more than two seconds",
     async (id) => {
       const copy = npmCopy(id);
       const release = hold(copy);
       const sleep = Atomics.wait;
+      let firstPause: number | undefined;
       vi.spyOn(Atomics, "wait").mockImplementation((...args: unknown[]) => {
-        release();
+        firstPause ??= performance.now();
+        if (performance.now() - firstPause > 2_000) release();
         return Reflect.apply(sleep, Atomics, args) as ReturnType<typeof Atomics.wait>;
       });
       const receipt = await copy.update();
@@ -157,19 +172,21 @@ describe.skipIf(process.platform !== "win32")("Windows npm conversion under a he
       });
       const retry = receipt.limitations.find((line) => line.startsWith("Windows npm conversion:"));
       const counted = retry?.match(
-        /^Windows npm conversion: first rename error (EPERM|EACCES|EBUSY); (\d+) attempts; elapsed \d+ ms\.$/,
+        /^Windows npm conversion: first rename error (EPERM|EACCES|EBUSY); (\d+) attempts; elapsed (\d+) ms\.$/,
       );
       expect(Number(counted?.[2])).toBeGreaterThanOrEqual(2);
+      expect(Number(counted?.[3])).toBeGreaterThan(2_000);
       expect(copy.installers).toHaveLength(1);
       expect(remaining(copy)).toEqual([]);
     },
   );
 
   it.each(["codex", "copilot"] as const)(
-    "%s keeps the npm copy through a persistent hold and converts on the next explicit Update",
+    "%s keeps the npm copy when its handle outlasts the wait and converts on the next explicit Update",
     async (id) => {
       const copy = npmCopy(id);
       const release = hold(copy);
+      syntheticPauses();
       const first = await copy.update();
       release();
       expect(first).toMatchObject({
@@ -178,16 +195,17 @@ describe.skipIf(process.platform !== "win32")("Windows npm conversion under a he
         problem: {
           code: expect.stringMatching(REFUSED),
           requiredActions: ["retry_update"],
-          context: { windowsRenameRefusal: { path: copy.pkg, dest: copy.hidden } },
+          context: {
+            windowsRenameRefusal: {
+              path: copy.pkg,
+              dest: copy.hidden,
+              attempts: 40,
+              elapsedMs: 15_000,
+            },
+          },
         },
         after: { path: copy.entry, version: "1.0.0" },
       });
-      const window = first.problem?.context.windowsRenameRefusal as {
-        attempts: number;
-        elapsedMs: number;
-      };
-      expect(window.attempts).toBeGreaterThanOrEqual(2);
-      expect(window.elapsedMs).toBeGreaterThanOrEqual(2_000);
       // Windows' own first error leads, apart from the installer's status.
       expect(first.problem?.message).toMatch(
         new RegExp(
@@ -201,6 +219,7 @@ describe.skipIf(process.platform !== "win32")("Windows npm conversion under a he
         expect(first.limitations).toContain(
           "The installer exited 2316632107: Installed vendor copy",
         );
+      expect(copy.installers).toHaveLength(1);
       expect(remaining(copy)).toEqual([copy.pkg, copy.launcher]);
       const second = await copy.update();
       expect(second).toMatchObject({
@@ -212,4 +231,31 @@ describe.skipIf(process.platform !== "win32")("Windows npm conversion under a he
       expect(remaining(copy)).toEqual([]);
     },
   );
+
+  it("stops at an npm program replaced late in the wait and leaves the new one alone", async () => {
+    const copy = npmCopy("codex");
+    const release = hold(copy);
+    const next = readFileSync(copy.entry);
+    next[next.length - 1] = 1;
+    syntheticPauses((now) => {
+      if (now < 10_000) return;
+      // As an updater can replace a program in use: Windows lets the open file itself move.
+      renameSync(copy.entry, `${copy.entry}.old`);
+      writeFileSync(copy.entry, next);
+    });
+    const receipt = await copy.update();
+    release();
+    expect(receipt).toMatchObject({
+      ok: false,
+      problem: {
+        code: "conversion_source_changed",
+        message: expect.stringContaining("fixture-codex.exe changed"),
+        requiredActions: [],
+      },
+      after: { path: copy.entry, version: "1.0.0" },
+    });
+    expect(readFileSync(copy.entry)).toEqual(next);
+    expect(copy.installers).toHaveLength(1);
+    expect(remaining(copy)).toEqual([copy.pkg, copy.launcher]);
+  });
 });

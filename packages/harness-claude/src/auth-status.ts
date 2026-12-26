@@ -2,7 +2,12 @@ import { createHmac, randomBytes } from "node:crypto";
 import { observeHarnessProgram } from "@claudexor/core";
 import { CLAUDE_PROGRAM } from "./program.js";
 import type { CaptureResult } from "@claudexor/core";
-import type { AuthSourceReadiness, HarnessEvent } from "@claudexor/schema";
+import type {
+  AuthPreference,
+  AuthSourceKind,
+  AuthSourceReadiness,
+  HarnessEvent,
+} from "@claudexor/schema";
 import {
   ReadInvalidated,
   SharedRead,
@@ -131,6 +136,42 @@ export function staleClaudeAuthStatusEvent(sessionId: string, ageMs?: number): H
       auth_status_stale: true,
       ...(ageMs === undefined ? {} : { auth_status_stale_age_ms: ageMs }),
     },
+  };
+}
+
+const ADMITTED_SOURCE_NAME: Partial<Record<AuthSourceKind, string>> = {
+  native_session: "claude.ai login",
+  oauth_token_env: "setup token",
+  api_key_env: "API key",
+};
+
+/**
+ * Why a launch without an account row has no credential to run on; nothing was started. An engine
+ * launch is held to the source its run was admitted on, whose store keeps that run's session, so
+ * another source that is ready now is refused rather than used instead.
+ */
+export function claudeAuthRefusal(
+  preference: AuthPreference,
+  admitted: AuthSourceKind | undefined,
+  probeError: string | null,
+): Pick<HarnessEvent, "error" | "payload"> {
+  if (admitted !== undefined) {
+    const cause = probeError === null ? "" : ` (${redactClaudeDoctorDetail(probeError)})`;
+    return {
+      error:
+        `Claude was not started: this run was set to use the ${ADMITTED_SOURCE_NAME[admitted] ?? admitted}, ` +
+        `which is not ready now${cause}. Other credentials keep their sessions in other stores, ` +
+        "so none was used instead. Run it again to use one that is ready.",
+      payload: { code: "admitted_auth_source_unavailable", admitted_source: admitted },
+    };
+  }
+  return {
+    error:
+      preference === "subscription"
+        ? "Claude subscription auth was explicitly requested but a verified claude.ai native session is not ready"
+        : preference === "api_key"
+          ? "Claude API-key auth was explicitly requested but no Anthropic API key route is ready"
+          : "no usable Claude auth: native/setup-token subscription routes and API-key fallback are unavailable",
   };
 }
 

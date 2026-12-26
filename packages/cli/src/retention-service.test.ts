@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ProjectThreadPort, ProjectStorePort } from "@claudexor/daemon";
-import { sqlActivityRecords, sqlStartupRoots } from "./sql-daemon-queries.js";
+import { sqlActivityRecords, sqlRecordedRoots } from "./sql-daemon-queries.js";
 import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
@@ -543,7 +543,7 @@ it("requests fast continuation at a deletion cap and waits after a namespace hol
   expect(cappedRunner.hasMore!(secondPass)).toBe(false);
 });
 
-it("scopes sqlStartupRoots to product commands via command_list without scanning model rows", async () => {
+it("scopes sqlRecordedRoots to product commands via command_list without scanning model rows", async () => {
   const sqlRoot = realpathSync(mkdtempSync(join(tmpdir(), "startup-roots-sql-")));
   roots.push(sqlRoot);
   const sql = await sqlFixture(sqlRoot);
@@ -562,7 +562,7 @@ it("scopes sqlStartupRoots to product commands via command_list without scanning
       };
     },
   });
-  const startup = sqlStartupRoots(proxy);
+  const startup = sqlRecordedRoots(proxy);
   expect(startup.projects()).toEqual([]);
   expect(startup.execution()).toEqual([]);
   expect(prepared).toHaveLength(2);

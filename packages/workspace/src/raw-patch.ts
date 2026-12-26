@@ -324,13 +324,15 @@ export async function rawCandidateTree(worktreePath: string): Promise<string> {
   return revParse(worktreePath, `${await rawAwareSnapshot(worktreePath)}^{tree}`);
 }
 
-/** The per-turn snapshot of a tree that may hold accepted paths the ignore rules hide. */
+/** The per-turn snapshot of a tree that may hold accepted paths the ignore rules hide.
+ * `without`: as for {@link snapshotTree}. */
 export async function rawAwareSnapshot(
   worktreePath: string,
   signal?: AbortSignal,
+  without: readonly string[] = [],
 ): Promise<string> {
   const keep = await rawAcceptedPaths(worktreePath, "HEAD", signal);
-  return snapshotTree(worktreePath, [], keep, signal);
+  return snapshotTree(worktreePath, [], keep, signal, without);
 }
 
 /**

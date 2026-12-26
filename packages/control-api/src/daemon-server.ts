@@ -18,6 +18,7 @@ import { trackRequest } from "./request-timing.js";
 import { runDetailReadOptions, serveRunDetail } from "./run-detail-route.js";
 import { handleDeferredMessageRoute } from "./deferred-message-routes.js";
 import {
+  accountOrderView,
   credentialProfilesReadView,
   handleAccountResourceRoute,
   type AccountCreditRouteServices,
@@ -168,6 +169,7 @@ import {
   ControlThreadTurnRequest,
   ControlThreadUpdateRequest,
   ControlThreadDetail,
+  continuityForReader,
   CONTROL_FAILURE_CODES_HEADER,
   CONTROL_FAILURE_CODES_VERSION,
   CONTROL_THREAD_ATTACHMENTS_HEADER,
@@ -189,6 +191,7 @@ import {
 } from "@claudexor/util";
 import {
   readFailure,
+  readsContinuityDegraded,
   readsFailureCodes,
   readsRouteReceipt,
   runFactsForReader,
@@ -1053,7 +1056,12 @@ export class DaemonControlApiServer {
           ControlThreadDetail.parse({
             thread: projectThread(detail.thread, headNeedsHuman),
             sessions: detail.sessions.map(projectSession),
-            turns: detail.turns.map((t) => projectTurn(t, cards, includeAttachments)),
+            turns: detail.turns.map((t) =>
+              continuityForReader(
+                projectTurn(t, cards, includeAttachments),
+                readsContinuityDegraded(req),
+              ),
+            ),
           }),
         );
       } catch (err) {
@@ -1616,10 +1624,15 @@ export class DaemonControlApiServer {
       )
     )
       return;
-    // Unified account model: the pool-authority read (also the feature marker
-    // clients detect through the operation catalog).
+    // Unified account model: the pool-authority read, also a feature marker in the operation catalog.
     if (method === "GET" && path === "/account-pools")
-      return this.service(res, "accountPools", undefined, ControlAccountPoolsResponse);
+      return this.service(
+        res,
+        "accountPools",
+        undefined,
+        ControlAccountPoolsResponse,
+        accountOrderView(req, res),
+      );
     if (method === "GET" && path === "/credential-profiles") {
       try {
         const { input, schema, transform } = credentialProfilesReadView(req, res, url);

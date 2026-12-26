@@ -33,7 +33,7 @@ work of its own. Cursor's internal dashboard supplies dated monetary resources,
 not an execution-quota verdict.
 Everything runs on your machine, files are the source of truth, and there is no telemetry.
 
-Current status: **v6.8.0**. This is the source version. See the
+Current status: **v6.11.0**. This is the source version. See the
 [changelog](CHANGELOG.md) for its changes and
 [GitHub Releases](https://github.com/razzant/claudexor/releases) for
 published builds. "Stability at 2.0" below distinguishes stable contracts from
@@ -176,9 +176,11 @@ An old-looking version alone is not a compatibility refusal.
 
 Receipts record actual commands, script URL/size/hash, before/after identity and
 vendor diagnostics. A successful install requires the program to answer its own
-version probe. Windows has vendor routes for Claude, Codex, Antigravity, Grok and
-Copilot. Cursor CLI installed with Cursor's own Windows installer runs from its
-newest installed build, and its installation and updates stay with Cursor (#667).
+version probe. Windows has vendor routes for Claude, Codex, Cursor, Antigravity,
+Grok and Copilot. Cursor's Windows installer also edits your user PATH, replaces
+the `agent` command and removes older builds, so Claudexor states this and asks
+first; without a terminal, add `--accept-installer-effects` to `--yes`. A host's
+Connect action through the Control API cannot start it (#667).
 OpenCode's unattended Windows installation and second line (#668) remain
 unsupported. OpenCode stays on 1.x: on macOS and Linux its installation, npm
 copy replacement and updates of `~/.opencode/bin/opencode` run the vendor's 1.x
@@ -500,10 +502,10 @@ onto `agent --create`; old WIRE mode ids hard-error at every API/DTO boundary.
 
 Chat is the normal loop: `claudexor` with no arguments opens a REPL over a
 thread. Read-only ask/plan turns RESUME the routed harness's own native CLI
-session (codex `exec resume`, claude `--resume`) — plan first, then keep
-asking, in ONE conversation. Each such turn runs in a DURABLE per-lane scoped
-home (a lane is a thread + harness + credential profile), so the native
-session it records survives the run and the next lane turn actually reaches
+session where it can continue (codex `exec resume`, claude `--resume`) — plan
+first, then keep asking, in ONE conversation. Each such turn runs in a DURABLE
+per-lane scoped home (a lane is a thread + harness + credential profile), so the
+native session it records survives the run and the next lane turn actually reaches
 it; a one-shot ask/plan with no thread keeps a disposable throwaway home.
 Write (agent) turns run
 IN-PLACE: a single-candidate turn mutates the thread's live execution tree
@@ -514,30 +516,36 @@ session, so the next turn sees the work. A race (`--n N` > 1) runs its candidate
 isolated throwaway envelopes and AUTO-ADOPTS the winner's patch into the live
 tree.
 
-When a turn runs on a lane that has NOT seen the whole conversation — a lane
-switch (a different harness or account) or a gap (A→B→A) — the engine hydrates
-it with a bounded **continuation packet**: the delta turns since that lane's
-checkpoint, verbatim (past a byte budget the oldest turns are condensed — into a
+When a turn's session has NOT seen the whole conversation — a lane switch (a
+different harness or account), a gap (A→B→A), or a new session because the saved
+one cannot follow the thread to another folder (Antigravity) or is not where this
+turn would look for it (Cursor) — the engine hydrates
+it with a bounded **continuation packet**: the turns it has not seen, verbatim
+(past a byte budget the oldest turns are condensed — into a
 cached LLM summary when one is available, else mechanical one-liners), plus the
-active plan pointer and a workspace anchor. The packet is written as a file
-(`context/THREAD.md` in the run's artifact tree) and the prompt points at its
+active plan pointer and a workspace anchor. The packet is written as a file of that
+attempt (`context/THREAD.md` in the run's artifact tree for the first one,
+`THREAD-<attempt>.md` for any other) and the prompt points at its
 absolute path; a lane that opens no files (raw API) gets the packet text in its
 prompt instead, held within a fixed bound however long the thread (the file keeps
 what that copy omits), never an earlier turn's attachments. Every hydrated
-turn DISCLOSES it (INV-137): a typed `session.continuity` event carries the
-stats, the turn record stamps a `continuity` field (`native_resume` | `packet`
-| `fresh`), and the CLI prints one line (e.g. `continued with thread context ·
-3 turns`). Returning to a previously used lane resumes its native session and
-injects ONLY the missed delta — never the whole conversation again.
+turn DISCLOSES it (INV-137): a typed `session.continuity` event of each attempt
+carries the stats, the turn record stamps a `continuity` field (`native_resume` |
+`packet` | `fresh`; of lanes run side by side, the one given the most), and the CLI
+prints one line (e.g. `continued with thread context · 3 turns`). A packet that cannot
+be built or written does not stop the turn: the field also says `degraded`, whatever
+other lanes were given, and the CLI and the app show `earlier messages could not be
+passed to the model`. Returning to a
+lane whose session can still continue resumes it and injects ONLY the missed
+delta — never the whole conversation again.
 
 The condensed prefix's summary is produced lazily at packet-build time: when a
-collapse is forced and no fresh cached summary covers it, the engine runs ONE
-bounded read-only pass (ask-mode, the lane's own harness + credential route, a
-single turn, a hard timeout — no job queue) and caches the result keyed by
-(thread, collapse-boundary turn) under the thread's lane dir. Later packets
-reuse the cache until a new head turn advances the boundary; a timeout or an
-unavailable harness falls back to the mechanical one-liners, so the packet
-always carries the delta.
+collapse is forced and no cached summary was made from exactly those turns, the
+engine runs ONE bounded read-only pass (ask-mode, the lane's own harness +
+credential route, a single turn, a hard timeout — no job queue) and caches the
+result under the thread's lane dir. Later packets reuse it while the same turns
+collapse; a timeout or an unavailable harness falls back to the mechanical
+one-liners, so the packet always carries the delta.
 
 Inside the REPL, `/harness <id>` and `/profile <id|default>` set the thread's
 sticky lane preference (its primary harness / credential profile) through the
@@ -609,7 +617,7 @@ same **Remove** (removal deletes the binding and any Claudexor-owned state or
 managed secret, provably: a partial cleanup is a typed retryable error, never a
 silent half-delete; a vendor credential for the OS user may be left unchanged).
 An UNPINNED run routes through the quota-aware **pool** of enabled,
-signed-in accounts. In ordinary pool order the freshest-headroom account wins,
+signed-in accounts. In the default order the freshest-headroom account wins,
 unknown-quota accounts rank after known headroom but before exhausted ones, and
 ties break deterministically. An unpinned chat thread is **sticky**: it stays on the
 account it started with while that account is ready, and switches to a pool
@@ -638,7 +646,9 @@ projected daemon-side under that binding's effective credential route; agy
 currently exposes no machine-readable account identity.
 A native session has one holder account at a time: when an Agent or Ask run
 that already did work moves to another account, its session moves too (or the
-work continues from an evidence packet) rather than restarting. Subscription quota is tracked
+work continues from an evidence packet) rather than restarting. Before any work,
+the next account starts a new session, which in a thread is first told the whole
+conversation. Subscription quota is tracked
 per account through each harness's declared vendor source: vendor usage
 endpoints where available and Antigravity's own `/quota` command (proactive
 window/per-model percentages in the app's quota footer, one chip per account).
@@ -646,7 +656,8 @@ Source-specific credential access stays inside the adapter/vendor route;
 Windows agy uses the current OS user's Credential Manager identity while the
 binding HOME scopes vendor state. Each harness may declare a typed
 `profile_policy` (`limit_action: auto|fail|ask|rotate`; the default `auto`
-rotates subscription accounts and fails metered ones): reactive rotation moves
+rotates subscription accounts and fails metered ones; plus the opt-in account
+order below): reactive rotation moves
 pool-selected accounts on typed vendor limits and on a session that died before
 any work. After progress, Agent and Ask can also move saved work past a
 verification or organization subscription refusal from the current attempt's
@@ -660,6 +671,35 @@ migration or lower its serving floor, and an engine below that floor is refused
 at startup; returning to one needs a complete pre-upgrade backup
 ([Upgrade backup and restore](docs/ARCHITECTURE.md#upgrade-backup-and-restore)).
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §5 for the complete contract.
+
+### Use the weekly quota that resets soonest first
+
+When Claude Code, Codex or Antigravity (`claude`, `codex`, `agy`) has several
+accounts, Claudexor can pick the one whose weekly quota resets soonest, so you do
+not have to disable the others to use it up in time. This is off by default:
+
+```bash
+claudexor settings set harness.codex.profile_order weekly_reset_first
+claudexor settings set harness.codex.profile_order default   # back to the default order
+```
+
+In the macOS app it is **Account order** in the harness's row under Settings →
+Harnesses. The setting covers new automatic choices and the switch to another
+account at a limit; it does not turn switching on or off. A pinned account stays
+pinned, a thread keeps its account while that account is ready, and an account
+that is spent, signed out or at its saved reserve is not picked because of its
+date. An account whose five-hour window is nearly used up can still come first,
+because the date is compared before the quota left; a long task may then hit
+that limit, and with `limit_action: fail` it stops there.
+Accounts whose week has not started, or whose reset is unknown, come after
+the dated ones. With the routing goal `auto`, the account picked in each harness
+can also change which harness runs. `claudexor profiles` names the order beside
+the next account for an ordinary run; a single model request can still use
+another one.
+
+Set the order back to `default` before you install an engine version without this
+setting: it refuses a config that contains the key. Details:
+[account order](docs/ARCHITECTURE.md#account-order-weekly-reset-first).
 
 ### Continue with purchased credits
 
@@ -827,7 +867,8 @@ context/context_pack.yaml?
 context/processing_intent.yaml?   (routed lanes' frozen speed intent)
 attempts/a01/attempt.yaml
 attempts/a01/answer.md?
-attempts/a01/retained-envelope.json?  (capture-refused inspection source)
+attempts/a01/produced/<path>?    (files saved through the Browser, changed or linked images)
+attempts/a01/retained-envelope.json?  (source kept for inspection: refused capture or unsaved file)
 attempts/a01/patch.diff?
 reviews/a01.yaml
 arbitration/decision.yaml

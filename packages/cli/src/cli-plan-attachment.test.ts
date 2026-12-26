@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   enqueueAndAwait: vi.fn(),
   fetchRunDetail: vi.fn(),
   controlApiFetch: vi.fn(),
+  exit: vi.fn(),
 }));
 
 vi.mock("./daemon-run.js", async (importOriginal) => {
@@ -25,6 +26,12 @@ vi.mock("./live.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./live.js")>();
   return { ...actual, controlApiFetch: mocks.controlApiFetch };
 });
+
+// A test worker's event loop never empties, so the exit code is read here.
+vi.mock("./cli-io.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cli-io.js")>()),
+  exitAfterOutputFlush: mocks.exit,
+}));
 
 describe("plan CLI attachment transport", () => {
   const roots: string[] = [];
@@ -81,7 +88,6 @@ describe("plan CLI attachment transport", () => {
     );
 
     const priorArgv = process.argv;
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
     const flushedWrite = (...args: unknown[]) => {
       const callback = args.find((arg) => typeof arg === "function") as (() => void) | undefined;
       callback?.();
@@ -108,7 +114,7 @@ describe("plan CLI attachment transport", () => {
     ];
     try {
       await import("./cli.js");
-      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), { timeout: 2_500 });
+      await vi.waitFor(() => expect(mocks.exit).toHaveBeenCalledWith(0), { timeout: 2_500 });
     } finally {
       process.argv = priorArgv;
       stdout.mockRestore();

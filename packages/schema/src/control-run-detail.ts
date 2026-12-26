@@ -243,6 +243,14 @@ export const ControlRunDetail = z
       .describe(
         "Present on GET /v2/runs/:id with includeFinalMessages=true. Address of the run's ordered typed finals or a recorded gap. Null when no outcome is known.",
       ),
+    agyUnconfirmedAttachmentReadCount: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "Present on GET /v2/runs/:id with X-Claudexor-Thread-Attachments: 1. Largest single Antigravity status count for offered files without observed read output. Omitted without evidence.",
+      ),
     timeline: z
       .array(ControlTimelineEvent)
       .default([])

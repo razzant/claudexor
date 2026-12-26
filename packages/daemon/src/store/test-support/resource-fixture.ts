@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { BlobFiles } from "../blob-files.js";
 import { Obligations } from "../obligations.js";
 import { SqlResourceStore } from "../resources.js";
@@ -15,6 +16,7 @@ export async function tickStore(store: EngineStore) {
   const done = store.flushed();
   store.flusherControl.tick();
   await done;
+  await nextTurn(); // the proof clears its obligations one turn after its waiters
 }
 export async function resourceFixture(
   root: string,

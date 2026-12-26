@@ -260,7 +260,31 @@ the status scale (blocker→failed, major→blocked, minor→running, nit→neut
      each tab's label + selected trait explicitly — a `.plain` button's visible
      text is not a reliable AX name on macOS 26.
 - A small set of custom marks: the Claudexor app icon (Icon Composer, layered,
-  Light/Dark/Clear/Tinted) and the vendor harness marks.
+  Light/Dark/Clear/Tinted) and the vendor harness marks. The app icon is a pixel
+  eclipse, the same picture as on the site: a lit crescent on the left that dissolves
+  into a checkered halo, a ring at least two cells thick, one warm cell block at about
+  eleven o'clock. Its only source is `apps/macos/packaging/AppIcon.icon`, on a grid of
+  32 x 32 cells; every layer is one solid outline and lies one cell under the layer
+  above it, because separate cells show hairline seams at the sizes the system draws.
+  The flat copies are renders of it, never drawn by hand; after a change
+  to the source, render them again from the repository root:
+
+  ```bash
+  ictool="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+  render() { "$ictool" apps/macos/packaging/AppIcon.icon --export-image --platform macOS \
+    --rendition Default --width "$1" --height "$1" --scale 1 --output-file "$2"; }
+  render 824 /tmp/claudexor-icon.png
+  magick /tmp/claudexor-icon.png -background none -gravity center -extent 1024x1024 -strip \
+    apps/macos/ClaudexorApp/Sources/ClaudexorApp/Resources/AppIcon.png
+  cp apps/macos/ClaudexorApp/Sources/ClaudexorApp/Resources/AppIcon.png site/assets/claudexor-app.png
+  render 64 site/assets/favicon.png
+  # The phone cuts its own corners, so this one is a full square without the system's rim.
+  layers=apps/macos/packaging/AppIcon.icon/Assets
+  magick -background none "$layers/moon.svg" "$layers/light.svg" "$layers/accent.svg" \
+    -layers merge -resize 180x180 /tmp/claudexor-touch.png
+  magick -size 180x180 gradient:'#1a2537-#0b1019' /tmp/claudexor-touch.png \
+    -composite -depth 8 -strip site/assets/apple-touch-icon.png
+  ```
 - **Vendor iconography has ONE owner: `HarnessIcon`.** Every surface that shows a
   harness's identity (the harness picker, accounts, composer chips, run/turn
   identity, readiness) renders through `HarnessIcon` — never a scattered
@@ -296,8 +320,8 @@ disciplines call sites kept getting wrong, so they cannot get them wrong again:
   **single-line** (`AlignedRowText.singleLine` collapses all whitespace/newline
   runs) with `.truncationMode(.tail)`, and the full text is always reachable via
   `.help`. The one exception is a call site that bounds a wrap for a fact a single
-  truncated line would hide (`lineLimit`, today only the Accounts refusal details);
-  it wraps inside its own Grid cell. A detail can therefore never wrap into
+  truncated line would hide (`lineLimit`, today only the Accounts refusal details and
+  account-order line); it wraps inside its own Grid cell. A detail can therefore never wrap into
   fragments that interleave the trailing controls. The identity cell absorbs the row's slack
   (`.frame(maxWidth: .infinity, alignment: .leading)` +
   `.gridColumnAlignment(.leading)`).
@@ -719,7 +743,16 @@ frequency and volume are. The contracts:
     a partial cleanup is a typed retryable error, never a half-deleted row; a
     vendor credential for the OS user may be left unchanged); delete also
     clears matching thread pins,
-    native-session caches, and quota rows. The popover adds accounts inline
+    native-session caches, and quota rows. When the pick was made by an **Account
+    order** (Settings → Harnesses) other than `Default`, the next-up row also names
+    it under its quota line, `Account order: Soonest weekly reset first`, in the
+    picker's words and with no control; a narrow host wraps it to a second line.
+    The order comes with the pick in one Accounts answer, never from Settings, so
+    one refresh updates both, whoever changed it. A Settings read that shows
+    another order than the pick's only withdraws it: badge and line stay away
+    until Refresh. The line appears only with the badge: `Default` and an engine
+    that does not report the order show the row as before. The popover adds
+    accounts inline
     (harness + optional name → `POST /v2/credential-profiles`, then that
     account's native login in ONE action — "Add & log in" and every account-row
     login open the AuthSheet already starting the login, no second click) and
@@ -1240,7 +1273,7 @@ views in the shared design-system files; screens compose them.
   values may PATCH a sticky thread preference. Switching to Ask/Plan or losing
   the last capable lane disarms Browser before Send. The hover help explains that the
   agent drives a real HEADED browser window (navigate / screenshot / read) and
-  that navigation snapshots are recorded in the run's artifacts. The run
+  that the screenshots, PDFs and downloads it saves stay with the run. The run
   inspector projects engine receipts for mixed pools: each lane says whether
   Browser was effective and why not; the app never infers that from the toggle.
 - **One minimal toolbar, no second header.** The thread title/subtitle live in the
@@ -1692,7 +1725,12 @@ views in the shared design-system files; screens compose them.
   with Retry, never editable `.defaults`; app-local Connections and Appearance
   remain usable. A failure stays field-local with Retry and no hot retry loop. An empty
   per-harness override explicitly clears it. Quick-launch and Retry honor saved
-  engine defaults instead of hardcoded portfolio/cap values.
+  engine defaults instead of hardcoded portfolio/cap values. The harness row's
+  **Account order** picker offers exactly the
+  [orders the engine lists for that harness](ARCHITECTURE.md#account-order-weekly-reset-first)
+  (`Default`, `Soonest weekly reset first`). It is absent when the engine lists none.
+  Accounts offers no second control: it only names a non-default order on its
+  next-up row (§4).
 
   The interaction-wait setting is one explicit choice: **15 minutes by default**
   (or another positive finite number of minutes), or **No automatic expiry**.

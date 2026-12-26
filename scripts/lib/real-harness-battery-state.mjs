@@ -362,7 +362,7 @@ export function evaluateDeepScanArtifacts({
     }
     const terminal = completion?.status;
     const status = terminal === "success" || terminal === "blocked" ? terminal : "failed";
-    scouts.push({ attempt_id, harness_id, status });
+    scouts.push({ attempt_id, harness_id, status, deliverable_present: row.deliverable_present });
   }
   if (bundle?.width !== scouts.length) return invalid("scout_width_mismatch");
   const succeeded = scouts.filter((row) => row.status === "success");
@@ -387,6 +387,9 @@ export function evaluateDeepScanArtifacts({
   if (!succeeded.every(({ attempt_id }) => (readFinding(attempt_id)?.length ?? 0) > 0)) {
     return invalid("missing_scout_finding");
   }
+  // A clean empty completion has a findings wrapper but contributes no report.
+  const reporting = succeeded.filter((row) => row.deliverable_present === true);
+  if (reporting.length === 0) return invalid("no_scout_deliverables");
   const lines = typeof omissions === "string" ? omissions.trim().split(/\r?\n/) : [];
   if (
     !lines[0] ||
@@ -399,7 +402,7 @@ export function evaluateDeepScanArtifacts({
   return {
     valid: true,
     reason: null,
-    successfulScouts: succeeded.map((row) => row.attempt_id),
+    successfulScouts: reporting.map((row) => row.attempt_id),
     omittedScouts: omitted.map((row) => row.attempt_id),
     preDispatchRefusals,
   };

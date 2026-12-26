@@ -23,12 +23,16 @@ import type { ParsedStream } from "./model-frames.js";
 function baseSelector(model: string): string {
   return model.replace(/\[[^\]]*\]$/, "");
 }
+/** That selector alone; empty when the name carries none. */
+export function contextSelector(model: string): string {
+  return model.slice(baseSelector(model).length);
+}
 /** The id without a dated snapshot suffix (`<id>-YYYYMMDD`). */
 function undated(model: string): string {
   return model.replace(/-\d{8}$/, "");
 }
 /** Comparison only: the provider's string is what a result reports. */
-function sameModel(observed: string, expected: string): boolean {
+export function sameModel(observed: string, expected: string): boolean {
   const a = baseSelector(observed);
   const b = baseSelector(expected);
   return a === b || undated(a) === b || a === undated(b);
@@ -49,6 +53,16 @@ export function resolvedSelector(
   requested: string,
 ): string | undefined {
   return resolutions?.get(requested) ?? resolutions?.get(baseSelector(requested));
+}
+
+/** The exact model a selector stands for, its context selector kept: the one the
+ * request itself names, else the one its resolution names. */
+export function exactSelection(
+  resolutions: ReadonlyMap<string, string> | undefined,
+  requested: string,
+): string {
+  const exact = resolvedSelector(resolutions, requested) ?? requested;
+  return baseSelector(exact) + (contextSelector(requested) || contextSelector(exact));
 }
 
 /** Every distinct model the launch's provider responses named, in order of

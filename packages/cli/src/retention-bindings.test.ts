@@ -85,6 +85,9 @@ it.each(["archived-null", "active-null", "dangling", "both", "healthy-and-dangli
     const anchor = join(runtime, "anchors/objects", `${sha256("old anchor").slice(7)}.patch`);
     writePatchObject(runtime, anchor, "old anchor");
     utimesSync(anchor, new Date("2020-01-01"), new Date("2020-01-01"));
+    // A run that stays: the anchor census has one to read.
+    if (kind === "archived-null") new ArtifactStore(join(root, "other")).createRun("young");
+    const reads = vi.spyOn(sql.graph.maintenance, "runFiles");
     const nativeFile = join(root, "native-rollout");
     writeFileSync(nativeFile, "cold session");
     const prune = vi.fn(async () => {
@@ -144,6 +147,10 @@ it.each(["archived-null", "active-null", "dangling", "both", "healthy-and-dangli
       expect(existsSync(nativeFile)).toBe(false);
       expect(existsSync(anchor)).toBe(false);
       expect(last.outcome).toBe("completed");
+      // The composed daemon pass reads all three questions on its maintenance worker.
+      expect(new Set(reads.mock.calls.map(([read]) => read))).toEqual(
+        new Set(["keep", "anchors", "native"]),
+      );
     } else {
       const reason =
         kind === "dangling" || kind === "healthy-and-dangling"

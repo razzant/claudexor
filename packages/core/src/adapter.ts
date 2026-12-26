@@ -1,5 +1,6 @@
 import type { NativeHomeLifetime } from "./native-home-lifetime.js";
-import type { CredentialProfileProbeOptions } from "./credential-selection.js";
+import type { ResumeStoreCapability } from "./resume-store.js";
+import type { AdmittedLaunch, CredentialProfileProbeOptions } from "./credential-selection.js";
 import type {
   MovedSubscription,
   MoveLimit,
@@ -249,7 +250,7 @@ export interface HarnessAdapter {
 
   /** Run a task, streaming normalized events. */
   run(spec: HarnessRunSpec): AsyncIterable<HarnessEvent>;
-  /** Opt-in invocation-only context for an adapter that owns a reversible move. */
+  /** Opt-in invocation-only context: the admitted source, and custody of a reversible move. */
   runWithContext?(spec: HarnessRunSpec, context: HarnessRunContext): AsyncIterable<HarnessEvent>;
 
   /** Optional dedicated review path (defaults to run with intent=review). */
@@ -343,14 +344,15 @@ export interface HarnessAdapter {
     abortSignal?: AbortSignal,
   ): Promise<CredentialAccountProbeReceipt>;
 
-  /**
-   * Optional continuity capability: locate the native session's holder file,
-   * move it into another account's store, type the vendor's rejection of
-   * carried state. Absent = no `native_moved` carrier for this harness;
-   * same-account resume keeps using `resume_session_id`, guarded by the
-   * engine-side session-id comparison.
-   */
+  /** Locate the native session's holder file, move it into another account's store, type the
+   * vendor's rejection of carried state. Absent = no `native_moved` carrier. */
   continuity?: HarnessContinuityCapability;
+  /** The CLI silently starts an empty session when the resumed one is missing: the engine
+   * resumes it only when this store still holds what the session's last try recorded. */
+  resumeStore?: ResumeStoreCapability;
+  /** A resumed session keeps running commands in the folder it was created in, whatever
+   * `spec.cwd` names: the engine resumes it natively only in that folder. */
+  resumeKeepsCreationCwd?: true;
   /** Adapter owns its native store format and safe retirement boundary. */
   nativeHomeLifetime?: NativeHomeLifetime;
   /** Where one exact session's material lives, for a thread's exact export. Absent
@@ -427,13 +429,10 @@ export const CONTINUITY_PROFILE_LOCATOR_ENV = "CLAUDEXOR_PROFILE_LOCATOR";
 export const CONTINUITY_PROFILE_KIND_ENV = "CLAUDEXOR_CONTINUITY_PROFILE_KIND";
 export const CONTINUITY_HELD_FILE_ENV = "CLAUDEXOR_CONTINUITY_HELD_FILE";
 
-/**
- * The typed `payload.code` of the error event an adapter yields when the
- * session it recovered at its earliest handshake is NOT the one
- * `resume_session_id` asked for (codex: the `thread/resume` reply before
- * `turn/start`). The engine reads only this code (never prose) and records
- * `identityCheck: mismatch_before_effects`.
- */
+/** The typed `payload.code` of the error event an adapter yields when the vendor's session is
+ * NOT the one `resume_session_id` asked for, at the handshake or in a later frame. From typed
+ * fields only, the engine records `mismatch_before_effects`, or `mismatch_after_possible_effects`
+ * after agent work or with a `delivery_unknown` refusal on this event. */
 export const CONTINUITY_IDENTITY_MISMATCH_CODE = "resume_identity_mismatch";
 
 /** A native session the adapter located: the concrete history file (the holder) plus sidecars. */
@@ -449,7 +448,7 @@ export interface LocatedNativeSession {
 export type ContinuityLocateResult = LocatedNativeSession | { found: false };
 
 /** Invocation-only facts supplied by the engine, never deserialized from a run spec. */
-export interface HarnessRunContext {
+export interface HarnessRunContext extends AdmittedLaunch {
   /** Check this invocation and both current registry rows for vendor move consent. */
   mayConsentToAccountSwitch?: (spec: HarnessRunSpec) => boolean;
   /** Repeated consent on an accepted holder also needs each earlier writer's exit. */
@@ -517,7 +516,7 @@ export interface HarnessContinuityCapability {
    * Returns a diagnostic when native resume must give way to the thread packet. */
   resumeBlocked?(
     nativeSessionId: string,
-    scope?: { cwd: string; env: EnvMap },
+    scope?: { cwd: string; env: EnvMap; requireTranscript?: boolean },
   ): Promise<string | null>;
   acceptedSubscription?(nativeSessionId: string): MovedSubscription | null;
   settledMove?(ref: {

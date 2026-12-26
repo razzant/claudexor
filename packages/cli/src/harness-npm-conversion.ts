@@ -42,7 +42,9 @@ function inside(root: string, path: string): boolean {
 
 /** Windows can refuse to rename a folder while a file inside it is open. */
 const WINDOWS_HIDE_REFUSALS = new Set(["EPERM", "EACCES", "EBUSY"]);
-const WINDOWS_HIDE_WAIT_MS = 2_000;
+/** Another program can keep that file open for more than two seconds (#672).
+ * Giving up sooner asks for a second Update, which runs the installer again. */
+const WINDOWS_HIDE_WAIT_MS = 15_000;
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 const refusedRenameCode = (error: unknown) => {
   const { syscall, code } = (error ?? {}) as NodeJS.ErrnoException;

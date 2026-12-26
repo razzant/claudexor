@@ -7,7 +7,11 @@ import { interpretedCommand } from "@claudexor/core";
  */
 import { spawnSync } from "node:child_process";
 import { registerConfigDirProfile } from "./profile-registration.js";
-import { readRoutingEvidence, routingEvidenceLines } from "./account-routing-read.js";
+import {
+  poolOrderLabel,
+  readRoutingEvidence,
+  routingEvidenceLines,
+} from "./account-routing-read.js";
 import {
   ControlAccountsMigrationRollbackResponse,
   ControlCredentialProfileDeleteResponse,
@@ -124,7 +128,7 @@ export async function accountsCommandWithDeps(
         : next.kind === "api_key_route"
           ? "API key route"
           : `none (${next.reason})`;
-    print(`  pool order (default model) ${pool.harness_id}: ${label}`);
+    print(`  ${poolOrderLabel(pool)} ${pool.harness_id}: ${label}`);
   }
   if (evidence.routingEvidenceProblem) print(`  ${evidence.routingEvidenceProblem}`);
   return 0;
@@ -503,12 +507,13 @@ export async function profilesCommandWithDeps(
     }
     // Informational: the first candidate in ordinary pool order for the configured
     // DEFAULT model (never a user setting, a run's promise or another model's forecast).
-    const nextUp = result.accountPools.find((pool) => pool.harness_id === harnessId)?.next_up;
-    if (nextUp?.kind === "profile") print(`  pool order (default model): ${nextUp.profileId}`);
-    else if (nextUp?.kind === "api_key_route")
-      print(`  pool order (default model): API key (paid route)`);
-    else if (nextUp?.kind === "none")
-      print(`  pool order (default model): nothing routable (${nextUp.reason})`);
+    const pool = result.accountPools.find((row) => row.harness_id === harnessId);
+    if (!pool) continue;
+    const label = `  ${poolOrderLabel(pool)}`;
+    const nextUp = pool.next_up;
+    if (nextUp.kind === "profile") print(`${label}: ${nextUp.profileId}`);
+    else if (nextUp.kind === "api_key_route") print(`${label}: API key (paid route)`);
+    else print(`${label}: nothing routable (${nextUp.reason})`);
   }
   if (evidence.routingEvidenceProblem) print(evidence.routingEvidenceProblem);
   return 0;

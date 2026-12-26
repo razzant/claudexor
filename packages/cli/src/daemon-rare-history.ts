@@ -33,17 +33,13 @@ const rounded = (value: number) => Math.round(value * 1_000) / 1_000;
 
 /**
  * Measured facts of one delayed loop window. `worstSyncInWindow` lists the
- * process's lifetime-worst synchronous sections (top 32) that ended inside the
- * window. The timestamps alone do not establish a cause. The window updates
- * only if the event loop returns to its timer. Unobserved measurements stay null.
+ * three longest labeled synchronous sections of that window and `work` the time
+ * of its eight largest classes of work; the two overlap and neither is complete.
+ * The window updates only if the event loop returns to its timer.
+ * Unobserved measurements stay null.
  */
 export function loopStallMessage(facts: DaemonLoopFacts, expectedMs: number): string {
-  const end = Date.parse(facts.windowEndedAt);
-  const start = end - facts.windowMs;
-  const worstSyncInWindow = processTiming.worstSync().filter((sample) => {
-    const at = Date.parse(sample.at);
-    return at >= start && at <= end;
-  });
+  const { longest, work } = processTiming.windowSections();
   const { rss, heapUsed } = process.memoryUsage();
   return `loop window delayed ${JSON.stringify({
     expectedMs,
@@ -54,7 +50,8 @@ export function loopStallMessage(facts: DaemonLoopFacts, expectedMs: number): st
     utilization: facts.utilization,
     gc: facts.gc,
     memory: { rssBytes: rss, heapUsedBytes: heapUsed },
-    worstSyncInWindow,
+    worstSyncInWindow: longest,
+    work,
   })}`;
 }
 

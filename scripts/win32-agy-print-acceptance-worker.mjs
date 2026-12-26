@@ -5,22 +5,35 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  describeRemaining,
-  probeProcess,
-  remainingProcesses,
+  FIXTURE_SIGN_IN_URL,
+  loginSidecarFacts,
+  loginSidecarPaths,
+  openResultFile,
+  readLoginSidecars,
   settleInAppOutcome,
 } from "./lib/win32-agy-acceptance-diagnostics.mjs";
+import {
+  descendantsOf,
+  expectProcessesAlive,
+  expectProcessesGone,
+  observeProcesses,
+  parseProcessBirths,
+  processBirthReader,
+} from "./lib/win32-observed-processes.mjs";
 
 const EVIDENCE_FILE = ".claudexor-agy-fake-evidence.tsv";
 const BROWSER_SENTINEL = ".claudexor-agy-fake-browser-sentinel";
 const HANG_MARKER = ".claudexor-agy-fake-hang";
+// A login worker starts a PowerShell to read its own birth before it publishes
+// its first state. No permit runs out meanwhile: the client_pty window begins
+// with that state, and the in-app deadline is a minute away.
+const FIRST_STATE_WAIT_MS = 10_000;
 const PROVIDER_KEYS = [
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -41,39 +54,69 @@ process.env.CLAUDEXOR_CONFIG_DIR = root;
 process.env.CLAUDEXOR_AGY_BIN = fixture;
 for (const key of PROVIDER_KEYS) process.env[key] = "must-be-scrubbed";
 
-// Every process the acceptance saw, with the role it was seen in, so a cleanup
-// failure can name what remained.
+const resultFile = openResultFile(resultPath);
+const readBirths = processBirthReader(fixture);
+// Every process the acceptance saw, with its role and birth, so a failure can
+// name what remained.
 const observedProcesses = [];
-const recordProcess = (pid, role) => {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
-  if (!observedProcesses.some((entry) => entry.pid === pid && entry.role === role)) {
-    observedProcesses.push({ pid, role });
-  }
+const recordLive = (pid, role) => {
+  const [observed] = observeProcesses([{ pid, role }], readBirths);
+  observedProcesses.push(observed);
+  return observed;
 };
-const processesFor = (pids) =>
-  pids.flatMap((pid) => {
-    const entries = observedProcesses.filter((entry) => entry.pid === pid);
-    return entries.length > 0 ? entries : [{ pid, role: "unrecorded" }];
-  });
-recordProcess(process.pid, "acceptance worker");
-let stage = "starting";
-let inAppDiagnostics;
-let summary = { ok: false, stage, workerPid: process.pid, observedProcesses };
+let stage;
+let survivorControl;
+// Facts of the login in progress. `job` is its directory under the root.
+let loginDiagnostics;
+let sidecarVocabulary;
+const progress = () => ({
+  ok: false,
+  stage,
+  workerPid: process.pid,
+  observedProcesses,
+  survivorControl,
+  loginDiagnostics,
+});
 const checkpoint = (next) => {
+  // The line still tells how far this got if the result file is lost.
+  if (next !== stage) console.log(`WORKER_STAGE|${next}|END`);
   stage = next;
-  writeFileSync(
-    `${resultPath}.tmp`,
-    `${JSON.stringify({ ok: false, stage, workerPid: process.pid, observedProcesses, inAppDiagnostics })}\n`,
-    "utf8",
-  );
-  renameSync(`${resultPath}.tmp`, resultPath);
+  resultFile.update(progress());
 };
-checkpoint(stage);
+// Stores the first failure with the facts of the login it interrupted. What it
+// causes later finds the result file closed. The line on stdout keeps a failure
+// that the file could not take: it is written before this worker's exit, so it
+// precedes the console host's report on the same pipe. The test never quotes
+// stderr, because a login may have written to it.
+const fail = (error) => {
+  process.exitCode = 1;
+  const message = error instanceof Error ? error.message : String(error);
+  console.log(`WORKER_FAILURE|${JSON.stringify(message)}|END`);
+  if (loginDiagnostics) {
+    const paths = loginSidecarPaths(join(root, loginDiagnostics.job));
+    loginDiagnostics.sidecars ??= loginSidecarFacts(readLoginSidecars(paths), sidecarVocabulary);
+  }
+  resultFile.close({ ...progress(), error: message });
+};
 try {
+  checkpoint("starting");
   if (process.platform !== "win32") throw new Error("Windows acceptance worker requires win32");
+  recordLive(process.pid, "acceptance worker");
+  // Left running on purpose. The test must still find it when it looks for
+  // survivors, and the console host's Job must end it.
+  const leftBehind = spawn(fixture, ["--wait"], {
+    detached: true,
+    windowsHide: true,
+    stdio: "ignore",
+  });
+  if (!leftBehind.pid) throw new Error("survivor control PID was not assigned");
+  leftBehind.unref();
+  [survivorControl] = observeProcesses(
+    [{ pid: leftBehind.pid, role: "survivor control" }],
+    readBirths,
+  );
   const importFromRepo = (relative) => import(pathToFileURL(join(repoRoot, relative)).href);
   const [
-    core,
     { updateGlobalConfig },
     profile,
     printCommand,
@@ -83,7 +126,6 @@ try {
     setupJobSupport,
     schema,
   ] = await Promise.all([
-    importFromRepo("packages/core/dist/index.js"),
     importFromRepo("packages/config/dist/index.js"),
     importFromRepo("packages/harness-agy/dist/profile.js"),
     importFromRepo("packages/harness-agy/dist/print-command.js"),
@@ -93,8 +135,9 @@ try {
     importFromRepo("packages/cli/dist/setup-job-support.js"),
     importFromRepo("packages/schema/dist/index.js"),
   ]);
-  const sidecarVocabulary = {
+  sidecarVocabulary = {
     errorCodes: schema.SetupNativeCommandErrorCode.options,
+    flows: schema.SetupLoginDisclosureFlow.options,
     stages: schema.SetupLoginRunnerState.shape.stage.options,
   };
   checkpoint("imports_loaded");
@@ -131,7 +174,6 @@ try {
     maxBuffer: 64 * 1024,
   });
   assert(control.error === undefined, "console control fake failed to spawn");
-  recordProcess(control.pid, "console control fake");
   assert(control.status === 0, `console control fake exited ${String(control.status)}`);
   assert(control.signal === null, "console control fake exited by signal");
   assert(
@@ -171,12 +213,20 @@ try {
     `hanging print probe returned ${timeoutResult.reason}`,
   );
   const timeoutPids = parsePidLine(timeoutResult.stdout);
-  recordProcess(timeoutPids.vendor, "timeout vendor");
-  recordProcess(timeoutPids.descendant, "timeout descendant");
+  // The fake printed both births while it held both processes.
+  const timeoutTree = observeProcesses(
+    [
+      { pid: timeoutPids.vendor, role: "timeout vendor" },
+      { pid: timeoutPids.descendant, role: "timeout descendant" },
+    ],
+    () => parseProcessBirths(timeoutResult.stdout),
+  );
+  observedProcesses.push(...timeoutTree);
   await expectProcessesGone(
-    processesFor([timeoutPids.vendor, timeoutPids.descendant]),
+    timeoutTree,
+    readBirths,
     5_000,
-    "fake agy timeout tree cleanup",
+    "fake agy timeout tree cleanup timed out; remaining",
   );
   checkpoint("timeout_cleanup_complete");
 
@@ -220,12 +270,14 @@ try {
   const loginRunner = spawn(invocation.command, invocation.args, invocation.options);
   if (!loginRunner.pid) throw new Error("client_pty runner PID was not assigned");
   const loginRunnerPid = loginRunner.pid;
-  recordProcess(loginRunnerPid, "client_pty runner");
-  const loginFinished = waitForChild(loginRunner);
+  loginDiagnostics = { job: "client-pty-job", runnerPid: loginRunnerPid };
+  recordLive(loginRunnerPid, "client_pty runner");
+  checkpoint("client_pty_runner_started");
+  const loginFinished = waitForChild(loginRunner, loginDiagnostics);
   await Promise.race([
     waitFor(
       () => readJsonIfPresent(manifest.statePath)?.stage === "awaiting_permit",
-      3_000,
+      FIRST_STATE_WAIT_MS,
       "client_pty runner permit state",
     ),
     loginFinished.then(({ code, signal }) => {
@@ -242,6 +294,7 @@ try {
     commandDigest: manifest.commandDigest,
     manifestDigest: manifest.manifestDigest,
   });
+  checkpoint("client_pty_permit_issued");
   const loginProcess = await loginFinished;
   const loginReceipt = protocol.readRunnerResult(manifest.resultPath);
   assert(loginProcess.code === 0, `client_pty worker exited ${String(loginProcess.code)}`);
@@ -252,6 +305,8 @@ try {
   assert(loginReceipt?.errorCode === undefined, "client_pty receipt recorded a transport error");
   const browserSentinelAfterClientPty = existsSync(browserSentinel);
   assert(browserSentinelAfterClientPty, "direct client_pty path did not expose CONIN$");
+  // This login is over. A failure before the next one starts is not about it.
+  loginDiagnostics = undefined;
   checkpoint("client_pty_complete");
 
   const interactiveArgs = ["--interactive"];
@@ -286,7 +341,7 @@ try {
   });
   protocol.atomicPrivateJson(inAppManifestPath, inAppManifest);
 
-  const inAppPids = new Set();
+  let inAppLogin;
   try {
     const inAppRunner = spawn(process.execPath, [runnerPath, inAppManifestPath], {
       cwd: inAppJobDir,
@@ -302,18 +357,18 @@ try {
     });
     if (!inAppRunner.pid) throw new Error("in-app runner PID was not assigned");
     const inAppRunnerPid = inAppRunner.pid;
-    inAppDiagnostics = {
+    loginDiagnostics = {
+      job: "in-app-job",
       runnerPid: inAppRunnerPid,
       runnerClosed: false,
       stdoutBytes: 0,
       stderrBytes: 0,
       codeEchoObserved: false,
     };
-    inAppPids.add(inAppRunnerPid);
-    recordProcess(inAppRunnerPid, "in-app runner");
+    const runnerProcess = recordLive(inAppRunnerPid, "in-app runner");
     checkpoint("in_app_runner_started");
     const inAppFinished = collectChild(inAppRunner, (observation) => {
-      Object.assign(inAppDiagnostics, observation);
+      Object.assign(loginDiagnostics, observation);
       try {
         checkpoint(stage);
       } catch {
@@ -329,7 +384,7 @@ try {
           awaitingPermit = state;
           return true;
         },
-        10_000,
+        FIRST_STATE_WAIT_MS,
         "in-app worker permit state",
       ),
       inAppFinished.then(({ code, signal }) => {
@@ -339,14 +394,13 @@ try {
       }),
     ]);
     const inAppWorkerPid = awaitingPermit?.processGroup?.pgid ?? 0;
-    inAppDiagnostics.workerPid = inAppWorkerPid;
+    loginDiagnostics.workerPid = inAppWorkerPid;
     assert(inAppWorkerPid > 0, "in-app worker state omitted its exact PID");
     assert(
       awaitingPermit?.processGroup?.leader?.pid === inAppWorkerPid,
       "in-app worker state contradicted its custody leader",
     );
-    inAppPids.add(inAppWorkerPid);
-    recordProcess(inAppWorkerPid, "in-app worker");
+    const workerProcess = recordLive(inAppWorkerPid, "in-app worker");
     checkpoint("in_app_awaiting_permit");
 
     protocol.atomicPrivateJson(inAppManifest.permitPath, {
@@ -357,9 +411,8 @@ try {
       commandDigest: inAppManifest.commandDigest,
       manifestDigest: inAppManifest.manifestDigest,
     });
+    checkpoint("in_app_permit_issued");
 
-    const expectedVerificationUrl =
-      "https://accounts.google.com/o/oauth2/auth?state=claudexor-conpty-fixture";
     let disclosure;
     await Promise.race([
       waitFor(
@@ -367,7 +420,7 @@ try {
           const candidate = protocol.readRunnerDeviceCode(inAppManifest.deviceCodePath);
           if (
             candidate?.flow !== "oauth_url_input" ||
-            candidate.verificationUrl !== expectedVerificationUrl ||
+            candidate.verificationUrl !== FIXTURE_SIGN_IN_URL ||
             candidate.userCode !== ""
           ) {
             return false;
@@ -386,40 +439,50 @@ try {
     ]);
     assert(disclosure?.flow === "oauth_url_input", "in-app disclosure used the wrong flow");
     assert(
-      disclosure?.verificationUrl === expectedVerificationUrl,
+      disclosure?.verificationUrl === FIXTURE_SIGN_IN_URL,
       "in-app disclosure did not reconstruct the fragmented OAuth URL",
     );
     assert(disclosure?.userCode === "", "in-app URL disclosure persisted an unexpected user code");
     checkpoint("in_app_url_disclosed");
 
-    const processSnapshot = readWindowsProcessSnapshot(inAppWorkerPid);
-    recordProcess(processSnapshot.observerPid, "process snapshot observer");
+    const descendants = descendantsOf(
+      observeProcesses(readWindowsProcessSnapshot(inAppWorkerPid), readBirths),
+      workerProcess,
+    );
     const helperProcess = exactChildProcess(
-      processSnapshot.rows,
+      descendants,
       inAppWorkerPid,
       expectedHelper,
       "ConPTY helper",
     );
     const vendorProcess = exactChildProcess(
-      processSnapshot.rows,
+      descendants,
       helperProcess.pid,
       fixture,
       "native vendor",
     );
     const inAppHelperPid = helperProcess.pid;
     const inAppVendorPid = vendorProcess.pid;
-    Object.assign(inAppDiagnostics, { helperPid: inAppHelperPid, vendorPid: inAppVendorPid });
-    for (const processRow of descendantProcesses(processSnapshot.rows, inAppWorkerPid)) {
-      inAppPids.add(processRow.pid);
-      recordProcess(
-        processRow.pid,
-        processRow.pid === inAppHelperPid
+    Object.assign(loginDiagnostics, { helperPid: inAppHelperPid, vendorPid: inAppVendorPid });
+    const inAppDescendants = descendants.map(({ pid, executablePath, birth }) => ({
+      pid,
+      role:
+        pid === inAppHelperPid
           ? "ConPTY helper"
-          : processRow.pid === inAppVendorPid
+          : pid === inAppVendorPid
             ? "in-app vendor"
-            : "in-app descendant",
-      );
-    }
+            : `in-app descendant ${basename(executablePath) || "(path unreadable)"}`,
+      birth,
+    }));
+    observedProcesses.push(...inAppDescendants);
+    const inAppTree = [runnerProcess, workerProcess, ...inAppDescendants];
+    // The vendor waits for the input and the other three wait for the vendor.
+    const waitingPids = [inAppRunnerPid, inAppWorkerPid, inAppHelperPid, inAppVendorPid];
+    expectProcessesAlive(
+      inAppTree.filter(({ pid }) => waitingPids.includes(pid)),
+      readBirths,
+      "in-app processes that wait for the input did not read as alive:",
+    );
 
     const oneShotInput = "one-shot-win32-code-77";
     protocol.atomicPrivateJson(inAppManifest.inputPath, {
@@ -432,12 +495,8 @@ try {
     checkpoint("in_app_input_submitted");
     const { exit: inAppProcess, receipt: inAppReceipt } = await settleInAppOutcome({
       finished: inAppFinished,
-      diagnostics: inAppDiagnostics,
-      paths: {
-        input: inAppManifest.inputPath,
-        state: inAppManifest.statePath,
-        receipt: inAppManifest.resultPath,
-      },
+      diagnostics: loginDiagnostics,
+      paths: loginSidecarPaths(inAppJobDir),
       decodeReceipt: protocol.readRunnerResult,
       vocabulary: sidecarVocabulary,
       persist: () => checkpoint("in_app_runner_exited"),
@@ -460,9 +519,14 @@ try {
       "consumed input sidecar retained the secret",
     );
 
-    await expectProcessesGone(processesFor([...inAppPids]), 5_000, "in-app ConPTY tree cleanup");
+    await expectProcessesGone(
+      inAppTree,
+      readBirths,
+      5_000,
+      "in-app ConPTY tree cleanup timed out; remaining",
+    );
 
-    summary.inAppLogin = {
+    inAppLogin = {
       exit: inAppProcess.code,
       signal: inAppProcess.signal,
       runnerPid: inAppRunnerPid,
@@ -473,16 +537,11 @@ try {
       receipt: inAppReceipt,
       disclosureFlow: disclosure.flow,
     };
+  } catch (error) {
+    // Before the link and input that the facts describe are removed.
+    fail(error);
+    throw error;
   } finally {
-    const finalState = protocol.readRunnerState(inAppManifest.statePath);
-    const finalWorkerPid = finalState?.processGroup?.pgid ?? 0;
-    if (finalWorkerPid > 0) {
-      inAppPids.add(finalWorkerPid);
-      recordProcess(finalWorkerPid, "in-app worker");
-    }
-    for (const pid of [...inAppPids]) {
-      if (pid > 0 && probeProcess(pid).state !== "gone") core.killWindowsProcessTree(pid);
-    }
     unlinkIfPresent(inAppManifest.deviceCodePath);
     unlinkIfPresent(inAppManifest.inputPath);
   }
@@ -490,10 +549,12 @@ try {
 
   const controlEvidence = readEvidence(controlHome);
   const profileEvidence = readEvidence(homeA);
-  for (const row of controlEvidence) {
-    recordProcess(row.pid, `console control ${row.mode} ${row.command}`);
+  for (const { pid, mode, command, birth } of controlEvidence) {
+    observedProcesses.push({ pid, role: `console control ${mode} ${command}`, birth });
   }
-  for (const row of profileEvidence) recordProcess(row.pid, `fake agy ${row.mode} ${row.command}`);
+  for (const { pid, mode, command, birth } of profileEvidence) {
+    observedProcesses.push({ pid, role: `fake agy ${mode} ${command}`, birth });
+  }
   assert(
     controlEvidence.some((row) => row.mode === "interactive"),
     "control evidence is absent",
@@ -504,11 +565,13 @@ try {
   );
   assert(!existsSync(join(homeB, EVIDENCE_FILE)), "disabled profile B was probed");
 
-  summary = {
+  checkpoint("complete");
+  resultFile.close({
     ok: true,
-    stage: "complete",
+    stage,
     workerPid: process.pid,
     observedProcesses,
+    survivorControl,
     paths: {
       config: configured.path,
       homeA,
@@ -535,22 +598,17 @@ try {
       runnerPid: loginRunnerPid,
       receipt: loginReceipt,
     },
-    inAppLogin: summary.inAppLogin,
+    inAppLogin,
     evidence: profileEvidence,
-  };
+  });
 } catch (error) {
-  summary = {
-    ok: false,
-    stage,
-    workerPid: process.pid,
-    observedProcesses,
-    error: error instanceof Error ? error.message : String(error),
-    inAppDiagnostics,
-  };
-  process.exitCode = 1;
-} finally {
-  writeFileSync(resultPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
+  fail(error);
 }
+
+// A login that is still running would hold this process open, so a timer ends it
+// after a second, as in `exitAfterOutputFlush`: calling exit() at once can hang
+// (nodejs/node#64274). The login itself is left to the console host's Job.
+if (process.exitCode === 1) setTimeout(() => process.exit(), 1_000).unref();
 
 function credentialProfile(profileId, displayName, isolationLocator, enabled) {
   return {
@@ -610,7 +668,7 @@ function readEvidence(home) {
     .filter(Boolean)
     .map((line) => {
       const fields = line.split("\t");
-      if (fields.length !== 11 || fields[0] !== "FAKE") {
+      if (fields.length !== 12 || fields[0] !== "FAKE") {
         throw new Error("fake agy wrote malformed evidence");
       }
       return {
@@ -624,6 +682,7 @@ function readEvidence(home) {
         homeMatchesUserProfile: fields[8] === "1",
         autoUpdateDisabled: fields[9] === "1",
         providerKeysAbsent: fields[10] === "1",
+        birth: fields[11],
       };
     });
 }
@@ -632,18 +691,6 @@ function parsePidLine(output) {
   const match = /PIDS\|([1-9][0-9]*)\|([1-9][0-9]*)\|END/.exec(output);
   if (!match) throw new Error("hanging fake agy did not disclose exact PIDs");
   return { vendor: Number(match[1]), descendant: Number(match[2]) };
-}
-
-async function expectProcessesGone(processes, timeoutMs, label) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const remaining = remainingProcesses(processes, probeProcess);
-    if (remaining.length === 0) return;
-    if (Date.now() >= deadline) {
-      throw new Error(`${label} timed out; remaining ${describeRemaining(remaining)}`);
-    }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 25));
-  }
 }
 
 function readWindowsProcessSnapshot(rootPid) {
@@ -700,7 +747,7 @@ function readWindowsProcessSnapshot(rootPid) {
     ),
     "Win32 process snapshot was malformed",
   );
-  return { rows, observerPid: Number.isSafeInteger(result.pid) ? result.pid : 0 };
+  return rows;
 }
 
 function exactChildProcess(rows, parentPid, expectedPath, label) {
@@ -709,20 +756,6 @@ function exactChildProcess(rows, parentPid, expectedPath, label) {
   );
   assert(matches.length === 1, `${label} process chain was not exact`);
   return matches[0];
-}
-
-function descendantProcesses(rows, rootPid) {
-  const found = [];
-  const parents = new Set([rootPid]);
-  for (;;) {
-    const generation = rows.filter((row) => parents.has(row.ppid) && !parents.has(row.pid));
-    if (generation.length === 0) return found;
-    parents.clear();
-    for (const row of generation) {
-      found.push(row);
-      parents.add(row.pid);
-    }
-  }
 }
 
 function sameWindowsPath(actual, expected) {
@@ -737,10 +770,13 @@ async function waitFor(predicate, timeoutMs, label) {
   }
 }
 
-function waitForChild(child) {
+function waitForChild(child, diagnostics) {
   return new Promise((resolveChild, rejectChild) => {
     child.once("error", rejectChild);
-    child.once("close", (code, signal) => resolveChild({ code, signal }));
+    child.once("close", (code, signal) => {
+      diagnostics.runnerExit = { code, signal };
+      resolveChild({ code, signal });
+    });
   });
 }
 

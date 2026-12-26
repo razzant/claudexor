@@ -2,10 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { retainedOutput } from "@claudexor/event-log";
 import type { RunEvent } from "@claudexor/schema";
 import * as workspace from "@claudexor/workspace";
+import { OTHER_FOLDER_LINE } from "./continuation-evidence.js";
 import { workspaceAnchor } from "./continuity-facts.js";
 import {
   buildContinuation,
   planContinuation,
+  summaryKey,
   PER_TURN_BUDGET_BYTES,
   SUMMARY_BUDGET_BYTES,
   TOTAL_BUDGET_BYTES,
@@ -162,6 +164,12 @@ describe("continuity packet budget + fallback (INV-137)", () => {
     expect(r.packetMarkdown).toContain("abc1234");
     expect(r.packetMarkdown).toContain("2 file(s)");
   });
+
+  it.each([true, false])("speaks of another folder only when told to (%s)", (otherFolder) => {
+    const r = buildContinuation(req({ priorTurns: [turn("t1", "one", "a")], otherFolder }));
+    for (const packet of [r.packetMarkdown, r.inlineMarkdown])
+      expect(packet?.includes(OTHER_FOLDER_LINE)).toBe(otherFolder);
+  });
 });
 
 describe("workspace anchor observations (INV-137)", () => {
@@ -248,7 +256,6 @@ describe("continuity summary plan + injection (INV-137, V9c)", () => {
     expect(plan.kind).toBe("packet");
     expect(plan.delta.map((t) => t.id)).toEqual(["t1", "t2", "t3", "t4", "t5", "t6"]);
     expect(plan.collapsedPrefix.map((t) => t.id)).toEqual(["t1"]);
-    expect(plan.summaryUpToTurnId).toBe("t1");
     const mech = buildContinuation(request);
     expect(mech.disclosure).toMatchObject({ kind: "packet", packetTurns: 6, summarized: true });
     expect(mech.packetMarkdown).toContain("condensed");
@@ -263,7 +270,7 @@ describe("continuity summary plan + injection (INV-137, V9c)", () => {
     expect(mech.packetMarkdown).toContain("### Turn 6\n\n**User asked:**\n\nprompt 6\n");
   });
 
-  it("a cached summary matching the boundary REPLACES the one-liner collapse", () => {
+  it("a cached summary of the collapsed turns REPLACES the one-liner collapse", () => {
     const request = req({
       priorTurns: collapsing(),
       laneCheckpointTurnId: null,
@@ -273,7 +280,7 @@ describe("continuity summary plan + injection (INV-137, V9c)", () => {
     const r = buildContinuation({
       ...request,
       cachedSummary: {
-        upToTurnId: plan.summaryUpToTurnId as string,
+        key: summaryKey(plan.collapsedPrefix),
         text: "SUMMARY: decisions X, state Y, open item Z.",
       },
     });
@@ -298,11 +305,40 @@ describe("continuity summary plan + injection (INV-137, V9c)", () => {
     });
     const r = buildContinuation({
       ...request,
-      cachedSummary: { upToTurnId: "some-other-turn", text: "stale summary text" },
+      cachedSummary: { key: summaryKey([{ id: "some-other-turn" }]), text: "stale summary text" },
     });
     expect(r.packetMarkdown).not.toContain("stale summary text");
     expect(r.packetMarkdown).toMatch(/- Turn 1 — user: prompt 1/);
     expect(r.packetMarkdown).toContain("was unavailable");
+  });
+
+  it("a summary serves only the turns it was made from, though both packets collapse up to the same turn", () => {
+    const decision = "DECISION: keep the retry loop";
+    const thread = [
+      turn("t1", decision, "ok"),
+      ...["t2", "t3", "t4", "t5", "t6", "t7"].map((id) => turn(id, "x".repeat(4096), "ok")),
+      turn("t8", "back", "ok"),
+    ];
+    // A lane that has seen turn 1 is told turns 2–7; a new session is told all eight.
+    const missed = req({
+      priorTurns: thread.slice(0, 7),
+      laneCheckpointTurnId: "t1",
+      nativeResumeAvailable: true,
+    });
+    const whole = req({ priorTurns: thread });
+    const collapsed = (request: ContinuityRequest) => planContinuation(request).collapsedPrefix;
+    expect(collapsed(missed).map((t) => t.id)).toEqual(["t2"]);
+    expect(collapsed(whole).map((t) => t.id)).toEqual(["t1", "t2"]);
+    const packet = (request: ContinuityRequest, madeFrom: ContinuityRequest) =>
+      buildContinuation({
+        ...request,
+        cachedSummary: { key: summaryKey(collapsed(madeFrom)), text: "SUMMARY-PROSE" },
+      }).packetMarkdown;
+    expect(packet(missed, missed)).toContain("SUMMARY-PROSE");
+    expect(packet(whole, whole)).toContain("SUMMARY-PROSE");
+    expect(packet(missed, whole)).not.toContain("SUMMARY-PROSE");
+    expect(packet(whole, missed)).not.toContain("SUMMARY-PROSE");
+    expect(packet(whole, missed)).toContain(`- Turn 1 — user: ${decision} · assistant: ok\n`);
   });
 
   it("a summary is never applied when the packet does not collapse", () => {
@@ -312,11 +348,10 @@ describe("continuity summary plan + injection (INV-137, V9c)", () => {
       nativeResumeAvailable: false,
     });
     const plan = planContinuation(request);
-    expect(plan.summaryUpToTurnId).toBeNull();
     expect(plan.collapsedPrefix).toEqual([]);
     const r = buildContinuation({
       ...request,
-      cachedSummary: { upToTurnId: "t1", text: "should not appear" },
+      cachedSummary: { key: summaryKey(plan.collapsedPrefix), text: "should not appear" },
     });
     expect(r.disclosure.summarized).toBe(false);
     expect(r.packetMarkdown).not.toContain("should not appear");
@@ -448,8 +483,8 @@ describe("#405 a turn without a final answer, past the output allowance", () => 
     const kept = listed(packetOf(priorTurns)).slice(0, 2);
     expect(kept[0]).toContain(LATEST);
     expect(kept[0]?.endsWith(` (whole output: ${SOURCE})`)).toBe(true);
-    // A summary cached before #405 says nothing of the partial output.
-    const summary = { upToTurnId: plan.summaryUpToTurnId as string, text: "OLD-SUMMARY: read." };
+    // This summary says nothing of the partial output.
+    const summary = { key: summaryKey(plan.collapsedPrefix), text: "OLD-SUMMARY: read." };
     const packet = buildContinuation({ ...request, cachedSummary: summary }).packetMarkdown ?? "";
     expect(packet).toContain(
       "## Earlier conversation (summary)\n\nOLD-SUMMARY: read.\n\n" +
@@ -475,7 +510,7 @@ describe("the inline copy a prompt carries beside a summary stays bounded (raw A
   const summarized = (priorTurns: ContinuityTurn[], text = "SUMMARY: short.") => {
     const request = req({ priorTurns });
     const plan = planContinuation(request);
-    const summary = { upToTurnId: plan.summaryUpToTurnId as string, text };
+    const summary = { key: summaryKey(plan.collapsedPrefix), text };
     return { plan, r: buildContinuation({ ...request, cachedSummary: summary }) };
   };
   const size = (text: string | null) => Buffer.byteLength(text ?? "", "utf8");

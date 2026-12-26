@@ -12,7 +12,7 @@ import { appendPreparedEventInTx, deleteEventsInTx, SqlEventLedger } from "./eve
 import { bindIdempotencyInTx, lookupIdempotency } from "./idempotency.js";
 import { runMutation, type SqlWriteContext } from "./mutation.js";
 import { createPartition } from "./partitions.js";
-import { insertEventInTx, restoreEventSequenceInTx } from "./retention.js";
+import { insertEventInTx, queryPlan, restoreEventSequenceInTx } from "./retention.js";
 import { ensureSchema } from "./schema.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
@@ -294,6 +294,23 @@ describe("SQL EventLedger body and fold contract", () => {
     ).toThrow(/event failure/);
     expect(ledger.records(0, ["wanted"]).map((event) => event.seq)).toEqual([2, 4]);
     expect(ledger.append("wanted", { n: 3 }).seq).toBe(5);
+  });
+});
+
+describe("startup reads of a long history", () => {
+  it("reads several types through event_type, in sequence order", async () => {
+    const { store, ledger } = await fixture();
+    ledger.appendBatch([
+      { type: "quota", payload: { n: 1 } },
+      { type: "other", payload: {} },
+      { type: "removed", payload: { n: 2 } },
+      { type: "quota", payload: { n: 3 } },
+    ]);
+    const prepare = vi.spyOn(store, "prepare");
+    expect(ledger.records(0, ["removed", "quota"]).map((event) => event.seq)).toEqual([1, 3, 4]);
+    const read = prepare.mock.calls.map(([sql]) => sql).find((sql) => sql.includes("FROM event"));
+    // By the primary key this read visits every event of the partition, whatever its type.
+    expect(queryPlan(store, read!)[0]).toMatch(/USING INDEX event_type \(pid=\? AND type=\?/);
   });
 });
 

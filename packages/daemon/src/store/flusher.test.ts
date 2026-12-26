@@ -5,11 +5,14 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readSync,
   renameSync,
   rmSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { MessageChannel } from "node:worker_threads";
 import { join, resolve } from "node:path";
 import { ControlAccountResetResponse, ModelDispatch } from "@claudexor/schema";
@@ -21,6 +24,7 @@ import {
   type FlusherPassReport,
 } from "./flusher-protocol.js";
 import { runFlusherWorker } from "./flusher-worker.js";
+import { FLUSHER_CHECKPOINT_FRAMES, MAIN_CONNECTION_PRAGMAS } from "./pragmas.js";
 import { EngineStore } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
 
@@ -82,6 +86,18 @@ function commitRows(store: EngineStore, n: number): void {
   store.transaction(() => {
     for (let i = 0; i < n; i += 1) insert.run(nextSeq++, Buffer.alloc(3000, 1));
   });
+}
+
+/** The WAL header's checkpoint sequence: it moves only when a COMMIT restarts the log. */
+function logRestarts(store: EngineStore): number {
+  const header = Buffer.alloc(32);
+  const fd = openSync(store.paths.wal, "r");
+  try {
+    readSync(fd, header, 0, header.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  return header.readUInt32BE(12);
 }
 
 /** One pass under manual ticking: tick, then await the synced report it produces. */
@@ -154,6 +170,53 @@ describeStore("flusher protocol", () => {
     expect(Atomics.load(wal, 0)).toBe(3);
   });
 
+  it("empties the log only once it reached the flusher's threshold, after answering the pass", async () => {
+    expect(FLUSHER_CHECKPOINT_FRAMES).toBeLessThan(
+      Number(MAIN_CONNECTION_PRAGMAS.wal_autocheckpoint),
+    );
+    const store = await openStore({ manualTick: true });
+    const seen = reports(store);
+    const before = logRestarts(store);
+    // A short log stays: no COMMIT on the request thread pays for restarting it.
+    for (let i = 0; i < 3; i += 1) {
+      commitRows(store, 5);
+      const short = await pass(store, seen);
+      expect(short.checkpoint!.checkpointed).toBeLessThan(short.checkpoint!.log);
+    }
+    expect(logRestarts(store)).toBe(before);
+    commitRows(store, FLUSHER_CHECKPOINT_FRAMES);
+    const reached = await pass(store, seen);
+    expect(reached.checkpoint!.log).toBeGreaterThanOrEqual(FLUSHER_CHECKPOINT_FRAMES);
+    // This pass reported its barrier before it copied a page.
+    expect(reached.checkpoint!.checkpointed).toBeLessThan(reached.checkpoint!.log);
+    const emptied = await pass(store, seen);
+    expect(emptied.checkpoint!.checkpointed).toBe(emptied.checkpoint!.log);
+    commitRows(store, 1);
+    expect(logRestarts(store)).toBe(before + 1);
+  });
+
+  it("resumes a proof's waiters before its listeners and its file collection", async () => {
+    const store = await openStore({ manualTick: true });
+    const order: string[] = [];
+    store.onSynced(() => order.push("listener"));
+    // The collection waits for the same barrier and asked for it first.
+    const path = join(root, "orphan");
+    writeFileSync(path, "x");
+    const collected = store.owners.unlinkWhenUnowned("blob:orphan", {
+      path,
+      owners: () => {
+        order.push("collection");
+        return false;
+      },
+    });
+    const waiter = store.flushed().then(() => order.push("waiter"));
+    store.flusherControl.tick();
+    await Promise.all([waiter, collected]);
+    expect(order[0]).toBe("waiter");
+    expect(order).toHaveLength(3);
+    expect(existsSync(path)).toBe(false);
+  });
+
   it("T-BAR-2: synced(g_target) covers only generations received before the pass started", async () => {
     const store = await openStore({ manualTick: true });
     const seen = reports(store);
@@ -175,6 +238,7 @@ describeStore("flusher protocol", () => {
       p4Settled = true;
     });
     await p2;
+    await nextTurn(); // listeners hear of a pass one turn after its waiters
     expect(p2Settled).toBe(true);
     expect(p4Settled).toBe(false);
     const report = seen[seen.length - 1]!;
@@ -225,8 +289,8 @@ describeStore("flusher protocol", () => {
       const waiter = store.flushed();
       store.flusherControl.requestExit(3);
       // This reader predates the commit. A restart has to prove a barrier even
-      // though the checkpoint cannot reach the new frames.
-      commitRows(store, 5);
+      // though the checkpoint it attempts cannot reach the new frames.
+      commitRows(store, FLUSHER_CHECKPOINT_FRAMES);
       const failure = (await waiter.catch((error: unknown) => error)) as StoreFlushUnavailableError;
       expect(failure).toBeInstanceOf(StoreFlushUnavailableError);
       expect(failure).toMatchObject({
@@ -253,6 +317,8 @@ describeStore("flusher protocol", () => {
       expect(report.dirsSynced).toEqual([dir]);
       expect(report.g).toBeGreaterThan(gReg + 1);
       expect(store.facts().flusher.pending_registrations).toBe(0);
+      const pinnedStill = (await pass(store, seen)).checkpoint!;
+      expect(pinnedStill.checkpointed).toBeLessThan(pinnedStill.log);
 
       // T-BAR-5: both public schemas can express this failure.
       const startedAt = new Date().toISOString();
@@ -280,10 +346,42 @@ describeStore("flusher protocol", () => {
       pinned.exec("COMMIT");
       pinned.close();
     }
+    // Released, the flusher catches up without a new write.
+    await pass(store, seen);
+    const caught = (await pass(store, seen)).checkpoint!;
+    expect(caught.checkpointed).toBe(caught.log);
   });
 });
 
 describeStore("a waiting flushed() wakes the flusher", () => {
+  it("answers a pass before it copies the log's pages", async () => {
+    const store = await openStore({ manualTick: true });
+    const { port1, port2 } = new MessageChannel();
+    const length = () =>
+      store.prepare("PRAGMA wal_checkpoint(NOOP)").get() as { log: number; checkpointed: number };
+    let answered: ReturnType<typeof length> | undefined;
+    const post = vi.spyOn(port1, "postMessage").mockImplementation((event: FlusherEvent) => {
+      if (event.type === "synced") answered = length();
+    });
+    try {
+      await runFlusherWorker(port1, {
+        [STORE_WORKER_DATA_KEY]: "flusher",
+        dbPath: store.paths.database,
+        hooks: { manualTick: true },
+      });
+      commitRows(store, FLUSHER_CHECKPOINT_FRAMES);
+      port1.emit("message", { type: "tick" });
+      expect(answered!.checkpointed).toBeLessThan(answered!.log);
+      const copied = length();
+      expect(copied.checkpointed).toBe(copied.log);
+    } finally {
+      port1.emit("message", { type: "stop" });
+      port1.close();
+      port2.close();
+      post.mockRestore();
+    }
+  });
+
   it("keeps the original deadline after an early barrier and adds no early pass under sustained demand", async () => {
     const store = await openStore({ manualTick: true });
     const { port1, port2 } = new MessageChannel();
@@ -356,6 +454,7 @@ describeStore("a waiting flushed() wakes the flusher", () => {
     await store.flushed();
     expect(performance.now() - started).toBeLessThan(10_000);
     expect(store.acknowledgedGeneration).toBeGreaterThan(marked);
+    await nextTurn();
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({ dirty: true, barrier: true });
   });
@@ -383,6 +482,7 @@ describeStore("a waiting flushed() wakes the flusher", () => {
       await Promise.allSettled(waits);
     }
     expect(await Promise.all(waits)).toEqual([g, g + 3, g + 3, g + 3]);
+    await nextTurn();
     expect(seen).toMatchObject([
       { g, dirty: true, barrier: true, checkpoint: null },
       {
@@ -410,12 +510,14 @@ describeStore("a waiting flushed() wakes the flusher", () => {
     commitRows(store, 1);
     const second = store.flushed();
     await Promise.all([first, second]);
+    await nextTurn();
     expect(seen.map((r) => [r.g, r.barrier, r.checkpoint !== null])).toEqual([
       [afterEarly, true, false],
       [afterEarly + 2, true, true],
     ]);
     commitRows(store, 1);
     await store.flushed();
+    await nextTurn();
     expect(seen.at(-1)?.checkpoint).not.toBeNull();
     // Once a periodic pass has no waiters, the next burst can get an early barrier.
     await new Promise<void>((resolve) => {
@@ -426,6 +528,7 @@ describeStore("a waiting flushed() wakes the flusher", () => {
     });
     commitRows(store, 1);
     await store.flushed();
+    await nextTurn();
     expect(seen.at(-1)).toMatchObject({ barrier: true, checkpoint: null });
   });
 });

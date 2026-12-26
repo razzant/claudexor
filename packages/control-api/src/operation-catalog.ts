@@ -9,6 +9,7 @@ import {
   ControlHarnessSetupHarness,
 } from "@claudexor/schema";
 import {
+  ACCOUNT_ORDER_HEADER,
   PROFILE_REASONS_HEADER,
   queryParam,
   resumeHeader,
@@ -21,6 +22,7 @@ import {
   CAPTURE_PROVENANCE_HEADER,
   RUN_APPLICABILITY_REPO_ROOT,
   RUN_DEADLINE_FACTS_HEADER,
+  CONTINUITY_DEGRADED_HEADER,
   THREAD_ATTACHMENTS_HEADER,
   ATTACHMENT_INPUT_LIMITS_HEADER,
 } from "./operation-parameters.js";
@@ -116,7 +118,9 @@ const operations: ControlOperationDescriptor[] = [
   // Unified account model (INV-135 rewrite): the pool-authority read. Its
   // catalog presence is also the feature marker clients detect (absent from
   // 3.5.0 engines), per INV-138 a generated capability, never hand-declared.
-  j("GET", "/v2/account-pools", "read_only", null, "ControlAccountPoolsResponse"),
+  j("GET", "/v2/account-pools", "read_only", null, "ControlAccountPoolsResponse", {
+    parameters: [ACCOUNT_ORDER_HEADER],
+  }),
   j(
     "POST",
     "/v2/credential-profiles",
@@ -323,7 +327,7 @@ const operations: ControlOperationDescriptor[] = [
     idempotency: "key_required",
   }),
   j("GET", "/v2/threads/:id", "read_only", null, "ControlThreadDetail", {
-    parameters: [RUN_DEADLINE_FACTS_HEADER, THREAD_ATTACHMENTS_HEADER],
+    parameters: [RUN_DEADLINE_FACTS_HEADER, CONTINUITY_DEGRADED_HEADER, THREAD_ATTACHMENTS_HEADER],
   }),
   j("PATCH", "/v2/threads/:id", "mutating", "ControlThreadUpdateRequest", "ControlThread", {
     idempotency: "natural",

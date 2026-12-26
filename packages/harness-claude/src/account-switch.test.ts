@@ -10,6 +10,7 @@ import {
 } from "@claudexor/schema";
 import { createClaudeAdapter, claudeArgsForSpec } from "./index.js";
 import { claudeHelpAdvertisesAccountSwitch, prepareMovedInvocation } from "./account-switch.js";
+import { canonicalProfileConfigDir } from "./profile.js";
 
 describe("Claude Code account-switch consent", () => {
   it("is read from the help text as a whole token", () => {
@@ -27,6 +28,8 @@ describe("Claude Code account-switch consent", () => {
     "disabled",
     "no move context",
     "paid API",
+    "paid API ordinary",
+    "paid API moved",
     "spawn failed",
     "spawned with no output before abort",
     "foreign success after prompt lifecycle completed",
@@ -41,7 +44,7 @@ describe("Claude Code account-switch consent", () => {
       profile_id: "b",
       harness_id: "claude",
       display_name: "Fixture B",
-      ...(kind === "paid API"
+      ...(kind.startsWith("paid API")
         ? { credential_kind: "api_key", secret_ref: "anthropic:b" }
         : kind === "OAuth"
           ? { credential_kind: "oauth_token", secret_ref: "claude_oauth:b" }
@@ -52,6 +55,8 @@ describe("Claude Code account-switch consent", () => {
     });
     const args: string[][] = [];
     const launched: boolean[] = [];
+    const envs: Array<CliRunLoopOptions["env"]> = [];
+    const stores: Array<string | undefined> = [];
     const adapter = createClaudeAdapter({
       probeEffortLevels: async () => ({ levels: [], live: true }),
       probeAuthStatus: async () => ({
@@ -77,6 +82,7 @@ describe("Claude Code account-switch consent", () => {
         }
         opts.beforeSpawn?.();
         args.push([...opts.args]);
+        envs.push(opts.env);
         if (kind !== "spawn failed") {
           launched.push(true);
           opts.onLaunched?.();
@@ -150,7 +156,7 @@ describe("Claude Code account-switch consent", () => {
       credential_profile: profile,
       env: {
         CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "fixture-preserve",
-        CLAUDE_CONFIG_DIR: `${root}/scoped-oauth`,
+        ...(kind === "paid API moved" ? {} : { CLAUDE_CONFIG_DIR: `${root}/scoped-oauth` }),
       },
       extra: { claude_allow_account_switch: true, engine_moved_resume: true },
     });
@@ -163,14 +169,25 @@ describe("Claude Code account-switch consent", () => {
           ? {}
           : kind === "late ordinary duplicate with consent off"
             ? { mayConsentToAccountSwitch: () => false }
-            : {
-                mayConsentToAccountSwitch: () => kind !== "disabled",
-                beforeMovedResume: () => {},
-              },
+            : kind === "paid API ordinary"
+              ? // An ordinary resume can consult policy but has no transfer to verify.
+                { mayConsentToAccountSwitch: () => true }
+              : {
+                  mayConsentToAccountSwitch: () => kind !== "disabled",
+                  beforeMovedResume: (_env, store) => {
+                    stores.push(store);
+                  },
+                },
       ))
         events.push(event);
       return events;
     };
+    if (kind === "paid API moved") {
+      // No scoped store: the custody callback may not assume the subscription default.
+      await expect(collect()).rejects.toThrow("Claude moved resume has no verified spawn store");
+      expect({ args, launched, stores }).toEqual({ args: [], launched: [], stores: [] });
+      return;
+    }
     if (kind.startsWith("late ") && kind !== "late ordinary duplicate with consent off") {
       await expect(collect()).rejects.toThrow("Ambiguous Claude transcript");
       expect(launched).toEqual([]);
@@ -188,6 +205,22 @@ describe("Claude Code account-switch consent", () => {
     ].includes(kind);
     expect(args[0]?.includes("--allow-account-switch")).toBe(eligible);
     expect(args[0]).not.toContain("--fork-session");
+    // A moved resume hands custody the exact store its process uses; other launches hand none.
+    const profileStore = canonicalProfileConfigDir(`${root}/profiles/claude-fixture-b`);
+    expect(stores).toEqual(
+      ["no move context", "paid API ordinary", "late ordinary duplicate with consent off"].includes(
+        kind,
+      )
+        ? []
+        : [kind === "OAuth" || kind === "paid API" ? `${root}/scoped-oauth` : profileStore],
+    );
+    if (kind.startsWith("paid API")) {
+      expect(args[0]![args[0]!.indexOf("--resume") + 1]).toBe("sess-1");
+      expect(envs[0]).toMatchObject({
+        ANTHROPIC_API_KEY: "fixture-credential",
+        CLAUDE_CONFIG_DIR: `${root}/scoped-oauth`,
+      });
+    }
     if (kind === "foreign success after prompt lifecycle completed") {
       expect(events.some((e) => e.payload?.["code"] === "foreign_result")).toBe(true);
       expect(events.some((e) => e.payload?.["claude_result_success"] === true)).toBe(false);

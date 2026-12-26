@@ -7,23 +7,27 @@ import {
   type RouterCandidate,
 } from "@claudexor/budget";
 import type { EventLog } from "@claudexor/event-log";
-import {
-  AUDIO_MIME_TYPES,
-  type AuthPreference,
-  type AuthSourceReadiness,
-  type CredentialProfile,
-  type CredentialUnusableObservation,
-  type CreditAdmission,
-  type GlobalConfig,
-  type HarnessRunSpec,
-  type PaidBudget,
-  type PaidFallback,
-  type QuotaSnapshot,
+import type {
+  AuthPreference,
+  AuthSourceReadiness,
+  CredentialProfile,
+  CredentialUnusableObservation,
+  CreditAdmission,
+  GlobalConfig,
+  HarnessRunSpec,
+  PaidBudget,
+  PaidFallback,
+  QuotaSnapshot,
 } from "@claudexor/schema";
 import { AdmissionProfileProbes } from "./account-admission-probes.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
-import { pinnedNativeAdmission } from "./auth-route-classification.js";
+import {
+  carriesAudio,
+  pinnedNativeAdmission,
+  setupTokenAdmission,
+  verifiedLogin,
+} from "./auth-route-classification.js";
 import { effectiveAuthPreference } from "./credential-profiles.js";
 import { profileQuotaBlock } from "./credential-cooldown.js";
 import { pollerCredentialRejections } from "./credential-differential.js";
@@ -55,6 +59,7 @@ export interface LaneAdmissionContext {
   >;
   probes: AdmissionProfileProbes;
   diagnosticGeneration: DiagnosticGeneration;
+  noPaidBudget?: boolean;
   authSources: (harnessId: string) => readonly AuthSourceReadiness[];
   authPreference: (harnessId: string) => AuthPreference;
   paidFallback: PaidFallback;
@@ -97,7 +102,7 @@ export async function selectLaneAccount(
     ctx.diagnosticGeneration,
     ctx.probes,
     ledger,
-    undefined,
+    routed.refusedLogins,
     {
       creditAdmission: ctx.readAccountCredits,
       onCreditSelected: (selected) => {
@@ -362,13 +367,10 @@ export async function admitLaneAccount(
           : null;
   // The app-server's audio transport allows an explicitly selected API key,
   // including a bound key profile. A doctor estimate cannot make that choice.
-  if (
-    harnessId === "codex" &&
-    profile === null &&
-    route === "managed_api_key" &&
-    ctx.authPreference(harnessId) === "auto" &&
-    ctx.input.attachments?.some((a) => a.kind === "file" && AUDIO_MIME_TYPES.includes(a.mime))
-  ) {
+  const defaultAuto =
+    harnessId === "codex" && profile === null && ctx.authPreference(harnessId) === "auto";
+  const audio = defaultAuto && carriesAudio(ctx.input.attachments);
+  if (audio && route === "managed_api_key") {
     throw Object.assign(
       new HarnessUnavailableError(
         "Codex audio cannot switch from Auto to an OpenAI API key. Choose the key explicitly or restore native ChatGPT sign-in; nothing was sent.",
@@ -383,12 +385,11 @@ export async function admitLaneAccount(
   const profileVerification = profile
     ? await ctx.credentials.selectedProfileBillingVerification(profile, ctx.probes)
     : null;
-  const pin = pinnedNativeAdmission(
-    ctx.diagnosticGeneration,
-    profile,
-    route,
-    ctx.authSources(harnessId),
-  );
+  const sources = ctx.authSources(harnessId);
+  const pin = pinnedNativeAdmission(ctx.diagnosticGeneration, profile, route, sources);
+  // Do not change which modes may run diagnostics. At zero budget, hold even text-only
+  // sends on a native Codex lane to its login. A missing source receipt proves no price.
+  const hold = audio || (defaultAuto && ctx.noPaidBudget && route === "vendor_native");
   const recent = ctx.probes.recentSelection(profile);
   return {
     quotaAdmission: {
@@ -398,6 +399,15 @@ export async function admitLaneAccount(
       profileVerification,
       ...(credit ? { credit } : {}),
       ...pin,
+      ...(hold
+        ? {
+            autoNativeOnly:
+              route === "vendor_native" && verifiedLogin(sources)
+                ? ("verified" as const)
+                : ("unknown" as const),
+          }
+        : {}),
+      ...setupTokenAdmission(profile, route, sources),
       ...(recent ? { recentTimeout: true as const } : {}),
     },
     paidFallback: ctx.paidFallback,

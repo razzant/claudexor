@@ -117,7 +117,7 @@ export async function runEquivalence(
           yield Buffer.from("test");
         })(),
       );
-      resource.finalize(upload.uploadId, undefined, "portable-finalize");
+      await resource.finalize(upload.uploadId, undefined, "portable-finalize");
       knownFinalizeTargets.set("portable-finalize", upload.uploadId);
       resource.create(
         { kind: "file", name: "open.txt", mime: "text/plain", sizeBytes: 0 },
@@ -247,7 +247,7 @@ export async function runEquivalence(
     // Legacy ResourceStore restores pending finalization in its constructor.
     // Match only that existing file-effect owner, without command/quota restart mutations.
     report.resourceEffects = await graph.obligations.completeOpen();
-    report.resources = compareResources({
+    report.resources = await compareResources({
       c,
       owners,
       store,

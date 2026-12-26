@@ -211,7 +211,7 @@ extension ThreadsScreen {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .tint(Theme.accent)
-                    .help("Let the agent drive a real browser (navigate / screenshot / read). Runs headed so you watch the real window live; navigation snapshots are recorded in the run.")
+                    .help("Let the agent drive a real browser (navigate / screenshot / read). Runs headed so you watch the real window live; screenshots, PDFs and downloads it saves stay with the run.")
                 }
                 if effectiveBrowserArmed {
                     Text("Agent browses in a real window · keeps \(effectiveAccess.label)")

@@ -28,7 +28,7 @@ import { Orchestrator, type OrchestratorDeps, type RunInput } from "./orchestrat
 import { OrchestratorCredentials } from "./orchestrator-credentials.js";
 import { InRunContinuity } from "./inrun-continuity.js";
 import { clearFailureArtifact, reconcileWorkProductTerminal } from "./terminalOutcome.js";
-import { sweepOrphanWorkspaces } from "../../cli/src/orphan-sweeper.js";
+import { sweepAndRemove } from "../../cli/src/test-support/sweep-and-remove.js";
 import { discardRunResult } from "../../control-api/src/run-discard.js";
 import { safeReadStructuredArtifact } from "../../control-api/src/run-artifact-read.js";
 import { controlRunResult } from "../../control-api/src/run-delivery-state.js";
@@ -492,7 +492,7 @@ it.each([
         { payload: { manual_cleanup_required: true, capture_refused: true } },
       ]);
     } else {
-      const actions = await sweepOrphanWorkspaces({ knownProjectRoots: () => [f.root] });
+      const actions = await sweepAndRemove();
       const purpose = options.continuation ? "for continueFrom" : "for inspection";
       for (const env of f.envelopes) {
         const key = `kept retained envelope ${env.task_id}/${env.attempt_id} under `;

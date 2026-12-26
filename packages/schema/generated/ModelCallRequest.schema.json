@@ -325,6 +325,19 @@
               "$ref": "#/definitions/ModelCallRequest/properties/model",
               "description": "User-supplied string that must contain visible content, not just whitespace."
             },
+            "cachePrefixMessages": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "description": "How many leading messages (the system and developer ones included) the caller will send again unchanged in its next step. A hint: a source that can puts one prompt-cache breakpoint where they end, and none where its installed client is not proven to forward one or caching is off. Never changes what the model reads."
+            },
+            "promptCacheTtl": {
+              "type": "string",
+              "enum": [
+                "5m",
+                "1h"
+              ],
+              "description": "Requested lifetime of every prompt-cache entry this step writes; a native override in the daemon's environment that forces another one wins. Omitted with cachePrefixMessages, an inherited native lifetime applies, else 5m; omitted alone, the source's native default stands. In appliedOptions: the one lifetime the usage reported for this step's writes."
+            },
             "maxOutputTokens": {
               "type": "integer",
               "exclusiveMinimum": 0

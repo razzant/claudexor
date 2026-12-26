@@ -1,5 +1,15 @@
 # @claudexor/util
 
+## 6.11.0
+
+## 6.10.0
+
+### Patch Changes
+
+- d014b6c: A delayed event-loop window now names its own three longest labeled sections and the time of its largest classes of work. The lifetime list of the 32 longest sections had stopped taking one-second sections after the first bad hour, so most long holds were logged without a cause. The sweeps of a retention pass that had no label are now counted as `retention.inventory`.
+
+## 6.9.0
+
 ## 6.8.0
 
 ## 6.7.0

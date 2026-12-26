@@ -7,7 +7,11 @@
 import { controlProblemError } from "./cli-error.js";
 import { ACCOUNT_CREDITS_HEADER } from "@claudexor/control-api";
 import { controlApiFetch, processExitCodeForRunStatus, type ControlApiAddress } from "./live.js";
-import { type RunOutcomeFacts, outcomeExitCode } from "@claudexor/schema";
+import {
+  CONTROL_THREAD_ATTACHMENTS_HEADER,
+  type RunOutcomeFacts,
+  outcomeExitCode,
+} from "@claudexor/schema";
 import {
   projectApplyEligibility,
   projectOutcomeBanner,
@@ -126,9 +130,12 @@ export async function fetchRunDetail(
       engine,
       includeEarlierAssistantOutput,
     );
-    res = accountCredits
-      ? await controlApiFetch(addr, path, { headers: { [ACCOUNT_CREDITS_HEADER]: "1" } })
-      : await controlApiFetch(addr, path);
+    res = await controlApiFetch(addr, path, {
+      headers: {
+        [CONTROL_THREAD_ATTACHMENTS_HEADER]: "1",
+        ...(accountCredits ? { [ACCOUNT_CREDITS_HEADER]: "1" } : {}),
+      },
+    });
   } catch {
     return null;
   }

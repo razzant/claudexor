@@ -31,6 +31,9 @@ export const WORK_ORDER = "WORK-ORDER-7f3a: build the dashboard";
 export interface ChainSpawn {
   label: string;
   nth: number;
+  /** "fake", or one of the fixture's `others`. */
+  harness: string;
+  /** The registered account; "default" on a harness that has none. */
   profile: string;
   resume: string | null;
   prompt: string;
@@ -48,6 +51,8 @@ export interface ChainFixture {
   stores: Record<string, string>;
   spawns: ChainSpawn[];
   adapter: HarnessAdapter;
+  /** More harnesses on the same script, each on its own CLI login. */
+  others: HarnessAdapter[];
   label: { current: string };
 }
 
@@ -77,6 +82,7 @@ export function movableStore(
 export function chainFixture(
   opts: {
     profiles: string[];
+    others?: string[];
     maxRetries?: number;
     fallbackModel?: string;
     continuity?: HarnessContinuityCapability;
@@ -121,13 +127,13 @@ export function chainFixture(
   );
   const spawns: ChainSpawn[] = [];
   const label = { current: "A" };
-  const adapter: HarnessAdapter = {
-    id: "fake",
+  const harness = (id: string): HarnessAdapter => ({
+    id,
     continuity: opts.continuity ?? movableStore(),
     async discover() {
       return HarnessManifest.parse({
-        id: "fake",
-        display_name: "fake",
+        id,
+        display_name: id,
         kind: "local_cli",
         provider_family: "local",
         capabilities: {
@@ -145,7 +151,7 @@ export function chainFixture(
     },
     async doctor() {
       return ConformanceReport.parse({
-        harness_id: "fake",
+        harness_id: id,
         status: "ok",
         enabled_intents: ["implement", "repair", "explain", "audit"],
         auth_sources: [
@@ -156,7 +162,7 @@ export function chainFixture(
     async probeCredentialProfile(profile) {
       return {
         profile_id: profile.profile_id,
-        harness_id: "fake",
+        harness_id: id,
         availability: "available",
         verification: "passed",
         verification_source: "local_store",
@@ -167,10 +173,11 @@ export function chainFixture(
       return ["m1", "m2"].map((id) => ({ id, label: null, context_window: null, routes: null }));
     },
     async *run(spec) {
-      const profile = spec.credential_profile!.profile_id;
+      const profile = spec.credential_profile?.profile_id ?? "default";
       const ctx: ChainSpawn = {
         label: label.current,
         nth: spawns.filter((s) => s.label === label.current).length + 1,
+        harness: id,
         profile,
         resume: spec.resume_session_id ?? null,
         prompt: spec.prompt,
@@ -183,7 +190,7 @@ export function chainFixture(
           session_id: spec.session_id,
           ts: new Date().toISOString(),
           credential_route: "vendor_native",
-          credential_profile_id: profile,
+          credential_profile_id: spec.credential_profile?.profile_id,
           ...ev,
         }) as HarnessEvent;
       const seed = (sid: string) => {
@@ -192,8 +199,9 @@ export function chainFixture(
       };
       yield* script({ ...ctx, spec, emit, seed });
     },
-  };
-  return { root, stores, spawns, adapter, label };
+  });
+  const others = (opts.others ?? []).map(harness);
+  return { root, stores, spawns, adapter: harness("fake"), others, label };
 }
 
 export interface ChainRun {
@@ -211,7 +219,7 @@ export async function runLabelled(
   f.label.current = label;
   const events: RunEvent[] = [];
   const result = await new Orchestrator({
-    registry: new Map([["fake", f.adapter]]),
+    registry: new Map([f.adapter, ...f.others].map((adapter) => [adapter.id, adapter] as const)),
     reviewers: [],
   }).run({
     repoRoot: f.root,

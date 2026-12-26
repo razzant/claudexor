@@ -137,7 +137,7 @@ async function fixture(
     operations.close();
     await sql.close();
   });
-  const upload = (body = request()): ModelPayloadRef =>
+  const upload = (body = request()): Promise<ModelPayloadRef> =>
     resources.publishModel(Buffer.from(JSON.stringify(body)));
   const terminal = async (id: string) => {
     await vi.waitFor(
@@ -204,7 +204,7 @@ describe("model operations over the existing daemon command substrate", () => {
         },
       }),
     );
-    const created = await f.operations.create(f.upload(), "connection-proof");
+    const created = await f.operations.create(await f.upload(), "connection-proof");
     const done = await f.terminal(created.id);
     expect(done).toMatchObject({
       state: "failed",
@@ -231,7 +231,7 @@ describe("model operations over the existing daemon command substrate", () => {
       usage: { input_tokens: null },
       cost: { knowledge: "unknown", cashUsd: null },
     });
-    const replay = await f.operations.create(f.upload(), "connection-proof");
+    const replay = await f.operations.create(await f.upload(), "connection-proof");
     expect(replay.id).toBe(created.id);
     expect(replay.dispatch).toEqual(done.dispatch);
     expect(f.operations.readResult(created.id).bytes.equals(stored.bytes)).toBe(true);
@@ -266,7 +266,7 @@ describe("model operations over the existing daemon command substrate", () => {
         },
       }),
     );
-    const created = await f.operations.create(f.upload(), "request-timeout");
+    const created = await f.operations.create(await f.upload(), "request-timeout");
     const done = await f.terminal(created.id);
     expect(done).toMatchObject({
       state: "failed",
@@ -305,7 +305,7 @@ describe("model operations over the existing daemon command substrate", () => {
         },
       };
     });
-    const ref = f.upload();
+    const ref = await f.upload();
     const publish = vi.spyOn(f.resources, "publishModel").mockImplementation(() => {
       throw new Error("fixture publication unavailable");
     });
@@ -397,7 +397,7 @@ describe("model operations over the existing daemon command substrate", () => {
       };
       const body = request();
       body.options.reasoningEffort = effortFixture.requested;
-      const ref = f.upload(body);
+      const ref = await f.upload(body);
       const captureQuery =
         captureEffortEvidence === undefined
           ? ""
@@ -543,25 +543,31 @@ describe("model operations over the existing daemon command substrate", () => {
         },
       };
     });
-    const legacy = await f.operations.create(f.upload(), "legacy-capture");
+    const legacy = await f.operations.create(await f.upload(), "legacy-capture");
     await f.terminal(legacy.id);
     expect(f.store.get(legacy.id)!.params).not.toHaveProperty("captureFailureEvidence");
     expect(JSON.parse(f.operations.readResult(legacy.id).bytes.toString())).not.toHaveProperty(
       "failureEvidence",
     );
-    expect((await f.operations.create(f.upload(), "legacy-capture", false)).id).toBe(legacy.id);
-    await expect(f.operations.create(f.upload(), "legacy-capture", true)).rejects.toMatchObject({
+    expect((await f.operations.create(await f.upload(), "legacy-capture", false)).id).toBe(
+      legacy.id,
+    );
+    await expect(
+      f.operations.create(await f.upload(), "legacy-capture", true),
+    ).rejects.toMatchObject({
       code: "idempotency_conflict",
     });
-    const modern = await f.operations.create(f.upload(), "modern-capture", true);
+    const modern = await f.operations.create(await f.upload(), "modern-capture", true);
     await f.terminal(modern.id);
     expect(f.store.get(modern.id)!.params).toHaveProperty("captureFailureEvidence", true);
     const captured = ModelCallResult.parse(
       JSON.parse(f.operations.readResult(modern.id).bytes.toString()),
     );
     expect(captured.failureEvidence?.bodyBase64).toBe(raw.toString("base64"));
-    expect((await f.operations.create(f.upload(), "modern-capture", true)).id).toBe(modern.id);
-    await expect(f.operations.create(f.upload(), "modern-capture")).rejects.toMatchObject({
+    expect((await f.operations.create(await f.upload(), "modern-capture", true)).id).toBe(
+      modern.id,
+    );
+    await expect(f.operations.create(await f.upload(), "modern-capture")).rejects.toMatchObject({
       code: "idempotency_conflict",
     });
     expect(captures).toEqual([undefined, true]);
@@ -578,7 +584,7 @@ describe("model operations over the existing daemon command substrate", () => {
     const f = await fixture();
     await expect(
       f.operations.create(
-        f.upload(),
+        await f.upload(),
         "credit-image",
         undefined,
         undefined,
@@ -590,9 +596,9 @@ describe("model operations over the existing daemon command substrate", () => {
     ).rejects.toMatchObject({ code: "unsupported_parameter" });
     expect(f.records()).toHaveLength(0);
     expect(f.sends).not.toHaveBeenCalled();
-    const submit = (target: Awaited<ReturnType<typeof fixture>>, key: string) =>
+    const submit = async (target: Awaited<ReturnType<typeof fixture>>, key: string) =>
       target.operations.create(
-        target.upload(),
+        await target.upload(),
         key,
         undefined,
         undefined,
@@ -607,7 +613,7 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(ModelOperationParams.parse(accepted.params).creditApproval).toEqual(approval);
     await f.terminal(created.id);
     expect((await submit(f, "credit-consent")).id).toBe(created.id);
-    await expect(f.operations.create(f.upload(), "credit-consent")).rejects.toMatchObject({
+    await expect(f.operations.create(await f.upload(), "credit-consent")).rejects.toMatchObject({
       code: "idempotency_conflict",
     });
     expect(f.records()).toHaveLength(1);
@@ -633,6 +639,65 @@ describe("model operations over the existing daemon command substrate", () => {
     });
     expect(stale.dispatch).not.toHaveProperty("creditAdmission");
     expect(refused.sends).not.toHaveBeenCalled();
+  });
+
+  it("publishes the model's limits only for an operation created with them", async () => {
+    const modelLimits = {
+      model: "test-model",
+      contextWindow: 200_000,
+      maxOutputTokens: 64_000,
+      firstInputTokens: 142,
+    };
+    const f = await fixture(async (_input, context) => {
+      await context.onDispatch(route);
+      return ModelCallResult.parse({ ...result(), modelLimits });
+    });
+    const api = new DaemonControlApiServer({
+      token: "fixture-control",
+      daemon: f.client,
+      services: {
+        createModelOperation: f.operations.create.bind(f.operations),
+        lookupModelOperation: async (...args) => f.operations.lookup(...args),
+        readModelResult: async (id) => f.operations.readResult(id),
+      },
+    });
+    const address = await api.start();
+    cleanup.push(() => api.stop());
+    const send = (path: string, key: string, request?: ModelPayloadRef) =>
+      fetch(`http://${address.host}:${address.port}/v2/model-operations${path}`, {
+        method: request ? "POST" : "GET",
+        headers: {
+          Authorization: "Bearer fixture-control",
+          "X-Claudexor-Protocol-Major": "3",
+          "Content-Type": "application/json",
+          "Idempotency-Key": key,
+        },
+        body: request && JSON.stringify({ request }),
+      });
+    const bytes = async (query: string, key: string) => {
+      const created = await send(query, key, await f.upload());
+      expect(created.status).toBe(202);
+      const { id } = ControlModelOperationDetail.parse(await created.json());
+      expect((await f.terminal(id)).state).toBe("succeeded");
+      return { id, text: await (await send(`/${id}/result`, key)).text() };
+    };
+    // Byte for byte what a client with the earlier strict schema always got.
+    const earlier = JSON.stringify(ModelCallResult.parse(result()));
+    for (const [query, key] of [
+      ["", "plain"],
+      ["?includeModelLimits=false", "declined"],
+      ["?captureRoutingEvidence=true&typedRefusals=true", "other-options"],
+    ] as const)
+      expect([key, (await bytes(query, key)).text]).toEqual([key, earlier]);
+    const asked = await bytes("?includeModelLimits=true", "asked");
+    expect(JSON.parse(asked.text)).toEqual({ ...JSON.parse(earlier), modelLimits });
+    // The choice is part of the operation's identity: a repeat gets the same one.
+    const again = await send("?includeModelLimits=true", "asked", await f.upload());
+    expect(await again.json()).toMatchObject({ id: asked.id });
+    const found = await send("/lookup?includeModelLimits=true", "asked", await f.upload());
+    expect(await found.json()).toMatchObject({ id: asked.id });
+    const other = await send("", "asked", await f.upload());
+    expect(await other.json()).toMatchObject({ code: "idempotency_conflict" });
   });
 
   it.each([false, true])("retains failure bytes through ACK (%s)", async (typedRefusals) => {
@@ -703,7 +768,7 @@ describe("model operations over the existing daemon command substrate", () => {
       "Content-Type": "application/json",
       "Idempotency-Key": "large-failure",
     };
-    const ref = f.upload();
+    const ref = await f.upload();
     const rejoin = (operations: ModelOperations, input: ModelPayloadRef, display?: boolean) =>
       operations.create(input, "large-failure", true, undefined, undefined, undefined, display);
     const query = typedRefusals
@@ -748,7 +813,7 @@ describe("model operations over the existing daemon command substrate", () => {
       expect(JSON.stringify(visible)).not.toContain(captured.failureEvidence!.bodyBase64);
     }
     expect(f.resources.listModelResources()).toHaveLength(1);
-    expect((await rejoin(f.operations, f.upload(), typedRefusals)).id).toBe(created.id);
+    expect((await rejoin(f.operations, await f.upload(), typedRefusals)).id).toBe(created.id);
     await expect(rejoin(f.operations, ref, !typedRefusals)).rejects.toMatchObject({
       code: "idempotency_conflict",
     });
@@ -806,7 +871,7 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(posts).toHaveBeenCalledTimes(1);
 
     // The same evidence-bearing resource follows ordinary unacknowledged expiry.
-    const pendingRef = resources.publishModel(bytes);
+    const pendingRef = await resources.publishModel(bytes);
     const pending = structuredClone(store.get(created.id)!);
     pending.id = "expiry-failure";
     store.accept({
@@ -850,7 +915,7 @@ describe("model operations over the existing daemon command substrate", () => {
           },
         };
       });
-      const created = await f.operations.create(f.upload(), `rejected-${outcome}`);
+      const created = await f.operations.create(await f.upload(), `rejected-${outcome}`);
       expect(await f.terminal(created.id)).toMatchObject({
         state: "failed",
         dispatch: { state: "response_received" },
@@ -898,7 +963,7 @@ describe("model operations over the existing daemon command substrate", () => {
     );
     const body = request();
     body.options.processingPreference = "economy";
-    const ref = f.upload(body);
+    const ref = await f.upload(body);
     const created = await f.operations.create(ref, "processing-refusal");
     const done = await f.terminal(created.id);
     expect(done).toMatchObject({
@@ -947,7 +1012,7 @@ describe("model operations over the existing daemon command substrate", () => {
       return { ...result(), outcome: "unknown", message: null, nativeContinuation };
     });
     const f = await fixture(invoke);
-    const ref = f.upload({ ...request(), nativeContinuation: null });
+    const ref = await f.upload({ ...request(), nativeContinuation: null });
     const created = await f.operations.create(ref, "turn-state-rejoin");
     const done = await f.terminal(created.id);
     expect(JSON.stringify(done)).not.toContain("private-turn-token");
@@ -976,7 +1041,7 @@ describe("model operations over the existing daemon command substrate", () => {
       });
       const address = await api.start();
       cleanup.push(() => api.stop());
-      const ref = f.resources.publishModel(
+      const ref = await f.resources.publishModel(
         Buffer.from(
           JSON.stringify({
             ...request(),
@@ -1010,13 +1075,13 @@ describe("model operations over the existing daemon command substrate", () => {
       const accepted = await fetch(endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({ request: f.upload() }),
+        body: JSON.stringify({ request: await f.upload() }),
       });
       expect(accepted.status).toBe(202);
       const created = ControlModelOperationDetail.parse(await accepted.json());
       await f.terminal(created.id);
       f.operations.acknowledge(created.id, f.operations.readResult(created.id).sha256);
-      const replacement = f.upload();
+      const replacement = await f.upload();
       f.resources.releaseModel(replacement);
       const syncRead = vi.spyOn(f.resources, "readModel");
       const asyncRead = vi.spyOn(f.resources, "readModelAsync");
@@ -1038,7 +1103,7 @@ describe("model operations over the existing daemon command substrate", () => {
   );
   it("keeps >10 MiB bodies out of the journal and preserves a result until explicit ACK", async () => {
     const f = await fixture();
-    const ref = f.upload(request("private-model-marker" + "x".repeat(11 * 1024 * 1024)));
+    const ref = await f.upload(request("private-model-marker" + "x".repeat(11 * 1024 * 1024)));
     const created = await f.operations.create(ref, "large");
     const done = await f.terminal(created.id);
     expect(done.state).toBe("succeeded");
@@ -1066,8 +1131,8 @@ describe("model operations over the existing daemon command substrate", () => {
 
   it("concurrent create and re-uploaded identical bytes retain one accepted invocation", async () => {
     const f = await fixture();
-    const first = f.upload();
-    const second = f.upload();
+    const first = await f.upload();
+    const second = await f.upload();
     const [a, b] = await Promise.all([
       f.operations.create(first, "same"),
       f.operations.create(second, "same"),
@@ -1078,12 +1143,12 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(f.records()).toHaveLength(1);
     expect(() => f.resources.readModel(first)).toThrow();
     expect(() => f.resources.readModel(second)).toThrow();
-    const replayRef = f.upload();
+    const replayRef = await f.upload();
     expect((await f.operations.create(replayRef, "same")).id).toBe(a.id);
     expect(() => f.resources.readModel(replayRef)).toThrow();
-    await expect(f.operations.create(f.upload(request("different")), "same")).rejects.toMatchObject(
-      { code: "idempotency_conflict" },
-    );
+    await expect(
+      f.operations.create(await f.upload(request("different")), "same"),
+    ).rejects.toMatchObject({ code: "idempotency_conflict" });
   });
 
   it("does not report model jobs as Agent Runs while normal capacity sees them", async () => {
@@ -1094,8 +1159,8 @@ describe("model operations over the existing daemon command substrate", () => {
       return result();
     });
     cleanup.push(async () => release());
-    const first = await f.operations.create(f.upload(), "first");
-    const secondRef = f.upload(request("second"));
+    const first = await f.operations.create(await f.upload(), "first");
+    const secondRef = await f.upload(request("second"));
     const second = await f.operations.create(secondRef, "second");
     expect(await f.client.list({ page: { limit: 200, state: null, cursor: null } })).toEqual([]);
     expect(f.operations.inspect(first.id).state).toBe("running");
@@ -1163,13 +1228,13 @@ describe("model operations over the existing daemon command substrate", () => {
       const text = await response.text();
       return { status: response.status, body: text ? JSON.parse(text) : null };
     };
-    const ackRef = f.upload(request("acked"));
+    const ackRef = await f.upload(request("acked"));
     const acked = await f.terminal((await f.operations.create(ackRef, "acked")).id);
     f.operations.acknowledge(acked.id, f.operations.readResult(acked.id).sha256);
     const ready = await f.terminal(
-      (await f.operations.create(f.upload(request("ready")), "ready")).id,
+      (await f.operations.create(await f.upload(request("ready")), "ready")).id,
     );
-    const tornRef = f.upload(request("torn"));
+    const tornRef = await f.upload(request("torn"));
     const torn = await f.terminal((await f.operations.create(tornRef, "torn")).id);
     expect(torn).toMatchObject({
       state: "interrupted",
@@ -1177,7 +1242,7 @@ describe("model operations over the existing daemon command substrate", () => {
       cost: null,
       usage: { input_tokens: null },
     });
-    const held = await f.operations.create(f.upload(request("hold")), "hold");
+    const held = await f.operations.create(await f.upload(request("hold")), "hold");
     await vi.waitFor(() => expect(posts).toHaveBeenCalledWith("hold"), { timeout: 10_000 });
     f.store.accept({
       id: "account-reset-aged",
@@ -1256,7 +1321,7 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(f.operations.readResult(held.id).bytes.length).toBeGreaterThan(0);
 
     // Documented boundary: after expiry, NEW bytes under the old key are a new request.
-    const again = await f.operations.create(f.upload(request("acked")), "acked");
+    const again = await f.operations.create(await f.upload(request("acked")), "acked");
     expect(again.id).not.toBe(acked.id);
     await f.terminal(again.id);
     expect(posts.mock.calls.filter(([content]) => content === "acked")).toHaveLength(2);
@@ -1312,7 +1377,7 @@ describe("model operations over the existing daemon command substrate", () => {
       WHEN (SELECT json_extract(CAST(inline AS TEXT),'$.dispatch.state') FROM blob WHERE sha256=NEW.result_sha)='started'
       BEGIN SELECT RAISE(ABORT,'fixture SQL write failed'); END`),
     );
-    const created = await f.operations.create(f.upload(), "dispatch-write-failed");
+    const created = await f.operations.create(await f.upload(), "dispatch-write-failed");
     const done = await f.terminal(created.id);
     expect(dispatchError).toMatchObject({
       message: expect.stringContaining("fixture SQL write failed"),
@@ -1330,7 +1395,7 @@ describe("model operations over the existing daemon command substrate", () => {
     expect(offset).toBeGreaterThanOrEqual(0);
     bytes[offset] = 0xff;
     await expect(
-      f.operations.create(f.resources.publishModel(bytes), "utf8"),
+      f.operations.create(await f.resources.publishModel(bytes), "utf8"),
     ).rejects.toMatchObject({
       code: "model_request_invalid",
       status: 400,
@@ -1346,7 +1411,7 @@ describe("model operations over the existing daemon command substrate", () => {
         yield Buffer.from("{}");
       })(),
     );
-    const ordinary = f.resources.finalize(upload.uploadId, undefined, "ordinary-final");
+    const ordinary = await f.resources.finalize(upload.uploadId, undefined, "ordinary-final");
     await expect(
       f.operations.create(
         { resourceId: ordinary.resourceId, sha256: ordinary.sha256, sizeBytes: ordinary.sizeBytes },
@@ -1376,7 +1441,7 @@ describe("model operations over the existing daemon command substrate", () => {
     }),
   ])("rejects invalid request bytes before command acceptance", async (body) => {
     const f = await fixture();
-    const ref = f.resources.publishModel(Buffer.from(body));
+    const ref = await f.resources.publishModel(Buffer.from(body));
     for (let repeat = 0; repeat < 2; repeat++) {
       await expect(f.operations.create(ref, "invalid-request")).rejects.toMatchObject({
         code: "model_request_invalid",
@@ -1390,7 +1455,7 @@ describe("model operations over the existing daemon command substrate", () => {
 
   it("reads a new request off the thread and keeps result GET synchronous", async () => {
     const f = await fixture();
-    const ref = f.upload();
+    const ref = await f.upload();
     const { gate, release } = holdOperation();
     const original = f.resources.readModelAsync.bind(f.resources);
     let entered = false;
@@ -1419,7 +1484,7 @@ describe("model operations over the existing daemon command substrate", () => {
 
   it("answers a same-key create whose read lost to an accepted overlap with that accepted handle", async () => {
     const f = await fixture();
-    const ref = f.upload();
+    const ref = await f.upload();
     const { gate, release } = holdOperation();
     const original = f.resources.readModelAsync.bind(f.resources);
     let reads = 0;
@@ -1441,7 +1506,7 @@ describe("model operations over the existing daemon command substrate", () => {
 
   it("preserves resource I/O failure instead of granting invalid-request authority", async () => {
     const f = await fixture();
-    const ref = f.upload();
+    const ref = await f.upload();
     const failure = Object.assign(new Error("resource unavailable"), { code: "EIO" });
     vi.spyOn(f.resources, "readModelAsync").mockImplementation(() => {
       throw failure;
@@ -1459,7 +1524,7 @@ describe("model operations over the existing daemon command substrate", () => {
       idempotencyKey: "malformed",
       clientId: "fixture",
     });
-    const created = await f.operations.create(f.upload(), "expiry");
+    const created = await f.operations.create(await f.upload(), "expiry");
     const done = await f.terminal(created.id);
     f.store.update("malformed", { state: "failed" });
     expect(f.operations.reconcileResources().errors).toEqual([]);
@@ -1499,7 +1564,7 @@ describe("model operations over the existing daemon command substrate", () => {
       firstSend.release();
       secondSend.release();
     });
-    const ref = f.upload();
+    const ref = await f.upload();
     const first = await f.operations.create(ref, "shared-first");
     const second = await f.operations.create(ref, "shared-second");
     firstSend.release();
@@ -1530,8 +1595,8 @@ describe("model operations over the existing daemon command substrate", () => {
       return result();
     });
     cleanup.push(async () => release());
-    const first = await f.operations.create(f.upload(), "shared-copy-first");
-    const secondRef = f.upload();
+    const first = await f.operations.create(await f.upload(), "shared-copy-first");
+    const secondRef = await f.upload();
     const second = await f.operations.create(secondRef, "shared-copy-second");
     expect((await f.operations.create(secondRef, "shared-copy-first")).id).toBe(first.id);
     expect(f.resources.readModel(secondRef).length).toBeGreaterThan(0);
@@ -1616,7 +1681,7 @@ describe("the requested model on failed operations (#649)", () => {
           await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({ request: ref }) })
         ).json(),
       );
-    const ref = f.upload();
+    const ref = await f.upload();
     const created = await create(ref);
     await f.terminal(created.id);
     const detail = ControlModelOperationDetail.parse(
@@ -1653,7 +1718,7 @@ describe("the requested model on failed operations (#649)", () => {
     expect(stored.problem).toEqual(detail.problem);
     // Terminal released the request; a same-key re-upload replays without reading it.
     expect(() => f.resources.readModel(ref)).toThrow();
-    expect(await create(f.upload())).toEqual(detail);
+    expect(await create(await f.upload())).toEqual(detail);
     expect(posts).toHaveBeenCalledTimes(1);
     await api.stop();
     await f.server.stop();
@@ -1686,7 +1751,7 @@ describe("the requested model on failed operations (#649)", () => {
         async () => new Response(`data: ${JSON.stringify({ type: "response.created" })}\n\n`),
       ),
     );
-    const created = await f.operations.create(f.upload(), "requested-model-unknown");
+    const created = await f.operations.create(await f.upload(), "requested-model-unknown");
     const done = await f.terminal(created.id);
     expect(done).toMatchObject({
       state: "interrupted",
@@ -1722,7 +1787,7 @@ describe("the requested model on failed operations (#649)", () => {
     const forged = await f.terminal(
       (
         await enqueue(
-          { kind: "model", request: f.upload(), requestedModel: "forged-model" },
+          { kind: "model", request: await f.upload(), requestedModel: "forged-model" },
           "raw-forged",
         )
       ).id,
@@ -1738,7 +1803,7 @@ describe("the requested model on failed operations (#649)", () => {
     expect(f.operations.readResult(forged.id).bytes.toString()).not.toContain("forged-model");
     // Bytes the engine parsed name their own model, whoever enqueued them.
     const parsed = await enqueue(
-      { kind: "model", request: f.upload({ ...request(), model: "bytes-model" }) },
+      { kind: "model", request: await f.upload({ ...request(), model: "bytes-model" }) },
       "raw-parsed",
     );
     expect((await f.terminal(parsed.id)).problem).toMatchObject({
@@ -1750,7 +1815,7 @@ describe("the requested model on failed operations (#649)", () => {
       ["raw-invalid", {}],
       ["raw-invalid-claimed", { requestedModel: "forged-model" }],
     ] as const) {
-      const bad = f.resources.publishModel(Buffer.from("{broken"));
+      const bad = await f.resources.publishModel(Buffer.from("{broken"));
       const invalid = await f.terminal(
         (await enqueue({ kind: "model", request: bad, ...claim }, key)).id,
       );
@@ -1763,7 +1828,7 @@ describe("the requested model on failed operations (#649)", () => {
       expect(JSON.stringify(invalid)).not.toContain("forged-model");
     }
     // A raw input nobody read names nothing.
-    const released = f.upload();
+    const released = await f.upload();
     f.resources.releaseModel(released);
     const unread = await f.terminal(
       (await enqueue({ kind: "model", request: released }, "raw-unread")).id,
@@ -1818,10 +1883,10 @@ describe("the requested model on failed operations (#649)", () => {
           body: JSON.stringify({ request: ref }),
         }),
       );
-    const holder = await f.operations.create(f.upload(), "slot-holder");
+    const holder = await f.operations.create(await f.upload(), "slot-holder");
     await vi.waitFor(() => expect(posts).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     const cancelBody = { ...request("cancel me"), model: "cancelled-model" };
-    const cancelRef = f.upload(cancelBody);
+    const cancelRef = await f.upload(cancelBody);
     const queued = await create(cancelRef, "queued-cancel");
     expect(queued).toMatchObject({ state: "queued", problem: null });
     const cancelled = await detail(
@@ -1859,8 +1924,8 @@ describe("the requested model on failed operations (#649)", () => {
       request: cancelRef,
       requestedModel: "cancelled-model",
     });
-    expect(await create(f.upload(cancelBody), "queued-cancel")).toEqual(cancelled);
-    const restartRef = f.upload({ ...request("restart me"), model: "restart-model" });
+    expect(await create(await f.upload(cancelBody), "queued-cancel")).toEqual(cancelled);
+    const restartRef = await f.upload({ ...request("restart me"), model: "restart-model" });
     const waiting = await create(restartRef, "queued-restart");
     expect(waiting.state).toBe("queued");
     // Stop aborts the holder; the queued operation stays queued until the next start.
@@ -1918,9 +1983,9 @@ describe("the requested model on failed operations (#649)", () => {
       return result();
     });
     cleanup.push(async () => release());
-    const holder = await f.operations.create(f.upload(), "read-holder");
+    const holder = await f.operations.create(await f.upload(), "read-holder");
     await vi.waitFor(() => expect(posts).toHaveBeenCalledTimes(1), { timeout: 10_000 });
-    const lostRef = f.upload({ ...request("lost"), model: "lost-model" });
+    const lostRef = await f.upload({ ...request("lost"), model: "lost-model" });
     const lost = await f.operations.create(lostRef, "lost-input");
     expect(lost.state).toBe("queued");
     // The validated input disappears before execution reads it.
@@ -1953,7 +2018,7 @@ describe("the requested model on failed operations (#649)", () => {
     cleanup.push(() => api.stop());
     const endpoint = `http://${address.host}:${address.port}/v2/model-operations`;
     const headers = { Authorization: "Bearer fixture-control", "X-Claudexor-Protocol-Major": "3" };
-    const ref = f.upload();
+    const ref = await f.upload();
     const legacyProblem = {
       code: "invalid_request",
       message: "legacy refusal",
@@ -2035,7 +2100,7 @@ it("publishes optional preparation timings at dispatch and freezes them before i
     return result();
   });
   cleanup.push(async () => release());
-  const started = await f.operations.create(f.upload(), "timing");
+  const started = await f.operations.create(await f.upload(), "timing");
   await dispatched;
   const during = f.operations.inspect(started.id, true).preparation!;
   expect(during.steps).toMatchObject({

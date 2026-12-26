@@ -6,7 +6,7 @@ import {
   planProjectionFor,
   projectAuthRoute,
 } from "./run-card-facts.js";
-import { budgetSnapshot } from "./run-budget-snapshot.js";
+import { budgetSnapshot, unsettledAttemptExecution } from "./run-budget-snapshot.js";
 import { runRepoRoot, applyEligibilityFor } from "./run-apply-projection.js";
 import { projectProcessScope, projectProcessScopeLater } from "./run-detail-scope.js";
 
@@ -40,6 +40,7 @@ import {
   projectRunFactsForDetail,
 } from "./run-facts-projection.js";
 import {
+  attachmentReadFact,
   CouncilProjection,
   AccessProfile,
   ControlReviewerPanelEntry,
@@ -285,6 +286,7 @@ export function detailFor(
     includeEarlierAssistantOutput,
     includeTimelineFacts,
     includeCreditAdmissions,
+    includeAttachmentReads,
   }: {
     retentionProblem?: string | null;
     includeFinalMessages?: boolean | undefined;
@@ -295,6 +297,9 @@ export function detailFor(
      * header, so each attempt also reports the credit admissions it actually
      * selected. Omitted readers keep the released strict shape. */
     includeCreditAdmissions?: boolean | undefined;
+    /** The reader sent the thread-attachments header: the count of files offered
+     * to Antigravity without observed read output. */
+    includeAttachmentReads?: boolean | undefined;
   } = {},
 ): ControlRunDetail {
   // Capture the resume fence before projection. Events arriving during queued
@@ -327,20 +332,21 @@ export function detailFor(
   const planProjection = planProjectionFor(rec, summary.mode);
   const telemetry = safeReadStructuredArtifact(rec, "final/telemetry.yaml", RunTelemetry);
   return ControlRunDetail.parse({
-    attemptExecution: telemetry?.attempts.map((attempt) => ({
-      attemptId: attempt.attempt_id,
-      harnessId: attempt.harness_id,
-      programs: attempt.programs,
-      processing: attempt.processing,
-      processingCostBasis: attempt.processing_cost_basis,
-      usageCost: attempt.usage_cost,
-      ...(includeCreditAdmissions === true
-        ? (() => {
-            const creditAdmissions = wireCreditAdmissions(attempt.credit_admissions);
-            return creditAdmissions === undefined ? {} : { creditAdmissions };
-          })()
-        : {}),
-    })),
+    attemptExecution:
+      telemetry?.attempts.map((attempt) => ({
+        attemptId: attempt.attempt_id,
+        harnessId: attempt.harness_id,
+        programs: attempt.programs,
+        processing: attempt.processing,
+        processingCostBasis: attempt.processing_cost_basis,
+        usageCost: attempt.usage_cost,
+        ...(includeCreditAdmissions === true
+          ? (() => {
+              const creditAdmissions = wireCreditAdmissions(attempt.credit_admissions);
+              return creditAdmissions === undefined ? {} : { creditAdmissions };
+            })()
+          : {}),
+      })) ?? unsettledAttemptExecution(rec, decision, facts),
     summary: {
       ...summary,
       outcomeFacts,
@@ -357,7 +363,7 @@ export function detailFor(
       hasApplyableChange: applyEligibility !== null,
     }),
     lastSeq,
-    artifacts: rec.runDir ? listArtifacts(rec.runDir) : [],
+    artifacts: rec.runDir ? listArtifacts(rec.runDir, true) : [],
     primaryOutput: retentionProblem
       ? { kind: "diagnostic", path: "events.jsonl", text: retentionProblem }
       : primaryOutput(rec, summary.mode, failure, runFacts, {
@@ -366,6 +372,7 @@ export function detailFor(
         }),
     // #307: the terminal's recorded outcome; a pointer only while its document has that size.
     ...(includeFinalMessages ? { finalMessages: readRunFinalMessages(rec, facts) } : {}),
+    ...(includeAttachmentReads ? attachmentReadFact(facts) : {}),
     timeline: timelineEvents(rec, facts.timeline, facts.integrity, {
       includeTimelineFacts: includeTimelineFacts === true,
     }),

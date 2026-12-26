@@ -373,6 +373,14 @@
                       }
                     ],
                     "description": "Server-computed informational pool verdict for one harness (unified account model): the first candidate in ordinary pool order for the configured default model, which a run's own pin, thread binding, model, mode, paid budget or auth preference can change."
+                  },
+                  "order": {
+                    "type": "string",
+                    "enum": [
+                      "default",
+                      "weekly_reset_first"
+                    ],
+                    "description": "Account order `next_up` was picked by: the stored one, or default where this harness cannot apply it. Sent only to a request with `X-Claudexor-Account-Order: 1`; an answer without it says nothing about the order."
                   }
                 },
                 "required": [
@@ -1099,14 +1107,12 @@
                                     "max_total_bytes": {
                                       "type": "integer",
                                       "exclusiveMinimum": 0,
-                                      "minimum": -9007199254740991,
                                       "maximum": 9007199254740991,
                                       "description": "Combined bytes of attachments matching this kind and MIME class."
                                     },
                                     "max_turn_bytes": {
                                       "type": "integer",
                                       "exclusiveMinimum": 0,
-                                      "minimum": -9007199254740991,
                                       "maximum": 9007199254740991,
                                       "description": "Combined bytes of all attachments whenever this class is used in the turn."
                                     }

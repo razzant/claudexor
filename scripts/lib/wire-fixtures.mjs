@@ -159,6 +159,22 @@ export function buildWireFixtures() {
     },
     createdAt: NOW,
   });
+  // The next account answered without the thread: its record could not be handed over.
+  add("thread-turn-continuity-degraded", "ControlThreadTurn", {
+    id: "tn-4",
+    threadId: "th-1",
+    runId: "run-5",
+    kind: "followup",
+    prompt: "continue",
+    continuity: {
+      kind: "fresh",
+      packetTurns: 0,
+      summarized: false,
+      laneSwitchedFrom: { harness: "claude", profileId: "exp-a" },
+      degraded: true,
+    },
+    createdAt: NOW,
+  });
   add("thread-turn-delegation", "ControlThreadTurn", {
     id: "tn-delegate",
     threadId: "th-1",
@@ -431,6 +447,7 @@ export function buildWireFixtures() {
     web: "live",
     authPreference: "subscription",
     profileLimitAction: "rotate",
+    profileOrder: "weekly_reset_first",
   });
 
   // POST /settings answers with the effective snapshot (GET's shape), not the
@@ -507,8 +524,10 @@ export function buildWireFixtures() {
         web: "live",
         authPreference: "subscription",
         profileLimitAction: "rotate",
+        profileOrder: "weekly_reset_first",
       },
     },
+    profileOrders: { codex: ["default", "weekly_reset_first"] },
   });
 
   // #118/#413: what each route was prepared with, and the scope of web evidence.

@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ModelCallRequest } from "@claudexor/schema";
 import { decodeStrictBase64 } from "./response-content.js";
-import { buildResponsesRequest, CODEX_CONTINUATION_FORMAT } from "./responses.js";
+import {
+  buildResponsesRequest,
+  CODEX_CONTINUATION_FORMAT,
+  type CodexModelError,
+} from "./responses.js";
 import { m4a, mp3, ogg, webm } from "./test-support/audio.js";
 import { chunk, fmt, riff, wav } from "./test-support/wav.js";
 
@@ -33,19 +37,22 @@ function project(...messages: unknown[]) {
   );
 }
 
-/** The refusal message, which never repeats the caller's media. */
+function problem(...messages: unknown[]) {
+  try {
+    project(...messages);
+  } catch (error) {
+    return (error as CodexModelError).problem;
+  }
+  throw new Error("The request was not refused.");
+}
+
+/** What an input refusal says before "Nothing was sent."; it never repeats the caller's media. */
 function refusal(media: string, ...messages: unknown[]): string {
-  let message = "";
-  expect(() => {
-    try {
-      project(...messages);
-    } catch (error) {
-      message = (error as Error).message;
-      throw error;
-    }
-  }).toThrow();
-  if (media.length >= 8) expect(message).not.toContain(media);
-  return message;
+  const refused = problem(...messages);
+  if (media.length >= 8) expect(JSON.stringify(refused)).not.toContain(media);
+  expect(refused).toMatchObject({ code: "unsupported_input", retryable: false });
+  expect(refused.message).toMatch(/ Nothing was sent\.$/);
+  return refused.message.replace(/ Nothing was sent\.$/, "");
 }
 
 describe("Codex caller-supplied audio", () => {
@@ -287,5 +294,121 @@ describe("Codex caller-supplied audio", () => {
     expect(refusal(longer, user(block(valid)), user(block(longer)))).toBe(
       "Audio at messages[1].content[0] lasts 1200.01 seconds; Codex accepts at most 1200 seconds (20 minutes) per recording.",
     );
+  });
+});
+
+describe("Codex refusal of one caller-supplied input", () => {
+  const pcm24 = riff([
+    chunk("fmt ", fmt({ bits: 24 })),
+    chunk("data", Buffer.alloc(6, 1)),
+  ]).toString("base64");
+  const image = (rest: object) => ({ type: "image_url", ...rest });
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const long = wav(1200 * 100 + 1, { rate: 100 }).toString("base64");
+  const text = { type: "text", text: "Compare the two takes." };
+
+  it.each([
+    ["the first", [text, block(pcm24), block(valid)], 1],
+    ["the second", [text, block(valid), block(pcm24)], 2],
+    ["the first of two", [text, block(pcm24), block(pcm24)], 1],
+  ])("names %s 24-bit recording by its place", (_case, content, partIndex) => {
+    const refused = problem(user(text), user(...content));
+    expect(refused).toMatchObject({
+      code: "unsupported_input",
+      message: `Audio at messages[1].content[${partIndex}] is not a complete 16-bit PCM WAV. Nothing was sent.`,
+      retryable: false,
+    });
+    expect(refused.context).toEqual({
+      messageIndex: 1,
+      partIndex,
+      reason: "audio_type",
+      modelInput: "encoding_invalid",
+      mimeType: "audio/wav",
+    });
+  });
+
+  it.each<[string, unknown, object]>([
+    [
+      "a damaged WAV header",
+      user(block(wav().subarray(0, -1).toString("base64"))),
+      { reason: "audio_type", modelInput: "encoding_invalid", mimeType: "audio/wav" },
+    ],
+    [
+      "bytes of another container",
+      user(compressed("mp3", valid)),
+      { reason: "audio_type", modelInput: "encoding_invalid", mimeType: "audio/mpeg" },
+    ],
+    [
+      "a format outside the five",
+      user(compressed("flac", valid)),
+      { reason: "audio_form", modelInput: "source_undeclared" },
+    ],
+    [
+      "damaged base64",
+      user(block(valid.slice(1))),
+      { reason: "audio_encoding", modelInput: "encoding_invalid" },
+    ],
+    [
+      "too many bytes",
+      user(block("A".repeat(69_905_072))),
+      { reason: "audio_too_large", modelInput: "limit_exceeded", maxBytes: 52_428_800 },
+    ],
+    [
+      "too long a recording",
+      user(block(long)),
+      { reason: "audio_too_long", modelInput: "limit_exceeded" },
+    ],
+    [
+      "audio in a system message",
+      { role: "system", content: [block(valid)] },
+      { reason: "audio_role", modelInput: "role_unsupported" },
+    ],
+    [
+      "an image in an assistant message",
+      { role: "assistant", content: [image({ image_url: png })] },
+      { reason: "image_role", modelInput: "role_unsupported" },
+    ],
+    [
+      "an image without a URL",
+      user(image({ image_url: { detail: "high" } })),
+      { reason: "image_form", modelInput: "source_undeclared" },
+    ],
+    [
+      "an unknown image detail",
+      user(image({ image_url: { url: png, detail: "huge" } })),
+      { reason: "image_detail", modelInput: "source_undeclared" },
+    ],
+    [
+      "a PDF, which this source does not take",
+      user({ type: "input_file", file_data: "data:application/pdf;base64,JVBERi0=" }),
+      { reason: "content_type", modelInput: "source_undeclared", blockType: "input_file" },
+    ],
+  ])("types %s as an input refusal", (_case, message, context) => {
+    const refused = problem(message);
+    expect(refused.code).toBe("unsupported_input");
+    expect(refused.message).toMatch(/ Nothing was sent\.$/);
+    expect(refused.context).toEqual({ messageIndex: 0, partIndex: 0, ...context });
+  });
+
+  it("counts the block over the limit as the one refused", () => {
+    const history = Array.from({ length: 128 }, () => user(block(valid)));
+    expect(problem(...history, user(text, block(valid))).context).toEqual({
+      messageIndex: 128,
+      partIndex: 1,
+      reason: "too_many_audio",
+      modelInput: "limit_exceeded",
+      maxCount: 128,
+    });
+  });
+
+  it("keeps a malformed request that no input caused as invalid_request", () => {
+    for (const messages of [
+      [user({ type: "text", text: 1 })],
+      [user({ type: "refusal", refusal: "no" })],
+      [{ role: "tool", content: "missing ID" }],
+      // The recording here is accepted; the text part is at fault.
+      [user(block(valid), { type: "text" })],
+    ])
+      expect(problem(...messages)).toMatchObject({ code: "invalid_request", context: {} });
   });
 });

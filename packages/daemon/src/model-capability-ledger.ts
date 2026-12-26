@@ -73,13 +73,23 @@ function modelRetryDigest(request: ModelCallRequest): string {
   const { account: _account, retryOfOperationId: _retry, ...generation } = request;
   return hash(generation);
 }
+/** Limits learned from an earlier result are no change of the catalog itself:
+ * they must not end the operations selected on the read before them. */
+function readEntry({
+  limitsObservation,
+  ...entry
+}: ControlModelCatalogResponse["models"][number]): Partial<
+  ControlModelCatalogResponse["models"][number]
+> {
+  return limitsObservation ? { ...entry, contextWindow: null, maxOutputTokens: null } : entry;
+}
 function catalogSignature(catalog: ControlModelCatalogResponse): string {
   return hash([
     catalog.accountFingerprint,
     catalog.capabilityFingerprint,
     catalog.clientVersion,
     catalog.clientVersionSource,
-    [...catalog.models].sort((a, b) => a.id.localeCompare(b.id)),
+    [...catalog.models].sort((a, b) => a.id.localeCompare(b.id)).map(readEntry),
   ]);
 }
 

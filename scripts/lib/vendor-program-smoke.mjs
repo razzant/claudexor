@@ -8,11 +8,57 @@ import {
 } from "../../packages/core/dist/index.js";
 import { HarnessRunSpec } from "../../packages/schema/dist/index.js";
 
+/** An exit status as its unsigned 32 bits: Windows' 2316632107, from winget, is
+ * also -1978335189. Null for a value that is no status; `>>>` alone would turn
+ * `"17"`, 17.5 or a list into one. */
+function exitBits(status) {
+  const fits = Number.isInteger(status) && status >= -(2 ** 31) && status < 2 ** 32;
+  return fits ? status >>> 0 : null;
+}
+
+/** One CLI child's JSON answer, read only if the child ended as that answer
+ * says: a complete receipt can precede a crash, a kill or a timeout. Every
+ * command the smoke runs prints one object. A refusal (`ok: false`) exits with
+ * its own `exitCode`, or 1 when that is 0, null or absent; any other answer
+ * exits 0. Only a caller that allows refusals gets one. */
+export function readCliReceipt(result, args, { refusal = false } = {}) {
+  const ending = [`exit ${result.status}`, result.signal, result.error].filter(Boolean).join(", ");
+  // The receipt on stdout carries the vendor's own lines; print it with stderr.
+  const failure = (reason) =>
+    new Error(
+      `${args.join(" ")} failed (${ending}): ${reason}\n--- stdout\n${result.stdout ?? ""}\n--- stderr\n${result.stderr ?? ""}`,
+    );
+  if (result.error || result.signal || typeof result.status !== "number")
+    throw failure("the CLI did not run to its own end");
+  let answer;
+  try {
+    answer = JSON.parse(result.stdout);
+  } catch {
+    throw failure("its stdout is not one JSON answer");
+  }
+  if (answer === null || typeof answer !== "object" || Array.isArray(answer))
+    throw failure("its stdout is not one JSON object");
+  const refused = answer.ok === false;
+  const exitCode = exitBits(answer.exitCode ?? 0);
+  if (exitCode === null) throw failure("its exitCode is not an exit status");
+  const expected = refused ? exitCode || 1 : 0;
+  if (exitBits(result.status) !== expected) throw failure(`its answer implies exit ${expected}`);
+  if (refused && !refusal) throw failure("the operation was refused");
+  return answer;
+}
+
 /** Match maintenance's second ask after a missing version; callers still
- * require exact agreement with the receipt's path and version. */
-export function inspectProgramSelection(inspect) {
-  const row = inspect();
-  return row.selection.version === null ? inspect() : row;
+ * require exact agreement with the receipt's path and version. The log keeps
+ * how each version check without an answer ended, as the inventory gives it. */
+export function inspectProgramSelection(inspect, log = console.log) {
+  const ask = () => {
+    const row = inspect();
+    if (row.selection.version === null)
+      log(`${row.harness} gave no version: ${row.actions.install.reason ?? "nothing is selected"}`);
+    return row;
+  };
+  const row = ask();
+  return row.selection.version === null ? ask() : row;
 }
 
 /** Exercise the native run's selector without login, a session or a version child. */
@@ -48,10 +94,10 @@ export function withValues(env, values) {
   return result;
 }
 
-/** #667: Cursor's Windows installer deletes %LOCALAPPDATA%\cursor-agent and
- * writes the user's PATH in the registry, which no private folder contains. It
- * runs only where that user is discarded with the machine: a GitHub-hosted
- * Windows runner. A self-hosted runner or any other machine refuses here. */
+/** #667: Cursor's Windows installer writes the user's PATH in the registry,
+ * which no private LOCALAPPDATA contains. Its proof runs only where that user
+ * is discarded with the machine: a GitHub-hosted Windows runner. A self-hosted
+ * runner or any other machine refuses here. */
 export function cursorInstallerRefusal(env, platform = process.platform) {
   if (platform !== "win32") return "Cursor's Windows installer runs only on Windows.";
   if (env.GITHUB_ACTIONS !== "true" || env.RUNNER_ENVIRONMENT !== "github-hosted")

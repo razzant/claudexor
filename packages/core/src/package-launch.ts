@@ -9,8 +9,9 @@ import {
 import type { HarnessCommand } from "./npm-launch.js";
 import { declaredPackageLaunchers, programPath } from "./program-registry.js";
 
-/** A declared package's answer for one candidate file. */
-export type PackageLaunch = { command: HarnessCommand } | { reason: string; image?: string };
+/** A declared package's answer for one candidate file; `vacant` when it has no build at all. */
+export type PackageLaunch =
+  { command: HarnessCommand } | { reason: string; image?: string; vacant?: true };
 
 /** A declared package launcher with its folders under one environment. */
 export interface PackageFolders {
@@ -129,7 +130,9 @@ function newestBuild(
   try {
     names = readdirSync(builds);
   } catch (error) {
-    return { reason: unread(builds, error) };
+    const reason = unread(builds, error);
+    const missing = (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+    return missing ? { reason, vacant: true } : { reason };
   }
   const dated = names.flatMap((name) => {
     const date = dateOf(declared, name, platform);
@@ -141,7 +144,7 @@ function newestBuild(
     }
     return [{ name, date }];
   });
-  if (!dated.length) return { reason: `${builds} has no installed build` };
+  if (!dated.length) return { reason: `${builds} has no installed build`, vacant: true };
   const newest = Math.max(...dated.map((build) => build.date));
   const tied = dated.filter((build) => build.date === newest).map((build) => build.name);
   if (tied.length > 1) {

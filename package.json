@@ -1,10 +1,10 @@
 {
   "name": "claudexor-monorepo",
-  "version": "6.8.0",
+  "version": "6.11.0",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@10.34.5",
+  "packageManager": "pnpm@10.34.10",
   "engines": {
     "node": ">=24.15.0"
   },

@@ -229,9 +229,16 @@ async function captureDirectory(input: DirectoryCaptureInput): Promise<CapturedW
   const entries: WorkspaceFileChange[] = [];
   const excluded = (path: string) =>
     (input.excludedPaths ?? []).some((prefix) => path === prefix || path.startsWith(prefix + "/"));
+  // The folder Claudexor made to hold an excluded child is no change either: it was not
+  // there before and holds nothing else. Any other entry in it makes it the run's own.
+  const madeForExcluded = (path: string) =>
+    !before.has(path) &&
+    after.get(path)?.kind === "directory" &&
+    (input.excludedPaths ?? []).some((prefix) => prefix.startsWith(path + "/")) &&
+    ![...after.keys()].some((other) => other.startsWith(path + "/") && !excluded(other));
   const observed = (input.observedPaths ?? []).filter((path) => path !== ".");
   for (const path of [...new Set([...before.keys(), ...after.keys(), ...observed])].sort()) {
-    if (excluded(path)) continue;
+    if (excluded(path) || madeForExcluded(path)) continue;
     const old = before.get(path);
     if (old?.kind === "file" && baseline.isolation === "envelope") {
       // An unchanged file's output already holds these bytes: verify, write nothing.

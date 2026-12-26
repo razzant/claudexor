@@ -8,13 +8,14 @@ import {
 } from "./budgetFailure.js";
 import type { CandidateRun } from "./candidateEvidence.js";
 import { captureRefusalNextActions } from "./captureRefusal.js";
-import { harnessFailureNextActions } from "./harnessFailure.js";
+import { dominantHarnessFailureCategory, harnessFailureNextActions } from "./harnessFailure.js";
 import {
   cancelledNextActions,
   type DeclaredFailure,
   type writeFailure,
 } from "./runTerminalResults.js";
 import { captureInspectionActions } from "./secretDiff.js";
+import { loginRefused, tryFailures } from "./transientClassify.js";
 
 /**
  * The convergence terminal names the last attempt (its harness and id, which
@@ -52,37 +53,39 @@ export function modeRefusalActions(
 }
 
 /** Remediation for the last convergence round; the caller still owns budget
- * and publication overrides. An old refusal never replaces a newer terminal. */
+ * and publication overrides. An old refusal never replaces a newer terminal.
+ * `accountRefused`: the vendor refused that round's billing or, finally, its
+ * login, so its remedy is the account's and never another round. */
 function convergenceFailureGuidance(
   lastRun: CandidateRun | null | undefined,
   facts: RunOutcomeFacts,
   decisionBlock: boolean,
   budgetSpeaks: boolean,
   admissionRefusal?: DeclaredFailure,
-): { billing: boolean; nextActions: string[] } {
+): { accountRefused: boolean; nextActions: string[] } {
   if (admissionRefusal !== undefined)
     return {
-      billing: false,
+      accountRefused: false,
       nextActions: admissionRefusal.nextActions ?? ["Inspect the route refusal and retained work"],
     };
   const capture = lastRun?.captureRefusal;
-  const billing =
+  const accountRefused =
     lastRun?.errored === true &&
-    lastRun.telemetry.billingRefused === true &&
+    (lastRun.telemetry.billingRefused === true || loginRefused(lastRun.telemetry)) &&
     facts.reason === "not_converged" &&
     !decisionBlock &&
     !budgetSpeaks &&
     !capture;
-  if (billing)
-    return {
-      billing,
-      nextActions: harnessFailureNextActions("config_error", lastRun.telemetry.transientFailures),
-    };
+  if (accountRefused) {
+    const failures = tryFailures(lastRun.telemetry);
+    const category = dominantHarnessFailureCategory(failures);
+    return { accountRefused, nextActions: harnessFailureNextActions(category, failures) };
+  }
   if (facts.lifecycle === "cancelled")
-    return { billing, nextActions: cancelledNextActions(facts.reason) };
+    return { accountRefused, nextActions: cancelledNextActions(facts.reason) };
   if (decisionBlock)
     return {
-      billing,
+      accountRefused,
       nextActions: [
         "Review the blocking findings on the run's turn",
         "Accept the risk to apply this exact patch, or discard the change",
@@ -90,7 +93,7 @@ function convergenceFailureGuidance(
     };
   if (facts.reason === "stuck_no_progress")
     return {
-      billing,
+      accountRefused,
       nextActions: [
         "Inspect the stable patch",
         "Inspect the failing gate output",
@@ -102,7 +105,7 @@ function convergenceFailureGuidance(
       ? modeRefusalActions(lastRun, lastRun?.declaredFailure)
       : undefined;
   return {
-    billing,
+    accountRefused,
     nextActions: capture
       ? captureRefusalNextActions(capture)
       : (modeActions ?? [
@@ -145,7 +148,7 @@ export function convergenceFailureDetails(input: {
   );
   const category = routeStopped
     ? "harness_unavailable"
-    : guidance.billing
+    : guidance.accountRefused
       ? "harness_error"
       : "internal";
   return {

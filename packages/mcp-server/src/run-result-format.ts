@@ -5,6 +5,7 @@
  */
 import {
   acceptedReceiptMetadata,
+  attachmentReadWarning,
   ControlRouteControl,
   readDecidingRoute,
   runFactsForReader,
@@ -38,7 +39,7 @@ export function formatRunResult(result: unknown): string {
       trailer.push(`jobId: ${r["jobId"]}`);
     if (typeof r["runDir"] === "string" && r["runDir"]) trailer.push(`artifacts: ${r["runDir"]}`);
     if (typeof r["status"] === "string" && r["status"]) trailer.push(`status: ${r["status"]}`);
-    trailer.push(...runRouteLines(r));
+    trailer.push(...runRouteLines(r), ...unreadAttachmentLines(r));
     const objectResult = r["objectResult"] as Record<string, unknown> | null | undefined;
     if (objectResult?.["patchView"] === "unavailable")
       trailer.push(
@@ -94,13 +95,21 @@ export function runRouteLines(r: Record<string, unknown>): string[] {
   return trailer;
 }
 
+/** The unread-attachment warning on both MCP surfaces. It is text only: the released structured
+ * result is strict and has no key for the count. */
+export function unreadAttachmentLines(r: Record<string, unknown>): string[] {
+  const warning = attachmentReadWarning(r["agyUnconfirmedAttachmentReadCount"]);
+  return warning ? [warning] : [];
+}
+
 /** Keep the default structured MCP payload readable by released strict clients. */
 export function mcpRunForReader(
   r: Record<string, unknown>,
   includeRouteReceipt = false,
 ): Record<string, unknown> {
-  const { route: _route, routeControls: _controls, ...legacy } = r;
-  const result = includeRouteReceipt ? r : legacy;
+  const { agyUnconfirmedAttachmentReadCount: _unread, ...enriched } = r;
+  const { route: _route, routeControls: _controls, ...legacy } = enriched;
+  const result = includeRouteReceipt ? enriched : legacy;
   const failure = result["failure"];
   return failure && typeof failure === "object" && !Array.isArray(failure)
     ? {

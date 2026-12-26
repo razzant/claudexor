@@ -478,7 +478,7 @@
                       "type": "string"
                     },
                     "default": [],
-                    "description": "Priority-ordered profile ids eligible for rotation; empty = every enabled profile of this harness in registry order."
+                    "description": "Priority-ordered profile ids eligible for rotation; empty = every enabled profile of this harness in registry order. Under order weekly_reset_first the list still says which accounts take part, and its own order only breaks ties in a rotation."
                   },
                   "headroom_threshold": {
                     "type": "number",
@@ -486,6 +486,13 @@
                     "maximum": 1,
                     "default": 1,
                     "description": "Preflight headroom bound: a selected profile whose active window is at/over this ratio triggers the limit action BEFORE spawn."
+                  },
+                  "order": {
+                    "type": "string",
+                    "enum": [
+                      "weekly_reset_first"
+                    ],
+                    "description": "Account order of this harness's automatic choices. weekly_reset_first = among accounts that may be chosen now, the one whose current seven-day quota window resets soonest goes first; accounts without a known date (an unused week has none) follow in the default order. Absent = the default order. An engine without this key refuses a config that has it: reset the order to default before installing an older engine."
                   }
                 },
                 "additionalProperties": false,

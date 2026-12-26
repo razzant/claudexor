@@ -238,6 +238,51 @@
           ],
           "description": "Requested-vs-observed model mismatch on a completed or incomplete terminal response; null or absent when they match or either side is unknown. The outcome is unchanged."
         },
+        "modelLimits": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S",
+              "description": "The model row these numbers stand on, as reported."
+            },
+            "contextWindow": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxOutputTokens": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "firstInputTokens": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "description": "Input tokens, cache reads and writes included, that the provider counted for the first response of this launch: the size of the prompt this request became. usage.input_tokens is the launch total and may add internal corrections. Neither a billing total nor a count of requests. Absent unless the stream proves that nothing came before that response and its responses add up to that total."
+            }
+          },
+          "required": [
+            "model",
+            "contextWindow",
+            "maxOutputTokens"
+          ],
+          "additionalProperties": false,
+          "description": "Only in a result whose operation was created with includeModelLimits=true. Context window and output limit in tokens that Claude Code states for the answering model in this result; the installed CLI's own number for that login, not a provider measurement. Absent when the result names none, as every request refused before generating, and for sources that report none."
+        },
         "usage": {
           "type": "object",
           "properties": {
@@ -458,6 +503,19 @@
             "cacheKey": {
               "$ref": "#/definitions/ModelCallResult/properties/message/anyOf/0/properties/tool_calls/items/properties/function/properties/name",
               "description": "User-supplied string that must contain visible content, not just whitespace."
+            },
+            "cachePrefixMessages": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "description": "How many leading messages (the system and developer ones included) the caller will send again unchanged in its next step. A hint: a source that can puts one prompt-cache breakpoint where they end, and none where its installed client is not proven to forward one or caching is off. Never changes what the model reads."
+            },
+            "promptCacheTtl": {
+              "type": "string",
+              "enum": [
+                "5m",
+                "1h"
+              ],
+              "description": "Requested lifetime of every prompt-cache entry this step writes; a native override in the daemon's environment that forces another one wins. Omitted with cachePrefixMessages, an inherited native lifetime applies, else 5m; omitted alone, the source's native default stands. In appliedOptions: the one lifetime the usage reported for this step's writes."
             },
             "maxOutputTokens": {
               "type": "integer",

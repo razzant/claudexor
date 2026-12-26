@@ -24,6 +24,7 @@ struct ThreadHistoryTests {
             let url = try #require(request.url)
             #expect(url.path == "/v2/threads/th-history/history")
             #expect(request.value(forHTTPHeaderField: "X-Claudexor-Claude-Turn-Replies") == "1")
+            #expect(request.value(forHTTPHeaderField: "X-Claudexor-Continuity-Degraded") == "1")
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             #expect(query.contains(URLQueryItem(name: "beforeTurnId", value: "mounted-edge")))
             #expect(query.contains(URLQueryItem(name: "limit", value: "20")))
@@ -58,6 +59,27 @@ struct ThreadHistoryTests {
         } catch let error as GatewayError {
             #expect(error.controlProblem?.code == "thread_history_cursor_stale")
         }
+    }
+
+    @Test func threadDetailAsksWhichTurnsRanWithoutEarlierMessages() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HistoryURLProtocol.self]
+        let client = GatewayClient(baseURL: URL(string: "http://history.invalid")!, token: "fixture",
+                                   session: URLSession(configuration: config))
+        defer { HistoryURLProtocol.handler = nil }
+        let thread = try JSONSerialization.jsonObject(with: fixture("thread-minimal"))
+        let turn = try JSONSerialization.jsonObject(with: fixture("thread-turn-continuity-degraded"))
+        let body: [String: Any] = ["thread": thread, "sessions": [Any](), "turns": [turn]]
+        let data = try JSONSerialization.data(withJSONObject: body)
+        HistoryURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            #expect(url.path == "/v2/threads/th-1")
+            #expect(request.value(forHTTPHeaderField: "X-Claudexor-Continuity-Degraded") == "1")
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        let detail = try await client.threadDetail(id: "th-1")
+        #expect(detail.turns.count == 1)
+        #expect(detail.turns.first?.continuity?.degraded == true)
     }
 
     @Test func sdkHistoryBindsReleasedRoutesOnlyToWhatEachTurnProves() async throws {

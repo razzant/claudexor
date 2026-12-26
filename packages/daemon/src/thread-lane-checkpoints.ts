@@ -56,6 +56,41 @@ export function findLaneCheckpoint(
   return checkpoints.find((c) => c.id === id)?.turn_id ?? null;
 }
 
+/** A lane that has not seen one of its thread's turns: the turn left it before any work, for
+ * another account, or ran there without the thread's record. */
+export interface LaneLeft {
+  harnessId: string;
+  profileId: string | null;
+  /** That turn. */
+  turnId: string | null;
+  /** The last turn that the session it resumed had seen; null when it opened a new one. */
+  seenTurnId: string | null;
+}
+
+/**
+ * The lane has not seen that turn (INV-137), whatever the start of a session recorded there:
+ * its checkpoint goes back to the turn it had seen, so a return to it is told everything since.
+ * A session opened by that turn never held the thread for certain. It goes stale, and the lane's
+ * next session is told the whole thread. A lane standing at any other turn did not start this one.
+ */
+export function leaveLaneMutation(
+  sessions: readonly Session[],
+  checkpoints: readonly LaneCheckpoint[],
+  { harnessId, profileId, turnId, seenTurnId }: LaneLeft,
+): { sessions: Session[]; checkpoints: LaneCheckpoint[] } {
+  const ofLane = (row: Session | LaneCheckpoint): boolean =>
+    row.harness_id === harnessId && (row.profile_id ?? null) === profileId;
+  const checkpoint = checkpoints.find(ofLane);
+  if (!checkpoint || checkpoint.turn_id !== turnId) return { sessions: [], checkpoints: [] };
+  if (!seenTurnId) {
+    const opened = sessions.filter((row) => ofLane(row) && row.state === "live");
+    return { sessions: opened.map(staleSession), checkpoints: [] };
+  }
+  const { thread_id: threadId } = checkpoint;
+  const seen = makeLaneCheckpoint(threadId, harnessId, profileId, seenTurnId);
+  return { sessions: [], checkpoints: [seen] };
+}
+
 /** Stamp a turn's continuity disclosure (validated), returning the next turn. */
 export function stampContinuity(turn: ThreadTurn, disclosure: ContinuityDisclosure): ThreadTurn {
   return ThreadTurnSchema.parse({
@@ -64,8 +99,23 @@ export function stampContinuity(turn: ThreadTurn, disclosure: ContinuityDisclosu
   });
 }
 
+/** harnessId -> the session a turn may resume. The engine boundary re-verifies its profile
+ * and, for a harness that binds a session to its folder, `originCwd`. */
+export type ResumeMap = Record<
+  string,
+  { sessionId: string; profileId: string | null; originCwd?: string }
+>;
+
+function resumable(sessionId: string, session: Session): ResumeMap[string] {
+  return {
+    sessionId,
+    profileId: session.profile_id ?? null,
+    ...(session.origin_cwd === undefined ? {} : { originCwd: session.origin_cwd }),
+  };
+}
+
 /**
- * Native resume map for a thread (INV-135): harnessId -> {sessionId, profile}.
+ * Native resume map for a thread (INV-135).
  * Resume never crosses credential profiles — a session recorded under one
  * profile (or the null engine default) is eligible ONLY for a turn running as
  * exactly that profile; the entry carries its profile so the engine boundary
@@ -75,8 +125,8 @@ export function resumeMapFrom(
   sessions: readonly Session[],
   threadId: string,
   profileId: string | null,
-): Record<string, { sessionId: string; profileId: string | null }> {
-  const map: Record<string, { sessionId: string; profileId: string | null }> = {};
+): ResumeMap {
+  const map: ResumeMap = {};
   for (const s of sessions) {
     if (
       s.thread_id === threadId &&
@@ -84,7 +134,7 @@ export function resumeMapFrom(
       s.native_session_id &&
       (s.profile_id ?? null) === profileId
     ) {
-      map[s.harness_id] = { sessionId: s.native_session_id, profileId: s.profile_id ?? null };
+      map[s.harness_id] = resumable(s.native_session_id, s);
     }
   }
   return map;
@@ -129,18 +179,15 @@ export function accountBindingsFrom(
  * RESOLVED account, so a pool switch away from the recorded account starts
  * fresh instead of crossing profiles (INV-135/137).
  */
-export function resumeMapAutoFrom(
-  sessions: readonly Session[],
-  threadId: string,
-): Record<string, { sessionId: string; profileId: string | null }> {
-  const map: Record<string, { sessionId: string; profileId: string | null }> = {};
+export function resumeMapAutoFrom(sessions: readonly Session[], threadId: string): ResumeMap {
+  const map: ResumeMap = {};
   const freshest: Record<string, string> = {};
   for (const s of sessions) {
     if (s.thread_id !== threadId || s.state !== "live" || !s.native_session_id) continue;
     const seen = freshest[s.harness_id];
     if (seen !== undefined && seen >= s.updated_at) continue;
     freshest[s.harness_id] = s.updated_at;
-    map[s.harness_id] = { sessionId: s.native_session_id, profileId: s.profile_id ?? null };
+    map[s.harness_id] = resumable(s.native_session_id, s);
   }
   return map;
 }
@@ -266,6 +313,7 @@ export function makeSessionRecord(
   nativeSessionId: string,
   observedModel: string | null | undefined,
   profileId: string | null,
+  originCwd?: string,
 ): Session {
   const now = nowIso();
   return SessionSchema.parse({
@@ -277,7 +325,11 @@ export function makeSessionRecord(
     }),
     profile_id: profileId,
     native_session_id: nativeSessionId,
-    last_observed_model: observedModel || existing?.last_observed_model || null,
+    last_observed_model:
+      observedModel ||
+      (existing?.native_session_id === nativeSessionId ? existing.last_observed_model : null),
+    // The engine names the folder on every record; an earlier session's never stands in for it.
+    origin_cwd: originCwd,
     resume_kind: "resume_by_id",
     state: "live",
     updated_at: now,

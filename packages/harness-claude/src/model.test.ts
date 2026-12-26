@@ -4,13 +4,15 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ControlModelCatalogResponse,
   CredentialProfile,
@@ -36,6 +38,8 @@ type SpawnRequest = Parameters<NonNullable<Deps["spawn"]>>[0];
 const ownedTmp = join(process.env.CLAUDEXOR_CONFIG_DIR as string, "claude-model-test");
 const locator = join(ownedTmp, "profiles", "a");
 mkdirSync(locator, { recursive: true });
+/** The locator as the adapter resolves it: `os.tmpdir()` is a symlink on macOS. */
+const configDir = realpathSync(locator);
 
 const profile = CredentialProfile.parse({
   profile_id: "claude-a",
@@ -74,6 +78,24 @@ const installed = (version: string | null = "2.1.340") => ({
   key: JSON.stringify(["/opt/claude/bin/claude", version]),
   versionSource: version === null ? ("unknown" as const) : ("remembered" as const),
 });
+
+/** The auth and inference seams never execute this selectable file. Vary its
+ * size to make replacement visible even on a volume with coarse times/inodes. */
+function replaceableLauncher(root: string) {
+  const bin = join(root, process.platform === "win32" ? "claude.exe" : "claude");
+  const replace = (revision: number) => {
+    const next = `${bin}.next`;
+    const bytes = Buffer.alloc(512 + revision);
+    bytes.write("MZ", 0, "latin1");
+    bytes.writeUInt32LE(0x80, 0x3c);
+    bytes.write("PE\0\0", 0x80, "latin1");
+    bytes.writeUInt16LE(process.arch === "arm64" ? 0xaa64 : 0x8664, 0x84);
+    writeFileSync(next, bytes, { mode: 0o700 });
+    renameSync(next, bin);
+  };
+  replace(0);
+  return { bin, replace };
+}
 
 const roots: string[] = [];
 /** Adapters subscribe to program observations; each is closed with its test. */
@@ -290,6 +312,169 @@ const weatherTool = {
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const pngUrl = `data:image/png;base64,${PNG.toString("base64")}`;
 
+describe("raw Claude native PDF", () => {
+  const mime = "application/pdf";
+  const a = Buffer.from("%PDF-1.7\nfixture-a\n").toString("base64");
+  const b = Buffer.from("%PDF-1.7\nfixture-b\n").toString("base64");
+  const url = (data: string) => `data:${mime};base64,${data}`;
+  const nested = { type: "file", file: { filename: "a\n\u2028.pdf", file_data: url(a) } };
+  const flat = { type: "input_file", file_data: url(b) };
+  const user = { role: "user", content: [nested] };
+
+  it.each(["pin", "auto"] as const)("carries byte-exact user and tool PDFs in %s", async (mode) => {
+    const observeProgram = vi.fn(async () => installed("2.1.353"));
+    const h = harness(hello, { observeProgram });
+    const ctx = context(h);
+    const account = mode === "pin" ? { mode, profileId: profile.profile_id } : { mode };
+    const messages = [
+      { role: "system", content: "Keep order." },
+      {
+        ...user,
+        content: [
+          { type: "text", text: '{"type":"document","document":1}' },
+          nested,
+          { type: "image_url", image_url: { url: pngUrl } },
+          { type: "text", text: "After image." },
+        ],
+      },
+      {
+        role: "assistant",
+        content: "I'll inspect it.",
+        tool_calls: [
+          { id: "call-1", type: "function", function: { name: "get_pdf", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "call-1", content: [flat] },
+      { role: "user", content: "What did the two PDFs show?" },
+    ];
+    const result = await h.adapter.invoke(request({ account, messages }), ctx);
+    expect(result.outcome).toBe("completed");
+    expect(result.route).toMatchObject({
+      credentialProfileId: "claude-a",
+      accountFingerprint: null,
+    });
+    expect(ctx.onDispatch).toHaveBeenCalledOnce();
+    expect(h.calls).toHaveLength(1);
+    const [call] = h.calls;
+    expect(observeProgram).toHaveBeenCalledWith(expect.anything(), call!.env, call!.bin, {
+      cwd: call!.cwd,
+    });
+    expect(call!.frame.type).toBe("user");
+    const blocks = call!.frame.message.content as Array<{ type: string; text?: string }>;
+    expect(blocks.filter(({ type }) => type !== "text")).toEqual([
+      { type: "document", source: { type: "base64", media_type: mime, data: a } },
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: PNG.toString("base64") },
+      },
+      { type: "document", source: { type: "base64", media_type: mime, data: b } },
+    ]);
+    expect(blocks[0]?.text).toMatch(/"filename":"a\\n\\u2028\.pdf"}$/);
+    expect(blocks[2]?.text).toBe(',{"type":"image","image":1}');
+    expect(blocks[6]?.text).toBe(
+      '{"role":"tool","tool_call_id":"call-1","content":[{"type":"document","document":2}',
+    );
+    expect(blocks[9]?.text).toBe('{"role":"user","content":"What did the two PDFs show?"}\n');
+    expect(call!.input).not.toContain("data:application/pdf");
+    expect(call!.args).toContain("--no-session-persistence");
+  });
+
+  it.each([
+    ["2.1.352", {}],
+    ["2.1.352", { cachePrefixMessages: 1 }],
+    [null, {}],
+  ])("refuses before launch with CLI version %s and options %j", async (version, options) => {
+    const h = harness(hello, { observeProgram: async () => installed(version) });
+    const ctx = context(h);
+    const result = await h.adapter.invoke(request({ messages: [user], options }), ctx);
+    expect(result.problem).toMatchObject({
+      code: "unsupported_input",
+      context: {
+        reason: "pdf_cli_version",
+        installedVersion: version,
+        modelInput: "source_undeclared",
+      },
+    });
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["2.1.354", undefined],
+    ["2.1.355", { type: "ephemeral", ttl: "5m" }],
+  ])("with a cache prefix, CLI %s gets the exact PDF and the mark %j", async (version, mark) => {
+    for (const name of Object.keys(process.env))
+      if (/PROMPT_CACH/.test(name)) vi.stubEnv(name, undefined);
+    const h = harness(hello, { observeProgram: async () => installed(version) });
+    const messages = [user, { role: "user", content: "clock" }];
+    const result = await h.adapter.invoke(
+      request({ messages, options: { cachePrefixMessages: 1 } }),
+      context(h),
+    );
+    expect(result.outcome).toBe("completed");
+    expect(h.calls).toHaveLength(1);
+    const blocks = h.calls[0]!.frame.message.content as Array<Record<string, unknown>>;
+    expect(blocks.map(({ type }) => type)).toEqual(["text", "document", "text", "text"]);
+    expect(blocks[1]).toEqual({
+      type: "document",
+      source: { type: "base64", media_type: mime, data: a },
+    });
+    expect(blocks.map((block) => block.cache_control)).toEqual([
+      undefined,
+      undefined,
+      mark,
+      undefined,
+    ]);
+  });
+
+  it.each(["pin", "auto"] as const)("refuses missing account/model proof in %s", async (mode) => {
+    const h = harness(hello, { observeProgram: async () => installed("2.1.353") });
+    const ctx = context(h);
+    ctx.catalog = await h.adapter.catalog({ profile, signal: ctx.signal });
+    expect(ctx.catalog).toMatchObject({
+      provenance: "claude_cli_initialize",
+      accountFingerprint: null,
+    });
+    expect(ctx.catalog.models.every((model) => model.inputModalities.length === 0)).toBe(true);
+    const pin = mode === "pin";
+    const result = await h.adapter.invoke(
+      request({
+        account: pin ? { mode, profileId: profile.profile_id } : { mode },
+        inputRequirements: {
+          modalities: ["file"],
+          ...(pin ? { accountFingerprint: "witness" } : {}),
+        },
+        messages: [user],
+      }),
+      ctx,
+    );
+    expect(result.problem).toMatchObject({
+      code: "input_requirements_unmet",
+      context: { inputRequirement: pin ? "account_unknown" : "catalog_unverified" },
+    });
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("refuses an old version observation when the actual launcher changed", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cx-claude-pdf-launcher-"));
+    roots.push(root);
+    const { bin, replace } = replaceableLauncher(root);
+    const h = harness(hello, {
+      resolveBin: () => bin,
+      observeProgram: async () => {
+        replace(1);
+        return installed("2.1.353");
+      },
+    });
+    const ctx = context(h);
+    const result = await h.adapter.invoke(request({ messages: [user] }), ctx);
+    expect(result.problem?.code).toBe("auth_changed");
+    expect(ctx.onDispatch).not.toHaveBeenCalled();
+    expect(h.calls).toHaveLength(0);
+  });
+});
+
 describe("createClaudeModelAdapter", () => {
   it("declares the claude source with advisory inventory absence", () => {
     const { adapter } = harness(() => ok(""));
@@ -301,6 +486,15 @@ describe("createClaudeModelAdapter", () => {
         mime_types: ["image/png", "image/jpeg", "image/gif", "image/webp"],
         max_bytes: 5 * 1024 * 1024,
         max_count: 20,
+        transport: "base64_stream",
+        roles: ["user", "tool"],
+      },
+      {
+        kind: "file",
+        mime_types: ["application/pdf"],
+        max_bytes: 20 * 1024 * 1024,
+        max_count: 10,
+        max_turn_bytes: 20 * 1024 * 1024,
         transport: "base64_stream",
         roles: ["user", "tool"],
       },
@@ -419,7 +613,7 @@ describe("createClaudeModelAdapter", () => {
     expect(existsSync(dirname(promptFile))).toBe(false);
     expect(readdirSync(h.scratchRoot)).toEqual(["cwd"]);
     // The vendor CLI keeps custody of the profile's own login.
-    expect(call.env.CLAUDE_CONFIG_DIR).toBe(locator);
+    expect(call.env.CLAUDE_CONFIG_DIR).toBe(configDir);
     expect(call.env.ANTHROPIC_API_KEY).toBeNull();
     expect(call.env.CLAUDE_CODE_OAUTH_TOKEN).toBeNull();
     expect(call.env.ANTHROPIC_BASE_URL).toBeNull();
@@ -431,8 +625,8 @@ describe("createClaudeModelAdapter", () => {
     // in its own environment, before the one launch.
     expect(h.order).toEqual(["auth", "auth", "dispatch", "spawn"]);
     expect(h.probeAuthStatus.mock.calls[1]![1]).toMatchObject({
-      configDir: locator,
-      env: { CLAUDE_CONFIG_DIR: locator, ANTHROPIC_API_KEY: null },
+      configDir,
+      env: { CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: null },
     });
   });
 
@@ -457,7 +651,7 @@ describe("createClaudeModelAdapter", () => {
         anthropic_model: null,
         CLAUDE_CODE_USE_BEDROCK: null,
         CLAUDE_CODE_OAUTH_REFRESH_TOKEN: null,
-        CLAUDE_CONFIG_DIR: locator,
+        CLAUDE_CONFIG_DIR: configDir,
       });
   });
 
@@ -802,44 +996,53 @@ describe("createClaudeModelAdapter", () => {
   it("refuses an image it cannot carry exactly before dispatch, never stripping it", async () => {
     const cases: Array<[unknown, string, string]> = [
       [
+        { type: "input_file", file_data: "data:application/pdf;base64,AAAA" },
+        "pdf_encoding",
+        "encoding_invalid",
+      ],
+      [
         { type: "image_url", image_url: { url: "https://example.com/a.png" } },
-        "unsupported_input",
         "image_url_not_data",
+        "source_undeclared",
       ],
       [
         { type: "image_url", image_url: { url: pngUrl, detail: "high" } },
-        "unsupported_input",
         "image_detail",
+        "source_undeclared",
       ],
       [
         { type: "input_image", image_url: `data:image/jpeg;base64,${PNG.toString("base64")}` },
-        "invalid_request",
-        "",
+        "image_encoding",
+        "encoding_invalid",
       ],
       [
         {
           type: "image_url",
           image_url: { url: `data:image/svg+xml;base64,${PNG.toString("base64")}` },
         },
-        "unsupported_input",
         "image_type",
+        "source_undeclared",
       ],
       [
-        { type: "input_file", file_data: "data:application/pdf;base64,AAAA" },
-        "unsupported_input",
-        "content_type",
+        { type: "input_file", file_url: "https://example.invalid/document.pdf" },
+        "pdf_form",
+        "source_undeclared",
       ],
     ];
-    for (const [block, code, reason] of cases) {
+    for (const [block, reason, modelInput] of cases) {
       const h = harness(hello);
       const ctx = context(h);
       const result = await h.adapter.invoke(
         request({ messages: [{ role: "user", content: [{ type: "text", text: "Look" }, block] }] }),
         ctx,
       );
-      expect(result.problem?.code).toBe(code);
-      if (reason)
-        expect(result.problem?.context).toMatchObject({ reason, messageIndex: 0, partIndex: 1 });
+      expect(result.problem?.code).toBe("unsupported_input");
+      expect(result.problem?.context).toMatchObject({
+        reason,
+        modelInput,
+        messageIndex: 0,
+        partIndex: 1,
+      });
       expect(ctx.onDispatch).not.toHaveBeenCalled();
     }
     const h = harness(hello);
@@ -851,7 +1054,10 @@ describe("createClaudeModelAdapter", () => {
       }),
       context(h),
     );
-    expect(assistantImage.problem?.code).toBe("invalid_request");
+    expect(assistantImage.problem).toMatchObject({
+      code: "unsupported_input",
+      context: { reason: "image_role", modelInput: "role_unsupported" },
+    });
     expect(h.calls).toHaveLength(0);
   });
 
@@ -882,7 +1088,7 @@ describe("createClaudeModelAdapter", () => {
     ] as const) {
       const { result, h, ctx } = await run([...messages]);
       expect(result.problem?.code).toBe("unsupported_input");
-      expect(result.problem?.context).toMatchObject({ reason });
+      expect(result.problem?.context).toMatchObject({ reason, modelInput: "limit_exceeded" });
       expect(h.calls).toHaveLength(0);
       expect(ctx.onDispatch).not.toHaveBeenCalled();
     }
@@ -1021,6 +1227,448 @@ describe("createClaudeModelAdapter", () => {
     );
     expect(bound.modelMismatch).toBeNull();
   });
+
+  /** A `modelUsage` row as recorded CLIs report it (fixtures/). */
+  const stated = (contextWindow: number, maxOutputTokens = 64_000, costBasis = "list") => ({
+    contextWindow,
+    maxOutputTokens,
+    costBasis,
+    provider: "firstParty",
+  });
+
+  it("returns the limits the CLI states for the answering model, never assumed ones", async () => {
+    const limits = async (modelUsage: unknown, extra: Record<string, unknown> = {}) => {
+      const h = harness(() =>
+        ok(frames(init(), text("Hi", "msg_1"), success({ result: "Hi", modelUsage, ...extra }))),
+      );
+      return ModelCallResult.parse(await h.adapter.invoke(request(), context(h))).modelLimits;
+    };
+    const own = { model: "claude-haiku-5-5", contextWindow: 200_000, maxOutputTokens: 64_000 };
+    expect(await limits({ "claude-haiku-5-5": stated(200_000) })).toEqual(own);
+    // Another model's row is a helper's, whatever its window.
+    expect(
+      await limits({ "claude-opus-5-5": stated(1_000_000), "claude-haiku-5-5": stated(200_000) }),
+    ).toEqual(own);
+    // The answer may be named by its dated snapshot.
+    expect(await limits({ "claude-haiku-5-5-20260901": stated(200_000) })).toEqual({
+      ...own,
+      model: "claude-haiku-5-5-20260901",
+    });
+    for (const modelUsage of [
+      undefined,
+      {},
+      { "claude-haiku-5-5": { costBasis: "list" } },
+      { "claude-haiku-5-5": stated(0, 0) },
+      { "claude-opus-5-5": stated(1_000_000) },
+      // A model the CLI does not know: its numbers are a default.
+      { "claude-haiku-5-5": stated(1_000_000, 32_000, "unknown") },
+      // Two rows of one model: neither is chosen.
+      {
+        "claude-haiku-5-5": stated(200_000),
+        "claude-haiku-5-5-20260901": stated(1_000_000),
+      },
+    ])
+      expect(await limits(modelUsage)).toBeUndefined();
+    // The correction of a structured reply overflowed: the window travels with it.
+    const overflowed = harness(() =>
+      ok(
+        frames(
+          init(),
+          text("{", "msg_1"),
+          success({
+            is_error: true,
+            terminal_reason: "blocking_limit",
+            api_error: "prompt_too_long",
+            result: "Prompt is too long",
+            modelUsage: { "claude-haiku-5-5": stated(200_000) },
+          }),
+        ),
+      ),
+    );
+    expect(await overflowed.adapter.invoke(request(), context(overflowed))).toMatchObject({
+      outcome: "incomplete",
+      modelLimits: own,
+      problem: { code: "context_overflow" },
+    });
+    // A cut capture may hide the row that contradicts this one.
+    const cut = harness(() => ({
+      ...ok(
+        frames(
+          init(),
+          text("Hi", "msg_1"),
+          success({ result: "Hi", modelUsage: { "claude-haiku-5-5": stated(200_000) } }),
+        ),
+      ),
+      stdoutEnded: false,
+    }));
+    expect((await cut.adapter.invoke(request(), context(cut))).modelLimits).toBeUndefined();
+  });
+
+  /** One response frame that states its input: fresh, read from and written to the cache. */
+  const counted = (
+    id: string,
+    [fresh, read, written]: [number, number, number?],
+    value = "Hi",
+    model?: string,
+  ) => {
+    const frame = assistant([{ type: "text", text: value }], model, id);
+    return {
+      ...frame,
+      message: {
+        ...frame.message,
+        usage: {
+          input_tokens: fresh,
+          cache_read_input_tokens: read,
+          ...(written === undefined ? {} : { cache_creation_input_tokens: written }),
+          output_tokens: 1,
+        },
+      },
+    };
+  };
+  const total = (fresh: number, read: number, written: number) => ({
+    ...usage,
+    input_tokens: fresh,
+    cache_read_input_tokens: read,
+    cache_creation_input_tokens: written,
+  });
+  /** A turn the CLI adds itself, as when it asks for a corrected structured reply. */
+  const correction = {
+    type: "user",
+    message: { role: "user", content: [{ type: "text", text: "Call StructuredOutput." }] },
+    parent_tool_use_id: null,
+  };
+  const listed = { "claude-haiku-5-5": stated(200_000) };
+
+  it("states the first response's input as this prompt's size, not the total of a corrected launch", async () => {
+    const run = async (sent: unknown[], extra: Record<string, unknown>) => {
+      const h = harness(() =>
+        ok(frames(init(), ...sent, success({ result: "Hi", modelUsage: listed, ...extra }))),
+      );
+      return ModelCallResult.parse(await h.adapter.invoke(request(), context(h)));
+    };
+    const own = { model: "claude-haiku-5-5", contextWindow: 200_000, maxOutputTokens: 64_000 };
+    // Both frames of the one response repeat its counts, cache included.
+    const plain = await run(
+      [counted("msg_1", [12, 100, 30], ""), counted("msg_1", [12, 100, 30])],
+      {
+        usage: total(12, 100, 30),
+      },
+    );
+    expect(plain.modelLimits).toEqual({ ...own, firstInputTokens: 142 });
+    // Two corrections: the launch read 142 + 150 + 160 tokens, the prompt was 142.
+    const corrected = await run(
+      [
+        counted("msg_1", [12, 100, 30]),
+        correction,
+        counted("msg_2", [8, 142, 0]),
+        correction,
+        counted("msg_3", [10, 150, 0]),
+      ],
+      { usage: total(30, 392, 30) },
+    );
+    expect(corrected.usage.input_tokens).toBe(452);
+    expect(corrected.modelLimits).toEqual({ ...own, firstInputTokens: 142 });
+    // A failed correction does not change what the first response read.
+    const failed = await run(
+      [counted("msg_1", [12, 100, 30]), correction, counted("msg_2", [8, 142, 0])],
+      {
+        usage: total(20, 242, 30),
+        subtype: "error_max_structured_output_retries",
+        is_error: true,
+      },
+    );
+    expect(failed).toMatchObject({ outcome: "incomplete", modelLimits: { firstInputTokens: 142 } });
+  });
+
+  it("names no first input the stream does not prove", async () => {
+    const first = counted("msg_1", [12, 100, 30]);
+    const usage = total(12, 100, 30);
+    const both = total(20, 242, 30);
+    const later = counted("msg_2", [8, 142, 0]);
+    const synthetic = assistant([{ type: "text", text: "API Error" }], "<synthetic>", "msg_0");
+    const side = { ...counted("msg_0", [1, 1, 1]), parent_tool_use_id: "toolu_1" };
+    const compacted = { type: "system", subtype: "compact_boundary", compact_metadata: {} };
+    const cases: Record<string, [unknown[], Record<string, unknown>?]> = {
+      "no counts on the response": [[text("Hi", "msg_1")]],
+      "a part of the input unreported": [[counted("msg_1", [12, 100])]],
+      "a zero count": [[counted("msg_1", [0, 0, 0])], { usage: total(0, 0, 0) }],
+      "frames of one response that disagree": [[first, counted("msg_1", [13, 100, 30])]],
+      "a later frame that states none": [[first, text("Hi", "msg_1")]],
+      "a total below it": [[first], { usage: total(2, 100, 30) }],
+      "a total no visible response explains": [[first], { usage: both }],
+      "a launch that reports no total": [[first], { usage: {} }],
+      "a correction whose own input is unknown": [
+        [first, correction, text("Hi", "msg_2")],
+        { usage: both },
+      ],
+      "a turn before it": [[correction, first]],
+      "a turn of the CLI's own before it": [[synthetic, first]],
+      "a side chain before it": [[side, first]],
+      "a retry before it": [[retry, first]],
+      "a retry after it": [[first, retry, later], { usage: both }],
+      "a resumed cut": [[first, resume(), later], { usage: both }],
+      "the CLI's own compaction": [[compacted, first]],
+      "a second start": [[init(), first]],
+      "another model's first response": [
+        [counted("msg_1", [12, 100, 30], "Hi", "claude-opus-5-5"), correction, later],
+        { usage: both },
+      ],
+    };
+    for (const [name, [sent, extra]] of Object.entries(cases)) {
+      const h = harness(() =>
+        ok(frames(init(), ...sent, success({ result: "Hi", modelUsage: listed, usage, ...extra }))),
+      );
+      const { modelLimits } = await h.adapter.invoke(request(), context(h));
+      expect(modelLimits, name).toMatchObject({ contextWindow: 200_000 });
+      expect(modelLimits, name).not.toHaveProperty("firstInputTokens");
+    }
+    // A proven substitution keeps the answering model's limits and sizes nothing.
+    const other = harness(() =>
+      ok(
+        frames(
+          init(),
+          counted("msg_1", [12, 100, 30], "Hi", "claude-opus-5-5"),
+          success({ result: "Hi", modelUsage: { "claude-opus-5-5": stated(1_000_000) }, usage }),
+        ),
+      ),
+    );
+    const catalog = await other.adapter.catalog({ profile, signal: new AbortController().signal });
+    const swapped = await other.adapter.invoke(
+      request(),
+      context(other, { catalog, catalogRead: catalog }),
+    );
+    expect(swapped.modelMismatch).toEqual({ requested: "haiku", observed: "claude-opus-5-5" });
+    expect(swapped.modelLimits).toEqual({
+      model: "claude-opus-5-5",
+      contextWindow: 1_000_000,
+      maxOutputTokens: 64_000,
+    });
+  });
+
+  it("never takes one context selection's window for another's", async () => {
+    const [plain, long] = ["claude-haiku-5-5", "claude-haiku-5-5[1m]"];
+    /** What one step states, and what the login's next catalog then repeats. */
+    const step = async (model: string, usage: Record<string, number>, rows: HarnessModel[]) => {
+      const h = harness(
+        () =>
+          ok(
+            frames(
+              init(),
+              counted("msg_1", [12, 100, 30]),
+              success({
+                result: "Hi",
+                modelUsage: Object.fromEntries(
+                  Object.entries(usage).map(([row, window]) => [row, stated(window)]),
+                ),
+              }),
+            ),
+          ),
+        { probeModels: vi.fn(async () => picker(rows)), resolveBin: () => process.execPath },
+      );
+      const signal = new AbortController().signal;
+      const read = () => h.adapter.catalog({ profile, signal, credentialGeneration: 1 });
+      const catalog = await read();
+      const result = await h.adapter.invoke(
+        request({ model }),
+        context(h, { catalog, catalogRead: catalog }),
+      );
+      const after = await read();
+      // The size of one prompt is that result's alone.
+      expect(JSON.stringify(after)).not.toContain("firstInputTokens");
+      return {
+        stated: result.modelLimits?.contextWindow,
+        first: result.modelLimits?.firstInputTokens,
+        catalog: after.models.map((entry) => entry.contextWindow),
+      };
+    };
+    const rows = [
+      live("haiku", plain),
+      live(plain, null),
+      live("haiku[1m]", long),
+      live("default", long),
+    ];
+    const nothing = {
+      stated: undefined,
+      first: undefined,
+      catalog: [null, null, null, null],
+    };
+    const short = { stated: 200_000, first: 142, catalog: [200_000, 200_000, null, null] };
+    const wide = { stated: 1_000_000, first: 142, catalog: [null, null, 1_000_000, 1_000_000] };
+    for (const model of ["haiku", plain]) {
+      expect(await step(model, { [plain]: 200_000 }, rows)).toEqual(short);
+      expect(await step(model, { [long]: 1_000_000 }, rows)).toEqual(nothing);
+    }
+    for (const model of ["haiku[1m]", "default", long]) {
+      expect(await step(model, { [long]: 1_000_000 }, rows)).toEqual(wide);
+      // 2.1.358 drops the selector from the row of a model with one window. The
+      // number is what it states for this launch, whatever that is, and still
+      // says nothing about the row a caller lists without the selector.
+      expect(await step(model, { [plain]: 1_000_000 }, rows)).toEqual(wide);
+      expect((await step(model, { [plain]: 200_000 }, rows)).catalog).toEqual([
+        null,
+        null,
+        200_000,
+        200_000,
+      ]);
+      expect(await step(model, { [`${plain}[2m]`]: 2_000_000 }, rows)).toEqual(nothing);
+    }
+    // Both rows at once: neither is chosen.
+    for (const model of ["haiku", "haiku[1m]"])
+      expect(await step(model, { [plain]: 200_000, [long]: 1_000_000 }, rows)).toEqual(nothing);
+    // A resolution that names the model without the selector does not merge them.
+    const bare = [live("haiku", plain), live("haiku[1m]", plain)];
+    for (const row of [plain, long])
+      expect((await step("haiku[1m]", { [row]: 1_000_000 }, bare)).catalog).toEqual([
+        null,
+        1_000_000,
+      ]);
+    // Nothing resolves this alias: the row is reported under its own name, and
+    // no catalog row repeats it.
+    const unlisted = [live(plain, null), live("haiku[1m]", long)];
+    expect(await step("haiku", { [long]: 1_000_000 }, unlisted)).toMatchObject({
+      stated: 1_000_000,
+      catalog: [null, null],
+    });
+  });
+
+  it("repeats a login's observed limits in its catalog, marked, until its sign-in or program changes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cx-claude-limits-"));
+    roots.push(root);
+    const { bin } = replaceableLauncher(root);
+    let answering = "claude-haiku-5-5";
+    const setup = () =>
+      harness(
+        () =>
+          ok(
+            frames(
+              init(),
+              assistant([{ type: "text", text: "Hi" }], answering),
+              success({ result: "Hi", modelUsage: { [answering]: stated(200_000) } }),
+            ),
+          ),
+        {
+          resolveBin: () => bin,
+          probeModels: vi.fn(async () =>
+            picker([
+              live("haiku", "claude-haiku-5-5"),
+              live("claude-haiku-5-5", null),
+              live("haiku[1m]", "claude-haiku-5-5[1m]"),
+              live("claude-opus-5-5", null),
+            ]),
+          ),
+        },
+      );
+    const h = setup();
+    const signal = new AbortController().signal;
+    const read = async (credentialGeneration = 1, of = h, login = profile) =>
+      ControlModelCatalogResponse.parse(
+        await of.adapter.catalog({ profile: login, signal, credentialGeneration }),
+      );
+    const windows = (catalog: ControlModelCatalogResponse) =>
+      Object.fromEntries(catalog.models.map((row) => [row.id, row.contextWindow]));
+    const nothing = {
+      haiku: null,
+      "claude-haiku-5-5": null,
+      "haiku[1m]": null,
+      "claude-opus-5-5": null,
+    };
+    const step = async (credentialGeneration = 1) => {
+      const catalog = await h.adapter.catalog({ profile, signal, credentialGeneration });
+      return h.adapter.invoke(request(), context(h, { catalog, catalogRead: catalog }));
+    };
+    // Nothing is known, and nothing is claimed, before the first answer.
+    const before = await read();
+    expect(windows(before)).toEqual(nothing);
+    expect(before.models.every((row) => row.limitsObservation === undefined)).toBe(true);
+    expect((await step()).outcome).toBe("completed");
+
+    const after = await read();
+    // The alias and its exact id share one model; `[1m]` is another selection
+    // of it, and its name states no window.
+    expect(windows(after)).toEqual({
+      ...nothing,
+      haiku: 200_000,
+      "claude-haiku-5-5": 200_000,
+    });
+    expect(after.models[0]).toMatchObject({
+      maxOutputTokens: 64_000,
+      limitsObservation: { model: "claude-haiku-5-5", observedAt: "2026-12-19T00:00:00.000Z" },
+    });
+    expect(after.models[3]?.limitsObservation).toBeUndefined();
+    // The rest of the read, and its identity, stay as they were.
+    expect(after.capabilityFingerprint).toBe(before.capabilityFingerprint);
+
+    // Another login, an unknown or later sign-in and a new engine know nothing.
+    expect(windows(await read(1, h, { ...profile, profile_id: "claude-b" }))).toEqual(nothing);
+    expect(windows(await read(Number.NaN))).toEqual(nothing);
+    expect(windows(await read(2))).toEqual(nothing);
+    expect(windows(await read(1, setup()))).toEqual(nothing);
+
+    // A substituted answer says nothing about the requested model.
+    answering = "claude-opus-5-5";
+    invalidateProgramObservations("claude");
+    expect(windows(await read())).toEqual(nothing);
+    expect((await step()).modelMismatch).toEqual({
+      requested: "haiku",
+      observed: "claude-opus-5-5",
+    });
+    expect(windows(await read())).toEqual(nothing);
+  });
+
+  it.each(["program", "sign-in"])(
+    "keeps the newer limits when a step begun before a %s change ends last",
+    async (change) => {
+      const root = mkdtempSync(join(tmpdir(), "cx-claude-limits-"));
+      roots.push(root);
+      const { bin, replace } = replaceableLauncher(root);
+      const ends: Array<(window: number) => void> = [];
+      const h = harness(
+        () =>
+          new Promise((resolve) => {
+            ends.push((window) =>
+              resolve(
+                ok(
+                  frames(
+                    init(),
+                    assistant([{ type: "text", text: "Hi" }], "claude-haiku-5-5"),
+                    success({
+                      result: "Hi",
+                      modelUsage: { "claude-haiku-5-5": stated(window) },
+                    }),
+                  ),
+                ),
+              ),
+            );
+          }),
+        { resolveBin: () => bin },
+      );
+      const signal = new AbortController().signal;
+      let credentialGeneration = 1;
+      const read = () => h.adapter.catalog({ profile, signal, credentialGeneration });
+      const begin = async () => {
+        const catalog = await read();
+        const at = ends.length;
+        const result = h.adapter.invoke(request(), context(h, { catalog, catalogRead: catalog }));
+        await vi.waitFor(() => expect(ends).toHaveLength(at + 1));
+        return { result, end: ends[at]! };
+      };
+      const window = async () => (await read()).models[0]!.contextWindow;
+
+      const old = await begin();
+      if (change === "program") {
+        replace(1);
+        invalidateProgramObservations("claude");
+      } else credentialGeneration = 2;
+      const current = await begin();
+      current.end(1_000_000);
+      expect((await current.result).modelLimits?.contextWindow).toBe(1_000_000);
+      expect(await window()).toBe(1_000_000);
+      // The old step still returns what its own launch stated.
+      old.end(200_000);
+      expect((await old.result).modelLimits?.contextWindow).toBe(200_000);
+      expect(await window()).toBe(1_000_000);
+    },
+  );
 
   it("withholds a reply the CLI resumed after a cut, and calls a reply without an ending incomplete", async () => {
     // Continued or started over after the cut, the stream looks the same and
@@ -1624,6 +2272,116 @@ describe("createClaudeModelAdapter", () => {
     expect(family?.resetsAt).toBeUndefined();
   });
 
+  it("types a size refusal, unsent only when the stream shows no other request", async () => {
+    const refusal = (extra: Record<string, unknown>) =>
+      success({
+        is_error: true,
+        total_cost_usd: 0,
+        stop_reason: "stop_sequence",
+        usage: noUsage,
+        modelUsage: {},
+        api_error: "prompt_too_long",
+        result: "Prompt is too long",
+        ...extra,
+      });
+    // The CLI's own check, before a request; the provider's HTTP 400, after one.
+    const local = (extra: Record<string, unknown> = {}) =>
+      refusal({ terminal_reason: "blocking_limit", ...extra });
+    const provider = (extra: Record<string, unknown> = {}) =>
+      refusal({ terminal_reason: "prompt_too_long", api_error_status: 400, ...extra });
+    const run = async (...values: unknown[]) => {
+      const h = harness(() => ok(frames(init(), ...values)));
+      const { outcome, problem } = ModelCallResult.parse(
+        await h.adapter.invoke(request(), context(h)),
+      );
+      const { cause, generation } = problem!.context.failure as Record<string, unknown>;
+      return [outcome, problem!.code, cause, generation];
+    };
+    const overflow = ["context_overflow", "context_overflow"];
+    const failed = ["failed", ...overflow, "not_started"];
+    const unknown = ["unknown", ...overflow, "unknown"];
+    const recorded = readFileSync(
+      new URL("../fixtures/signals/terminal-blocking-limit.jsonl", import.meta.url),
+      "utf8",
+    ).replace('"apiKeySource":"ANTHROPIC_API_KEY"', '"apiKeySource":"none"');
+    const h = harness(() => ok(recorded));
+    const result = await h.adapter.invoke(request(), context(h));
+    expect(result).toMatchObject({
+      outcome: "failed",
+      message: null,
+      route: { model: null },
+      problem: {
+        code: "context_overflow",
+        retryable: false,
+        context: {
+          terminalReason: "blocking_limit",
+          failure: { cause: "context_overflow", scope: "request", generation: "not_started" },
+        },
+      },
+    });
+    expect(result.problem?.context.httpStatus).toBeUndefined();
+    expect(await run(local())).toEqual(failed);
+    expect(await run(provider())).toEqual(failed);
+
+    for (const refused of [local, provider]) {
+      // A retried attempt, or an unread line, may hide a generation.
+      expect(await run({ ...retry, error_status: 529 }, refused())).toEqual(unknown);
+      // A structured reply's correction overflowed: its first response is real.
+      expect(await run(text("{", "msg_1"), refused({ usage }))).toEqual([
+        "incomplete",
+        ...overflow,
+        "started",
+      ]);
+    }
+    // The CLI's own check follows whatever it sent before, reported or not: its
+    // result must itself count zero everywhere and name no model.
+    const before: unknown[][] = [
+      ...(["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] as const).map(
+        (count) => [local({ usage: { ...noUsage, [count]: 50 } })],
+      ),
+      // A missing or malformed count is no zero.
+      ...Object.keys(noUsage).flatMap((count) => [
+        [local({ usage: { ...noUsage, [count]: undefined } })],
+        [local({ usage: { ...noUsage, [count]: "0" } })],
+      ]),
+      [local({ usage: undefined })],
+      [local({ modelUsage: { "claude-haiku-5-5": {} } })],
+      [local({ modelUsage: undefined })],
+      // The CLI's own compaction asks for a summary, whatever became of it.
+      [{ type: "system", subtype: "status", status: "compacting" }, local()],
+      [{ type: "system", subtype: "status", compact_result: "failed" }, local()],
+      // Two results, even alike.
+      [local(), local()],
+    ];
+    for (const values of before) expect(await run(...values)).toEqual(unknown);
+    for (const broken of [
+      { ...ok(frames(init(), local())), stdoutEnded: false },
+      ok(`${frames(init(), local())}{"type":`),
+    ]) {
+      const cut = harness(() => broken);
+      expect((await cut.adapter.invoke(request(), context(cut))).problem).toMatchObject({
+        code: "context_overflow",
+        context: { failure: { generation: "unknown" } },
+      });
+    }
+    // The provider's refusal keeps the verdict it always had.
+    expect(await run(provider({ usage: undefined, modelUsage: undefined }))).toEqual(failed);
+    // A refusing window or HTTP 429 outranks either, and 413 names no window.
+    for (const refused of [local, provider])
+      expect((await run(refused({ api_error_status: 429 })))[1]).toBe("rate_limited");
+    expect((await run(refusal({ terminal_reason: "api_error", api_error_status: 413 })))[1]).toBe(
+      "request_too_large",
+    );
+    // The terminal name alone proves no size, and result text never does.
+    for (const api_error of [undefined, null, "rate_limit"])
+      expect(await run(local({ api_error }))).toEqual([
+        "unknown",
+        "provider_failed",
+        "unknown",
+        "unknown",
+      ]);
+  });
+
   it("maps API statuses, and a visible retry leaves the generation unknown", async () => {
     // A 5xx may have generated upstream before it failed: never "unsent".
     for (const [status, code, outcome] of [
@@ -1795,6 +2553,58 @@ describe("createClaudeModelAdapter", () => {
     const executed = await ran.adapter.invoke(request(), context(ran));
     expect(executed.problem?.context).toMatchObject({ reason: "unexpected_tool_use" });
   });
+
+  it.each([true, false])(
+    "withholds a refusal that follows a native tool call only if the tool ran (ran=%s)",
+    async (ran) => {
+      const content = ran
+        ? "a.txt"
+        : "<tool_use_error>Error: No such tool available: Bash</tool_use_error>";
+      const stdout = frames(
+        init(),
+        assistant([{ type: "tool_use", id: "tu_1", name: "Bash", input: { command: "ls" } }]),
+        {
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu_1", is_error: !ran, content }],
+          },
+        },
+        success({ stop_reason: "refusal", result: "I can't help with that." }),
+      );
+      const h = harness(() => ok(stdout));
+      const onContentRefusal = vi.fn();
+      const result = ModelCallResult.parse(
+        await h.adapter.invoke(
+          request(),
+          context(h, { typedRefusals: true, onContentRefusal, captureFailureEvidence: true }),
+        ),
+      );
+      if (ran) {
+        expect(result.outcome).toBe("incomplete");
+        expect(result.message).toBeNull();
+        expect(result.problem).toMatchObject({
+          code: "malformed_output",
+          retryable: false,
+          context: {
+            reason: "unexpected_tool_use",
+            stopReason: "refusal",
+            failure: { generation: "started" },
+          },
+        });
+      } else {
+        expect(result.outcome).toBe("failed");
+        expect(result.problem?.code).toBe("provider_content_refused");
+        expect(result.message?.content).toEqual([
+          { type: "refusal", refusal: "I can't help with that." },
+        ]);
+      }
+      // Withheld or not, the refusal, the spend and the raw stream stay on record.
+      expect(onContentRefusal).toHaveBeenCalledTimes(1);
+      expect(result.usage).toMatchObject({ input_tokens: 142, output_tokens: 7 });
+      expect(result.cost.valuationUsd).toBe(0.0123);
+      expect(Buffer.from(result.failureEvidence!.bodyBase64, "base64").toString()).toBe(stdout);
+    },
+  );
 
   it("tolerates a native imitation of a caller function that the CLI refused", async () => {
     const reply = {
@@ -2393,6 +3203,163 @@ describe("createClaudeModelAdapter", () => {
     expect(h.calls).toHaveLength(1);
   });
 
+  describe("the cache options at the launch", () => {
+    const TTL = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+    const both = { promptCacheTtl: "1h", cachePrefixMessages: 2 };
+    beforeEach(() => {
+      for (const name of Object.keys(process.env))
+        if (/PROMPT_CACH/.test(name)) vi.stubEnv(name, undefined);
+    });
+    /** The lifetime variable of the child's environment and the breakpoint sent;
+     * with `rows`, after the catalog read that resolves its aliases. */
+    const launched = async (
+      options: Record<string, unknown>,
+      {
+        version = "2.1.358" as string | null,
+        model = "haiku",
+        rows = undefined as HarnessModel[] | undefined,
+      } = {},
+    ) => {
+      const observeProgram = vi.fn(async () => installed(version));
+      const h = harness(hello, { observeProgram, probeModels: vi.fn(async () => picker(rows)) });
+      const signal = new AbortController().signal;
+      const catalog = rows && (await h.adapter.catalog({ profile, signal }));
+      const result = await h.adapter.invoke(
+        request({ options, model }),
+        context(h, catalog && { catalog, catalogRead: catalog }),
+      );
+      expect(result.outcome).toBe("completed");
+      const { env, frame, input } = h.calls.at(-1)!;
+      // Whatever the caller's environment forces or disables stays there.
+      for (const name of Object.keys(env))
+        if (name !== TTL) expect(name).not.toMatch(/PROMPT_CACH/);
+      const mark = frame.message.content[0].cache_control;
+      return { sent: [env[TTL], mark?.ttl], asked: observeProgram.mock.calls.length, input };
+    };
+
+    it("gives the CLI's breakpoints and the caller's one lifetime", async () => {
+      expect((await launched(both)).sent).toEqual(["1h", "1h"]);
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual(["5m", "5m"]);
+      expect((await launched({ promptCacheTtl: "1h" })).sent).toEqual(["1h", undefined]);
+    });
+
+    it("follows an inherited native lifetime instead of clearing it", async () => {
+      vi.stubEnv(TTL, "1h");
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual(["1h", "1h"]);
+      expect((await launched({ ...both, promptCacheTtl: "5m" })).sent).toEqual(["5m", "5m"]);
+      vi.stubEnv(TTL, undefined);
+      vi.stubEnv("ENABLE_PROMPT_CACHING_1H", "1");
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual(["1h", "1h"]);
+      // The CLI ranks a force above the variable, so an hour of ours would
+      // follow its five minutes and the provider would refuse the request.
+      vi.stubEnv("FORCE_PROMPT_CACHING_5M", "true");
+      expect((await launched(both)).sent).toEqual(["5m", "5m"]);
+    });
+
+    it("places no breakpoint where a native control turns caching off", async () => {
+      vi.stubEnv("DISABLE_PROMPT_CACHING_OPUS", "1");
+      // The selected read says which model an alias stands for (prompt-cache.test.ts).
+      const rows = [live("default", "claude-sonnet-5-6"), live("opus", "claude-opus-5-6")];
+      for (const model of ["opus", "opus[1m]", "claude-opus-5-6"])
+        expect((await launched(both, { model, rows })).sent, model).toEqual(["1h", undefined]);
+      expect((await launched(both, { model: "default", rows })).sent).toEqual(["1h", "1h"]);
+      expect((await launched(both, { model: "default" })).sent).toEqual(["1h", undefined]);
+      vi.stubEnv("DISABLE_PROMPT_CACHING", "1");
+      expect((await launched({ cachePrefixMessages: 2 })).sent).toEqual([undefined, undefined]);
+    });
+
+    it("sends the plain request where the CLI is not known to forward a breakpoint", async () => {
+      const plain = await launched({});
+      expect(plain).toMatchObject({ sent: [undefined, undefined], asked: 0 });
+      for (const version of ["2.1.354", "2.0.999", "development build", null]) {
+        const old = await launched({ cachePrefixMessages: 2 }, { version });
+        expect(old.sent).toEqual([undefined, undefined]);
+        expect(old.input).toBe(plain.input);
+      }
+      expect((await launched(both, { version: "2.2.0" })).sent).toEqual(["1h", "1h"]);
+    });
+
+    it("lists each option only for a version proven to honor it", async () => {
+      const signal = new AbortController().signal;
+      const listed = async (...versions: Array<string | null>) => {
+        const observeProgram = vi.fn();
+        for (const version of versions) observeProgram.mockResolvedValueOnce(installed(version));
+        const { models } = await harness(hello, { observeProgram }).adapter.catalog({
+          profile,
+          signal,
+        });
+        return models[0]!.supportedOptions.filter((option) => /cache/i.test(option));
+      };
+      expect(await listed("2.1.241")).toEqual([]);
+      expect(await listed("2.1.354")).toEqual(["promptCacheTtl"]);
+      expect(await listed("2.1.355")).toEqual(["cachePrefixMessages", "promptCacheTtl"]);
+      // A version not remembered yet is asked for once; no answer lists nothing.
+      expect(await listed(null, "2.1.358")).toEqual(["cachePrefixMessages", "promptCacheTtl"]);
+      expect(await listed(null, null)).toEqual([]);
+    });
+  });
+
+  it("reports the lifetime the usage shows, only to a caller that asked", async () => {
+    const wrote = (five: number, hour: number) => () =>
+      ok(
+        frames(
+          init(),
+          assistant([{ type: "text", text: "Hi" }]),
+          success({
+            result: "Hi",
+            usage: {
+              ...usage,
+              cache_creation: { ephemeral_5m_input_tokens: five, ephemeral_1h_input_tokens: hour },
+            },
+          }),
+        ),
+      );
+    const applied = async (respond: () => ClaudeModelSpawnResult, options = {}) => {
+      const h = harness(respond);
+      const result = await h.adapter.invoke(request({ options }), context(h));
+      return ModelCallResult.parse(result).appliedOptions;
+    };
+    const asked = { promptCacheTtl: "1h", cachePrefixMessages: 2 };
+    expect(await applied(wrote(0, 30), asked)).toEqual({ promptCacheTtl: "1h" });
+    // What the provider reports, not what was asked for.
+    expect(await applied(wrote(30, 0), asked)).toEqual({ promptCacheTtl: "5m" });
+    // Both, neither or no split name no single lifetime.
+    expect(await applied(wrote(10, 20), asked)).toEqual({});
+    expect(await applied(wrote(0, 0), asked)).toEqual({});
+    expect(await applied(hello, asked)).toEqual({});
+    expect(await applied(wrote(0, 30))).toEqual({});
+  });
+
+  it("refuses a prefix longer than the conversation before it checks the login", async () => {
+    const h = harness(hello);
+    const refused = await h.adapter.invoke(
+      request({ options: { cachePrefixMessages: 3 } }),
+      context(h),
+    );
+    expect(refused.problem).toMatchObject({
+      code: "invalid_request",
+      context: { parameter: "cachePrefixMessages" },
+    });
+    expect(h.order).toEqual([]);
+  });
+
+  it("refuses a model id with a NUL before it checks the login or dispatches", async () => {
+    const h = harness(hello);
+    const refused = ModelCallResult.parse(
+      await h.adapter.invoke(request({ model: "claude-haiku-5-5\0" }), context(h)),
+    );
+    expect(refused).toMatchObject({
+      outcome: "failed",
+      problem: { code: "invalid_request", retryable: false, context: { parameter: "model" } },
+    });
+    expect(h.order).toEqual([]);
+    // The same id without it is sent, and exactly as given.
+    await h.adapter.invoke(request({ model: "claude-haiku-5-5" }), context(h));
+    expect(h.order).toEqual(["auth", "dispatch", "spawn"]);
+    const { args } = h.calls[0]!;
+    expect(args[args.indexOf("--model") + 1]).toBe("claude-haiku-5-5");
+  });
+
   it("carries a supported reasoningEffort as --effort", async () => {
     const h = harness(hello);
     const result = await h.adapter.invoke(
@@ -2493,7 +3460,7 @@ describe("createClaudeModelAdapter", () => {
       label: "Haiku",
       reasoningEfforts: LADDER,
       reasoningEffortsVerified: false,
-      supportedOptions: ["toolChoice", "reasoningEffort", "parallelToolCalls"],
+      supportedOptions: ["toolChoice", "reasoningEffort", "parallelToolCalls", "promptCacheTtl"],
     });
     // Selection too captures the picker itself (no Agent cache), dated by that capture.
     const selection = await h.adapter.catalog({ profile, signal, reuseCatalog: true });
@@ -2622,6 +3589,90 @@ describe("createClaudeModelAdapter", () => {
     expect(h.calls).toHaveLength(0);
   });
 
+  it.each(["known version", "unknown version"] as const)(
+    "refuses a filesystem replacement after the catalog (%s) without a change event",
+    async (version) => {
+      const root = mkdtempSync(join(ownedTmp, "launcher-"));
+      roots.push(root);
+      const { bin, replace } = replaceableLauncher(root);
+      const h = harness(hello, {
+        resolveBin: () => bin,
+        observeProgram: async () => installed(version === "known version" ? "2.1.340" : null),
+      });
+      const selecting = (catalog: ControlModelCatalogResponse) =>
+        context(h, { catalog, catalogRead: catalog });
+      const read = () => h.adapter.catalog({ profile, signal: new AbortController().signal });
+      const held = await read();
+      expect((await h.adapter.invoke(request(), selecting(held))).outcome).toBe("completed");
+      replace(1);
+      const stale = selecting(held);
+      const authCount = h.probeAuthStatus.mock.calls.length;
+      expect(ModelCallResult.parse(await h.adapter.invoke(request(), stale))).toMatchObject({
+        outcome: "failed",
+        problem: { code: "auth_changed" },
+      });
+      expect(stale.onDispatch).not.toHaveBeenCalled();
+      expect(h.probeAuthStatus).toHaveBeenCalledTimes(authCount);
+      expect(h.calls).toHaveLength(1);
+      expect((await h.adapter.invoke(request(), selecting(await read()))).outcome).toBe(
+        "completed",
+      );
+      expect(h.calls).toHaveLength(2);
+    },
+  );
+
+  it("does not publish picker rows while their launcher is being replaced", async () => {
+    const root = mkdtempSync(join(ownedTmp, "launcher-"));
+    roots.push(root);
+    const { bin, replace } = replaceableLauncher(root);
+    const probeModels = vi
+      .fn(async () => picker())
+      .mockImplementationOnce(async () => {
+        replace(1);
+        return picker();
+      });
+    const h = harness(hello, { resolveBin: () => bin, probeModels });
+    const signal = new AbortController().signal;
+    const read = () => h.adapter.catalog({ profile, signal });
+    await expect(read()).rejects.toMatchObject({ problem: { code: "auth_changed" } });
+    await expect(read()).resolves.toMatchObject({ provenance: "claude_cli_initialize" });
+    expect(probeModels).toHaveBeenCalledTimes(2);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it.each(["login", "dispatch"] as const)(
+    "checks physical launcher identity across %s even with no catalog",
+    async (at) => {
+      const root = mkdtempSync(join(ownedTmp, "launcher-"));
+      roots.push(root);
+      const { bin, replace } = replaceableLauncher(root);
+      const h = harness(hello, { resolveBin: () => bin });
+      const ctx = context(h);
+      if (at === "login") {
+        h.probeAuthStatus.mockImplementationOnce(async () => {
+          replace(1);
+          return { loggedIn: true, authed: true, authMethod: "claude.ai", probeError: null };
+        });
+      } else {
+        ctx.onDispatch.mockImplementationOnce(async () => replace(1));
+      }
+      const result = ModelCallResult.parse(await h.adapter.invoke(request(), ctx));
+      expect(result).toMatchObject({
+        outcome: "failed",
+        route: { model: null },
+        problem:
+          at === "login"
+            ? { code: "auth_changed" }
+            : { code: "transport_not_delivered", context: { generationStarted: false } },
+      });
+      expect(ctx.onDispatch).toHaveBeenCalledTimes(at === "login" ? 0 : 1);
+      expect(h.probeAuthStatus).toHaveBeenCalledTimes(1);
+      expect(h.calls).toHaveLength(0);
+      expect((await h.adapter.invoke(request(), context(h))).outcome).toBe("completed");
+      expect(h.calls).toHaveLength(1);
+    },
+  );
+
   it("refuses a catalog read a Claude program change outlived, before the launch's proof", async () => {
     const h = harness(hello);
     const signal = new AbortController().signal;
@@ -2683,6 +3734,8 @@ describe("createClaudeModelAdapter", () => {
       });
       expect(observeProgram.mock.calls).toEqual([
         [expect.anything(), expect.anything(), "claude", { probe: false }],
+        // Only an unknown version is asked for, once per binary (program observer).
+        ...(version === null ? [[expect.anything(), expect.anything(), "claude"]] : []),
       ]);
     }
   });

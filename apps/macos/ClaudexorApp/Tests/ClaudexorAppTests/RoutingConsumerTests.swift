@@ -134,8 +134,17 @@ struct RoutingConsumerTests {
         #expect(explicit == ["raw-api"])
         let inputs = try #require(model.harnessInfo(for: .raw)?.attachmentInputs)
         let attachment = ComposerAttachmentDescriptor(id: "a1", kind: "file", mime: "audio/wav", name: "voice.wav", sizeBytes: 15)
-        #expect(ComposerAttachmentAdmission.resolve(poolMode: .explicit, attachments: [attachment],
-                                                    lanes: [.init(id: "raw-api", inputs: inputs)]).canSend)
+        // Chosen explicitly it is a selected lane like any other: admitted, and
+        // the composer previews how it would receive the file.
+        let selected = HarnessPoolPresentation.includedFamilies(pool: explicit, available: available).compactMap {
+            ComposerAttachmentAdmission.projectLane(id: $0, inputs: inputs, available: false, poolMode: .explicit)
+        }
+        let decision = ComposerAttachmentAdmission.resolve(
+            poolMode: .explicit, attachments: [attachment], lanes: selected)
+        #expect(decision.canSend && decision.admittedLaneIDs == ["raw-api"])
+        #expect(ComposerAttachmentDisclosure.preview(
+            [attachment], lanes: selected, admittedIDs: decision.admittedLaneIDs)
+            == "Attachment routes: raw-api: inline attachment. The engine resolves the actual recipient when you send.")
         #expect(Self.lane(.raw, model.composerPoolEntries(mode: .ask, projectScoped: true)) == .cannotReadProjectFiles)
         model.harnessReadinessFresh = false
         #expect(Self.lane(.raw, model.composerPoolEntries(mode: .ask, projectScoped: false))?.isManualOnly == false)

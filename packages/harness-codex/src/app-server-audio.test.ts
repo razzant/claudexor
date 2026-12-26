@@ -672,6 +672,55 @@ describe("Codex native audio turn input", () => {
     expect(key).toHaveBeenCalledOnce();
   });
 
+  it("keeps an explicit key and a bound key profile out of the Auto fallback rule", async () => {
+    const defaultKey = vi.fn(() => "fixture-api-key");
+    const profileKey = vi.fn(() => "fixture-profile-key");
+    const runAppServer = vi.fn(async function* () {});
+    const adapter = createCodexAdapter({
+      codexApiKey: defaultKey,
+      resolveProfileSecret: profileKey,
+      runAppServer,
+      detectVersion: async () => "codex 0.179.0",
+      probeEfforts: async () => null,
+      probeLogin: async () => ({ method: "logged_out", authed: false, probeError: null }),
+    });
+    await collect(
+      adapter.review!(
+        spec([], {
+          intent: "review",
+          auth_preference: "api_key",
+          processing_allow_paid: false,
+        }),
+      ),
+    );
+    await collect(
+      adapter.review!(
+        spec([], {
+          intent: "review",
+          auth_preference: "auto",
+          processing_allow_paid: false,
+          credential_profile: {
+            profile_id: "fixture-review",
+            harness_id: "codex",
+            display_name: "Fixture review",
+            credential_kind: "api_key",
+            isolation_locator: null,
+            secret_ref: "openai:fixture-review",
+            enabled: true,
+            created_at: null,
+          },
+        }),
+      ),
+    );
+    expect(defaultKey).toHaveBeenCalledOnce();
+    expect(profileKey).toHaveBeenCalledExactlyOnceWith("openai:fixture-review");
+    expect(runAppServer).toHaveBeenCalledTimes(2);
+    expect(runAppServer.mock.calls).toEqual([
+      [expect.objectContaining({ managedSubscription: false })],
+      [expect.objectContaining({ managedSubscription: false })],
+    ]);
+  });
+
   it.each([false, true])(
     "legacy exec refuses before authorizing or spawning (resume=%s)",
     async (resume) => {

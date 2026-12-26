@@ -251,10 +251,11 @@ deferred; they are recorded here now.
   structured artifact per terminal run off a cached snapshot; the measured
   surface is small and there is no live evidence of pain. Revisit only if a
   large thread list shows real latency (then memoize the per-run axes).
-- D-c: council parallel-continuity disclosure is last-wins for a multi-candidate
+- D-c: council parallel-continuity disclosure is one line for a multi-candidate
   turn — deliberate (recorded in the V9b commit); the per-lane continuation
   packets are each correct, only the single visible disclosure line reflects the
-  last lane. Serialize the disclosure only if council UX demands per-lane lines.
+  lane given the most, or one whose packet failed. Serialize the disclosure only
+  if council UX demands per-lane lines.
 - D-d: the summary pass does not run through `BudgetLedger` — it is a bounded
   one-turn ask with a hard timeout, so its cost risk is contained; fold it into
   the ledger only if summary spend ever needs first-class accounting.
@@ -305,8 +306,11 @@ deferred; they are recorded here now.
 
 - C2: `claudexor follow` reports "stream ended without a terminal event" on
   some successful runs.
-- C3: cancelling a QUEUED run emits no head ping / `enqueue_error` — the
-  thread view can miss the cancellation.
+- C3 (PARTIALLY SHIPPED, 2026-12-24): a Stop of a queued run now records its
+  reason on the turn and pings the thread head, in the Stop's own commit. STILL
+  OPEN (this row): a turn that an older engine left blank this way stays blank.
+  It reads as still starting, Retry refuses it, and it holds its thread's
+  closure. No startup pass repairs it.
 - E1: fd-based no-follow TOCTOU closure for scoped file serving.
 - E2: daemon↔app protocol version handshake/negotiation.
 - E3: engine-typed `queuedAt`/`startedAt`/`terminalAt` timestamps.

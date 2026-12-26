@@ -9,9 +9,8 @@ import { join } from "node:path";
 import { startOf, until } from "../../core/src/test-support/process-fixtures.js";
 import { mintRunScopeMarker, scopeMarkerEnv } from "@claudexor/core";
 import { projectRuntimeDir } from "@claudexor/util";
-import { commandScopeRoots } from "@claudexor/daemon";
 import { describe, expect, it } from "vitest";
-import { sweepOrphanWorkspaces } from "./orphan-sweeper.js";
+import { sweepAndRemove } from "./test-support/sweep-and-remove.js";
 
 describe.runIf(process.platform !== "win32")(
   "sweep of an unfinished preparation's base (#694 r10 C)",
@@ -43,8 +42,9 @@ describe.runIf(process.platform !== "win32")(
             pid: 999_999_9,
             started: null,
             created_at: new Date().toISOString(),
-            execution_root: root,
+            envelope_id: "env-prep",
             workspace_mode: "isolated",
+            execution_root: root,
             preparation: { scope_marker: marker, preparing: true },
           }) + "\n",
         );
@@ -53,8 +53,6 @@ describe.runIf(process.platform !== "win32")(
           stdio: "ignore",
         });
         const closed = new Promise<void>((resolve) => writer.once("close", () => resolve()));
-        const knownProjectRoots = () =>
-          commandScopeRoots([{ params: { scope: { kind: "project", root } } }]);
         try {
           const pid = writer.pid;
           if (!pid) throw new Error("writer did not spawn");
@@ -66,7 +64,7 @@ describe.runIf(process.platform !== "win32")(
             },
             10_000,
           );
-          const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+          const actions = await sweepAndRemove();
           expect(existsSync(base)).toBe(true);
           const kept = actions.find((a) => a.includes("task-prep/a01"));
           expect(kept).toContain("may still run");
@@ -77,7 +75,7 @@ describe.runIf(process.platform !== "win32")(
           if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
           await closed;
         }
-        const after = await sweepOrphanWorkspaces({ knownProjectRoots });
+        const after = await sweepAndRemove();
         expect(existsSync(base)).toBe(false);
         expect(after).toContain(`disposed orphan envelope task-prep/a01 under ${root}`);
       } finally {
@@ -96,9 +94,7 @@ describe.runIf(process.platform !== "win32")(
           const owner = join(base, "owner.json");
           writeFileSync(owner, kind === "unparsable" ? '{"pid": 9999999, "prepar' : "{}\n");
           if (kind === "unreadable") chmodSync(owner, 0o000);
-          const knownProjectRoots = () =>
-            commandScopeRoots([{ params: { scope: { kind: "project", root } } }]);
-          const actions = await sweepOrphanWorkspaces({ knownProjectRoots });
+          const actions = await sweepAndRemove();
           expect(existsSync(base)).toBe(true);
           expect(
             actions.some((a) => a.includes("task-owner/a01") && a.includes("cannot be read")),
@@ -106,9 +102,15 @@ describe.runIf(process.platform !== "win32")(
           chmodSync(owner, 0o600);
           writeFileSync(
             owner,
-            JSON.stringify({ pid: 999_999_9, started: null, execution_root: root }) + "\n",
+            JSON.stringify({
+              pid: 999_999_9,
+              started: null,
+              envelope_id: "env-owner",
+              workspace_mode: "isolated",
+              execution_root: root,
+            }) + "\n",
           );
-          await sweepOrphanWorkspaces({ knownProjectRoots });
+          await sweepAndRemove();
           expect(existsSync(base)).toBe(false);
         } finally {
           rmSync(root, { recursive: true, force: true });

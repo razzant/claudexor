@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   ControlHarnessSettingsPatch,
+  ControlSettingsSnapshot,
   ControlSettingsUpdateRequest,
   INTERACTION_TIMEOUT_MAX_MS,
 } from "@claudexor/schema";
 import {
+  formatAccountOrderSetting,
   formatInteractionTimeoutSetting,
   GLOBAL_SETTING_FIELDS,
   HARNESS_SETTING_FIELDS,
@@ -53,6 +55,7 @@ describe("settings coverage sweep", () => {
       ["codex", "web", "off", "web", "off"],
       ["codex", "auth_preference", "subscription", "authPreference", "subscription"],
       ["codex", "profile_limit_action", "rotate", "profileLimitAction", "rotate"],
+      ["codex", "profile_order", "weekly_reset_first", "profileOrder", "weekly_reset_first"],
     ] as const;
     expect(Object.values(HARNESS_SETTING_FIELDS).sort()).toEqual(
       Object.keys(ControlHarnessSettingsPatch.shape).sort(),
@@ -101,5 +104,24 @@ describe("settingPatch", () => {
 
   it("refuses an out-of-enum value loudly (web policy)", () => {
     expect(() => settingPatch("harness.claude.web", "bogus")).toThrow();
+  });
+});
+
+describe("formatAccountOrderSetting", () => {
+  it("names a stored account order that has no effect on its harness (INV-135)", () => {
+    const weekly = { profileOrder: "weekly_reset_first" };
+    const harnesses = { codex: weekly, cursor: weekly, claude: { profileOrder: "default" } };
+    const settings = ControlSettingsSnapshot.parse({
+      harnesses: { ...harnesses, grok: {} },
+      profileOrders: { claude: ["default", "weekly_reset_first"], codex: ["weekly_reset_first"] },
+    });
+    const shown = (id: string) => formatAccountOrderSetting(settings, id);
+    expect(shown("codex")).toBe("weekly_reset_first");
+    expect(shown("claude")).toBe("default");
+    expect(shown("cursor")).toBe(
+      "weekly_reset_first (stored, not in effect: this harness reports no weekly usage)",
+    );
+    // An engine without the setting says neither what is stored nor what applies.
+    expect(shown("grok")).toBe("(not disclosed by this engine)");
   });
 });
