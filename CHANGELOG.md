@@ -98,6 +98,21 @@ on GitHub Releases.
       takes the refusal as an optional fourth argument. An ACP turn that ended
       before it had a run reports `_meta.claudexor.runId` as `null`.
 
+  **Correction, 2026-12-25:** 6.11.0 also includes two fixes (`#872`) that the
+  list above left out:
+
+  - **Switching accounts in a thread:** when an Agent or Ask message moves to
+    another account before the first one has started work on it, the new account
+    is now told the earlier conversation, shortened if the thread is long. The
+    turn shows the switch if the new account differs from the one that ran the
+    previous turn. If Claudexor fails to prepare the conversation or to pass it
+    on, the CLI and the app say so.
+  - **Refused Claude sign-in:** when Claude Code stops because the sign-in was
+    refused (HTTP 401), Agent and Ask no longer retry on that account. If you
+    picked the account yourself, the run asks you to sign in again. Otherwise
+    the message can move to another account, but only if no work on it has been
+    done yet.
+
 - **v6.10.0** (candidate prepared 2026-12-24) — **Less disk work on the thread
   that answers requests:** the hourly cleanup, upload and result files, and the
   store's log (`#866`).
