@@ -27,7 +27,7 @@ export function readCodexCatalogWindows(catalog: unknown): CodexCatalogWindows |
   return windows;
 }
 
-/** The bound of the effort cache (effort-probe.ts), whose key and clear these share. */
+/** The bound of the effort cache (effort-probe.ts), whose clear these share. */
 const MAX_ENTRIES = 64;
 const remembered = new Map<string, CodexCatalogWindows>();
 let generation = 0;
@@ -38,8 +38,8 @@ export function clearCodexCatalogWindows(): void {
   remembered.clear();
 }
 
-/** Open before a read. After a clear the handle neither answers nor stores anything,
- * because the read, or the key taken before it, may describe the earlier account. */
+/** Open before the app-server is launched. After a clear the handle neither answers nor
+ * stores anything, because what was read since may describe the earlier account. */
 export function openCodexCatalogWindows() {
   const opened = generation;
   return {

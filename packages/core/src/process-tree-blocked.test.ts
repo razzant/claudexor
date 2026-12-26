@@ -63,8 +63,8 @@ describe.runIf(process.platform !== "win32")("a stopped read on a blocked event 
         cancelDeadlineMs: 400,
         allowUnconfirmedReadEnd: true,
         processGroups: groups,
-        reap: (options) =>
-          reapProcessTree({
+        reap: (options) => {
+          const outcome = reapProcessTree({
             ...options,
             groups,
             identity,
@@ -72,7 +72,11 @@ describe.runIf(process.platform !== "win32")("a stopped read on a blocked event 
               snapshot: () =>
                 read() ? [{ pid: options.rootPid, ppid: process.pid, pgid: options.rootPid }] : [],
             },
-          }),
+          });
+          // Not scaled: the caller's own signal check, longer than the last probes' half second.
+          Atomics.wait(cell, 0, 0, 600);
+          return outcome;
+        },
       })) {
         events.push(event);
         if (event.type !== "stdout") continue;
@@ -151,6 +155,44 @@ describe("what a late reap must not do", () => {
     expect(await outcome).toEqual(survivor);
     expect({ reads, signals: signals.length }).toEqual({ reads: before.reads, signals: 1 });
     expect(clock - before.clock).toBe(500);
+  });
+
+  it.each([
+    [400, 800], // Each sleep of 50 ms takes 400: the second one crosses the half second.
+    [3_000, 3_000],
+  ])("ends those probes by the clock when each sleep takes %i ms", async (slept, total) => {
+    readMs = 1_400;
+    let turns = 0;
+    const outcome = reap(async () => {
+      turns += 1;
+      clock += slept;
+    });
+    const before = { reads, clock };
+    expect(await outcome).toEqual(survivor);
+    expect(clock - before.clock).toBe(total);
+    expect({ reads, signals, turns }).toEqual({
+      reads: before.reads,
+      signals: ["SIGKILL"],
+      turns: total / slept,
+    });
+  });
+
+  it("gives a child that is dead but not collected one turn of the loop first", async () => {
+    readMs = 1_400;
+    setImmediate(() => (alive = false)); // Collected in the first turn after the reads.
+    const outcome = reap(() => Promise.reject(new Error("no sleep is needed")));
+    expect(await outcome).toEqual({ state: "confirmed", pgids: [] });
+  });
+
+  it("waits for a poll before its half second, however long the caller blocks first", async () => {
+    readMs = 1_400;
+    // As from a poll: the first immediate comes too early, the second after Node collected.
+    setImmediate(() => setImmediate(() => (alive = false)));
+    const outcome = reap(() => Promise.reject(new Error("no sleep is needed")));
+    const before = reads;
+    clock += 900; // The caller's own signal check, before the loop turns at all.
+    expect(await outcome).toEqual({ state: "confirmed", pgids: [] });
+    expect({ reads, signals }).toEqual({ reads: before, signals: ["SIGKILL"] });
   });
 
   it("keeps the exact deadline when the reads are quick", async () => {

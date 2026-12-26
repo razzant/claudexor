@@ -99,8 +99,8 @@ export async function startCodexThread(
   observeVersion: (version: unknown) => void,
   signal: AbortSignal,
   live: () => boolean,
-  unconfirmed: Parameters<typeof codexDefaultContextWindow>[4],
-  receipt: Pick<CodexContextWindow, "defaultReason">,
+  unconfirmed: Parameters<typeof codexDefaultContextWindow>[5],
+  receipt: Pick<CodexContextWindow, "defaultReason" | "catalog">,
 ): Promise<{ threadResult: JsonObject; threadId: string; originalImageDetail: boolean }> {
   const request: typeof send = (method, params, taint) =>
     send(method, params, taint).catch((error: unknown) => {
@@ -115,10 +115,18 @@ export async function startCodexThread(
   observeVersion(version);
   assertCodexAudioVersion(input.spec, version);
   await notify("initialized", null);
+  await receipt.catalog?.initialized(version);
   const [method, params] = codexAppServerThreadRequest(input.spec, input.effort);
   const config = asObject(params["config"]);
   const exactEntry = await admitCodexReasoningMode(input, request);
-  const choice = await codexDefaultContextWindow(input, request, signal, live, unconfirmed);
+  const choice = await codexDefaultContextWindow(
+    input,
+    receipt.catalog,
+    request,
+    signal,
+    live,
+    unconfirmed,
+  );
   if (!live()) throw new Error("Codex did not dispatch the thread");
   if (typeof choice === "string") receipt.defaultReason = choice;
   else if (config) config["model_context_window"] = choice;

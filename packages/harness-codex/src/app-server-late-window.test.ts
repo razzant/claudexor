@@ -1,40 +1,25 @@
 /**
  * #882: an answer read late must not leave a session with the ordinary window.
- * The first suite stops this process's real event loop around real children,
- * because a stub stream does not reproduce Node's order of timers and pipe reads.
- * The second drives the same function on a fake clock for the long waits.
+ * This suite stops this process's real event loop around real children, because a
+ * stub stream does not reproduce Node's order of timers and pipe reads. The long
+ * waits and the earlier sizes run on a fake clock in catalog-launch.test.ts.
  */
 import { spawn as spawnChild } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnProcess } from "@claudexor/core";
 import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { removeTree } from "@claudexor/util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { codexDefaultContextWindow } from "./app-server-context-window.js";
-import type { CodexAppServerRunInput, JsonObject } from "./app-server-protocol.js";
+import type { JsonObject } from "./app-server-protocol.js";
 import { runCodexAppServer } from "./app-server-run.js";
 import { clearCodexEffortCache } from "./effort-probe.js";
 import { readingDeadline } from "./reading-deadline.js";
 
-/** Runs just before the version of the login file is read. */
-const loginRead = vi.hoisted(() => ({ before: undefined as (() => void) | undefined }));
-vi.mock("./profile-login-identity.js", async (load) => {
-  const real = await load<typeof import("./profile-login-identity.js")>();
-  return {
-    ...real,
-    codexFileVersion: (path: string) => {
-      loginRead.before?.();
-      return real.codexFileVersion(path);
-    },
-  };
-});
-
 const LONG = 872_000;
 const ROW = { slug: "current", context_window: 272_000, max_context_window: LONG };
-const CATALOG = JSON.stringify({ models: [ROW] });
 
 // `debug models` prints one line of the size a real catalog has; the other mode answers
 // just enough of the app-server protocol for one completed turn. With `tail` the list
@@ -247,10 +232,14 @@ describe("a blocked event loop around real Codex children", () => {
     } finally {
       clearInterval(poll);
     }
-    return { completed: events.at(-1)!, stopMs: Date.now() - stoppedAt };
+    return { events, completed: events.at(-1)!, stopMs: Date.now() - stoppedAt };
   }
 
-  const expectLong = ({ completed }: Awaited<ReturnType<typeof run>>) => {
+  const expectLong = ({ events, completed }: Awaited<ReturnType<typeof run>>) => {
+    expect(events.filter(({ final }) => final).map(({ text }) => text)).toEqual(["answer"]);
+    expect(events.some(({ type }) => type === "error")).toBe(false);
+    expect(completed).toMatchObject({ type: "completed" });
+    expect(completed).not.toHaveProperty("aborted");
     expect(completed.native_context_window?.requested_tokens).toBe(LONG);
     expect(completed).not.toHaveProperty("native_context_window_default_reason");
   };
@@ -271,6 +260,13 @@ describe("a blocked event loop around real Codex children", () => {
     expectLong(await run({ env: { FIXTURE_DELAY: "6000" } }));
   }, 20_000);
 
+  it("reuses the sizes an earlier run of the same program read, from the first run on", async () => {
+    // The program's version is learned only during the first run.
+    expectLong(await run());
+    expectLong(await run({ env: { FIXTURE_LIST: "hang" } }));
+    expect(listPids()).toHaveLength(2);
+  }, 25_000);
+
   it("keeps a model list whose end arrives while the loop stands still at the exit", async () => {
     // The helper writes that end only after the exit, so it is unread at any machine speed.
     expectLong(await run({ env: { FIXTURE_LIST: "tail" }, blockOnListExitMs: 2_500 }));
@@ -288,195 +284,16 @@ describe("a blocked event loop around real Codex children", () => {
         env,
         stopWhen: () => (list ? listPids()[0]! > 0 : Date.now() - startedAt > 500),
       });
-      expect(completed).toMatchObject({ aborted: true, payload: { code: "user_cancelled" } });
+      // Windows cannot prove a whole tree dead, so a Stop there says so instead.
+      const windows = process.platform === "win32";
+      const code = windows ? "codex_control_loss" : "user_cancelled";
+      expect(completed).toMatchObject({ aborted: true, payload: { code } });
+      if (windows) expect(completed.payload?.["termination_unconfirmed"]).toBeTruthy();
+      else expect(completed.payload).not.toHaveProperty("termination_unconfirmed");
       expect(completed).not.toHaveProperty("native_context_window_default_reason");
-      expect(stopMs).toBeLessThan(3_000);
+      expect(stopMs).toBeLessThan(5_000);
       if (list) expect(() => process.kill(listPids()[0]!, 0)).toThrow();
     },
     15_000,
   );
-});
-
-describe("bounded waits, earlier sizes and the recorded reason", () => {
-  beforeEach(() => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
-  afterEach(() => {
-    loginRead.before = undefined;
-    vi.useRealTimers();
-  });
-
-  const CONFIG = { model: "current", model_provider: null, model_context_window: null };
-
-  /** The choice and the fake time it took. `list` is what `codex debug models` prints; without
-   * one the process stays silent until it is killed, which the reader reports as a cut frame. */
-  async function choose(
-    options: {
-      silent?: string;
-      config?: JsonObject;
-      resume?: boolean;
-      list?: string;
-      listAfterMs?: number;
-      onList?: () => void;
-      bin?: string;
-      at?: { ms: number; run: () => void };
-      live?: () => boolean;
-    } = {},
-  ) {
-    let killed = false;
-    let launches = 0;
-    const input: CodexAppServerRunInput = {
-      bin: options.bin ?? process.execPath,
-      args: [],
-      spec: spec(options.resume),
-      env: { CODEX_HOME: home },
-      managedSubscription: true,
-      spawn: async function* (_bin, _args, opts = {}) {
-        launches += 1;
-        options.onList?.();
-        if (options.list === undefined) {
-          await new Promise((resolve) => opts.abortSignal!.addEventListener("abort", resolve));
-          killed = true;
-          throw new Error("stdout ended with a truncated frame");
-        }
-        if (options.listAfterMs)
-          await new Promise((resolve, reject) => {
-            setTimeout(resolve, options.listAfterMs);
-            opts.abortSignal!.addEventListener("abort", reject);
-          });
-        yield { type: "stdout", line: options.list };
-        yield { type: "exit", code: 0, signal: null };
-      },
-    };
-    if (options.config?.["model"] === null) input.spec.model_hint = null;
-    const replies: Record<string, JsonObject> = {
-      "config/read": { config: { ...CONFIG, ...options.config } },
-      "thread/read": { thread: { id: "root", modelProvider: "openai" } },
-    };
-    let settled = false;
-    const choice = codexDefaultContextWindow(
-      input,
-      (method) =>
-        method === options.silent ? new Promise(() => {}) : Promise.resolve(replies[method]!),
-      new AbortController().signal,
-      options.live ?? (() => true),
-      () => {},
-    ).finally(() => (settled = true));
-    let ms = 0;
-    for (; !settled && ms < 60_000; ms += 100) {
-      // Real turns between the fake ticks let immediates and file reads finish.
-      for (let turn = 0; turn < 3; turn += 1) await new Promise((next) => setImmediate(next));
-      if (options.at?.ms === ms) options.at.run();
-      if (!settled) vi.advanceTimersByTime(100);
-    }
-    return { choice: await choice, ms, killed, launches };
-  }
-
-  it.each([
-    ["settings_late", { silent: "config/read" }, 10_000],
-    ["session_late", { silent: "thread/read", resume: true }, 10_000],
-    ["default_model_late", { silent: "model/list", config: { model: null } }, 10_000],
-    ["model_list_late", {}, 20_000],
-  ] as const)("gives up on a silent Codex with %s", async (reason, options, bound) => {
-    const { choice, ms } = await choose(options);
-    expect(choice).toBe(reason);
-    expect(ms).toBeGreaterThanOrEqual(bound);
-    expect(ms).toBeLessThan(bound + 1_000);
-  });
-
-  it("uses an earlier list of the same login and program when this one is late", async () => {
-    expect((await choose({ list: CATALOG })).choice).toBe(LONG);
-    const { choice, ms, killed } = await choose();
-    expect({ choice, killed }).toEqual({ choice: LONG, killed: true });
-    expect(ms).toBeGreaterThanOrEqual(5_000);
-    expect(ms).toBeLessThan(6_000);
-  });
-
-  it("waits on when the earlier list does not have the selected model", async () => {
-    await choose({ list: JSON.stringify({ models: [{ ...ROW, slug: "older" }] }) });
-    const fresh = await choose({ list: CATALOG, listAfterMs: 8_000 });
-    expect(fresh.choice).toBe(LONG);
-    clearCodexEffortCache();
-    await choose({ list: JSON.stringify({ models: [{ ...ROW, slug: "older" }] }) });
-    const { choice, ms } = await choose();
-    expect(choice).toBe("model_list_late");
-    expect(ms).toBeGreaterThanOrEqual(20_000);
-  });
-
-  it("reads on when the earlier list named no longer window for the model", async () => {
-    const without = JSON.stringify({ models: [{ ...ROW, max_context_window: null }] });
-    expect((await choose({ list: without })).choice).toBe("no_longer_window");
-    expect((await choose({ list: CATALOG, listAfterMs: 8_000 })).choice).toBe(LONG);
-    clearCodexEffortCache();
-    await choose({ list: without });
-    expect((await choose()).choice).toBe("model_list_late");
-  });
-
-  it("launches no list process when Stop comes while the login file is read", async () => {
-    let live = true;
-    loginRead.before = () => (live = false);
-    expect((await choose({ list: CATALOG, live: () => live })).launches).toBe(0);
-  });
-
-  it("prefers the list it can read now to the earlier one", async () => {
-    await choose({ list: CATALOG });
-    const next = JSON.stringify({ models: [{ ...ROW, max_context_window: 900_000 }] });
-    expect((await choose({ list: next })).choice).toBe(900_000);
-  });
-
-  const relogin = () => writeFileSync(join(home, "auth.json"), '{"account":"other"}');
-  it.each([
-    ["the daemon reported a login change", () => clearCodexEffortCache(), {}],
-    ["the login file changed", relogin, {}],
-    ["the login changed during the wait", () => {}, { at: { ms: 3_000, run: relogin } }],
-    ["another program is used", () => {}, { bin: "/synthetic/other-codex" }],
-    [
-      "another service address is set",
-      () => {},
-      { config: { chatgpt_base_url: "https://example.test/" } },
-    ],
-  ])("does not reuse earlier sizes when %s", async (_label, change, options) => {
-    await choose({ list: CATALOG });
-    change();
-    expect((await choose(options)).choice).toBe("model_list_late");
-  });
-
-  // Moving the whole home keeps the version of the login file inside it.
-  const away = () => renameSync(home, join(root, "away"));
-  const back = () => renameSync(join(root, "away"), home);
-
-  it("reads the list of a login it cannot identify, and neither keeps nor replaces it", async () => {
-    await choose({ list: CATALOG });
-    away();
-    try {
-      expect((await choose({ list: CATALOG })).choice).toBe(LONG);
-      const { choice } = await choose({ at: { ms: 3_000, run: back } });
-      expect(choice).toBe("model_list_late");
-    } finally {
-      mkdirSync(home, { recursive: true });
-    }
-  });
-
-  it("does not take the sizes of the login that replaced this one during the wait", async () => {
-    const other = join(root, "other");
-    const swap = () => {
-      away();
-      renameSync(other, home);
-      renameSync(join(root, "away"), other);
-    };
-    mkdirSync(other);
-    writeFileSync(join(other, "auth.json"), '{"account":"other"}');
-    swap();
-    expect((await choose({ list: CATALOG })).choice).toBe(LONG);
-    swap();
-    expect((await choose({ at: { ms: 3_000, run: swap } })).choice).toBe("model_list_late");
-    // The other login itself still has them.
-    expect((await choose()).choice).toBe(LONG);
-  });
-
-  it.each([
-    ["the daemon's clear", () => clearCodexEffortCache()],
-    ["a new login file", relogin],
-  ])("remembers nothing from a list read across %s", async (_label, onList) => {
-    expect((await choose({ list: CATALOG, onList })).choice).toBe(LONG);
-    expect((await choose()).choice).toBe("model_list_late");
-  });
 });

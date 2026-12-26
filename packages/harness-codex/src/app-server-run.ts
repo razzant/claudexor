@@ -112,7 +112,7 @@ export async function* runCodexAppServer(
   let nativeSystemError = false;
   const requiredMcpStatuses = codexRequiredMcpStatuses(input.spec);
   const browserStartup = new CodexBrowserStartup(input.spec);
-  const contextWindow = new CodexContextWindow();
+  const contextWindow = new CodexContextWindow(input);
   const enqueue = (notification: JsonObject): void => {
     notifications.push(notification);
     notificationWaiter.wake?.();

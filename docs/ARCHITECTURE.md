@@ -1296,13 +1296,20 @@ read for the selected model (`app-server-context-window.ts`). Their limits
 as one 100 ms tick and poll the pipes once before each tick ends, because Node runs
 expired timers before it reads what arrived meanwhile. A second bound on the clock,
 twice as long and checked at the same point, ends the wait when every turn of the loop
-is slow. The catalog's window sizes (`catalog-windows.ts`) stay in memory under the
-effort cache's key, bound and clear, plus the version of the login file (`stat` only)
-and the service addresses in the effective settings. They serve only a later read that
-is late, only a longer window, and only while that whole identity is known and the same
-as before the read. The
+is slow, and 35 seconds by the clock bound all of these reads together. The catalog's
+window sizes (`catalog-windows.ts`) stay in memory, bounded and cleared with the effort
+cache. Their key (`catalog-launch.ts`) is taken when the app-server is launched: the
+file identity of its program, the version it reports, the version of the login file
+(`stat` only), then the service addresses in the effective settings. The sizes serve
+only a later read that was given up on, never one that failed by itself, only a longer
+window, and only while every part of the key is known, unchanged on disk and not
+cleared since the launch. They carry no age limit: a size the service has reduced stays
+in use until a fresh catalog is read. A login file that does not answer costs at most
+two seconds per look. The
 reason for keeping the native default travels beside the strict receipt as
-`native_context_window_default_reason`, where released readers drop it. The thread RPC
+`native_context_window_default_reason`: the Zod readers of released versions drop the
+unknown field, while a consumer validating with the published strict JSON Schema needs
+the updated one. The thread RPC
 owns the raw override, with a write or reply as evidence. The root lifecycle
 owns the turn; numeric `modelContextWindow` requires both explicit IDs. The
 adapter carries that receipt into the
@@ -7422,10 +7429,10 @@ reusing it. An in-run cancel reaps its own process tree and discloses any
 unconfirmed death as `termination_unconfirmed` on the harness's completion
 event: `{survivors, unresolved}` (groups proven alive; `{pgid, reason}` it could
 not read); a stopped preparation uses the same shape plus its own `reason`. That reap
-(`process-tree.ts`) reads identities and `ps` synchronously. When those reads used up
-its deadline, it probes for up to half a second more, each time after a turn of the
-event loop, because Node collects a dead child only there; it reads and signals nothing
-then. When it could capture no group at all, it waits for the root's group without
+(`process-tree.ts`) reads identities and `ps` synchronously. When those reads use up
+its deadline, it lets Node poll for child exits before probing again. Starting at that
+first probe it allows half a second by the clock for rechecks, at most ten, with no
+new identity reads or signals. When it could capture no group at all, it waits for the root's group without
 signalling it or looking the pid up again, and names it `group_not_captured` if it stays.
 Independently of that cancel ladder, every run owns a process SCOPE
 (INV-144): `run()` mints a `CLAUDEXOR_RUN_SCOPE_<id>=1` marker and records it in

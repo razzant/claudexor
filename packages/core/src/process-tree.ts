@@ -310,7 +310,7 @@ export interface ReapProcessTreeOptions {
   /** Grace before SIGKILL escalation (default 1000ms). */
   graceMs?: number;
   /** Overall bound before returning `unconfirmed` (default graceMs + 4000). Reads that
-   * block this process can overrun it; up to LAST_PROBES short probes then follow. */
+   * block this process can overrun it; probes for up to LAST_PROBES_MS then follow. */
   deadlineMs?: number;
   /** Probe/re-scan cadence (default 100ms). */
   probeIntervalMs?: number;
@@ -404,9 +404,10 @@ async function reapProcessTreeWindows(
  * The identity and `ps` reads below are synchronous. On a loaded host they can use up
  * the whole deadline before the event loop turns once, and until it does a killed
  * child stays a zombie whose group still answers signal 0. The ladder then ends with
- * this many probes, each after a turn of the loop: half a second in all.
+ * probes for this long, counted from the first one that follows a poll. Their number
+ * is bounded too, so neither a slow sleep nor a clock set back can add up.
  */
-const LAST_PROBES = 10;
+const LAST_PROBES_MS = 500;
 const LAST_PROBE_MS = 50;
 
 /** Let the event loop poll: Node collects dead children only there. */
@@ -496,8 +497,13 @@ export async function reapProcessTree(
   // also lets the caller's own identity-proven signal follow (proc.ts, `killTree`).
   const done = async (): Promise<ProcessTreeTerminationOutcome> => {
     const blocked = now() - resumedAt > probeIntervalMs;
-    for (let left = blocked ? LAST_PROBES : 0; ; left -= 1) {
+    // An immediate queued during a poll runs before the next one, so the first probe
+    // takes two turns. The time starts there: the caller's signal can block for longer.
+    await loopTurn();
+    let polledAt: number | undefined;
+    for (let left = blocked ? LAST_PROBES_MS / LAST_PROBE_MS : 0; ; left -= 1) {
       await loopTurn();
+      polledAt ??= now();
       // Re-probe every captured group so a group we signalled but never re-probed
       // is not falsely reported alive.
       for (const [pgid, handle] of [...handles]) {
@@ -507,7 +513,7 @@ export async function reapProcessTree(
       if (handles.size === 0 && unresolved.size === 0) {
         return { state: "confirmed", pgids: [] };
       }
-      if (left === 0) break;
+      if (left === 0 || now() - polledAt >= LAST_PROBES_MS) break;
       await sleep(LAST_PROBE_MS);
     }
     return {

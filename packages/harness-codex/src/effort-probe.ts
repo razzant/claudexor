@@ -366,7 +366,7 @@ let codexEffortCacheGeneration = 0;
 export function clearCodexEffortCache(): void {
   codexEffortCacheGeneration += 1;
   codexEffortCache.clear();
-  clearCodexCatalogWindows(); // The same homes and logins (app-server-context-window.ts).
+  clearCodexCatalogWindows(); // The same homes and logins (catalog-launch.ts).
 }
 
 /** Live entry count. Exported so the bound above can be asserted, not assumed. */
@@ -401,8 +401,8 @@ export type CodexEffortProbe = (
 ) => Promise<CodexEffortCatalog | null>;
 
 /**
- * Cache identity of ONE codex catalog: the resolved `CODEX_HOME` plus the binary
- * path and the observed program (`programKey`).
+ * Cache identity of ONE codex effort catalog: the resolved `CODEX_HOME` plus the
+ * binary path.
  *
  * `model/list` answers for the ACCOUNT the resolved home is logged into, and
  * every credential profile and API-key route gets its own `CODEX_HOME`. Keying by
@@ -411,17 +411,12 @@ export type CodexEffortProbe = (
  * levels it does not. The binary stays in the key because two codex versions
  * advertise different catalogs from the same home.
  */
-export function codexCatalogCacheKey(
-  bin: string,
-  env: NodeJS.ProcessEnv | undefined,
-  programKey: string,
-): string {
-  // JSON-encoded, not a joined string: the parts are paths, so any printable
-  // separator would let two different (home, bin) pairs share a key.
+function codexEffortCacheKey(bin: string, env?: NodeJS.ProcessEnv): string {
+  // A JSON-encoded pair, not a joined string: both halves are paths, so any
+  // printable separator would let two different (home, bin) pairs share a key.
   return JSON.stringify([
     env?.["CODEX_HOME"] ?? "",
     harnessBinaryIdentityOnPath(bin, env?.PATH ?? harnessRuntimeEnv().PATH ?? "") ?? bin,
-    programKey,
   ]);
 }
 
@@ -439,7 +434,7 @@ export async function codexEffortCapability(
   const generation = codexEffortCacheGeneration;
   const now = nowMs();
   const program = await observeHarnessProgram(CODEX_PROGRAM, env, bin);
-  const key = codexCatalogCacheKey(bin, env, program.key);
+  const key = JSON.stringify([codexEffortCacheKey(bin, env), program.key]);
   const cached = codexEffortCache.get(key);
   if (generation === codexEffortCacheGeneration && cached && cached.expiresAtMs > now) {
     return { catalog: cached.catalog, live: cached.live };
