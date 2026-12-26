@@ -1077,6 +1077,38 @@ binding, model, mode, paid budget or auth preference can change, and never a
 forecast for another model (see
 [Credential profiles](ARCHITECTURE.md#credential-profiles-inv-135-unified-account-model)).
 
+A harness can opt into the
+[account order](ARCHITECTURE.md#account-order-weekly-reset-first)
+`weekly_reset_first`, which prefers the account whose current seven-day quota
+window resets soonest. Without it the order is `default`.
+
+- Set it with `claudexor settings set harness.<id>.profile_order <order>`, or with
+  `POST /v2/settings` and `{"harnesses":{"<id>":{"profileOrder":"<order>"}}}`.
+  The macOS app has **Account order** in the harness's row under Settings →
+  Harnesses. Writing `default` removes the stored key.
+- `GET` and `POST /v2/settings` answer with `harnesses.<id>.profileOrder` and with
+  `profileOrders`, the values each listed harness accepts. Only harnesses with a
+  usage poll are listed (`agy`, `claude`, `codex`); `weekly_reset_first` for
+  another one is refused with HTTP 400 `invalid_request`. These fields need no
+  opt-in header, so a client that validates answers against the JSON Schemas of
+  6.11 or earlier has to update them with the engine. An engine without the
+  setting omits both, refuses a write of `profileOrder` and refuses a config file
+  with the stored key, so write `default` before installing one.
+- Send `X-Claudexor-Account-Order: 1` on `GET /v2/account-pools` or
+  `GET /v2/credential-profiles` (with or without `snapshot=true`) to receive
+  `accountPools[].order`, the order `next_up` was picked by. Both come from one
+  calculation, so read them together instead of joining `next_up` with a separate
+  Settings read. A harness that cannot apply a stored order reports `default`.
+  Without the header a pool keeps its earlier shape, `harness_id` and `next_up`.
+  An engine without the setting ignores the header, so a missing `order` says
+  nothing. The CLI and the MCP `claudexor_accounts` tool send it. The text of
+  `claudexor accounts` and `claudexor profiles` names the order only when it is
+  not `default`, as `pool order (default model, weekly_reset_first)`.
+- Under `weekly_reset_first` the `route.account.pool_selected` event of an
+  ordinary pick adds `weekly_resets_at`, the picked account's date or null. The
+  default order adds no field, and neither does a spent account taken for approved
+  credits.
+
 The MCP `claudexor_accounts` tool projects the structured Accounts response
 against its advertised union before returning it to the SDK. This is a
 server-owned compatibility boundary: additive fields from a newer engine are

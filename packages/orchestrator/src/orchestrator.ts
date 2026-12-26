@@ -6050,9 +6050,10 @@ export class Orchestrator {
   }
 
   private quotaSnapshotPreflight(): QuotaSnapshot[] {
-    // The denial is admission evidence, not a measurement for the budget journal.
+    // Admission and ordering evidence is not a measurement for the budget journal.
     return (this.deps.quotaSnapshots?.() ?? []).map(
-      ({ includedUsageDenied: _denied, ...measured }) => QuotaSnapshotSchema.parse(measured),
+      ({ includedUsageDenied: _denied, datesNoWeek: _undated, ...measured }) =>
+        QuotaSnapshotSchema.parse(measured),
     );
   }
 

@@ -447,6 +447,7 @@ export function buildWireFixtures() {
     web: "live",
     authPreference: "subscription",
     profileLimitAction: "rotate",
+    profileOrder: "weekly_reset_first",
   });
 
   // POST /settings answers with the effective snapshot (GET's shape), not the
@@ -523,8 +524,10 @@ export function buildWireFixtures() {
         web: "live",
         authPreference: "subscription",
         profileLimitAction: "rotate",
+        profileOrder: "weekly_reset_first",
       },
     },
+    profileOrders: { codex: ["default", "weekly_reset_first"] },
   });
 
   // #118/#413: what each route was prepared with, and the scope of web evidence.

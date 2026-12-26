@@ -95,8 +95,15 @@
         "fallbackModel": "gpt-5-mini",
         "web": "live",
         "authPreference": "subscription",
-        "profileLimitAction": "rotate"
+        "profileLimitAction": "rotate",
+        "profileOrder": "weekly_reset_first"
       }
+    },
+    "profileOrders": {
+      "codex": [
+        "default",
+        "weekly_reset_first"
+      ]
     },
     "notes": []
   }

@@ -168,10 +168,14 @@ public struct HarnessAccountPool: Decodable, Sendable, Equatable {
     public let harnessId: String
     /// First candidate in ordinary pool order for the default model (informational).
     public let nextUp: ControlPoolNextUp
+    /// The account order `nextUp` was picked by (`default`, `weekly_reset_first`),
+    /// from the same calculation. nil from an engine that does not report it.
+    public let order: String?
 
     enum CodingKeys: String, CodingKey {
         case harnessId = "harness_id"
         case nextUp = "next_up"
+        case order
     }
 }
 

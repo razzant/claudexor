@@ -1,5 +1,6 @@
 import type { EventLedger } from "./store-contracts.js";
 import { CODEX_INCLUDED_USAGE, type CodexIncludedUsage } from "./codex-included-usage.js";
+import { UNDATED_POLL, type UndatedPoll, type UndatedPolls } from "./undated-polls.js";
 import { RESOURCES_OBSERVED, WINDOW_SUPERSEDED } from "./quota-registry-replay.js";
 import { sha256 } from "@claudexor/util";
 import {
@@ -152,6 +153,11 @@ function beforeResourceCutoff(snapshot: QuotaSnapshot, cutoffs: ReadonlyMap<stri
   return Boolean(cutoff && snapshot.observed_at < cutoff);
 }
 
+/** Evidence from before an account reset is historical. Display calls it stale.
+ * Admission calls it unknown: a stale poll may still date a started week
+ * (INV-135), and a reset moves that date. Live blocks do not read freshness.
+ * A stored row is stale only because a reset retired it, which also tells the
+ * two sides of a reset apart when they share its millisecond. */
 export function resourceQuotaSnapshots(
   values: Iterable<QuotaSnapshot>,
   cutoffs: ReadonlyMap<string, string>,
@@ -159,8 +165,11 @@ export function resourceQuotaSnapshots(
   admission = false,
 ): QuotaSnapshot[] {
   const age = admission ? observationStaleAt : staleAt;
-  return activeQuotaSnapshots([...values], now, age).map((snapshot) =>
-    beforeResourceCutoff(snapshot, cutoffs) ? { ...snapshot, freshness: "stale" } : snapshot,
+  const freshness = admission ? "unknown" : "stale";
+  return activeQuotaSnapshots([...values], now, (snapshot, at) =>
+    snapshot.freshness === "stale" || beforeResourceCutoff(snapshot, cutoffs)
+      ? { ...snapshot, freshness }
+      : age(snapshot, at),
   );
 }
 
@@ -300,6 +309,7 @@ export interface QuotaProjectionState {
   supersededWindows: Map<string, QuotaWindowSupersession>;
   snapshots: Map<string, QuotaSnapshot>;
   cooldownObservedAt: Map<string, Map<string, number>>;
+  undatedPolls: UndatedPolls;
 }
 
 function commitSnapshotBatch(
@@ -309,11 +319,13 @@ function commitSnapshotBatch(
   supersessions: readonly QuotaWindowSupersession[],
   observedAtFor: (snapshot: QuotaSnapshot) => ReadonlyMap<string, number> | undefined,
   includedUsage?: CodexIncludedUsage,
+  undated?: UndatedPoll,
 ): void {
   const records = [
     ...updates.flatMap(quotaSnapshotRecords),
     ...supersessions.map((payload) => ({ type: WINDOW_SUPERSEDED, payload })),
     ...(includedUsage ? [{ type: CODEX_INCLUDED_USAGE, payload: includedUsage }] : []),
+    ...(undated ? [{ type: UNDATED_POLL, payload: undated }] : []),
   ];
   if (records.length === 1) journal.append(records[0]!.type, records[0]!.payload);
   else journal.appendBatch(records);
@@ -348,7 +360,7 @@ export function retireReactiveCooldowns(
 /** Persist and apply a quota snapshot or reconciled incremental window update. */
 export function recordQuotaUpsert(
   journal: EventLedger,
-  state: Pick<QuotaProjectionState, "snapshots" | "supersededWindows" | "cooldownObservedAt">,
+  state: QuotaProjectionState,
   value: QuotaSnapshot,
   now: Date,
   incomingConstraintObservedAt?: ReadonlyMap<string, number>,
@@ -371,6 +383,7 @@ export function recordQuotaUpsert(
     incomingConstraintObservedAt,
     includedUsageDenied,
   );
+  const { undatedPolls } = state;
   if (!reconciled && !includedUsage && current && sameQuotaEvidence(current, snapshot)) {
     applyQuotaSnapshot(
       state.snapshots,
@@ -379,8 +392,10 @@ export function recordQuotaUpsert(
       snapshot,
       incomingConstraintObservedAt,
     );
+    undatedPolls.noteRepeat(snapshot, current, state.snapshots.values(), includedUsageDenied);
     return true;
   }
+  const undated = includedUsage ? undefined : undatedPolls.denial(snapshot, includedUsageDenied);
   commitSnapshotBatch(
     journal,
     state,
@@ -388,7 +403,9 @@ export function recordQuotaUpsert(
     supersessions,
     (update) => (snapshotKey(update) === key ? incomingConstraintObservedAt : undefined),
     includedUsage,
+    undated,
   );
+  if (undated) undatedPolls.set(undated);
   return true;
 }
 
@@ -398,6 +415,7 @@ export function removeQuotaSubject(
   removeResources: boolean,
   state: QuotaProjectionState,
 ): number {
+  if (subjectId !== null) state.undatedPolls.delete({ harness, profile_id: subjectId });
   if (subjectId !== null && removeResources) {
     state.resources.delete(resourceKey({ harness, profile_id: subjectId }));
     state.resourceCutoffs.delete(resourceKey({ harness, profile_id: subjectId }));

@@ -2,6 +2,7 @@ import {
   parseModelContextSelectorForHarness,
   quotaConstraintAppliesToRequestKind,
   quotaWindowFreshness,
+  type ProfileOrder,
   type QuotaRefusalBasis,
   type QuotaRequestKind,
 } from "@claudexor/schema";
@@ -19,6 +20,7 @@ import {
   type SoftObservationRecord,
 } from "./account-observations-ordering.js";
 import { quotaRefusalBasis, quotaRefusalResetsAt } from "./quota-refusal-scope.js";
+import { compareWeeklyResets, ordersByWeeklyReset, weeklyResetAt } from "./weekly-reset-order.js";
 
 /**
  * Quota-aware ACCOUNT POOL of the unified account model (INV-135 rewrite,
@@ -49,6 +51,15 @@ import { quotaRefusalBasis, quotaRefusalResetsAt } from "./quota-refusal-scope.j
  * INV-135), before the profile-id tie-break. It never outranks known headroom,
  * a mark, a cooldown or a pin, and a row with no service history keeps id order.
  *
+ * `order: weekly_reset_first` (opt-in, INV-135) puts one key before that ranking
+ * for the rows without a mark: the soonest weekly reset goes first and undated
+ * rows follow; equal dates and undated rows keep the ranking above. Its one
+ * exception to D3 is the date: a usage poll that has aged may still name when a
+ * started week ends (weekly-reset-order.ts); the row keeps `unknown` headroom.
+ * Marked rows keep their turns. Exhausted rows get no date and keep their
+ * places, so the choice of a spent account for native credits does not depend
+ * on the setting.
+ *
  * The pool contains SUBSCRIPTION-kind rows only: an api_key row is a paid
  * route and is never silently selected (INV-061); it remains an explicit pin
  * target. Pool exhaustion is the typed `credential_pool_exhausted` terminal
@@ -70,6 +81,9 @@ export type PoolQuotaVerdict =
 export interface PoolCandidate {
   profile: CredentialProfile;
   verdict: PoolQuotaVerdict;
+  /** When a selectable row's week ends (epoch ms, null without a known end).
+   * Present only under `order: weekly_reset_first`. */
+  weeklyReset?: number | null;
 }
 
 /** Durable last-served facts, read once per ranking (higher = more recent). */
@@ -144,6 +158,8 @@ export function rankAccountPool(args: {
   refusals?: readonly PreProgressRefusalObservation[];
   /** Durable last-served facts for the final unknown-headroom tie-break. */
   lastService?: LastServiceReader | null;
+  /** The harness's opt-in account order; absent keeps the default ranking. */
+  order?: ProfileOrder;
   noteQuotaBlock?: (cause: "quota" | "unavailable") => void;
 }): PoolCandidate[] {
   const now = Date.now();
@@ -156,6 +172,7 @@ export function rankAccountPool(args: {
     now,
     fingerprints: args.fingerprints,
   });
+  const byWeek = ordersByWeeklyReset(args.order, args.harnessId);
   const candidates: PoolCandidate[] = [];
   for (const profile of accountPoolRows(args.registry, args.harnessId)) {
     if (args.excludedProfileIds?.has(profile.profile_id)) continue;
@@ -182,7 +199,7 @@ export function rankAccountPool(args: {
       profile.profile_id,
       limitSubjectRoute(profile),
       args.model,
-      undefined,
+      new Date(now),
       args.requestKind,
     );
     const refusal = quotaRefusalBasis(breach, block);
@@ -211,6 +228,7 @@ export function rankAccountPool(args: {
     candidates.push({
       profile,
       verdict: headroom === null ? { kind: "unknown" } : { kind: "fresh_headroom", headroom },
+      ...(byWeek ? { weeklyReset: weeklyResetAt({ ...args, profile, now }) } : {}),
     });
   }
   const unknown = candidates.filter((candidate) => candidate.verdict.kind === "unknown");
@@ -237,6 +255,9 @@ export function rankAccountPool(args: {
     if (orderOf(a) === 1) {
       const byAge = marks.markedAt(a.profile.profile_id)! - marks.markedAt(b.profile.profile_id)!;
       if (byAge !== 0) return byAge;
+    } else {
+      const byWeeklyReset = compareWeeklyResets(a.weeklyReset ?? null, b.weeklyReset ?? null);
+      if (byWeeklyReset !== 0) return byWeeklyReset;
     }
     const byRank = rankOf(a.verdict) - rankOf(b.verdict);
     if (byRank !== 0) return byRank;

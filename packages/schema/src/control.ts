@@ -59,6 +59,7 @@ export {
 export { ControlRouteControl, ControlWebEvidence } from "./control-web-evidence.js";
 import { DelegatedChildRunIds, RunDelegationInfo } from "./delegation.js";
 import { HARNESS_INACTIVITY_TIMEOUT_DEFAULT_MS, InteractionTimeoutValue } from "./config.js";
+import { ControlProfileOrder, ControlProfileOrders, ProfileLimitAction } from "./profile-policy.js";
 import { RuntimeConcurrencyState } from "./runtime-concurrency.js";
 import { RunContinuityReceipt, RunResumable } from "./run-continuity.js";
 import { ContinueCarrierPreference, ControlRetainedEnvelope } from "./run-continuation.js";
@@ -1504,17 +1505,16 @@ export const ControlSettingsSnapshot = z
             /** Profile-selection policy (INV-135): what happens when the
              * selected account hits its quota. Drives the app's auto-switch
              * control read-back (tri-state since `auto` became the default). */
-            profileLimitAction: z
-              .enum(["auto", "fail", "ask", "rotate"])
-              .default("auto")
-              .describe(
-                "Profile-selection limit action: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail (stop), ask (record), rotate (auto-switch to the next eligible account).",
-              ),
+            profileLimitAction: ProfileLimitAction.default("auto").describe(
+              "Profile-selection limit action: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail (stop), ask (record), rotate (auto-switch to the next eligible account).",
+            ),
+            profileOrder: ControlProfileOrder.optional(),
           })
           .describe("Per-harness settings."),
       )
       .default({})
       .describe("Per-harness settings keyed by harness id."),
+    profileOrders: ControlProfileOrders.optional(),
     notes: z.array(z.string()).default([]).describe("Admission notes of this write (INV-104)."),
   })
   .describe("Effective settings snapshot served by GET /settings.");
@@ -1561,10 +1561,10 @@ export const ControlHarnessSettingsPatch = z
     authPreference: AuthPreference.optional().describe("New auth route preference."),
     /** Auto-switch accounts on quota limits (INV-135): rotate forces rotation
      * on, fail forces it off, auto restores the kind-aware default. */
-    profileLimitAction: z
-      .enum(["auto", "fail", "ask", "rotate"])
-      .optional()
-      .describe("New profile-selection limit action (auto | fail | ask | rotate)."),
+    profileLimitAction: ProfileLimitAction.optional().describe(
+      "New profile-selection limit action (auto | fail | ask | rotate).",
+    ),
+    profileOrder: ControlProfileOrder.optional(),
   })
   .strict()
   .describe(

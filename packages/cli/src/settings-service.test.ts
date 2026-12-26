@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -415,6 +415,52 @@ describe("commitSettingsUpdate atomic validate+write (A-1 TOCTOU race)", () => {
         await commitSettingsUpdate(root, ControlSettingsUpdateRequest.parse(patch));
         expect(loadConfig(root).global.interaction_timeout_ms).toBe(expected);
       }
+    });
+  });
+
+  it("writes the account order only while it is not the default (INV-135)", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      const save = async (codex: Record<string, unknown>) => {
+        await commitSettingsUpdate(
+          root,
+          ControlSettingsUpdateRequest.parse({ harnesses: { codex } }),
+        );
+        return {
+          stored: loadConfig(root).global.harnesses["codex"]?.profile_policy,
+          inFile: readFileSync(join(root, "config.yaml"), "utf8").includes("weekly_reset_first"),
+        };
+      };
+      const policy = { limit_action: "auto", rotation_eligible: [], headroom_threshold: 1 };
+      expect(await save({ web: "off" })).toEqual({ stored: policy, inFile: false });
+      const opted = { stored: { ...policy, order: "weekly_reset_first" }, inFile: true };
+      expect(await save({ profileOrder: "weekly_reset_first" })).toEqual(opted);
+      // An unrelated save and the neighboring auto-switch control keep it.
+      expect(await save({ web: "auto" })).toEqual(opted);
+      expect(await save({ profileLimitAction: "rotate" })).toEqual({
+        stored: { ...opted.stored, limit_action: "rotate" },
+        inFile: true,
+      });
+      // Default has no stored form, so an engine without the key can read the file again.
+      expect(await save({ profileOrder: "default" })).toEqual({
+        stored: { ...policy, limit_action: "rotate" },
+        inFile: false,
+      });
+      expect(() =>
+        ControlSettingsUpdateRequest.parse({ harnesses: { codex: { profileOrder: "soonest" } } }),
+      ).toThrow();
+      // Without a weekly usage report the order would change nothing (INV-023).
+      const orders = settingsSnapshot(root).profileOrders;
+      expect(Object.keys(orders)).toEqual(["agy", "claude", "codex"]);
+      const cursor = (profileOrder: string) =>
+        commitSettingsUpdate(
+          root,
+          ControlSettingsUpdateRequest.parse({ harnesses: { cursor: { profileOrder } } }),
+        );
+      await expect(cursor("weekly_reset_first")).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringContaining("harness 'cursor' reports no weekly usage"),
+      });
+      await expect(cursor("default")).resolves.toBeDefined();
     });
   });
 

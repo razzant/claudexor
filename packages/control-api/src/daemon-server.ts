@@ -18,6 +18,7 @@ import { trackRequest } from "./request-timing.js";
 import { runDetailReadOptions, serveRunDetail } from "./run-detail-route.js";
 import { handleDeferredMessageRoute } from "./deferred-message-routes.js";
 import {
+  accountOrderView,
   forCredentialProfilesQuotaReader,
   handleAccountResourceRoute,
   type AccountCreditRouteServices,
@@ -1620,14 +1621,21 @@ export class DaemonControlApiServer {
     // Unified account model: the pool-authority read (also the feature marker
     // clients detect through the operation catalog).
     if (method === "GET" && path === "/account-pools")
-      return this.service(res, "accountPools", undefined, ControlAccountPoolsResponse);
+      return this.service(
+        res,
+        "accountPools",
+        undefined,
+        ControlAccountPoolsResponse,
+        accountOrderView(req, res),
+      );
     if (method === "GET" && path === "/credential-profiles") {
       try {
         const query = parseCredentialProfilesSnapshotQuery(url);
         const reasons = profileReasonsView(req, res, CONTROL_QUOTA_SOURCES_HEADER);
+        const order = accountOrderView(req, res);
         const optIn = wantsQuotaSources(req);
         return this.service(res, "credentialProfiles", query.input, query.schema, (parsed) =>
-          reasons(forCredentialProfilesQuotaReader(parsed, optIn)),
+          order(reasons(forCredentialProfilesQuotaReader(parsed, optIn))),
         );
       } catch (error) {
         return this.requestError(res, error);

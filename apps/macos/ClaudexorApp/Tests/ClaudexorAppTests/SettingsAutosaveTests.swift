@@ -160,6 +160,10 @@ struct SettingsAutosaveTests {
             == #"{"harnesses":{"claude":{"fallbackModel":null}}}"#)
         #expect(try harnessJSONString(.fallbackModel("backup"))
             == #"{"harnesses":{"claude":{"fallbackModel":"backup"}}}"#)
+        for order in ["weekly_reset_first", "default"] {
+            #expect(try harnessJSONString(.profileOrder(order))
+                == #"{"harnesses":{"claude":{"profileOrder":"\#(order)"}}}"#)
+        }
         #expect(try harnessJSONString(.modelAndEffort(
             modelDraft: "legacy-model", effort: "high", modelEditable: false
         )) == #"{"harnesses":{"claude":{"effort":"high"}}}"#)
@@ -189,6 +193,42 @@ struct SettingsAutosaveTests {
         #expect(draft.toolsAllowDraft == "read, write")
         #expect(try harnessJSONString(draft.edit(for: .web, modelEditable: true))
             == #"{"harnesses":{"claude":{"web":"off"}}}"#)
+    }
+
+    /// INV-135: the engine owns which orders exist and which one is stored.
+    @MainActor
+    @Test func accountOrderIsOfferedOnlyWhereTheEngineAndTheHarnessHaveIt() throws {
+        let current = try snapshot(
+            goal: "auto", fallback: "never", timeout: 900_000,
+            profileOrders: ["codex": ["default", "weekly_reset_first"]]
+        )
+        let olderEngine = try snapshot(goal: "auto", fallback: "never", timeout: 900_000)
+        let offered = HarnessDefaultsRow.accountOrders(harnessID: "codex", snapshot: current)
+        #expect(offered.map(HarnessDefaultsRow.accountOrderLabel)
+            == ["Default", "Soonest weekly reset first"])
+        #expect(HarnessDefaultsRow.accountOrders(harnessID: "cursor", snapshot: current).isEmpty)
+        #expect(HarnessDefaultsRow.accountOrders(harnessID: "codex", snapshot: olderEngine).isEmpty)
+        #expect(HarnessDefaultsRow.accountOrders(harnessID: "codex", snapshot: nil).isEmpty)
+    }
+
+    @Test func accountOrderFollowsTheStoredValueAndYieldsToItsOwnPendingEdit() throws {
+        func stored(_ order: String?) throws -> HarnessSettings {
+            try harnessSettings(
+                enabled: true, web: "auto", fallback: "", allow: [], profileOrder: order)
+        }
+        var draft = HarnessSettingsDraft.from(try stored("weekly_reset_first"))
+        #expect(draft.profileOrder == "weekly_reset_first")
+        // A harness with no stored settings, or an engine that omits the field.
+        #expect(HarnessSettingsDraft.from(nil).profileOrder == "default")
+        #expect(HarnessSettingsDraft.from(try stored(nil)).profileOrder == "default")
+
+        draft.profileOrder = "default"
+        draft.adopt(try stored("weekly_reset_first"), preserving: [.profileOrder])
+        #expect(draft.profileOrder == "default")
+        #expect(try harnessJSONString(draft.edit(for: .profileOrder, modelEditable: true))
+            == #"{"harnesses":{"claude":{"profileOrder":"default"}}}"#)
+        draft.adopt(try stored("weekly_reset_first"), preserving: [])
+        #expect(draft.profileOrder == "weekly_reset_first")
     }
 
     @Test func locationAndLaneAreBothPartOfAutosaveOwnership() {
@@ -329,7 +369,8 @@ struct SettingsAutosaveTests {
         enabled: Bool,
         web: String,
         fallback: String,
-        allow: [String]
+        allow: [String],
+        profileOrder: String? = nil
     ) throws -> HarnessSettings {
         let data = try JSONSerialization.data(withJSONObject: [
             "enabled": enabled,
@@ -343,11 +384,20 @@ struct SettingsAutosaveTests {
             "web": web,
             "authPreference": NSNull(),
             "profileLimitAction": NSNull(),
+            "profileOrder": profileOrder ?? NSNull(),
         ])
         return try JSONDecoder().decode(HarnessSettings.self, from: data)
     }
 
-    private func snapshot(goal: String, fallback: String, timeout: Int) throws -> SettingsSnapshot {
+    private func snapshot(
+        goal: String,
+        fallback: String,
+        timeout: Int,
+        profileOrders: [String: [String]]? = nil
+    ) throws -> SettingsSnapshot {
+        let orders = try profileOrders.map {
+            #""profileOrders": \#(String(decoding: try JSONEncoder().encode($0), as: UTF8.self)),"#
+        } ?? ""
         let json = """
         {
           "sources": [],
@@ -363,6 +413,7 @@ struct SettingsAutosaveTests {
           "budget": { "paidBudgetPerRun": { "kind": "unlimited" } },
           "runtime": null,
           "harnesses": {},
+          \(orders)
           "interactionTimeoutMs": \(timeout)
         }
         """

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
   AccountCreditClient,
@@ -14,6 +15,7 @@ import {
   ControlQuotaRefreshRequest,
   ControlAccountResetRequest,
   ControlAccountResetResponse,
+  type ControlHarnessAccountPool,
   quotaSnapshotIdentity,
   type QuotaSnapshot,
 } from "@claudexor/schema";
@@ -23,6 +25,7 @@ import { quotaReadViewQuery, resourceViewQuery } from "./catalog-query.js";
 import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./query.js";
 import { requiredIdempotencyKey } from "./run-start.js";
 import {
+  ACCOUNT_ORDER_HEADER,
   PROFILE_REASONS_HEADER,
   queryParam,
   QUOTA_READ_PARAMETERS,
@@ -99,6 +102,21 @@ export function profileReasonsView(
   res.setHeader("Vary", [...vary, CONTROL_PROFILE_REASONS_HEADER].join(", "));
   const optIn = req.headers[CONTROL_PROFILE_REASONS_HEADER] === "1";
   return (parsed) => forProfileReasonReader(parsed, optIn);
+}
+
+/** A response's account pools for this request's reader (INV-135), varying on the
+ * order opt-in: without it every pool keeps its earlier exact shape. */
+export function accountOrderView(
+  req: IncomingMessage,
+  res: ServerResponse,
+): (parsed: unknown) => unknown {
+  res.appendHeader("Vary", CONTROL_ACCOUNT_ORDER_HEADER);
+  if (req.headers[CONTROL_ACCOUNT_ORDER_HEADER] === "1") return (parsed) => parsed;
+  return (parsed) => {
+    const response = parsed as { accountPools: ControlHarnessAccountPool[] };
+    const accountPools = response.accountPools.map(({ order: _order, ...pool }) => pool);
+    return { ...response, accountPools };
+  };
 }
 
 function forAccountResetQuotaReader(
@@ -239,6 +257,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
       INCLUDE_API_KEYS_PARAMETER,
       QUOTA_SOURCES_HEADER,
       PROFILE_REASONS_HEADER,
+      ACCOUNT_ORDER_HEADER,
     ],
   },
   {

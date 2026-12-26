@@ -79,17 +79,24 @@ export interface PreProgressRefusalMemory {
   services?: AccountServiceMemory | null;
 }
 
+/** The soft ordering facts one refusal memory holds about a harness's accounts. */
+export interface PoolSoftEvidence {
+  observations?: readonly SoftObservationRecord[];
+  fingerprints?: ReadonlyMap<string, string>;
+  refusals?: readonly PreProgressRefusalObservation[];
+  lastService?: AccountServiceMemory | null;
+  /** Set by an in-run rotation after progress alone (INV-135): the model the try attested, when
+   * the run named none. The continued try goes on with it, so the opt-in order dates the weeks
+   * and reads the marks for it. Eligibility keeps the run's own model. */
+  continuesOn?: string;
+}
+
 /** Extract pool-ranking evidence from a refusal memory so Agent/Ask/Reviewer admission
  * reads the exact same refusal, server-overload and alias facts as `next_up`. */
 export function preProgressPoolEvidence(
   memory: PreProgressRefusalMemory | undefined,
   harnessId: string,
-): {
-  observations?: readonly SoftObservationRecord[];
-  fingerprints?: ReadonlyMap<string, string>;
-  refusals?: readonly PreProgressRefusalObservation[];
-  lastService?: AccountServiceMemory | null;
-} {
+): PoolSoftEvidence {
   if (!memory) return {};
   return memory.observations
     ? {

@@ -118,6 +118,14 @@
             "rotate"
           ],
           "description": "New profile-selection limit action (auto | fail | ask | rotate)."
+        },
+        "profileOrder": {
+          "type": "string",
+          "enum": [
+            "default",
+            "weekly_reset_first"
+          ],
+          "description": "Account order of this harness's automatic choices: default, or weekly_reset_first (the account whose current seven-day quota window resets soonest goes first). Writing default removes the stored setting. Absent on a read = an engine without this setting."
         }
       },
       "additionalProperties": false,

@@ -5,6 +5,7 @@ import {
   type CodexIncludedUsage,
 } from "./codex-included-usage.js";
 import { CODEX_CREDIT_RETIREMENT, parseCodexCreditRetirement } from "./codex-credit-retirement.js";
+import { UNDATED_POLL, parseUndatedPoll, type UndatedPoll } from "./undated-polls.js";
 import { hashJson } from "@claudexor/util";
 import {
   AccountResourcesInvalidated,
@@ -35,6 +36,7 @@ const REPLAY_TYPES = [
   WINDOW_SUPERSEDED,
   CODEX_INCLUDED_USAGE,
   CODEX_CREDIT_RETIREMENT,
+  UNDATED_POLL,
   REMOVED,
   PROJECTION_UPDATED,
 ];
@@ -59,6 +61,7 @@ export function replayQuotaJournal(
     restoreCreditRetirement: (
       value: NonNullable<ReturnType<typeof parseCodexCreditRetirement>>,
     ) => void;
+    restoreUndatedPoll: (value: UndatedPoll) => void;
   },
 ) {
   let projectionSignature: string | null = null;
@@ -116,6 +119,12 @@ export function replayQuotaJournal(
     if (record.type === CODEX_CREDIT_RETIREMENT) {
       const retirement = parseCodexCreditRetirement(record.payload);
       if (retirement) owner.restoreCreditRetirement(retirement);
+      continue;
+    }
+    if (record.type === UNDATED_POLL) {
+      // Read by the weekly order alone (INV-135): no published projection waits for it.
+      const mark = parseUndatedPoll(record.payload);
+      if (mark) owner.restoreUndatedPoll(mark);
       continue;
     }
     if (record.type === RESOURCES_INVALIDATED) {

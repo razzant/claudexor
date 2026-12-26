@@ -31,6 +31,10 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
     /// model the harness's list could not verify was persisted and will be
     /// sent to the vendor as-is. Empty on reads and from older daemons.
     public let notes: [String]
+    /// Account orders this engine accepts (`profileOrder`), by harness id. A
+    /// harness that reports no weekly usage has no entry. Optional: an engine
+    /// without the setting omits the map.
+    public let profileOrders: [String: [String]]?
 
     /// Compatibility projection for existing finite-value consumers. Disabled
     /// and old-daemon absence are both nil; new settings UI reads the typed
@@ -41,7 +45,7 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case sources, routing, budget, runtime, harnesses, interactionTimeoutMs, notes
+        case sources, routing, budget, runtime, harnesses, interactionTimeoutMs, notes, profileOrders
     }
 
     public init(from decoder: Decoder) throws {
@@ -52,6 +56,7 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
         runtime = try c.decodeIfPresent(RuntimeSettings.self, forKey: .runtime)
         harnesses = try c.decodeIfPresent([String: HarnessSettings].self, forKey: .harnesses)
         notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
+        profileOrders = try c.decodeIfPresent([String: [String]].self, forKey: .profileOrders)
         if !c.contains(.interactionTimeoutMs) {
             interactionTimeout = .absent
         } else if try c.decodeNil(forKey: .interactionTimeoutMs) {
@@ -69,6 +74,7 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
         try c.encodeIfPresent(runtime, forKey: .runtime)
         try c.encodeIfPresent(harnesses, forKey: .harnesses)
         try c.encode(notes, forKey: .notes)
+        try c.encodeIfPresent(profileOrders, forKey: .profileOrders)
         switch interactionTimeout {
         case .absent:
             break
@@ -176,6 +182,9 @@ public struct HarnessSettings: Codable, Sendable, Equatable {
     /// (INV-135 auto-balance): "fail" | "ask" | "rotate". Optional — pre-INV-135
     /// daemons omit it.
     public let profileLimitAction: String?
+    /// The order this harness's accounts are chosen in (INV-135): "default" |
+    /// "weekly_reset_first". Optional: an engine without the setting omits it.
+    public let profileOrder: String?
 }
 
 /// Partial per-harness settings patch; absent fields keep their stored value.
@@ -197,13 +206,16 @@ public struct HarnessSettingsPatch: Codable, Sendable, Equatable {
     public var authPreference: String?
     /// Auto-balance action at a profile quota limit: "fail" | "ask" | "rotate".
     public var profileLimitAction: String?
+    /// Account order: "default" (removes the stored setting) | "weekly_reset_first".
+    public var profileOrder: String?
 
     public init(enabled: Bool? = nil,
                 nativeCredentialsEnabled: Bool? = nil,
                 defaultModel: String?? = nil, effort: String?? = nil, web: String? = nil,
                 toolsAllow: [String]? = nil, toolsDeny: [String]? = nil,
                 fallbackModel: String?? = nil, maxTurns: Int?? = nil, maxRounds: Int?? = nil,
-                authPreference: String? = nil, profileLimitAction: String? = nil) {
+                authPreference: String? = nil, profileLimitAction: String? = nil,
+                profileOrder: String? = nil) {
         self.enabled = enabled
         self.nativeCredentialsEnabled = nativeCredentialsEnabled
         self.defaultModel = defaultModel
@@ -216,10 +228,11 @@ public struct HarnessSettingsPatch: Codable, Sendable, Equatable {
         self.maxRounds = maxRounds
         self.authPreference = authPreference
         self.profileLimitAction = profileLimitAction
+        self.profileOrder = profileOrder
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, nativeCredentialsEnabled, defaultModel, effort, web, toolsAllow, toolsDeny, fallbackModel, maxTurns, maxRounds, authPreference, profileLimitAction
+        case enabled, nativeCredentialsEnabled, defaultModel, effort, web, toolsAllow, toolsDeny, fallbackModel, maxTurns, maxRounds, authPreference, profileLimitAction, profileOrder
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -236,6 +249,7 @@ public struct HarnessSettingsPatch: Codable, Sendable, Equatable {
         if let maxRounds { try c.encode(maxRounds, forKey: .maxRounds) }
         try c.encodeIfPresent(authPreference, forKey: .authPreference)
         try c.encodeIfPresent(profileLimitAction, forKey: .profileLimitAction)
+        try c.encodeIfPresent(profileOrder, forKey: .profileOrder)
     }
 }
 

@@ -9,6 +9,7 @@ import {
   ControlHarnessSetupHarness,
 } from "@claudexor/schema";
 import {
+  ACCOUNT_ORDER_HEADER,
   PROFILE_REASONS_HEADER,
   queryParam,
   resumeHeader,
@@ -113,7 +114,9 @@ const operations: ControlOperationDescriptor[] = [
   // Unified account model (INV-135 rewrite): the pool-authority read. Its
   // catalog presence is also the feature marker clients detect (absent from
   // 3.5.0 engines), per INV-138 a generated capability, never hand-declared.
-  j("GET", "/v2/account-pools", "read_only", null, "ControlAccountPoolsResponse"),
+  j("GET", "/v2/account-pools", "read_only", null, "ControlAccountPoolsResponse", {
+    parameters: [ACCOUNT_ORDER_HEADER],
+  }),
   j(
     "POST",
     "/v2/credential-profiles",

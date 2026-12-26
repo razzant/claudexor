@@ -56,6 +56,7 @@ import {
   profileHeadroomBreach,
   type ProfilePolicy,
 } from "./credential-profile-rotation.js";
+import { weeklyResetDisclosure } from "./weekly-reset-order.js";
 import {
   pinnedVerificationSuffix,
   probeCredentialProfileStatus,
@@ -544,6 +545,7 @@ export async function resolveAccountForRun(
       ...(candidate.verdict.kind === "fresh_headroom"
         ? { headroom: candidate.verdict.headroom }
         : {}),
+      ...weeklyResetDisclosure(candidate.weeklyReset),
     });
     return chosen;
   }

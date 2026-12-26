@@ -49,6 +49,8 @@ struct AccountRowModel: Identifiable {
     /// for another model. false when the projection is absent (older daemon)
     /// or another row/route is next up.
     let nextUp: Bool
+    /// The account order this harness's `nextUp` was picked by; nil when the engine does not say.
+    var accountOrder: String? = nil
     /// Live pre-progress refusal marks of this row, each scoped to the one
     /// requested model it orders (`GET /v2/accounts/routing-evidence`).
     var refusalMarks: [AccountRefusalMark] = []
@@ -291,6 +293,7 @@ enum AccountsPresentation {
         return model.activeCredentialProfiles.map { entry in
             let availability = accountsReadinessFresh ? entry.status.availability : "unknown"
             let verification = accountsReadinessFresh ? entry.status.verification : "not_run"
+            let pool = model.authoritativePool(for: entry.profile.harnessId)
             return AccountRowModel(
                 id: "profile/\(entry.profile.harnessId)/\(entry.profile.profileId)",
                 displayName: entry.profile.displayName,
@@ -306,8 +309,8 @@ enum AccountsPresentation {
                     $0.subjectId == entry.profile.profileId && $0.harness == entry.profile.harnessId
                 },
                 enabled: entry.profile.enabled,
-                nextUp: model.authoritativeNextUp(for: entry.profile.harnessId)?
-                    .isProfile(entry.profile.profileId) ?? false,
+                nextUp: pool?.nextUp.isProfile(entry.profile.profileId) ?? false,
+                accountOrder: pool?.order,
                 // Joined by account id from separate state: a PATCHed row keeps it.
                 refusalMarks: model.accountsRoutingEvidence.marks(
                     harnessId: entry.profile.harnessId, profileId: entry.profile.profileId,

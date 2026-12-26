@@ -81,7 +81,7 @@ export interface InRunContinuityDeps {
     refusal: PreProgressRefusalSubject | null,
   ) => Pick<
     Parameters<typeof rotateSpecOnTypedLimit>[0],
-    "probeCurrentSubject" | "liveUnusable" | "notePreProgressRefusal"
+    "probeCurrentSubject" | "liveUnusable" | "notePreProgressRefusal" | "softEvidence"
   >;
   emit: ContinuityEmit;
   /** The writer may launch only after the opening entry and its close settle. */

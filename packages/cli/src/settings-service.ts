@@ -17,6 +17,7 @@ import {
  * native error.
  */
 import type {
+  ControlHarnessSettingsPatch,
   GlobalConfig as GlobalConfigT,
   HarnessCapabilities,
   QualityTierSet,
@@ -24,8 +25,10 @@ import type {
   RuntimeConcurrencyCaps,
 } from "@claudexor/schema";
 import {
+  ControlProfileOrder,
   ControlSettingsUpdateRequest,
   GlobalConfig,
+  quotaRefreshDemandHarnesses,
   runtimeConcurrencyCaps,
   concurrencyState,
 } from "@claudexor/schema";
@@ -89,11 +92,19 @@ export function settingsSnapshot(
           web: h.web,
           authPreference: h.auth_preference,
           profileLimitAction: h.profile_policy.limit_action,
+          profileOrder: h.profile_policy.order ?? "default",
         },
       ]),
     ),
+    profileOrders: Object.fromEntries(
+      [...WEEKLY_ORDER_HARNESSES].map((id) => [id, [...ControlProfileOrder.options]]),
+    ),
   };
 }
+
+/** Only a usage poll dates an account's week (INV-135). On any other harness
+ * the weekly order would be a control that does nothing (INV-023). */
+export const WEEKLY_ORDER_HARNESSES: ReadonlySet<string> = new Set(quotaRefreshDemandHarnesses());
 
 function badRequest(message: string): never {
   throw Object.assign(new Error(message), { status: 400, code: "invalid_request" });
@@ -329,6 +340,10 @@ export async function assertSettingsPatchValid(
         `harness settings for '${id}' are not persistable: not a real registered harness (expected one of: ${realList})`,
       );
     }
+    if ((patch.profileOrder ?? "default") !== "default" && !WEEKLY_ORDER_HARNESSES.has(id))
+      badRequest(
+        `harness '${id}' reports no weekly usage to order its accounts by (profileOrder '${patch.profileOrder}' works on: ${[...WEEKLY_ORDER_HARNESSES].join(", ")})`,
+      );
     const models: Array<{ field: string; value: string }> = [];
     if (patch.defaultModel) models.push({ field: "defaultModel", value: patch.defaultModel });
     if (patch.fallbackModel) models.push({ field: "fallbackModel", value: patch.fallbackModel });
@@ -531,16 +546,28 @@ export function applyHarnessSettingsPatches(
       fallback_model: patch.fallbackModel === undefined ? base.fallback_model : patch.fallbackModel,
       web: patch.web ?? base.web,
       auth_preference: patch.authPreference ?? base.auth_preference,
-      // The app's auto-switch control (INV-135, tri-state since A6:
-      // auto | fail | rotate): only limit_action is patchable over the
-      // wire; rotation order and headroom keep their stored values.
-      profile_policy:
-        patch.profileLimitAction === undefined
-          ? base.profile_policy
-          : { ...base.profile_policy, limit_action: patch.profileLimitAction },
+      profile_policy: patchedProfilePolicy(base.profile_policy, patch),
     };
   }
   return next;
+}
+
+/** The stored account policy after a patch (INV-135): the app's auto-switch
+ * control (tri-state since A6: auto | fail | rotate) and the account order.
+ * Rotation list and headroom are not patchable over the wire and keep their
+ * stored values. The default order has no stored form, so writing it deletes
+ * the key instead of leaving one an older engine refuses. */
+function patchedProfilePolicy(
+  base: GlobalConfigT["harnesses"][string]["profile_policy"],
+  patch: ControlHarnessSettingsPatch,
+): GlobalConfigT["harnesses"][string]["profile_policy"] {
+  const { order: stored, ...rest } = base;
+  const order = patch.profileOrder ?? stored ?? "default";
+  return {
+    ...rest,
+    limit_action: patch.profileLimitAction ?? base.limit_action,
+    ...(order === "default" ? {} : { order }),
+  };
 }
 
 /** Bind both reads and post-write readback to the same daemon-lifetime snapshot. */

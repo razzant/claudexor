@@ -483,6 +483,48 @@ describe("production model service composition", () => {
     );
   });
 
+  it("a model call and its catalog take the account whose week ends first when asked to (INV-135)", async () => {
+    const f = await fixture();
+    const at = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
+    for (const [id, used_ratio, days] of [
+      ["a", 0.1, 6],
+      ["b", 0.6, 1],
+    ] as const)
+      f.quota.upsert({
+        subject: {
+          harness: "codex",
+          credential_route: "vendor_native",
+          plan_label: null,
+          subject_id: id,
+        },
+        source: "codex_app_server",
+        observed_at: at(0),
+        freshness: "fresh",
+        constraints: [
+          {
+            id: "codex:secondary",
+            label: "weekly",
+            used_ratio,
+            window_seconds: 604_800,
+            resets_at: at(days),
+            cooldown_until: null,
+          },
+        ],
+      });
+    const account = async () => [
+      (await f.run()).dispatch.route?.credentialProfileId,
+      (await f.services.routes.modelCatalog("codex")).credentialProfileId,
+    ];
+    expect(await account()).toEqual(["a", "a"]);
+    f.cfg.harnesses.codex = GlobalConfig.parse({
+      harnesses: { codex: { profile_policy: { order: "weekly_reset_first" } } },
+    }).harnesses.codex!;
+    expect(await account()).toEqual(["b", "b"]);
+    expect((await f.run({ mode: "pin", profileId: "a" })).dispatch.route).toMatchObject({
+      credentialProfileId: "a",
+    });
+  });
+
   it.each(["model_unavailable", "model_capability_refused"])(
     "retains a dispatched %s with explicit model_not_found at model scope",
     async (code) => {
@@ -1236,6 +1278,50 @@ describe("production model service composition", () => {
       expect(none).toMatchObject({ children: [23, 0], launches: 0 });
       expect(new Set(none.asked).size).toBe(23);
       expect(none.served).toBe((await step(whole, all)).served);
+    });
+
+    // The order must reach the login checks too: they decide which login a step gets.
+    it("checks first, and serves, the login whose week ends first when asked to (INV-135)", async () => {
+      const step = async (profile_policy: { order?: "weekly_reset_first" }) => {
+        const f = await claudeFixture({ claudeLogins: 3 }, "claude-sonnet-5-5");
+        const at = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
+        for (const [subject_id, used_ratio, days] of [
+          ["claude-a", 0.5, 4],
+          ["claude-02", 0.1, 6],
+          ["claude-03", 0.8, 1],
+        ] as const)
+          f.quota.upsert({
+            subject: {
+              harness: "claude",
+              credential_route: "vendor_native",
+              plan_label: null,
+              subject_id,
+            },
+            source: "claude_oauth_usage",
+            observed_at: at(0),
+            freshness: "fresh",
+            constraints: [
+              {
+                id: "seven_day",
+                label: "7 day",
+                used_ratio,
+                window_seconds: 604_800,
+                resets_at: at(days),
+                cooldown_until: null,
+              },
+            ],
+          });
+        f.cfg.harnesses.claude = GlobalConfig.parse({
+          harnesses: { claude: { profile_policy } },
+        }).harnesses.claude!;
+        const run = await f.step("claude-sonnet-5-5", reply("claude-sonnet-5-5"));
+        return [
+          run.dispatch.route?.credentialProfileId ?? run.problem?.code,
+          ...f.probe.mock.calls.map(([profile]) => profile.profile_id),
+        ];
+      };
+      expect(await step({})).toEqual(["claude-02", "claude-02"]);
+      expect(await step({ order: "weekly_reset_first" })).toEqual(["claude-03", "claude-03"]);
     });
 
     describe("a selector over 23 logins, listed or not", () => {

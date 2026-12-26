@@ -273,6 +273,7 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
 // SSOT: the negotiated major lives in the schema; the re-export keeps the
 // existing CLI/MCP/ACP import path stable.
 import {
+  CONTROL_ACCOUNT_ORDER_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
@@ -309,6 +310,7 @@ export function controlApiFetch(
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
     headers.set(CONTROL_FAILURE_CODES_HEADER, CONTROL_FAILURE_CODES_VERSION);
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
+    headers.set(CONTROL_ACCOUNT_ORDER_HEADER, "1");
     headers.set(CONTROL_CONTINUITY_DEGRADED_HEADER, "1");
   }
   if (
