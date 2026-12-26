@@ -1645,11 +1645,11 @@
             "number",
             "null"
           ],
-          "description": "Settled cash in USD; null when unknown."
+          "description": "Cash in USD: settled or, before anything settles, the estimated sum of reported amounts that are all cash; null when unknown."
         },
         "spendEstimated": {
           "type": "boolean",
-          "description": "True when settled cash is estimated rather than exact."
+          "description": "True when cash, settled or not, is not exact: estimated, or unknown beside a null spendUsd. Read spendUsd and the budget's cashKnowledge to tell which."
         },
         "inputTokens": {
           "anyOf": [

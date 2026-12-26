@@ -1,6 +1,6 @@
 import { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
 export { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
-import { laneOf, truncate } from "./live-format.js";
+import { amountLine, laneOf, truncate } from "./live-format.js";
 import { randomUUID } from "node:crypto";
 import { preparationStopSummary } from "@claudexor/workspace";
 import type { RunOutcomeFacts } from "@claudexor/schema";
@@ -170,7 +170,7 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
     case "output.ready":
       return `output ready: ${String(p["path"] ?? "?")}${p["state"] ? ` (${String(p["state"])})` : ""}`;
     case "budget.observation":
-      return typeof p["usd"] === "number" ? `spend +$${(p["usd"] as number).toFixed(4)}` : null;
+      return amountLine(p);
     case "run.completed":
       return `run completed: ${String(p["lifecycle"] ?? "succeeded")}${stopWarning}`;
     case "run.failed": {

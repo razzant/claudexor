@@ -6,7 +6,7 @@ import {
   planProjectionFor,
   projectAuthRoute,
 } from "./run-card-facts.js";
-import { budgetSnapshot } from "./run-budget-snapshot.js";
+import { budgetSnapshot, unsettledAttemptExecution } from "./run-budget-snapshot.js";
 import { runRepoRoot, applyEligibilityFor } from "./run-apply-projection.js";
 import { projectProcessScope, projectProcessScopeLater } from "./run-detail-scope.js";
 
@@ -327,20 +327,21 @@ export function detailFor(
   const planProjection = planProjectionFor(rec, summary.mode);
   const telemetry = safeReadStructuredArtifact(rec, "final/telemetry.yaml", RunTelemetry);
   return ControlRunDetail.parse({
-    attemptExecution: telemetry?.attempts.map((attempt) => ({
-      attemptId: attempt.attempt_id,
-      harnessId: attempt.harness_id,
-      programs: attempt.programs,
-      processing: attempt.processing,
-      processingCostBasis: attempt.processing_cost_basis,
-      usageCost: attempt.usage_cost,
-      ...(includeCreditAdmissions === true
-        ? (() => {
-            const creditAdmissions = wireCreditAdmissions(attempt.credit_admissions);
-            return creditAdmissions === undefined ? {} : { creditAdmissions };
-          })()
-        : {}),
-    })),
+    attemptExecution:
+      telemetry?.attempts.map((attempt) => ({
+        attemptId: attempt.attempt_id,
+        harnessId: attempt.harness_id,
+        programs: attempt.programs,
+        processing: attempt.processing,
+        processingCostBasis: attempt.processing_cost_basis,
+        usageCost: attempt.usage_cost,
+        ...(includeCreditAdmissions === true
+          ? (() => {
+              const creditAdmissions = wireCreditAdmissions(attempt.credit_admissions);
+              return creditAdmissions === undefined ? {} : { creditAdmissions };
+            })()
+          : {}),
+      })) ?? unsettledAttemptExecution(rec, decision, facts),
     summary: {
       ...summary,
       outcomeFacts,
