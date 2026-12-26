@@ -136,9 +136,9 @@ export const ACCOUNT_ORDER_HEADER = headerParam({
 
 export const FAILURE_CODES_HEADER = headerParam({
   name: CONTROL_FAILURE_CODES_HEADER,
-  enum: ["1", "2", CONTROL_FAILURE_CODES_VERSION],
+  enum: ["1", "2", "3", CONTROL_FAILURE_CODES_VERSION],
   description:
-    "Send `3` for native attachment refusal and the transport behind an attempted media delivery. `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available.",
+    "Send `4` for Claude stdout `provider_refused` request refusals alongside earlier vocabularies. `3` adds native attachment refusal and the transport behind an attempted media delivery; `2` includes `claude_native_resume_journal_unavailable`; `1` supports the earlier raw-media and process-argument refusal vocabulary. Unknown codes project as `null` and unreadable refusal details are omitted; other failure facts remain available.",
 });
 
 export const REPLY_PROJECTION_HEADER = headerParam({

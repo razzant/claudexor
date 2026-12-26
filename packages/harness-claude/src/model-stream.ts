@@ -89,7 +89,7 @@ function claudeCost(
             : `Claude Code reported total_cost_usd ${total} without a stated price basis; it is claimed as neither a valuation nor a cash amount.`,
       ...(requests
         ? [
-            `Claude Code disclosed ${requests.providerResponses} provider responses, ${requests.apiRetries} API retries and ${requests.continuationRequests} continuation requests in this one launch; usage comes from the CLI's top-level counters and may omit auxiliary work.`,
+            `Claude Code disclosed ${requests.providerResponses} provider responses, ${requests.apiRetries} API retries${requests.refusalRetries ? `, ${requests.refusalRetries} refusal retries` : ""} and ${requests.continuationRequests} continuation requests in this one launch; usage comes from the CLI's top-level counters and may omit auxiliary work.`,
             ...(requests.lastInputTokens === null
               ? []
               : [`The last response read ${requests.lastInputTokens} input tokens.`]),
@@ -317,8 +317,21 @@ export function mapClaudeRun(args: {
       preTokens: counter(stream.compaction.pre_tokens),
     },
   };
+  const refusalProved = frame.stop_reason === "refusal" || stream.refusal !== null;
+  const captureWhole =
+    !cut && stream.unreadable === 0 && stream.results.length === 1 && !compaction;
+  // On a whole stream with proved content refusal, do not let a trailing 429
+  // or uncoded error overwrite the request-scoped content refusal into an
+  // account-retryable failure; auth/entitlement errors (e.g. 401/403) still surface.
   const apiFailure =
-    frame.is_error === true ? apiFailureProblem(frame, stream, generation, args.nowMs) : null;
+    frame.is_error === true &&
+    !(
+      refusalProved &&
+      captureWhole &&
+      (frame.api_error_status === 429 || frame.api_error_status == null)
+    )
+      ? apiFailureProblem(frame, stream, generation, args.nowMs)
+      : null;
   if (apiFailure) {
     // Output already streamed keeps the generation started, whatever failed after it.
     const failed = factGeneration(apiFailure);
@@ -375,20 +388,39 @@ export function mapClaudeRun(args: {
       undefined,
       extra,
     );
-  if (frame.stop_reason === "refusal") {
+  if (refusalProved) {
     // The host keeps a refusal out of account evidence even when its text is withheld.
     context.onContentRefusal?.();
     if (violation) return lockdownBroken({ stopReason: "refusal" });
-    const text = nonBlank(frame.result);
+    const refusalRetries = stream.refusal?.retries ?? 0;
+    const rawCategory = stream.refusal?.category ?? null;
+    const refusalCategory = rawCategory ? redactSecrets(rawCategory).slice(0, 256) : null;
+    // Any hidden post-refusal retry output (including a valid StructuredOutput
+    // emitted on Response #2), extra response, API retry, or error frame text
+    // is unconditionally withheld. Only a single clean terminal refusal keeps
+    // its typed refusal message contract.
+    const singleCleanRefusal =
+      refusalRetries === 0 &&
+      frame.stop_reason === "refusal" &&
+      !Number.isInteger(frame.api_error_status) &&
+      stream.messages.length <= 1 &&
+      stream.apiRetries.length === 0 &&
+      stream.resumes === 0;
+    const text = singleCleanRefusal ? nonBlank(frame.result) : null;
     if (context.typedRefusals && text)
       result.message = { role: "assistant", content: [{ type: "refusal", refusal: text }] };
+    else result.message = null;
     return fail(
       "failed",
       problem(
         context.typedRefusals ? "provider_content_refused" : "provider_refused",
-        "Claude declined the content of this request.",
+        refusalCategory
+          ? `Claude declined the content of this request (${refusalCategory}).`
+          : "Claude declined the content of this request.",
         {
           stopReason: "refusal",
+          ...(refusalCategory ? { refusalCategory } : {}),
+          ...(refusalRetries > 0 ? { midLaunchRefusal: true } : {}),
           failure: {
             cause: "content_refusal",
             scope: "request",
@@ -459,6 +491,11 @@ export function mapClaudeRun(args: {
       });
     return judged(result);
   }
+  if (stream.resumes > 0)
+    return withhold(
+      "resumed_reply",
+      "Claude Code resumed a cut structured reply; no tool call is returned.",
+    );
   // A syntactically valid object alone does not prove the turn finished.
   if (stopReason !== "tool_use" && stopReason !== "end_turn" && stopReason !== "stop_sequence")
     return withhold(

@@ -197,7 +197,8 @@ export function settleLoginRefusals(
     isFinalAccessRefusal(ev) ||
     (Number.isInteger(status) && status !== 403) ||
     Boolean(ev.turn_limit) ||
-    ev.context?.kind === "capacity_exhausted";
+    ev.context?.kind === "capacity_exhausted" ||
+    ev.request_refusal?.kind === "provider_refused";
   if (!nextTurn && !known && !answered && !ended) return;
   for (const f of standing()) {
     if (!isLoginRefusal(f)) continue;

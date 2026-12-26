@@ -17,6 +17,11 @@ import { createClaudeCommandEnds } from "./command-end.js";
 import { EDIT_TOOLS, toolKindFor, toolTarget } from "./tool-identity.js";
 import { claudeApiRetryEvents, claudeEntitlementEvents } from "./retry-signals.js";
 import {
+  claudeModelRefusalEvents,
+  claudeRefusalRetryEvents,
+  claudeSyntheticRefusalEvents,
+} from "./refusal-signals.js";
+import {
   claudeCompletion,
   claudeJoinedRun,
   claudeStreamEvents,
@@ -230,6 +235,9 @@ function parseClaudeEventStateful(
     return claudeApiRetryEvents(obj, sessionId, ts);
   }
 
+  const modelRefusal = claudeModelRefusalEvents(obj, sessionId, ts);
+  if (modelRefusal) return modelRefusal;
+
   // D-16c typed context / rate-limit signal frames (mapping lives in
   // context-signals.ts so each concern stays a small owner).
   if (type === "system" && obj.subtype === "compact_boundary")
@@ -243,6 +251,8 @@ function parseClaudeEventStateful(
     // #8). Tool_use blocks still process (a subagent's edits are real file
     // changes); only its assistant TEXT/thinking is suppressed.
     const isSubagent = obj.parent_tool_use_id != null;
+    const syntheticRefusal = claudeSyntheticRefusalEvents(obj, sessionId, ts);
+    if (syntheticRefusal) return syntheticRefusal;
     const content: Json[] = obj.message?.content ?? [];
     // The exact completion of the one open keyed text block, when proven; a
     // joined incarnation's frame instead names the keyed run it joins.
@@ -362,8 +372,8 @@ function parseClaudeEventStateful(
     // or a live message): a consumption RECEIPT that live-input.ts correlates
     // by uuid, never a tool_result — the parser emits nothing for it.
     if (obj.isReplay === true) return [];
+    const out: HarnessEvent[] = claudeRefusalRetryEvents(obj, sessionId, ts) ?? [];
     const content: Json[] = obj.message?.content ?? [];
-    const out: HarnessEvent[] = [];
     // A user text (`content` a string) holds no tool results and yields nothing.
     const results = Array.isArray(content)
       ? content.filter((block) => block?.type === "tool_result").length
@@ -509,10 +519,11 @@ function parseClaudeEventStateful(
     // side_tool) lives in context-signals.ts.
     const successResult = isSuccessResultFrame(obj);
     for (const ev of claudeResultMessageEvents(obj, successResult, sessionId, ts)) out.push(ev);
-    // A1: type the org-disabled entitlement prose of a non-success result
-    // (oauth_org_not_allowed) alongside the status event carrying the prose.
-    for (const ev of claudeEntitlementEvents(obj.result, successResult, sessionId, ts))
-      out.push(ev);
+    // A1: type org-disabled entitlement prose on non-success results (skipping content refusals).
+    if (obj.stop_reason !== "refusal") {
+      for (const ev of claudeEntitlementEvents(obj.result, successResult, sessionId, ts))
+        out.push(ev);
+    }
     if (obj.subtype && obj.subtype !== "success") {
       // #299: the --max-turns cap ended the turn before a final answer (the
       // result is `is_error` and the CLI exits 1). One TYPED error: the engine

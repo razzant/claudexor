@@ -3,6 +3,7 @@ import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
 import { isClaudeRateLimitRefusal } from "./context-signals.js";
 import { isResultFrame, isSuccessResultFrame, userMessageFrame } from "./interactive.js";
+import { isClaudeRefusalResultFrame } from "./refusal-signals.js";
 
 type Json = any;
 
@@ -410,7 +411,12 @@ export function createClaudeLiveInput(options: ClaudeLiveInputOptions = {}): Cla
             own = true;
           }
         }
-        if (session.io && own && session.turnRefusedByRateLimit && isQuotaRefusedResult(obj))
+        if (
+          session.io &&
+          own &&
+          ((session.turnRefusedByRateLimit && isQuotaRefusedResult(obj)) ||
+            isClaudeRefusalResultFrame(obj))
+        )
           session.quotaRefused = true;
         // An unnamed result can end a native turn unless an identified prompt still awaits its own.
         if (own || (named.length === 0 && (!prompt?.reported || prompt.ended)))

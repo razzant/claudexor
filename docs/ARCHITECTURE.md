@@ -436,7 +436,8 @@ reject a new key.
 Run, thread-history and route-health reads negotiate failure vocabulary separately:
 `X-Claudexor-Failure-Codes: 2` adds the Claude journal refusal to vocabulary `1`.
 Version `3` adds native attachment refusals and the delivery-unknown sources
-for native sessions. The CLI and Mac app read the version at handshake.
+for native sessions. Version `4` adds `provider_refused` with `source: claude_stdout`
+for delegated Claude Code terminal content refusals. The CLI and Mac app read the version at handshake.
 Unknown codes become `null` and unknown request refusals are omitted for that
 reader; the surrounding failure facts stay intact.
 
@@ -9961,9 +9962,14 @@ retains its cancellation reason and the media warning when dispatch was attempte
 also when it lands after that result was recorded. A raw API answer that is the
 provider's explicit refusal of a patch request is the `provider_refused` request
 refusal (`source: raw_api_answer`, `cause` `explicit_refusal` or
-`content_filter`): it fails as `harness_error`, stops the same paths, and keeps
+`content_filter`): it fails as `harness_error`, stops the same paths (including
+solo Plan fallback), and keeps
 its words in `final/retained-output.md` and its usage; an Ask keeps the refusal
-as its answer.
+as its answer. A delegated Claude Code run that terminates on `stop_reason: "refusal"`
+emits `provider_refused` with `source: claude_stdout` and `cause: content_filter`
+(projected to clients negotiating `X-Claudexor-Failure-Codes: 4`), demotes refusal
+prose to a status event rather than author output, keeps usage, and sets
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1` so the CLI does not silently substitute another model.
 See [native attachment behavior](INTEGRATIONS.md#document-ingress-and-resource-references).
 `capability_profile.input_limits` declares the
 verified native turn-text bound only on the observed CLI version. The catalog's

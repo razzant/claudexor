@@ -27,9 +27,11 @@ export function contentRefusalOutcome(
   routing: ModelRoutingEvidence,
 ): ModelCallResult | null {
   const { problem } = result;
+  const parsedFailure = problem ? ModelFailureFact.safeParse(problem.context.failure) : null;
   const failed =
     result.outcome === "failed" &&
     (problem?.code === "provider_content_refused" ||
+      (parsedFailure?.success && parsedFailure.data.cause === "content_refusal") ||
       (result.route.source === "codex" && problem?.context.vendorCode === "cyber_policy"));
   if (!observed && !failed) return null;
   return {
@@ -333,7 +335,12 @@ const NOT_ACCOUNT_REFUSALS = new Set([
 function definiteProviderRefusal(problem: ControlProblem): boolean {
   const { httpStatus: status, vendorCode, parameter, failure } = problem.context;
   const parsedFailure = ModelFailureFact.safeParse(failure);
-  if (parsedFailure.success && parsedFailure.data.cause === "context_overflow") return false;
+  if (
+    parsedFailure.success &&
+    (parsedFailure.data.cause === "context_overflow" ||
+      parsedFailure.data.cause === "content_refusal")
+  )
+    return false;
   // A typed subscription denial already refuses the login for every model
   // through the credential channel (model-account-evidence.ts).
   if (problem.context.entitlementDenial !== undefined) return false;

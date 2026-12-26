@@ -539,3 +539,221 @@ describe.each([
     }
   });
 });
+
+describe("Claude delegated run content refusal handling", () => {
+  it("observes mid-run refusal_retry without failing a recovered run, and hides synthetic refusal prose", () => {
+    const parse = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
+    const initEvents = parse(
+      { type: "system", subtype: "init", claude_code_version: "2.1.358", model: "claude-opus-5-6" },
+      "s1",
+    )!;
+    expect(initEvents[0]?.type).toBe("started");
+    const retryEvents = parse(
+      {
+        type: "user",
+        isSynthetic: true,
+        refusal_retry: true,
+        refused_message_id: "msg_mid_1",
+        message: { role: "user", content: [{ type: "text", text: "Stopped by classifier" }] },
+      },
+      "s1",
+    )!;
+    expect(retryEvents).toMatchObject([
+      {
+        type: "status",
+        payload: { code: "claude_refusal_retry", refused_message_id: "msg_mid_1" },
+      },
+    ]);
+    const syntheticEvents = parse(
+      {
+        type: "assistant",
+        message: {
+          model: "<synthetic>",
+          stop_reason: "refusal",
+          stop_details: { type: "refusal", category: "frontier_llm" },
+          content: [{ type: "text", text: "Refusal text that must not become author message" }],
+        },
+      },
+      "s1",
+    )!;
+    expect(syntheticEvents.some((e) => e.type === "message")).toBe(false);
+    expect(syntheticEvents).toMatchObject([
+      {
+        type: "status",
+        payload: { code: "claude_synthetic_refusal", refusal_category: "frontier_llm" },
+      },
+    ]);
+    const recoveredResult = parse(
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "end_turn",
+        result: "Completed after retry.",
+        usage: {
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+      "s1",
+    )!;
+    expect(recoveredResult.some((e) => e.type === "error")).toBe(false);
+    expect(recoveredResult.find((e) => e.final)).toMatchObject({
+      type: "message",
+      text: "Completed after retry.",
+    });
+  });
+
+  it("emits typed provider_refused request_refusal on terminal stop_reason=refusal with null api_error_status", () => {
+    const parse = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
+    parse({ type: "system", subtype: "init", claude_code_version: "2.1.358" }, "s2");
+    parse(
+      {
+        type: "user",
+        isSynthetic: true,
+        refusal_retry: true,
+        refused_message_id: "msg_term_1",
+        message: { role: "user", content: [{ type: "text", text: "Stopped." }] },
+      },
+      "s2",
+    );
+    const sysEvents = parse(
+      {
+        type: "system",
+        subtype: "model_refusal_no_fallback",
+        original_model: "claude-opus-5-6",
+        api_refusal_category: "reasoning_extraction",
+      },
+      "s2",
+    )!;
+    expect(sysEvents).toMatchObject([
+      {
+        type: "status",
+        payload: { code: "model_refusal_no_fallback", refusal_category: "reasoning_extraction" },
+      },
+    ]);
+    const termEvents = parse(
+      {
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        api_error_status: null,
+        stop_reason: "refusal",
+        result: "Unable to comply.",
+        usage: {
+          input_tokens: 50,
+          output_tokens: 0,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+      "s2",
+    )!;
+    for (const event of termEvents) EventSchema.parse(event);
+    expect(termEvents.some((e) => e.type === "usage")).toBe(true);
+    expect(termEvents.some((e) => e.final)).toBe(false);
+    const error = termEvents.find((e) => e.type === "error")!;
+    expect(error).toMatchObject({
+      request_refusal: {
+        kind: "provider_refused",
+        source: "claude_stdout",
+        cause: "content_filter",
+      },
+      payload: {
+        stop_reason: "refusal",
+        refusal_category: "reasoning_extraction",
+        refusal_retries: 1,
+      },
+    });
+  });
+
+  it("does not emit org-entitlement denial from refusal prose and redacts secret-shaped refusal diagnostics", () => {
+    const parse = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
+    parse({ type: "system", subtype: "init", claude_code_version: "2.1.358" }, "s3");
+    const secret = "sk-ant-api03-topsecretpayload9999999999";
+    const sysEvents = parse(
+      {
+        type: "system",
+        subtype: "model_refusal_no_fallback",
+        original_model: `claude-${secret}`,
+        api_refusal_category: secret,
+      },
+      "s3",
+    )!;
+    expect(JSON.stringify(sysEvents)).not.toContain("topsecretpayload");
+    const termEvents = parse(
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        api_error_status: null,
+        stop_reason: "refusal",
+        result: "Your organization has disabled Claude subscription access for Claude Code.",
+        usage: {
+          input_tokens: 10,
+          output_tokens: 0,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+      "s3",
+    )!;
+    expect(
+      termEvents.some(
+        (e) =>
+          e.status?.error_category === "oauth_org_not_allowed" ||
+          e.payload?.["code"] === "oauth_org_not_allowed",
+      ),
+    ).toBe(false);
+    expect(JSON.stringify(termEvents)).not.toContain("topsecretpayload");
+    expect(termEvents.find((e) => e.type === "error")?.request_refusal).toMatchObject({
+      kind: "provider_refused",
+      source: "claude_stdout",
+      cause: "content_filter",
+    });
+  });
+
+  it("replays recorded stock Claude Code 2.1.358 refusal-retry fixtures (recovered and terminal)", () => {
+    const readFixture = (name: string) =>
+      readFileSync(new URL(`../fixtures/signals/${name}`, import.meta.url), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+
+    // 1. Mid-run refusal_retry that recovered on Response #2: status observed, zero error, final message kept.
+    const parseRec = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
+    const recEvents = readFixture("refusal-retry-recovered-2.1.358.jsonl").flatMap(
+      (frame) => parseRec(frame, "fix-rec") ?? [],
+    );
+    for (const ev of recEvents) EventSchema.parse(ev);
+    expect(recEvents.some((e) => e.payload?.["code"] === "claude_refusal_retry")).toBe(true);
+    expect(recEvents.some((e) => e.type === "error")).toBe(false);
+    expect(recEvents.find((e) => e.final)).toMatchObject({
+      type: "message",
+      text: "Recovered after refusal retry.",
+    });
+
+    // 2. Terminal double refusal: synthetic refusal demoted to status, one typed provider_refused error, no final message.
+    const parseTerm = withClaudeApiFailureParser(createClaudeParser(), binaryPath);
+    const termEvents = readFixture("refusal-retry-terminal-2.1.358.jsonl").flatMap(
+      (frame) => parseTerm(frame, "fix-term") ?? [],
+    );
+    for (const ev of termEvents) EventSchema.parse(ev);
+    expect(termEvents.some((e) => e.payload?.["code"] === "claude_refusal_retry")).toBe(true);
+    expect(termEvents.some((e) => e.payload?.["code"] === "model_refusal_no_fallback")).toBe(true);
+    expect(termEvents.some((e) => e.payload?.["code"] === "claude_synthetic_refusal")).toBe(true);
+    expect(termEvents.some((e) => e.type === "message")).toBe(false);
+    expect(termEvents.filter((e) => e.type === "error")).toMatchObject([
+      {
+        request_refusal: {
+          kind: "provider_refused",
+          source: "claude_stdout",
+          cause: "content_filter",
+        },
+        payload: { stop_reason: "refusal", refusal_retries: 1 },
+      },
+    ]);
+  });
+});

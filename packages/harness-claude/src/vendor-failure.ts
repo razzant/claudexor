@@ -3,6 +3,7 @@ import { VendorFailureEvidence as VendorFailureSchema } from "@claudexor/schema"
 import { nowIso, redactSecrets } from "@claudexor/util";
 import { claudeTerminalContextEvent } from "./context-signals.js";
 import type { ClaudeEventParser } from "./parse.js";
+import { claudeAssistantRefusalCategory, isClaudeRefusalResultFrame } from "./refusal-signals.js";
 import { claudeEntitlementDenial, isClaudeEntitlementDenial } from "./retry-signals.js";
 
 /** The API's own code for a Claude subscription its organization does not
@@ -26,14 +27,33 @@ export function withClaudeApiFailureParser(
   binaryPath: string | null,
 ): ClaudeEventParser {
   let installedVersion: string | null = null;
+  let refusalCategory: string | null = null;
+  let refusalRetries = 0;
   return (obj, sessionId) => {
     if (obj?.type === "system" && obj.subtype === "init") {
       installedVersion =
         typeof obj.claude_code_version === "string" && obj.claude_code_version.trim()
           ? obj.claude_code_version
           : null;
+      refusalCategory = null;
+      refusalRetries = 0;
     }
     const parsed = parse(obj, sessionId);
+    for (const event of parsed ?? []) {
+      const code = event.payload?.["code"];
+      if (code === "claude_refusal_retry") refusalRetries += 1;
+      if (
+        (code === "model_refusal_no_fallback" ||
+          code === "model_refusal_fallback" ||
+          code === "claude_synthetic_refusal") &&
+        typeof event.payload?.["refusal_category"] === "string"
+      ) {
+        refusalCategory ??= event.payload["refusal_category"];
+      }
+    }
+    const assistantRefusal = claudeAssistantRefusalCategory(obj);
+    if (assistantRefusal.matched && assistantRefusal.category)
+      refusalCategory ??= assistantRefusal.category;
     if (isSyntheticApiErrorMessage(obj))
       return (
         parsed?.map((event) =>
@@ -46,6 +66,44 @@ export function withClaudeApiFailureParser(
             : event,
         ) ?? parsed
       );
+    // A terminal content refusal in Claude Code (`stop_reason: "refusal"`) arrives
+    // with `api_error_status: null` and `subtype: "success"`. Emit one typed
+    // provider_refused error while keeping usage; live.observe() downstream folds
+    // any foreign resumed turn's refusal into `foreign_result`.
+    if (
+      isClaudeRefusalResultFrame(obj) &&
+      !Number.isInteger(obj.api_error_status) &&
+      obj.subtype !== "error_max_turns" &&
+      obj.subtype !== "error_max_structured_output_retries"
+    ) {
+      const category = refusalCategory;
+      const retries = refusalRetries;
+      refusalCategory = null;
+      refusalRetries = 0;
+      return [
+        ...(parsed ?? []).flatMap((event) =>
+          event.type === "error" ? [] : [maskApiFailureCopy(event, obj.result)],
+        ),
+        {
+          type: "error",
+          session_id: sessionId,
+          ts: nowIso(),
+          error: category
+            ? `Claude refused this request due to content safety policy (${category}).`
+            : "Claude refused this request due to content safety policy.",
+          request_refusal: {
+            kind: "provider_refused",
+            source: "claude_stdout",
+            cause: "content_filter",
+          },
+          payload: {
+            stop_reason: "refusal",
+            ...(category ? { refusal_category: category } : {}),
+            ...(retries > 0 ? { refusal_retries: retries } : {}),
+          },
+        },
+      ];
+    }
     if (
       obj?.type !== "result" ||
       obj.is_error !== true ||

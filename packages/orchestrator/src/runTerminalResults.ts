@@ -154,10 +154,15 @@ export function writeFailure(
                       "Check the provider's activity log before running it again; a retry is a new request and may consume quota or credits",
                     ]
                   : failure.requestRefusal?.kind === "provider_refused"
-                    ? [
-                        "The provider refused this request instead of answering it; it was not retried, continued or sent from another account",
-                        "Read the refusal in final/retained-output.md before changing the request or running it again; a new run is a new paid request",
-                      ]
+                    ? failure.requestRefusal.source === "claude_stdout"
+                      ? [
+                          "The provider refused this request instead of answering it; Claudexor did not retry, continue or send it from another account",
+                          "Review the request or choose another model or harness before running it again; a new run is a new paid request",
+                        ]
+                      : [
+                          "The provider refused this request instead of answering it; it was not retried, continued or sent from another account",
+                          "Read the refusal in final/retained-output.md before changing the request or running it again; a new run is a new paid request",
+                        ]
                     : failure.code === "raw_context_exceeds_window"
                       ? [
                           "Choose a model with a larger context window",

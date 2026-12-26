@@ -503,4 +503,31 @@ describe("a voiced exit after a quota refusal of the same try (#819)", () => {
       expect(dominantHarnessFailureCategory(t.transientFailures)).toBe("unknown_harness_error");
     },
   );
+
+  it("retires provisional authentication_failed notices when a terminal provider_refused arrives", () => {
+    const t = fresh();
+    observeAttemptTelemetry(
+      t,
+      ev({
+        type: "status",
+        text: "api_retry: authentication_failed",
+        status: { kind: "api_retry", error_category: "authentication_failed" },
+        payload: { api_retry: true },
+      }),
+    );
+    expect(t.transientFailures.some((f) => f.category === "auth_failed" && !f.retired)).toBe(true);
+    observeAttemptTelemetry(
+      t,
+      ev({
+        type: "error",
+        error: "Claude refused this request due to content safety policy.",
+        request_refusal: {
+          kind: "provider_refused",
+          source: "claude_stdout",
+          cause: "content_filter",
+        },
+      }),
+    );
+    expect(t.transientFailures.every((f) => f.category !== "auth_failed" || f.retired)).toBe(true);
+  });
 });

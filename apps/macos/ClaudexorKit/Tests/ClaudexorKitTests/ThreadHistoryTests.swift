@@ -127,9 +127,9 @@ struct ThreadHistoryTests {
         #expect(naked.harnessId == nil && naked.observedModel == nil && naked.verified == false)
     }
 
-    @Test(arguments: ["3", "2", "1"])
+    @Test(arguments: ["4", "3", "2", "1"])
     func historyReadsAttachmentMetadataReadWarningAndOptInFailureVocabulary(_ supported: String) async throws {
-        let modern = supported == "3"
+        let modern = supported == "4" || supported == "3"
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HistoryURLProtocol.self]
         let client = GatewayClient(baseURL: URL(string: "http://history.invalid")!, token: "fixture",
@@ -149,7 +149,7 @@ struct ThreadHistoryTests {
         }
         body["turns"] = turns
         let history = try JSONSerialization.data(withJSONObject: body)
-        let versions = modern ? #"["1","2","3"]"# : supported == "2" ? #"["1","2"]"# : #"["1"]"#
+        let versions = supported == "4" ? #"["1","2","3","4"]"# : supported == "3" ? #"["1","2","3"]"# : supported == "2" ? #"["1","2"]"# : #"["1"]"#
         let catalog = Data(#"{"operations":[{"id":"get:runs","method":"GET","path":"/v2/runs","parameters":[{"name":"x-claudexor-failure-codes","location":"header","enum":\#(versions)}]}]}"#.utf8)
         HistoryURLProtocol.handler = { request in
             let url = try #require(request.url)
@@ -168,9 +168,9 @@ struct ThreadHistoryTests {
         #expect(page.turns[1].run?.agyUnconfirmedAttachmentReadCount == (modern ? 2 : nil))
     }
 
-    @Test(arguments: ["3", "2", "1", "3, 2", "unknown", "absent"])
+    @Test(arguments: ["4", "3", "2", "1", "3, 2", "unknown", "absent"])
     func freshHistoryNegotiatesFailureVocabularyOnHandshake(_ advertised: String) async throws {
-        let expected: String? = ["3", "2", "1"].contains(advertised) ? advertised : nil
+        let expected: String? = ["4", "3", "2", "1"].contains(advertised) ? advertised : nil
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HistoryURLProtocol.self]
         let client = GatewayClient(baseURL: URL(string: "http://history.invalid")!, token: "fixture",
