@@ -242,6 +242,26 @@ export function createProcessTableReader(): ProcessTableReader {
 }
 
 /**
+ * `table` for many reaps at once: the callers of `snapshot` share one read. It begins
+ * after all of them asked, never before: a read already running may have missed what a
+ * later caller is looking for, so that caller waits for the next one.
+ */
+export function withSharedSnapshots(table: ProcessTableReader): ProcessTableReader {
+  let running: Promise<unknown> = Promise.resolve();
+  let next: Promise<ProcessTableRow[] | null> | null = null;
+  return {
+    row: (pid) => table.row(pid),
+    snapshot: () =>
+      (next ??= running.then(() => {
+        next = null;
+        const read = table.snapshot();
+        running = read.catch(() => {});
+        return read;
+      })),
+  };
+}
+
+/**
  * `rootPid` and every transitive descendant in `rows` (BFS by ppid). Taken
  * while the chain is intact, so a shell that `setsid`-ed into its own group
  * is still found through its parent link.

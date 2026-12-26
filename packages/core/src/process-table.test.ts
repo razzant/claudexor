@@ -6,6 +6,7 @@ import {
   descendantProcessRows,
   parseProcessTableRow,
   type ProcessTableRow,
+  withSharedSnapshots,
 } from "./process-table.js";
 
 describe("process table rows", () => {
@@ -44,6 +45,31 @@ describe("process table rows", () => {
     ];
     expect(descendantProcessRows(100, rows).map((r) => r.pid)).toEqual([100, 200, 210]);
     expect(descendantProcessRows(555, rows)).toEqual([]);
+  });
+});
+
+describe("one table read shared by many reaps", () => {
+  it("answers everyone who asked before a read began; one who asks during it waits for the next", async () => {
+    const answers: Array<(rows: ProcessTableRow[] | null) => void> = [];
+    const row: ProcessTableRow = { pid: 7, ppid: 1, pgid: 7, birth: "x" };
+    const table = withSharedSnapshots({
+      snapshot: () => new Promise((resolve) => answers.push(resolve)),
+      row: async (pid) => (pid === row.pid ? row : null),
+    });
+    const early = [table.snapshot(), table.snapshot(), table.snapshot()];
+    await Promise.resolve();
+    expect(answers).toHaveLength(1);
+    // A process born since that read began is not in it.
+    const late = [table.snapshot(), table.snapshot()];
+    await Promise.resolve();
+    expect(answers).toHaveLength(1);
+    answers[0]!(null); // unreadable: said to those it was read for, and no end of reading
+    expect(await Promise.all(early)).toEqual([null, null, null]);
+    await Promise.resolve();
+    expect(answers).toHaveLength(2);
+    answers[1]!([row]);
+    expect(await Promise.all(late)).toEqual([[row], [row]]);
+    expect(await table.row(7)).toBe(row);
   });
 });
 

@@ -184,6 +184,40 @@ describe("darwin census with a known scope age", () => {
     expect(psSelectionVanished({ status: "failed", reason: "ps exited 2" }, false)).toBe(false);
   });
 
+  it("gives each of many markers its own processes, whole entries only and each process once, on both platforms", async () => {
+    const markers = Array.from({ length: 50 }, () => mintRunScopeMarker());
+    const [first, , third] = markers as [string, string, string];
+    const stranger = mintRunScopeMarker();
+    // Per process: what its environment holds. Arguments may repeat an entry on macOS.
+    const items: Record<number, string[]> = {
+      10: ["PATH=/x", `${first}=1`, `${first}=1`],
+      20: [`${third}=1`, `${first}=1`, "HOME=/x"],
+      30: [`${first}=10`, `X${third}=1`, `${stranger}=1`],
+      40: ["PATH=/x"],
+    };
+    const expected = new Map(markers.map((marker) => [marker, [] as number[]]));
+    expected.set(first, [10, 20]).set(third, [20]);
+    const darwin = createDarwinScopeCensusReader({
+      ps: fakePs({
+        etime: {},
+        env: Object.fromEntries(
+          Object.entries(items).map(([pid, entries]) => [pid, `node ${entries.join(" ")}`]),
+        ),
+      }).ps,
+    });
+    expect(await darwin.census(markers)).toEqual({
+      status: "ok",
+      members: expected,
+      unreadable: 0,
+    });
+    const linux = createLinuxScopeCensusReader({
+      listProc: async () => Object.keys(items),
+      readTextFile: async (path) => `${items[Number(path.split("/")[2])]!.join("\0")}\0`,
+      selfUid: 501,
+    });
+    expect(await linux.census(markers)).toEqual({ status: "ok", members: expected, unreadable: 0 });
+  });
+
   it("coalesces concurrent callers under the LARGEST age (a superset); any caller without an age means the full census", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
