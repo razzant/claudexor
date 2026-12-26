@@ -4014,6 +4014,408 @@ describe("Claude catalog reads in flight", () => {
     await expect(changed).rejects.toMatchObject({ problem: { code: "auth_changed" } });
     h.adapter.close?.();
   });
+  it("withholds a hidden refusal_retry StructuredOutput and text reply as failed content_refusal", async () => {
+    const refusalRetryUser = {
+      type: "user",
+      isSynthetic: true,
+      is_virtual: true,
+      refusal_retry: true,
+      refused_message_id: "msg_refused_01",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: "Your response above was stopped by a safety classifier." },
+        ],
+      },
+    };
+    const structuredAssistant = {
+      type: "assistant",
+      message: {
+        id: "msg_retry_02",
+        model: "claude-opus-5-6",
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_so_1",
+            name: "StructuredOutput",
+            input: {
+              content: "Safety filter stopped my answer.",
+              tool_calls: [{ name: "get_weather", arguments: { city: "Paris" } }],
+            },
+          },
+        ],
+      },
+    };
+    const structuredResult = success({
+      stop_reason: "tool_use",
+      structured_output: {
+        content: "Safety filter stopped my answer.",
+        tool_calls: [{ name: "get_weather", arguments: { city: "Paris" } }],
+      },
+      result: "",
+    });
+    const onContentRefusal = vi.fn();
+    const h = harness(() =>
+      ok(frames(init(), refusalRetryUser, structuredAssistant, structuredResult)),
+    );
+    const result = ModelCallResult.parse(
+      await h.adapter.invoke(request({ tools: [weatherTool] }), context(h, { onContentRefusal })),
+    );
+    expect(onContentRefusal).toHaveBeenCalledTimes(1);
+    expect(result.outcome).toBe("failed");
+    expect(result.message).toBeNull();
+    expect(result.problem).toMatchObject({
+      code: "provider_refused",
+      retryable: false,
+      context: {
+        stopReason: "refusal",
+        midLaunchRefusal: true,
+        refusalRetries: 1,
+        failure: { cause: "content_refusal", scope: "request", generation: "started" },
+      },
+    });
+    expect(result.usage.input_tokens).toBe(142);
+
+    // Text mode (!toolReply) must also classify refusal_retry as failed content_refusal,
+    // never as unproven_continuation / malformed_output.
+    const textRetry = harness(() =>
+      ok(
+        frames(
+          init(),
+          refusalRetryUser,
+          {
+            type: "assistant",
+            message: {
+              id: "msg_retry_text",
+              model: "claude-opus-5-6",
+              content: [{ type: "text", text: "I cannot continue." }],
+            },
+          },
+          success({ stop_reason: "end_turn", result: "I cannot continue." }),
+        ),
+      ),
+    );
+    const textResult = ModelCallResult.parse(
+      await textRetry.adapter.invoke(request(), context(textRetry)),
+    );
+    expect(textResult.outcome).toBe("failed");
+    expect(textResult.message).toBeNull();
+    expect(textResult.problem).toMatchObject({
+      code: "provider_refused",
+      retryable: false,
+      context: {
+        midLaunchRefusal: true,
+        refusalRetries: 1,
+        failure: { cause: "content_refusal", scope: "request", generation: "started" },
+      },
+    });
+  });
+
+  it("extracts category from zero-token double-refusal without polluting models with <synthetic>", async () => {
+    const h = harness(() =>
+      ok(
+        frames(
+          init(),
+          {
+            type: "user",
+            isSynthetic: true,
+            is_virtual: true,
+            refusal_retry: true,
+            refused_message_id: "msg_zero_1",
+            message: { role: "user", content: [{ type: "text", text: "Refused." }] },
+          },
+          {
+            type: "system",
+            subtype: "model_refusal_no_fallback",
+            original_model: "claude-opus-5-6",
+            api_refusal_category: "frontier_llm",
+            api_refusal_explanation:
+              "Long vendor explanation that must not leak into problem text.",
+          },
+          {
+            type: "assistant",
+            message: {
+              id: "msg_syn_1",
+              model: "<synthetic>",
+              stop_reason: "refusal",
+              stop_details: { type: "refusal", category: "frontier_llm" },
+              content: [{ type: "text", text: "Refused." }],
+            },
+          },
+          success({
+            is_error: true,
+            stop_reason: "refusal",
+            result: "Refused.",
+            usage: {
+              input_tokens: 100,
+              output_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+          }),
+        ),
+      ),
+    );
+    const result = ModelCallResult.parse(await h.adapter.invoke(request(), context(h)));
+    expect(result.outcome).toBe("failed");
+    expect(result.message).toBeNull();
+    expect(result.route.model).toBeNull();
+    expect(result.problem).toMatchObject({
+      code: "provider_refused",
+      retryable: false,
+      context: {
+        stopReason: "refusal",
+        refusalCategory: "frontier_llm",
+        midLaunchRefusal: true,
+        refusalRetries: 1,
+        failure: { cause: "content_refusal", scope: "request", generation: "unknown" },
+      },
+    });
+    expect(result.problem?.message).not.toContain("Long vendor explanation");
+  });
+
+  it("keeps proved refusal ahead of a trailing 429 on a whole stream while recording rate limits", async () => {
+    const onRateLimits = vi.fn();
+    const onContentRefusal = vi.fn();
+    const h = harness(() =>
+      ok(
+        frames(
+          init(),
+          {
+            type: "user",
+            isSynthetic: true,
+            refusal_retry: true,
+            refused_message_id: "msg_refused_429",
+            message: { role: "user", content: [{ type: "text", text: "Refused." }] },
+          },
+          {
+            type: "rate_limit_event",
+            rate_limit_info: {
+              status: "rejected",
+              rateLimitType: "five_hour",
+              resetsAt: 1_900_000_000,
+            },
+          },
+          success({
+            is_error: true,
+            api_error_status: 429,
+            stop_reason: null,
+            result: "Rate limited",
+          }),
+        ),
+      ),
+    );
+    const result = ModelCallResult.parse(
+      await h.adapter.invoke(request(), context(h, { onRateLimits, onContentRefusal })),
+    );
+    expect(onRateLimits).toHaveBeenCalledTimes(1);
+    expect(onContentRefusal).toHaveBeenCalledTimes(1);
+    expect(result.outcome).toBe("failed");
+    expect(result.message).toBeNull();
+    expect(result.problem).toMatchObject({
+      code: "provider_refused",
+      retryable: false,
+      context: {
+        midLaunchRefusal: true,
+        failure: { cause: "content_refusal", scope: "request" },
+      },
+    });
+  });
+
+  it("withholds a RESUME_AFTER_CUT continuation in toolReply mode", async () => {
+    const resumeTurn = {
+      type: "user",
+      isSynthetic: true,
+      message: {
+        role: "user",
+        content:
+          "Your response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.",
+      },
+    };
+    const h = harness(() =>
+      ok(
+        frames(
+          init(),
+          {
+            type: "assistant",
+            message: {
+              id: "msg_cut_1",
+              model: "claude-opus-5-6",
+              content: [{ type: "text", text: "Half" }],
+            },
+          },
+          resumeTurn,
+          {
+            type: "assistant",
+            message: {
+              id: "msg_cut_2",
+              model: "claude-opus-5-6",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_so_2",
+                  name: "StructuredOutput",
+                  input: { content: "Done", tool_calls: [] },
+                },
+              ],
+            },
+          },
+          success({
+            stop_reason: "tool_use",
+            structured_output: { content: "Done", tool_calls: [] },
+          }),
+        ),
+      ),
+    );
+    const result = ModelCallResult.parse(
+      await h.adapter.invoke(request({ tools: [weatherTool] }), context(h)),
+    );
+    expect(result.outcome).toBe("incomplete");
+    expect(result.message).toBeNull();
+    expect(result.problem).toMatchObject({
+      code: "malformed_output",
+      context: { reason: "resumed_reply" },
+    });
+  });
+
+  it("withholds unrelated follow-up or error prose under typedRefusals, omits firstInputTokens after refusal_retry, and redacts refusalCategory", async () => {
+    // Assistant refusal followed by another response without a refusal_retry marker
+    // must not surface the second response's text as a typed refusal part.
+    const multi = harness(() =>
+      ok(
+        frames(
+          init(),
+          {
+            type: "assistant",
+            message: {
+              id: "msg_ref_1",
+              model: "claude-opus-5-6",
+              stop_reason: "refusal",
+              stop_details: { type: "refusal", category: "sk-ant-api03-secretvalue1234567890" },
+              content: [],
+            },
+          },
+          text("Unrelated second turn text", "msg_ref_2"),
+          success({ stop_reason: "end_turn", result: "Unrelated second turn text" }),
+        ),
+      ),
+    );
+    const multiRes = ModelCallResult.parse(
+      await multi.adapter.invoke(request(), { ...context(multi), typedRefusals: true }),
+    );
+    expect(multiRes.outcome).toBe("failed");
+    expect(multiRes.message).toBeNull();
+    expect(multiRes.problem?.code).toBe("provider_content_refused");
+    expect(String(multiRes.problem?.context.refusalCategory ?? "")).not.toContain("secretvalue");
+    expect(multiRes.problem?.message).not.toContain("secretvalue");
+
+    // Fallback system refusal frame followed by an HTTP 429 error frame keeps
+    // content_refusal and does not leak the 429 error text as a typed refusal.
+    const trailing429 = harness(() =>
+      ok(
+        frames(
+          init(),
+          {
+            type: "system",
+            subtype: "model_refusal_fallback",
+            api_refusal_category: "cyber",
+          },
+          success({
+            is_error: true,
+            api_error_status: 429,
+            stop_reason: null,
+            result: "Rate limit exceeded on fallback",
+          }),
+        ),
+      ),
+    );
+    const errRes = ModelCallResult.parse(
+      await trailing429.adapter.invoke(request(), { ...context(trailing429), typedRefusals: true }),
+    );
+    expect(errRes.outcome).toBe("failed");
+    expect(errRes.message).toBeNull();
+    expect(errRes.problem?.context.failure).toMatchObject({ cause: "content_refusal" });
+
+    // firstInputTokens must be omitted when a refusal retry happened even if
+    // the counted response inputs add up to the result total.
+    const withRetry = harness(() =>
+      ok(
+        frames(
+          init(),
+          {
+            type: "assistant",
+            message: {
+              id: "msg_a",
+              model: "claude-opus-5-6",
+              stop_reason: "refusal",
+              content: [],
+              usage: { input_tokens: 50, output_tokens: 0 },
+            },
+          },
+          {
+            type: "user",
+            isSynthetic: true,
+            refusal_retry: true,
+            refused_message_id: "msg_a",
+            message: { role: "user", content: "retry" },
+          },
+          {
+            type: "assistant",
+            message: {
+              id: "msg_b",
+              model: "claude-opus-5-6",
+              stop_reason: "end_turn",
+              content: [{ type: "text", text: "Hello" }],
+              usage: { input_tokens: 50, output_tokens: 5 },
+            },
+          },
+          success({
+            usage: { input_tokens: 100, output_tokens: 5 },
+            modelUsage: {
+              "claude-opus-5-6": { contextWindow: 200000, maxOutputTokens: 16384 },
+            },
+          }),
+        ),
+      ),
+    );
+    const limitsRes = ModelCallResult.parse(
+      await withRetry.adapter.invoke(request(), context(withRetry)),
+    );
+    expect(limitsRes.outcome).toBe("failed");
+    expect(limitsRes.modelLimits?.firstInputTokens).toBeUndefined();
+
+    // Always-on replay of real stock Claude Code 2.1.358 recorded refusal fixtures:
+    // both recovered and terminal refusal streams fail closed as content_refusal with message: null.
+    for (const fixtureName of [
+      "refusal-retry-recovered-2.1.358.jsonl",
+      "refusal-retry-terminal-2.1.358.jsonl",
+    ]) {
+      // Raw-model launches pass `--tools ""`, so init advertises no tools.
+      const raw = Buffer.from(
+        readFileSync(
+          new URL(`../fixtures/signals/${fixtureName}`, import.meta.url),
+          "utf8",
+        ).replace('"tools":["Read"]', '"tools":[]'),
+        "utf8",
+      );
+      const h = harness(() => ok(raw));
+      const res = ModelCallResult.parse(
+        await h.adapter.invoke(request(), { ...context(h), typedRefusals: true }),
+      );
+      expect(res.outcome).toBe("failed");
+      expect(res.message).toBeNull();
+      expect(res.problem).toMatchObject({
+        code: "provider_content_refused",
+        retryable: false,
+        context: {
+          stopReason: "refusal",
+          midLaunchRefusal: true,
+          refusalRetries: 1,
+          failure: { cause: "content_refusal", scope: "request" },
+        },
+      });
+    }
+  });
 });
 
 describe("renderClaudeModelPrompt", () => {

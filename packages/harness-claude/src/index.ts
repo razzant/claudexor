@@ -571,9 +571,9 @@ async function* runClaude(
     promptUuid,
     abortSignal,
   );
-  // Scrub all provider secrets, then re-add only this route's credential.
   const env: Record<string, string | null | undefined> =
     subscriptionSource === "native_session" ? nativeEnv : { ...spec.env, ...providerScrubEnv() };
+  env.CLAUDE_CODE_NO_MODEL_FALLBACK = "1"; // scrub secrets above; prevent silent CLI model fallback
   if (route === "api_key" && key) env.ANTHROPIC_API_KEY = key;
   else if (subscriptionSource === "oauth_token_env" && oauthToken)
     env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;

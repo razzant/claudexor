@@ -261,4 +261,24 @@ describe("a terminal helper meets a line its run lost (#704)", () => {
     expect(result.summary).toContain(statement);
     expect(readFileSync(join(paths.finalDir, "summary.md"), "utf8")).toContain(statement);
   });
+
+  it("writes claude_stdout provider_refused nextActions without claiming nonexistent retained-output.md", () => {
+    const { parsed } = written({
+      ...base,
+      code: "provider_refused",
+      requestRefusal: {
+        kind: "provider_refused",
+        source: "claude_stdout",
+        cause: "content_filter",
+      },
+    });
+    expect(parsed.code).toBe("provider_refused");
+    expect(parsed.requestRefusal).toEqual({
+      kind: "provider_refused",
+      source: "claude_stdout",
+      cause: "content_filter",
+    });
+    expect(parsed.nextActions?.join(" ") ?? "").not.toContain("retained-output.md");
+    expect(parsed.nextActions?.join(" ") ?? "").toContain("Claudexor did not retry");
+  });
 });

@@ -963,7 +963,7 @@ describe("controlApiFetch create idempotency", () => {
   });
 });
 
-it.each([undefined, "1", "2", "3", "4"])(
+it.each([undefined, "1", "2", "3", "4", "5"])(
   "selects a readable run-failure vocabulary for handshake advertisement %s",
   async (advertisement) => {
     const header = "x-claudexor-failure-codes";
@@ -983,7 +983,10 @@ it.each([undefined, "1", "2", "3", "4"])(
       await controlApiFetch({ ...addr }, "/runs/fixture-run");
       expect(fetch).toHaveBeenCalledTimes(4);
       const sent = fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get(header));
-      const expected = advertisement === "1" || advertisement === "3" ? advertisement : "2";
+      const expected =
+        advertisement === "1" || advertisement === "3" || advertisement === "4"
+          ? advertisement
+          : "2";
       expect(sent).toEqual(["2", expected, expected, "2"]);
     } finally {
       vi.unstubAllGlobals();

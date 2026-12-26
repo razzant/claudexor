@@ -67,7 +67,8 @@ export function firstInput(
   if (first.model === null || answered.model === null || !sameModel(first.model, answered.model))
     return undefined;
   if (answered.mismatch || stream.inits.length !== 1) return undefined;
-  if (stream.apiRetries.length > 0 || stream.resumes > 0) return undefined;
+  if (stream.apiRetries.length > 0 || stream.resumes > 0 || (stream.refusal?.retries ?? 0) > 0)
+    return undefined;
   if (stream.compacting || stream.compaction !== null) return undefined;
   let seen = 0;
   for (const message of stream.messages) {

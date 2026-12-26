@@ -54,13 +54,22 @@ interface Launch {
   models: ModelCatalogEntry[];
 }
 
+interface MockRefusal {
+  category: string;
+  explanation?: string;
+  thinking?: string;
+}
+
 interface Step {
   tools: unknown[];
-  /** Structured replies the provider gives before its valid default one. */
+  /** Structured replies (or `{ __refusal }` classifier stops) before the valid default one. */
   replies: unknown[];
   model: string;
   /** The rows of the catalog read the step selects, by the model each resolves to. */
   picker?: Record<string, string>;
+  /** Set false when the test expects a typed non-completed outcome (e.g. content refusal). */
+  expectCompleted?: boolean;
+  onContentRefusal?: () => void;
   /** Over the adapter's own environment. */
   env?: Record<string, string>;
 }
@@ -81,6 +90,52 @@ const events = (body: Body, reply: unknown, id: number) => {
   const usage = { ...INPUT, output_tokens: 1 };
   // The provider answers under the id it was asked for.
   const start = { id: `msg_${id}`, type: "message", role: "assistant", model: body.model };
+  const refusal =
+    reply !== null && typeof reply === "object" && "__refusal" in reply
+      ? (reply as { __refusal: MockRefusal }).__refusal
+      : null;
+  if (refusal) {
+    return [
+      {
+        type: "message_start",
+        message: {
+          ...start,
+          content: [],
+          stop_reason: null,
+          usage: { ...INPUT, output_tokens: 0 },
+        },
+      },
+      ...(refusal.thinking
+        ? [
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "thinking", thinking: "" },
+            },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "thinking_delta", thinking: refusal.thinking },
+            },
+            { type: "content_block_stop", index: 0 },
+          ]
+        : []),
+      {
+        type: "message_delta",
+        delta: {
+          stop_reason: "refusal",
+          stop_sequence: null,
+          stop_details: {
+            type: "refusal",
+            category: refusal.category,
+            explanation: refusal.explanation ?? null,
+          },
+        },
+        usage: { output_tokens: refusal.thinking ? 1 : 0 },
+      },
+      { type: "message_stop" },
+    ];
+  }
   return [
     { type: "message_start", message: { ...start, content: [], stop_reason: null, usage } },
     {
@@ -224,7 +279,15 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
   const launch = async (
     messages: unknown[],
     options: ModelCallOptions = {},
-    { tools = [], replies = [], model = "opus", picker, env }: Partial<Step> = {},
+    {
+      tools = [],
+      replies = [],
+      model = "opus",
+      picker,
+      expectCompleted = true,
+      onContentRefusal,
+      env,
+    }: Partial<Step> = {},
   ): Promise<Launch> => {
     const id = launches.push({ raw: [], replies: [...replies] }) - 1;
     const own = (name: string) => {
@@ -283,10 +346,11 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
           profile,
           signal,
           onDispatch: async () => {},
+          ...(onContentRefusal && { onContentRefusal }),
           ...(catalog && { catalog, catalogRead: catalog }),
         },
       );
-      expect(result).toMatchObject({ outcome: "completed", problem: null });
+      if (expectCompleted) expect(result).toMatchObject({ outcome: "completed", problem: null });
       const frames = stdout.split("\n").flatMap((line) => (line ? [JSON.parse(line)] : []));
       const { modelUsage } = frames.find((frame) => frame.type === "result") as Launch;
       const bodies = launches[id]!.raw.map(({ text, beta }) => {
@@ -680,4 +744,63 @@ describe.runIf(cli)("the stock CLI sends the caller's cache breakpoint", () => {
     expect(marked(caller(two))).toEqual([1]);
     expect(through(two, 0)).not.toBe(through(one, 0));
   });
+
+  it.each([
+    { shape: "zero-token", thinking: undefined },
+    { shape: "with-thinking", thinking: "Evaluating request." },
+  ] as const)(
+    "withholds a hidden refusal_retry StructuredOutput as failed content_refusal ($shape)",
+    async ({ thinking }) => {
+      const finishTask = {
+        type: "function",
+        function: {
+          name: "finish_task",
+          parameters: {
+            type: "object",
+            properties: { action: { type: "string" } },
+            required: ["action"],
+          },
+        },
+      };
+      const onContentRefusal = vi.fn();
+      const { bodies, result } = await launch(
+        history,
+        {},
+        {
+          tools: [finishTask],
+          expectCompleted: false,
+          onContentRefusal,
+          replies: [
+            {
+              __refusal: {
+                category: "frontier_llm",
+                explanation: "Mock classifier stop for loopback test.",
+                ...(thinking ? { thinking } : {}),
+              },
+            },
+            {
+              content: "Safety filter stopped my answer.",
+              tool_calls: [{ name: "finish_task", arguments: { action: "stop" } }],
+            },
+          ],
+        },
+      );
+      // Stock Claude Code sends Response #2 internally after Response #1 refuses.
+      expect(bodies).toHaveLength(2);
+      expect(onContentRefusal).toHaveBeenCalledTimes(1);
+      expect(result.outcome).toBe("failed");
+      expect(result.message).toBeNull();
+      expect(result.problem).toMatchObject({
+        code: "provider_refused",
+        retryable: false,
+        context: {
+          stopReason: "refusal",
+          midLaunchRefusal: true,
+          refusalRetries: 1,
+          failure: { cause: "content_refusal", scope: "request", generation: "started" },
+        },
+      });
+      expect(result.usage.input_tokens).toBe(100);
+    },
+  );
 });

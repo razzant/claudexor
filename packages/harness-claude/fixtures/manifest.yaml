@@ -437,3 +437,19 @@ fixtures:
   # recording at the next smoke that meets one.
   signals/scripted-overload-then-401.jsonl:
     source: synthetic
+  # CONTROLLED ENDPOINT (2.1.358): unmodified stock CLI against local loopback
+  # Anthropic Messages endpoint serving stop_reason="refusal" (category
+  # frontier_llm). Captures the CLI's automatic refusal_retry frame followed by
+  # (a) clean recovery and (b) terminal refusal.
+  signals/refusal-retry-recovered-2.1.358.jsonl:
+    source: recorded
+    cli_version: "2.1.358"
+    recorded_at: "2026-12-26"
+    capture: "controlled loopback Messages endpoint; stock 2.1.358 refusal_retry followed by clean recovery"
+    sanitized: "ids, environment fingerprint"
+  signals/refusal-retry-terminal-2.1.358.jsonl:
+    source: recorded
+    cli_version: "2.1.358"
+    recorded_at: "2026-12-26"
+    capture: "controlled loopback Messages endpoint; stock 2.1.358 refusal_retry followed by terminal refusal"
+    sanitized: "ids, environment fingerprint"

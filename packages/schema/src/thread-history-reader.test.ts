@@ -105,4 +105,30 @@ describe("public released failure projection helpers", () => {
       CLAUDE_RESUME_JOURNAL_UNAVAILABLE,
     ]);
   });
+
+  it("projects claude_stdout provider_refused requestRefusal only for vocabulary 4 readers", () => {
+    const claudeRefusal = RunFailure.parse({
+      code: "provider_refused",
+      category: "harness_error",
+      safeMessage: "Claude refused this request due to content safety policy.",
+      requestRefusal: {
+        kind: "provider_refused",
+        source: "claude_stdout",
+        cause: "content_filter",
+      },
+    });
+    const { requestRefusal: _r, ...withoutRefusal } = claudeRefusal;
+    expect(runFactsForReader({ failure: claudeRefusal }, true, true).failure).toEqual({
+      ...withoutRefusal,
+      code: null,
+    });
+    for (const version of ["1", "2", "3"] as const) {
+      expect(runFactsForReader({ failure: claudeRefusal }, true, true, version).failure).toEqual(
+        withoutRefusal,
+      );
+    }
+    expect(runFactsForReader({ failure: claudeRefusal }, true, true, "4").failure).toEqual(
+      claudeRefusal,
+    );
+  });
 });

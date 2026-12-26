@@ -99,7 +99,7 @@ export const HarnessRequestRefusal = z
     }),
     z.object({
       kind: z.literal("provider_refused"),
-      source: z.literal("raw_api_answer"),
+      source: z.enum(["raw_api_answer", "claude_stdout"]),
       cause: z
         .enum(["explicit_refusal", "content_filter"])
         .describe(
@@ -108,7 +108,7 @@ export const HarnessRequestRefusal = z
     }),
   ])
   .describe(
-    "Request refusal that stops retries and account rotation on its harness: local input or transport inability, vendor-attested causes, a request carrying native media whose delivery may have reached the provider without a usable answer, or an explicit raw API patch refusal. Each carries its own evidence.",
+    "Request refusal that stops retries and account rotation on its harness: local input or transport inability, vendor-attested causes, a request carrying native media whose delivery may have reached the provider without a usable answer, or an explicit provider content/patch refusal (raw API or Claude CLI stdout). Each carries its own evidence.",
   );
 export type HarnessRequestRefusal = z.infer<typeof HarnessRequestRefusal>;
 

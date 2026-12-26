@@ -51,10 +51,15 @@ export function isResultFrame(obj: Json): boolean {
   return obj?.type === "result";
 }
 
-/** A result that ends its turn successfully: subtype `success` (or none) and
- * not `is_error` (a `prompt_too_long` error result is still labelled success). */
+/** A result that ends its turn successfully: subtype `success` (or none),
+ * not `is_error`, and not a content refusal stop. */
 export function isSuccessResultFrame(obj: Json): boolean {
-  return isResultFrame(obj) && (!obj.subtype || obj.subtype === "success") && obj.is_error !== true;
+  return (
+    isResultFrame(obj) &&
+    (!obj.subtype || obj.subtype === "success") &&
+    obj.is_error !== true &&
+    obj.stop_reason !== "refusal"
+  );
 }
 
 /**

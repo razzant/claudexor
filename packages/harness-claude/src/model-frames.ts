@@ -1,5 +1,10 @@
 import type { ModelCallResult, ModelUsage } from "@claudexor/schema";
 import { claudeCostBasis } from "./processing.js";
+import {
+  claudeAssistantRefusalCategory,
+  claudeModelRefusalCategory,
+  isClaudeRefusalRetryFrame,
+} from "./refusal-signals.js";
 
 /**
  * The frames of one `claude -p --output-format stream-json` launch, read into
@@ -26,8 +31,20 @@ const RESUME_AFTER_CUT =
 
 export type Generation = "not_started" | "started" | "unknown";
 /** What the stream showed between two provider responses: a resume turn, a
- * retried request, or any other user turn (tool result, correction). */
-type Marker = "resume" | "retry" | "turn";
+ * retried request, a CLI refusal retry, or any other user turn (tool result, correction). */
+type Marker = "resume" | "retry" | "refusal_retry" | "turn";
+
+/** Structural refusal evidence observed anywhere in the stream before or at `result`. */
+export interface RefusalEvidence {
+  /** Number of CLI-injected `refusal_retry` user turns observed mid-launch. */
+  retries: number;
+  /** Vendor refusal category from `model_refusal_*` or `assistant.stop_details`, when present. */
+  category: string | null;
+  /** Observed `system/model_refusal_fallback` or `model_refusal_no_fallback` subtype. */
+  systemSubtype: "model_refusal_fallback" | "model_refusal_no_fallback" | null;
+  /** Whether any main-chain `assistant` frame (including `<synthetic>`) reported a refusal stop. */
+  assistantRefused: boolean;
+}
 
 export function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -95,6 +112,8 @@ export interface ParsedStream {
   apiRetries: string[];
   /** Resume turns the CLI sent after a cut reply. */
   resumes: number;
+  /** Structural refusal evidence observed mid-launch or on any main-chain assistant frame. */
+  refusal: RefusalEvidence | null;
   compaction: Record<string, unknown> | null;
   /** The CLI announced its own compaction, whatever became of it. */
   compacting: boolean;
@@ -122,6 +141,15 @@ function resumesCutReply(frame: Record<string, unknown>): boolean {
     frame.isSynthetic === true &&
     userText(record(frame.message))?.trim() === RESUME_AFTER_CUT
   );
+}
+
+function ensureRefusal(parsed: ParsedStream): RefusalEvidence {
+  return (parsed.refusal ??= {
+    retries: 0,
+    category: null,
+    systemSubtype: null,
+    assistantRefused: false,
+  });
 }
 
 /** A frame that shows the model generating: a provider response (side chains
@@ -208,6 +236,7 @@ export function parseStream(
     rateLimitTimes: [],
     apiRetries: [],
     resumes: 0,
+    refusal: null,
     compaction: null,
     compacting: false,
     generated: false,
@@ -247,6 +276,15 @@ export function parseStream(
       } else if (frame.subtype === "compact_boundary")
         parsed.compaction = record(frame.compact_metadata) ?? {};
       else if (announcesCompaction(frame)) parsed.compacting = true;
+      else {
+        const sysRefusal = claudeModelRefusalCategory(frame);
+        if (sysRefusal.matched) {
+          const refusal = ensureRefusal(parsed);
+          refusal.systemSubtype = frame.subtype as
+            "model_refusal_no_fallback" | "model_refusal_fallback";
+          refusal.category ??= sysRefusal.category;
+        }
+      }
     } else if (frame.type === "result") {
       parsed.results.push(frame);
     } else if (frame.type === "rate_limit_event") {
@@ -265,6 +303,14 @@ export function parseStream(
       const model = nonBlank(message?.model);
       const leads = !answering;
       answering = true;
+      // Read refusal stop evidence even on `<synthetic>` CLI refusal frames,
+      // while keeping `<synthetic>` out of `messages` and model attribution.
+      const info = claudeAssistantRefusalCategory(frame);
+      if (info.matched) {
+        const refusal = ensureRefusal(parsed);
+        refusal.assistantRefused = true;
+        refusal.category ??= info.category;
+      }
       // The CLI's own error turn, never a provider response.
       if (model === "<synthetic>") continue;
       if (frame.parent_tool_use_id) continue;
@@ -294,7 +340,11 @@ export function parseStream(
         }
     } else if (frame.type === "user") {
       const message = record(frame.message);
-      if (resumesCutReply(frame)) {
+      const refusalRetry = isClaudeRefusalRetryFrame(frame);
+      if (refusalRetry) {
+        ensureRefusal(parsed).retries += 1;
+        gap.push("refusal_retry");
+      } else if (resumesCutReply(frame)) {
         parsed.resumes += 1;
         gap.push("resume");
         continue;
@@ -305,7 +355,7 @@ export function parseStream(
         const id = typeof entry.tool_use_id === "string" ? entry.tool_use_id : "";
         parsed.executedTools.push(parsed.toolUses.get(id) ?? "(unknown tool)");
       }
-      gap.push("turn");
+      if (!refusalRetry) gap.push("turn");
     }
   }
   return parsed;
@@ -347,6 +397,7 @@ export function generationOf(stream: ParsedStream): Generation {
   if (stream.generated) return "started";
   return stream.apiRetries.length > 0 ||
     stream.unreadable > 0 ||
+    stream.refusal !== null ||
     stream.compacting ||
     stream.results.some((frame) => countsInput(frame) || countsModelTokens(frame))
     ? "unknown"
@@ -378,17 +429,23 @@ interface VisibleRequests {
   providerResponses: number;
   apiRetries: number;
   continuationRequests: number;
+  refusalRetries?: number;
   lastInputTokens: number | null;
 }
 
 /** What the stream disclosed beyond one request, for cost and failures. The
  * last response's input is the context. */
 export function visibleRequests(stream: ParsedStream): VisibleRequests | null {
-  return stream.messages.length > 1 || stream.apiRetries.length > 0 || stream.resumes > 0
+  const refusalRetries = stream.refusal?.retries ?? 0;
+  return stream.messages.length > 1 ||
+    stream.apiRetries.length > 0 ||
+    stream.resumes > 0 ||
+    refusalRetries > 0
     ? {
         providerResponses: stream.messages.length,
         apiRetries: stream.apiRetries.length,
         continuationRequests: stream.resumes,
+        ...(refusalRetries > 0 ? { refusalRetries } : {}),
         lastInputTokens: stream.messages.at(-1)?.input ?? null,
       }
     : null;

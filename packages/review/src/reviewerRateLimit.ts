@@ -71,10 +71,12 @@ export function createReviewerRetryGate() {
   let transient = false;
   let refused = false;
   return {
-    observe(ev: Pick<HarnessEvent, "rate_limit" | "transient" | "status" | "payload">): void {
+    observe(
+      ev: Pick<HarnessEvent, "rate_limit" | "transient" | "status" | "payload" | "request_refusal">,
+    ): void {
       if (ev.rate_limit) limits.push(ev.rate_limit);
       if (ev.transient) transient = true;
-      if (isFinalAccessRefusal(ev)) refused = true;
+      if (isFinalAccessRefusal(ev) || ev.request_refusal !== undefined) refused = true;
     },
     allowsRetry(model: string | null, now?: Date): boolean {
       return transient && !refused && !hasActiveApplicableRateLimit(limits, model, now);

@@ -63,7 +63,7 @@ struct AccountResourceOperationCatalog: Decodable, Sendable {
         }
         let failureCodes = operations.first { $0.method == "GET" && $0.path == "/v2/runs" }?
             .parameters.first { $0.name.lowercased() == "x-claudexor-failure-codes" && $0.location == "header" }?.enum ?? []
-        let failureCodesVersion = ["3", "2", "1"].first { failureCodes.contains($0) } ?? "1"
+        let failureCodesVersion = ["4", "3", "2", "1"].first { failureCodes.contains($0) } ?? "1"
         return AccountResourceCapabilities(
             read: rich("get:quota"), refresh: rich("post:quota"),
             accountsSnapshot: rich("get:credential-profiles"),

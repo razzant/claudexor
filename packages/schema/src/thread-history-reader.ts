@@ -30,6 +30,10 @@ function releasedFailure(failure: RunFailure, version?: FailureCodesVersion): Ru
     (!knowsFailureCode(refusal.kind, version) ||
       (refusal.kind === "delivery_unknown" &&
         refusal.source !== "raw_api_post" &&
+        version !== "3" &&
+        version !== CONTROL_FAILURE_CODES_VERSION) ||
+      (refusal.kind === "provider_refused" &&
+        refusal.source !== "raw_api_answer" &&
         version !== CONTROL_FAILURE_CODES_VERSION));
   if (!newCode && !newRefusal) return failure;
   const { requestRefusal, ...readable } = failure;

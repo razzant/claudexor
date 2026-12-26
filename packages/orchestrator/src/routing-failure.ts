@@ -191,6 +191,7 @@ export function dispatchFallbackStopped(
     code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE ||
     code === "native_attachment_unavailable" ||
     code === "delivery_unknown" ||
+    code === "provider_refused" ||
     familySelectionRefused(...args)
   );
 }

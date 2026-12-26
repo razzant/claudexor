@@ -63,7 +63,7 @@ func gatewayHandshake(baseURL: URL, token: String, session: URLSession) async th
     let engine = (try? JSONDecoder().decode(ControlHandshakeResponse.self, from: data))?.engine
     let advertised = http.value(forHTTPHeaderField: "X-Claudexor-Failure-Codes")
     let failureCodesVersion: String? = advertised.flatMap { version in
-        ["3", "2", "1"].contains(version) ? version : nil
+        ["4", "3", "2", "1"].contains(version) ? version : nil
     }
     return GatewayHandshakeOutcome(
         ok: true, engine: engine, servingMode: json["servingMode"] as? String,

@@ -55,7 +55,7 @@ it("GET detail retains the released shape and opts into metadata on a runless tu
       body: JSON.stringify({ client: "fixture", protocolMajor: 3 }),
     });
     expect(handshake.status).toBe(200);
-    expect(handshake.headers.get("x-claudexor-failure-codes")).toBe("3");
+    expect(handshake.headers.get("x-claudexor-failure-codes")).toBe("4");
     await handshake.json();
     for (const value of ["0", "1"]) {
       const response = await fetch(`http://${host}:${port}/v2/threads/thread`, {

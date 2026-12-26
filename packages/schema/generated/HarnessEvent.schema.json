@@ -341,7 +341,10 @@
                 },
                 "source": {
                   "type": "string",
-                  "const": "raw_api_answer"
+                  "enum": [
+                    "raw_api_answer",
+                    "claude_stdout"
+                  ]
                 },
                 "cause": {
                   "type": "string",
@@ -360,7 +363,7 @@
               "additionalProperties": false
             }
           ],
-          "description": "Request refusal that stops retries and account rotation on its harness: local input or transport inability, vendor-attested causes, a request carrying native media whose delivery may have reached the provider without a usable answer, or an explicit raw API patch refusal. Each carries its own evidence."
+          "description": "Request refusal that stops retries and account rotation on its harness: local input or transport inability, vendor-attested causes, a request carrying native media whose delivery may have reached the provider without a usable answer, or an explicit provider content/patch refusal (raw API or Claude CLI stdout). Each carries its own evidence."
         },
         "effort_resolution": {
           "type": "object",

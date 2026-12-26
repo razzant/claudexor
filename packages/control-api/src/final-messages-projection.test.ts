@@ -283,9 +283,9 @@ describe("final-messages discovery and bytes over HTTP", () => {
             location: "header",
             required: false,
             repeatable: false,
-            enum: ["1", "2", "3"],
+            enum: ["1", "2", "3", "4"],
             schemaRef: null,
-            description: expect.stringContaining("Send `3` for native attachment refusal"),
+            description: expect.stringContaining("Send `4` for Claude stdout `provider_refused`"),
           },
           {
             name: "x-claudexor-account-credits",

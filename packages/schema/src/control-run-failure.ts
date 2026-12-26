@@ -76,12 +76,12 @@ export const RunFailureCode = z
     /* Attempted delivery of native media without a usable answer; may have been
      * processed and billed. It is not re-sent automatically. */
     "delivery_unknown",
-    /* A raw API answer that is the provider's explicit refusal (its `refusal`
-     * field or part, or a content filter) where a patch was requested: an
-     * answer, not a transport failure, so no later round, retry or account
-     * repeats the request. Its words stay the attempt's final message and its
-     * usage is kept. Exposed in failure-code vocabularies 1 and 2, like
-     * `delivery_unknown`. */
+    /* An explicit provider refusal (raw API `refusal` / `content_filter` or
+     * Claude CLI stdout terminal `stop_reason: "refusal"`): an answer, not a
+     * transport failure, so no later round, retry or account repeats the
+     * request. Raw API keeps its words in `final/retained-output.md`; Claude
+     * stdout demotes refusal prose to a status event and requires failure-code
+     * vocabulary 4 for full `requestRefusal` details. */
     "provider_refused",
     /* Active scoped-HOME/evidence refusals plus the historical confinement
      * decoder code. Attempt-loop failures must be listed here or
@@ -105,11 +105,11 @@ export type RunFailureCode = z.infer<typeof RunFailureCode>;
 
 /** Request header declaring the failure vocabulary the reader decodes. */
 export const CONTROL_FAILURE_CODES_HEADER = "x-claudexor-failure-codes";
-export const CONTROL_FAILURE_CODES_VERSION = "3";
-export type FailureCodesVersion = "1" | "2" | "3";
+export const CONTROL_FAILURE_CODES_VERSION = "4";
+export type FailureCodesVersion = "1" | "2" | "3" | "4";
 
 export function readFailureCodesVersion(value: unknown): FailureCodesVersion | undefined {
-  return value === "1" || value === "2" || value === CONTROL_FAILURE_CODES_VERSION
+  return value === "1" || value === "2" || value === "3" || value === CONTROL_FAILURE_CODES_VERSION
     ? value
     : undefined;
 }
@@ -124,8 +124,10 @@ export const POST_6_6_4_FAILURE_CODES: ReadonlySet<string> = new Set([
 
 /** Run detail, history and route health use the same closed-vocabulary projection. */
 export function knowsFailureCode(code: string, version?: FailureCodesVersion): boolean {
-  if (code === "native_attachment_unavailable") return version === CONTROL_FAILURE_CODES_VERSION;
-  if (code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE) return version === "2" || version === "3";
+  if (code === "native_attachment_unavailable")
+    return version === "3" || version === CONTROL_FAILURE_CODES_VERSION;
+  if (code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE)
+    return version === "2" || version === "3" || version === CONTROL_FAILURE_CODES_VERSION;
   return version !== undefined || !POST_6_6_4_FAILURE_CODES.has(code);
 }
 

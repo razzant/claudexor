@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { RoutingPreflightError } from "@claudexor/budget";
 import { routingFailureClassification } from "./orchestrator.js";
+import { dispatchFallbackStopped } from "./routing-failure.js";
 
 /**
  * A-1/D-9/#22: a routing preflight refusal (quality routing with no comparable
@@ -70,5 +71,11 @@ describe("routingFailureClassification", () => {
     expect(result.category).toBe("harness_unavailable");
     expect(result.code).toBe("subscription_window_exhausted");
     expect(result.resetsAt).toBe(resetsAt);
+  });
+
+  it("stops solo fallback dispatch on provider_refused to preserve attachment no-resend guarantees", () => {
+    expect(
+      dispatchFallbackStopped({ code: "provider_refused" }, {}, { adapter: { id: "claude" } }),
+    ).toBe(true);
   });
 });

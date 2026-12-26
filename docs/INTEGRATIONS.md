@@ -710,6 +710,8 @@ never proves that no process ran. The run summary projects them as `routeControl
 Send `X-Claudexor-Route-Receipt: 1` for the enriched route and inconclusive
 account-readiness fields in HTTP run summaries, run detail and thread history.
 The default wire shape remains readable by 6.2.0 clients.
+`X-Claudexor-Failure-Codes: 4` adds `provider_refused` with `source: claude_stdout`
+for delegated Claude Code terminal content refusals.
 `X-Claudexor-Failure-Codes: 3` adds `native_attachment_unavailable` and the
 transport behind possible native-media delivery, with the vendor's own refusal
 (`vendor_refusal`) when it gave one. Version `2` adds

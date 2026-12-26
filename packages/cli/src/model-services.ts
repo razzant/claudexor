@@ -318,6 +318,9 @@ export function createModelServices(deps: Dependencies) {
             });
             let dispatched = false;
             let creditDepletion: ReturnType<typeof bindModelCreditDepletion>;
+            // Once invoke starts, its finally block owns releasing the probe
+            // after refusal settlement so abort cannot defer a content refusal.
+            signal.removeEventListener("abort", release);
             try {
               const served = await source.adapter.invoke(input, {
                 ...context,
