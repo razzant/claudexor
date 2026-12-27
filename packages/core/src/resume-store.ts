@@ -1,5 +1,9 @@
 import type { HarnessContinuityCapability } from "./adapter.js";
 
+/** A completed try whose resume RPC was refused before dispatch and whose resolved
+ * store provably lacks the requested native_session_id. Neither fact alone suffices. */
+export const RESUME_SESSION_MISSING = "resume_session_missing";
+
 /**
  * The session store of a CLI whose resume answers a missing session with a new, empty one
  * under the requested id. Such a CLI echoes the id either way, so nothing it reports can show

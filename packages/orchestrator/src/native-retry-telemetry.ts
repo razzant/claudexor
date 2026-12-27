@@ -1,5 +1,14 @@
+import type { HarnessRunSpec } from "@claudexor/schema";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import { newAttemptOutputMarkers } from "./attemptOutputMarkers.js";
+
+/** Arm the send boundary on this spec only. A fallback has its own telemetry. */
+export function watchRecoverySend(t: AttemptTelemetry, spec: HarnessRunSpec): void {
+  t.recoveryTurn ??= "pending";
+  spec.extra["observeRecoverySend"] = () => {
+    t.recoverySend ??= { sawRootProgress: false };
+  };
+}
 
 /**
  * A3 per-try isolation, shared by the Agent and Ask/report loops: what a native
@@ -15,7 +24,16 @@ import { newAttemptOutputMarkers } from "./attemptOutputMarkers.js";
  * session (INV-137): a later process reports its own or nothing. The classified
  * failures stay on record; only where this try's begin moves (`tryFailures`).
  */
-export function beginNativeRetry(t: AttemptTelemetry): void {
+export function beginNativeRetry(t: AttemptTelemetry, next?: HarnessRunSpec): void {
+  // Specs copy extra. Each further try in this recovery needs its own proof
+  // of dispatch and progress, even a continuation after a successful start.
+  if (next) {
+    delete next.extra["observeRecoverySend"];
+    const replacement = !next.resume_session_id && t.missingResume?.tryId === next.session_id;
+    if (!t.recoverySend && (replacement || t.recoveryTurn)) watchRecoverySend(t, next);
+  }
+  delete t.missingResume;
+  delete t.recoverySend;
   t.tryStart = t.transientFailures.length;
   t.outputMarkers = newAttemptOutputMarkers();
   t.observedModelCatalogMatch = null;

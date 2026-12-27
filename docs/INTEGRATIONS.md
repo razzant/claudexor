@@ -3927,8 +3927,9 @@ as status events with quota, independently of its rejecting signal. Allowed and
 warning frames do not create cooldowns. Unknown applicability remains diagnostic
 payload, never a guessed global restriction.
 
-**Codex** — wire: one `codex app-server --stdio` JSON-RPC child per Claudexor
-run. Fresh lanes use `thread/start`; later lane turns use `thread/resume`; input,
+**Codex** uses one `codex app-server --stdio` JSON-RPC child per native try.
+Fresh lanes use `thread/start`. Later turns use `thread/resume` (see
+[missing chat recovery](ARCHITECTURE.md#codex-missing-chat)). Input,
 verified local images and output schema ride `turn/start`. `turn/started`
 provides the exact active turn id. `item/*` maps `reasoning` → `thinking`,
 `commandExecution`/`mcpToolCall`/`webSearch` → `tool_call`+`tool_result`,

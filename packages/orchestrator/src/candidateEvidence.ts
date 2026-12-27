@@ -13,6 +13,7 @@ import { telemetrySummary, toolWarnings } from "./attemptTelemetry.js";
 import { directoryHasOutput, type DirectoryCandidate } from "./directoryCandidate.js";
 import { gatesPassed } from "@claudexor/review";
 import { withVendorCause } from "./harnessFailure.js";
+import { stopsThreadReplay } from "./missing-thread-session.js";
 
 import type { ContinuityTerminalFacts } from "./continuity-terminal.js";
 import type { CandidateObjectFacts } from "./secretDiff.js";
@@ -190,8 +191,20 @@ export function candidateCaptureRefusals(runs: readonly CandidateRun[]): Capture
   ]);
 }
 
+/** A missing session alone does not prove that recovery decided the terminal. */
+export function threadRecoveryActions(
+  attempt: Pick<CandidateRun, "telemetry" | "declaredFailure"> | null | undefined,
+): string[] | undefined {
+  if (
+    attempt &&
+    stopsThreadReplay(attempt.telemetry, "repair") &&
+    attempt.declaredFailure?.category === "harness_error"
+  )
+    return attempt.declaredFailure.nextActions;
+}
+
 /** A candidate attempt's `harness.completed` payload (the first attempt and its
- * one-shot continuation alike), a refused capture's receipt as its error.
+ * one-shot continuation alike). A race also reports refused captures here.
  * QA-027: never claim `success` over an attempt the operator/deadline cut
  * short. An abort makes the run non-successful; the top-level status axis must
  * say `cancelled` (the nested outcome axis already rides in telemetrySummary),
@@ -199,14 +212,21 @@ export function candidateCaptureRefusals(runs: readonly CandidateRun[]): Capture
 export function candidateCompletion(
   run: CandidateRun,
   signal: AbortSignal | undefined,
+  strategy: "race" | "convergence" = "race",
 ): Record<string, unknown> {
+  const error =
+    strategy === "race" && run.captureRefusal
+      ? run.captureRefusal.detail
+      : threadRecoveryActions(run)
+        ? run.errors[0]
+        : undefined;
   return {
     harness_id: run.harnessId,
     attempt_id: run.attemptId,
     status: signal?.aborted ? "cancelled" : run.errored ? "failed" : "success",
     cost_usd: run.cost,
     ...telemetrySummary(run.telemetry),
-    ...(run.captureRefusal ? { error: run.captureRefusal.detail } : {}),
+    ...(error !== undefined ? { error } : {}),
   };
 }
 

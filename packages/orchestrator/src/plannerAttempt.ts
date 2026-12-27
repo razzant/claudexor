@@ -60,6 +60,7 @@ import {
   rejectThreadSession,
 } from "./inrun-continuity-thread.js";
 import { otherSession } from "./inrun-native-try.js";
+import { deferMissingPlanSession } from "./missing-thread-session.js";
 import { sessionOriginCwd } from "./native-session-root.js";
 import { recordPlanSession } from "./native-session-store.js";
 import type { BudgetDenial } from "./budgetFailure.js";
@@ -287,17 +288,8 @@ export async function runPlannerAttempt(
     };
   }
 
-  const {
-    knobs,
-    spec,
-    plannerAbort,
-    planInteraction,
-    planWorkMode,
-    untold,
-    attemptEventsPath,
-    answer,
-    telemetry,
-  } = preparation.value;
+  const { knobs, spec, plannerAbort, planInteraction, planWorkMode, untold } = preparation.value;
+  const { attemptEventsPath, answer, telemetry } = preparation.value;
   bindProcessingAdmission(spec, ledger, lease.lease!, adapter.id, attemptId, undefined, admission);
   spec.extra["markPhysicalDispatchStarted"] = markStarted;
   const onAbort = () => {
@@ -466,14 +458,22 @@ export async function runPlannerAttempt(
     declared = requestRefusalFailure(telemetry.requestRefusal);
     harnessError ??= telemetry.requestRefusal.kind;
   }
+  const deferred =
+    args.laneRun && !session && !processingDenial && !answer.machineText()
+      ? deferMissingPlanSession(input, adapter.id, spec, telemetry, harnessError)
+      : null;
   const modeRefusal =
+    deferred ||
     input.signal?.aborted ||
     processingDenial ||
     telemetry.requestRefusal ||
     telemetry.billingRefused
       ? null
       : reasoningModeTerminal(spec, telemetry.effortResolution);
-  if (modeRefusal) {
+  if (deferred) {
+    declared = { category: "harness_error", code: null, resetsAt: null, nextActions: [deferred] };
+    harnessError = `${deferred} ${harnessError}`;
+  } else if (modeRefusal) {
     declared = declaredFailure(modeRefusal);
     harnessError = redactSecrets(
       telemetry.effortResolution?.reason ?? harnessError ?? modeRefusal.message,
@@ -489,7 +489,7 @@ export async function runPlannerAttempt(
   const planText = planUnwrapped.deliverable;
   const hasPlanText = planText.trim().length > 0;
   const harnessFailedBeforeReport = harnessError !== null;
-  const webBlocked = !modeRefusal && webUnsatisfied(telemetry);
+  const webBlocked = !deferred && !modeRefusal && webUnsatisfied(telemetry);
   if (!harnessError && webBlocked) harnessError = webEvidenceFailure(telemetry.web);
   harnessError ??= unrecoveredToolErrorFailure(unrecoveredToolErrors(telemetry), hasPlanText);
   const finalized = finalizeAttempt({

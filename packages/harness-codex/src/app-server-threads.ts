@@ -60,12 +60,36 @@ function codexCleanupIsProofLimitation(event: CodexCleanupEvidence): boolean {
 export class CodexRunCleanup {
   private catalog?: CodexCleanupEvidence;
   private server?: { evidence: CodexCleanupEvidence; yielded: boolean };
+  truncated = false;
+  private serverExited = false;
+
+  readonly drainTruncated = (truncated: boolean): void => {
+    this.serverExited = true;
+    this.truncated = truncated;
+  };
+
+  get drained(): boolean {
+    return !this.unconfirmed && !this.truncated;
+  }
+
+  /** A closed server with complete output can establish that it refused
+   * resume. Limited tree proof still forbids a same-turn replacement. */
+  get canCheckAbsence(): boolean {
+    return this.serverExited && !this.truncated && (!this.unconfirmed || this.proofLimited);
+  }
 
   readonly recordCatalog = (evidence: CodexCleanupEvidence): void => {
     this.catalog = evidence;
   };
   recordServer(evidence: CodexCleanupEvidence): void {
     this.server = { evidence, yielded: true };
+  }
+  /** An independent termination failure is fatal except for the Windows proof
+   * limitation after a clean answer or an explicitly unsent first turn. */
+  checkServer(evidence: CodexCleanupEvidence, settled: boolean, cancelled: boolean): void {
+    this.recordServer(evidence);
+    if (!settled || cancelled || !this.proofLimited)
+      throw new Error("Codex app-server process termination could not be confirmed");
   }
   readonly recordServerAfterReadFailure = (evidence: CodexCleanupEvidence): void => {
     this.server = { evidence, yielded: false };

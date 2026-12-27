@@ -21,7 +21,11 @@ import {
   type AttemptInterruption,
 } from "./attemptFinalize.js";
 import { budgetFailureRecord, classifyBudgetFailure, type BudgetDenial } from "./budgetFailure.js";
-import { declaredFailureSpeaks, unanimousDeclaredFailure } from "./candidateEvidence.js";
+import {
+  declaredFailureSpeaks,
+  threadRecoveryActions,
+  unanimousDeclaredFailure,
+} from "./candidateEvidence.js";
 import {
   carryingAttempts,
   resumableTerminal,
@@ -117,7 +121,10 @@ export function readOnlyChainFailureResult(
   const { budgetStopped, budgetDenial } = input;
   const last = attempts[attempts.length - 1];
   const webBlocked =
-    !last?.finishFailed && !last?.askRefusalReason && attempts.some((a) => a.status === "blocked");
+    !last?.finishFailed &&
+    !last?.askRefusalReason &&
+    !threadRecoveryActions(last) &&
+    attempts.some((a) => a.status === "blocked");
   // QA-050: a budget refusal is a BUDGET failure, not a harness one — route
   // it through the shared classifier so phase/category/code/route and the
   // remediation are budget-typed (never auth/setup) across every mode.

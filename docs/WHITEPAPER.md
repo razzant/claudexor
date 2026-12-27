@@ -84,9 +84,8 @@ The executing pair (harness, account) defines a lane within the thread. The
 same lane resumes its own native vendor session wherever that session can
 continue — the cheapest, highest-fidelity continuity there is, and the reason
 read-only turns keep durable per-lane sessions instead of disposable ones.
-Switching lanes — another harness, another subscription of the same harness — or
-moving to a folder the saved session cannot follow must never silently drop the
-conversation: the new session is hydrated with a bounded continuation packet
+A lane switch, folder move or lost local chat must never silently drop the
+conversation (INV-137). A new session can use a bounded continuation packet
 (recent turns verbatim, a summarized older prefix, accepted decisions, the
 active plan, a workspace anchor), and the turn visibly discloses that
 hydration. Returning to a lane resumes its session with what it missed. A

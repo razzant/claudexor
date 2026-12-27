@@ -24,6 +24,9 @@
 # so they were NOT re-recorded and keep the version they were captured from.
 cli: codex
 fixtures:
+  # Bare request refusal. The scripted peer supplies the pending request id.
+  app-server/synthetic-resume-refusal.jsonl:
+    source: synthetic
   # Credential-free loopback probe:1048576 scalars accepted,1048577 rejected
   # before any provider request. This does not establish a model token window.
   app-server/input-too-large-0.162.1.jsonl:
