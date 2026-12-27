@@ -1,6 +1,6 @@
 import type { RunEvent } from "@claudexor/schema";
 import { RunEvent as RunEventSchema } from "@claudexor/schema";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, createReadStream, fstatSync, openSync, readSync } from "node:fs";
 import { readTextSafe } from "@claudexor/util";
 import type { TerminalRunEventType } from "./types.js";
 
@@ -58,8 +58,22 @@ export function withUnlanded(
   };
 }
 
-/** How much of a log's end `lastSeqInFile` reads before it scans the whole file. */
-const LAST_SEQ_TAIL_BYTES = 64 * 1024;
+/** How much of a log's end answers for it, before `lastSeqInFile` scans the whole file. */
+const TAIL_BYTES = 64 * 1024;
+
+/** The end of a file, and whether that is all of it. */
+function tailOf(path: string): { bytes: Buffer; whole: boolean } {
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - TAIL_BYTES);
+    const window = Buffer.alloc(size - start);
+    const end = readSync(fd, window, 0, window.length, start);
+    return { bytes: window.subarray(0, end), whole: start === 0 };
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /**
  * Highest `seq` already present in an events.jsonl file (0 for missing/empty).
@@ -82,23 +96,16 @@ export function lastSeqInFile(path: string): number {
 
 /** The last non-blank line's numeric seq, or null when only a scan can tell. */
 function lastSeqFromTail(path: string): number | null {
-  const fd = openSync(path, "r");
-  try {
-    const size = fstatSync(fd).size;
-    const start = Math.max(0, size - LAST_SEQ_TAIL_BYTES);
-    const window = Buffer.alloc(size - start);
-    let end = readSync(fd, window, 0, window.length, start);
-    for (;;) {
-      const newline = end > 0 ? window.lastIndexOf(0x0a, end - 1) : -1;
-      // Without a newline in the window the line may begin before it.
-      if (newline < 0 && start > 0) return null;
-      const line = window.toString("utf8", newline + 1, end).trim();
-      if (line) return finiteSeq(line);
-      if (newline < 0) return 0;
-      end = newline;
-    }
-  } finally {
-    closeSync(fd);
+  const { bytes, whole } = tailOf(path);
+  let end = bytes.length;
+  for (;;) {
+    const newline = end > 0 ? bytes.lastIndexOf(0x0a, end - 1) : -1;
+    // Without a newline in the window the line may begin before it.
+    if (newline < 0 && !whole) return null;
+    const line = bytes.toString("utf8", newline + 1, end).trim();
+    if (line) return finiteSeq(line);
+    if (newline < 0) return 0;
+    end = newline;
   }
 }
 
@@ -132,6 +139,32 @@ function lastSeqByScan(path: string): number {
   return last;
 }
 
+/**
+ * What the terminal of a finished run says, from the last 64 KiB of its log. Only
+ * audits and message receipts follow a terminal, so it stands near the end. Null
+ * when that part does not hold it whole: the run goes on or was cut off, the row
+ * is longer, or the file is gone or cannot be read. Null proves nothing.
+ */
+export function terminalInTail(path: string): Record<string, unknown> | null {
+  let lines: string[];
+  try {
+    const { bytes, whole } = tailOf(path);
+    lines = bytes.toString("utf8").split("\n");
+    if (!whole) lines.shift(); // The window may start inside a row.
+  } catch {
+    return null;
+  }
+  for (const line of lines.reverse()) {
+    try {
+      const row = JSON.parse(line) as { type?: unknown; payload?: Record<string, unknown> } | null;
+      if (terminalTypeOf(row?.type)) return row?.payload ?? null;
+    } catch {
+      /* blank or torn */
+    }
+  }
+  return null;
+}
+
 export function terminalEventInFile(path: string): boolean {
   const text = readTextSafe(path);
   if (text === null) return false;
@@ -146,4 +179,67 @@ export function terminalEventInFile(path: string): boolean {
     }
   }
   return false;
+}
+
+/** What `eventRowsWith` reads and searches at once. The process is held for one
+ * piece, about a millisecond, and serves its other runs before the next one. */
+const PIECE_BYTES = 256 * 1024;
+const NEWLINE = 0x0a;
+
+/**
+ * The rows of an events.jsonl file whose line contains one of `texts`, in file
+ * order. No other line is parsed: the log of a long run is long, and one process
+ * serves every live run. A text written with the quotes of a JSON key or value,
+ * such as `"type":"interaction.`, never matches inside a message, where quotes
+ * are escaped. A line that does not parse is left out. An absent file has no
+ * rows; one that is there and cannot be read rejects, for "no such rows" would
+ * then be a guess.
+ */
+export async function eventRowsWith(
+  path: string,
+  texts: readonly string[],
+): Promise<Record<string, unknown>[]> {
+  const wanted = texts.filter(Boolean).map((text) => Buffer.from(text));
+  const rows: Record<string, unknown>[] = [];
+  const search = (lines: Buffer): void => {
+    /** Start and end of each matching line; two texts can stand in one. */
+    const found = new Map<number, number>();
+    for (const text of wanted)
+      for (let at = lines.indexOf(text); at >= 0;) {
+        const newline = lines.indexOf(NEWLINE, at);
+        const end = newline < 0 ? lines.length : newline;
+        found.set(lines.lastIndexOf(NEWLINE, at) + 1, end);
+        at = lines.indexOf(text, end);
+      }
+    for (const [start, end] of [...found].sort(([a], [b]) => a - b)) {
+      try {
+        const row: unknown = JSON.parse(lines.toString("utf8", start, end));
+        if (row && typeof row === "object" && !Array.isArray(row))
+          rows.push(row as Record<string, unknown>);
+      } catch {
+        /* a torn line says nothing */
+      }
+    }
+  };
+  /** The pieces of a line whose end is not read yet, joined once it is. */
+  let open: Buffer[] = [];
+  try {
+    for await (const chunk of createReadStream(path, { highWaterMark: PIECE_BYTES })) {
+      const piece = chunk as Buffer;
+      const last = piece.lastIndexOf(NEWLINE);
+      if (last < 0) {
+        open.push(piece);
+        continue;
+      }
+      const first = open.length > 0 ? piece.indexOf(NEWLINE) + 1 : 0;
+      if (first > 0) search(Buffer.concat([...open, piece.subarray(0, first)]));
+      search(piece.subarray(first, last + 1));
+      open = last + 1 < piece.length ? [piece.subarray(last + 1)] : [];
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  search(Buffer.concat(open));
+  return rows;
 }

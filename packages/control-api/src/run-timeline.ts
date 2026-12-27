@@ -274,6 +274,20 @@ function prettyEventType(type: string): string {
   return type.replace(/\./g, " · ").replace(/_/g, " ");
 }
 
+/** The answer endpoint acknowledges the engine's acceptance. Only a separate
+ * native receipt can establish that the asking agent received the reply. */
+function interactionTitle(type: string, payload: Record<string, unknown>): string | null {
+  const reason = stringOrNull(payload["reason"]);
+  if (type === "interaction.answered") return "Answer accepted by Claudexor";
+  if (type === "interaction.answer_discarded") {
+    return stringOrNull(payload["title"]) ?? `Answer discarded (${reason ?? "reason unknown"})`;
+  }
+  if (type !== "interaction.withdrawn") return null;
+  if (reason === "declined") return "Question declined";
+  if (reason === "run_cancelled") return "Question closed because the run was cancelled";
+  return "Question withdrawn by the agent — no answer needed";
+}
+
 /** The rows the timeline displays: the newest eligible events (a ring in file
  * order) and how many eligible events the whole log holds. */
 export interface TimelineWindow {
@@ -373,7 +387,9 @@ export function timelineEvents(
     const prepared =
       type === "workspace.prepared" ? WorkspacePreparedPayload.safeParse(payload).data : undefined;
     const preparation = prepared ? workspacePreparationSummary(prepared) : null;
+    const interaction = interactionTitle(type, payload);
     const title =
+      interaction ??
       (partialGitInitialization
         ? "Git repository initialization incomplete"
         : preparation
@@ -384,7 +400,8 @@ export function timelineEvents(
                 payload["summary"] ??
                 payload["text"] ??
                 payload["error"],
-            )) ?? prettyEventType(type);
+            )) ??
+      prettyEventType(type);
     const errorSummary = stringOrNull(tool["error_summary"] ?? payload["error"]);
     const eventDetail = textKind
       ? stringOrNull(payload["text"])
@@ -396,7 +413,12 @@ export function timelineEvents(
             stringOrNull(tool["content_summary"]) ??
             errorSummary);
     const stop = preparationStopSummary(payload);
-    const detail = stop ? [eventDetail, stop].filter(Boolean).join("\n") : eventDetail;
+    const interactionId = interaction && stringOrNull(payload["interaction_id"]);
+    const detail = interactionId
+      ? `Interaction ${interactionId}`
+      : stop
+        ? [eventDetail, stop].filter(Boolean).join("\n")
+        : eventDetail;
     // INV-105 disclosure (QA-070): unsupported per-harness knobs the route could
     // not honor ride harness.started as `ignored_settings`. Project them (exact,
     // bounded) so the row renders a visible warning instead of a benign start; a

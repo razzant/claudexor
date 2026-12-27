@@ -43,6 +43,7 @@ import {
   telemetrySummary,
 } from "./attemptTelemetry.js";
 import { settleGrantedAttemptLease } from "./attemptUsageCost.js";
+import { afterAttempts } from "./inrun-continuity-answers.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
 import { runModelGovernedRoute } from "./modelGovernance.js";
 
@@ -254,8 +255,8 @@ export async function runDeepScanReducer(
       error: `deep-scan reducer setup failed: ${safeErrorMessage(error)}`,
     });
   }
-  const buildTask = Promise.resolve().then(() =>
-    deps.buildSpec(args.routed, reducerHome?.env ?? {}, prompt, attemptId),
+  const buildTask = afterAttempts(args.paths.root, prompt).then((told) =>
+    deps.buildSpec(args.routed, reducerHome?.env ?? {}, told, attemptId),
   );
   const prepared = await Promise.race([
     buildTask.then(

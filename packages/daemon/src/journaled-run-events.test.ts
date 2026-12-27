@@ -85,6 +85,20 @@ describe("journaled run events (owner decision D1: no per-token deltas in the jo
     expect(journaledRunEventCopy(bare)).toBe(bare);
   });
 
+  it("drops the user's answers from the journal copy and keeps their number", () => {
+    const counted = { interaction_id: "i1", attempt_id: "a01", answer_count: 1 };
+    const answers = [
+      { question_id: "q1", selected_labels: ["CSV"], free_text: "Without a header" },
+    ];
+    const emitted = event("interaction.answered", { ...counted, answers });
+    expect(journaledRunEventCopy(emitted)).toEqual({ ...emitted, payload: counted });
+    // The run's own log is written from the event itself.
+    expect(emitted.payload["answers"]).toBe(answers);
+    // An answer to a request for permission has only the number, and is stored as emitted.
+    const bare = event("interaction.answered", counted);
+    expect(journaledRunEventCopy(bare)).toBe(bare);
+  });
+
   it("allows exactly the cancel audit and the live-message receipts after a run's terminal", () => {
     expect([...POST_TERMINAL_AUDIT_EVENT_TYPES].sort()).toEqual(
       [

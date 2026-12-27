@@ -1,9 +1,9 @@
 /**
  * Bounded inline continuation summariser (INV-137, V9c).
  *
- * When a continuation packet must collapse an older prefix and no fresh cached
- * summary covers it, the orchestrator runs ONE bounded read-only summarisation
- * pass over the collapsed turns — ask-mode intent, the thread's primary harness,
+ * When a prefix collapses even without its clarifications and the cache misses,
+ * the orchestrator runs ONE bounded read-only summarisation pass over those
+ * turns — ask-mode intent, the thread's primary harness,
  * the lane's own credential route + scoped home, a hard timeout, and a single
  * turn. Success replaces the mechanical one-liner collapse with real prose;
  * failure/timeout/unavailable falls back to the one-liners (which always work).
@@ -11,9 +11,8 @@
  * This is deliberately NOT a run: it opens no run dir, records no native
  * session, and emits no run events — it must never masquerade as a user turn.
  * It reuses the same credential-profile + scoped-home + env-inheritance route a
- * real read-only thread turn uses, so it authenticates identically and consumes
- * quota honestly (the disclosure's `summarized` flag already tells the user the
- * prefix was condensed).
+ * real read-only thread turn uses. The pass can consume quota. The disclosure's
+ * `summarized` flag covers mechanical condensation too.
  */
 import {
   HarnessRunSpec,
@@ -31,6 +30,7 @@ import {
   type HarnessAdapter,
   type ProcessingAdmission,
 } from "@claudexor/core";
+import { bytePreview } from "@claudexor/util";
 import {
   boundAnswer,
   noFinalAnswerText,
@@ -53,7 +53,7 @@ export const SUMMARY_TIMEOUT_MS = 60_000;
 /**
  * UTF-8 bytes of each collapsed turn fed to the summariser (prompt + output
  * halves). Like the summary allowance (SUMMARY_BUDGET_BYTES), it counts retained
- * text only: a cut adds its "…" mark outside the allowance (`boundBytes`; before
+ * text only: a cut adds its "…" mark outside the allowance (`bytePreview`; before
  * the kept end of an unfinished turn's output).
  */
 const PER_TURN_INPUT_BYTES = 4 * 1024;
@@ -112,24 +112,13 @@ export interface SummaryRunParams {
   credentialObserverFactory?: CredentialExecutionObserverFactory;
 }
 
-/**
- * The longest prefix of `text` that fits `maxBytes` UTF-8 bytes without
- * splitting a character, followed by "…" when anything was cut. Text that fits
- * is returned unchanged; the "…" is not counted in `maxBytes` (#577).
- */
-function boundBytes(text: string, maxBytes: number): string {
-  // encodeInto writes whole characters only and reports the UTF-16 code units
-  // it consumed, so `read` ends an exact, unsplit prefix of the source text.
-  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(maxBytes));
-  return read === text.length ? text : `${text.slice(0, read)}…`;
-}
-
-/** Render the collapsed prefix as the summariser's input transcript. */
+/** Render the collapsed prefix as the summariser's input transcript. A turn's `exchanges` are never
+ * part of it: the packet carries them separately from the summary. */
 function transcript(turns: ContinuityTurn[]): string {
   const half = PER_TURN_INPUT_BYTES / 2;
   return turns
     .map((t, i) => {
-      const prompt = boundBytes(t.prompt.trim(), half);
+      const prompt = bytePreview(t.prompt.trim(), half);
       const missing = noFinalAnswerText(t);
       const text = t.outputText.trim();
       // A turn without a final answer keeps the end of its output, where its newest text is (#405).
@@ -341,5 +330,5 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
   }
   if (abort.signal.aborted) return null;
   const text = answer.text().trim();
-  return text ? boundBytes(text, SUMMARY_BUDGET_BYTES) : null;
+  return text ? bytePreview(text, SUMMARY_BUDGET_BYTES) : null;
 }

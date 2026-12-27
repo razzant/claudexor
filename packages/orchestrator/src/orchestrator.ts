@@ -77,6 +77,7 @@ import {
 } from "./orchestrator-credentials.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import type { InRunContinuity } from "./inrun-continuity.js";
+import { plannerPrompt } from "./inrun-continuity-answers.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 import { continuityThreadServices, tellLane } from "./inrun-continuity-thread.js";
 import {
@@ -2127,8 +2128,7 @@ export class Orchestrator {
      * REQUIRED, so no caller can drop them by omission again. */
     poolEvidence: PoolAttemptEvidence,
     retained?: AC.RetainedAttempt,
-    /** Another candidate of this harness goes on in the thread's session: see `ThreadLane`. */
-    beside = false,
+    history: { beside?: boolean; earlier?: InRunContinuityDeps["earlier"] } = {},
   ): Promise<CandidateRun> {
     const adapter = routed.adapter;
     const knobs = routeSpecKnobs(routed, contract, modelHint, effortHint);
@@ -2154,7 +2154,7 @@ export class Orchestrator {
           log,
           routed.authRouteEstimate,
           { ...routed.quotaAdmission, refusedLogins: routed.refusedLogins },
-          inPlaceEnvelope && !beside,
+          inPlaceEnvelope && !history.beside,
         )
       : undefined;
     // A delegated thread's in-place lane home is keyed by the RESOLVED account.
@@ -2343,7 +2343,7 @@ export class Orchestrator {
         harnessHome,
         store,
         telemetry,
-        beside,
+        ...history,
         workOrder: prompt,
         firstPrompt: spec.prompt,
         framing: { record: laneContinuity, promptWith },
@@ -2789,7 +2789,7 @@ export class Orchestrator {
     log: EventLog,
     lane: Pick<
       InRunContinuityDeps,
-      "workOrder" | "firstPrompt" | "framing" | "later" | "explicitModel"
+      "workOrder" | "firstPrompt" | "framing" | "later" | "earlier" | "explicitModel"
     > & {
       envelope: WorkspaceEnvelope | null;
       harnessHome: ScopedHarnessHome | null;
@@ -2818,6 +2818,7 @@ export class Orchestrator {
       firstPrompt: lane.firstPrompt,
       framing: lane.framing,
       later: lane.later,
+      earlier: lane.earlier,
       explicitModel: contract.strict_model === true || lane.explicitModel,
       registry,
       policy: this.credentials.profilePolicy(repoRoot, adapter.id),
@@ -3217,7 +3218,9 @@ export class Orchestrator {
           retained,
           // One candidate of a harness goes on in the thread's session, as in Ask: in one session
           // the answers of several would mix. The others are told the thread (INV-137).
-          slots.slice(0, slotIdx).some((other) => other.routed.adapter.id === adapter.id),
+          {
+            beside: slots.slice(0, slotIdx).some((other) => other.routed.adapter.id === adapter.id),
+          },
         );
         ledger.settle(
           leaseId,
@@ -3359,6 +3362,7 @@ export class Orchestrator {
                   undefined,
                   contTried,
                   contRetained,
+                  { earlier: [run.attemptId] },
                 );
                 ledger.settle(
                   contLeaseId,
@@ -3806,6 +3810,8 @@ export class Orchestrator {
               synthHome,
               undefined,
               synthTried,
+              undefined,
+              { earlier: "all" },
             );
             ledger.settle(
               lease.lease?.lease_id ?? "",
@@ -4841,6 +4847,7 @@ export class Orchestrator {
             observedPaths,
             tried,
             retained,
+            { earlier: "all" },
           );
           ledger.settle(
             lease.lease?.lease_id ?? "",
@@ -5588,10 +5595,11 @@ export class Orchestrator {
               routed,
             )
           : null;
+        const prompt = await plannerPrompt(args, sessionFields.resume_session_id);
         const spec = HarnessRunSpec.parse({
           session_id: newId("ses"),
           intent: args.intent,
-          prompt: turnPrompt(laneContinuity, args.promptBody),
+          prompt: turnPrompt(laneContinuity, prompt),
           cwd: this.execRootOf(input),
           input_file_dir: paths.contextDir,
           access: "readonly",
@@ -6583,6 +6591,7 @@ export class Orchestrator {
           poolEvidence: tried,
           publish: laneRun,
           later: continuationPointer ? "checkpoint" : "fallback",
+          earlier: opts.deepScan ? undefined : "all",
           explicitModel: modelOverride !== undefined,
         }),
         { spec, continuation: input.continuation, store, telemetry },

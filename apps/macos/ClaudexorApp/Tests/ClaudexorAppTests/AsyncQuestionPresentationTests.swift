@@ -87,7 +87,7 @@ import Testing
         task = model.liveTasks[0]
         #expect(task.asyncQuestionsOnly)
         #expect(TurnPresentation.statusLine(for: task).stateWord == "Working…")
-        #expect(model.liveBoxes["run-async"]?.activity.last?.title == "Answer delivered")
+        #expect(model.liveBoxes["run-async"]?.activity.last?.title == "Answer accepted by Claudexor")
 
         model.apply(Self.resolved("interaction.timeout", "int-async", delivery: "async", seq: 4), to: "run-async")
         task = model.liveTasks[0]
@@ -143,14 +143,12 @@ import Testing
             == "This question waits until it is answered, cancelled, or released by run termination or restart.")
     }
 
-    /// An async answer is only handed to the running session; nothing claims
-    /// the model read or followed it. Withdrawal and cancellation keep their words.
-    @Test func resolutionLinesNeverClaimTheModelComplied() {
-        let handed = AppModel.interactionResolutionActivityTitle(
+    @Test func resolutionLinesSeparateAcceptanceFromDeliveryAndNameWhoClosedTheQuestion() {
+        let accepted = AppModel.interactionResolutionActivityTitle(
             type: "interaction.answered", reason: nil, delivery: .async)
-        #expect(handed == "Answer handed to the running session")
+        #expect(accepted == "Answer accepted by Claudexor")
         #expect(AppModel.interactionResolutionActivityTitle(type: "interaction.answered", reason: nil)
-            == "Answer delivered")
+            == accepted)
         #expect(AppModel.interactionResolutionActivityTitle(type: "interaction.timeout", reason: nil)
             == "Question timed out — continuing with assumptions")
         #expect(AppModel.interactionResolutionActivityTitle(
@@ -158,6 +156,55 @@ import Testing
         #expect(AppModel.interactionResolutionActivityTitle(
             type: "interaction.withdrawn", reason: nil, delivery: .async)
             == "Question withdrawn by the agent — no answer needed")
+        #expect(AppModel.interactionResolutionActivityTitle(type: "interaction.withdrawn", reason: "declined")
+            == "Question declined")
+        #expect(AppModel.interactionResolutionActivityTitle(type: "interaction.withdrawn", reason: "run_cancelled")
+            == "Question closed because the run was cancelled")
+        #expect(AppModel.interactionResolutionActivityTitle(type: "interaction.answer_discarded", reason: "timed_out")
+            == "Answer discarded (timed_out)")
+    }
+
+    @Test(arguments: [false, true])
+    func discardWarnsOnceAndLeavesTheNextQuestionOpen(remote: Bool) {
+        let model = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
+        let location: ExecutionLocationID = remote ? .remote(UUID()) : .local
+        let runID = "run-reply"
+        let task = Self.runningTask(runID)
+        if remote { model.remoteTasks[location] = [task] } else { model.liveTasks = [task] }
+        func apply(_ event: BusEnvelope) {
+            if remote { model.applyRemoteHistoryCardEvent(event, runID: runID, at: location) }
+            else { model.apply(event, to: runID) }
+        }
+        func notices() -> [TranscriptNotice] {
+            (model.transcript(runID, at: location)?.blocks ?? []).compactMap {
+                if case .notice(_, let notice) = $0 { notice } else { nil }
+            }
+        }
+        apply(Self.requested("first", delivery: "async", seq: 1))
+        apply(Self.resolved("interaction.answered", "first", delivery: "async", seq: 2))
+        apply(Self.requested("later", delivery: "blocking", seq: 3))
+        let warning = "Answer discarded because the journal write failed"
+        apply(BusEnvelope(seq: 4, kind: "interaction.answer_discarded", event: .object([
+            "type": .string("interaction.answer_discarded"),
+            "payload": .object(["interaction_id": .string("first"), "reason": .string("journal_failed"),
+                                "title": .string(warning), "delivery": .string("async")]),
+        ])))
+        #expect(model.task(runID, at: location)?.openQuestions.map(\.interactionId) == ["later"])
+        #expect(notices().map(\.title) == ["Answer accepted by Claudexor", warning])
+        #expect(notices().map(\.warning) == [false, true])
+
+        // A detail read and the stream describe the same two receipts.
+        let rows = zip(["interaction.answered", "interaction.answer_discarded"], notices()).map { type, notice in
+            TimelineEvent(type: type, ts: nil, harnessId: "codex", attemptId: "a01",
+                title: notice.title, detail: "Interaction first", severity: notice.warning ? "warning" : "info",
+                toolName: nil, target: nil, errorSummary: nil, rawRef: "events.jsonl")
+        }
+        model.foldTimelineNotices(runID, rows, at: location)
+        #expect(notices().count == 2)
+        let reopened = AppModel(requestNotificationAuthorization: false, loadPersistedState: false)
+        reopened.foldTimelineNotices(runID, rows, at: location)
+        #expect(reopened.transcript(runID, at: location)?.blocks == model.transcript(runID, at: location)?.blocks)
+        if remote { #expect(model.transcript(runID, at: .local) == nil) }
     }
 
     private static func completed(_ lifecycle: String, seq: Int) -> BusEnvelope {

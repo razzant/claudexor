@@ -97,6 +97,70 @@ describe("final-messages outcome at terminal preparation", () => {
   });
 });
 
+describe("what the terminal states for later turns", () => {
+  const asked = {
+    interaction_id: "i1",
+    attempt_id: "a01",
+    source_tool: "AskUserQuestion",
+    questions: [{ id: "q1", question: "Which port?" }],
+    delivery: "blocking",
+  };
+  const clarification = { session_id: "s1", tool_use_id: null };
+  const move = { harness_id: "claude", attempt_id: "a01", session_id: "s1", move_outcome: "kept" };
+
+  it.each([
+    ["nothing to look for", [], { asked_user: false, unaccepted_move: false }],
+    [
+      "a request for permission",
+      [["interaction.requested", { ...asked, source_tool: "Bash" }]],
+      { asked_user: false, unaccepted_move: false },
+    ],
+    [
+      "a question",
+      [["interaction.requested", { ...asked, clarification }]],
+      { asked_user: true, unaccepted_move: false },
+    ],
+    [
+      "an answer to a question that was never announced",
+      [["interaction.answer_discarded", { ...asked, clarification, reason: "journal_failed" }]],
+      { asked_user: true, unaccepted_move: false },
+    ],
+    [
+      "a kept Claude transfer",
+      [["run.continuity", move]],
+      { asked_user: false, unaccepted_move: true },
+    ],
+  ] as const)("comes from its own read of the log: %s", (_log, rows, stated) => {
+    const f = fixture();
+    try {
+      for (const [type, payload] of rows) f.log.emit(type, payload);
+      const { finalMessages, facts } = publishTerminalOutputs(f.context, true, false);
+      expect(facts).toEqual({ final_messages: finalMessages, ...stated });
+    } finally {
+      f.log.dispose();
+    }
+  });
+
+  it.each([
+    ["does not parse whole", { malformed: 1 }],
+    ["lost a line", { eventLoss: true }],
+    ["cannot be read", null],
+  ])("is left out when the log %s", (_log, gap) => {
+    const f = fixture();
+    try {
+      const read = f.log.readAll();
+      vi.spyOn(f.log, "readAll").mockImplementation(() => {
+        if (!gap) throw new Error("EIO: injected read failure");
+        return { ...read, ...gap };
+      });
+      const { finalMessages, facts } = publishTerminalOutputs(f.context, true, false);
+      expect(facts).toEqual({ final_messages: finalMessages });
+    } finally {
+      f.log.dispose();
+    }
+  });
+});
+
 it("publishes the accepted Cursor attempt's earlier text when both attempts are eligible (#756)", () => {
   const { context, log } = fixture();
   const { store, paths, runId, taskId, mode } = context;

@@ -105,7 +105,8 @@ export class CodexAsyncQuestions {
     const turnId = typeof nativeTurn === "string" ? nativeTurn : this.run.turnId();
     if (!turnId || turnId !== this.run.turnId()) return this.unanswered(itemId, "no_active_turn");
     if (!this.channel) return this.unanswered(itemId, "no_answer_channel");
-    this.ask(asked.request, turnId);
+    const clarification = { session_id: this.run.spec.session_id, tool_use_id: itemId };
+    this.ask({ ...asked.request, clarification }, turnId);
   }
 
   events(notification: JsonObject): HarnessEvent[] | null {

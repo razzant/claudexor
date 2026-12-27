@@ -14,6 +14,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
+import { ArtifactStore } from "@claudexor/artifact-store";
 import { InteractionChannelError, type ChildStdin, type InteractionChannel } from "@claudexor/core";
 import {
   EngineStore,
@@ -22,9 +23,14 @@ import {
   setGlobalGenerationInTx,
 } from "@claudexor/daemon";
 import type { HarnessEvent } from "@claudexor/schema";
+import { orderedAppender } from "@claudexor/util";
 import { handleControlRequestFrame } from "../../harness-claude/src/interactive.js";
 import { DECLINED, CHANNEL_FAILURE } from "./test-support/claude-question-replies.js";
+import { threadContinuityRequest } from "../../orchestrator/src/continuity-facts.js";
+import { buildContinuation } from "../../orchestrator/src/continuity.js";
 import { interactionChannelFor } from "../../orchestrator/src/interaction.js";
+import { createRunEventLog } from "../../orchestrator/src/runEventLog.js";
+import { formatRunEventLine } from "./live.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
 const closers: Array<() => void | Promise<void>> = [];
@@ -52,6 +58,7 @@ async function sqlRegistry() {
   const graph = createSqlDaemonServices(store, { purgeFiles: async () => [root] });
   closers.push(() => graph.close());
   return {
+    root,
     registry: graph.interactions,
     /** Each of the run's questions as its store holds it: `pending`, or the
      * terminal its recorded resolution names. */
@@ -188,6 +195,79 @@ const ANSWER = {
   answers: [{ question_id: "q1", selected_labels: ["Shared"], free_text: null }],
 };
 
+it("discloses a journal failure after delivered, including on the next thread turn", async () => {
+  const { root, registry, terminals } = await sqlRegistry();
+  const runId = "run-reply-failure";
+  const store = new ArtifactStore(root, { claudexorDir: root });
+  const { eventsPath } = store.createRun(runId);
+  let receipt: unknown;
+  const log = createRunEventLog(eventsPath, runId, "task", {
+    onEvent: (event) => {
+      if (event.type === "interaction.requested") receipt = registry.answer(runId, "ask-1", ANSWER);
+    },
+    onEventPersist: (event) => {
+      if (event.type === "interaction.answered") throw new Error("injected sink failure");
+    },
+  });
+  try {
+    log.emit("harness.event", {
+      type: "started",
+      attempt_id: "a01",
+      session_id: "session-1",
+      harness_id: "claude",
+      payload: { native_session_id: "native-1" },
+    });
+    const channel = interactionChannelFor(
+      { interactionTimeoutMs: null, onInteraction: (ctx) => registry.register(ctx, {}) },
+      log,
+      runId,
+      "task",
+      "a01",
+      "claude",
+      true,
+    )!;
+    const asked = await askThroughClaude(channel);
+    expect(receipt).toEqual({ status: "delivered" });
+    expect(terminals(runId)).toEqual(["answered"]);
+    expectChannelFailureRecorded(
+      asked,
+      "The answer was accepted but its journal write failed before delivery.",
+    );
+    await orderedAppender.settledUnder(root);
+    const receipts = log.readAll().events.filter((event) => event.type.startsWith("interaction."));
+    expect(receipts.slice(1).map((event) => formatRunEventLine(event))).toEqual([
+      "[a01/claude] answer accepted by Claudexor (interaction ask-1)",
+      "[a01/claude] WARNING: answer discarded (journal_failed, interaction ask-1)",
+    ]);
+    const lane = { harness: "claude", profileId: null };
+    const context = {
+      priorTurns: [{ id: "t1", prompt: "Check the fixture", runId }],
+      laneCheckpoints: [{ ...lane, turnId: "t1" }],
+    };
+    for (const session of ["native-1", null]) {
+      const next = await threadContinuityRequest(
+        context,
+        lane,
+        !!session,
+        store,
+        root,
+        false,
+        null,
+        session,
+      );
+      const { disclosure, packetMarkdown: packet } = buildContinuation(next);
+      if (session) expect(disclosure).toMatchObject({ kind: "native_resume", packetTurns: 0 });
+      expect(packet).toContain("Which fixture should the test use? → Shared");
+      expect(packet).toContain("journal write failed");
+      expect(packet).not.toContain("no answer recorded");
+      expect(packet!.split("Which fixture should the test use?")).toHaveLength(2);
+    }
+  } finally {
+    log.dispose();
+    await orderedAppender.settledUnder(root);
+  }
+}, 30_000);
+
 it("rejects the Claude adapter's request with the registry's cause instead of a decline-shaped null", async () => {
   const { registry } = await sqlRegistry();
   const runId = "run-surface-failure";
@@ -250,7 +330,7 @@ it("rejects the Claude adapter's request with the registry's cause instead of a 
 }, 30_000);
 
 it("withdraws a registered question whose announcement the journal refused, so no answer is ever delivered to it", async () => {
-  const { registry, terminals } = await sqlRegistry();
+  const { root, registry, terminals } = await sqlRegistry();
   const runId = "run-announce-failure";
   const appendFailure = new Error("journal append failed: no space left on device");
   const appended: string[] = [];
@@ -261,6 +341,7 @@ it("withdraws a registered question whose announcement the journal refused, so n
       onInteraction: (ctx) => registry.register(ctx, {}),
     },
     {
+      path: join(root, "events.jsonl"),
       // The journal refuses the announcement when its line lands.
       emitLanded: async (type: string) => {
         appended.push(type);

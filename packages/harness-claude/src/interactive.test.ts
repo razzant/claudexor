@@ -160,7 +160,7 @@ describe("claude interactive control protocol", () => {
       const { io, written } = fakeIo();
       const events: HarnessEvent[] = [];
       const requests: InteractionRequest[] = [];
-      for await (const ev of handleControlRequestFrame(NATIVE_ASK, io, "ses-1", {
+      for await (const ev of handleControlRequestFrame(ASK_WITH_TOOL_USE, io, "ses-1", {
         request: async (question) => {
           requests.push(structuredClone(question));
           return {
@@ -186,6 +186,7 @@ describe("claude interactive control protocol", () => {
             multi_select: false,
           },
         ],
+        clarification: { session_id: "ses-1", tool_use_id: "toolu-ask" },
       };
       expect(requests).toEqual([expected]);
       expect(events).toMatchObject([{ type: "interaction_requested", interaction: expected }]);
@@ -207,6 +208,39 @@ describe("claude interactive control protocol", () => {
       ]);
     },
   );
+
+  it("keeps each reply under a shared native question key, including partial replies", () => {
+    const native = {
+      questions: [
+        { question: "Which format?", header: "Import" },
+        { question: "Which format?", header: "Export" },
+        { question: "Where?" },
+      ],
+    };
+    const request = interactionRequestFromNative("req-1", native);
+    const answers = [
+      { question_id: "q2", selected_labels: [], free_text: MULTILINE_FREE_TEXT },
+      { question_id: "q3", selected_labels: ["Local"], free_text: null },
+      { question_id: "q1", selected_labels: ["CSV"], free_text: null },
+    ];
+    const updated = (rows: typeof answers) => {
+      const frame = allowResponseFrame("req-1", native, request, {
+        interaction_id: request.interaction_id,
+        answers: rows,
+      });
+      return JSON.parse(frame!).response.response.updatedInput;
+    };
+    expect(updated(answers)).toEqual({
+      questions: native.questions,
+      answers: {
+        "Which format?": `q1 [Import]: CSV\nq2 [Export]: ${MULTILINE_FREE_TEXT}`,
+        "Where?": "Local",
+      },
+    });
+    expect(updated(answers.slice(0, 1)).answers).toEqual({
+      "Which format?": `q2 [Export]: ${MULTILINE_FREE_TEXT}`,
+    });
+  });
 
   it("declines benignly when the channel resolves an unclassified null", async () => {
     const { io, written } = fakeIo();

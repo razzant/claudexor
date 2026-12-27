@@ -54,19 +54,17 @@ import type { RunContinuation } from "./continuation-custody.js";
 import {
   buildEvidenceIndex,
   readlessWorkOrder,
-  uncoveredWorkSection,
   type PredecessorEvidenceSource,
 } from "./continuation-evidence.js";
 import {
   collectEvidenceIndexInput,
   diffStatFromPatch,
   recordedFolderNote,
-  unacceptedMoveWork,
-  uncoveredWork,
 } from "./continuation-evidence-io.js";
 import { continuationNotice, packetContinuationPrompt } from "./continuity-notice.js";
 import { unconfirmedContinuationInputs } from "./continuation-input.js";
 import { InRunContinuity } from "./inrun-continuity.js";
+import { outsideSession, tellEarlierAnswers } from "./inrun-continuity-answers.js";
 import type { InRunContinuityDeps } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
 import {
@@ -218,7 +216,8 @@ function readChain(from: ContinueFromSource): PredecessorFacts[] {
  * the composed spec. `continuation.from` is consumed here, so nothing re-plans
  * the predecessor's carrier: a later fallback or D-16d checkpoint attempt
  * (`deps.later`) continues the recorded plan through the evidence index, and
- * every other attempt (synthesis, repair) gets the controller unchanged.
+ * every other attempt (synthesis, repair) gets the controller for its own prompt,
+ * which tells what the attempts before it asked the user.
  */
 export async function openContinuity(
   deps: InRunContinuityDeps,
@@ -236,7 +235,10 @@ export async function openContinuity(
     await orderedAppender.settledUnder(deps.runDir);
     return openLaterAttempt(deps, { spec, later: deps.later }, continuation.planned);
   }
-  if (!continuation || !from) return { continuity: new InRunContinuity(deps), spec };
+  if (!continuation || !from) {
+    const told = await tellEarlierAnswers(deps, spec);
+    return { continuity: new InRunContinuity(told.deps), spec: told.spec };
+  }
   continuation.from = null;
   const chain = readChain(from);
   // A head that left no source of its own defers to its nearest ancestor that did.
@@ -444,21 +446,12 @@ export async function openContinuity(
     const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
     const folderNote = recordedFolderNote(deps.cwd, evidenceSources, previousFolder, native);
     // Work of the predecessor's other attempts that the resumed session never
-    // received arrives as labelled evidence; a packet already carries them all.
-    const outside = native
-      ? [
-          unacceptedMoveWork(pred.runDir, new Set(pred.attempts)),
-          uncoveredWorkSection(
-            uncoveredWork(
-              pred.runDir,
-              pred.uncovered,
-              pred.attempts.filter((id) => !pred.uncovered.includes(id)),
-            ),
-          ),
-        ]
-          .filter(Boolean)
-          .join("\n\n")
-      : "";
+    // received, and answers it may lack, arrive as labelled evidence; a packet
+    // already carries them all.
+    const outside =
+      "resumeRef" in prepared && native
+        ? await outsideSession(chain, owner, prepared.resumeRef.nativeSessionId, deps.adapter.id)
+        : "";
     const withNote = (text: string) =>
       [expiredNote, folderNote, outside, text.trim()].filter(Boolean).join("\n\n");
     let composed: HarnessRunSpec;
@@ -567,6 +560,7 @@ export async function openContinuity(
           holderRoute: holder.route,
           evidenceSources,
           previousFolder,
+          outside,
         },
       }),
       spec: composed,

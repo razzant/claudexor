@@ -10,6 +10,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HarnessAdapter, HarnessContinuityCapability } from "@claudexor/core";
+import type { ReviewerSpec } from "@claudexor/review";
 import {
   ConformanceReport,
   HarnessManifest,
@@ -42,9 +43,14 @@ export interface ChainSpawn {
 }
 
 export type Emit = (ev: Partial<HarnessEvent>) => HarnessEvent;
-export type ChainScript = (
-  ctx: ChainSpawn & { spec: HarnessRunSpec; emit: Emit; seed: (sid: string) => void },
-) => Generator<HarnessEvent>;
+export type ChainContext = ChainSpawn & {
+  spec: HarnessRunSpec;
+  emit: Emit;
+  seed: (sid: string) => void;
+};
+export type ChainScript = (ctx: ChainContext) => Generator<HarnessEvent>;
+/** A script that waits, such as for an answer from the user. */
+export type WaitingChainScript = (ctx: ChainContext) => AsyncGenerator<HarnessEvent>;
 
 export interface ChainFixture {
   root: string;
@@ -53,6 +59,7 @@ export interface ChainFixture {
   adapter: HarnessAdapter;
   /** More harnesses on the same script, each on its own CLI login. */
   others: HarnessAdapter[];
+  reviewers: ReviewerSpec[];
   label: { current: string };
 }
 
@@ -86,8 +93,12 @@ export function chainFixture(
     maxRetries?: number;
     fallbackModel?: string;
     continuity?: HarnessContinuityCapability;
+    /** The harness can ask the user (default: no). */
+    interactive?: boolean;
+    /** Harnesses on the same script that review what the candidates did (default: none). */
+    reviewers?: string[];
   },
-  script: ChainScript,
+  script: ChainScript | WaitingChainScript,
 ): ChainFixture {
   const root = mkdtempSync(join(tmpdir(), "cx-chain-"));
   roots.push(root);
@@ -141,8 +152,11 @@ export function chainFixture(
           read_files: true,
           effort_levels: ["high"],
           repair: true,
+          plan: true,
           explain: true,
           audit: true,
+          interactive: opts.interactive ?? false,
+          review: opts.reviewers?.includes(id) ?? false,
           known_models: ["m1", "m2"],
         },
         auth_modes: ["local_session"],
@@ -153,7 +167,9 @@ export function chainFixture(
       return ConformanceReport.parse({
         harness_id: id,
         status: "ok",
-        enabled_intents: ["implement", "repair", "explain", "audit"],
+        enabled_intents: opts.reviewers?.includes(id)
+          ? ["review"]
+          : ["implement", "repair", "explain", "audit", "plan"],
         auth_sources: [
           { source: "native_session", availability: "available", verification: "passed" },
         ],
@@ -201,7 +217,12 @@ export function chainFixture(
     },
   });
   const others = (opts.others ?? []).map(harness);
-  return { root, stores, spawns, adapter: harness("fake"), others, label };
+  const reviewers = (opts.reviewers ?? []).map((id): ReviewerSpec => ({
+    adapter: harness(id),
+    providerFamily: "local",
+    requestedModel: "m1",
+  }));
+  return { root, stores, spawns, adapter: harness("fake"), others, reviewers, label };
 }
 
 export interface ChainRun {
@@ -220,7 +241,7 @@ export async function runLabelled(
   const events: RunEvent[] = [];
   const result = await new Orchestrator({
     registry: new Map([f.adapter, ...f.others].map((adapter) => [adapter.id, adapter] as const)),
-    reviewers: [],
+    reviewers: f.reviewers,
   }).run({
     repoRoot: f.root,
     mode: "agent",

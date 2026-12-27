@@ -146,8 +146,8 @@ export function interactionRequestFromNative(requestId: string, input: Json): In
  * cannot accept (`interactionAnswerSetViolation`) is never sent as an allow.
  * Per the documented contract, `answers` maps the QUESTION TEXT to the
  * selected label, multi-select labels joined with ", ", free text passed
- * through verbatim. The key is the native question text, so a long question
- * still matches its answer.
+ * through verbatim. Repeated question text has only one native slot. Identify
+ * each reply in that string, even when only one of the questions was answered.
  */
 export function allowResponseFrame(
   requestId: string,
@@ -157,17 +157,28 @@ export function allowResponseFrame(
 ): string | null {
   if (answers.answers.length === 0 || interactionAnswerSetViolation(request, answers)) return null;
   const byId = new Map(answers.answers.map((a) => [a.question_id, a]));
-  const answerMap: Record<string, string> = {};
+  const answerMap: Record<string, string> = Object.create(null);
   const nativeQuestions: Json[] = Array.isArray(nativeInput?.questions)
     ? nativeInput.questions
     : [];
+  const byText = new Map<string, InteractionQuestion[]>();
   for (const [index, q] of request.questions.entries()) {
-    const a = byId.get(q.id);
-    const content = a ? interactionAnswerContent(a) : null;
-    if (!content) continue;
     const native = nativeQuestions[index]?.question;
-    answerMap[typeof native === "string" ? native : q.question] =
-      content.freeText ?? content.labels.join(", ");
+    const key = typeof native === "string" ? native : q.question;
+    const group = byText.get(key);
+    if (group) group.push(q);
+    else byText.set(key, [q]);
+  }
+  for (const [key, group] of byText) {
+    const replies: string[] = [];
+    for (const { id, header } of group) {
+      const row = byId.get(id);
+      const content = row ? interactionAnswerContent(row) : null;
+      if (!content) continue;
+      const value = content.freeText ?? content.labels.join(", ");
+      replies.push(group.length === 1 ? value : `${id}${header ? ` [${header}]` : ""}: ${value}`);
+    }
+    if (replies.length) answerMap[key] = replies.join("\n");
   }
   return (
     JSON.stringify({
@@ -294,7 +305,10 @@ export async function* handleControlRequestFrame(
     return;
   }
 
-  const interaction = interactionRequestFromNative(requestId, request?.input ?? {});
+  const interaction: InteractionRequest = {
+    ...interactionRequestFromNative(requestId, request?.input ?? {}),
+    clarification: { session_id: sessionId, tool_use_id: ids.toolUseId },
+  };
   yield {
     type: "interaction_requested",
     session_id: sessionId,

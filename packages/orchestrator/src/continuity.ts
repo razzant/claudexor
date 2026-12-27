@@ -8,23 +8,20 @@
  * older ones collapsed to one-line entries when the budget is exceeded, plus
  * the active plan pointer and a workspace anchor.
  *
- * When the budget forces a collapse, a cached LLM summary (V9c) can REPLACE the
- * collapsed one-liners with real prose: the caller runs `planContinuation` to
- * learn which older turns would collapse, resolves a summary of exactly those
- * turns (cache hit or a bounded inline summarization pass) and passes it back as
- * `cachedSummary`. A collapsed turn without a final answer keeps its one-liner
- * beside the summary, whatever the prose says (#405). The mechanical one-liner
- * collapse is ALWAYS the fallback, so a missing/failed summary never loses
- * information. Either way `summarized` stays true (the verbatim prefix was
- * condensed); the packet text itself discloses which form was used.
+ * A cached LLM summary (V9c) can replace the prefix that collapses without
+ * counting clarifications; the caller asks `planContinuation` which turns those
+ * are. It never contains the clarifications: a turn that has them, or has no
+ * final answer (#405), keeps its one-liner beside it, and so does a turn that
+ * their bytes pushed out. Either form discloses `summarized`.
  *
  * This module takes fully-resolved structured data (the daemon supplies thread
  * facts; the orchestrator reads prior outputs + git anchor) and returns the
  * disclosure + the packet body. No I/O, no clock — trivially unit-testable.
  */
-import { sha256 } from "@claudexor/util";
+import { bytePreview, sha256 } from "@claudexor/util";
 import { OTHER_FOLDER_LINE } from "./continuation-evidence.js";
 import { splitOpenQuestions } from "./planQuestions.js";
+import { exchangeLine, exchangeList, type RunExchanges } from "./run-exchanges.js";
 
 /** Per delta turn: verbatim budget (user prompt + primary output). */
 export const PER_TURN_BUDGET_BYTES = 8 * 1024;
@@ -60,6 +57,8 @@ export interface ContinuityTurn {
   incomplete?: true;
   /** The run's own copy of the plan this turn was sent to implement. */
   implementedPlan?: string;
+  /** What the assistant asked the user during the turn and this lane may not know. */
+  exchanges?: RunExchanges;
   /** The file `outputText` is read exactly from, or rendered from (its run's
    * event log). Where the packet cuts the output, it names this file. For a turn
    * without a final answer or any text: its event log, where its commands are. */
@@ -125,20 +124,23 @@ export interface ContinuityRequest {
   otherFolder?: boolean;
   /**
    * A resolved LLM summary of the collapsed older prefix (V9c). Applied ONLY
-   * when it was made from exactly the turns this packet collapses; otherwise, or
+   * when it was made from exactly the plan's `summaryPrefix`; otherwise, or
    * when absent, the mechanical one-liner collapse renders.
    */
   cachedSummary?: ResolvedSummary | null;
   /** Uncertain input from a reversed try, even if the original turn has a checkpoint. */
   correctionEvidence?: { source: string; text: string }[];
+  /** Answers the user gave in the checkpoint's own turn, older than every told one, that its
+   * session may lack; `source` is that run's event log. */
+  unheardAnswers?: { source: string; text: string };
 }
 
 /** A summary of the collapsed older prefix. */
 export interface ResolvedSummary {
   /** `summaryKey` of the turns the summary was made from. */
   key: string;
-  /** The summary prose to render in place of the collapsed one-liners (an
-   * unfinished turn's line stays beside it). */
+  /** The summary prose to render in place of the collapsed one-liners (see
+   * `besideSummary` for those that stay). */
   text: string;
 }
 
@@ -167,6 +169,9 @@ export interface ContinuityPlan {
   delta: ContinuityTurn[];
   /** The oldest delta turns that collapse under the budget (empty = none). */
   collapsedPrefix: ContinuityTurn[];
+  /** Those of them that collapse even without anyone's `exchanges`: the turns a summary is made
+   * from and saved by. A clarification changes neither, so it never costs a model call. */
+  summaryPrefix: ContinuityTurn[];
 }
 
 export interface ContinuityDisclosureResult {
@@ -184,9 +189,9 @@ export interface ContinuityResult {
   packetMarkdown: string | null;
   /** The packet as a prompt carries it inline, null exactly when `packetMarkdown`
    * is. However long the thread, its summary prose stays within
-   * SUMMARY_BUDGET_BYTES and the lines of summarized turns without a final answer
-   * within COLLAPSED_BUDGET_BYTES, the older ones counted as omitted; THREAD.md
-   * keeps them all. Without a summary it is the THREAD.md body. */
+   * SUMMARY_BUDGET_BYTES and the one-line entries beside it within
+   * COLLAPSED_BUDGET_BYTES. The same limit applies to the mechanical
+   * prefix. Older lines are counted as omitted. THREAD.md keeps them all. */
   inlineMarkdown: string | null;
 }
 
@@ -196,20 +201,7 @@ function bytes(text: string): number {
 
 /** Truncate to at most `maxBytes` UTF-8 bytes on a safe char boundary; a cut ends with `mark`. */
 function boundBytes(text: string, maxBytes: number, mark = "\n…[truncated]"): string {
-  if (bytes(text) <= maxBytes) return text;
-  // Buffer slice can split a multi-byte scalar; back off a few bytes until valid.
-  const buf = Buffer.from(text, "utf8").subarray(0, maxBytes);
-  for (let trim = 0; trim <= 3 && trim <= buf.length; trim += 1) {
-    try {
-      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
-        trim === 0 ? buf : buf.subarray(0, buf.length - trim),
-      );
-      return `${decoded}${mark}`;
-    } catch {
-      /* prefix ended inside a scalar; back off */
-    }
-  }
-  return `${buf.toString("utf8")}${mark}`;
+  return bytePreview(text, maxBytes, mark);
 }
 
 /** The longest end of `text` within `maxBytes` UTF-8 bytes, starting on a whole character. */
@@ -313,7 +305,10 @@ function verbatimEntry(turn: ContinuityTurn, index: number): string {
   const plan = turn.implementedPlan
     ? `_(The turn was sent to implement the plan in ${turn.implementedPlan}.)_\n\n`
     : "";
-  return `### Turn ${index + 1}\n\n**User asked:**\n\n${prompt}\n\n${plan}${said}\n\n${output}\n`;
+  const asked = turn.exchanges
+    ? `**${turn.exchanges.unread ? "Possible clarifications" : "While working, the assistant asked the user"}:**\n\n${exchangeList(turn.exchanges).text}\n\n`
+    : "";
+  return `### Turn ${index + 1}\n\n**User asked:**\n\n${prompt}\n\n${plan}${asked}${said}\n\n${output}\n`;
 }
 
 function collapsedEntry(turn: ContinuityTurn, index: number): string {
@@ -327,7 +322,10 @@ function collapsedEntry(turn: ContinuityTurn, index: number): string {
       : answerLine(turn);
   const speaker = missing ? `assistant (${missing.note})` : "assistant";
   const plan = turn.implementedPlan ? ` (implements the plan in ${turn.implementedPlan})` : "";
-  return `- Turn ${index + 1} — user: ${prompt}${plan} · ${speaker}: ${output}`;
+  const asked = turn.exchanges
+    ? ` · ${turn.exchanges.unread ? "possible clarifications" : "assistant asked"}: ${exchangeLine(turn.exchanges)}`
+    : "";
+  return `- Turn ${index + 1} — user: ${prompt}${plan}${asked} · ${speaker}: ${output}`;
 }
 
 /** The start of an answer in one line. Open questions past it follow in a line of their own
@@ -343,9 +341,7 @@ function answerLine({ outputText, outputSource }: ContinuityTurn): string {
 /**
  * How many of the OLDEST delta turns collapse to one-liners: grow the collapsed
  * prefix from the oldest until the verbatim total fits the budget. Pure — the
- * single owner of the collapse decision (both `planContinuation` and
- * `renderPacket` read it, so the boundary the caller summarizes is exactly the
- * boundary the packet renders).
+ * single owner of the collapse decision for both planning and rendering.
  */
 function collapseCount(delta: ContinuityTurn[]): number {
   const sizes = delta.map((t, i) => bytes(verbatimEntry(t, i)));
@@ -378,104 +374,122 @@ function oldestPastBudget(lines: string[]): number {
   return lines.length - kept;
 }
 
-/** The newest one-line entries within COLLAPSED_BUDGET_BYTES, after a line naming
- * how many of the oldest turns the packet omits. */
-function boundedCollapse(lines: string[], omitted: number): string[] {
-  if (omitted === 0) return lines;
-  return [
-    `- Turns 1–${omitted}: omitted from this packet to keep it within its size bound.`,
-    ...lines.slice(omitted),
-  ];
+/** The end of the line that stands for `gone`, the turns whose entries a packet omits. When their
+ * exchanges go too, it names the log with the newest of those. */
+function omission(gone: ContinuityTurn[]): string {
+  const log = gone.findLast((turn) => turn.exchanges)?.exchanges?.log;
+  const asked = log ? ` Their newest questions to the user are in the event log ${log}` : "";
+  return `omitted from this packet to keep it within its size bound.${asked}`;
 }
 
-/** The lines of summarized turns without a final answer (`indexes` into `delta`).
- * Inline, the newest within COLLAPSED_BUDGET_BYTES follow a line that counts the
- * omitted older ones, still as turns without a final answer (#405). */
-function unfinishedLines(delta: ContinuityTurn[], indexes: number[], inline: boolean): string[] {
-  const lines = indexes.map((i) => collapsedEntry(delta[i], i));
-  const omitted = inline ? oldestPastBudget(lines) : 0;
-  if (omitted === 0) return lines;
-  const [first, last] = [indexes[0] + 1, indexes[omitted - 1] + 1];
-  const which =
-    omitted === 1
-      ? `1 older turn without a final answer (Turn ${first})`
-      : `${omitted} older turns without a final answer (between Turn ${first} and Turn ${last})`;
+/** The newest one-line `lines` within COLLAPSED_BUDGET_BYTES, after a line naming the oldest turns
+ * the packet omits, if any: `gone`, numbered from `first`. */
+function boundedCollapse(lines: string[], gone: ContinuityTurn[], first = 1): string[] {
+  if (gone.length === 0) return lines;
   return [
-    `- ${which}: omitted from this packet to keep it within its size bound.`,
-    ...lines.slice(omitted),
+    `- Turns ${first}–${first + gone.length - 1}: ${omission(gone)}`,
+    ...lines.slice(gone.length),
   ];
 }
 
 /**
- * Assemble the packet body from delta turns, collapsing the OLDEST turns while
- * the verbatim total exceeds the budget. A supplied `summary` of exactly those
- * collapsed turns REPLACES their one-liners with real prose, except the lines
- * of turns without a final answer: generated or cached prose may omit their
- * output and never names its file, so their lines follow the summary (#405).
+ * The one-line entries beside a summary of the first `covered` turns, in turn order. A covered turn
+ * keeps its own when it asked the user something, which the prose was made without, or has no final
+ * answer: the prose may omit its output and never names its file (#405). The turns after them, up
+ * to `collapsed`, made way for exchanges and have nothing else. Inline, the newest within
+ * COLLAPSED_BUDGET_BYTES follow a line that counts the older ones; `omitted` counts only turns
+ * that the prose does not cover either.
+ */
+function besideSummary(
+  delta: ContinuityTurn[],
+  covered: number,
+  collapsed: number,
+  inline: boolean,
+): { parts: string[]; omitted: number } {
+  const beside = delta
+    .slice(0, collapsed)
+    .map((turn, i) => ({ turn, n: i + 1, line: collapsedEntry(turn, i) }))
+    .filter(({ turn, n }) => n > covered || turn.exchanges || turn.noFinalAnswer);
+  const cut = inline ? oldestPastBudget(beside.map(({ line }) => line)) : 0;
+  const kept = beside.filter(({ n }) => n <= covered);
+  const gone = kept.slice(0, cut);
+  const omitted = cut - gone.length;
+  const parts: string[] = [];
+  if (kept.length > 0) {
+    const asked = kept.some(({ turn }) => turn.exchanges);
+    parts.push(
+      asked
+        ? "The summary was made without the questions to the user below. A reply is as old as its numbered turn: the summary or a later turn may have changed it. Output of a turn without a final answer is not a completion verdict:"
+        : "Recorded output of the summarized turns that have no final answer (not a completion verdict):",
+      "",
+    );
+    if (gone.length > 0) {
+      const which = `${asked ? "with questions to the user or " : ""}without a final answer`;
+      const [first, last] = [gone[0].n, gone[gone.length - 1].n];
+      const what =
+        gone.length === 1
+          ? `1 older turn ${which} (Turn ${first})`
+          : `${gone.length} older turns ${which} (between Turn ${first} and Turn ${last})`;
+      parts.push(`- ${what}: ${omission(gone.map(({ turn }) => turn))}`);
+    }
+    parts.push(...kept.slice(gone.length).map(({ line }) => line), "");
+  }
+  if (collapsed > covered) {
+    const lines = beside.slice(kept.length).map(({ line }) => line);
+    parts.push(
+      "One-line entries of the turns after the summarized ones:",
+      "",
+      ...boundedCollapse(lines, delta.slice(covered, covered + omitted), covered + 1),
+      "",
+    );
+  }
+  return { parts, omitted };
+}
+
+/**
+ * Assemble the packet body: what the checkpoint's turn left `unheard`, then the delta turns,
+ * collapsing the OLDEST while the verbatim total exceeds the budget. A `summary` of the plan's
+ * `summaryPrefix` REPLACES their one-liners with real prose (`besideSummary` keeps some).
  * Otherwise the mechanical one-liner collapse renders (always works). `inline`
  * renders the copy a prompt carries (`ContinuityResult.inlineMarkdown`).
  */
 function renderPacket(
-  delta: ContinuityTurn[],
-  collapsedCount: number,
-  activePlan: ContinuityPlanPointer | null,
-  anchor: ContinuityAnchor | null,
-  otherFolder: boolean,
+  { activePlan, anchor, otherFolder }: ContinuityRequest,
+  { delta, collapsedPrefix, summaryPrefix }: ContinuityPlan,
   summary: ResolvedSummary | null,
+  unheard: string,
   inline: boolean,
 ): { markdown: string; omitted: number } {
-  const summarized = collapsedCount > 0;
+  const collapsedCount = collapsedPrefix.length;
   let omitted = 0;
-  // A summary made from any other turns (the boundary moved, or this lane is told
-  // more or less of the thread) falls back to one-liners.
-  const usableSummary =
-    summarized && summary?.key === summaryKey(delta.slice(0, collapsedCount)) ? summary : null;
+  const intro = `# Thread continuation packet\n\nYou are continuing an existing Claudexor conversation. Your own session may lack the earlier turns below, or hold only a part of them — read them before answering the new prompt.${otherFolder ? `\n\n${OTHER_FOLDER_LINE}` : ""}`;
 
-  const parts: string[] = [
-    "# Thread continuation packet",
-    "",
-    "You are continuing an existing Claudexor conversation. Your own session may lack the earlier turns below, or hold only a part of them — read them before answering the new prompt.",
-    "",
-    ...(otherFolder ? [OTHER_FOLDER_LINE, ""] : []),
-  ];
-  if (summarized) {
+  const parts: string[] = [];
+  if (collapsedCount > 0) {
     parts.push(
-      usableSummary
+      summary
         ? "> The oldest turns are condensed into the cached conversation summary below; the most recent turns are verbatim."
         : "> The older turns are condensed to one-line entries below (a cached conversation summary was unavailable for this turn). The most recent turns are verbatim.",
       "",
     );
   }
-  if (usableSummary) {
-    const text = usableSummary.text.trim();
+  if (summary) {
+    const text = summary.text.trim();
     // A cached file is read as found, so its inline copy is cut where the summariser cuts.
     const prose = inline ? boundBytes(text, SUMMARY_BUDGET_BYTES) : text;
-    parts.push("## Earlier conversation (summary)", "", prose, "");
-    const unfinished: number[] = [];
-    for (let i = 0; i < collapsedCount; i += 1) if (delta[i].noFinalAnswer) unfinished.push(i);
-    if (unfinished.length > 0) {
-      parts.push(
-        "Recorded output of the summarized turns that have no final answer (not a completion verdict):",
-        "",
-        unfinishedLines(delta, unfinished, inline).join("\n"),
-        "",
-      );
-    }
+    const beside = besideSummary(delta, summaryPrefix.length, collapsedCount, inline);
+    omitted = beside.omitted;
+    parts.push("## Earlier conversation (summary)", "", prose, "", ...beside.parts);
     parts.push("## Recent turns", "");
-    for (let i = collapsedCount; i < delta.length; i += 1) {
-      parts.push(verbatimEntry(delta[i], i));
-    }
   } else {
     parts.push("## Earlier turns", "");
     if (collapsedCount > 0) {
-      const lines = delta.slice(0, collapsedCount).map(collapsedEntry);
+      const lines = collapsedPrefix.map(collapsedEntry);
       omitted = inline ? oldestPastBudget(lines) : 0;
-      parts.push(boundedCollapse(lines, omitted).join("\n"), "");
-    }
-    for (let i = collapsedCount; i < delta.length; i += 1) {
-      parts.push(verbatimEntry(delta[i], i));
+      parts.push(...boundedCollapse(lines, delta.slice(0, omitted)), "");
     }
   }
+  for (let i = collapsedCount; i < delta.length; i += 1) parts.push(verbatimEntry(delta[i], i));
 
   if (activePlan) {
     parts.push(
@@ -497,31 +511,36 @@ function renderPacket(
       "",
     );
   }
-  return {
-    markdown:
-      parts
-        .join("\n")
-        .replace(/\n{3,}/g, "\n\n")
-        .trimEnd() + "\n",
-    omitted,
-  };
+  const body = parts
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimEnd();
+  return { markdown: `${intro}${unheard}\n\n${body}\n`, omitted };
 }
 
-/**
- * Compute the mechanical collapse plan for a lane WITHOUT rendering: the caller
- * looks up / generates a summary for the collapsed prefix, then feeds it back
- * via `req.cachedSummary` to `buildContinuation`.
- * Pure; matches `buildContinuation`'s own collapse math exactly.
- */
+/** Size the packet with all exchanges included, and the turns to summarize without them. */
 export function planContinuation(req: ContinuityRequest): ContinuityPlan {
-  if (req.priorTurns.length === 0) return { kind: "fresh", delta: [], collapsedPrefix: [] };
   const delta = deltaTurns(req);
-  if (delta.length === 0) return { kind: "native_resume", delta: [], collapsedPrefix: [] };
-  return { kind: "packet", delta, collapsedPrefix: delta.slice(0, collapseCount(delta)) };
+  const kind = !req.priorTurns.length ? "fresh" : delta.length ? "packet" : "native_resume";
+  const collapsedPrefix = delta.slice(0, collapseCount(delta));
+  // Exchanges only add bytes: without them the same turns collapse, or fewer of the newest.
+  const summaryPrefix =
+    collapsedPrefix.length && delta.some((turn) => turn.exchanges)
+      ? delta.slice(0, collapseCount(delta.map((turn) => ({ ...turn, exchanges: undefined }))))
+      : collapsedPrefix;
+  return { kind, delta, collapsedPrefix, summaryPrefix };
 }
 
 /** Compute the continuity disclosure + packet body for a resolved lane. */
 export function buildContinuation(req: ContinuityRequest, includeInline = true): ContinuityResult {
+  const plan = planContinuation(req);
+  const { delta, collapsedPrefix, summaryPrefix } = plan;
+  const older = delta.length
+    ? ", before Turn 1 below. The turns below are newer and may have changed these replies"
+    : "";
+  const unheard = req.unheardAnswers
+    ? `\n\n## Answers possibly missing from the retained history\n\n${req.unheardAnswers.text}\n\n[From the last turn that history is known to hold${older}. Source: ${req.unheardAnswers.source}]`
+    : "";
   const corrections = (inline: boolean) => {
     const items = req.correctionEvidence ?? [];
     if (!items.length) return "";
@@ -535,8 +554,7 @@ export function buildContinuation(req: ContinuityRequest, includeInline = true):
       ? req.priorHeadLane
       : null;
 
-  // Nothing before this turn → the thread's first move on any lane.
-  if (req.priorTurns.length === 0) {
+  if (plan.kind === "fresh") {
     return {
       disclosure: { kind: "fresh", packetTurns: 0, summarized: false, laneSwitchedFrom: null },
       packetMarkdown: null,
@@ -544,9 +562,10 @@ export function buildContinuation(req: ContinuityRequest, includeInline = true):
     };
   }
 
-  const delta = deltaTurns(req);
-  if (delta.length === 0) {
+  if (plan.kind === "native_resume") {
     // The lane's own native session already holds everything up to the head.
+    const note = (inline: boolean) =>
+      `${unheard}${corrections(inline) || (unheard && "\n")}`.trimStart() || null;
     return {
       disclosure: {
         kind: "native_resume",
@@ -554,28 +573,22 @@ export function buildContinuation(req: ContinuityRequest, includeInline = true):
         summarized: false,
         laneSwitchedFrom: null,
       },
-      packetMarkdown: corrections(false).trimStart() || null,
-      inlineMarkdown: includeInline ? corrections(true).trimStart() || null : null,
+      packetMarkdown: note(false),
+      inlineMarkdown: includeInline ? note(true) : null,
     };
   }
 
-  const collapsedCount = collapseCount(delta);
-  const render = (inline: boolean) =>
-    renderPacket(
-      delta,
-      collapsedCount,
-      req.activePlan,
-      req.anchor,
-      req.otherFolder ?? false,
-      req.cachedSummary ?? null,
-      inline,
-    );
+  const summary =
+    summaryPrefix.length && req.cachedSummary?.key === summaryKey(summaryPrefix)
+      ? req.cachedSummary
+      : null;
+  const render = (inline: boolean) => renderPacket(req, plan, summary, unheard, inline);
   const inline = includeInline ? render(true) : null;
   return {
     disclosure: {
       kind: "packet",
       packetTurns: delta.length - (inline?.omitted ?? 0),
-      summarized: collapsedCount > 0,
+      summarized: collapsedPrefix.length > 0,
       laneSwitchedFrom,
     },
     packetMarkdown: render(false).markdown + corrections(false),

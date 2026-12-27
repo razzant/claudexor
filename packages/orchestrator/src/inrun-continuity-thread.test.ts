@@ -690,7 +690,8 @@ describe("a new session after a first prompt that named only the missed turns", 
       },
     );
     type Deps = Parameters<typeof rebriefedPrompt>[0];
-    return { events, framing, deps: { ...services, framing, attemptDir: root } as unknown as Deps };
+    const deps = { ...services, framing, runDir: root, attemptDir: root, attemptId: "a01" };
+    return { events, framing, deps: deps as unknown as Deps };
   }
   const brief = { originalPrompt: "FIRST", notice: "NOTICE", evidenceMarkdown: "WORK" };
   const whole =

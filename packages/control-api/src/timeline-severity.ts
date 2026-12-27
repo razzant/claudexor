@@ -10,6 +10,7 @@ const WARNING_EVENT_TYPES = new Set([
   "route.profile.rotation_exhausted",
   "delegation.belt.degraded",
   "policy.web.upgraded",
+  "interaction.answer_discarded",
   "run.blocked",
   // The outcome stands; kept work or a stale tree needs the operator's attention.
   "workspace.settlement_failed",

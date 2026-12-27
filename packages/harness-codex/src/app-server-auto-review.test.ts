@@ -173,6 +173,7 @@ describe("native automatic review handback", () => {
     expect(question).toMatch(/later native reviews in this thread may consider the note/);
     expect(options.map((option) => option.label)).toEqual(["Authorize one retry", "Decline"]);
     expect(options[0]!.description).toMatch(/not bound to these arguments or to one call/);
+    expect(t.asks[0]!).not.toHaveProperty("clarification");
     const pending = t.review.takeRetries();
     t.answer(["Authorize one retry"]);
     expect(await pending).toMatchObject([

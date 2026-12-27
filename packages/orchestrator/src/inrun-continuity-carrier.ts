@@ -39,11 +39,11 @@ import {
   diffStatFromPatch,
   recordedFolderNote,
   steeringFromRunLog,
-  unacceptedMoveWork,
   workOrderFile,
 } from "./continuation-evidence-io.js";
 import { completeInputPath, type UncertainInput } from "./continuation-input.js";
 import { continuationNotice } from "./continuity-notice.js";
+import { outsideCarrier, replayed } from "./inrun-continuity-answers.js";
 import { rebriefedPrompt, type ToldThread } from "./inrun-continuity-thread.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
@@ -346,29 +346,29 @@ export async function composeContinuedTry(
           deps.attemptId,
         );
       return {
-        verdict: { kind: "continue", spec: base, delayMs },
+        verdict: { kind: "continue", spec: await replayed(deps, base), delayMs },
         continued: null,
         capsule: null,
       };
     }
-    // Until a process of this run has started here, the one continued is still the
-    // seeded predecessor, wherever that one worked.
-    const previousFolder =
-      deps.seed?.previousFolder && !startedHere(deps.runDir) ? deps.seed.previousFolder : undefined;
+    // Until a process of this run has started here, the one continued is still the seeded
+    // predecessor, wherever that one worked and whatever its session does not hold.
+    const { previousFolder, outside } = deps.seed ?? {};
+    const seeded = (previousFolder || outside) && !startedHere(deps.runDir);
+    const resumed = prepared.carrier === "packet" ? null : prepared.resumeRef.nativeSessionId;
     const folderNote = recordedFolderNote(
       deps.cwd,
       deps.seed?.evidenceSources,
-      previousFolder,
-      prepared.carrier !== "packet",
+      seeded ? previousFolder : undefined,
+      resumed !== null,
     );
-    const unaccepted =
-      deps.adapter.id === "claude" ? unacceptedMoveWork(deps.runDir, carriedRunAttempts(deps)) : "";
+    const unheld = await outsideCarrier(deps, carriedRunAttempts(deps), resumed);
     const notice = continuationNotice({
       cause,
       completed,
       otherFolder: folderNote !== "",
       uncertainInput: ctx.uncertainInput,
-      callerText: [folderNote, unaccepted].filter(Boolean).join("\n\n"),
+      callerText: [folderNote, seeded && resumed && outside, unheld].filter(Boolean).join("\n\n"),
     });
     // A null hint must not re-resolve to another default on any continued try:
     // native and packet carriers pin the attested model, but only an id the route itself

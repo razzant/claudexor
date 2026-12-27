@@ -130,8 +130,8 @@ extension AppModel {
         return box
     }
 
-    /// Restore the snapshot's workspace preparation receipts while the stream
-    /// catches up. Replayed receipts share the live block id and appear once.
+    /// Restore the snapshot's preparation and interaction receipts while the
+    /// stream catches up. Replayed receipts share the live block id and appear once.
     /// A timeline row without the original payload adds nothing.
     /// A remote run folds into its own location-keyed reducer, never the local maps.
     func foldTimelineNotices(_ runId: String, _ timeline: [TimelineEvent], at location: ExecutionLocationID = .local) {
@@ -141,11 +141,13 @@ extension AppModel {
             return (TranscriptNotice.preparedId(attemptId: attempt),
                     TranscriptNotice(title: row.title, text: detail, warning: row.severity == "warning"))
         }
-        guard !notices.isEmpty else { return }
+        let replies = timeline.compactMap { Self.interactionNotice(type: $0.type, title: $0.title, detail: $0.detail) }
+        guard !notices.isEmpty || !replies.isEmpty else { return }
         let key = RunDetailLoadKey(locationID: location, runId: runId)
         var transcript = location != .local ? remoteTranscripts[key] ?? TranscriptReducer()
             : liveBoxes[runId]?.transcript ?? transcripts[runId] ?? TranscriptReducer()
         for item in notices.reversed() { transcript.applyNotice(id: item.id, item.notice, atStart: true) }
+        for item in replies { transcript.applyNotice(id: item.id, item.notice) }
         if location != .local { remoteTranscripts[key] = transcript }
         else if let box = liveBoxes[runId] { box.transcript = transcript } else { transcripts[runId] = transcript }
     }

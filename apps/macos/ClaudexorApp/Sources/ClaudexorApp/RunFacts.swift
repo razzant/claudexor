@@ -278,7 +278,7 @@ enum RunFacts {
         } else if task.asyncQuestionsOnly {
             facts.append(Fact(id: "async_question", text: "Question asked · still working",
                               glyph: "questionmark.bubble", tone: .neutral,
-                              help: "The agent asked a question and keeps working. An answer is passed to it as its next message; if nobody answers, nothing is sent."))
+                              help: "The agent keeps working. Claudexor tries to send your answer as its next message while the turn is still active."))
         }
         // Best-of count — honest degradation when fewer candidates landed than
         // requested (never a silent full-race read).

@@ -15,11 +15,13 @@ export const FAKE_INTERACTIVE_FIRST_OPTIONS = ["Продолжить 🚀", "Sto
 export const FAKE_INTERACTIVE_SECOND_QUESTION_DELAY_MS = 1_500;
 
 function questionRequest(sessionId: string, step: 1 | 2): InteractionRequest {
+  const clarification = { session_id: sessionId, tool_use_id: null };
   return step === 1
     ? {
         interaction_id: `fake-q1-${sessionId}`,
         source_tool: "AskUserQuestion",
         delivery: "blocking",
+        clarification,
         questions: [
           {
             id: "q1",
@@ -40,6 +42,7 @@ function questionRequest(sessionId: string, step: 1 | 2): InteractionRequest {
         interaction_id: `fake-q2-${sessionId}`,
         source_tool: "AskUserQuestion",
         delivery: "blocking",
+        clarification,
         questions: [
           {
             id: "q2",

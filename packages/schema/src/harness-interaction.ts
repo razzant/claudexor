@@ -65,6 +65,29 @@ export const InteractionDelivery = z
 export type InteractionDelivery = z.infer<typeof InteractionDelivery>;
 
 /**
+ * The mark of an ordinary question to the user, and who asked it. Such a
+ * question and its answer are part of the conversation (INV-137): a session
+ * that goes on without them is told them. Only the adapter knows what its agent
+ * asks for, so only the adapter sets the mark, and no reader guesses it from an
+ * option's wording. A request for permission, a command or MCP
+ * approval, an MCP elicitation and an offer to retry never carry it: what the
+ * user said to one of those was meant for that one action. In a log of 6.11.0
+ * or older, which has no mark, the exact names of the two asking tools stand in.
+ */
+export const InteractionClarification = z
+  .object({
+    session_id: Id.describe("Engine session id of the harness process that asked."),
+    tool_use_id: z
+      .string()
+      .nullable()
+      .describe("Native id of the asking tool call, whose result proves the answer arrived."),
+  })
+  .describe(
+    "Marks an ordinary question to the user and names the process and tool call that asked.",
+  );
+export type InteractionClarification = z.infer<typeof InteractionClarification>;
+
+/**
  * A live request for user input raised by an interactive harness session.
  * Carried on `interaction_requested` HarnessEvents and projected into
  * `interaction.requested` RunEvents.
@@ -83,6 +106,9 @@ export const InteractionRequest = z
       .default(null)
       .describe('Native tool that raised the request (e.g. "AskUserQuestion").'),
     delivery: InteractionDelivery.default("blocking"),
+    clarification: InteractionClarification.optional().describe(
+      "Set only for an ordinary question to the user; absent for a request for permission or approval, an MCP elicitation and an offer to retry.",
+    ),
   })
   .describe("A live request for user input raised by an interactive harness session.");
 export type InteractionRequest = z.infer<typeof InteractionRequest>;
@@ -120,6 +146,13 @@ export function interactionAnswerContent(
   const freeText =
     answer.free_text !== null && answer.free_text.trim().length > 0 ? answer.free_text : null;
   return labels.length > 0 || freeText !== null ? { labels, freeText } : null;
+}
+
+/** What one answer row says, as text: its selected labels, then its free text. "" when it
+ * answers nothing. */
+export function interactionAnswerText(answer: InteractionAnswer): string {
+  const content = interactionAnswerContent(answer);
+  return [content?.labels.join(", "), content?.freeText].filter(Boolean).join("; ");
 }
 
 /**

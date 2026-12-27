@@ -52,8 +52,9 @@ export function isJournaledRunEvent(event: Pick<RunEvent, "type">): boolean {
  * prompt; the per-run `events.jsonl` keeps it too). The copy of a live-message
  * receipt (`message.*`) drops the message `text` the same way: its digest
  * fields (`text_sha256`, `text_bytes`) already ride the row, and the plaintext
- * lives only in the per-run `events.jsonl`. Every other journaled event is
- * stored exactly as emitted.
+ * lives only in the per-run `events.jsonl`. The copy of an answer to an agent's
+ * question (`interaction.answered`) drops the `answers` and keeps their number.
+ * Every other journaled event is stored exactly as emitted.
  */
 export function journaledRunEventCopy(event: RunEvent): RunEvent {
   if (
@@ -64,6 +65,10 @@ export function journaledRunEventCopy(event: RunEvent): RunEvent {
     if (typeof event.payload["text"] !== "string") return event;
     const { text: _text, ...digest } = event.payload;
     return { ...event, payload: digest };
+  }
+  if (event.type === "interaction.answered" && "answers" in event.payload) {
+    const { answers: _answers, ...counted } = event.payload;
+    return { ...event, payload: counted };
   }
   if (event.type !== "run.created") return event;
   const { prompt, ...rest } = event.payload;

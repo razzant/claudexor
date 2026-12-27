@@ -16,7 +16,7 @@
             "already_resolved",
             "rejected"
           ],
-          "description": "Delivery outcome: delivered into the live session, interaction not found, already resolved, or rejected."
+          "description": "Delivered means Claudexor accepted the answer; native delivery is reported separately. Other outcomes: not found, already resolved, rejected."
         },
         "message": {
           "type": "string",

@@ -2,6 +2,7 @@
 import { HarnessRunSpec as HarnessRunSpecSchema, type ResumableCause } from "@claudexor/schema";
 import { emitTransientRetryPlan } from "./laneStreamEvents.js";
 import { transientRetryDelayMs } from "./runSupport.js";
+import { replayed } from "./inrun-continuity-answers.js";
 import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
@@ -61,11 +62,11 @@ export function preProgressCause(facts: TryFacts): ResumableCause {
   return endingRefusal(facts.newTransients) ? "other" : "transport";
 }
 
-export function legacyTransientRetry(
+export async function legacyTransientRetry(
   deps: InRunContinuityDeps,
   facts: TryFacts,
   limit: LimitEvidenceState | null,
-): AfterTryVerdict {
+): Promise<AfterTryVerdict> {
   if (
     !facts.sawRetryable ||
     !facts.rawDeliverableEmpty ||
@@ -87,7 +88,7 @@ export function legacyTransientRetry(
     resume_session_id: facts.runSpec.resume_session_id ?? null,
     extra: { ...facts.runSpec.extra },
   });
-  return { kind: "continue", spec, delayMs };
+  return { kind: "continue", spec: await replayed(deps, spec), delayMs };
 }
 
 export function transportRetry(

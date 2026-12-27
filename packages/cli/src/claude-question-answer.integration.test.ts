@@ -27,6 +27,7 @@ import {
   observeAttemptTelemetry,
   unrecoveredToolErrors,
 } from "../../orchestrator/src/attemptTelemetry.js";
+import { readRunExchanges } from "../../orchestrator/src/continuation-evidence-io.js";
 import { interactionChannelFor } from "../../orchestrator/src/interaction.js";
 import { harnessEventPayload } from "../../orchestrator/src/runSupport.js";
 import { followRun } from "./live.js";
@@ -178,8 +179,9 @@ function textAttachment(runDir: string): Attachment {
 /** A run journal that refuses the announcement when its line lands: the
  * orchestrator's interaction channel then rejects its request after invoking
  * the answer surface. */
-function failingJournal(): Parameters<typeof interactionChannelFor>[1] {
+function failingJournal(runDir: string): Parameters<typeof interactionChannelFor>[1] {
   return {
+    path: join(runDir, "events.jsonl"),
     emitLanded: () => Promise.reject(new Error("journal append failed")),
   } as unknown as Parameters<typeof interactionChannelFor>[1];
 }
@@ -211,7 +213,7 @@ async function fixture() {
       if (scenario === "channel_fails")
         spec.extra["interactionChannel"] = interactionChannelFor(
           { onInteraction: () => new Promise(() => undefined) },
-          failingJournal(),
+          failingJournal(runDir),
           runId,
           `task-${runId}`,
           "a01",
@@ -423,6 +425,16 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     const events = f.harnessEvents.get(run.runId)!;
     expect(unavailableRecords(events)).toEqual([]);
     expect(questionRecord(events)).toBeUndefined();
+    // That result proves the answer arrived: another session is told it without a mark (INV-137).
+    expect((await readRunExchanges(run.runDir)).items).toEqual([
+      {
+        attempt: "a01",
+        asked: "Which rollout should I use?",
+        header: "Rollout",
+        options: native[0]!.options,
+        answer: freeText,
+      },
+    ]);
   }, 30_000);
 
   it("keeps an empty answer set as the caller's explicit decline: the native process gets the benign decline", async () => {
@@ -439,9 +451,9 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     expect(nativeAnswers(run.runDir).map((frame) => frame["response"]["response"])).toEqual([
       { behavior: "deny", message: DECLINED, interrupt: false },
     ]);
-    // A decline is not an answer: the run records no interaction.answered.
-    expect(interactionEvents(run.runDir).map((event) => event["type"])).toEqual([
-      "interaction.requested",
+    expect(interactionEvents(run.runDir)).toMatchObject([
+      { type: "interaction.requested" },
+      { type: "interaction.withdrawn", payload: { reason: "declined", delivery: "blocking" } },
     ]);
     // The known decline keeps its benign text and no adapter observation (#622).
     const events = f.harnessEvents.get(run.runId)!;
@@ -601,8 +613,9 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
         message: DECLINED,
         interrupt: false,
       });
-    expect(interactionEvents(run.runDir).map((event) => event["type"])).toEqual([
-      "interaction.requested",
+    expect(interactionEvents(run.runDir)).toMatchObject([
+      { type: "interaction.requested" },
+      { type: "interaction.withdrawn", payload: { reason: "run_cancelled", delivery: "blocking" } },
     ]);
   }, 30_000);
 

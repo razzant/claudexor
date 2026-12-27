@@ -542,6 +542,8 @@ extension AppModel {
                     title: pending.delivery == .async ? "The agent asked a question" : "Claudexor needs your answer",
                     body: String(summary.prefix(120)))
             }
+        } else if type == "interaction.answer_discarded" {
+            recordInteractionActivity(type: type, payload: payload, runID: runId, at: .local)
         } else if ["interaction.answered", "interaction.timeout", "interaction.withdrawn"].contains(type) {
             if let interactionId = payload["interaction_id"]?.stringValue {
                 resolveHistoryInteraction(runID: runId, interactionID: interactionId, at: .local)
@@ -549,13 +551,7 @@ extension AppModel {
             }
             t.waitingOnUser = !t.pendingInteractions.isEmpty
             taskChanged = true
-            box.appendActivity(ActivityEvent(
-                .system,
-                Self.interactionResolutionActivityTitle(
-                    type: type,
-                    reason: payload["reason"]?.stringValue,
-                    delivery: Self.interactionDelivery(from: payload)),
-                at: .now))
+            recordInteractionActivity(type: type, payload: payload, runID: runId, at: .local)
         } else if type == "route.profile.rotated" {
             // Auto-balance (INV-135): the engine hit a quota limit and switched
             // this run to another account. Surface it as a visible, non-blocking

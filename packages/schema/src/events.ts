@@ -135,14 +135,21 @@ export const RunEventType = z
      * Replaces the old static session.rebound phrase. */
     "session.continuity",
     "interaction.requested",
+    /** The user answered in time. Payload: {interaction_id, attempt_id, harness_id,
+     * answer_count, delivery}, and for an ordinary question (`clarification` on
+     * its `interaction.requested`) also `answers`: the user's own choices and
+     * words, landed before the agent gets them and told to a session that goes on
+     * without them (INV-137). The daemon's journal copy has only their number. */
     "interaction.answered",
     "interaction.timeout",
+    /** An answer the agent never got, by `reason`: run_cancelled, request_withdrawn,
+     * timed_out or journal_failed. A journal failure may follow client acceptance.
+     * The disclosure carries the answer and, if the announcement failed, the question. */
     "interaction.answer_discarded",
-    /** The asking harness withdrew one pending request itself (e.g. Codex
-     * `serverRequest/resolved`): no answer is needed, and a late one is refused.
-     * Neither an expiry nor a run cancellation; answer surfaces close the
-     * prompt they opened for it. Payload: {interaction_id, attempt_id,
-     * harness_id}. */
+    /** Close one prompt. No reason means the harness withdrew it. A clarification
+     * may carry reason declined (empty reply) or run_cancelled. A racing answer
+     * can still be reported as discarded. Payload: {interaction_id, attempt_id,
+     * harness_id, delivery, reason?}. */
     "interaction.withdrawn",
     /** Live message into a running attempt (`POST /v2/runs/:id/messages`).
      * `message.accepted` = daemon ADMISSION, journaled through a

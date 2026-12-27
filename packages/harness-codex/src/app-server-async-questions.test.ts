@@ -334,6 +334,7 @@ describe("Codex async questions in an app-server run", () => {
             multi_select: false,
           },
         ],
+        clarification: { session_id: "session-async", tool_use_id: "audience-question" },
       });
       expect(asked.signal?.aborted).toBe(false);
       // The event pump keeps running while nobody has answered.

@@ -1,19 +1,48 @@
 import ClaudexorKit
 
 extension AppModel {
-    /// An async answer is only handed to the running session; nothing here says
-    /// the model read or followed it. An async expiry sends nothing at all.
+    /// Both delivery modes acknowledge the engine's acceptance before the
+    /// adapter can report what the native session received.
     static func interactionResolutionActivityTitle(
-        type: String, reason: String?, delivery: InteractionDelivery = .blocking
+        type: String, reason: String?, delivery: InteractionDelivery = .blocking, title: String? = nil
     ) -> String {
-        if type == "interaction.answered" {
-            return delivery == .async ? "Answer handed to the running session" : "Answer delivered"
+        if type == "interaction.answered" { return "Answer accepted by Claudexor" }
+        if type == "interaction.answer_discarded" {
+            return title ?? "Answer discarded (\(reason ?? "reason unknown"))"
         }
-        if type == "interaction.withdrawn" { return "Question withdrawn by the agent — no answer needed" }
+        if type == "interaction.withdrawn" {
+            if reason == "declined" { return "Question declined" }
+            if reason == "run_cancelled" { return "Question closed because the run was cancelled" }
+            return "Question withdrawn by the agent — no answer needed"
+        }
         if reason == "cancelled" { return "Question closed — run cancelled" }
         return delivery == .async
             ? "Question expired — nothing was sent to the agent"
             : "Question timed out — continuing with assumptions"
+    }
+
+    /// The transcript and the restored timeline use the same receipt identity.
+    /// An accepted answer and a later discard have distinct event types.
+    static func interactionNotice(type: String, title: String, detail: String?) -> (id: String, notice: TranscriptNotice)? {
+        guard let detail, ["interaction.answered", "interaction.answer_discarded", "interaction.withdrawn"].contains(type)
+        else { return nil }
+        return ("\(type)-\(detail)", TranscriptNotice(title: title, text: detail, warning: type == "interaction.answer_discarded"))
+    }
+
+    func recordInteractionActivity(type: String, payload: JSONValue, runID: String, at location: ExecutionLocationID) {
+        let title = Self.interactionResolutionActivityTitle(type: type, reason: payload["reason"]?.stringValue,
+            delivery: Self.interactionDelivery(from: payload), title: payload["title"]?.stringValue)
+        let detail = payload["interaction_id"]?.stringValue.map { "Interaction \($0)" }
+        let receipt = Self.interactionNotice(type: type, title: title, detail: detail)
+        if location == .local {
+            let box = ensureLiveBox(runID)
+            box.appendActivity(ActivityEvent(.system, title, detail: detail,
+                severity: receipt?.notice.warning == true ? "warning" : "info"))
+            if let receipt { box.transcript.applyNotice(id: receipt.id, receipt.notice) }
+        } else if let receipt {
+            remoteTranscripts[RunDetailLoadKey(locationID: location, runId: runID), default: TranscriptReducer()]
+                .applyNotice(id: receipt.id, receipt.notice)
+        }
     }
 
     func resolveHistoryInteraction(runID: String, interactionID: String, at location: ExecutionLocationID) {
@@ -87,8 +116,12 @@ extension AppModel {
                 .apply(event, replyRunID: owner)
             return
         }
-        guard var task = task(runID, at: location) else { return }
         let payload = event.event["payload"] ?? event.event
+        if type == "interaction.answer_discarded" {
+            recordInteractionActivity(type: type, payload: payload, runID: runID, at: location)
+            return
+        }
+        guard var task = task(runID, at: location) else { return }
         if let count = AttachmentReadWarning.count(in: event) {
             guard count > (task.agyUnconfirmedAttachmentReadCount ?? 0) else { return }
             task.agyUnconfirmedAttachmentReadCount = count
@@ -99,6 +132,7 @@ extension AppModel {
             task.waitingOnUser = true
         } else if ["interaction.answered", "interaction.timeout", "interaction.withdrawn"].contains(type),
                   let id = payload["interaction_id"]?.stringValue {
+            recordInteractionActivity(type: type, payload: payload, runID: runID, at: location)
             resolveHistoryInteraction(runID: runID, interactionID: id, at: location)
             task.pendingInteractions.removeAll { $0.interactionId == id }
             task.waitingOnUser = !task.pendingInteractions.isEmpty
