@@ -1299,14 +1299,15 @@ twice as long and checked at the same point, ends the wait when every turn of th
 is slow, and 35 seconds by the clock bound all of these reads together. The catalog's
 window sizes (`catalog-windows.ts`) stay in memory, bounded and cleared with the effort
 cache. Their key (`catalog-launch.ts`) is taken when the app-server is launched: the
-file identity of its program, the version it reports, the version of the login file
+file identity of its program (a relative name is looked up in the run's working
+directory, as the launch does), the version it reports, the version of the login file
 (`stat` only), then the service addresses in the effective settings. The sizes serve
-only a later read that was given up on, never one that failed by itself, only a longer
+only a later read that was given up on, never one already seen to fail, only a longer
 window, and only while every part of the key is known, unchanged on disk and not
 cleared since the launch. They carry no age limit: a size the service has reduced stays
 in use until a fresh catalog is read. A login file that does not answer costs at most
 two seconds per look. The
-reason for keeping the native default travels beside the strict receipt as
+reason for requesting no longer window travels beside the strict receipt as
 `native_context_window_default_reason`: the Zod readers of released versions drop the
 unknown field, while a consumer validating with the published strict JSON Schema needs
 the updated one. The thread RPC

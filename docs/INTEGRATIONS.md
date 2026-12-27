@@ -2712,12 +2712,15 @@ slower and does not by itself cost the longer window. The limits count time in
 which the engine could read: 10 seconds for each app-server answer and 20 for the
 model list, at most about twice that by the clock, and about 35 seconds by the clock
 for all of them together, plus the cleanup of a list command that had to be stopped.
+Once those 35 seconds are spent, no list command is started.
 What has arrived is read before a limit applies. When the model list takes over five
 seconds, a longer window last read for the same model, login, service address and Codex
 program is used; without one the wait goes on. That size has no age limit: if the
 service has reduced it since, it stays in use until a list is read in time. A login or
 program that changed after the app-server was launched, or that cannot be identified,
-is given no earlier sizes, and neither is a list that failed or was malformed. If Codex
+is given no earlier sizes, and neither is a list seen to fail or to be malformed. An
+output error is seen only after the list command has been ended; if the limit applies
+before that, the list counts as late and earlier sizes can still be used. If Codex
 stays silent, the session opens with the native default. Stop ends the wait at once, except when the
 list command has exited and another process still holds its output: that bounded
 wait finishes first. Unsupported or ambiguous discovery

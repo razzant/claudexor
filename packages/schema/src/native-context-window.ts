@@ -2,7 +2,7 @@ import { z } from "zod/v3";
 
 const Tokens = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 
-/** Why a generation kept the client's ordinary window. The `_late` values name the
+/** Why Claudexor requested no longer window. The `_late` values name the
  * answer that was not read in time; everything without a value of its own is
  * `not_established`. */
 const DefaultReason = z.enum([

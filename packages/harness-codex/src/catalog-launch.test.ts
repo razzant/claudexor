@@ -41,6 +41,15 @@ const LONG = 872_000;
 const ROW = { slug: "current", context_window: 272_000, max_context_window: LONG };
 const CATALOG = JSON.stringify({ models: [ROW] });
 
+/** An inert file that Windows accepts as a program (see core's runtime-env.test.ts). */
+function windowsImage(size: number): Buffer {
+  const bytes = Buffer.alloc(size);
+  bytes.write("MZ", 0, "latin1");
+  bytes.writeUInt32LE(0x80, 0x3c);
+  bytes.write("PE\0\0", 0x80, "latin1");
+  return bytes;
+}
+
 let root: string;
 let home: string;
 beforeAll(() => {
@@ -103,6 +112,7 @@ describe("bounded waits, earlier sizes and the recorded reason", () => {
       /** Replaces the list process as a whole. */
       listProcess?: (opts: ListOptions) => ReturnType<typeof spawnProcess>;
       bin?: string;
+      cwd?: string;
       version?: string;
       /** The reads of the login file that wait for this: from the launch, or after it. */
       withheld?: { from: "launch" | "discovery"; until: Promise<void> };
@@ -143,6 +153,7 @@ describe("bounded waits, earlier sizes and the recorded reason", () => {
       },
     };
     if (options.config?.["model"] === null) input.spec.model_hint = null;
+    if (options.cwd) input.spec.cwd = options.cwd;
     const replies: Record<string, JsonObject> = {
       "config/read": { config: { ...CONFIG, ...options.config } },
       "thread/read": { thread: { id: "root", modelProvider: "openai" } },
@@ -293,6 +304,15 @@ describe("bounded waits, earlier sizes and the recorded reason", () => {
     }
   });
 
+  it("starts no list process once the clock bound is spent", async () => {
+    await choose({ list: CATALOG });
+    // The second answer arrives in the last tick, a second past the bound.
+    const spent = { resume: true, answerTurns: 18, turnMs: 1_000 };
+    expect(await choose(spent)).toMatchObject({ choice: LONG, launches: 0 });
+    clearCodexEffortCache();
+    expect(await choose(spent)).toMatchObject({ choice: "model_list_late", launches: 0 });
+  });
+
   describe("when the login file does not answer", () => {
     /** Reads that wait for `release`, as on a network volume that went away. */
     const withhold = (from: "launch" | "discovery") => {
@@ -364,13 +384,30 @@ describe("bounded waits, earlier sizes and the recorded reason", () => {
 
   it("does not reuse the sizes of another program, or of one replaced during the wait", async () => {
     const bin = join(root, "other-codex.exe");
-    writeFileSync(bin, "first", { mode: 0o755 });
+    writeFileSync(bin, windowsImage(512), { mode: 0o755 });
     await choose({ list: CATALOG });
     expect((await choose({ bin })).choice).toBe("model_list_late");
     await choose({ bin, list: listing(900_000) });
     expect((await choose({ bin })).choice).toBe(900_000);
-    const replace = () => writeFileSync(bin, "another build", { mode: 0o755 });
+    const replace = () => writeFileSync(bin, windowsImage(1_024), { mode: 0o755 });
     expect((await choose({ bin, at: { ms: 3_000, run: replace } })).choice).toBe("model_list_late");
+  });
+
+  it("tells apart the programs that one relative name means in two working directories", async () => {
+    const bin = "./codex.exe";
+    for (const name of ["daemon", "job1", "job2"]) {
+      mkdirSync(join(root, name));
+      writeFileSync(join(root, name, bin), windowsImage(512), { mode: 0o755 });
+    }
+    const daemonCwd = process.cwd();
+    process.chdir(join(root, "daemon"));
+    try {
+      await choose({ bin, cwd: join(root, "job1"), list: CATALOG });
+      expect((await choose({ bin, cwd: join(root, "job1") })).choice).toBe(LONG);
+      expect((await choose({ bin, cwd: join(root, "job2") })).choice).toBe("model_list_late");
+    } finally {
+      process.chdir(daemonCwd);
+    }
   });
 
   // Moving the whole home keeps the version of the login file inside it.

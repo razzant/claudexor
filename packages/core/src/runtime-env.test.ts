@@ -13,12 +13,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   atRiskNodeAdvisory,
   brokenInstallAdvisory,
+  childSearchPath,
   harnessBinaryIdentity,
   harnessBinaryIdentityOnPath,
   managedNodeRoot,
   managedRunnerNodeDir,
   normalizedHarnessPath,
   npmGlobalPackagesDir,
+  prepareHarnessCommand,
   resolveHarnessBinary,
 } from "./runtime-env.js";
 
@@ -174,6 +176,31 @@ describe("resolveHarnessBinary", () => {
     expect(harnessBinaryIdentity(link, env)).toEqual(third);
     expect(harnessBinaryIdentity("tool-id-missing", env)).toBeNull();
     expect(harnessBinaryIdentity(join(root, "nope", "tool"), env)).toBeNull();
+  });
+
+  it("identifies an explicitly relative name by the file its launch from `cwd` executes", () => {
+    const bin = "./tool-cwd.exe";
+    for (const name of ["one", "two"]) {
+      const cwd = join(root, name);
+      const file = fakeBin(cwd, "tool-cwd.exe");
+      const launch = prepareHarnessCommand(bin, [], { PATH: "" }, process.platform, cwd);
+      expect(launch.resolution.command?.entrypoint).toBe(file);
+      expect(harnessBinaryIdentityOnPath(bin, "", process.platform, {}, cwd)?.path).toBe(
+        realpathSync(file),
+      );
+    }
+    expect(harnessBinaryIdentityOnPath(bin, "")).toBeNull();
+  });
+
+  it("searches the daemon's own PATH only for a win32 child without one", () => {
+    vi.stubEnv("PATH", "daemon-path");
+    try {
+      expect(childSearchPath({}, "win32")).toBe("daemon-path");
+      expect(childSearchPath({}, "linux")).toBe("");
+      expect(childSearchPath({ PATH: "" }, "win32")).toBe("");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("harnessBinaryIdentityOnPath resolves on the EXACT path string, never a normalized one", () => {

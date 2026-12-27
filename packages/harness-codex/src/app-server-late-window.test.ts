@@ -195,7 +195,8 @@ describe("a blocked event loop around real Codex children", () => {
     const spawn: typeof spawnProcess = (bin, args, opts = {}) =>
       spawnProcess(bin, args, {
         ...opts,
-        onExit: () => {
+        onExit: (code, signal) => {
+          opts.onExit?.(code, signal);
           if (args.includes("debug") && options.blockOnListExitMs)
             queueMicrotask(() => block(options.blockOnListExitMs!));
         },

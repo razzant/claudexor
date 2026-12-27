@@ -144,7 +144,9 @@ async function catalogWindow(
   const wallMs = Math.min(2 * CATALOG_READ_MS, leftMs());
   const disarm = readingDeadline(CATALOG_READ_MS, () => late.abort(), wallMs);
   try {
-    const windows = await readNativeCatalog(input, signal, late.signal, unconfirmed);
+    // With the common bound spent, a list process would only be started to be killed.
+    const windows =
+      leftMs() > 0 ? await readNativeCatalog(input, signal, late.signal, unconfirmed) : "late";
     disarmRecall();
     disarm();
     if (windows === "failed") return "not_established";

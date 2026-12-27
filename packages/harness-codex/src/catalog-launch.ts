@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { composeSpawnEnv, envPath, harnessBinaryIdentityOnPath } from "@claudexor/core";
+import { childSearchPath, composeSpawnEnv, harnessBinaryIdentityOnPath } from "@claudexor/core";
 import type { CodexAppServerRunInput } from "./app-server-protocol.js";
 import { openCodexCatalogWindows, type CodexCatalogWindows } from "./catalog-windows.js";
 import { codexFileVersion } from "./profile-login-identity.js";
@@ -86,12 +86,14 @@ export class CodexCatalogLaunch {
     }
   }
 
-  /** The files the launch resolves to in the run's own environment. Synchronous. */
+  /** The files the launch resolves to in the run's own environment and working
+   * directory, where a relative program name is looked up. Synchronous. */
   private readProgram(): string | null {
     try {
-      const env = composeSpawnEnv(this.input.spec.env_inheritance, this.input.env);
-      const path = envPath(env, process.platform) ?? "";
-      const files = harnessBinaryIdentityOnPath(this.input.bin, path, process.platform, env);
+      const { bin, spec } = this.input;
+      const env = composeSpawnEnv(spec.env_inheritance, this.input.env);
+      const path = childSearchPath(env);
+      const files = harnessBinaryIdentityOnPath(bin, path, process.platform, env, spec.cwd);
       return files && JSON.stringify(files);
     } catch {
       return null;
