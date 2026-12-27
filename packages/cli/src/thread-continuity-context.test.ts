@@ -67,6 +67,7 @@ describe("threadContinuityContext", () => {
         profileId: "a",
       });
       expect(ctx?.priorTurns.map((t) => t.id)).toEqual(["t1", "t3", "t4"]);
+      expect(ctx?.incompleteOrder).toBe(true);
       expect(ctx?.laneCheckpoints).toEqual([]);
     },
   );
@@ -82,6 +83,7 @@ describe("threadContinuityContext", () => {
     });
     expect(ctx?.priorTurns.map((t) => t.runId)).toEqual(threads.getThread("th-1")?.run_ids);
     expect(ctx?.priorTurns[1]?.prompt).toContain("unavailable");
+    expect(ctx?.incompleteOrder).toBe(true);
     expect(ctx?.laneCheckpoints).toEqual([]);
   });
 

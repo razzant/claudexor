@@ -195,6 +195,26 @@ describe.skipIf(process.platform === "win32")("the check of a reused folder (#88
     expect(logs).toEqual([expect.stringContaining("run-a failed (Error: no such reader); kept")]);
   });
 
+  it("publishes a withdrawal even if the check throws before reporting its outcome", async () => {
+    const old = row("run-a", {
+      root_groups: [{ pgid: 300, leader_pid: 300, leader_birth: BIRTH }],
+    });
+    const writes: number[][] = [];
+    const { run, records } = check([old], {
+      reap: async ({ evidence }) => {
+        evidence!.replaced.set(300, LATER);
+        throw new Error("next read failed");
+      },
+      publish: async () => {
+        writes.push(old.root_groups.map(({ pgid }) => pgid));
+        return true;
+      },
+    });
+    expect(await run()).toEqual([{ runId: "run-a", pids: [] }]);
+    expect(records).toEqual([]);
+    expect(writes).toEqual([[]]);
+  });
+
   it("ends nothing of a run whose own daemon still runs, or may", async () => {
     const reaped: string[] = [];
     const reap = async ({ marker }: { marker: string }) => {
@@ -358,6 +378,81 @@ describe.skipIf(process.platform === "win32")("the check of a reused folder (#88
       await stopped;
       expect(pc.signals).toEqual(["300:SIGTERM"]);
     });
+
+    it.each(["throws", "failed", "incomplete", "unreadable"] as const)(
+      "keeps a stopped peer's known survivors when the follow-up is %s",
+      async (how) => {
+        const { start } = shared();
+        const stop = new AbortController();
+        const first = start({
+          signal: stop.signal,
+          reap: async () => {
+            stop.abort();
+            return outcome({
+              settled: false,
+              unreadable: [
+                { pid: 300, reason: "birth_unreadable", confirmed: true },
+                { pid: 301, reason: "membership_unreadable" },
+              ],
+            });
+          },
+        });
+        const follow = start({
+          reap: async () => {
+            if (how === "throws") throw new Error("read failed");
+            return outcome({
+              settled: false,
+              census: how === "failed" ? "failed" : "ok",
+              incomplete: how === "incomplete",
+              unreadable:
+                how === "unreadable" ? [{ pid: 300, reason: "membership_unreadable" }] : [],
+            });
+          },
+        });
+        const [, answer] = await Promise.all([first.run(), follow.run()]);
+        expect(answer).toEqual(refused);
+      },
+    );
+
+    it.each(["sighting", "confirmed", "no ps", "ended"] as const)(
+      "answers a shorter waiter from current proof only (%s)",
+      async (state) => {
+        const { pc, start } = shared(state === "ended" ? "ends" : "stays");
+        const stop = new AbortController();
+        let ready!: () => void;
+        const pending = new Promise<void>((resolve) => (ready = resolve));
+        const unreadable = async () => "unreadable" as const;
+        let snapshots = 0;
+        const first = start({
+          signal: stop.signal,
+          deadlineMs: 5_000,
+          reap: (opts) => pc.reap({ ...opts, excludePids: [1, 999] }),
+          census: {
+            ...pc.census,
+            confirm: async () => (state === "sighting" ? null : true),
+          },
+          table: {
+            row: state === "ended" ? pc.table.row : unreadable,
+            missing: () => state === "no ps",
+            snapshot: async () => {
+              if (state === "ended" && snapshots++ === 0) return [];
+              ready();
+              return never<null>();
+            },
+          },
+        }).run();
+        try {
+          await pending;
+          const holds = state === "confirmed" || state === "no ps";
+          const expected = holds ? refused : [{ runId: "run-a", pids: [] }];
+          expect(await start({ deadlineMs: 40 }).run()).toEqual(expected);
+        } finally {
+          stop.abort();
+          await first;
+        }
+        expect(pc.signals).toEqual(state === "no ps" || state === "ended" ? ["300:SIGTERM"] : []);
+      },
+    );
 
     it("waits no longer than its own start may", async () => {
       const { reap, start } = shared();

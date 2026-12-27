@@ -53,11 +53,14 @@ import { spawn } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   readRunScopeEntries,
   reapScopeMembers,
   reapSources,
+  ScopeEvidence,
   withoutRunScopeMarkers,
+  type RunScopeEntry,
   type ScopeReapOptions,
   type ScopeReapOutcome,
 } from "@claudexor/core";
@@ -292,6 +295,13 @@ export async function runWarden(
     return "removed"; // no directory any more: nothing to guard
   }
 
+  // A probe and enforcement can read the very same file, including a retired
+  // copy. Re-reading it must not restore a basis a previous pass disproved.
+  const observations = new Map<string, ScopeEvidence>();
+  // The row last read for each marker. Its doubts and marker hints count once:
+  // read again unchanged, they are older than what the passes since have settled.
+  // Any change is the daemon's newer word, which may doubt the very same id anew.
+  const lastRead = new Map<string, RunScopeEntry>();
   const sources = (record: DeadlineRecord, marker: string): Partial<ScopeReapOptions> | null => {
     // The index row while it lives; once settled and retired, the copy the
     // daemon kept in the record. A failed index read with no kept copy gives
@@ -302,7 +312,12 @@ export async function runWarden(
         ? readRunScopeEntries(record.runScopes)?.find((row) => row.marker === marker)
         : undefined) ?? record.scopes?.find((row) => row.marker === marker);
     if (!entry) return null;
-    const recorded = reapSources(entry);
+    const unchanged = isDeepStrictEqual(lastRead.get(marker), entry);
+    lastRead.set(marker, entry);
+    const evidence = observations.get(marker);
+    // An unchanged row adds nothing to the evidence; its groups, captures and
+    // bounds stay in force.
+    const recorded = { ...reapSources(entry, unchanged ? undefined : evidence), evidence };
     // The census age filter is measured on the wall clock (macOS only); never
     // let a clock step hide a member there.
     return platform === "linux" ? recorded : { ...recorded, scopeStartAt: null };
@@ -317,11 +332,13 @@ export async function runWarden(
     }
     let unsourced = 0;
     for (const marker of record.markers) {
+      if (!observations.has(marker)) observations.set(marker, new ScopeEvidence());
       const recorded = sources(record, marker);
       if (recorded === null && record.runScopes !== null) unsourced += 1;
       outcomes.push(
         await reap({
           scopeStartAt: null,
+          evidence: observations.get(marker),
           ...(recorded ?? {}),
           marker,
           ...(probe

@@ -16,9 +16,8 @@
  * touches a grammar-shaped marker that is not in this index (the embedding
  * host carries its own installation marker). Cooperative shutdown never
  * erases the file: unresolved entries are the next start's duty. While this
- * daemon stays live, a FINISHED run's unresolved entry it opened gets a few
- * separately bounded later attempts (`run-scope-late-settlement.ts`). Writes
- * are compact and coalesced; each change still waits for its own publication.
+ * daemon stays live, its finished runs' unresolved entries get separately bounded
+ * later attempts. Compact, coalesced writes still wait for each change's publication.
  *
  * Capture rides the daemon's existing 2 s pids tick (no new timer): one
  * asynchronous process-table snapshot per tick, each live harness root's
@@ -52,8 +51,9 @@ import {
   earlierBirth,
   keepingProven,
   orderCaptured,
-  reapSources,
+  reapRow,
   retireOrKeepRow,
+  withdrawGroups,
   type RunScopeEntry,
   type RunScopeRootGroup,
   type ScopeReap,
@@ -143,6 +143,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       reap: (opts) => this.reap(opts),
       table: this.table,
       deadlineMs: this.deadlineMs,
+      publish: this.persistQuietly,
       record: async (entry, outcome) => {
         const before = entry.outcome;
         const message = this.retireOrKeep(entry, outcome);
@@ -221,8 +222,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       ) ?? -1;
     if (!entry || at < 0) return;
     entry.root_groups.splice(at, 1);
-    for (const row of entry.captured) if (row.pgid === pgid) row.pgid = NO_GROUP_BASIS;
-    orderCaptured(entry.captured);
+    withdrawGroups(entry, new Set([pgid]));
     for (const pass of this.capturePasses) pass.add(pgid);
     await this.persistQuietly(`emptied group of ${child.pid}`);
   }
@@ -280,7 +280,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
         const row = await this.table.row(child.pid);
         if (row === null || row === "unreadable") return; // exited already, or unreadable
         if (!waited() || !(await this.rootStillSame(child)) || !waited()) return;
-        group.leader_birth = row.birth;
+        group.leader_birth ??= row.birth;
+        if (group.leader_birth !== row.birth) return; // same kernel birth under a shifted clock
         if (!entry.captured.some((c) => c.pid === row.pid && c.birth === row.birth))
           entry.captured.push({ pid: row.pid, pgid: row.pgid, birth: row.birth });
         entry.scope_start = earlierBirth(entry.scope_start, row.birth);
@@ -408,12 +409,13 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     const started = Date.now();
     await this.seedsSettled(marker, this.deadlineMs);
     const entry = this.load().find((item) => item.marker === marker);
-    const outcome = await this.reap({
-      marker,
+    const options = {
       deadlineMs: Math.max(0, this.deadlineMs - (Date.now() - started)),
-      ...(entry ? reapSources(entry) : {}),
       ...(this.table ? { table: this.table } : {}),
-    });
+    };
+    const outcome = await (entry
+      ? reapRow(entry, this.reap, options)
+      : this.reap({ marker, ...options }));
     if (entry) {
       this.log(this.retireOrKeep(entry, outcome));
       try {
@@ -487,6 +489,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
             group.leader_birth = row.birth;
             changed = true;
           }
+          if (group && group.leader_birth !== row.birth) continue;
         }
         const key = `${row.pid}:${row.birth}`;
         if (known.has(key)) continue;

@@ -10,6 +10,8 @@ export interface ThreadContinuityContext {
   profileId: string | null;
   /** Prior turns of the thread, in order (EXCLUDES the current turn). */
   priorTurns: Array<{ id: string; prompt: string; runId: string | null }>;
+  /** Imported rows and run lineage disagree. Keep the packet, but no prior lane is certain. */
+  incompleteOrder?: true;
   /** Where a prior run's files are. Asked only for a run this project's store does not
    * hold: relinking a project leaves its earlier runs in the store that recorded them. */
   recordedRunDir?: (runId: string) => string | undefined;

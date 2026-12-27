@@ -5,7 +5,7 @@ import {
   type ScopeReapOptions,
   type ScopeReapOutcome,
 } from "@claudexor/core";
-import { reapSources, type RunScopeEntry } from "./run-scope-index-rows.js";
+import { reapRow, type RunScopeEntry } from "./run-scope-index-rows.js";
 
 export interface LaterScopeSettlement {
   runId: string;
@@ -26,6 +26,8 @@ export interface LateSettlementDeps {
   /** Record the attempt on its entry (retired only when settled) and await its publication.
    * A write that fails is the index's to repeat: it owes neither a reap nor a report. */
   record: (entry: RunScopeEntry, outcome: ScopeReapOutcome) => Promise<void>;
+  /** Publish observations alone when there is no attempt to report. Never throws. */
+  publish: (what: string) => Promise<boolean>;
   log: (message: string) => void;
   now: () => number;
   iso: () => string;
@@ -110,17 +112,21 @@ export class LateScopeSettlement {
     const entry = this.deps.entries().find((candidate) => this.eligible(candidate, self, now));
     if (!entry) return;
     const attempt = (entry.late_attempts ?? 0) + 1;
-    const outcome = await this.deps.reap({
-      marker: entry.marker,
+    // reapRow retains evidence even when no settlement can be reported.
+    const observations = () => this.deps.publish(`observations of ${entry.run_id}`);
+    const outcome = await reapRow(entry, this.deps.reap, {
       deadlineMs: this.deps.deadlineMs,
-      ...reapSources(entry),
       ...(this.deps.table ? { table: this.deps.table } : {}),
+    }).catch(async (error: unknown) => {
+      await observations();
+      throw error;
     });
     if (this.attemptFailure !== null) {
       this.attemptFailure = null;
       this.deps.log("run-scope index: later settlement attempts recovered");
     }
     if (this.listeners.size === 0) {
+      await observations();
       this.deps.log(
         `run-scope index: a later attempt on ${entry.run_id} finished after its listener closed; the scope stays unresolved`,
       );

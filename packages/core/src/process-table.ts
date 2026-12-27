@@ -31,7 +31,7 @@ export interface ProcessTableRow {
 export interface CapturedProcess {
   pid: number;
   /** The process group it was seen in: a membership basis only above 1.
-   * {@link NO_GROUP_BASIS} once that group was proven empty, and for what a reap proved. */
+   * {@link NO_GROUP_BASIS} once that group was proven gone, and for what a reap proved. */
   pgid: number;
   birth: string;
 }
@@ -39,7 +39,7 @@ export interface CapturedProcess {
 /**
  * The `pgid` of a captured row that is no group basis and counts by its own pid
  * and birth alone: its group was proven empty (its leader closed by itself and
- * signal 0 answered ESRCH), or a reap proved the process, which may leave its
+ * signal 0 answered ESRCH), its id was reused, or a reap proved the process, which may leave its
  * group on the reap's own signal. It is not an observed group: no process is in
  * group -1, and every reader of these rows, a host's included, takes group ids
  * only above 1 (0 can name kernel threads on Linux).
@@ -91,6 +91,58 @@ export interface ScopeRootGroup {
 /** Whether the live process under a recorded leader's pid is still that leader, by its birth. */
 export type GroupLeaderVerdict = "same" | "different" | "unknown";
 
+/** Facts carried from one snapshot to the next. A skipped group alone tells neither. */
+interface GroupEvidence {
+  replaced: ReadonlyMap<number, string>;
+  uncertain: ReadonlySet<number>;
+  current?(rows: readonly ProcessTableRow[]): readonly ProcessTableRow[];
+}
+
+export function tableVerdict(births: readonly string[], observed: string): GroupLeaderVerdict {
+  if (births.includes(observed)) return "same";
+  if (!births.length || birthEpochSeconds(observed) === null) return "unknown";
+  return births.every((birth) => birthEpochSeconds(birth) !== null) ? "different" : "unknown";
+}
+
+/** A root can occur twice, even after a move. Without a verified table
+ * birth a pid-only copy cannot distinguish it from a same-second reuse. */
+export function rootAlias(row: CapturedProcess, root?: ScopeRootGroup): boolean {
+  return (
+    root?.leaderPid === row.pid &&
+    (root.leaderBirth === row.birth ||
+      (root.leaderBirth === null && !!root.leaderIdentity && row.pgid === NO_GROUP_BASIS))
+  );
+}
+
+export interface RecordedGroup {
+  root?: ScopeRootGroup;
+  births: string[];
+}
+
+/** Index the active bases for both snapshots and single-pid rechecks.
+ * Only a capture of the leader in its own group can vouch for that group. */
+export function recordedGroups(
+  captured: readonly CapturedProcess[],
+  roots: readonly ScopeRootGroup[],
+) {
+  const groups = new Map<number, RecordedGroup>();
+  const rootByPid = new Map(roots.map((root) => [root.leaderPid, root]));
+  for (const { pgid, pid, birth } of captured) {
+    if (pgid <= 1) continue;
+    const root = rootByPid.get(pid);
+    if (root?.leaderBirth === birth && root.pgid !== pgid) continue;
+    const group = groups.get(pgid) ?? { births: [] as string[] };
+    if (pid === pgid) group.births.push(birth);
+    groups.set(pgid, group);
+  }
+  for (const root of roots) {
+    if (root.pgid <= 1) continue;
+    const births = root.leaderBirth === null ? groups.get(root.pgid)?.births : [root.leaderBirth];
+    groups.set(root.pgid, { root, births: births ?? [] });
+  }
+  return groups;
+}
+
 /** The epoch-seconds floor of a scope: the earlier of its `lstart` and wall-clock floors. */
 export function scopeFloorSeconds(
   scopeStart: string | null | undefined,
@@ -130,34 +182,83 @@ export function capturedCandidates(
     scopeStartAt?: string | null;
     settledAt?: string | null;
     rootGroups?: ReadonlyArray<ScopeRootGroup>;
-    /** For root groups known only by their leader's identity: the caller's verdict on each
-     * live process it measured, by the pid it was measured on. */
+    /** The kernel birth comparison, where a spawn-time identity was recorded. */
     leaderVerdict?: ReadonlyMap<number, GroupLeaderVerdict>;
+    evidence?: GroupEvidence;
   } = {},
 ): {
   candidates: Map<number, string>;
-  /** The candidates recorded themselves, whatever becomes of a group. */
+  /** Pids that still depend entirely on the group in this snapshot. */
+  byGroup: Map<number, number>;
+  /** Individual proof, including a matching table birth awaiting a kernel check. */
   recorded: Set<number>;
   reusedGroups: number[];
+  /** The judgement on each live leader, separate from skips for age or lack of a floor. */
+  leaders: Map<number, GroupLeaderVerdict>;
   unproven: number[];
 } {
+  // An individual read can be newer than the shared table. Keep group
+  // bases, but never admit a stale holder through any of its aliases.
+  rows = options.evidence?.current?.(rows) ?? rows;
   const byPid = new Map(rows.map((row) => [row.pid, row] as const));
   const candidates = new Map<number, string>();
+  const byGroup = new Map<number, number>();
   const reusedGroups: number[] = [];
+  const leaders = new Map<number, GroupLeaderVerdict>();
   const unproven: number[] = [];
+  const groups = recordedGroups(captured, options.rootGroups ?? []);
+  const measured = (pid: number): GroupLeaderVerdict | undefined => {
+    if (options.evidence?.replaced.has(pid)) return "different";
+    const verdict = options.leaderVerdict?.get(pid);
+    const root = groups.get(pid)?.root;
+    if (verdict || !root?.leaderIdentity) return verdict;
+    // A table-only reader can recognize a matching lstart. A mismatch cannot
+    // disprove a kernel identity, and an interrupted measurement is unknown.
+    if (
+      options.leaderVerdict ||
+      options.evidence?.uncertain.has(pid) ||
+      root.leaderBirth !== byPid.get(pid)?.birth
+    )
+      return "unknown";
+  };
+  const recorded = new Set<number>();
+  const withheld = new Set<number>();
   for (const item of captured) {
-    const row = byPid.get(item.pid);
-    if (row && row.birth === item.birth) candidates.set(row.pid, row.birth);
+    const { pid, birth } = item;
+    const current = byPid.get(pid);
+    if (!current) continue;
+    // A prior pass may have paired the captured leader with a kernel
+    // birth. That same process still counts after a clock or group change.
+    if (pid === item.pgid && !groups.get(pid)?.root && measured(pid) === "same") {
+      recorded.add(pid);
+      candidates.set(pid, current.birth);
+      continue;
+    }
+    if (current.birth !== birth) continue;
+    // The root owns its own duplicate, in any group. A different generation
+    // captured by this same run stands on its own.
+    if (rootAlias(item, groups.get(pid)?.root)) {
+      const verdict = measured(pid);
+      if (verdict === "unknown") recorded.add(pid);
+      if (verdict === "different" || verdict === "unknown") withheld.add(pid);
+      continue;
+    }
+    recorded.add(pid);
+    candidates.set(pid, birth);
   }
-  for (const { leaderPid, leaderBirth } of options.rootGroups ?? []) {
+  for (const { root } of groups.values()) {
+    if (!root) continue;
+    const { leaderPid, leaderBirth } = root;
     const row = byPid.get(leaderPid);
-    const same =
-      leaderBirth === null
-        ? options.leaderVerdict?.get(leaderPid) === "same"
-        : row?.birth === leaderBirth;
-    if (row && same) candidates.set(row.pid, row.birth);
+    if (!row) continue;
+    const verdict = measured(leaderPid);
+    if (row.birth === leaderBirth && (verdict === "different" || verdict === "unknown"))
+      withheld.add(leaderPid);
+    if (verdict === "different") continue;
+    if (verdict !== "same" && row.birth !== leaderBirth) continue;
+    recorded.add(leaderPid);
+    if (verdict !== "unknown") candidates.set(leaderPid, row.birth);
   }
-  const recorded = new Set(candidates.keys());
   const floor = scopeFloorSeconds(scopeStart, options.scopeStartAt);
   const settlement = scopeFloorSeconds(null, options.settledAt);
   const age = (row: ProcessTableRow): "older" | "in_scope" | "unknown" => {
@@ -165,36 +266,28 @@ export function capturedCandidates(
     if (floor === null || at === null) return "unknown";
     return at < floor ? "older" : "in_scope";
   };
-  const rootByPgid = new Map((options.rootGroups ?? []).map((g) => [g.pgid, g] as const));
-  const groups = new Set(
-    [...captured.map((item) => item.pgid), ...rootByPgid.keys()].filter((pgid) => pgid > 1),
-  );
-  for (const group of groups) {
+  for (const [group, { root, births }] of groups) {
+    if (options.evidence?.replaced.has(group)) continue;
     const members = rows.filter((row) => row.pgid === group);
-    if (members.length === 0) continue; // emptied: simply gone
-    const root = rootByPgid.get(group);
-    const leaderBirths =
-      typeof root?.leaderBirth === "string"
-        ? [root.leaderBirth]
-        : captured
-            .filter((item) => item.pid === group && item.pgid === group)
-            .map((item) => item.birth);
     const liveLeader = byPid.get(group);
-    const verdict = options.leaderVerdict?.get(group);
-    // Rule (ii): a live process with pid == G must be the recorded leader —
-    // by its `lstart` when one was recorded, else by the caller's identity
-    // verdict against the spawn-time handle.
-    const recycled =
-      liveLeader !== undefined &&
-      (leaderBirths.length > 0
-        ? !leaderBirths.includes(liveLeader.birth)
-        : verdict === "different");
-    if (recycled) {
+    // A process holding pid G decides even if it has changed groups. Losing
+    // sight of an unidentified holder cannot make the group ours again.
+    if (liveLeader) leaders.set(group, measured(group) ?? tableVerdict(births, liveLeader.birth));
+    const leader = leaders.get(group);
+    if (leader === "different") {
       reusedGroups.push(group);
       continue;
     }
     const leaderUntold =
-      liveLeader !== undefined && leaderBirths.length === 0 && verdict !== "same";
+      leader === "unknown" || (!liveLeader && options.evidence?.uncertain.has(group));
+    // A root can still be ours after moving away. An unrelated holder of
+    // a captured group number is no member merely by holding that number.
+    const possibleRoot =
+      liveLeader &&
+      root?.leaderPid === group &&
+      leaderUntold &&
+      (recorded.has(group) || age(liveLeader) !== "older");
+    if (members.length === 0 && !possibleRoot) continue;
     const onlyNewMembers =
       settlement !== null &&
       members.every((row) => {
@@ -203,13 +296,20 @@ export function capturedCandidates(
       });
     if (leaderUntold || onlyNewMembers || !members.every((row) => age(row) === "in_scope")) {
       reusedGroups.push(group);
-      for (const row of members)
+      if (possibleRoot && !candidates.has(group)) unproven.push(group);
+      for (const row of members) {
+        if (row.pid === group && possibleRoot) continue;
         if (age(row) !== "older" && !candidates.has(row.pid)) unproven.push(row.pid);
+      }
       continue;
     }
-    for (const row of members) candidates.set(row.pid, row.birth);
+    for (const row of members) {
+      if (withheld.has(row.pid)) continue;
+      if (!recorded.has(row.pid)) byGroup.set(row.pid, group);
+      candidates.set(row.pid, row.birth);
+    }
   }
-  return { candidates, recorded, reusedGroups, unproven };
+  return { candidates, byGroup, recorded, reusedGroups, unproven, leaders };
 }
 
 function runPsRows(

@@ -4,7 +4,15 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { reapScopeMembers, type ScopeReapOptions, type ScopeReapOutcome } from "@claudexor/core";
+import {
+  birthEpochSeconds,
+  NO_GROUP_BASIS,
+  reapScopeMembers,
+  type KnownProcessIdentity,
+  type RunScopeEntry,
+  type ScopeReapOptions,
+  type ScopeReapOutcome,
+} from "@claudexor/core";
 import { afterAll, describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
 import {
@@ -477,25 +485,38 @@ describe("runWarden", () => {
     expect(firstStopAt!).toBeLessThan(4_000_000_000n);
   });
 
-  function writeIndex(index: string) {
-    writeFileSync(
-      index,
-      JSON.stringify({
-        schema_version: 1,
-        entries: [
-          {
-            marker: MARKER,
-            run_id: "run-1",
-            owner: null,
-            state: "open",
-            opened_at: "2026-11-20T10:00:00.000Z",
-            scope_start: "Fri Nov 20 10:00:01 2026",
-            root_groups: [{ pgid: 40, leader_pid: 40, leader_birth: "Fri Nov 20 10:00:01 2026" }],
-            captured: [{ pid: 41, pgid: 40, birth: "Fri Nov 20 10:00:02 2026" }],
-          },
-        ],
-      }),
-    );
+  /** A live process of a fake table. `marked`: what its environment tells (null: unreadable). */
+  interface Alive {
+    pid: number;
+    pgid: number;
+    birth: string;
+    marked?: boolean | null;
+  }
+  const born = (time: string) => `Fri Nov 20 ${time} 2026`;
+  const known = ({ pid, pgid, birth }: Alive): KnownProcessIdentity => ({
+    status: "known",
+    pid,
+    platform: "linux",
+    source: "procfs_stat",
+    startToken: `linux:${birthEpochSeconds(birth)}`,
+    processGroupId: pgid,
+  });
+  const leader: Alive = { pid: 40, pgid: 40, birth: born("10:00:01") };
+  const indexRow = (patch: Partial<RunScopeEntry> = {}): RunScopeEntry => ({
+    marker: MARKER,
+    run_id: "run-1",
+    owner: null,
+    state: "open",
+    opened_at: "2026-11-20T10:00:00.000Z",
+    scope_start: leader.birth,
+    root_groups: [
+      { pgid: 40, leader_pid: 40, leader_birth: leader.birth, leader_identity: known(leader) },
+    ],
+    captured: [{ pid: 41, pgid: 40, birth: born("10:00:02") }],
+    ...patch,
+  });
+  function writeIndex(index: string, row = indexRow()) {
+    writeFileSync(index, JSON.stringify({ schema_version: 1, entries: [row] }));
   }
 
   it("feeds the run's recorded process groups and descendants from the run-scope index", async () => {
@@ -561,6 +582,153 @@ describe("runWarden", () => {
           detail: expect.stringMatching(/of 1 scope.*no kept copy/),
         });
     }
+  });
+
+  /** What is alive at one pass, and the index file from the next pass on if it changes. */
+  interface Look {
+    alive: Alive[];
+    next?: RunScopeEntry | "torn";
+  }
+  /**
+   * A closed run's warden over successive looks (the last one stays): it probes, and
+   * signals once the deadline passed. The reaper is the real one, but every process,
+   * environment, clock and signal it meets is made up here.
+   */
+  async function passes(row: RunScopeEntry, looks: Look[], patch: Partial<DeadlineRecord> = {}) {
+    const dir = temp();
+    const path = join(dir, "job.json");
+    const runScopes = join(dir, "run-scopes.json");
+    if (!patch.scopes) writeIndex(runScopes, row);
+    const frozen = { ...point(0n), inheritedFrom: null, successorOf: null };
+    writeJsonAtomic(path, record({ state: "closed", frozen, runScopes, ...patch }));
+    const time = clockDeps();
+    const asked: number[] = []; // whose environment was read for the marker
+    const stopped: number[] = []; // who was signalled, and so is gone
+    let count = 0;
+    const result = await runWarden(path, {
+      ...time,
+      platform: "linux",
+      unresolvedAfterMs: 5_000,
+      reap: async (options) => {
+        const { alive, next } = looks[Math.min(count, looks.length - 1)]!;
+        count += 1;
+        const rows = () =>
+          alive.filter((p) => !stopped.includes(p.pid)).map((p) => ({ ...p, ppid: 1 }));
+        const find = (pid: number) => rows().find((p) => p.pid === pid);
+        const reaped = await reapScopeMembers({
+          ...options,
+          platform: "linux",
+          census: {
+            // It misses whoever is marked: only a hint asks about that pid.
+            census: async () => ({
+              status: "ok",
+              members: new Map(),
+              unreadable: rows().filter((p) => p.marked === null).length,
+            }),
+            confirm: async (pid) => {
+              asked.push(pid);
+              const marked = find(pid)?.marked;
+              return marked === undefined ? false : marked;
+            },
+          },
+          table: { snapshot: async () => rows(), row: async (pid) => find(pid) ?? null },
+          identity: {
+            read: async (pid) => {
+              const found = find(pid);
+              return found ? known(found) : { status: "missing", pid, platform: "linux" };
+            },
+          },
+          signal: (pid, name) => {
+            options.signal?.(pid, name); // a probe refuses here
+            stopped.push(pid);
+          },
+          excludePids: [1], // the test's own pid may be one of these numbers
+          now: () => Number(time.now() / 1_000_000n),
+          sleep: time.sleep,
+          deadlineTimer: () => new Promise<void>(() => {}),
+        });
+        if (next === "torn") writeFileSync(runScopes, "{torn");
+        else if (next) writeIndex(runScopes, next);
+        return reaped;
+      },
+    });
+    return { result, asked, stopped, count, report: readWardenOutcome(path) };
+  }
+
+  const forked: Alive = { pid: 43, pgid: 40, birth: born("10:00:05") }; // unmarked, in no record
+  const doubted = indexRow({ uncertain_leaders: [40] });
+  const repeats: Array<[string, Look[], Partial<DeadlineRecord>?]> = [
+    ["index row", [{ alive: [leader, forked] }, { alive: [forked] }]],
+    ["kept copy", [{ alive: [leader, forked] }, { alive: [forked] }], { scopes: [doubted] }],
+    [
+      "index row after a failed read",
+      [
+        { alive: [leader, forked], next: "torn" },
+        { alive: [forked], next: doubted },
+        { alive: [forked] },
+      ],
+    ],
+  ];
+  for (const [source, looks, patch] of repeats)
+    it(`a doubt about a leader that one pass settled does not return with the same ${source}: the child it left is ended`, async () => {
+      const { result, stopped, count } = await passes(doubted, looks, patch);
+      expect(stopped).toEqual([43]);
+      expect(result).toBe("reaped");
+      expect(count).toBe(looks.length);
+    });
+
+  it("a marker hint that one pass answered is not asked again with the same row: the stranger at that pid does not hold the warden", async () => {
+    const stranger: Alive = { pid: 50, pgid: 50, birth: born("10:00:03") };
+    const { result, asked, stopped, count } = await passes(
+      indexRow({ marker_pids: [50] }),
+      [
+        { alive: [leader, { ...stranger, marked: false }] },
+        { alive: [{ ...stranger, marked: null }] },
+      ],
+      { frozen: { ...point(60_000_000_000n), inheritedFrom: null, successorOf: null } },
+    );
+    expect(asked).toEqual([50]);
+    expect(stopped).toEqual([]);
+    expect(result).toBe("released");
+    expect(count).toBe(2);
+  });
+
+  it("a row the daemon wrote since counts as a whole: its captures, and its hint and doubt about ids an earlier pass had settled", async () => {
+    const hints = { uncertain_leaders: [40], marker_pids: [50] };
+    const row = indexRow(hints);
+    const own = { pid: 60, birth: born("10:00:07") };
+    const update = indexRow({
+      ...hints,
+      captured: [...row.captured, { ...own, pgid: NO_GROUP_BASIS }],
+      late_attempts: 1,
+    });
+    const { result, asked, stopped, report } = await passes(row, [
+      { alive: [leader, { pid: 50, pgid: 50, birth: born("10:00:03") }], next: update },
+      {
+        alive: [
+          { pid: 43, pgid: 40, birth: born("10:20:05") }, // of a later leader nobody could tell
+          { pid: 50, pgid: 50, birth: born("10:20:00"), marked: true },
+          { ...own, pgid: 60 },
+        ],
+      },
+    ]);
+    expect(stopped).toEqual([50, 60]);
+    expect(asked).toEqual([50, 50]);
+    expect(result).toBe("unresolved");
+    expect(report?.detail).toBe("1 known member(s) could not be identified");
+  });
+
+  it("a group that one pass saw replaced stays out, though a row written since still names it", async () => {
+    const own: Alive = { pid: 41, pgid: 41, birth: born("10:00:02") };
+    const stranger: Alive = { pid: 40, pgid: 40, birth: born("11:00:00") };
+    const theirs: Alive = { pid: 43, pgid: 40, birth: born("11:00:05") };
+    const { result, stopped, count } = await passes(indexRow(), [
+      { alive: [own, stranger, theirs], next: indexRow({ late_attempts: 1 }) },
+      { alive: [theirs] },
+    ]);
+    expect(stopped).toEqual([]);
+    expect(result).toBe("reaped");
+    expect(count).toBe(2);
   });
 
   it("caps a child by its parent's current record, or by the cached value once that record is gone", () => {

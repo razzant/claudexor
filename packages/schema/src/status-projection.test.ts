@@ -318,7 +318,7 @@ describe("continuityLabel (INV-137 disclosure line)", () => {
     const laneSwitchedFrom = { harness: "claude", profileId: "work" };
     for (const kind of ["fresh", "packet", "native_resume"] as const)
       expect(continuityLabel({ kind, laneSwitchedFrom, degraded: true })).toBe(
-        `${line} · switched from claude`,
+        `${line} · switched from claude (work)`,
       );
     expect(continuityLabel({ kind: "fresh", degraded: false })).toBeNull();
   });

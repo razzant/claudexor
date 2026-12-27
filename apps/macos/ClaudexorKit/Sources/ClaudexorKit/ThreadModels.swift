@@ -162,7 +162,8 @@ public struct ThreadTurnContinuity: Codable, Sendable, Equatable {
     /// discloses; a `native_resume` on ANOTHER lane means the session was MOVED there
     /// mid-run; in-lane resume/fresh say nothing.
     public var disclosure: String? {
-        let switched = laneSwitchedFrom.map { " · switched from \($0.harness)" } ?? ""
+        let profile = laneSwitchedFrom?.profileId.map { " (\($0))" } ?? ""
+        let switched = laneSwitchedFrom.map { " · switched from \($0.harness)\(profile)" } ?? ""
         if degraded == true { return "earlier messages could not be passed to the model\(switched)" }
         if kind == "native_resume", let from = laneSwitchedFrom {
             return "continued natively on another account · session moved from \(from.profileId ?? from.harness)"

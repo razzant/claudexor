@@ -20,7 +20,11 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { interactionChannelFromSpec, type HarnessAdapter } from "@claudexor/core";
+import {
+  interactionChannelFromSpec,
+  RESUME_SESSION_MISSING,
+  type HarnessAdapter,
+} from "@claudexor/core";
 import { createFakeHarness, type FakeKind } from "@claudexor/harness-fake";
 import { continuityLabel, type HarnessEvent, type QuotaSnapshot } from "@claudexor/schema";
 import {
@@ -156,7 +160,13 @@ const finalAnswer = (runDir: string): readonly string[] =>
  * window ends once it is at work, or before it opens a session; it does not name the session it
  * answers in, or names another one; or this happens while it is at work. */
 type Try =
-  readonly Frame[] | "spent" | "unopened" | "unnamed" | "another" | (() => void | Promise<void>);
+  | readonly Frame[]
+  | "spent"
+  | "unopened"
+  | "unnamed"
+  | "another"
+  | "missing"
+  | (() => void | Promise<void>);
 
 interface Message extends Omit<Partial<Scenario>, "profiles" | "storeRoot" | "input" | "script"> {
   input?: Partial<RunInput>;
@@ -225,6 +235,11 @@ function conversation(threads: SqlThreadStore, storeRoot: string, accounts: stri
         refusing[session] ??
         (tryOfProfile === 1 ? first : undefined);
       if (comes === "unopened") return yield* limit(ctx.emit);
+      if (comes === "missing") {
+        yield ctx.emit({ type: "error", error: "fixture: resume refused" });
+        const payload = { code: RESUME_SESSION_MISSING, native_session_id: resume };
+        return void (yield ctx.emit({ type: "completed", payload }));
+      }
       if (comes === "spent") {
         keep("");
         return yield* spentAtWork(ctx, session);
@@ -384,7 +399,7 @@ it.each([
         summarized: false,
         lane_switched_from: { harness_id: "claude", profile_id: "a" },
       });
-      expect(second.line).toBe("continued with thread context · 1 turn · switched from claude");
+      expect(second.line).toBe("continued with thread context · 1 turn · switched from claude (a)");
       const third = await send("third question");
       expect(third.calls).toEqual([["b", "sid-b2", []]]);
       expect(third.stamp).toMatchObject({ kind: "native_resume" });
@@ -705,7 +720,7 @@ it.each<[mode: "ask" | "agent", where: string, route: Message]>([
         { kind: "packet", packet_turns: 1 },
         { kind: "packet", packet_turns: 2, summarized: false, lane_switched_from: from },
       ]);
-      expect(third.line).toBe("continued with thread context · 2 turns · switched from claude");
+      expect(third.line).toBe("continued with thread context · 2 turns · switched from claude (a)");
     }),
 );
 
@@ -729,7 +744,7 @@ it("an account goes on with the work without the thread's record: the turn says 
       { kind: "packet", packet_turns: 0, degraded: true, reason: expect.any(String) },
     ]);
     expect(second.line).toBe(
-      "earlier messages could not be passed to the model · switched from claude",
+      "earlier messages could not be passed to the model · switched from claude (a)",
     );
   }));
 
@@ -900,6 +915,50 @@ it("after Plan opens the wrong session, the next turn gets the whole thread in a
     expect(third.records[0]).toContain("The turn ended without a final answer.");
   }));
 
+it.each(["resume home", "fresh home", "pin work"])(
+  "after Plan retires the missing Codex chat, disclose the last answering account (%s)",
+  (next) =>
+    inThread(["home", "work"], async ({ id, threads, send }) => {
+      const harnessId = "codex";
+      const fresh = next === "fresh home";
+      const back = next === "pin work";
+      await send(ONE, { harnessId, pinned: "home", tries: { home: fresh ? ["unnamed"] : [] } });
+      await send(TWO, { harnessId, pinned: "work" });
+      const plan = await send(THREE, {
+        harnessId,
+        mode: "plan",
+        capabilities: { plan: true },
+        pinned: "work",
+        tries: { work: ["missing"] },
+      });
+      expect(plan.result.lifecycle).toBe("failed");
+      expect(plan.calls).toEqual([["work", "sid-work2", []]]);
+      expect(plan.result.summary).toContain("The saved local chat is missing.");
+      expect(threads.laneCheckpoint(id, harnessId, "work")).toBeNull();
+      expect(threads.accountBindings(id)).toEqual(fresh ? {} : { codex: "home" });
+      const ask = await send("fourth question", { harnessId, pinned: back ? "work" : undefined });
+      const missed = fresh || back ? [ONE, TWO, THREE] : [TWO, THREE];
+      expect(ask.calls).toEqual([
+        [back ? "work" : "home", fresh || back ? null : "sid-home1", missed],
+      ]);
+      expect(ask.records[0]).toContain(`work answers: ${TWO}`);
+      expect(ask.told).toMatchObject([
+        {
+          kind: "packet",
+          lane_switched_from: back ? null : { harness: harnessId, profileId: "work" },
+        },
+      ]);
+      expect(ask.stamp).toMatchObject({
+        packet_turns: missed.length,
+        lane_switched_from: back ? null : { harness_id: harnessId, profile_id: "work" },
+      });
+      expect(ask.line).toBe(
+        `continued with thread context · ${missed.length} turns` +
+          (back ? "" : " · switched from codex (work)"),
+      );
+    }),
+);
+
 it("a store that cannot take the mark: the message succeeds, and every session is told it again", () =>
   inThread(["a", "b"], async ({ send }) => {
     await send(ONE);
@@ -915,7 +974,7 @@ it("a message that failed on one account: the next one still shows that it goes 
     await send(ONE);
     await send(TWO, { refusing: { a: LOGIN_REFUSED }, pinned: "a" });
     const third = await send(THREE, { pinned: "b" });
-    expect(third.line).toBe("continued with thread context · 2 turns · switched from claude");
+    expect(third.line).toBe("continued with thread context · 2 turns · switched from claude (a)");
   }));
 
 const [MAIN, OTHER] = ["fake-success", "fake-session"] as const;
@@ -1147,7 +1206,7 @@ it("a record that cannot be written is shown on the turn, and the thread does no
       degraded: true,
     });
     expect(second.line).toBe(
-      "earlier messages could not be passed to the model · switched from claude",
+      "earlier messages could not be passed to the model · switched from claude (a)",
     );
     expect(threads.resumeMap(id, "b")).toEqual({});
     expect(threads.laneCheckpoint(id, "claude", "b")).toBeNull();

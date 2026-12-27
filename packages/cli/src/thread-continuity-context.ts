@@ -190,6 +190,7 @@ export function threadContinuityContext(input: {
     profileId,
     recordedRunDir,
     priorTurns,
+    ...(!complete ? { incompleteOrder: true as const } : {}),
     // Latest marked turn first, by execution order. A migrated login can also have a
     // mirror without a profile id. Neither the order of writes nor their dates prove who answered.
     laneCheckpoints: (complete ? [...threads.laneCheckpointsForThread(threadId)] : [])
