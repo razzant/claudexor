@@ -12,6 +12,7 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { waitForRead } from "@claudexor/core";
 import { emitBestEffort, type EventLog } from "@claudexor/event-log";
 import {
   RunResumable,
@@ -77,6 +78,8 @@ export function forRun(
   runId: string,
   paths: { root: string; attemptsDir: string },
   log?: EventLog,
+  /** Awaited before an agent starts in a copy that a later run may continue in. */
+  onKeepable?: (folder: string) => Promise<void> | undefined,
 ) {
   const holder: EnvelopeHolder | null =
     input.continuation?.retain && keepable ? { runId, runDir: paths.root } : null;
@@ -108,8 +111,14 @@ export function forRun(
       const adopt = holder ? (input.continuation?.adopt ?? null) : null;
       const env = await candidateEnvelope(wsm, holder, adopt, opts);
       if (adopt && env.id === adopt.envelope.id) adopted.add(env.id);
-      if (holder && readEnvelopeCustody(envelopeBaseOf(env))?.holder_run_id === holder.runId)
+      if (holder && readEnvelopeCustody(envelopeBaseOf(env))?.holder_run_id === holder.runId) {
         pending.set(env.id, { wsm, env, runs: [] });
+        const recorded = onKeepable?.(env.worktree_path);
+        // A stop does not wait for the record: the copy is settled with the run as usual.
+        if (recorded && opts.signal)
+          await waitForRead(recorded, opts.signal).finally(() => throwIfCancelled(opts.signal));
+        else await recorded;
+      }
       return env;
     },
     settle: async (

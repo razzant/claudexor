@@ -5,6 +5,7 @@
  */
 import {
   compareProcessIdentity,
+  readRunningProcess,
   type AsyncProcessIdentityReader,
   type KnownProcessIdentity,
   type ProcessIdentity,
@@ -39,6 +40,11 @@ export class RunScopeOwner {
     return entry;
   }
 
+  /** The rows an earlier life opened, whatever owner they name. */
+  earlier(): RunScopeEntry[] {
+    return this.entries().filter((entry) => !this.opened.has(entry));
+  }
+
   /**
    * This daemon's own identity. A read that failed is no fact about it (on a loaded
    * Mac the helper outlasts its budget), so the next caller asks again; once it is
@@ -54,14 +60,18 @@ export class RunScopeOwner {
   }
 
   /** Whether a recorded owner still runs, asked for many rows at once: those of one
-   * daemon share one read. An owner nobody recorded is no proof of life. */
-  liveness(): (owner: KnownProcessIdentity | null) => Promise<boolean> {
+   * daemon share the one read there is. Null when that cannot be read. An owner nobody
+   * recorded is no proof of life, nor is one that ended and was never collected. */
+  liveness(
+    compare = compareProcessIdentity,
+  ): (owner: KnownProcessIdentity | null) => Promise<boolean | null> {
     const reads = new Map<number, Promise<ProcessIdentity>>();
     return async (owner) => {
       if (!owner) return false;
-      const read = reads.get(owner.pid) ?? this.identity.read(owner.pid);
+      const read = reads.get(owner.pid) ?? readRunningProcess(this.identity, owner.pid);
       reads.set(owner.pid, read);
-      return compareProcessIdentity(owner, await read) === "same";
+      const verdict = compare(owner, await read);
+      return verdict === "unknown" ? null : verdict === "same";
     };
   }
 }

@@ -9,6 +9,7 @@ import {
   DARWIN_COMPLETENESS_LIMIT,
   ScopeReaper,
   reapScopeMembers,
+  type ScopeReapOptions,
 } from "./process-scope-census.js";
 import {
   LINUX_CONCURRENCY,
@@ -32,11 +33,19 @@ import {
 import {
   createAsyncProcessIdentityReader,
   type AsyncProcessIdentityReader,
+  type KnownProcessIdentity,
   type ProcessIdentity,
 } from "./process-identity.js";
 
 const A = mintRunScopeMarker();
 const B = mintRunScopeMarker();
+
+/** A `/proc/<pid>/stat` with the state of the main thread and the number of threads left as
+ * `told`: "Z 1" of a process that ended as a whole. */
+const statText = (pid: number, told: string): string => {
+  const [state, threads] = told.split(" ");
+  return `${pid} (a) b) ${state} 1 ${pid} ${pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 ${threads} 0 1 0 0 0\n`;
+};
 
 /**
  * Deterministic fake kernel: processes carry a marker and a birth token; the
@@ -297,7 +306,9 @@ describe("reapScopeMembers (fake kernel)", () => {
     });
     const outcome = await reapWith(world, A);
     expect(outcome.settled).toBe(false);
-    expect(outcome.unreadable).toEqual([{ pid: 101, reason: "identity_permission_denied" }]);
+    expect(outcome.unreadable).toEqual([
+      { pid: 101, reason: "identity_permission_denied", confirmed: true },
+    ]);
     expect(outcome.ended.map((m) => m.pid)).toEqual([100]);
     expect(world.signals.some((s) => s.pid === 101)).toBe(false);
   });
@@ -533,6 +544,7 @@ function reapCaptured(
   captured: CapturedProcess[],
   scopeStart: string | null = T0,
   settledAt?: string,
+  extra: Partial<ScopeReapOptions> = {},
 ) {
   return new ScopeReaper().reap({
     marker: A,
@@ -549,6 +561,7 @@ function reapCaptured(
     probeIntervalMs: 250,
     excludePids: [1, 4242],
     platform: "darwin",
+    ...extra,
   });
 }
 
@@ -822,6 +835,15 @@ describe("root groups known by leader identity (fix round 2 item 10)", () => {
     void T_OPEN;
   });
 
+  it("takes a verdict for the process it was measured on, also in a damaged record", () => {
+    const damaged = { pgid: 100, leaderPid: 300, leaderBirth: null };
+    const found = capturedCandidates([], [{ pid: 300, ppid: 1, pgid: 300, birth: T1 }], T0, {
+      rootGroups: [{ ...damaged, leaderIdentity: identity(100, "100") }],
+      leaderVerdict: new Map([[100, "same"]]),
+    });
+    expect([...found.candidates, ...found.recorded]).toEqual([]);
+  });
+
   describe("through the reap", () => {
     const opened = new Date("Mon Oct 12 17:00:00 2026").toISOString();
     const leader = identity(100, "100");
@@ -873,13 +895,24 @@ describe("root groups known by leader identity (fix round 2 item 10)", () => {
       expect(world.signals).toEqual([]);
     });
 
-    it("keeps a group whose leader moved away: the leader's birth still holds its id", async () => {
-      const world = tableWorld({ rows: [rows[1]!, { ...rows[0]!, pgid: 700 }], coopLethal: true });
+    it("ends a leader that moved away with the group whose id it holds, and nobody of its new group", async () => {
+      const stranger = { ...rows[0]!, pid: 700, pgid: 700 };
+      const moved = { ...rows[0]!, pgid: 700 };
+      const world = tableWorld({ rows: [rows[1]!, moved, stranger], coopLethal: true });
       const outcome = await reap(world, { ...leader, processGroupId: 700 });
       expect(outcome.reusedGroups).toEqual([]);
-      expect(world.signals.filter((s) => s.pid === 150).length).toBeGreaterThan(0);
-      expect(outcome.ended.map((m) => m.pid)).toEqual([150]);
+      expect(world.signals.map((sent) => sent.pid)).toEqual([100, 150]);
+      expect(outcome.ended.map((m) => m.pid)).toEqual([100, 150]);
       expect(outcome.settled).toBe(true);
+
+      // Alone, with its group empty: found by its identity, never taken for ended.
+      const alone = tableWorld({ rows: [moved], immortal: [100] });
+      const kept = await reap(alone, { ...leader, processGroupId: 700 });
+      expect(kept.survivors.map((m) => m.pid)).toEqual([100]);
+      expect(kept.settled).toBe(false);
+      const other = tableWorld({ rows: [moved] });
+      expect((await reap(other, identity(100, "999"))).settled).toBe(true);
+      expect(other.signals).toEqual([]);
     });
   });
 });
@@ -1025,6 +1058,515 @@ describe("reapScopeMembers with recorded sources (fake table)", () => {
       expect(outcome.settled).toBe(true);
       expect(world.signals).toEqual([]);
     }
+  });
+});
+
+/** A read that never answers, and the settlement deadline that passes while it is awaited. */
+function hungRead() {
+  let expire!: () => void;
+  const expired = new Promise<void>((resolve) => (expire = resolve));
+  const read = <T>(): Promise<T> => {
+    expire();
+    return new Promise<T>(() => {});
+  };
+  return { read, deadlineTimer: () => expired };
+}
+
+describe("a member a reap could not end (#888)", () => {
+  const known = (pid: number, token = "1"): ProcessIdentity => ({
+    status: "known",
+    pid,
+    platform: "linux",
+    source: "procfs_stat",
+    startToken: `linux:${token}`,
+    processGroupId: pid,
+  });
+  const failed = async (pid: number): Promise<ProcessIdentity> => ({
+    status: "unknown",
+    pid,
+    platform: "linux",
+    reason: "helper_failed",
+  });
+  /** A harness root recorded at its spawn: its group, and its leader's identity. */
+  const rootGroups = [
+    {
+      pgid: 100,
+      leaderPid: 100,
+      leaderBirth: null,
+      leaderIdentity: known(100) as KnownProcessIdentity,
+    },
+  ];
+  /** The marker census that saw 210, and what a fresh read of its marker then says. */
+  const seenWith = (carries: boolean): ScopeCensusReader => ({
+    census: async (markers) => ({
+      status: "ok",
+      members: new Map(markers.map((marker) => [marker, [210]])),
+      unreadable: 0,
+    }),
+    confirm: async () => carries,
+  });
+  type World = Pick<ReturnType<typeof fakeWorld>, "identity">;
+  /** The world's identity reader, whose `n`th read is answered by `odd`. */
+  const nthRead = (world: World, n: number, odd: AsyncProcessIdentityReader["read"]) => {
+    let reads = 0;
+    const read = (pid: number) => (++reads === n ? odd(pid) : world.identity.read(pid));
+    return { identity: { read } };
+  };
+
+  it.each<[string, (world: World) => Partial<ScopeReapOptions>, string, string[]]>([
+    [
+      "its second birth read fails",
+      (world) => nthRead(world, 2, failed),
+      "identity_helper_failed",
+      [],
+    ],
+    [
+      "its second birth read runs out of time",
+      (world) => {
+        const { read, deadlineTimer } = hungRead();
+        return { ...nthRead(world, 2, read), deadlineTimer };
+      },
+      "identity_unread_in_time",
+      [],
+    ],
+    [
+      "its birth cannot be read after the signal",
+      (world) => nthRead(world, 3, failed),
+      "identity_unreadable",
+      ["SIGTERM"],
+    ],
+    [
+      "the system refuses the signal",
+      () => ({
+        signal: () => {
+          throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+        },
+      }),
+      "signal_failed:EPERM",
+      [],
+    ],
+  ])("is proven the scope's when %s", async (_when, over, reason, signals) => {
+    const world = fakeWorld({ procs: [{ pid: 100, marker: A }] });
+    const outcome = await reapWith(world, A, over(world));
+    expect(outcome.unreadable).toEqual([{ pid: 100, reason, confirmed: true }]);
+    expect(outcome.settled).toBe(false);
+    expect(world.signals.map((sent) => sent.signal)).toEqual(signals);
+  });
+
+  it.each([null, false, "nothing in time"])(
+    "is only a sighting when its birth is unreadable and its marker read says %s",
+    async (carries) => {
+      const world = fakeWorld({ procs: [{ pid: 100, marker: A }], identityUnreadable: [100] });
+      const { read, deadlineTimer } = hungRead();
+      const outOfTime = typeof carries === "string";
+      const confirm = async () => (outOfTime ? read<boolean>() : carries);
+      const outcome = await reapWith(world, A, {
+        census: { ...world.census, confirm },
+        ...(outOfTime ? { deadlineTimer } : {}),
+      });
+      expect(outcome.unreadable).toEqual([{ pid: 100, reason: "identity_permission_denied" }]);
+      expect(world.signals).toEqual([]);
+    },
+  );
+
+  it("is waited for to the deadline and no longer", async () => {
+    const world = fakeWorld({ procs: [{ pid: 100, marker: A }], immortal: [100] });
+    const outcome = await reapWith(world, A, { graceMs: 600, deadlineMs: 600 });
+    expect(outcome).toMatchObject({ incomplete: true, survivors: [{ pid: 100 }] });
+    expect(world.now()).toBe(600);
+    // The hard signal was due at that very moment: a deadline comes before it.
+    expect(world.signals.map((sent) => sent.signal)).toEqual(["SIGTERM"]);
+  });
+
+  describe("and was recorded for the scope", () => {
+    const mine: ProcessTableRow = { pid: 210, ppid: 1, pgid: 200, birth: T1 };
+    const captured: CapturedProcess[] = [
+      { pid: 200, pgid: 200, birth: T1 },
+      { pid: 210, pgid: 200, birth: T1 },
+    ];
+    const withRow = (world: ReturnType<typeof tableWorld>, row: ProcessTableReader["row"]) => ({
+      table: { ...world.table, row },
+    });
+
+    it("is proven by its own birth, a member known by its group alone is not", async () => {
+      const world = tableWorld({ rows: [mine], unreadable: [210] });
+      expect((await reapCaptured(world, captured)).unreadable).toEqual([
+        { pid: 210, reason: "birth_unreadable", confirmed: true },
+      ]);
+      expect((await reapCaptured(world, captured.slice(0, 1))).unreadable).toEqual([
+        { pid: 210, reason: "birth_unreadable" },
+      ]);
+      expect(world.signals).toEqual([]);
+    });
+
+    it("stays proven when time runs out before it is read again", async () => {
+      const world = tableWorld({ rows: [mine] });
+      const { read, deadlineTimer } = hungRead();
+      const late = { ...withRow(world, () => read()), deadlineTimer };
+      const outcome = await reapCaptured(world, captured, T0, undefined, late);
+      expect(outcome.unreadable).toEqual([
+        { pid: 210, reason: "birth_unread_in_time", confirmed: true },
+      ]);
+      expect(world.signals).toEqual([]);
+    });
+
+    it("stays proven when time runs out while a group's leader is read", async () => {
+      const leader: ProcessTableRow = { pid: 100, ppid: 1, pgid: 100, birth: T1 };
+      const child: ProcessTableRow = { pid: 150, ppid: 100, pgid: 100, birth: T1 };
+      const world = tableWorld({ rows: [leader, child, mine] });
+      const { read, deadlineTimer } = hungRead();
+      const outcome = await reapCaptured(world, captured, T0, undefined, {
+        rootGroups,
+        identity: { read },
+        deadlineTimer,
+      });
+      // Whose the group is stays unknown: nothing is said about its members.
+      expect(outcome).toMatchObject({ incomplete: true, reusedGroups: [], survivors: [] });
+      expect(outcome.unreadable).toEqual([
+        { pid: 210, reason: "birth_unread_in_time", confirmed: true },
+      ]);
+      expect(world.signals).toEqual([]);
+    });
+
+    it("is proven by the identity recorded for a root, its group's members are not", async () => {
+      const leader: ProcessTableRow = { pid: 100, ppid: 1, pgid: 100, birth: T1 };
+      const child: ProcessTableRow = { pid: 150, ppid: 100, pgid: 100, birth: T1 };
+      const root = { rootGroups, identity: { read: async (pid: number) => known(pid) } };
+      const slow = tableWorld({ rows: [leader, child] });
+      const { read, deadlineTimer } = hungRead();
+      const cut = await reapCaptured(slow, [], T0, undefined, {
+        ...root,
+        ...withRow(slow, () => read()),
+        deadlineTimer,
+      });
+      expect(cut.unreadable).toEqual([
+        { pid: 100, reason: "birth_unread_in_time", confirmed: true },
+      ]);
+      const broken = tableWorld({ rows: [leader, child], unreadable: [100, 150] });
+      expect((await reapCaptured(broken, [], T0, undefined, root)).unreadable).toEqual([
+        { pid: 100, reason: "birth_unreadable", confirmed: true },
+        { pid: 150, reason: "birth_unreadable" },
+      ]);
+      expect([...slow.signals, ...broken.signals]).toEqual([]);
+    });
+
+    it.each<[string, boolean, AsyncProcessIdentityReader["read"]]>([
+      ["the marker it was seen with is gone at an exec", false, async (pid) => known(pid)],
+      ["its identity cannot be read", true, failed],
+      ["both prove it", true, async (pid) => known(pid)],
+    ])("is ended by its recorded birth, with one signal, when %s", async (_when, carries, read) => {
+      const world = tableWorld({ rows: [mine], coopLethal: true });
+      const outcome = await reapCaptured(world, captured, T0, undefined, {
+        census: seenWith(carries),
+        identity: {
+          read: async (pid) =>
+            world.isAlive(pid) ? read(pid) : { status: "missing", pid, platform: "linux" },
+        },
+      });
+      expect(world.signals).toEqual([{ pid: 210, signal: "SIGTERM" }]);
+      expect(outcome).toMatchObject({ settled: true, ended: [{ pid: 210 }], unreadable: [] });
+    });
+
+    it("stays proven by its marker when its recorded birth cannot be read again", async () => {
+      const world = tableWorld({ rows: [{ ...mine, birth: T2 }], unreadable: [210] });
+      const outcome = await reapCaptured(world, captured.slice(0, 1), T0, undefined, {
+        census: seenWith(true),
+        identity: { read: failed },
+      });
+      expect(outcome.unreadable).toEqual([
+        { pid: 210, reason: "identity_helper_failed", confirmed: true },
+      ]);
+      expect(world.signals).toEqual([]);
+    });
+  });
+
+  // On its first signal a process may drop the marker and leave the group it was found by. What
+  // was on disk by then is all that a later reap, the next daemon's included, knows it by.
+  describe("because it is not on record yet", () => {
+    const line: ProcessTableRow = { pid: 210, ppid: 1, pgid: 200, birth: T1 };
+    const awaits = { pid: 210, reason: "signal_awaits_record", confirmed: true };
+    /** What could go on by itself has gone on. */
+    const settled = () => new Promise((resolve) => setImmediate(resolve));
+    /** A reap that finds 210 by its marker alone, or by its recorded group alone. */
+    const reapBy = (
+      by: "marker" | "group",
+      world: ReturnType<typeof tableWorld>,
+      over: Partial<ScopeReapOptions>,
+    ) =>
+      reapCaptured(
+        world,
+        by === "group" ? [{ pid: 200, pgid: 200, birth: T1 }] : [],
+        T0,
+        undefined,
+        {
+          ...(by === "marker" ? { census: seenWith(true) } : {}),
+          identity: {
+            read: async (pid) =>
+              world.isAlive(pid) ? known(pid) : { status: "missing", pid, platform: "linux" },
+          },
+          sleep: async (ms) => {
+            await world.sleep(ms);
+            await settled();
+          },
+          ...over,
+        },
+      );
+
+    it.each(["marker", "group"] as const)(
+      "is signalled once it is, by the birth it was found with (by its %s)",
+      async (by) => {
+        const world = tableWorld({ rows: [line] });
+        const told: unknown[] = [];
+        const sent: unknown[] = [];
+        let written!: (written: boolean) => void;
+        const outcome = await reapBy(by, world, {
+          onProven: (...process) => {
+            told.push(process);
+            return new Promise((resolve) => (written = resolve));
+          },
+          signal: (pid, signal) => {
+            sent.push([pid, signal, world.now()]);
+            world.signal(pid, signal);
+          },
+          sleep: async (ms) => {
+            await world.sleep(ms);
+            if (world.now() === 1_500) written(true);
+            await settled();
+          },
+        });
+        expect(told).toEqual([[210, T1]]);
+        // The write outlasted the grace of a second, and takes nothing from the process's own.
+        expect(sent).toEqual([
+          [210, "SIGTERM", 1_500],
+          [210, "SIGKILL", 2_500],
+        ]);
+        expect(outcome).toMatchObject({ settled: true, ended: [{ pid: 210 }], unreadable: [] });
+      },
+    );
+
+    it.each(["fails", "breaks", "comes too late"])(
+      "is left alone, and holds the reap open, when the write %s",
+      async (how) => {
+        const world = tableWorld({ rows: [line], coopLethal: true });
+        let write!: (written: boolean) => void;
+        const outcome = await reapBy("marker", world, {
+          onProven: () =>
+            new Promise((resolve, reject) => {
+              write = resolve;
+              if (how === "fails") resolve(false);
+              if (how === "breaks") reject(new Error("no space left"));
+            }),
+        });
+        expect(outcome).toMatchObject({ settled: false, survivors: [], unreadable: [awaits] });
+        write(true);
+        await settled();
+        expect(world.signals).toEqual([]);
+      },
+    );
+
+    /** 210 runs until the step `last`; from then on its child 211 does, and 210 is nobody's number
+     * or, `reused`, a stranger's. */
+    const forking = (last: string, reused: boolean) => {
+      const world = tableWorld({ rows: [line, { ...line, pid: 211 }], coopLethal: true });
+      let forked = false;
+      const reached = (step: string) => void (forked ||= step === last);
+      const holder = (pid: number): ProcessTableRow | null => {
+        if (world.isAlive(pid) && forked === (pid === 211)) return { ...line, pid };
+        return reused && forked && pid === 210 ? { ...line, pgid: 210, birth: T2 } : null;
+      };
+      const ours = (pid: number) => holder(pid)?.birth === T1;
+      const told: number[] = [];
+      const census: ScopeCensusReader = {
+        census: async (markers) => ({
+          status: "ok",
+          members: new Map(markers.map((marker) => [marker, [210, 211].filter(ours)])),
+          unreadable: 0,
+        }),
+        confirm: async (pid) => {
+          reached("marker read");
+          return ours(pid);
+        },
+      };
+      const read = async (pid: number): Promise<ProcessIdentity> => {
+        reached("first read");
+        const row = holder(pid);
+        return row ? known(pid, row.birth) : { status: "missing", pid, platform: "linux" };
+      };
+      const table: ProcessTableReader = {
+        // The first look is over last: the process is gone by then, and nobody waits.
+        snapshot: async () => {
+          await settled();
+          return [210, 211].flatMap((pid) => holder(pid) ?? []);
+        },
+        row: async (pid) => {
+          reached("birth read");
+          return holder(pid);
+        },
+      };
+      const onProven = async (pid: number) => {
+        told.push(pid);
+        reached("record");
+        return true;
+      };
+      return { world, told, census, over: { identity: { read }, table, onProven } };
+    };
+
+    it.each(
+      [false, true].flatMap((reused) =>
+        (
+          [
+            ["marker", "first read", [211]],
+            ["marker", "marker read", [211]],
+            ["marker", "birth read", [211]],
+            ["marker", "record", [210, 211]],
+            ["group", "birth read", [211]],
+            ["group", "record", [210, 211]],
+          ] as const
+        ).map(([by, last, recorded]) => ({ by, last, reused, recorded })),
+      ),
+    )(
+      "found by its $by is gone at its $last (number reused: $reused): what it forked is looked for all the same",
+      async ({ by, last, reused, recorded }) => {
+        const { world, told, census, over } = forking(last, reused);
+        const outcome = await reapBy(by, world, by === "marker" ? { ...over, census } : over);
+        expect(told).toEqual(recorded);
+        expect(world.signals).toEqual([{ pid: 211, signal: "SIGTERM" }]);
+        expect(outcome).toMatchObject({ settled: true, ended: [{ pid: 211 }], unreadable: [] });
+      },
+    );
+
+    it("whose birth cannot be read has lost its marker: it stays a sighting, its child is ended", async () => {
+      const { world, census, over } = forking("marker read", true);
+      const read = (pid: number) => (pid === 210 ? failed(pid) : over.identity.read(pid));
+      const outcome = await reapBy("marker", world, { ...over, census, identity: { read } });
+      expect(world.signals).toEqual([{ pid: 211, signal: "SIGTERM" }]);
+      expect(outcome).toMatchObject({ settled: false, ended: [{ pid: 211 }] });
+      expect(outcome.unreadable).toEqual([{ pid: 210, reason: "identity_helper_failed" }]);
+    });
+
+    it("shows no marker for a moment, at an exec: the next look takes it up", async () => {
+      const world = tableWorld({ rows: [line], coopLethal: true });
+      let reads = 0;
+      const outcome = await reapBy("marker", world, {
+        census: {
+          census: async (markers) => ({
+            status: "ok",
+            members: new Map(markers.map((marker) => [marker, [210].filter(world.isAlive)])),
+            unreadable: 0,
+          }),
+          confirm: async () => ++reads > 1,
+        },
+        onProven: async () => true,
+      });
+      expect(world.signals).toEqual([{ pid: 210, signal: "SIGTERM" }]);
+      expect(outcome).toMatchObject({ settled: true, ended: [{ pid: 210 }], unreadable: [] });
+    });
+
+    it.each([
+      ["leaves the reap open", async () => true, 2],
+      ["is nothing to a reap that keeps no record", undefined, 1],
+    ])("gone again at every look, it %s", async (_what, onProven, looks) => {
+      let next = 300;
+      const outcome = await reapBy("marker", tableWorld({ rows: [] }), {
+        census: {
+          ...seenWith(true),
+          census: async (markers) => ({
+            status: "ok",
+            members: new Map(markers.map((marker) => [marker, [next++]])),
+            unreadable: 0,
+          }),
+        },
+        onProven,
+      });
+      expect(next - 300).toBe(looks);
+      expect(outcome).toMatchObject({ settled: !onProven, survivors: [], unreadable: [] });
+    });
+
+    it("holds up nobody who is", async () => {
+      const world = tableWorld({ rows: [line, { ...line, pid: 220 }] });
+      const outcome = await reapBy("group", world, {
+        onProven: (pid) => (pid === 210 ? new Promise(() => {}) : undefined),
+      });
+      expect(world.signals).toEqual([
+        { pid: 220, signal: "SIGTERM" },
+        { pid: 220, signal: "SIGKILL" },
+      ]);
+      expect(outcome).toMatchObject({ ended: [{ pid: 220 }], unreadable: [awaits] });
+    });
+
+    it.each<[string, boolean, string[], unknown[]]>([
+      ["ended all the same on a host without `ps`", true, ["SIGTERM"], []],
+      ["left alone else", false, [], [{ ...awaits, reason: "birth_unreadable" }]],
+    ])("and `ps` does not tell its birth: %s", async (_what, missing, signals, unreadable) => {
+      const world = tableWorld({ rows: [line], unreadable: [210], coopLethal: true });
+      const onProven = vi.fn(async () => true);
+      const table = { ...world.table, missing: () => missing };
+      const outcome = await reapBy("marker", world, { table, onProven });
+      expect(world.signals.map(({ signal }) => signal)).toEqual(signals);
+      expect(outcome.unreadable).toEqual(unreadable);
+      expect(onProven).not.toHaveBeenCalled();
+    });
+  });
+
+  // A container whose pid 1 collects nobody keeps every ended orphan as a zombie for good. `Z`
+  // is told of the main thread alone, though: the others may go on and change files.
+  describe("because it had ended and nobody collected it", () => {
+    /** The Linux reader, and what the kernel tells it of each process. */
+    const linux = (told: (pid: number) => string) => ({
+      identity: createAsyncProcessIdentityReader({
+        platform: "linux",
+        readTextFile: async (path) => {
+          const pid = Number(path.split("/")[2]);
+          return statText(pid, told(pid));
+        },
+      }),
+    });
+    const line: ProcessTableRow = { pid: 100, ppid: 1, pgid: 100, birth: T1 };
+
+    it.each([
+      ["no thread is left", ["S 3", "Z 1"], ["SIGTERM"], { settled: true, ended: [{ pid: 100 }] }],
+      [
+        "the others end by the hard signal",
+        ["S 3", "Z 2", "Z 1"],
+        ["SIGTERM", "SIGKILL"],
+        { settled: true, ended: [{ pid: 100 }] },
+      ],
+      [
+        "the others go on",
+        ["S 3", "Z 2"],
+        ["SIGTERM", "SIGKILL"],
+        { settled: false, ended: [], survivors: [{ pid: 100 }] },
+      ],
+    ])("is ended only with all its threads: %s", async (_when, afterSignals, signals, result) => {
+      const seen = fakeWorld({ procs: [{ pid: 100, marker: A }], immortal: [100] });
+      const recorded = tableWorld({ rows: [line], immortal: [100] });
+      const told = (world: { signals: unknown[] }) =>
+        linux(() => afterSignals[Math.min(world.signals.length, afterSignals.length - 1)]!);
+      expect(await reapWith(seen, A, told(seen))).toMatchObject(result);
+      expect(await reapCaptured(recorded, [line], T0, undefined, told(recorded))).toMatchObject(
+        result,
+      );
+      for (const world of [seen, recorded])
+        expect(world.signals.map((sent) => sent.signal)).toEqual(signals);
+    });
+
+    it("still vouches for the live members of its group", async () => {
+      const world = tableWorld({
+        rows: [line, { ...line, pid: 150 }],
+        immortal: [100],
+        coopLethal: true,
+      });
+      const outcome = await reapCaptured(world, [], T0, undefined, {
+        rootGroups,
+        ...linux((pid) => (pid === 100 ? "Z 1" : "S 1")),
+      });
+      expect(outcome).toMatchObject({
+        settled: true,
+        ended: [{ pid: 100 }, { pid: 150 }],
+        survivors: [],
+      });
+      expect(world.signals.map((sent) => sent.signal)).toEqual(["SIGTERM", "SIGTERM"]);
+    });
   });
 });
 
@@ -1708,5 +2250,38 @@ describe("createAsyncProcessIdentityReader seams", () => {
     expect((await linux.read(5)).status).toBe("missing");
     expect(await linux.read(6)).toMatchObject({ status: "unknown", reason: "permission_denied" });
     expect(await linux.read(7)).toMatchObject({ status: "known", startToken: "linux:4242" });
+  });
+
+  it("misses a Linux process that ended as a whole, not one whose main thread did (#888)", async () => {
+    const asked: string[] = [];
+    const reader = (answer: () => string, platform = "linux") =>
+      createAsyncProcessIdentityReader({
+        platform,
+        readTextFile: async (path) => {
+          asked.push(path);
+          return answer();
+        },
+      });
+    const running = (answer: () => string) => reader(answer).readRunning!(6);
+    expect(await running(() => statText(6, "Z 1"))).toMatchObject({ status: "missing" });
+    // Other threads are left, or that is not told for certain.
+    for (const told of ["Z 2", "Z 0", "Z 01", "Z x", "S 1"])
+      expect(await running(() => statText(6, told))).toMatchObject({ status: "known" });
+    expect(await running(() => statText(7, "Z 1"))).toMatchObject({ status: "unknown" });
+    const fails = (code: string) => () => {
+      throw Object.assign(new Error("x"), { code });
+    };
+    expect(await running(fails("ENOENT"))).toMatchObject({ status: "missing" });
+    expect(await running(fails("EIO"))).toMatchObject({ reason: "io_error" });
+
+    // It is one read, and the ordinary one still tells the birth of a zombie.
+    asked.length = 0;
+    const zombie = reader(() => statText(6, "Z 1"));
+    await zombie.readRunning!(6);
+    expect(asked).toEqual(["/proc/6/stat"]);
+    expect(await zombie.read(6)).toMatchObject({ status: "known", startToken: "linux:1" });
+    expect(await zombie.readRunning!(0)).toMatchObject({ reason: "invalid_pid" });
+    // macOS tells no such thing here, so nothing more is asked there.
+    expect(reader(() => "", "darwin").readRunning).toBeUndefined();
   });
 });

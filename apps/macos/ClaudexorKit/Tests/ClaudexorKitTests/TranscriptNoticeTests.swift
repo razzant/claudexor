@@ -44,6 +44,29 @@ import Testing
         #expect(reducer.textChars == notice.title.count + notice.text.count)
     }
 
+    /// #888: the engine's own typed status is the notice about an earlier run,
+    /// once; the same words from a harness or another engine status are not.
+    @Test func theEarlierRunWarningIsOneNoticeByItsTypedStatus() {
+        func status(_ seq: Int, source: String = "claudexor", phase: String) -> BusEnvelope {
+            BusEnvelope(seq: seq, kind: "harness.event", event: .object([
+                "type": .string("harness.event"),
+                "payload": .object([
+                    "type": .string("status"), "source": .string(source), "phase": .string(phase),
+                    "title": .string(TranscriptNotice.previousRunTitle), "text": .string("why"),
+                ]),
+            ]))
+        }
+        var reducer = TranscriptReducer()
+        let foreign = reducer.apply(status(1, source: "codex", phase: TranscriptNotice.previousRunId))
+        let other = reducer.apply(status(2, phase: "workspace.release_started"))
+        #expect(!foreign && !other && reducer.blocks.isEmpty)
+        let first = reducer.apply(status(3, phase: TranscriptNotice.previousRunId))
+        let again = reducer.apply(status(4, phase: TranscriptNotice.previousRunId))
+        #expect(first && !again)
+        #expect(reducer.blocks == [.notice(id: TranscriptNotice.previousRunId, TranscriptNotice(
+            title: TranscriptNotice.previousRunTitle, text: "why", warning: true))])
+    }
+
     @Test func anOverlongReceiptIsBoundedAndDisclosed() {
         var reducer = TranscriptReducer(blockCharCap: 100)
         let paths = (0..<50).map { "out/file-\($0).md" }

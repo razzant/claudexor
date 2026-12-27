@@ -1,9 +1,10 @@
 import Foundation
 
 /// An engine-authored line in a turn's transcript: never model speech and
-/// never a tool call. Today one event produces it, `workspace.prepared`
-/// (#563): what an isolated directory copy was prepared with, before its
-/// executor started.
+/// never a tool call. Two events produce it, both before the executor starts:
+/// `workspace.prepared` (#563), what an isolated directory copy was prepared
+/// with, and the engine's status that an earlier run may still have a process
+/// in this run's folder (#888).
 public struct TranscriptNotice: Sendable, Equatable {
     public var title: String
     public var text: String
@@ -21,6 +22,21 @@ public struct TranscriptNotice: Sendable, Equatable {
 
     /// The title the server timeline gives a `workspace.prepared` row.
     public static let preparedTitle = "Isolated workspace copy prepared"
+
+    /// The block id of the warning about earlier runs: a run has at most one.
+    public static let previousRunId = "workspace.previous_run_unconfirmed"
+
+    /// The title the server timeline gives that warning's row.
+    public static let previousRunTitle = "Previous run not confirmed stopped"
+
+    /// That warning from the engine's own `status` payload, recognized by its
+    /// typed source and phase. Nil for every other harness event.
+    public static func previousRun(_ payload: JSONValue?) -> TranscriptNotice? {
+        guard payload?["type"]?.stringValue == "status", payload?["source"]?.stringValue == "claudexor",
+              payload?["phase"]?.stringValue == previousRunId, let text = payload?["text"]?.stringValue
+        else { return nil }
+        return TranscriptNotice(title: previousRunTitle, text: text, warning: true)
+    }
 
     /// The `workspace.prepared` payload worded as the server timeline words it
     /// (the schema's `workspacePreparationSummary`; pinned by the

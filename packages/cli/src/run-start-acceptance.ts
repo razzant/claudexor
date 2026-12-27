@@ -28,3 +28,15 @@ export function acceptedPreRunFailure(status: number, body: unknown): DaemonRunO
     errorContext: problem.data.context,
   };
 }
+
+/**
+ * What a Stop makes of an accepted start whose run does not exist yet: its turn keeps the typed
+ * reason (INV-093). A job that holds a deadline cannot be replayed, even if Stop beat its deadline.
+ */
+export function stoppedBeforeRun(signal: AbortSignal, deadlineHeld: boolean): Error {
+  return Object.assign(new Error("Stopped before the run started."), {
+    code: typeof signal.reason === "string" ? signal.reason : "user_cancelled",
+    status: 409,
+    retryable: !deadlineHeld,
+  });
+}

@@ -121,6 +121,13 @@ function unknown(
   return { status: "unknown", pid, platform, reason };
 }
 
+/** The fields of a Linux proc stat from field 3 on; field 2, a name, may hold anything. */
+const statFields = (raw: string): string[] =>
+  raw
+    .slice(raw.lastIndexOf(")") + 2)
+    .trim()
+    .split(/ +/);
+
 /** Parse Linux proc stat fields 3 (state), 5 (pgrp), and 22 (starttime). */
 export function parseLinuxProcStatObservation(
   raw: string,
@@ -141,10 +148,7 @@ export function parseLinuxProcStatObservation(
   if (raw[firstSpace + 1] !== "(" || raw[commEnd + 1] !== " ") {
     return malformed("malformed_response");
   }
-  const fieldsFromState = raw
-    .slice(commEnd + 2)
-    .trim()
-    .split(/ +/);
+  const fieldsFromState = statFields(raw);
   const state = fieldsFromState[0];
   const processGroup = fieldsFromState[2];
   const startTicks = fieldsFromState[19];
@@ -449,7 +453,19 @@ export const defaultProcessIdentityService = new ProcessIdentityService();
 /** The asynchronous twin of {@link ProcessIdentityReader} for event-loop-bound owners. */
 export interface AsyncProcessIdentityReader {
   read(pid: number): Promise<ProcessIdentity>;
+  /**
+   * The same single read, to which a process that ended as a whole is missing. A Linux zombie
+   * keeps its pid and birth until its parent collects it, for good in a container whose pid 1
+   * collects nobody. Absent where the host does not tell that.
+   */
+  readRunning?(pid: number): Promise<ProcessIdentity>;
 }
+
+/** One read of a process as long as it runs ({@link AsyncProcessIdentityReader.readRunning}). */
+export const readRunningProcess = (
+  reader: AsyncProcessIdentityReader,
+  pid: number,
+): Promise<ProcessIdentity> => reader.readRunning?.(pid) ?? reader.read(pid);
 
 export interface AsyncProcessIdentityReaderOptions {
   platform?: string;
@@ -504,21 +520,27 @@ export function createAsyncProcessIdentityReader(
     options.darwinHelperPath === undefined ? bundledDarwinHelperPath() : options.darwinHelperPath;
   const readTextFile = options.readTextFile ?? ((path: string) => readFile(path, "utf8"));
   const runDarwinHelper = options.runDarwinHelper ?? executeDarwinHelperAsync;
+  const readLinux = async (pid: number, running: boolean): Promise<ProcessIdentity> => {
+    const missing = { status: "missing", pid, platform: "linux" } as const;
+    if (!validPositiveInteger(pid)) return unknown(pid, "linux", "invalid_pid");
+    try {
+      const raw = await readTextFile(`/proc/${pid}/stat`);
+      const { identity, linuxState } = parseLinuxProcStatObservation(raw, pid);
+      // `Z` is told of the main thread alone: others may go on and change files. The process
+      // has ended once that zombie is the one thread left (field 20).
+      return running && linuxState === "Z" && statFields(raw)[17] === "1" ? missing : identity;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ESRCH") return missing;
+      if (code === "EACCES" || code === "EPERM") return unknown(pid, "linux", "permission_denied");
+      return unknown(pid, "linux", "io_error");
+    }
+  };
   return {
+    ...(platform === "linux" ? { readRunning: (pid: number) => readLinux(pid, true) } : {}),
     async read(pid: number): Promise<ProcessIdentity> {
+      if (platform === "linux") return readLinux(pid, false);
       if (!validPositiveInteger(pid)) return unknown(pid, platform, "invalid_pid");
-      if (platform === "linux") {
-        try {
-          return parseLinuxProcStatObservation(await readTextFile(`/proc/${pid}/stat`), pid)
-            .identity;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException)?.code;
-          if (code === "ENOENT" || code === "ESRCH") return { status: "missing", pid, platform };
-          if (code === "EACCES" || code === "EPERM")
-            return unknown(pid, platform, "permission_denied");
-          return unknown(pid, platform, "io_error");
-        }
-      }
       if (platform === "darwin") {
         if (!darwinHelperPath) return unknown(pid, platform, "helper_unavailable");
         let execution: ProcessHelperExecution;

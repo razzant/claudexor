@@ -104,6 +104,9 @@ export async function ensureThreadWorktree(
     settleScope?: () => Promise<ScopeReapOutcome | null>;
     /** The release criterion (the daemon also reads the scope's index row). */
     quiet?: PreparationQuietRead;
+    /** Told the tree's address before anything there is released, made or run. A throw refuses
+     * the preparation and leaves all as it was. */
+    beforeUse?: (tree: string) => Promise<void>;
     /** Test seam: the platform whose step-boundary rule applies (`userLockStep`). */
     platform?: NodeJS.Platform;
   } = {},
@@ -114,6 +117,7 @@ export async function ensureThreadWorktree(
   }
   throwIfCancelled(signal);
   const path = preparedTree(projectRoot, threadId);
+  await options.beforeUse?.(path);
   const threadDir = dirname(path);
   // An unfinished preparation (stopped, or its daemon died midway) is released
   // first, or refused while what it started may still run.

@@ -16,6 +16,7 @@
  */
 import { execFile } from "node:child_process";
 import type { KnownProcessIdentity } from "./process-identity.js";
+import { psSelectionVanished, type PsRunFailure } from "./process-scope-readers.js";
 
 export interface ProcessTableRow {
   pid: number;
@@ -25,21 +26,23 @@ export interface ProcessTableRow {
   birth: string;
 }
 
-/** One descendant recorded while its run was live (persisted in the scope index). */
+/** One process recorded as the scope's own (persisted in the scope index): a descendant seen
+ * while its run was live, or one that a reap proved (`ScopeReapOptions.onProven`). */
 export interface CapturedProcess {
   pid: number;
   /** The process group it was seen in: a membership basis only above 1.
-   * {@link NO_GROUP_BASIS} once that group was proven empty. */
+   * {@link NO_GROUP_BASIS} once that group was proven empty, and for what a reap proved. */
   pgid: number;
   birth: string;
 }
 
 /**
- * The `pgid` of a captured row whose group was proven empty (its leader closed
- * by itself and signal 0 answered ESRCH): the row is no group basis any more
- * and still counts by its own pid and birth. It is not an observed group: no
- * process is in group -1, and every reader of these rows, a host's included,
- * takes group ids only above 1 (0 can name kernel threads on Linux).
+ * The `pgid` of a captured row that is no group basis and counts by its own pid
+ * and birth alone: its group was proven empty (its leader closed by itself and
+ * signal 0 answered ESRCH), or a reap proved the process, which may leave its
+ * group on the reap's own signal. It is not an observed group: no process is in
+ * group -1, and every reader of these rows, a host's included, takes group ids
+ * only above 1 (0 can name kernel threads on Linux).
  */
 export const NO_GROUP_BASIS = -1;
 
@@ -48,6 +51,8 @@ export interface ProcessTableReader {
   snapshot(): Promise<ProcessTableRow[] | null>;
   /** One pid right now: its row, null when gone, "unreadable" on a read failure. */
   row(pid: number): Promise<ProcessTableRow | null | "unreadable">;
+  /** Whether the last read failed because the host has no `ps`, or one that tells no births. */
+  missing?(): boolean;
 }
 
 // `ps` resolved through the pinned child PATH (`/usr/bin:/bin`), exactly like
@@ -83,7 +88,7 @@ export interface ScopeRootGroup {
   leaderIdentity?: KnownProcessIdentity;
 }
 
-/** Whether a live process with pid == G is still a group's leader, by its birth. */
+/** Whether the live process under a recorded leader's pid is still that leader, by its birth. */
 export type GroupLeaderVerdict = "same" | "different" | "unknown";
 
 /** The epoch-seconds floor of a scope: the earlier of its `lstart` and wall-clock floors. */
@@ -101,7 +106,8 @@ export function scopeFloorSeconds(
 
 /**
  * The candidates of the recorded sources against one fresh table snapshot:
- * every individually captured pid still alive with its recorded birth, plus
+ * every individually captured pid and every root group's leader still alive with
+ * its recorded birth, whatever group it is in by now, plus
  * every live member of a recorded group G under the pgid-reuse rule — POSIX
  * does not reuse a pid as a group id while that group has members, so G is
  * still ours when (i) every live member of G was born at or after the scope
@@ -124,10 +130,17 @@ export function capturedCandidates(
     scopeStartAt?: string | null;
     settledAt?: string | null;
     rootGroups?: ReadonlyArray<ScopeRootGroup>;
-    /** For a root group known only by its leader identity (computed by the caller). */
+    /** For root groups known only by their leader's identity: the caller's verdict on each
+     * live process it measured, by the pid it was measured on. */
     leaderVerdict?: ReadonlyMap<number, GroupLeaderVerdict>;
   } = {},
-): { candidates: Map<number, string>; reusedGroups: number[]; unproven: number[] } {
+): {
+  candidates: Map<number, string>;
+  /** The candidates recorded themselves, whatever becomes of a group. */
+  recorded: Set<number>;
+  reusedGroups: number[];
+  unproven: number[];
+} {
   const byPid = new Map(rows.map((row) => [row.pid, row] as const));
   const candidates = new Map<number, string>();
   const reusedGroups: number[] = [];
@@ -136,6 +149,15 @@ export function capturedCandidates(
     const row = byPid.get(item.pid);
     if (row && row.birth === item.birth) candidates.set(row.pid, row.birth);
   }
+  for (const { leaderPid, leaderBirth } of options.rootGroups ?? []) {
+    const row = byPid.get(leaderPid);
+    const same =
+      leaderBirth === null
+        ? options.leaderVerdict?.get(leaderPid) === "same"
+        : row?.birth === leaderBirth;
+    if (row && same) candidates.set(row.pid, row.birth);
+  }
+  const recorded = new Set(candidates.keys());
   const floor = scopeFloorSeconds(scopeStart, options.scopeStartAt);
   const settlement = scopeFloorSeconds(null, options.settledAt);
   const age = (row: ProcessTableRow): "older" | "in_scope" | "unknown" => {
@@ -187,10 +209,12 @@ export function capturedCandidates(
     }
     for (const row of members) candidates.set(row.pid, row.birth);
   }
-  return { candidates, reusedGroups, unproven };
+  return { candidates, recorded, reusedGroups, unproven };
 }
 
-function runPsRows(args: string[]): Promise<{ rows: ProcessTableRow[]; failure: string | null }> {
+function runPsRows(
+  args: string[],
+): Promise<{ rows: ProcessTableRow[]; failure: PsRunFailure | null }> {
   return new Promise((resolve) => {
     execFile(
       PS_COMMAND,
@@ -201,7 +225,7 @@ function runPsRows(args: string[]): Promise<{ rows: ProcessTableRow[]; failure: 
         maxBuffer: 32 * 1024 * 1024,
         env: { PATH: "/usr/bin:/bin", LANG: "C", LC_ALL: "C" },
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         const rows: ProcessTableRow[] = [];
         for (const line of (stdout ?? "").split("\n")) {
           const row = parseProcessTableRow(line);
@@ -209,7 +233,8 @@ function runPsRows(args: string[]): Promise<{ rows: ProcessTableRow[]; failure: 
         }
         if (error) {
           const code = (error as NodeJS.ErrnoException & { code?: unknown }).code;
-          resolve({ rows, failure: `ps failed: ${String(code ?? error.message)}` });
+          const reason = `ps exited ${String(code ?? error.message)}`;
+          resolve({ rows, failure: { status: "failed", reason, stderr: (stderr ?? "").trim() } });
           return;
         }
         resolve({ rows, failure: null });
@@ -220,24 +245,26 @@ function runPsRows(args: string[]): Promise<{ rows: ProcessTableRow[]; failure: 
 
 /** The live reader (POSIX). Windows has no `ps`; the caller never asks there. */
 export function createProcessTableReader(): ProcessTableReader {
+  let missing = false;
+  const read = async (...selected: string[]) => {
+    const told = await runPsRows([...selected, "-o", "pid=,ppid=,pgid=,lstart="]);
+    const { reason, stderr = "" } = told.failure ?? {};
+    // BusyBox's `ps` has no such columns: it answers with its usage.
+    missing = reason === "ps exited ENOENT" || /\busage:/i.test(stderr);
+    return told;
+  };
   return {
     async snapshot() {
-      const { rows, failure } = await runPsRows(["-A", "-o", "pid=,ppid=,pgid=,lstart="]);
+      const { rows, failure } = await read("-A");
       return failure ? null : rows;
     },
     async row(pid) {
-      const { rows, failure } = await runPsRows([
-        "-o",
-        "pid=,ppid=,pgid=,lstart=",
-        "-p",
-        String(pid),
-      ]);
-      const row = rows.find((r) => r.pid === pid) ?? null;
+      const { rows, failure } = await read("-p", String(pid));
+      const row = rows.find((r) => r.pid === pid);
       if (row) return row;
-      // `ps -p <gone>` exits 1 with no row: absent, not unreadable.
-      if (failure && /ps failed: 1$/.test(failure)) return null;
-      return failure ? "unreadable" : null;
+      return failure && !psSelectionVanished(failure, false) ? "unreadable" : null;
     },
+    missing: () => missing,
   };
 }
 

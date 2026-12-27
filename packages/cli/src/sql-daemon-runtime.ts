@@ -25,6 +25,7 @@ import { createDeferredStartPreparation } from "./deferred-start-preparation.js"
 
 import { bindLaterScopeSettlements } from "./run-scope-later-record.js";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
+import { stoppedBeforeRun } from "./run-start-acceptance.js";
 import { afterRetention, type RetentionRunner } from "./retention-lifetime.js";
 import { readLastRetention, recordLastRetention } from "./retention-last-pass.js";
 import { heldPreparationServices } from "./held-preparations.js";
@@ -260,12 +261,7 @@ export function createSqlDaemonExecutors(
         throw error;
       } finally {
         if (ctx.signal.aborted)
-          throw Object.assign(new Error("Stopped before the run started."), {
-            code: typeof ctx.signal.reason === "string" ? ctx.signal.reason : "user_cancelled",
-            status: 409,
-            // A deadline-bearing job cannot be replayed, even if Stop beat its deadline.
-            retryable: !ctx.deadlineScope?.holds(),
-          });
+          throw stoppedBeforeRun(ctx.signal, ctx.deadlineScope?.holds() === true);
       }
       return work();
     }) satisfies RunnerFn,

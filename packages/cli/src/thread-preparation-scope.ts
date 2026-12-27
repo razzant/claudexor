@@ -44,6 +44,10 @@ export function preparationQuietFor(index: { list(): RunScopeEntry[] }): Prepara
   };
 }
 
+/** Such a scope's id in the index: the turn's job, since no run exists yet. */
+const PREPARATION_ID = "thread-preparation:";
+export const isPreparationId = (id: string): boolean => id.startsWith(PREPARATION_ID);
+
 export interface ThreadPreparationScope {
   openScope: () => Promise<{ marker: string }>;
   /** Settle the scope (once; null when none was opened): the preparation calls
@@ -61,7 +65,7 @@ export function threadPreparationScope(
   /** run-deadline/1: hand the marker to the run's warden before the first Git child. */
   onOpened?: (marker: string) => Promise<void>,
 ): ThreadPreparationScope {
-  const scopeId = `thread-preparation:${jobId}`;
+  const scopeId = `${PREPARATION_ID}${jobId}`;
   const quiet = daemonPreparationQuiet(index);
   let marker: string | null = null;
   let opened: Promise<{ marker: string }> | null = null;

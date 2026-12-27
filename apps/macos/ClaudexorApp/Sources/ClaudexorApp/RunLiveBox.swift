@@ -133,13 +133,22 @@ extension AppModel {
     /// Restore the snapshot's workspace preparation receipts while the stream
     /// catches up. Replayed receipts share the live block id and appear once.
     /// A timeline row without the original payload adds nothing.
+    /// The earlier-run warning also shares one id across stream and snapshot.
     /// A remote run folds into its own location-keyed reducer, never the local maps.
     func foldTimelineNotices(_ runId: String, _ timeline: [TimelineEvent], at location: ExecutionLocationID = .local) {
         let notices = timeline.compactMap { row -> (id: String, notice: TranscriptNotice)? in
-            guard row.type == "workspace.prepared", row.title == TranscriptNotice.preparedTitle,
-                  let attempt = row.attemptId, let detail = row.detail else { return nil }
-            return (TranscriptNotice.preparedId(attemptId: attempt),
-                    TranscriptNotice(title: row.title, text: detail, warning: row.severity == "warning"))
+            guard let detail = row.detail else { return nil }
+            let notice = TranscriptNotice(title: row.title, text: detail, warning: row.severity == "warning")
+            if row.type == "workspace.prepared", row.title == TranscriptNotice.preparedTitle,
+               let attempt = row.attemptId {
+                return (TranscriptNotice.preparedId(attemptId: attempt), notice)
+            }
+            // The engine's own status row names no harness and is a warning.
+            if row.type == "harness.event", row.harnessId == nil, notice.warning,
+               row.title == TranscriptNotice.previousRunTitle {
+                return (TranscriptNotice.previousRunId, notice)
+            }
+            return nil
         }
         guard !notices.isEmpty else { return }
         let key = RunDetailLoadKey(locationID: location, runId: runId)

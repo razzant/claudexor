@@ -57,6 +57,11 @@ export function readEnvelopeCustodyStrict(base: string): EnvelopeCustody | null 
     if (absentPath(error)) return null;
     throw error;
   }
+  return parseEnvelopeCustody(path, text);
+}
+
+/** The record `path` holds; one this engine cannot parse is thrown with its address. */
+export function parseEnvelopeCustody(path: string, text: string): EnvelopeCustody {
   try {
     return EnvelopeCustody.parse(JSON.parse(text));
   } catch (error) {

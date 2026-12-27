@@ -5,7 +5,13 @@ import {
   type TerminalPersistenceHook,
   type TerminalStagingHook,
 } from "@claudexor/event-log";
-import type { ModeKind, QuotaSnapshot, RunEvent, TaskContract } from "@claudexor/schema";
+import {
+  previousRunUnconfirmed,
+  type ModeKind,
+  type QuotaSnapshot,
+  type RunEvent,
+  type TaskContract,
+} from "@claudexor/schema";
 import { orderedAppender, safeInvoke } from "@claudexor/util";
 import { writeContinuationSources } from "@claudexor/workspace";
 import type { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
@@ -154,5 +160,8 @@ export async function beginAnnouncedRun(
   // still gets an announced terminal, before a harness can produce an unreachable answer.
   input.threadTurnBinding?.bind?.(runId);
   await announcePreparedProjectGitInitialization(input, log);
+  const unconfirmed = input.unconfirmedPreviousRuns ?? [];
+  if (unconfirmed.length > 0)
+    await log.emitLanded("harness.event", previousRunUnconfirmed(unconfirmed));
   return { store, paths, log, ledger, runContext };
 }

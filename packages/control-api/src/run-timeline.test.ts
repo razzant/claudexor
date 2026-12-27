@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts } from "@claudexor/schema";
+import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts, previousRunUnconfirmed } from "@claudexor/schema";
 import { timelineEvents } from "./run-timeline.js";
 
 it("fix9 omits Claude's two writer records but keeps an ordinary status", () => {
@@ -11,6 +11,22 @@ it("fix9 omits Claude's two writer records but keeps an ordinary status", () => 
   );
   expect(timelineEvents({}, events).map((row) => row.title)).toEqual(["other_status"]);
   expect(events).toHaveLength(3);
+});
+
+it("shows an earlier run that may still have a process here as a warning (#888)", () => {
+  const payload = previousRunUnconfirmed(["run-earlier"]);
+  const rows = timelineEvents({}, [
+    { type: "harness.event", payload },
+    { type: "harness.event", payload: { ...payload, phase: "workspace.release_started" } },
+  ]);
+  expect(rows[0]).toMatchObject({
+    severity: "warning",
+    title: payload.title,
+    detail: payload.text,
+    harnessId: null,
+    attemptId: null,
+  });
+  expect(rows[1]!.severity).toBe("info");
 });
 
 describe("timeline preparation stop disclosure", () => {

@@ -22,6 +22,9 @@
  * - affirmative membership (`confirm`) AND the measured birth identity are
  *   checked immediately before every signal; a pid is signalled on its own,
  *   never a dead leader's historical process group;
+ * - for a caller that asks for it (`onProven`), a member not on record yet is put there
+ *   before its first signal, which may make it drop whatever else tells it, and what one
+ *   that was gone before any signal had forked is looked for once more;
  * - TERM, a bounded grace, then KILL, with a few bounded rescans for forks;
  * - truncation, timeout or reader failure is `failed` — unknown, never an
  *   empty scope; a known member whose identity turns unreadable is reported
@@ -42,6 +45,7 @@
 import {
   compareProcessBirth,
   defaultAsyncProcessIdentityReader,
+  readRunningProcess,
   type AsyncProcessIdentityReader,
   type KnownProcessIdentity,
 } from "./process-identity.js";
@@ -74,6 +78,11 @@ export interface ScopeMemberRecord {
 export interface ScopeUnreadableRecord {
   pid: number;
   reason: string;
+  /** Proven to be this scope's, its end is not: its exact marker or recorded birth was just read,
+   * or it was signalled under its own, and then it could not be read, signalled or put on record.
+   * Absent when it was only seen (a member of a recorded group, an unread marker). A caller may
+   * refuse on it, never signal by it. */
+  confirmed?: true;
 }
 
 /** What one reap of one marker found and did. Pids and birth tokens only. */
@@ -169,6 +178,11 @@ export interface ScopeReapOptions {
   deadlineTimer?: (ms: number) => Promise<void>;
   /** Never signalled whatever the census says (default pid 1 and this process). */
   excludePids?: readonly number[];
+  /** Puts a process proven the scope's on record, by its pid and `lstart` birth, for later reaps
+   * to be given as `captured`: on its first signal it may drop the marker and leave the group
+   * it was found by. Undefined for one on record already, which is signalled at once. Any other
+   * is signalled only after the promise told true, for a record that survives this process. */
+  onProven?: (pid: number, birth: string) => Promise<boolean> | undefined;
   /**
    * One look instead of a reap: a single scan, and no member it finds is measured,
    * signalled or waited for (only who now leads a recorded group is read, as in any
@@ -188,6 +202,7 @@ interface LiveMember {
   pid: number;
   birth: MemberBirth;
   startToken: string;
+  hardAt: number; // its grace is over then, and the hard signal due
   /** The hard signal was delivered under the recorded identity. */
   killed: boolean;
 }
@@ -291,104 +306,132 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
 
   const live = new Map<number, LiveMember>();
   const ended: ScopeMemberRecord[] = [];
-  const unreadable = new Map<number, string>();
+  const unreadable = new Map<number, ScopeUnreadableRecord>();
+  const unread = (pid: number, reason: string, confirmed = false): void => {
+    // What was proven of a process stands, whatever a later read of it cannot tell.
+    if (!confirmed && unreadable.get(pid)?.confirmed) return;
+    unreadable.set(pid, confirmed ? { pid, reason, confirmed } : { pid, reason });
+  };
   const reusedGroups = new Set<number>();
   // From the latest table read: a member that left no longer holds the reap open.
   let unproven: readonly number[] = [];
-  const seen = new Set<number>();
+  // The marker census and the process table each look at a pid once, for themselves: what one
+  // cannot prove of a process the other still may. An admitted one gets no second first signal.
+  const seen = { marker: new Set<number>(), table: new Set<number>() };
+  const admitted = new Set<number>();
+  const waiting = new Set<number>(); // admitted, their record being written: nobody waits for that
+  const births = opts.onProven ? table : null; // tells the `lstart` a marker member is recorded by
+  const idle = (): boolean => live.size === 0 && waiting.size === 0;
+  let escalated = false; // past the grace: who is found now gets the hard signal at once
+  let vanished = false; // one found since the latest look began was gone before any signal
+  /** What it had forked is looked for once more, and so is whoever has its number by then. */
+  const lost = (pid: number): void => {
+    if (!births) return;
+    vanished = true;
+    for (const looked of [seen.marker, seen.table, admitted]) looked.delete(pid);
+  };
 
-  const signalMember = (member: LiveMember, signal: NodeJS.Signals): void => {
+  const signalMember = (member: LiveMember, hard: boolean): void => {
     if (pastDeadline()) return; // never a late signal after the deadline
+    member.killed = hard;
     try {
-      deliver(member.pid, signal);
+      deliver(member.pid, hard ? "SIGKILL" : "SIGTERM");
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       live.delete(member.pid);
       if (code === "ESRCH") ended.push({ pid: member.pid, startToken: member.startToken });
-      else unreadable.set(member.pid, `signal_failed:${code ?? "unknown"}`);
+      else unread(member.pid, `signal_failed:${code ?? "unknown"}`, true);
     }
   };
 
   /** Whether this pid is to be admitted now; to a look its sight alone is the answer. */
-  const firstSight = (pid: number): boolean => {
-    if (excluded.has(pid) || seen.has(pid)) return false;
-    seen.add(pid);
-    if (opts.lookOnly) unreadable.set(pid, "seen_not_measured");
+  const firstSight = (pid: number, source: Set<number>): boolean => {
+    if (excluded.has(pid) || admitted.has(pid) || source.has(pid)) return false;
+    source.add(pid);
+    if (opts.lookOnly) unread(pid, "seen_not_measured");
     return !opts.lookOnly;
   };
 
+  /** Proven alive and the scope's, with the birth to put it on record by. Until that record is
+   * written it stays unresolved, and it is signalled only if a read made then still shows it. */
+  const admit = (pid: number, birth: MemberBirth, token: string, lstart: string | null): void => {
+    const hardAt = start + graceMs;
+    const member: LiveMember = { pid, birth, startToken: token, hardAt, killed: false };
+    const late = escalated;
+    const firstSignal = (): void => {
+      unreadable.delete(pid);
+      live.set(pid, member);
+      signalMember(member, late);
+    };
+    admitted.add(pid);
+    const written = lstart === null ? undefined : opts.onProven?.(pid, lstart);
+    if (!written) return firstSignal();
+    unread(pid, "signal_awaits_record", true);
+    waiting.add(pid);
+    const recorded = async (): Promise<void> => {
+      if ((await bounded(() => written)) !== true) return;
+      const state = await stillSame(member);
+      if (state === "unreadable") return unread(pid, "identity_unreadable", true);
+      if (state === "gone") return void (unreadable.delete(pid) && lost(pid));
+      member.hardAt = now() + graceMs; // a slow write takes nothing from its grace
+      if (!pastDeadline()) firstSignal();
+    };
+    const over = (): void => void waiting.delete(pid);
+    void recorded().then(over, over);
+  };
+
   /** Admit a censused pid: confirm membership + measure identity, then signal. */
-  const admitMarker = async (pid: number, signal: NodeJS.Signals): Promise<void> => {
-    if (!firstSight(pid)) return;
+  const admitMarker = async (pid: number): Promise<void> => {
+    if (!firstSight(pid, seen.marker)) return;
     // Bracket the membership read with two identity reads: the marker is
     // accepted only for the ONE process that was alive under the same birth
     // before and after `confirm`, so a pid that was freed and reused between
     // the census and the signal can never enrol a stranger (item 7).
     const before = await bounded(() => identity.read(pid));
-    if (before === DEADLINE || before.status === "missing") return;
-    if (before.status === "unknown") {
-      unreadable.set(pid, `identity_${before.reason}`);
-      return;
-    }
+    if (before === DEADLINE) return;
+    if (before.status === "missing") return lost(pid);
     const member = await bounded(() => census.confirm(pid, opts.marker));
-    if (member === DEADLINE || member === false) return; // vanished (or reused): not ours any more
-    if (member === null) {
-      unreadable.set(pid, "membership_unreadable");
-      return;
-    }
+    if (member === false) lost(pid); // vanished (or reused): not ours any more
+    // Without a birth it is never signalled; its exact marker still tells whose it is.
+    if (before.status === "unknown")
+      return unread(pid, `identity_${before.reason}`, member === true);
+    if (member === DEADLINE || member === false) return;
+    if (member === null) return unread(pid, "membership_unreadable");
+    const row = births && (await bounded(() => births.row(pid)));
     const observed = await bounded(() => identity.read(pid));
-    if (observed === DEADLINE || observed.status === "missing") return; // gone between confirm and read
-    if (observed.status === "unknown") {
-      unreadable.set(pid, `identity_${observed.reason}`);
-      return;
-    }
-    if (compareProcessBirth(before, observed) !== "same") return; // reused across the bracket
-    const entry: LiveMember = {
-      pid,
-      birth: { kind: "identity", identity: observed },
-      startToken: observed.startToken,
-      killed: signal === "SIGKILL",
-    };
-    live.set(pid, entry);
-    signalMember(entry, signal);
+    if (observed === DEADLINE) return unread(pid, "identity_unread_in_time", true);
+    if (observed.status === "missing") return lost(pid); // gone after confirm
+    if (observed.status === "unknown") return unread(pid, `identity_${observed.reason}`, true);
+    if (compareProcessBirth(before, observed) !== "same") return lost(pid); // reused meanwhile
+    const lstart = row && typeof row === "object" ? row.birth : null;
+    // Where no `ps` tells births there is no record, but no reap settles either: none is lost.
+    if (births && !lstart && !births.missing?.()) return unread(pid, "birth_unreadable", true);
+    admit(pid, { kind: "identity", identity: observed }, observed.startToken, lstart);
   };
 
-  /** Admit a recorded candidate: re-measure its birth right before the signal. */
-  const admitCaptured = async (
-    pid: number,
-    expectedBirth: string,
-    signal: NodeJS.Signals,
-  ): Promise<void> => {
-    if (!table || pastDeadline() || !firstSight(pid)) return;
+  /** Admit a recorded candidate: re-measure its birth right before the signal. One `recorded`
+   * itself is the scope's own even if it cannot be read again: the table just showed it. */
+  const admitCaptured = async (pid: number, birth: string, recorded: boolean): Promise<void> => {
+    if (!table || !firstSight(pid, seen.table)) return;
     const row = await bounded(() => table.row(pid));
-    if (row === DEADLINE || row === null) return; // gone (or out of time)
-    if (row === "unreadable") {
-      unreadable.set(pid, "birth_unreadable");
-      return;
-    }
-    if (row.birth !== expectedBirth) return; // the pid was reused since the snapshot
-    const entry: LiveMember = {
-      pid,
-      birth: { kind: "table", birth: row.birth },
-      startToken: `ps:${row.birth}`,
-      killed: signal === "SIGKILL",
-    };
-    live.set(pid, entry);
-    signalMember(entry, signal);
+    if (row === DEADLINE) return recorded ? unread(pid, "birth_unread_in_time", true) : undefined;
+    if (row === "unreadable") return unread(pid, "birth_unreadable", recorded);
+    if (row?.birth !== birth) return lost(pid); // gone, or the pid was reused since the snapshot
+    admit(pid, { kind: "table", birth }, `ps:${birth}`, birth);
   };
 
-  const scanMarker = async (signal: NodeJS.Signals): Promise<string | null> => {
+  const scanMarker = async (): Promise<string | null> => {
     const ageSeconds = scopeAgeSeconds(opts.scopeStartAt);
     const result = await bounded(() => census.census([opts.marker], ageSeconds, pastDeadline));
     if (result === DEADLINE || pastDeadline()) return null; // incomplete, never a failed census
     if (result.status !== "ok") return result.reason;
     censusUnreadable = Math.max(censusUnreadable, result.unreadable);
     const pids = result.members.get(opts.marker) ?? [];
-    await mapBounded(pids, LINUX_CONCURRENCY, (pid) => admitMarker(pid, signal));
+    await mapBounded(pids, LINUX_CONCURRENCY, admitMarker);
     return null;
   };
 
-  const scanCaptured = async (signal: NodeJS.Signals): Promise<string | null> => {
+  const scanCaptured = async (): Promise<string | null> => {
     if ((!captured && !opts.rootGroups) || !table || pastDeadline()) return null;
     const rows = await bounded(() => table.snapshot());
     if (rows === DEADLINE) return null;
@@ -398,11 +441,15 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
     // identity. The leader's birth decides, as with `lstart`: a leader that
     // moved to another group still holds pid G, so G was never reused.
     const leaderVerdict = new Map<number, GroupLeaderVerdict>();
+    let cut = false;
     for (const root of opts.rootGroups ?? []) {
       if (root.leaderBirth !== null || !root.leaderIdentity) continue;
       if (!rows.some((row) => row.pid === root.pgid)) continue;
       const observed = await bounded(() => identity.read(root.pgid));
-      if (observed === DEADLINE) return null;
+      if (observed === DEADLINE) {
+        cut = true; // the groups stay unjudged; a process recorded itself is still told
+        break;
+      }
       const birth = compareProcessBirth(root.leaderIdentity, observed);
       leaderVerdict.set(root.pgid, birth === "same" || birth === "different" ? birth : "unknown");
     }
@@ -412,24 +459,27 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
       rootGroups: opts.rootGroups,
       leaderVerdict,
     });
-    for (const group of found.reusedGroups) reusedGroups.add(group);
-    unproven = found.unproven.filter((pid) => !excluded.has(pid));
+    if (!cut) {
+      for (const group of found.reusedGroups) reusedGroups.add(group);
+      unproven = found.unproven.filter((pid) => !excluded.has(pid));
+    }
     await mapBounded([...found.candidates], LINUX_CONCURRENCY, ([pid, birth]) =>
-      admitCaptured(pid, birth, signal),
+      admitCaptured(pid, birth, found.recorded.has(pid)),
     );
     return null;
   };
 
-  const scan = async (signal: NodeJS.Signals): Promise<string | null> => {
-    const markerFailure = await scanMarker(signal);
-    const capturedFailure = await scanCaptured(signal);
+  const scan = async (): Promise<string | null> => {
+    vanished = false; // this look sees what whoever was gone before it had forked
+    const markerFailure = await scanMarker();
+    const capturedFailure = await scanCaptured();
     return markerFailure ?? capturedFailure;
   };
 
-  /** Is the member still the process we signalled? Its birth decides, not its current group. */
+  /** Is it still the process we signalled, and running? Its birth decides, not its group. */
   const stillSame = async (member: LiveMember): Promise<"same" | "gone" | "unreadable"> => {
     if (member.birth.kind === "identity") {
-      const observed = await bounded(() => identity.read(member.pid));
+      const observed = await bounded(() => readRunningProcess(identity, member.pid));
       if (observed === DEADLINE) return "same"; // out of time: still a survivor, never a false "gone"
       const comparison = compareProcessBirth(member.birth.identity, observed);
       if (comparison === "same") return "same";
@@ -437,6 +487,9 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
       return "gone"; // missing, or a different process now owns the pid
     }
     if (!table) return "unreadable";
+    // The table lists such a process like any other, so the host is asked where it tells.
+    const running = await bounded(async () => identity.readRunning?.(member.pid));
+    if (running !== DEADLINE && running?.status === "missing") return "gone";
     const row = await bounded(() => table.row(member.pid));
     if (row === DEADLINE) return "same";
     if (row === null) return "gone";
@@ -449,7 +502,7 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
       const state = await stillSame(member);
       if (state === "same") return;
       live.delete(member.pid);
-      if (state === "unreadable") unreadable.set(member.pid, "identity_unreadable");
+      if (state === "unreadable") unread(member.pid, "identity_unreadable", true);
       else ended.push({ pid: member.pid, startToken: member.startToken });
     });
   };
@@ -457,16 +510,18 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
   const outcome = (censusFailure: string | null): ScopeReapOutcome => {
     const unknown = new Map(unreadable);
     for (const pid of unproven)
-      if (!live.has(pid) && !unknown.has(pid)) unknown.set(pid, "group_membership_unproven");
+      if (!live.has(pid) && !unknown.has(pid))
+        unknown.set(pid, { pid, reason: "group_membership_unproven" });
+    const nobodyLeft = live.size === 0 && unknown.size === 0 && !vanished;
     return {
       coverage: captured || opts.rootGroups ? "marker+capture" : "marker",
       census: censusFailure === null ? "ok" : "failed",
       censusFailure,
       ended,
       survivors: [...live.values()].map((m) => ({ pid: m.pid, startToken: m.startToken })),
-      unreadable: [...unknown].map(([pid, reason]) => ({ pid, reason })),
+      unreadable: [...unknown.values()],
       reusedGroups: [...reusedGroups],
-      settled: censusFailure === null && !pastDeadline() && live.size === 0 && unknown.size === 0,
+      settled: censusFailure === null && !pastDeadline() && nobodyLeft,
       incomplete: pastDeadline(),
       ...reapCompleteness(platform, censusFailure, pastDeadline(), censusUnreadable),
       restricted,
@@ -475,19 +530,18 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
     };
   };
 
-  let censusFailure = await scan("SIGTERM");
-  if (live.size === 0) {
-    // Members that were already gone at the first signal (ESRCH) count as
-    // ended; a fork after that snapshot would be missed without one more look.
-    if (ended.length > 0 && !pastDeadline()) censusFailure ??= await scan("SIGTERM");
-    if (live.size === 0) return outcome(censusFailure);
+  let censusFailure = await scan();
+  if (idle()) {
+    // Members that were already gone at the first signal (ESRCH) count as ended; what one of them,
+    // or one that never got a signal, forked after that snapshot is missed without one more look.
+    if ((vanished || ended.length > 0) && !pastDeadline()) censusFailure ??= await scan();
+    if (idle()) return outcome(censusFailure);
   }
 
-  let escalated = false;
   let rescans = 0;
   for (;;) {
     if (pastDeadline()) return outcome(censusFailure);
-    await sleep(probeIntervalMs);
+    await sleep(Math.min(probeIntervalMs, deadlineMs - (now() - start)));
     if (pastDeadline()) return outcome(censusFailure); // members stay survivors; no probe starts
     await probe();
     if (pastDeadline()) return outcome(censusFailure);
@@ -496,19 +550,17 @@ async function reapOnce(opts: ScopeReapOptions): Promise<ScopeReapOutcome> {
       escalated = true;
       // One bounded rescan for forks before the hard signal; late arrivals get KILL.
       rescans += 1;
-      censusFailure ??= await scan("SIGKILL");
-      for (const member of live.values()) {
-        if (member.killed) continue;
-        if ((await stillSame(member)) !== "same") continue;
-        member.killed = true;
-        signalMember(member, "SIGKILL");
-      }
+      censusFailure ??= await scan();
     }
-    if (live.size === 0) {
+    for (const member of live.values()) {
+      if (member.killed || now() < member.hardAt) continue;
+      if ((await stillSame(member)) === "same") signalMember(member, true);
+    }
+    if (idle()) {
       if (rescans < 2) {
         rescans += 1;
-        censusFailure ??= await scan(escalated ? "SIGKILL" : "SIGTERM");
-        if (live.size === 0) return outcome(censusFailure);
+        censusFailure ??= await scan();
+        if (idle()) return outcome(censusFailure);
       } else return outcome(censusFailure);
     }
     if (pastDeadline()) return outcome(censusFailure);

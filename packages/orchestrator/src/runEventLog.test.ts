@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { EventLog, lastSeqInFile } from "@claudexor/event-log";
-import { SCHEMA_VERSION, TaskContract, type RunEvent } from "@claudexor/schema";
+import {
+  previousRunUnconfirmed,
+  SCHEMA_VERSION,
+  TaskContract,
+  type RunEvent,
+} from "@claudexor/schema";
 import type { RunInput } from "./orchestrator.js";
 import { beginAnnouncedRun } from "./runEventLog.js";
 import type { AnnouncedRunContext } from "./runTerminalContext.js";
@@ -111,6 +116,23 @@ describe("run announcement and its journal landings", () => {
     expect(() => new EventLog(child.eventsPath, "run-unadmitted", "task").dispose()).not.toThrow();
     await new Promise((resolve) => setImmediate(resolve));
     expect(unhandled).toEqual([]);
+  });
+
+  it("lands the warning about unconfirmed earlier runs before the start goes on (#888)", async () => {
+    const order: string[] = [];
+    const run = start("run-next", order, { unconfirmedPreviousRuns: ["run-a", "run-b"] });
+    (await run.started).log.dispose();
+    expect(order).toEqual([
+      "publish:run.created",
+      "announce:landed",
+      "onRunStart",
+      "publish:harness.event",
+    ]);
+    const last = readFileSync(run.eventsPath, "utf8").trim().split("\n").at(-1)!;
+    expect(JSON.parse(last)).toMatchObject({
+      type: "harness.event",
+      payload: previousRunUnconfirmed(["run-a", "run-b"]),
+    });
   });
 
   it("rejects out of an announced startup whose project.git.initialized is refused, and its log still commits a terminal", async () => {
