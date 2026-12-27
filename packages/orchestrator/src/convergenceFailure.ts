@@ -6,7 +6,7 @@ import {
   settlementNextActions,
   type BudgetFailureMapping,
 } from "./budgetFailure.js";
-import type { CandidateRun } from "./candidateEvidence.js";
+import { threadRecoveryActions, type CandidateRun } from "./candidateEvidence.js";
 import { captureRefusalNextActions } from "./captureRefusal.js";
 import { dominantHarnessFailureCategory, harnessFailureNextActions } from "./harnessFailure.js";
 import {
@@ -100,15 +100,15 @@ function convergenceFailureGuidance(
         "Fix the gate or provide a different repair instruction",
       ],
     };
-  const modeActions =
+  const refusalActions =
     facts.lifecycle === "failed" && !isBudgetTerminal(facts.reason) && !budgetSpeaks
-      ? modeRefusalActions(lastRun, lastRun?.declaredFailure)
+      ? (threadRecoveryActions(lastRun) ?? modeRefusalActions(lastRun, lastRun?.declaredFailure))
       : undefined;
   return {
     accountRefused,
     nextActions: capture
       ? captureRefusalNextActions(capture)
-      : (modeActions ?? [
+      : (refusalActions ?? [
           "Open diagnostics",
           "Inspect latest patch and review findings",
           "Retry with more attempts or a narrower prompt",

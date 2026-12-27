@@ -502,7 +502,7 @@ onto `agent --create`; old WIRE mode ids hard-error at every API/DTO boundary.
 
 Chat is the normal loop: `claudexor` with no arguments opens a REPL over a
 thread. Read-only ask/plan turns RESUME the routed harness's own native CLI
-session where it can continue (codex `exec resume`, claude `--resume`) — plan
+session where it can continue (Codex `thread/resume`, Claude `--resume`) — plan
 first, then keep asking, in ONE conversation. Each such turn runs in a DURABLE
 per-lane scoped home (a lane is a thread + harness + credential profile), so the
 native session it records survives the run and the next lane turn actually reaches
@@ -516,14 +516,11 @@ session, so the next turn sees the work. A race (`--n N` > 1) runs its candidate
 isolated throwaway envelopes and AUTO-ADOPTS the winner's patch into the live
 tree.
 
-When a turn's session has NOT seen the whole conversation — a lane switch (a
-different harness or account), a gap (A→B→A), or a new session because the saved
-one cannot follow the thread to another folder (Antigravity) or is not where this
-turn would look for it (Cursor) — the engine hydrates
-it with a bounded **continuation packet**: the turns it has not seen, verbatim
-(past a byte budget the oldest turns are condensed — into a
-cached LLM summary when one is available, else mechanical one-liners), plus the
-active plan pointer and a workspace anchor. The packet is written as a file of that
+After a lane switch, a gap (A→B→A), a change of folder (Antigravity) or a
+missing local chat (Cursor or Codex), a session can get the turns it missed in
+a bounded **continuation packet**. It carries recent turns verbatim, older turns
+as a cached summary or short entries, the active plan pointer and a workspace
+anchor. The packet is written as a file of that
 attempt (`context/THREAD.md` in the run's artifact tree for the first one,
 `THREAD-<attempt>.md` for any other) and the prompt points at its
 absolute path; a lane that opens no files (raw API) gets the packet text in its
@@ -532,10 +529,13 @@ what that copy omits), never an earlier turn's attachments. Every hydrated
 turn DISCLOSES it (INV-137): a typed `session.continuity` event of each attempt
 carries the stats, the turn record stamps a `continuity` field (`native_resume` |
 `packet` | `fresh`; of lanes run side by side, the one given the most), and the CLI
-prints one line (e.g. `continued with thread context · 3 turns`). A packet that cannot
-be built or written does not stop the turn: the field also says `degraded`, whatever
-other lanes were given, and the CLI and the app show `earlier messages could not be
-passed to the model`. If another account finishes a turn, returning to the
+prints one line (e.g. `continued with thread context · 3 turns`). If the packet
+fails, the field says `degraded` and the CLI and app show `earlier messages could
+not be passed to the model`. The turn normally proceeds. [Recovery after Codex
+loses a local chat](docs/ARCHITECTURE.md#codex-missing-chat) requires a packet
+for a same-turn restart. Plan, single-try runs, Auto without a named account
+and limited Windows cleanup proof leave the message unsent until you try again.
+If another account finishes a turn, returning to the
 first session brings it the missed question and answer. A stopped turn comes
 back with its recorded output marked unfinished. Deep Scan reports and plans
 travel with the conversation too.

@@ -16,6 +16,9 @@ const CODEX_CONTEXT_COMPACTION_CODE = "context_compaction_completed";
 const nonEmpty = (value: unknown): string | null =>
   typeof value === "string" && value ? value : null;
 
+const workFrame = (method: unknown) =>
+  method === "item/started" || method === "item/completed" || method === "turn/plan/updated";
+
 /**
  * The ROOT thread's completed history compaction, from the non-deprecated v2
  * `item/completed` whose `item.type` is `contextCompaction` (codex-cli 0.169
@@ -88,13 +91,15 @@ export class CodexCompactionObserver {
   private readonly sessionId: string;
   private readonly turns: CodexExactTurns;
   private readonly exact: CodexExactTurns | null;
+  private readonly recovering: boolean;
 
   constructor(
-    spec: Pick<HarnessRunSpec, "session_id" | "reasoning_mode">,
+    spec: Pick<HarnessRunSpec, "session_id" | "reasoning_mode" | "extra">,
     ownTurn: ((turnId: string | null) => void) | undefined,
     private readonly parseState: CodexParseState,
   ) {
     this.sessionId = spec.session_id;
+    this.recovering = typeof spec.extra["observeRecoverySend"] === "function";
     this.turns = new CodexExactTurns(
       spec.session_id,
       spec.reasoning_mode ? ownTurn : undefined,
@@ -115,6 +120,7 @@ export class CodexCompactionObserver {
     if (
       this.exact ||
       this.handedBack ||
+      (this.recovering && workFrame(method)) ||
       method === "turn/started" ||
       method === "turn/completed" ||
       method === "error" ||
@@ -145,7 +151,17 @@ export class CodexCompactionObserver {
 
   /** Maps one drained root notification; null leaves it to the next mapper. */
   events(notification: JsonObject): HarnessEvent[] | null {
-    return this.compactions(notification) ?? this.exact?.waitEvents(notification) ?? null;
+    const mapped = this.compactions(notification) ?? this.exact?.waitEvents(notification);
+    if (mapped) return mapped;
+    // The queue can predate the start reply. During recovery only work of the
+    // root turn running at arrival can justify continuing a disconnected send.
+    if (
+      this.recovering &&
+      workFrame(notification["method"]) &&
+      !this.turns.acceptsAnswer(notification)
+    )
+      return [];
+    return null;
   }
 
   /** An exact run's waits ended by a drained root turn transition. */

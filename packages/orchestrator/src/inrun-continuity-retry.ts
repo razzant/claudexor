@@ -7,6 +7,18 @@ import type { LimitEvidenceState } from "./inrun-continuity-carrier.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
 import { endingRefusal, retrySignal } from "./transientClassify.js";
+import { noteRefusedBeforeProgress } from "./pre-progress-refusal.js";
+import { inRunRotationArgs } from "./rotation-predicate.js";
+
+export function noteStoppedTry(deps: InRunContinuityDeps, facts: TryFacts): void {
+  if (deps.rotationEnabled && !facts.telemetry.contextExhausted)
+    noteRefusedBeforeProgress({
+      ...inRunRotationArgs(facts, false),
+      spec: facts.runSpec,
+      pinned: deps.pinned,
+      notePreProgressRefusal: () => facts.refusal?.note(),
+    });
+}
 
 export function resolveTryLimit(limit: LimitEvidenceState | null, facts: TryFacts) {
   return (

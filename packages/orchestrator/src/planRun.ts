@@ -15,7 +15,7 @@ import type { AnnouncedRunContext } from "./runTerminalContext.js";
 import type { TelemetryAttempt } from "./runTelemetryWriter.js";
 import { readOnlyNoSuccessTerminal } from "./attemptFinalize.js";
 import { writeFailure } from "./runTerminals.js";
-import { unanimousDeclaredFailure } from "./candidateEvidence.js";
+import { threadRecoveryActions, unanimousDeclaredFailure } from "./candidateEvidence.js";
 import { type BudgetDenial, budgetFailureRecord, classifyBudgetFailure } from "./budgetFailure.js";
 import { attemptCauseLines, failedAttemptsNextActions } from "./harnessFailure.js";
 import {
@@ -203,7 +203,7 @@ export async function runCouncilPlan(
         planAttempts,
         attemptTelemetries,
         budgetDenial: councilBudgetDenial,
-        aggregateFailure: true,
+        council: "drafts",
         preservedDrafts,
       },
       "all council members failed",
@@ -295,6 +295,7 @@ export async function runCouncilPlan(
         planAttempts,
         attemptTelemetries,
         budgetDenial: mergeOutcome.budgetDenied ? (mergeOutcome.budgetDenial ?? null) : null,
+        council: "merge",
         preservedDrafts,
       },
       `council merge failed: ${mergeOutcome.error ?? "the primary produced no unified plan"}`,
@@ -336,7 +337,7 @@ export function writePlanHarnessFailure(
     /** QA-050: preserve a planner's pre-spawn budget denial. */
     budgetDenial?: BudgetDenial | null;
     preservedDrafts?: string[];
-    aggregateFailure?: boolean;
+    council?: "drafts" | "merge";
   },
   fallbackMessage: string,
 ): OrchestratorResult {
@@ -380,14 +381,22 @@ export function writePlanHarnessFailure(
       }),
     );
   } else {
-    const producer = ctx.aggregateFailure ? undefined : planAttempts.at(-1);
+    const aggregate = ctx.council === "drafts";
+    const producer = aggregate ? undefined : planAttempts.at(-1);
     const declared = blocked
       ? null
-      : ctx.aggregateFailure
+      : aggregate
         ? unanimousDeclaredFailure(planAttempts)
         : producer?.declaredFailure;
-    // Only failed planners explain the failure; a billing refusal leads to its
-    // invoice. An exact reasoning mode keeps the planner's own refusal advice.
+    const telemetry = ctx.attemptTelemetries.find(
+      (a) => a.attemptId === producer?.attemptId,
+    )?.telemetry;
+    // A previous planner's web block still owns the policy verdict. In solo Plan
+    // the last planner can also tell the user what happened to its own message.
+    const recovery =
+      producer && telemetry && !(blocked && ctx.council)
+        ? threadRecoveryActions({ telemetry, declaredFailure: producer.declaredFailure })
+        : undefined;
     const declaredCategory = declared?.category === "config_error" ? "config_error" : null;
     writeFailure(store, paths, {
       // The typed provenance the attempt declared (code, reset, refusals) speaks.
@@ -396,13 +405,12 @@ export function writePlanHarnessFailure(
       category: blocked ? "policy" : (declared?.category ?? "harness_error"),
       attemptId: producer?.attemptId,
       harnessId: producer?.harnessId,
-      vendorFailure:
-        ctx.attemptTelemetries.find((a) => a.attemptId === producer?.attemptId)?.telemetry
-          .vendorFailure ?? null,
+      vendorFailure: telemetry?.vendorFailure ?? null,
       safeMessage: message,
       eventRefs: planAttempts.map((p) => `attempts/${p.attemptId}/events.jsonl`),
       runDir: paths.root,
       nextActions:
+        recovery ||
         (contract.reasoning_mode && declaredCategory && declared?.nextActions) ||
         failedAttemptsNextActions(failed, ctx.attemptTelemetries, declaredCategory),
     });

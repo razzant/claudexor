@@ -1,4 +1,4 @@
-import { prepareNativeProgram, type ChildStdin } from "@claudexor/core";
+import { prepareNativeProgram, RESUME_SESSION_MISSING, type ChildStdin } from "@claudexor/core";
 import { CODEX_PROGRAM } from "./program.js";
 import { CodexAudioRefusal, hasCodexAudio, verifyCodexAttachments } from "./attachments.js";
 import type { HarnessEvent } from "@claudexor/schema";
@@ -106,9 +106,8 @@ export async function* runCodexAppServer(
   let harnessReportedError = false;
   let requiredMcpFailed = false;
   const cleanup = new CodexRunCleanup();
-  let outputDrainTruncated = false;
   const audioUncertain = () =>
-    media.uncertain(turnStartBoundary, notifications, nativeThreadId, outputDrainTruncated);
+    media.uncertain(turnStartBoundary, notifications, nativeThreadId, cleanup.truncated);
   let nativeSystemError = false;
   const requiredMcpStatuses = codexRequiredMcpStatuses(input.spec);
   const browserStartup = new CodexBrowserStartup(input.spec);
@@ -205,22 +204,11 @@ export async function* runCodexAppServer(
           resolveSpawn();
         },
         onTerminationUnconfirmed: cleanup.recordServerAfterReadFailure,
-        launchAdvisory: (detail) => {
-          launchAdvisory = detail;
-        },
+        launchAdvisory: (detail) => void (launchAdvisory = detail),
         stderr: stderrRing,
-        termination(event) {
-          cleanup.recordServer(event);
-          if (
-            !(completedAnswer || firstTurnRefused) ||
-            cancellation.requested ||
-            !cleanup.proofLimited
-          )
-            throw new Error("Codex app-server process termination could not be confirmed");
-        },
-        drainTruncated: (truncated) => {
-          outputDrainTruncated = truncated;
-        },
+        termination: (event) =>
+          cleanup.checkServer(event, completedAnswer || firstTurnRefused, cancellation.requested),
+        drainTruncated: cleanup.drainTruncated,
       });
     } catch (error) {
       processFailure = error instanceof Error ? error : new Error(String(error));
@@ -252,6 +240,8 @@ export async function* runCodexAppServer(
       admitCodexPhysicalSend(input, threadModel);
       if (handback) compaction.admitHandback(() => contextWindow.turnStarted({}, null));
       else if (!input.spec.resume_session_id) compaction.admitFreshApproval();
+      const observe = input.spec.extra["observeRecoverySend"];
+      if (!handback && typeof observe === "function") observe();
       turnStartBoundary ??= notifications.length;
     }
     const sent = threadRequest ? contextWindow.requestSentHandler(params) : undefined;
@@ -316,7 +306,7 @@ export async function* runCodexAppServer(
       ...(stderrTail ? { stderr_tail: stderrTail } : {}),
       ...(unmappedCount ? { dropped_unrecognized_events: unmappedCount } : {}),
       ...cleanup.payload(),
-      ...(outputDrainTruncated ? { output_drain: "truncated" } : {}),
+      ...(cleanup.truncated ? { output_drain: "truncated" } : {}),
     };
   };
   const withWindow = (event: HarnessEvent) => ({ ...event, ...contextWindow.receipt() });
@@ -511,7 +501,7 @@ export async function* runCodexAppServer(
         const failedTurn = compaction.attributeFailure(settledTurn, aborted, fatal);
         const failure = harnessReportedError && failedTurn ? parseState.rootFailure : undefined;
         yield* drainLate();
-        const drained = !cleanup.unconfirmed && !outputDrainTruncated && !cancellation.requested;
+        const drained = cleanup.drained && !cancellation.requested;
         const owns = settledTurn?.["status"] === "failed" && settledTurn["id"] === failedTurn;
         const same = failedTurn === observedTurn && current.threadSettled;
         const blocked = requiredMcpFailed || input.spec.extra["beforeAccountCreditSend"];
@@ -536,7 +526,8 @@ export async function* runCodexAppServer(
     const modeRefusal = error instanceof CodexReasoningModeRefusal ? error : null;
     firstTurnRefused =
       turnStartBoundary === undefined &&
-      (!!modeRefusal ||
+      ((input.managedSubscription && rpc.resumeRefused) ||
+        !!modeRefusal ||
         error instanceof CodexDispatchRefusal ||
         error instanceof CodexAudioRefusal);
     const stopping = cancellation.requested ? cancel() : stopProcess();
@@ -546,6 +537,13 @@ export async function* runCodexAppServer(
       );
     await stopping;
     const uncertain = audioUncertain();
+    const missing =
+      turnStartBoundary === undefined &&
+      !processFailure &&
+      cleanup.canCheckAbsence &&
+      !nativeSystemError &&
+      !requiredMcpFailed &&
+      (await rpc.missingResume(input, notifications, () => cancellation.requested));
     yield* drainLate();
     const proofLimited = firstTurnRefused && !processFailure && cleanup.proofLimited;
     if (proofLimited && !cancellation.requested)
@@ -576,7 +574,8 @@ export async function* runCodexAppServer(
       failure,
       sessionId,
       parseState,
-      controlLost: !!cancellation.failure || (aborted ? cleanup.unconfirmed : cleanup.controlLost),
+      controlLost:
+        !!cancellation.failure || (aborted ? cleanup.unconfirmed : !missing && cleanup.controlLost),
       mayReadNativeError: failure !== processFailure && !cancellation.failure,
       cleanup: cleanup.payload(),
       effort: refusal?.receipt,
@@ -587,6 +586,8 @@ export async function* runCodexAppServer(
     yield program.event(event);
     const turn = ownsFailure ? failedTurn : null;
     const failed = { code, native_session_id: nativeThreadId, native_turn_id: turn };
+    const refused = event.request_refusal || event.payload?.["mcp_servers"];
+    if (missing && !cancellation.requested && !refused) failed.code = RESUME_SESSION_MISSING;
     yield completed(terminalPayload(failed, turn ? parseState.rootFailure : undefined), aborted);
   } finally {
     if (externalAbort instanceof AbortSignal) externalAbort.removeEventListener("abort", onAbort);

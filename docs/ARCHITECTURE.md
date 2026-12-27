@@ -1098,12 +1098,13 @@ On the resolved subscription route its complete `model/list` must hold exactly
 one entry whose served `model` slug is the requested model, with the mode listed
 (a matching `id` alone proves nothing), and its thread reply must echo model and
 mode before `turn/start`; the started turn then carries the `exact` receipt. A
-refused, malformed or mismatched answer fails the attempt before a task is sent
+refused, malformed or mismatched answer fails that native try before a task is sent
 (`codex_reasoning_mode_unconfirmed`, a `rejected` receipt that submitted nothing,
 its `source` the adapter or the serving app-server). The refusal is reported
 before waiting for process cleanup; a missing method before `turn/start` keeps its own
 `codex_capability_unsupported` beside such a receipt, while a process failure or
-Stop keeps its own report. Only such a run maps native sleeps, and its sleeps and
+Stop keeps its own report. [Missing chat recovery](#codex-missing-chat) must
+prove the mode again. Only a Persistent run maps native sleeps, and its sleeps and
 steering reach only its own root turn running where they arrive. A final answer
 must come from that turn too. If `turn/start` names no turn, an exact fresh
 run takes its anchor only from starts accepted by the tracker after dispatch,
@@ -1273,7 +1274,7 @@ text stdin; interactive/image runs retain their sole stream-json stdin owner.
 Claude instructions append through an adapter-owned UTF-8 file, removed when
 the child ends, never through argv or user-role text (`instructions-file.ts`).
 Codex owns one native
-`app-server --stdio` JSON-RPC child per Claudexor run. Its stdout uses the shared
+`app-server --stdio` JSON-RPC child per native try. Its stdout uses the shared
 process reader's opt-in LF framing: U+2028/U+2029 inside JSON strings remain
 payload, not frame boundaries. The reader searches each chunk once and joins a
 fragmented frame once, at its LF. Natural EOF delivers an unterminated final
@@ -5451,8 +5452,8 @@ not retry automatically.
   Other participants, including Council drafters, receive the selected answer
   on their next turn. A checkpoint follows its session across a move.
   The engine records a resumed session at start. It keeps a new session once
-  it answers or works. A packet failure lets the turn proceed with `fresh`
-  and `degraded: true`. The event includes the reason. The CLI and the app
+  it answers or works. A packet failure normally lets the turn proceed with
+  `fresh` and `degraded: true`. The event includes the reason. The CLI and the app
   say earlier messages could not be passed to the model. A move preserves
   the warning. The affected session gets no new checkpoint, and a new
   session that missed the packet is not saved.
@@ -5486,6 +5487,26 @@ not retry automatically.
   agent runs against the frozen plan rather than a bare prompt. `POST /v2/threads/:id/apply` delivers an isolated thread's accumulated
   worktree diff to the project; in-place threads write the project directly and
   never need it, and a delegated thread's workspace is never delivered.
+- <a id="codex-missing-chat"></a>**Missing Codex chat.** On a managed
+  subscription, a bare invalid request or invalid params reply to
+  `thread/resume` before `turn/start` can trigger a check after server exit
+  and full output drain. A bare method-not-found on optional `config/read`
+  is harmless. A positive or inconclusive `thread/read`, conflicting activity,
+  Stop or stream-only evidence prevents recovery. The adapter checks names in
+  the selected store's `sessions` and `archived_sessions`. A matching UUID,
+  link, read error, directory change, fourth subdirectory level or more
+  than 100,000 entries leaves absence unproved.
+  On a confirmed first-try miss (`resume_session_missing`), Ask and Agent
+  can restart once on that account through normal admission. Each fresh
+  launch in recovery needs a local whole-thread packet, even on another
+  account or Ask model. A lost send reply stops recovery for inspection.
+  After disconnect, continuation or repair requires a confirmed start and
+  that turn's own work. Ask cannot replay it on a fallback model.
+  Plan, single-try runs and Auto without a named account stop and retire
+  only that binding for the next turn. So does the Windows tree-proof
+  limitation alone, with no observed survivors and the warning intact.
+  Solo Plan keeps the last planner's guidance even when an earlier planner
+  missed required web evidence. Other cleanup uncertainty prevents recovery.
 - `POST /v2/threads/:id/trash` moves a thread into recoverable trash for 30 days
   (`trashedAt`, `purgeAfter`); a trashed thread refuses edits and new turns, and
   a turn already running finishes normally. `restore` returns it to its

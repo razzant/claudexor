@@ -11,6 +11,7 @@ import {
   declaredFailureSpeaks,
   hasCandidateChanges,
   partitionCandidates,
+  threadRecoveryActions,
   unanimousDeclaredFailure,
   type CandidateRun,
 } from "./candidateEvidence.js";
@@ -196,6 +197,14 @@ export function erroredWinnerFailure(
   }
   const declared = winner.declaredFailure;
   const vendorFailure = attemptVendorFailure([winner], winner.attemptId);
+  const recovery = threadRecoveryActions(winner);
+  if (recovery && !isBudgetTerminal(facts?.reason ?? null))
+    return {
+      category: "harness_error",
+      captureFailure,
+      vendorFailure,
+      nextActions: [...recovery, ...keptSources],
+    };
   const failures = tryFailures(winner.telemetry);
   const nextActions = [
     ...harnessFailureNextActions(dominantHarnessFailureCategory(failures), failures),
@@ -431,12 +440,12 @@ export async function failedCandidatesResult(
   // single one: the first stays the diagnostic link (rawDetailRef), never the
   // attributed attempt, and only a lane they all shared is named.
   const sole = runs.length === 1 ? first : undefined;
-  const modeActions =
+  const refusalActions =
     !budget &&
     facts.lifecycle === "failed" &&
     !isBudgetTerminal(facts.reason) &&
     refusals.length === 0
-      ? modeRefusalActions(first, unanimous)
+      ? (threadRecoveryActions(sole) ?? modeRefusalActions(first, unanimous))
       : undefined;
   writeFailure(store, paths, {
     phase,
@@ -459,7 +468,7 @@ export async function failedCandidatesResult(
         ? secretDiff.captureRefusalNextActions(own)
         : phase === "workspace"
           ? ["Check the project folder", "Open diagnostics", "Retry the run"]
-          : (modeActions ?? failedAttemptsNextActions(runs, runs))),
+          : (refusalActions ?? failedAttemptsNextActions(runs, runs))),
       ...refusals.flatMap(secretDiff.captureRefusalNextActions),
     ],
     ...(budget

@@ -377,7 +377,8 @@ import {
   unrecoveredToolErrors,
   webUnsatisfied,
 } from "./attemptTelemetry.js";
-import { beginNativeRetry } from "./native-retry-telemetry.js";
+import { stopsThreadReplay, ThreadRecoveryError } from "./missing-thread-session.js";
+import { beginNativeRetry, watchRecoverySend } from "./native-retry-telemetry.js";
 import { retryableTry, sawTryLimit, tryFailures } from "./transientClassify.js";
 import * as delegateFailure from "./delegationFailure.js";
 import * as secretDiff from "./secretDiff.js";
@@ -657,17 +658,13 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    * daemon-derived from the thread's own lane evidence; supplied only for
    * unpinned thread turns — an explicit pin always wins. */
   threadAccountBindings?: Record<string, string>;
-  /**
-   * Native CLI session ids to resume, keyed by harness id (the thread's vendor
-   * session cache). A routed harness with an entry continues its own native
-   * conversation (`codex exec resume` / `claude --resume`) instead of starting fresh.
-   */
+  /** The thread's native sessions by harness. Resume only on the recorded profile. */
   resumeSessions?: Record<string, ResumableSession>;
   onSessionObserved?: SessionObserver;
   /** This session gave the thread turn its final answer (INV-137): its lane has now seen the turn.
    * Called at most once, after the selected answer and successful terminal are published. */
   onSessionAnswered?: SessionObserver;
-  /** A resume opened a different session before work. Retire only this exact binding. */
+  /** Resume opened another session or proved the saved one missing. Retire only this binding. */
   onSessionRejected?: (harnessId: string, profileId: string | null, sessionId: string) => void;
   /**
    * Continuity facts for this thread turn (INV-137), supplied by the daemon
@@ -2012,6 +2009,7 @@ export class Orchestrator {
      * declared modes, so the summary send is prepared, judged and priced like the lane's own. */
     route?: Parameters<typeof summaryRouteFacts>[0] &
       Pick<RoutedAdapter, "implementationTransport">,
+    localSummary = false,
   ): Promise<TurnContinuity | null> {
     const adapter = this.deps.registry.get(harnessId);
     const profileId = resolvedProfileId ?? runInput.threadContinuity?.profileId ?? null;
@@ -2027,11 +2025,7 @@ export class Orchestrator {
       repoRoot,
       route,
       emit: (type, payload) => log?.emit(type, payload),
-      // V9c: when the packet would collapse an older prefix, replace the
-      // mechanical one-liners with a cached (or freshly summarized) prose
-      // summary. Same credential route + scoped lane home a real read-only
-      // thread turn uses (INV-034/135). Best-effort in its OWN guard — a summary
-      // failure keeps the full mechanical packet, never drops it.
+      // A failed summary leaves the mechanical packet intact (INV-137).
       summary: (req) =>
         resolveContinuitySummary({
           req,
@@ -2039,11 +2033,12 @@ export class Orchestrator {
           projectRoot: runInput.repoRoot,
           cwd: repoRoot,
           inputFileDir: paths.contextDir,
-          // A dated login serves the requested Ask once, and parallel Deep Scan explorers
-          // would each pay for the same summary. Without an adapter the continuity
-          // owner still reads its cache, or uses the mechanical collapse.
+          // Recovery, Deep Scan and single-send routes use the cache or short entries.
           adapter:
-            runInput.deepScan || route?.quotaAdmission.recentTimeout || route?.quotaAdmission.credit
+            localSummary ||
+            runInput.deepScan ||
+            route?.quotaAdmission.recentTimeout ||
+            route?.quotaAdmission.credit
               ? undefined
               : adapter,
           ...continuitySummaryModel(adapter, runInput, harnessId, processing),
@@ -2366,7 +2361,7 @@ export class Orchestrator {
         // A3 per-try isolation: no output, progress marker or model proof crosses tries.
         if (nativeTry > 0) {
           answer = new AnswerAssembly();
-          beginNativeRetry(telemetry);
+          beginNativeRetry(telemetry, spec);
         }
         const clearFileBackedContext = stageFileBackedContext(
           envelope.worktree_path,
@@ -2550,7 +2545,9 @@ export class Orchestrator {
         if (verdict.kind === "terminal") {
           if (continuity.moveStopped) harnessErrored = true;
           tryTerminalError = verdict.error;
-          errors.push(safeErrorMessage(tryTerminalError));
+          if (tryTerminalError instanceof ThreadRecoveryError)
+            errors[0] = safeErrorMessage(tryTerminalError);
+          else errors.push(safeErrorMessage(tryTerminalError));
           break;
         }
         if (verdict.kind === "break") break;
@@ -4857,14 +4854,7 @@ export class Orchestrator {
               run.telemetry.usageCost,
             ),
           );
-          log.emit("harness.completed", {
-            harness_id: adapter.id,
-            attempt_id: attemptId,
-            // QA-027: an aborted attempt is `cancelled`, never a clean `success`.
-            status: input.signal?.aborted ? "cancelled" : run.errored ? "failed" : "success",
-            cost_usd: run.cost,
-            ...telemetrySummary(run.telemetry),
-          });
+          log.emit("harness.completed", candidateCompletion(run, input.signal, "convergence"));
         } catch (err) {
           // Setup failures remain unknown; post-stream persistence failures
           // carry their route-specific settlement from runCandidateInEnvelope.
@@ -4973,6 +4963,7 @@ export class Orchestrator {
         if (
           (!run.moveStopped || !candidateFailure) &&
           (endsConvergence(run) ||
+            (input.threadId && run.errored && stopsThreadReplay(run.telemetry, "repair")) ||
             run.telemetry.creditContinuationStopped ||
             dispatchFallbackStopped(run.declaredFailure, contract.routing_models, routed))
         )
@@ -5871,6 +5862,7 @@ export class Orchestrator {
             break;
           if (
             outcome.telemetry?.turnLimitReached ||
+            (laneRun && outcome.telemetry?.missingResume) ||
             outcome.telemetry?.billingRefused ||
             outcome.telemetry?.creditContinuationStopped
           )
@@ -6329,6 +6321,7 @@ export class Orchestrator {
     > => {
       const adapter = routed.adapter;
       const suffix = continuationPointer ? "-cont" : modelOverride ? "-fb" : "";
+      const recovering = !!modelOverride && attempts.at(-1)?.telemetry.recoveryTurn === "pending";
       const attemptId = `a${String(idx + 1).padStart(2, "0")}${suffix}`;
       const ids = { attemptId, harnessId: adapter.id };
       const later = opts.deepScan
@@ -6435,10 +6428,8 @@ export class Orchestrator {
         const grantResume =
           sessionFields.resume_session_id !== null && !resumeGranted.has(adapter.id);
         if (grantResume) resumeGranted.add(adapter.id);
-        // Continuity (INV-137): a thread ASK turn is a chat turn — hydrate a lane
-        // switch/gap with a packet and disclose it. Native resume is available only
-        // when this slot was granted the lane's recorded session. A Deep Scan
-        // explorer has no lane: it starts a session of its own, told the whole conversation.
+        // Only a slot granted the lane's session takes a delta. A fresh session
+        // (including each Deep Scan explorer) needs the whole thread.
         const laneContinuity = await this.resolveContinuity(
           input,
           adapter.id,
@@ -6454,6 +6445,7 @@ export class Orchestrator {
           processingAdmission,
           () => ledger.markPhysicalDispatchStarted(lease.lease!.lease_id),
           routed,
+          recovering,
         );
         // D-16d: the continuation packet pointer rides after the lane pointer so
         // the fresh session is re-grounded in the exhausted attempt's work.
@@ -6560,6 +6552,7 @@ export class Orchestrator {
       } = preparation.value;
       let { answer } = preparation.value;
       let spec = preparedSpec;
+      if (recovering) watchRecoverySend(telemetry, spec);
       bindProcessingAdmission(
         spec,
         ledger,
@@ -6599,17 +6592,19 @@ export class Orchestrator {
       }
       let cost = 0;
       let costEstimated = false;
-      let harnessError: string | null = null;
+      let tryTerminalError: Error | null = recovering
+        ? ThreadRecoveryError.packetError(telemetry, framing.record)
+        : null;
+      let harnessError: string | null = tryTerminalError?.message ?? null;
       let streamBudgetDenied = false;
       let processingRefusal: DispatchRefusal | null = null;
-      let tryTerminalError: Error | null = null; // A5: typed in-run terminal refusal
       try {
-        for (let nativeTry = 0; !input.signal?.aborted; nativeTry += 1) {
+        for (let nativeTry = 0; !tryTerminalError && !input.signal?.aborted; nativeTry += 1) {
           // A3 per-try isolation (candidate-lane parity): a failed try's output,
           // progress markers and model proof never carry into the next try.
           if (nativeTry > 0) {
             answer = new AnswerAssembly();
-            beginNativeRetry(telemetry);
+            beginNativeRetry(telemetry, spec);
           }
           const runSpec =
             nativeTry === 0
@@ -6746,9 +6741,10 @@ export class Orchestrator {
             this.credentials.noteTryServed(refusal, telemetry.outputMarkers, delivered);
           if (verdict.kind === "terminal") {
             tryTerminalError = verdict.error;
-            harnessError = harnessError
-              ? `${harnessError}; ${safeErrorMessage(tryTerminalError)}`
-              : safeErrorMessage(tryTerminalError);
+            harnessError =
+              harnessError && !(tryTerminalError instanceof ThreadRecoveryError)
+                ? `${harnessError}; ${safeErrorMessage(tryTerminalError)}`
+                : safeErrorMessage(tryTerminalError);
             break;
           }
           if (verdict.kind === "break") break;
@@ -6800,7 +6796,9 @@ export class Orchestrator {
       const report = roUnwrapped.deliverable.trim();
       const unrecovered = unrecoveredToolErrors(telemetry);
       const webBlocked =
-        !(processingRefusal instanceof AskReadinessRefusal) && webUnsatisfied(telemetry);
+        !(processingRefusal instanceof AskReadinessRefusal) &&
+        !(tryTerminalError instanceof ThreadRecoveryError) &&
+        webUnsatisfied(telemetry);
       const reportPresent = report.length > 0;
       if (!harnessError && webBlocked) {
         harnessError = webEvidenceFailure(telemetry.web);
@@ -7004,6 +7002,7 @@ export class Orchestrator {
           if (askRefusalReason && (input.harnesses?.length || contract.strict_model)) break;
           if (
             last?.telemetry.effortResolution?.resolution === "rejected" ||
+            (laneRun && last && last.status !== "success" && stopsThreadReplay(last.telemetry)) ||
             last?.telemetry.billingRefused ||
             last?.telemetry.creditContinuationStopped ||
             last?.moveStopped
@@ -7068,6 +7067,7 @@ export class Orchestrator {
             }
             break;
           }
+          if (laneRun && stopsThreadReplay(last.telemetry)) break;
           const hasNext = idx < adapters.length - 1 && !budgetStopped;
           // Before handoff, only an implicit pool may continue on an eligible sibling.
           if (hasNext && (last.status === "blocked" || askRefusalReason)) {

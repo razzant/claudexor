@@ -116,8 +116,7 @@ interface LaneTelling {
  * Tell a thread turn's lane the turns it has not seen (INV-137): the delta since its
  * checkpoint, with prior outputs and the git anchor, as a packet in the attempt's own file.
  * Emits `session.continuity`, stamps the turn and returns the record for the prompt, empty
- * when the lane lacks nothing. Null outside a thread. Never throws: a packet that fails is
- * disclosed, and the turn runs without it.
+ * when the lane lacks nothing. Null outside a thread. A failed packet is disclosed.
  */
 export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null> {
   const { input, harnessId, attemptId, store, contextDir, repoRoot, route, path } = lane;
@@ -162,9 +161,8 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
     disclose(result.disclosure);
     return { ...record, told: result.disclosure, whole: !lane.resumes, anchor };
   } catch (err) {
-    // Continuity is best-effort — a packet-build failure must never fail the run — but it
-    // is NEVER silent (INV-137): the turn is stamped fresh and degraded, because it honestly
-    // ran WITHOUT the packet, and every surface says so. Only the event carries the reason.
+    // Only the event carries the reason. A caller can normally proceed without the
+    // packet, but recovery of a missing session needs the complete thread.
     const told: ContinuityDisclosureResult = {
       kind: "fresh",
       packetTurns: 0,
@@ -179,10 +177,9 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
 }
 
 /**
- * The turn goes on with another account before any work on this one (INV-137). The next one starts
- * a new session, so it is told the whole thread in place of what the first lane was told, which may
- * be a part of it or nothing. `framing` then holds that account's record, which may have failed as
- * well. A question asked before that work goes along, inside a thread or not.
+ * Before work begins, a different account or a lost session needs the whole thread
+ * in place of the first lane's delta (INV-137). `framing` keeps that new record,
+ * including any failure. A question asked before work goes along too.
  */
 export async function takeTurnOver(
   deps: InRunContinuityDeps,

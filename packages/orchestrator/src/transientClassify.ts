@@ -7,7 +7,7 @@
  * exit disclosure are read, never prose. The retry policy gates on `retryable`;
  * required-actions attach auth guidance only on `auth_failed`.
  */
-import { isFinalAccessRefusal } from "@claudexor/core";
+import { isFinalAccessRefusal, RESUME_SESSION_MISSING } from "@claudexor/core";
 import {
   VendorFailureEvidence,
   type HarnessEvent,
@@ -313,6 +313,13 @@ export function completionVendorFailure(
 }
 
 export interface FailureTelemetryState {
+  /** Only this try can prove the rejected resume. */
+  missingResume?: { tryId: string; sessionId: string; profileId: string | null; defer: boolean };
+  /** The recovery attempt can outlive its first process. Once it works, only a
+   * continuation or a repair can follow, never Ask's original-prompt fallback. */
+  recoveryTurn?: "pending" | "progressed" | "packet_failed";
+  /** This try reached the turn write and its outcome is still unresolved. */
+  recoverySend?: { sawRootProgress: boolean };
   billingRefused?: true; // A vendor billing refusal ends this operation, not just this try.
   /** Adapter-declared transients, classified into the GH #31 taxonomy the retry policy gates on. */
   transientFailures: TransientFailureObservation[];
@@ -357,6 +364,10 @@ export function sawTryLimit(attempt: FailureTelemetryState, start: number): bool
  * later try can borrow it.
  */
 export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEvent): void {
+  // A child may still be working on an earlier turn. Keep its effects in the
+  // ordinary attempt markers, but it cannot confirm this recovery send.
+  if (t.recoverySend && ev.payload?.["subagent"] !== true)
+    t.recoverySend.sawRootProgress ||= marksAgentProgress(ev);
   settleLoginRefusals(ev, () => tryFailures(t));
   const statusFailure = classifyStatusError(ev);
   if (statusFailure?.adapterCode === "billing_error") t.billingRefused = true;
@@ -381,6 +392,21 @@ export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEve
   }
   if (statusFailure) t.transientFailures.push(statusFailure);
   if (ev.type === "completed") {
+    const id = ev.payload?.["native_session_id"];
+    if (
+      !ev.aborted &&
+      t.tryStart === undefined &&
+      ev.credential_route === "vendor_native" &&
+      ev.payload?.["code"] === RESUME_SESSION_MISSING &&
+      typeof id === "string" &&
+      id
+    )
+      t.missingResume ??= {
+        tryId: ev.session_id,
+        defer: ev.payload["termination_unconfirmed"] != null,
+        sessionId: id,
+        profileId: ev.credential_profile_id ?? null,
+      };
     const vendorFailure = completionVendorFailure(ev);
     const crash = classifyCompletedCrash(
       ev.payload,

@@ -21,12 +21,13 @@ import {
   type ContinuedTry,
   type LimitEvidenceState,
 } from "./inrun-continuity-carrier.js";
-import { TYPED_REFUSALS, inRunRotationArgs, refusedBeforeOwnWork } from "./rotation-predicate.js";
+import { TYPED_REFUSALS, refusedBeforeOwnWork } from "./rotation-predicate.js";
 import {
   agyActionableLimit,
   legacyTransientRetry,
   nonRotatingTryLimit,
   noteRefusedLogin,
+  noteStoppedTry,
   preProgressCause,
   resolveTryLimit,
   transportRetry,
@@ -41,7 +42,6 @@ import {
   moveThreadCheckpoint,
   recordThreadSession,
   settleThreadMove,
-  takeTurnOver,
 } from "./inrun-continuity-thread.js";
 import {
   finishResumableCause,
@@ -50,10 +50,8 @@ import {
 } from "./continuity-terminal.js";
 import { RetainedAttemptOutput } from "./inrun-retained-output.js";
 import { undeliveredInputs, type UncertainInput } from "./continuation-input.js";
-import {
-  noteRefusedBeforeProgress,
-  type PreProgressRefusalSubject,
-} from "./pre-progress-refusal.js";
+import type { PreProgressRefusalSubject } from "./pre-progress-refusal.js";
+import { recoverMissingThread, rotatedTry, settleRecoverySend } from "./missing-thread-session.js";
 import { PoolAttemptEvidence } from "./pool-attempt-evidence.js";
 import { endsPendingLimit } from "./quota-refusal-scope.js";
 import { stopUncertainPaidContinuation } from "./run-credit-dispatch.js";
@@ -273,7 +271,8 @@ export class InRunContinuity {
     this.retainedOutput.add(facts.runSpec.session_id, facts.answer, this.nativeTry.identity);
     const accepted = acceptedTryOutput(facts.answer, facts.harnessErrored);
     const { sawAgentProgress, fileChanges } = facts.markers;
-    this.worked ||= accepted.length > 0 || sawAgentProgress || fileChanges > 0;
+    const worked = accepted.length > 0 || sawAgentProgress || fileChanges > 0;
+    this.worked ||= worked;
     this.acted ||= this.worked || facts.workspaceDiffNonEmpty === true;
     noteRefusedLogin(this.deps, facts);
     await this.relocate(facts.runSpec);
@@ -294,19 +293,19 @@ export class InRunContinuity {
     if (facts.aborted) return { kind: "break" };
     if (move && this.moveUnaccepted && !facts.harnessErrored && !facts.stopped)
       return this.stopMove(move);
+    const stopRecovery = settleRecoverySend(facts, accepted);
     if (!facts.harnessErrored) return { kind: "break" };
     if (facts.stopped) {
-      if (this.deps.rotationEnabled && !this.acted && !facts.telemetry.contextExhausted)
-        noteRefusedBeforeProgress({
-          ...inRunRotationArgs(facts, false),
-          spec: facts.runSpec,
-          pinned: this.deps.pinned,
-          notePreProgressRefusal: () => facts.refusal?.note(),
-        });
+      if (!this.acted) noteStoppedTry(this.deps, facts);
       return { kind: "break" };
     }
     if (stopUncertainPaidContinuation(facts)) return this.breakWith("other");
     if (facts.requestRefused || facts.telemetry.billingRefused) return this.breakWith("other");
+    // The exact-mode refusal can wrap the refused resume. The new process must
+    // prove the same mode on its own server before it can send the turn.
+    const missing = facts.telemetry.missingResume && !this.deps.seed && this.deps.thread;
+    if (missing && !move && !this.nativeRejected && !this.permissionDenied && facts.nativeTry === 0)
+      return recoverMissingThread(this.deps, facts);
     const modeRefusal = reasoningModeTerminal(
       facts.runSpec,
       facts.telemetry.effortResolution,
@@ -330,7 +329,7 @@ export class InRunContinuity {
         return this.afterLimit(facts, move);
       return this.stopMove(move, facts.sawTypedLimit ? "vendor_limit" : "other");
     }
-    if (facts.singleNativeTry) {
+    if (facts.singleNativeTry || stopRecovery) {
       if (
         facts.sawTypedLimit &&
         (this.deps.pinned || agyActionableLimit(this.deps, this.limit, facts))
@@ -338,7 +337,7 @@ export class InRunContinuity {
         const stopped = this.nonRotatingTerminal(facts, this.acted);
         if (stopped) return stopped;
       }
-      return this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
+      return stopRecovery ?? this.breakWith(facts.sawTypedLimit ? "vendor_limit" : "other");
     }
     // An unscoped backoff on a known session is a transport retry (A11).
     const backoffOnly =
@@ -444,10 +443,7 @@ export class InRunContinuity {
     }
     const rotated = await this.rotate(facts, false);
     if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
-    if (rotated) {
-      const next = this.inLaneHome(facts.runSpec, rotated);
-      return { kind: "continue", spec: await takeTurnOver(this.deps, next), delayMs: 0 };
-    }
+    if (rotated) return rotatedTry(this.deps, facts, this.inLaneHome(facts.runSpec, rotated));
     // AGY fail/ask stops on a vendor window, including unknown reopening.
     if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
       return this.nonRotatingTerminal(facts, false) ?? this.breakWith("vendor_limit");
