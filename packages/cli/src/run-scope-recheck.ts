@@ -20,7 +20,6 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import {
   createScopeCensusReader,
   mapBounded,
-  scopeAgeSeconds,
   ScopeReaper,
   scopeReapDeadlineMs,
   waitForRead,
@@ -32,13 +31,12 @@ import {
 import { absentPath, placedLikeCopy } from "@claudexor/workspace";
 import {
   keepingProven,
-  reapSources,
+  reapRow,
   type RunScopeEntry,
   type ScopeReap,
 } from "./run-scope-index-rows.js";
+import { boundedRows, RowProof, sharedLook, type RowObserver } from "./run-scope-start.js";
 
-/** Rows reaped side by side: those with nobody alive end with the first look they share. */
-const ROWS_AT_ONCE = 8;
 /** Questions the disk may leave open, of all checks together: each keeps a thread of the daemon. */
 const ASKED_AT_ONCE = 2;
 
@@ -191,19 +189,16 @@ export async function nameFolder(
   await publish(what);
 }
 
-/** A read whose first answer serves every row; what a row asks again is its own. */
-function sharedFirst<A extends unknown[], T>(
+/** Only this row's first read uses the shared answer. */
+function firstThen<A extends unknown[], T>(
   first: () => Promise<T>,
   own: (...args: A) => Promise<T>,
-): () => (...args: A) => Promise<T> {
-  let shared: Promise<T> | undefined;
-  return () => {
-    let asked = false;
-    return (...args) => {
-      if (asked) return own(...args);
-      asked = true;
-      return (shared ??= first());
-    };
+): (...args: A) => Promise<T> {
+  let asked = false;
+  return (...args) => {
+    if (asked) return own(...args);
+    asked = true;
+    return first();
   };
 }
 
@@ -219,11 +214,17 @@ interface Seen {
  * by a look of its own it could retire the row while this one knows a process of it. */
 interface Look {
   over: AbortSignal;
-  /** Whom it has proven to be the run's so far. */
-  proven: ReadonlySet<number>;
+  proven: RowProof;
   answer: Promise<Seen>;
 }
-const looks = new WeakMap<RunScopeEntry, Look>();
+
+/** Keep one destination for pending peer lists until the last participant
+ * leaves, including the gap between a cut look and its successor. */
+interface SharedRow extends RowObserver {
+  users: number;
+  look?: Look;
+}
+const looks = new WeakMap<RunScopeEntry, SharedRow>();
 
 /** The answer of another start's look, or whom that has proven when this start's time is over. */
 const toldBy = (look: Look, over: AbortSignal, stop: AbortSignal): Promise<Seen> =>
@@ -245,76 +246,127 @@ async function clearRows(
   const expiry = new Promise<void>((resolve) =>
     over.addEventListener("abort", () => resolve(), { once: true }),
   );
-  const scan = sharedFirst(
-    () =>
-      census.census(
-        rows.map((row) => row.marker),
-        scopeAgeSeconds(rows.map((row) => row.opened_at).sort()[0]),
-        () => !going(),
-      ),
-    census.census.bind(census),
-  );
-  const list = sharedFirst(table.snapshot.bind(table), table.snapshot.bind(table));
-  const lookAt = async (row: RunScopeEntry, proven: Set<number>): Promise<number[] | null> => {
-    const ownerRuns = await waitForRead(ownerLive(row.owner), over);
-    if (ownerRuns) return null;
-    // Another live daemon's run is not this one's to end, nor is a row whose marker it inherited
-    // itself: all it starts carries that.
-    if (ownerRuns === null || !going() || process.env[row.marker] !== undefined) return [];
-    const noting: ScopeReap = (opts) =>
-      (deps.reap ?? ownReap)({
-        ...opts,
-        onProven: (pid, birth) => {
-          proven.add(pid);
-          return opts.onProven?.(pid, birth);
-        },
-      });
-    const reap = keepingProven(noting, entries, publish);
-    const outcome = await reap({
-      marker: row.marker,
-      ...reapSources(row),
-      deadlineMs: left(),
+  const first = sharedLook(rows, table, left, expiry);
+  const owners = boundedRows();
+  // A later eligible row receives the bulk observations when it registers.
+  // A slow owner must not hold up confirmation for the rows already admitted.
+  const scan = () => first.scan(census, () => !going());
+  const reap = keepingProven(deps.reap ?? ownReap, entries, publish);
+  const attempt = async (
+    row: RunScopeEntry,
+    observer: RowObserver,
+    repeat: boolean,
+  ): Promise<number[] | null> => {
+    const { proven } = observer;
+    const result = await reapRow(row, first.run(reap, observer, repeat), {
+      proven,
       deadlineTimer: () => expiry,
-      census: { census: scan(), confirm: census.confirm.bind(census) },
-      table: { ...table, snapshot: list() },
+      // Another row may have started both reads before our peer confirmed a member.
+      // Only a new look can supersede that proof, even if the peer returned no pids.
+      census: repeat
+        ? census
+        : {
+            census: firstThen(scan, census.census.bind(census)),
+            confirm: census.confirm.bind(census),
+          },
+      table: first.reader(observer, repeat),
+    }).catch((error: unknown) => {
+      // reapRow retained what was learned before the failure. No outcome
+      // will reach record() to publish it.
+      void publish(`observations of ${row.run_id}`);
+      throw error;
     });
+    // The writer may have finished an older, empty list after a peer
+    // identified a member. That list cannot retire the row.
+    for (const { pid } of result.ended) proven.delete(pid);
+    const pending = [...proven].filter((pid) => proven.fromPeer(pid));
+    const outcome = pending.length
+      ? {
+          ...result,
+          settled: false,
+          unreadable: [
+            ...result.unreadable.filter(({ pid }) => !proven.fromPeer(pid)),
+            ...pending.map((pid) => ({
+              pid,
+              reason: "peer_birth_unchecked",
+              confirmed: true as const,
+            })),
+          ],
+        }
+      : result;
     if (outcome.settled || !signal.aborted) record(row, outcome);
+    else void publish(`observations of ${row.run_id}`);
     if (outcome.settled) return null;
-    const confirmed = outcome.unreadable.filter((process) => process.confirmed);
-    return [...outcome.survivors, ...confirmed].map((process) => process.pid);
+    // A complete look supersedes a stopped peer. A failed or interrupted
+    // follow-up can only add to what it knew or prove individual exits.
+    if (outcome.census === "ok" && !outcome.incomplete && !over.aborted) {
+      const unreadable = new Set(outcome.unreadable.map(({ pid }) => pid));
+      for (const pid of proven) if (!unreadable.has(pid)) proven.delete(pid);
+    }
+    for (const { pid } of result.survivors) proven.add(pid);
+    for (const { pid, confirmed } of result.unreadable) if (confirmed) proven.add(pid);
+    return [...proven];
   };
-  const begin = (row: RunScopeEntry): Promise<Seen> => {
-    const proven = new Set<number>();
-    const answer = lookAt(row, proven)
-      .catch((error: unknown) => {
-        if (!over.aborted)
-          log(`run-scope index: the check of ${row.run_id} failed (${String(error)}); kept`);
-        return [];
-      })
-      .then((pids) => {
-        looks.delete(row);
-        const cut = pids !== null && (signal.aborted || (over.aborted && pids.length === 0));
-        return { pids, cut };
-      });
-    looks.set(row, { over, proven, answer });
+  const lookAt = async (row: RunScopeEntry, observer: RowObserver, repeat: boolean) => {
+    const { proven } = observer;
+    const { answer } = await owners(async () => {
+      if (!going()) return { answer: [...proven] };
+      const ownerRuns = await waitForRead(ownerLive(row.owner), over);
+      if (ownerRuns) return { answer: null };
+      if (ownerRuns === null || !going() || process.env[row.marker] !== undefined)
+        return { answer: [...proven] };
+      const answer = attempt(row, observer, repeat);
+      // Until the first bulk answer, limit outstanding owner checks and
+      // reaps together. After that the reap retains its own reader slot.
+      await Promise.race([first.available, answer]);
+      return { answer };
+    });
     return answer;
   };
-  const clear = async (row: RunScopeEntry): Promise<number[] | null> => {
-    let known: number[] = [];
-    while (going()) {
-      if (!entries().includes(row)) return null; // retired: its run was seen to have ended
-      const other = looks.get(row);
-      const { pids, cut } = await (other ? toldBy(other, over, signal) : begin(row));
-      if (!cut || !pids) return pids;
-      if (pids.length > 0) known = pids;
-      // The look of another start was cut short: this one looks itself, in the time it has left.
-    }
-    return known;
+  const begin = (row: RunScopeEntry, observer: SharedRow, repeat: boolean): Look => {
+    const { proven } = observer;
+    const answer = lookAt(row, observer, repeat)
+      .catch((error: unknown) => {
+        if (going())
+          log(`run-scope index: the check of ${row.run_id} failed (${String(error)}); kept`);
+        return [...proven];
+      })
+      .then((pids) => {
+        const cut = pids !== null && (signal.aborted || (!going() && pids.length === 0));
+        return { pids, cut };
+      });
+    return { over, proven, answer };
   };
-  const uncleared = await mapBounded(rows, ROWS_AT_ONCE, async (row) => ({
-    runId: row.run_id,
-    pids: await clear(row),
-  }));
+  const clear = async (row: RunScopeEntry): Promise<number[] | null> => {
+    const shared: SharedRow = looks.get(row) ?? {
+      users: 0,
+      proven: new RowProof(),
+      waiting: new Set(),
+      pending: new Set(),
+    };
+    looks.set(row, shared);
+    shared.users++;
+    try {
+      let repeat = false;
+      while (going()) {
+        if (!entries().includes(row)) return null; // retired: its run was seen to have ended
+        const other = shared.look;
+        if (other && !repeat) first.join(shared);
+        const look = (shared.look ??= begin(row, shared, repeat));
+        const { pids, cut } = await (other ? toldBy(other, over, signal) : look.answer);
+        if (!cut || !pids) return pids;
+        // Exactly one waiter replaces the interrupted look. Others join it.
+        if (going() && shared.look === look) delete shared.look;
+        repeat = true;
+      }
+      return [...shared.proven];
+    } finally {
+      if (--shared.users === 0) looks.delete(row);
+    }
+  };
+  const uncleared = await Promise.all(
+    rows.map(async (row) => ({ runId: row.run_id, pids: await clear(row) })),
+  );
   return uncleared.filter((run): run is UnclearedRun => run.pids !== null);
 }
 

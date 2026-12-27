@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { isKnownProcessIdentity, type KnownProcessIdentity } from "./process-identity.js";
 import { isRunScopeMarkerName } from "./process-scope.js";
 import type { ScopeReapOutcome } from "./process-scope-census.js";
+import { ScopeEvidence } from "./process-scope-evidence.js";
 import type { CapturedProcess } from "./process-table.js";
 
 export interface RunScopeOutcomeSummary {
@@ -58,6 +59,9 @@ export interface RunScopeEntry {
   /** Recorded descendants, and what a reap proved; `pgid` -1 (`NO_GROUP_BASIS`): by pid and
    * birth only. */
   captured: CapturedProcess[];
+  /** A marker to ask about again and a leader nobody could identify carry no authority. */
+  marker_pids?: number[];
+  uncertain_leaders?: number[];
   /** Folders this run works in that a later start may be given, each by its canonical name, or
    * as it was given until the disk told that. None on a run with only fresh copies, on Windows,
    * and on an older engine's row until a check has placed it (then empty if it had none). */
@@ -141,6 +145,10 @@ export function parseEntry(value: unknown): RunScopeEntry | null {
   )
     return null;
   const attempts = entry.late_attempts;
+  for (const ids of [entry.marker_pids, entry.uncertain_leaders]) {
+    if (ids === undefined) continue;
+    if (!Array.isArray(ids) || !ids.every((id) => Number.isSafeInteger(id) && id > 1)) return null;
+  }
   if (attempts !== undefined && !(Number.isSafeInteger(attempts) && attempts >= 0)) return null;
   if (entry.last_attempt_at !== undefined && typeof entry.last_attempt_at !== "string") return null;
   if (entry.outcome !== undefined && !validOutcome(entry.outcome)) return null;
@@ -154,6 +162,8 @@ export function parseEntry(value: unknown): RunScopeEntry | null {
     scope_start: typeof entry.scope_start === "string" ? entry.scope_start : null,
     root_groups: rootGroups,
     captured,
+    ...(entry.marker_pids && { marker_pids: entry.marker_pids }),
+    ...(entry.uncertain_leaders && { uncertain_leaders: entry.uncertain_leaders }),
     ...(folders !== undefined ? { folders } : {}),
     ...(unread ? { copies_unread: unread } : {}),
     ...(entry.outcome !== undefined ? { outcome: entry.outcome } : {}),
@@ -164,8 +174,11 @@ export function parseEntry(value: unknown): RunScopeEntry | null {
 
 /** The recorded sources of one entry as the reaper takes them: its rows are the
  * bases in force (a group proven empty left them, `DaemonRunScopeIndex.retireRootGroup`). */
-export function reapSources(entry: RunScopeEntry) {
+export function reapSources(entry: RunScopeEntry, evidence = new ScopeEvidence()) {
+  for (const pid of entry.marker_pids ?? []) evidence.markers.add(pid);
+  for (const group of entry.uncertain_leaders ?? []) evidence.uncertain.add(group);
   return {
+    evidence,
     captured: entry.captured,
     scopeStart: entry.scope_start,
     scopeStartAt: entry.opened_at || null,

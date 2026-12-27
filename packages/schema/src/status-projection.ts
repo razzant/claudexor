@@ -216,7 +216,8 @@ export function continuityLabel(disclosure: {
   degraded?: boolean;
 }): string | null {
   const from = disclosure.laneSwitchedFrom;
-  const switched = from ? ` · switched from ${from.harness}` : "";
+  const profile = from?.profileId ? ` (${from.profileId})` : "";
+  const switched = from ? ` · switched from ${from.harness}${profile}` : "";
   if (disclosure.degraded) return `earlier messages could not be passed to the model${switched}`;
   if (disclosure.kind === "native_resume" && from)
     return `continued natively on another account · session moved from ${from.profileId ?? from.harness}`;

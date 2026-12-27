@@ -209,6 +209,19 @@ async function seeded() {
 }
 
 describe("a root group proven empty leaves the index file (#694 r13)", () => {
+  it("keeps one table birth for a measured root when the clock shifts", async () => {
+    const w = await seeded();
+    w.state.rows[0] = { ...w.state.rows[0]!, birth: T2 };
+    await w.index.captureTick();
+    await w.index.seedRoot(w.root);
+    const entry = JSON.parse(w.bytes()).entries[0];
+    expect(entry.root_groups[0].leader_birth).toBe(T1);
+    expect(entry.captured).toEqual([
+      { pid: 500, pgid: 500, birth: T1 },
+      { pid: 600, pgid: 500, birth: T1 },
+    ]);
+  });
+
   it("the written bytes give every reader no basis for G, and D still counts by its own pid and birth", async () => {
     const w = await seeded();
     // Before: R's group is on record, by its root row and by both captured rows.

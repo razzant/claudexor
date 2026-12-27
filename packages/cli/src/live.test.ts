@@ -456,7 +456,7 @@ describe("claudexor follow", () => {
     const from = { lane_switched_from: { harness: "claude", profileId: "work" } };
     const failed = { degraded: true, reason: "EISDIR: rename '/runs/r/context/THREAD.md'" };
     expect(line({ kind: "fresh", ...from, ...failed })).toBe(
-      "earlier messages could not be passed to the model · switched from claude",
+      "earlier messages could not be passed to the model · switched from claude (work)",
     );
     expect(line({ kind: "fresh", lane_switched_from: null, ...failed })).toBe(
       "earlier messages could not be passed to the model",
@@ -464,7 +464,7 @@ describe("claudexor follow", () => {
     expect(line({ kind: "fresh" })).toBeNull();
     expect(line({ kind: "native_resume" })).toBeNull();
     expect(line({ kind: "packet", packet_turns: 2, ...from })).toBe(
-      "continued with thread context · 2 turns · switched from claude",
+      "continued with thread context · 2 turns · switched from claude (work)",
     );
     expect(line({ kind: "native_resume", moved: true, ...from })).toBe(
       "continued natively on another account · session moved from work",

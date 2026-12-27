@@ -7,9 +7,11 @@
 import {
   birthEpochSeconds,
   NO_GROUP_BASIS,
+  reapSources,
   type CapturedProcess,
   type RunScopeEntry,
   type RunScopeOutcomeSummary,
+  type ScopeEvidence,
   type ScopeReapOptions,
   type ScopeReapOutcome,
 } from "@claudexor/core";
@@ -23,6 +25,59 @@ export {
 } from "@claudexor/core";
 
 export type ScopeReap = (opts: ScopeReapOptions) => Promise<ScopeReapOutcome>;
+
+/** Every writer passes observations on before the next attempt, even if this
+ * one was stopped or failed. A look does not advance the first settlement time. */
+export async function reapRow(
+  entry: RunScopeEntry,
+  reap: ScopeReap,
+  options: Partial<ScopeReapOptions>,
+): Promise<ScopeReapOutcome> {
+  const sources = reapSources(entry);
+  try {
+    return await reap({ marker: entry.marker, ...options, ...sources });
+  } finally {
+    remember(entry, sources.evidence);
+  }
+}
+
+/** A publication before a first signal may be the last one before a crash. */
+function remember(entry: RunScopeEntry, evidence: ScopeEvidence): void {
+  const { replaced, uncertain, markers, withdrawn } = evidence;
+  if (replaced.size || withdrawn.size) {
+    // A leader's duplicate would otherwise outlive the kernel evidence that
+    // disproved it. The leader may have moved. Other births still stand.
+    const aliases = new Set<string>();
+    const ambiguous = new Map<number, string>();
+    for (const root of entry.root_groups) {
+      if (!replaced.has(root.pgid)) continue;
+      if (root.leader_birth !== null) aliases.add(`${root.leader_pid}:${root.leader_birth}`);
+      else if (root.leader_identity) ambiguous.set(root.leader_pid, replaced.get(root.pgid)!);
+    }
+    entry.captured = entry.captured.filter((row) => {
+      const lost = withdrawn.get(row.pid);
+      if (lost?.has(row.birth) || lost?.has("")) return false;
+      if (aliases.has(`${row.pid}:${row.birth}`)) return false;
+      // The kernel can disprove the root even when ps fails. Without either
+      // second no pid-only alias can safely stand in for it after a restart.
+      const conflict = ambiguous.get(row.pid);
+      return row.pgid !== NO_GROUP_BASIS || (conflict !== "" && conflict !== row.birth);
+    });
+    entry.root_groups = entry.root_groups.filter((root) => !replaced.has(root.pgid));
+    withdrawGroups(entry, new Set(replaced.keys()));
+  }
+  if (uncertain.size) entry.uncertain_leaders = [...uncertain];
+  else delete entry.uncertain_leaders;
+  if (markers.size) entry.marker_pids = [...markers];
+  else delete entry.marker_pids;
+}
+
+/** A group proven gone no longer vouches for others. Keep each individual
+ * birth, in the order an older host uses to find the current leader. */
+export function withdrawGroups(entry: RunScopeEntry, groups: ReadonlySet<number>): void {
+  for (const row of entry.captured) if (groups.has(row.pgid)) row.pgid = NO_GROUP_BASIS;
+  orderCaptured(entry.captured);
+}
 
 /** Rows a reap added that no write has carried to disk yet. */
 const unwritten = new WeakSet<CapturedProcess>();
@@ -47,18 +102,52 @@ export function keepingProven(
     reap({
       ...opts,
       onProven: (pid, birth) => {
+        opts.proven?.add(pid);
         const entry = entries().find((item) => item.marker === opts.marker);
         if (!entry) return Promise.resolve(false); // no row to keep it on
+        // A newly confirmed marker may belong to a replacement of the
+        // very same second. Withdraw the old record before checking for it.
+        const evidence = opts.evidence;
+        if (evidence && (evidence.replaced.has(pid) || evidence.withdrawn.has(pid))) {
+          remember(entry, evidence);
+          // Only fresh proof can reach here for a withdrawn birth. The
+          // replacement's new record must survive the final publication.
+          evidence.withdrawn.get(pid)?.delete(birth);
+          evidence.withdrawn.get(pid)?.delete("");
+        }
         let row = entry.captured.find((item) => item.pid === pid && item.birth === birth);
         if (!row) {
-          row = { pid, pgid: NO_GROUP_BASIS, birth };
-          unwritten.add(row);
-          entry.captured.unshift(row); // first: `orderCaptured`
+          // A measured root is already recorded, even without lstart or
+          // after a clock shift. Never mint a weaker alias for it.
+          if (
+            entry.root_groups.some(
+              (root) =>
+                root.leader_pid === pid && (root.leader_identity || root.leader_birth === birth),
+            )
+          )
+            return undefined;
+          const added = { pid, pgid: NO_GROUP_BASIS, birth };
+          row = added;
+          unwritten.add(added);
+          // Do not feed a proposal back into the active scan as independent proof.
+          entry.captured = [added, ...entry.captured];
+          const claim = evidence?.pending.get(pid);
+          if (claim && evidence) {
+            claim.discard = () => {
+              const at = entry.captured.indexOf(added);
+              if (at < 0 || !entries().includes(entry)) return;
+              entry.captured.splice(at, 1);
+              remember(entry, evidence);
+              // The publisher may already have serialized the previous revision.
+              void publish(`withdraw process ${pid} of ${entry.run_id}`);
+            };
+          }
         }
         const kept = row;
         if (!unwritten.has(kept)) return undefined;
+        if (opts.evidence) remember(entry, opts.evidence);
         return publish(`process ${pid} of ${entry.run_id}`).then((written) => {
-          const lasts = written && entries().includes(entry);
+          const lasts = written && entries().includes(entry) && entry.captured.includes(kept);
           if (lasts) unwritten.delete(kept);
           return lasts;
         });

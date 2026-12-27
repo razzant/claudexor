@@ -458,6 +458,7 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
       table,
       deadlineMs: 1,
       record,
+      publish: async () => true,
       log: (line) => logs.push(line),
       now: () => now,
       iso: () => new Date(now).toISOString(),
@@ -849,6 +850,7 @@ describe("later bounded settlement of finished owned runs (INV-144, #613)", () =
           effects.push("record");
           await hold("record");
         },
+        publish: async () => true,
         table,
         deadlineMs: 1,
         log: (line) => log.push(line),

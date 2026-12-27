@@ -17,7 +17,7 @@ import Testing
         #expect(c("fresh", degraded: true).disclosure == line)
         for kind in ["fresh", "packet", "native_resume"] {
             #expect(c(kind, from: .init(harness: "claude", profileId: "a"), degraded: true).disclosure
-                == line + " · switched from claude")
+                == line + " · switched from claude (a)")
         }
     }
 
@@ -50,6 +50,8 @@ import Testing
     }
 
     @Test func packetAppendsCondensedAndLaneSwitch() {
+        #expect(c("packet", turns: 2, from: .init(harness: "codex", profileId: "a")).disclosure
+            == "continued with thread context · 2 turns · switched from codex (a)")
         let note = c("packet", turns: 6, summarized: true,
                      from: .init(harness: "codex", profileId: nil)).disclosure
         #expect(note == "continued with thread context · 6 turns (older turns condensed) · switched from codex")

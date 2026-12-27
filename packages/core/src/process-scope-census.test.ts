@@ -910,8 +910,8 @@ describe("root groups known by leader identity (fix round 2 item 10)", () => {
       const world = tableWorld({ rows: [rows[1]!, moved, stranger], coopLethal: true });
       const outcome = await reap(world, { ...leader, processGroupId: 700 });
       expect(outcome.reusedGroups).toEqual([]);
-      expect(world.signals.map((sent) => sent.pid)).toEqual([100, 150]);
-      expect(outcome.ended.map((m) => m.pid)).toEqual([100, 150]);
+      expect(world.signals.map((sent) => sent.pid).sort()).toEqual([100, 150]);
+      expect(outcome.ended.map((m) => m.pid).sort()).toEqual([100, 150]);
       expect(outcome.settled).toBe(true);
 
       // Alone, with its group empty: found by its identity, never taken for ended.
@@ -1570,12 +1570,29 @@ describe("a member a reap could not end (#888)", () => {
         rootGroups,
         ...linux((pid) => (pid === 100 ? "Z 1" : "S 1")),
       });
-      expect(outcome).toMatchObject({
-        settled: true,
-        ended: [{ pid: 100 }, { pid: 150 }],
-        survivors: [],
-      });
+      expect(outcome).toMatchObject({ settled: true, survivors: [] });
+      expect(outcome.ended.map(({ pid }) => pid).sort()).toEqual([100, 150]);
+      expect(world.signals.map(({ pid }) => pid).sort()).toEqual([100, 150]);
       expect(world.signals.map((sent) => sent.signal)).toEqual(["SIGTERM", "SIGTERM"]);
+    });
+
+    it("counts a marker member once if only its unmarked zombie remains in the group", async () => {
+      const child = { ...line, pid: 201, pgid: 200 };
+      const world = tableWorld({ rows: [child], immortal: [201] });
+      const group = [{ pid: 200, pgid: 200, birth: T1 }];
+      const result = await reapCaptured(world, group, T0, undefined, {
+        ...linux(() => (world.signals.length ? "Z 1" : "S 1")),
+        census: {
+          census: async () => ({
+            status: "ok",
+            members: new Map([[A, world.signals.length ? [] : [201]]]),
+            unreadable: 0,
+          }),
+          confirm: async () => !world.signals.length,
+        },
+      });
+      expect(world.signals).toEqual([{ pid: 201, signal: "SIGTERM" }]);
+      expect(result).toMatchObject({ settled: true, ended: [{ pid: 201 }], unreadable: [] });
     });
   });
 });

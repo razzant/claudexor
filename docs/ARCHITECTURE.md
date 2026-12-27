@@ -5449,6 +5449,11 @@ not retry automatically.
   with the next packet. If a resume opens a different session before work
   starts, for example in Plan, the engine can retire the rejected binding and
   its checkpoint. The next fresh session gets the prior conversation by packet.
+  For a packet's `lane_switched_from`, the engine uses the last successful
+  delivery in run order, even if its checkpoint is gone. It checks the selected
+  attempt of that run using the receipts already located for the packet.
+  A failed Plan cannot replace the previous answer. Gaps in run order or
+  missing evidence can leave the source unknown. This lookup never binds an account.
   Other participants, including Council drafters, receive the selected answer
   on their next turn. A checkpoint follows its session across a move.
   The engine records a resumed session at start. It keeps a new session once
@@ -7487,6 +7492,8 @@ its deadline, it lets Node poll for child exits before probing again. Starting a
 first probe it allows half a second by the clock for rechecks, at most ten, with no
 new identity reads or signals. When it could capture no group at all, it waits for the root's group without
 signalling it or looking the pid up again, and names it `group_not_captured` if it stays.
+<a id="run-process-scope"></a>
+
 Independently of that cancel ladder, every run owns a process SCOPE
 (INV-144): `run()` mints a `CLAUDEXOR_RUN_SCOPE_<id>=1` marker and records it in
 `daemon/run-scopes.json` before the first launch; every harness spec env of the
@@ -7566,29 +7573,42 @@ write failed), or it is unreadable or invalid. The run list leaves it a constant
 `null`; read the detail. Engines that predate the field omit the key, which is
 equally unknown; the generated JSON Schema lists the property as optional (it
 declares a default of `null`), although this engine always sends it. The reap
-never changes the verdict. The next start settles or discloses entries whose owning daemon is no
-longer live BEFORE this sweep and never touches a marker absent from the index
-(`run-scope-start.ts`). Admission waits for it, so one look at the processes, which signals
-nobody, first answers for all these entries at once: the ones with nothing alive are retired by
-it, however many a life left. Only an entry the look found somebody alive for is reaped, one
-after another, each with its own settlement deadline. Where the look failed or ran out of its
-30 s and saw nobody, the entry stays `unresolved` for the check before its folder is given to
-another agent (below) and for the start after it.
-A process of an earlier daemon's run that this start or that check finds, by its marker or
-by a recorded group, and that is not on the entry yet is put there by pid and birth alone.
-It is signalled only once that write is on disk and a fresh read still shows the same
-process: on its first signal it may drop the marker and leave the group, and the next
-attempt, the next daemon's after a crash included, then knows it by this record. The group
-it is in by then proves nobody else. A write that fails, or that does not land within the
-settlement's deadline, leaves the process unsignalled and the entry `unresolved`, and the
-next attempt writes again. Nor is it signalled if the entry has left the index meanwhile:
-no record of it would last. Processes the entry already has do not wait for the
-write, and the wait takes nothing from the grace before KILL. On a host whose `ps` is
-missing or tells no births, as in a minimal container, there is nothing to record: a member
-found by its marker is signalled as it is, and no entry settles.
-One that is gone before its first signal, or whose number is another's by then, may have
-started others that this look did not see. The look is then repeated within its usual bound,
-and an entry whose last look still lost somebody stays `unresolved`.
+never changes the verdict.
+
+Before admission the next daemon checks indexed scopes whose owner is no longer
+provably live (`run-scope-start.ts`). One shared census and table snapshot serve the
+initial check, with up to eight individual reads at once and no signals. Each
+entry with a possible live member then gets its own settlement deadline,
+one at a time. If the look fails or takes over 30 s without finding anyone, the entry
+stays unresolved for the next folder check or restart.
+
+Snapshots and individual reads share evidence (`process-scope-evidence.ts`). A new
+leader withdraws the group from the index and its copy for the deadline warden.
+The warden carries observations between passes. A known leader can exit and leave
+its group. An unidentified leader leaves the group in doubt even after disappearing,
+until a later match. A pid outside an empty group needs its own evidence.
+
+The kernel birth recorded for a root or paired with a captured leader decides
+even across clock shifts and same-second pid reuse. A matching pid and `lstart`
+count for waiters pending comparison. Signalling on that record requires a kernel
+match. An earlier individual's token or exit cannot disprove a separately recorded
+generation. On Linux a rescan checks whether an ended pid still listed by `ps`
+has a running process before signalling again.
+
+If a later census misses a marker sighting, a targeted read checks that pid.
+An unreadable answer leaves the entry unresolved. Membership needs confirmation
+or independent evidence. Startup and folder checks save each newly proven pid
+and birth, then verify identity before signalling. The process can then drop its
+marker and leave its group. Its record survives a crash and covers only that process.
+Losing the sole group proof before the first signal cancels delivery and queues
+removal of the new record, even during a write. A crash before the correction
+lands can leave the previous revision. Failed or late writes leave the process
+unsignalled and unresolved. Retired entries take no new records. Recorded processes
+need no write. Writing takes nothing from the grace before KILL.
+Where `ps` is missing or tells no births, marker members can still be signalled by
+kernel identity, but the table cannot establish settlement. If a process disappears
+between discovery and its first signal, a bounded rescan looks for its children.
+Losing another process at the last look leaves the entry unresolved.
 The orphan fallback over `daemon/pids.json` (above) is a separate, earlier step of the same
 start: it has by then sent SIGTERM to the recorded groups whose leader is still the recorded
 process, and it puts nothing on these entries first.
@@ -7604,13 +7624,11 @@ background by a shell that exited before any capture cannot be ruled out —
 on Linux when every census source succeeded and every same-uid process
 environment was readable (another uid cannot inherit our environment through
 ordinary spawn and is not counted; a setuid binary is a disclosed residual).
-An unreadable same-uid or unknown-uid discovery candidate is not a known scope
-member and receives no signal. Once known members settle, that discovery
-uncertainty limits completeness without forcing `settled` false; a host may
-release its copy under the known-member settlement policy while disclosing
-`not_provable`. Unsupported or failed census, surviving known members and
-unknown receipts do not certify that release. Later attempts and startup re-reaps
-preserve the first `settled_at` and use it as an upper birth bound for recorded
+An unreadable environment with no evidence linking the process to this scope
+limits completeness but does not prevent settlement. A host can release its copy
+after all known members settle, disclosing `not_provable`. A failed or unsupported
+census, surviving members and unknown receipts cannot establish release.
+Later checks preserve the first `settled_at` as an upper birth bound for recorded
 groups: if every live member was born after that settlement, the group is skipped
 without signals. Its potentially owned members remain unproven, keeping the scope
 unresolved under the same conservative rule as other unverified groups. An older
@@ -7685,23 +7703,18 @@ copy on, the session record. The daemon log says once how many entries no record
 An entry whose own daemon still runs is left to it, and one whose daemon cannot be read is
 not reaped either; a daemon that ended and was never collected runs no more.
 
-One settlement deadline covers the whole check: the records, the names, the owner reads,
-every reap and the writes it waits for. Those are the write of the folders it learned, and
-that of a newly found process, which must be on disk before its first signal (above). Past
-the deadline, or once the start is stopped, nothing more is read or signalled, and a stop
-records nothing but what was proven before it. What a reap came to is on the entry at once
-and is written after that, without holding up the start: if the daemon ends before that
-write lands, the next one finds the entry as it was and settles it again by identity. The
-reaps go by the identity, group and birth rules above; nothing is ended by its folder, name or
-pid alone. Starts that reach one entry at once share one look at it and what that comes to, a
-refusal included: a look beside it could find nobody and retire an entry of which the other
-knows a process. Each waits only until its own stop or deadline, and at its deadline goes by
-the processes proven so far. If the look was cut short by the stop of its start, or by its
-deadline with nobody found, the next start looks for itself in the time it has left, and one
-with no time for that goes by what the stopped look knew. An entry that was retired is not
-looked through again under another name. The new run records its folder as it was given before an
-agent starts, and as the disk calls it once that is told, which no start waits for. What was
-found decides about the start:
+One settlement deadline covers records, names, owner reads, reaps and the writes of
+newly discovered folders and processes. Stop or expiry ends new reads and signals.
+The index keeps observations from a stopped check. It publishes outcomes asynchronously,
+so a crash before publication leaves the previous entry for the next startup.
+
+Concurrent starts share each entry's check. Once its owner is known dead, a peer's
+list can supply matching individual births and contradict group ownership. At its own
+deadline a waiter counts only proven, unaccounted-for members, including those without
+a readable table birth. A start with time left can repeat a stopped check or one that
+expired without finding anyone. Failed or incomplete checks retain proof minus confirmed
+exits. Retired entries are skipped under every name. The next run records its given
+folder before launch and adds the canonical name when available.
 
 - Nobody is left: the entry is retired and the start goes on.
 - A process proven to be the earlier run's could not be confirmed stopped: the start is
@@ -7715,14 +7728,10 @@ found decides about the start:
   the Stop's reason (`user_cancelled` if it named none). A start that holds a deadline is never
   replayed, so a turn it refused, or that was stopped during the check, offers no Retry and can
   be sent again: a plan takes new answers.
-- Nothing was proven, because the check failed, ran out of time, could not tell whether the
-  entry's daemon runs or whether the entry is for this folder, lost a process before it
-  could prove it, or saw only one it cannot tie to the run: the start goes on and the entry
-  stays. The run records a warning before any executor starts, an engine status line
-  (`harness.event`, `source: claudexor`, `phase: workspace.previous_run_unconfirmed`) that
-  names the earlier runs in the run timeline, in CLI `follow` and in the macOS turn card. It
-  says that a process of theirs in this folder could not be ruled out, and never that they
-  worked there.
+- If the check cannot confirm a leftover or determine who used the folder, the entry
+  stays and the start proceeds. Before any executor starts, the engine warns observers
+  of the new run (`workspace.previous_run_unconfirmed`). The warning is absent from the
+  executor prompt. See [who receives it](INTEGRATIONS.md#refused-turns).
 
 Reading and writing work can get different folders, and the access of a request that names
 none goes by the project's trust when its run is announced. If that default changed between
@@ -7738,6 +7747,8 @@ called: the start goes on with the warning, and the daemon log names the folder.
 that still has a link as the given name follows it to where it leads now. An entry without
 `folders` whose thread got another tree before any check placed it is not found either. An
 entry whose marker the daemon itself inherited is never reaped and gives the warning.
+
+<a id="run-scope-index"></a>
 
 `daemon/run-scopes.json` is a stable contract a host may read directly when
 the daemon is dead. It is written compactly (no indentation) and coalesced: changes
@@ -7755,17 +7766,21 @@ moved aside. An
 `unresolved` entry's `outcome` carries `incomplete`, `completeness_reason` and
 `duration_ms`, and later attempts add `late_attempts` and `last_attempt_at`.
 Its compact schema, in the field names the daemon writes:
-`{ "schema_version": 1, "entries": [ ... ] }`; per entry `run_id`, `marker`,
+`{ "schema_version": 1, "entries": [ ... ] }`; per entry `run_id`
+(`thread-preparation:<job id>` for a thread's worktree preparation), `marker`,
 `state` (`open` | `unresolved`), optional `settled_at` (ISO time of the first
 settlement, preserved on retries), `opened_at` (ISO time: the floor the daemon
 uses while no `lstart` birth exists), `scope_start` (`lstart` text or null),
 `root_groups[{pgid, leader_pid, leader_birth | null, leader_identity?}]`
-(`leader_identity` is the daemon's opaque kernel birth token, comparable only
-by the daemon's own identity helper; `leader_birth` is filled once a table
-read confirmed the same leader; a group proven empty at its leader's own close
-leaves the rows), `captured[{pid, pgid, birth}]` (`pgid: -1`: the row counts by pid and
-birth alone, because its group was proven empty or because a settlement proved the process
-itself; a basis is a group id above 1) and optional
+(`leader_identity` records kernel birth, `leader_birth` the verified table reading),
+`captured[{pid, pgid, birth}]` and optional `marker_pids` and `uncertain_leaders`
+(lists of ids to recheck). A group proven empty at close or replaced leaves
+`root_groups`. Its captures retain pid and birth with `pgid: -1`, as do processes
+recorded individually during settlement. When two live checks of a pid disagree on
+its kernel birth, its old capture no longer counts, even if `lstart` matches. A replaced
+root loses its duplicate even if it changed groups. A measured root needs no extra
+copy under a shifted clock. Rows without a group basis precede those with one so older
+readers still find the latest group leader last. Only group ids above 1 count. Optional
 `folders` (absolute paths of the folders the run works in that a later start may be given,
 each by its canonical name, or as it was given until the disk told that; empty when a check
 found that an older engine's run had none; absent when the run has only fresh copies, on
@@ -7774,12 +7789,11 @@ engine's run has files that could not be read for the copies it worked in; every
 birth is `ps -o lstart=` text under the C locale in local time
 (`Mon Oct 12 14:08:47 2026`, 1 s resolution) and is only ever compared with
 another `lstart` reading, never with the identity token. A host without the
-identity helper follows this rule when `leader_birth` is null: a live process
-with `pid == pgid` cannot be verified as the recorded leader, so the host
-skips that group; when no process with `pid == pgid` is alive, the group's
-remaining members born at or after the floor belong to the scope, provided at
-least one was born by `settled_at` when it is recorded (the kernel does not hand
-out a pid that is still a live process-group id).
+identity helper skips a group whose live leader has no recorded `leader_birth`
+or has a different one. The absence of a leader permits expansion only if no
+earlier look left its identity uncertain, every member was born at or after the
+floor and at least one by `settled_at` when recorded. Older readers can miss the
+two optional lists. Removing a reused group from the rows protects those readers too.
 
 **Run deadlines (run-deadline/1).** A run started with `deadline.at` extends the
 INV-144 scope ownership past the daemon's life. Every job with a deadline, its own

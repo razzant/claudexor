@@ -90,12 +90,15 @@ function runEnd(root: string, store: ArtifactStore) {
   const path = join(root, "final", "run_facts.yaml");
   // Missing and unparsable facts claim nothing.
   const facts = store.readYaml<{
+    run_id?: unknown;
+    mode?: unknown;
     outcome?: { lifecycle?: unknown; reason?: unknown };
-    deliverable?: { present?: unknown; path?: unknown };
+    deliverable?: { present?: unknown; path?: unknown; producer_attempt_id?: unknown };
   }>(path);
   const lifecycle = RunOutcomeFacts.shape.lifecycle.safeParse(facts?.outcome?.lifecycle).data;
   return {
     lifecycle,
+    facts,
     unread: facts === null && recordedText(path) === undefined,
     expected: facts?.deliverable?.present === true ? facts.deliverable.path : null,
     // An answer that was written before the engine died is whole.
@@ -125,12 +128,11 @@ function runEnd(root: string, store: ArtifactStore) {
  */
 function priorTurnOutput(
   root: string | null,
-  store: ArtifactStore,
+  end: ReturnType<typeof runEnd> | null,
 ): Omit<ContinuityTurn, "id" | "prompt"> {
-  if (!root) return { outputText: "" };
+  if (!root || !end) return { outputText: "" };
   const unread = (outputSource: string) =>
     ({ outputText: "", outputSource, noFinalAnswer: "unread", incomplete: true }) as const;
-  const end = runEnd(root, store);
   // Its facts could not be read, or its whole folder is out of reach (an expired run keeps one).
   const incomplete = end.unread || !existsSync(root) ? { incomplete: true as const } : {};
   for (const file of end.cutOff ? [] : ANSWER_FILES) {
@@ -209,33 +211,53 @@ function activePlanPointer(ctx: PriorRuns, store: ArtifactStore): ContinuityPlan
   return null;
 }
 
-/** Older releases marked a start as seen. Look only at the marked run's selected
- * attempt, never its event history, auth-route fallback or file dates. */
-function answerOwner(ctx: PriorRuns, index: number, store: ArtifactStore) {
-  const runId = ctx.priorTurns[index]?.runId;
-  if (!runId) return null;
-  const root = priorRunDir(ctx, runId, store);
+type RecordedFacts = ReturnType<typeof runEnd>["facts"];
+
+/** Deep Scan leaves final_attempt_id empty. Its report can still have one
+ * producer (a reducer or a sole scout), named in the packet's terminal facts. */
+function answerOwner(runId: string, root: string, store: ArtifactStore, recorded?: RecordedFacts) {
   const read = (name: string) => store.readYaml(join(root, "final", name));
   const telemetry = RunTelemetry.safeParse(read("telemetry.yaml")).data;
-  const facts = telemetry ? null : RunFacts.safeParse(read("run_facts.yaml")).data;
-  const id = telemetry?.final_attempt_id ?? facts?.deliverable.producer_attempt_id;
-  if (!id || (telemetry ?? facts)?.run_id !== runId) return null;
+  const facts = telemetry ? null : RunFacts.safeParse(recorded ?? read("run_facts.yaml")).data;
+  const id = telemetry
+    ? (telemetry.final_attempt_id ?? recorded?.deliverable?.producer_attempt_id)
+    : facts?.deliverable.producer_attempt_id;
+  if (typeof id !== "string" || !id || (telemetry ?? facts)?.run_id !== runId) return null;
   const winner = telemetry?.attempts.findLast((a) => a.attempt_id === id);
   const producer = facts?.participants.attempts.find((a) => a.attempt_id === id);
   const harness = winner?.harness_id ?? producer?.harness_id;
   if (!harness || !(winner?.outcome.deliverable_present ?? producer?.deliverable_present))
     return null;
+  return { attemptId: id, harness, profileId: winner?.profile_id ?? null };
+}
+
+/** Older releases marked a start as seen. Keep the capsule for checking that
+ * mark only. A later try of the same attempt can answer without naming a session,
+ * leaving the earlier try's holder in the capsule. */
+function checkpointAnswer(runId: string, root: string, store: ArtifactStore) {
+  const owner = answerOwner(runId, root, store);
+  if (!owner) return null;
+  const { attemptId: id, harness, profileId } = owner;
   const capsule = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)
     ? readSessionCapsule(join(root, "attempts", id))
     : null;
   const differentTry =
-    winner?.profile_id && capsule?.holderProfileId && winner.profile_id !== capsule.holderProfileId;
+    profileId && capsule?.holderProfileId && profileId !== capsule.holderProfileId;
   const session = !differentTry && capsule?.harness === harness ? capsule : null;
   return {
+    owner,
     harness,
-    profileId: winner?.profile_id ?? session?.holderProfileId ?? null,
+    profileId: profileId ?? session?.holderProfileId ?? null,
     sessionId: session?.nativeSessionId,
   };
+}
+
+/** Migration can leave the same turn marked both with and without its login's id. */
+function answeringMark(at: ContinuityLane[]): ContinuityLane | null {
+  if (at.length === 1) return at[0];
+  if (at.length !== 2 || at[0].harness !== at[1].harness) return null;
+  const named = at.filter((c) => c.profileId !== null);
+  return named.length === 1 ? named[0] : null;
 }
 
 /**
@@ -250,7 +272,7 @@ function answerOwner(ctx: PriorRuns, index: number, store: ArtifactStore) {
  * `session`: the native session the lane resumes. It may lack an answer to its own question.
  */
 export async function threadContinuityRequest(
-  ctx: PriorRuns & Pick<ThreadContinuityContext, "laneCheckpoints">,
+  ctx: PriorRuns & Pick<ThreadContinuityContext, "laneCheckpoints" | "incompleteOrder">,
   lane: ContinuityLane,
   nativeResumeAvailable: boolean,
   store: ArtifactStore,
@@ -263,7 +285,10 @@ export async function threadContinuityRequest(
     (c) => c.harness === lane.harness && (c.profileId ?? null) === lane.profileId,
   );
   const marked = checkpoint ? ctx.priorTurns.findIndex((t) => t.id === checkpoint.turnId) : -1;
-  const answered = nativeResumeAvailable && marked >= 0 ? answerOwner(ctx, marked, store) : null;
+  const markedRun = nativeResumeAvailable ? ctx.priorTurns[marked]?.runId : null;
+  const answered = markedRun
+    ? checkpointAnswer(markedRun, priorRunDir(ctx, markedRun, store), store)
+    : null;
   const headTurnId = ctx.priorTurns.at(-1)?.id;
   // A later turn can move the same session. Without a recorded session id
   // (e.g. Plan), trust an account conflict only at the head or while the
@@ -287,13 +312,6 @@ export async function threadContinuityRequest(
   const laneCheckpointTurnId = missed
     ? (ctx.priorTurns[marked - 1]?.id ?? null)
     : (checkpoint?.turnId ?? null);
-  const latest = ctx.laneCheckpoints.find((c) => c.turnId === headTurnId) ?? ctx.laneCheckpoints[0];
-  let headOwner: ContinuityLane | null = latest ?? null;
-  if (latest && ctx.laneCheckpoints.some((c) => c !== latest && c.turnId === latest.turnId)) {
-    const index = ctx.priorTurns.findIndex((t) => t.id === latest.turnId);
-    headOwner =
-      index === marked && nativeResumeAvailable ? answered : answerOwner(ctx, index, store);
-  } else if (missed && latest === checkpoint) headOwner = answered;
   const delta = deltaTurns({
     priorTurns: ctx.priorTurns,
     laneCheckpointTurnId,
@@ -319,9 +337,36 @@ export async function threadContinuityRequest(
     runId !== null && priorRunDir(ctx, runId, store) !== store.runPaths(runId).root;
   const priorTurns: ContinuityTurn[] = [];
   let unheard: ContinuityRequest["unheardAnswers"];
+  // Rejecting a resume can erase the answering lane's mark. Locate the last delivery
+  // in execution order using the terminal facts the packet already reads. A gap
+  // without a mark cannot establish that an older account still answered last.
+  const marks = new Set(ctx.laneCheckpoints.map((c) => c.turnId));
+  type Source = { index: number; root?: string | null; facts?: RecordedFacts };
+  const readTurn = (index: number) => {
+    const { id, runId } = ctx.priorTurns[index];
+    const root = runId && priorRunDir(ctx, runId, store);
+    const end = root ? runEnd(root, store) : null;
+    const present = end?.facts?.deliverable?.present;
+    // Only a known non-delivery (undefined) lets us look past this turn. A gap (null) stops us.
+    let source: Source | null | undefined;
+    if (
+      !end?.lifecycle ||
+      end.facts?.run_id !== runId ||
+      (end.lifecycle === "succeeded" && typeof present !== "boolean")
+    )
+      source = marks.has(id) ? { index, root } : null;
+    else if (end.lifecycle === "succeeded") {
+      if (present) source = { index, root, facts: end.facts };
+      // Ask (including Deep Scan) can finish empty with noChanges=false.
+      else if (end.facts?.mode !== "ask" && marks.has(id)) source = { index };
+    }
+    return { root, end, source };
+  };
+  let last: Source | null | undefined;
   // One log at a time: a new lane is told every turn.
-  for (const { id, prompt, runId } of ctx.priorTurns) {
+  for (const [index, { id, prompt, runId }] of ctx.priorTurns.entries()) {
     if (!told.has(id)) {
+      if (marks.has(id)) last = { index };
       priorTurns.push({ id, prompt, outputText: "" });
       if (runId && session && id === laneCheckpointTurnId) {
         const root = priorRunDir(ctx, runId, store);
@@ -330,14 +375,41 @@ export async function threadContinuityRequest(
       }
       continue;
     }
-    const root = runId && priorRunDir(ctx, runId, store);
+    const { root, end, source } = readTurn(index);
+    if (source !== undefined) last = source;
     priorTurns.push({
       id,
       prompt,
-      ...priorTurnOutput(root, store),
+      ...priorTurnOutput(root, end),
       ...implementedPlan(root),
       ...(await askedInTurn(root, session, lane.harness)),
     });
+  }
+  // If the packet would rely on an unconfirmed start mark, check its receipt.
+  // Only a proven non-delivery warrants looking further back, for disclosure alone.
+  if (delta.length && !ctx.incompleteOrder && markedRun && !answered && last?.index === marked) {
+    for (let i = marked; i >= 0; i -= 1) {
+      last = readTurn(i).source;
+      if (last !== undefined) break;
+    }
+  }
+  // At most one selected attempt beyond the resumed lane's own checkpoint.
+  let headOwner: ContinuityLane | null = null;
+  if (last && !ctx.incompleteOrder) {
+    const { index, root, facts } = last;
+    const producer = facts?.deliverable?.producer_attempt_id;
+    const { id, runId } = ctx.priorTurns[index];
+    const mark = answeringMark(ctx.laneCheckpoints.filter((c) => c.turnId === id));
+    const resumed = index === marked && nativeResumeAvailable;
+    const owner = resumed
+      ? answered?.owner
+      : runId && root
+        ? answerOwner(runId, root, store, facts)
+        : null;
+    // A mark follows a moved session. Its original account is not another switch.
+    if (!owner || (resumed && mark && !missed)) headOwner = mark;
+    else if (producer == null || owner.attemptId === producer)
+      headOwner = !owner.profileId && mark?.harness === owner.harness ? mark : owner;
   }
   return {
     lane,
@@ -347,9 +419,11 @@ export async function threadContinuityRequest(
     priorTurns,
     laneCheckpointTurnId,
     nativeResumeAvailable,
-    priorHeadLane: headOwner
-      ? { harness: headOwner.harness, profileId: headOwner.profileId ?? null }
-      : null,
+    // An undisclosed profile alone cannot prove a switch within one harness.
+    priorHeadLane:
+      headOwner && (headOwner.profileId || headOwner.harness !== lane.harness)
+        ? { harness: headOwner.harness, profileId: headOwner.profileId ?? null }
+        : null,
     activePlan: delta.length ? activePlanPointer(ctx, store) : null,
     anchor: startAnchor === undefined ? await workspaceAnchor(repoRoot) : startAnchor,
   };

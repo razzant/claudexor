@@ -529,7 +529,8 @@ what that copy omits), never an earlier turn's attachments. Every hydrated
 turn DISCLOSES it (INV-137): a typed `session.continuity` event of each attempt
 carries the stats, the turn record stamps a `continuity` field (`native_resume` |
 `packet` | `fresh`; of lanes run side by side, the one given the most), and the CLI
-prints one line (e.g. `continued with thread context · 3 turns`). If the packet
+prints one line. On a switch, the CLI and Mac app include the previous profile
+when known, e.g. `continued with thread context · 2 turns · switched from codex (work)`. If the packet
 fails, the field says `degraded` and the CLI and app show `earlier messages could
 not be passed to the model`. The turn normally proceeds. [Recovery after Codex
 loses a local chat](docs/ARCHITECTURE.md#codex-missing-chat) requires a packet
