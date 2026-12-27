@@ -516,9 +516,17 @@ function tableWorld(opts: {
       return false;
     },
   };
+  // Given to every reap of this world: left out, the reader of the machine the test runs on would
+  // be asked instead, and on Linux that one looks these made-up pids up in the real `/proc`.
+  const identity: AsyncProcessIdentityReader = {
+    read: async (pid) => {
+      throw new Error(`pid ${pid} is told by the table alone`);
+    },
+  };
   return {
     table,
     census: emptyCensus,
+    identity,
     signals,
     signal: (pid: number, signal: NodeJS.Signals) => {
       signals.push({ pid, signal });
@@ -549,6 +557,7 @@ function reapCaptured(
   return new ScopeReaper().reap({
     marker: A,
     census: world.census,
+    identity: world.identity,
     table: world.table,
     captured,
     scopeStart,
@@ -1046,6 +1055,7 @@ describe("reapScopeMembers with recorded sources (fake table)", () => {
           : await new ScopeReaper().reap({
               marker: A,
               census: world.census,
+              identity: world.identity,
               table: world.table,
               signal: world.signal,
               captured,

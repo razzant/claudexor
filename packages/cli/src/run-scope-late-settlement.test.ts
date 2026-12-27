@@ -99,6 +99,7 @@ function index(
   return new DaemonRunScopeIndex({
     path,
     owner: async () => self,
+    identity: { read: async (pid) => ({ status: "missing", pid, platform: "linux" }) },
     reap,
     table,
     roots: () => [],
